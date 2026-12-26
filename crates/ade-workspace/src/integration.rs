@@ -55,8 +55,57 @@ impl PrivateIntegrationRepo {
         })
     }
 
+    /// Opens an existing bot-invisible private integration repository (preserving all `refs/ade-backup/*`
+    /// safe-GC backups across restarts), or initializes a fresh clone if absent.
+    pub fn open_or_init(
+        authoritative_repo: &Path,
+        dest_dir: impl AsRef<Path>,
+    ) -> Result<Self, WorkspaceError> {
+        let dest = dest_dir.as_ref();
+        if dest.join(".git").exists() {
+            let _ = git_stdout(dest, GitOpClass::ReadOnly, &["rev-parse", "--git-dir"])?;
+            let _ = run_safe_git(
+                dest,
+                GitOpClass::WorktreeLocal,
+                &["config", "user.name", "ADE Kernel"],
+            );
+            let _ = run_safe_git(
+                dest,
+                GitOpClass::WorktreeLocal,
+                &["config", "user.email", "ade-kernel@local"],
+            );
+            return Ok(Self {
+                path: std::fs::canonicalize(dest)?,
+            });
+        }
+        Self::init_from(authoritative_repo, dest)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns true iff `ancestor_oid` is an ancestor of (or equal to) `descendant_oid`
+    /// inside this private integration repository.
+    pub fn is_ancestor(&self, ancestor_oid: &str, descendant_oid: &str) -> bool {
+        run_safe_git(
+            &self.path,
+            GitOpClass::ReadOnly,
+            &["merge-base", "--is-ancestor", ancestor_oid, descendant_oid],
+        )
+        .is_ok()
+    }
+
+    /// Recomputes changed paths and unified diff text between two commits in the private repo
+    /// (used after CAS re-merge so A6 and protected-path checks evaluate the real merged tree).
+    pub fn changed_paths_and_diff(
+        &self,
+        base_oid: &str,
+        head_oid: &str,
+    ) -> Result<(Vec<String>, String), WorkspaceError> {
+        let changed = changed_paths_between(&self.path, base_oid, head_oid)?;
+        let diff = diff_between_trees(&self.path, base_oid, head_oid)?;
+        Ok((changed, diff))
     }
 
     pub fn target_head_oid(

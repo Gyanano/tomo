@@ -332,8 +332,7 @@
       </div>
       <div id="inspector-body" class="empty">Select an inbox item, DAG attempt, or timeline lane to inspect its frozen manifest and unified diff.</div>
       <div class="actions">
-        <input id="verify-cmd-input" class="inline-input" type="text" placeholder="Optional verify cmd (default: true)" />
-        <button id="btn-verify-merge" class="ok" disabled>Verify &amp; Merge</button>
+        <button id="btn-verify-merge" class="ok" disabled>Verify &amp; Merge (Frozen Recipe)</button>
       </div>
       <div class="actions">
         <button id="btn-readonly" disabled>Open Read-Only</button>
@@ -383,8 +382,12 @@
         </div>
       </div>
       <div class="field">
-        <label for="task-verify">Verify Command (optional)</label>
-        <input id="task-verify" type="text" placeholder="e.g. cargo test -p my-crate" />
+        <label for="task-verify-program">Verify Executable (no shell)</label>
+        <input id="task-verify-program" type="text" placeholder="e.g. cargo (or /usr/bin/test)" />
+      </div>
+      <div class="field">
+        <label for="task-verify-args">Verify Args (space-separated)</label>
+        <input id="task-verify-args" type="text" placeholder="e.g. test --workspace" />
       </div>
       <div class="actions">
         <button id="btn-submit-task" class="primary">Launch Task</button>
@@ -403,7 +406,6 @@
     const viewBodyEl = document.getElementById("view-body");
     const inspectorBodyEl = document.getElementById("inspector-body");
     const inspectorLabelEl = document.getElementById("inspector-attempt-label");
-    const verifyCmdInput = document.getElementById("verify-cmd-input");
     const btnVerifyMerge = document.getElementById("btn-verify-merge");
     const btnReadOnly = document.getElementById("btn-readonly");
     const btnTakeOver = document.getElementById("btn-takeover");
@@ -469,9 +471,15 @@
       if (out) await refreshViews();
     }
 
+    function resolveWorkspaceId(attemptId) {
+      if (attemptId == null || !latestViews || !latestViews.attempt_workspaces) return null;
+      const ws = latestViews.attempt_workspaces[String(attemptId)];
+      return ws != null ? ws : null;
+    }
+
     function selectAttempt(attemptId) {
       selectedAttemptId = attemptId;
-      selectedWorkspaceId = attemptId;
+      selectedWorkspaceId = resolveWorkspaceId(attemptId);
       updateInspectorButtons();
       if (latestViews) {
         renderInspector(latestViews, attemptId);
@@ -481,10 +489,9 @@
 
     btnVerifyMerge.onclick = async () => {
       if (selectedAttemptId == null) return;
-      const cmd = verifyCmdInput.value.trim();
       const out = await postJson(
         "/api/v1/arbiter/attempts/" + encodeURIComponent(String(selectedAttemptId)) + "/verify-merge",
-        cmd ? { verify_cmd: cmd } : {}
+        {}
       );
       if (out) {
         statusEl.textContent = "Verify & Merge: " + String(out.outcome || "ok");
@@ -520,7 +527,14 @@
       const driver = document.getElementById("task-driver").value;
       const bestOfN = Number(document.getElementById("task-best-of-n").value) || 1;
       const sandboxTier = document.getElementById("task-sandbox").value;
-      const verifyCmd = document.getElementById("task-verify").value.trim();
+      const verifyProgram = document.getElementById("task-verify-program").value.trim();
+      const verifyArgsRaw = document.getElementById("task-verify-args").value.trim();
+      const verifyRecipe = verifyProgram
+        ? {
+            program: verifyProgram,
+            args: verifyArgsRaw ? verifyArgsRaw.split(/\s+/).filter(Boolean) : []
+          }
+        : null;
       if (!title) {
         statusEl.textContent = "Task title is required";
         return;
@@ -531,16 +545,15 @@
         driver,
         best_of_n: bestOfN,
         sandbox_tier: sandboxTier,
-        verify_cmd: verifyCmd || null
+        verify_recipe: verifyRecipe
       });
       if (out) {
         taskModal.classList.remove("open");
-        if (verifyCmd) verifyCmdInput.value = verifyCmd;
         document.getElementById("task-title").value = "";
         document.getElementById("task-prompt").value = "";
         if (Array.isArray(out.attempt_ids) && out.attempt_ids.length > 0) {
           selectedAttemptId = out.attempt_ids[0];
-          selectedWorkspaceId = out.attempt_ids[0];
+          selectedWorkspaceId = resolveWorkspaceId(selectedAttemptId);
         }
         updateInspectorButtons();
         await refreshViews();
@@ -698,10 +711,9 @@
             vm.onclick = async (e) => {
               e.stopPropagation();
               selectAttempt(a.attempt_id);
-              const cmd = verifyCmdInput.value.trim();
               const out = await postJson(
                 "/api/v1/arbiter/attempts/" + encodeURIComponent(String(a.attempt_id)) + "/verify-merge",
-                cmd ? { verify_cmd: cmd } : {}
+                {}
               );
               if (out) await refreshViews();
             };
@@ -874,6 +886,8 @@
 
       renderActiveTab(views);
       if (selectedAttemptId != null) {
+        selectedWorkspaceId = resolveWorkspaceId(selectedAttemptId);
+        updateInspectorButtons();
         renderInspector(views, selectedAttemptId);
       }
     }

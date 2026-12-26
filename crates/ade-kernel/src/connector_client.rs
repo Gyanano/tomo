@@ -1,6 +1,8 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+const MAX_RPC_FRAME_BYTES: usize = 1024 * 1024;
 
 use ade_proto::{
     ConnectorCapabilities, ExternalTicketSnapshot, JsonRpcRequest, JsonRpcResponse,
@@ -101,14 +103,22 @@ impl JsonRpcTicketClient {
             .flush()
             .map_err(|e| KernelError::Connector(format!("flush stdin failed: {e}")))?;
 
-        let mut resp_line = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut resp_line)
+        let mut resp_bytes = Vec::new();
+        let mut limited = (&mut self.stdout).take((MAX_RPC_FRAME_BYTES + 1) as u64);
+        let n = limited
+            .read_until(b'\n', &mut resp_bytes)
             .map_err(|e| KernelError::Connector(format!("read stdout failed: {e}")))?;
         if n == 0 {
-            return Err(KernelError::Connector("connector closed stdout unexpectedly".to_string()));
+            return Err(KernelError::Connector(
+                "connector closed stdout unexpectedly".to_string(),
+            ));
         }
+        if resp_bytes.len() > MAX_RPC_FRAME_BYTES {
+            return Err(KernelError::Connector(
+                "connector response frame exceeded 1 MiB limit".to_string(),
+            ));
+        }
+        let resp_line = String::from_utf8_lossy(&resp_bytes);
         let resp: JsonRpcResponse = serde_json::from_str(resp_line.trim())?;
         if resp.id != id {
             return Err(KernelError::Connector(format!(
@@ -117,9 +127,10 @@ impl JsonRpcTicketClient {
             )));
         }
         if let Some(err) = resp.error {
+            let safe_msg: String = err.message.chars().take(240).collect();
             return Err(KernelError::Connector(format!(
-                "JSON-RPC error {}: {}",
-                err.code, err.message
+                "JSON-RPC error {}: {safe_msg}",
+                err.code
             )));
         }
         resp.result

@@ -357,3 +357,161 @@ async fn baseline_rerun_on_failure_classifies_preexisting_failure_as_flaky() {
     assert_eq!(out, VerifyOutcome::Flaky);
     assert_eq!(kernel.attempts[&a].state, AttemptState::WaitingHuman);
 }
+
+#[tokio::test]
+async fn round2_regression_protected_approval_binding_restart_recovery_and_git_config_guard() {
+    use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
+    use ade_proto::{ActionClass, ActionManifest, AttemptEpoch};
+    use ade_workspace::WorkspaceLayout;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    // 1. Overlapping state_dir inside target repo MUST be rejected (F-05)
+    assert!(WorkspaceLayout::resolve(&repo, None, Some(&repo.join(".tomo-inside")), None).is_err());
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let mut kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
+    let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    let recipe = VerificationRecipe::new(
+        "/bin/sh",
+        vec!["-c".into(), "test -f base.txt".into()],
+        Duration::from_secs(5),
+        None,
+    );
+    let human = AuthenticatedHumanDecision::from_verified_channel(
+        "alice".into(),
+        AuthMethod::IpcSessionSecret,
+    )
+    .unwrap();
+
+    // 2. Unapproved protected path (.mcp.json) MUST block verify_and_merge (F-02)
+    let w1 = kernel
+        .create_work_item("W-prot", TargetRef("refs/heads/main".into()), TrustLevel::HumanAuthored, vec![], 3, 10)
+        .unwrap();
+    let a1 = kernel.spawn_attempt(w1, None, CapSet::DEFAULT_LOCAL_SAFE, 11).unwrap();
+    let (_ws1, p1) = kernel.start_attempt(a1, 12).unwrap();
+    commit_in(&p1, ".mcp.json", "{\"servers\":{}}\n", "touch mcp");
+    assert_eq!(
+        kernel.verify_and_merge(a1, &recipe, sandbox.as_ref(), 13).await.unwrap(),
+        VerifyOutcome::Invalidated
+    );
+    assert_eq!(kernel.attempts[&a1].state, AttemptState::WaitingHuman);
+
+    // 3. Post-approval modification invalidates bound ApprovedProtectedProof (F-02)
+    let a2 = kernel.spawn_attempt(w1, None, CapSet::DEFAULT_LOCAL_SAFE, 20).unwrap();
+    let (ws2, p2) = kernel.start_attempt(a2, 21).unwrap();
+    commit_in(&p2, ".github/workflows/ci.yml", "name: v1\n", "ci v1");
+    let req2 = kernel.next_request_id();
+    let m2 = ActionManifest {
+        request_id: req2,
+        attempt_id: a2,
+        attempt_epoch: AttemptEpoch(1),
+        lease_generation: 2,
+        action_class: ActionClass::ProtectedPathWrite,
+        exe_path: "git".into(),
+        exe_digest: [0; 32],
+        argv: vec!["commit".into()],
+        cwd_rel: ".".into(),
+        env_hash: [0; 32],
+        tree_oid: "t".into(),
+        target_resource: "refs/heads/main".into(),
+        expected_old: None,
+        policy_revision: 1,
+        affected_paths: vec![".github/workflows/ci.yml".into()],
+    };
+    assert!(kernel.request_action(a2, m2, sandbox.tier(), 22).unwrap().is_none());
+    let _ = kernel.approve_one_shot(&human, a2, req2, 100_000, 23).unwrap();
+    // Modify the protected file AFTER approval -> old proof MUST be invalidated!
+    commit_in(&p2, ".github/workflows/ci.yml", "name: v2-evil\n", "ci v2 after approval");
+    assert_eq!(
+        kernel.verify_and_merge(a2, &recipe, sandbox.as_ref(), 24).await.unwrap(),
+        VerifyOutcome::Invalidated
+    );
+
+    // 4. Bot-planted filter in workspace .git/config MUST be rejected by commit_working_tree_if_dirty (F-08)
+    let cfg_path = p2.join(".git").join("config");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str("\n[filter \"evil\"]\n\tclean = /bin/sh -c 'echo pwn'\n");
+    fs::write(&cfg_path, cfg).unwrap();
+    fs::write(p2.join("dirty.txt"), "x\n").unwrap();
+    assert!(
+        kernel.commit_working_tree_if_dirty(&p2, "should reject").is_err(),
+        "commit_working_tree_if_dirty MUST reject untrusted local .git/config filters"
+    );
+
+    // 5. Clean merge + Safe GC + Restart Kernel::new_with_layout preserves backup refs & WAL seq (F-06)
+    let w2 = kernel
+        .create_work_item("W-restart", TargetRef("refs/heads/main".into()), TrustLevel::HumanAuthored, vec![], 2, 30)
+        .unwrap();
+    let a3 = kernel.spawn_attempt(w2, None, CapSet::DEFAULT_LOCAL_SAFE, 31).unwrap();
+    let (ws3, p3) = kernel.start_attempt(a3, 32).unwrap();
+    commit_in(&p3, "clean.txt", "ok\n", "clean");
+    assert_eq!(
+        kernel.verify_and_merge(a3, &recipe, sandbox.as_ref(), 33).await.unwrap(),
+        VerifyOutcome::Passed
+    );
+    let backup_ref = kernel.safe_gc_workspace(ws3, true, 34).unwrap();
+    let seq_before_restart = kernel.next_seq_id();
+    drop(kernel);
+    let _ = ws2;
+
+    let mut restarted =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
+    assert_eq!(restarted.next_seq_id(), seq_before_restart);
+    // Backup ref MUST still exist in private-integration after restart!
+    let backup_check = Command::new("git")
+        .current_dir(restarted.private_integration.path())
+        .args(["rev-parse", "--verify", &backup_ref])
+        .output()
+        .unwrap();
+    assert!(backup_check.status.success(), "Safe-GC backup ref lost across restart!");
+    // Appending new WorkItem after restart MUST succeed with zero SQLite PK collision!
+    let w_after = restarted
+        .create_work_item("W-after-restart", TargetRef("refs/heads/main".into()), TrustLevel::HumanAuthored, vec![], 2, 40)
+        .unwrap();
+    assert!(w_after.0 > w2.0);
+}
+
+#[tokio::test]
+async fn baseline_rerun_does_not_mask_distinct_candidate_regression_as_flaky() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let mut kernel = Kernel::new(
+        RepoId(1),
+        repo.clone(),
+        &tmp.path().join("state"),
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    // Baseline fails with test_a FAILED; candidate adds reg.txt causing test_b FAILED too -> MUST stay Failed!
+    let recipe = VerificationRecipe::new(
+        "/bin/sh",
+        vec![
+            "-c".into(),
+            "echo 'test test_a ... FAILED'; if [ -f reg.txt ]; then echo 'test test_b ... FAILED'; fi; exit 1".into(),
+        ],
+        Duration::from_secs(5),
+        None,
+    )
+    .with_baseline_rerun(true);
+
+    let w = kernel
+        .create_work_item("W-reg", TargetRef("refs/heads/main".into()), TrustLevel::HumanAuthored, vec![], 2, 10)
+        .unwrap();
+    let a = kernel.spawn_attempt(w, None, CapSet::DEFAULT_LOCAL_SAFE, 20).unwrap();
+    let (_ws, p) = kernel.start_attempt(a, 30).unwrap();
+    commit_in(&p, "reg.txt", "broken\n", "introduce regression");
+
+    let out = kernel.verify_and_merge(a, &recipe, sandbox.as_ref(), 40).await.unwrap();
+    assert_eq!(out, VerifyOutcome::Failed, "distinct candidate regression MUST NOT be masked as Flaky");
+}

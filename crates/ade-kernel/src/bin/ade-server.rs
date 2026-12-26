@@ -1,17 +1,11 @@
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use ade_harness::detect_installed_clis;
 use ade_kernel::server::{build_router, generate_session_token, spawn_projector_pump, AppState};
 use ade_kernel::Kernel;
-use ade_projector::{
-    ArbiterInboxProjector, DagTopologyProjector, DiffArtifactProjector, KanbanBoardProjector,
-    TimelineSwimlaneProjector,
-};
 use ade_proto::RepoId;
 use ade_workspace::{CloneStrategy, WorkspaceLayout};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, RwLock};
 
 #[tokio::main]
 async fn main() {
@@ -65,18 +59,13 @@ async fn main() {
     let port = listener.local_addr().unwrap().port();
     let token = generate_session_token();
 
-    let state = AppState {
-        kernel: Arc::new(Mutex::new(kernel)),
-        inbox: Arc::new(RwLock::new(ArbiterInboxProjector::new())),
-        diffs: Arc::new(RwLock::new(DiffArtifactProjector::new())),
-        kanban: Arc::new(RwLock::new(KanbanBoardProjector::new())),
-        dag: Arc::new(RwLock::new(DagTopologyProjector::new())),
-        timeline: Arc::new(RwLock::new(TimelineSwimlaneProjector::new())),
-        session_token: Arc::new(token.clone()),
-        bound_port: port,
+    let state = AppState::new(
+        kernel,
+        token.clone(),
+        port,
         editor_bin,
-        human_principal: "local-human".to_string(),
-    };
+        "local-human".to_string(),
+    );
 
     let _pump = spawn_projector_pump(state.clone());
 

@@ -103,7 +103,7 @@ fn spawn_mock_github_server(expected_token: String) -> (u16, Arc<Mutex<MockGitHu
                     })
                     .to_string(),
                 )
-            } else if method == "GET" && path == "/repos/acme/tomo/issues/42/comments" {
+            } else if method == "GET" && path.starts_with("/repos/acme/tomo/issues/42/comments") {
                 (
                     "HTTP/1.1 200 OK",
                     serde_json::to_string(&st.comments).unwrap(),
@@ -118,6 +118,12 @@ fn spawn_mock_github_server(expected_token: String) -> (u16, Arc<Mutex<MockGitHu
                 st.comments.push(comment_obj.clone());
                 st.issue_revision += 1;
                 ("HTTP/1.1 201 Created", comment_obj.to_string())
+            } else if method == "PATCH" && path == "/repos/acme/tomo/issues/42" {
+                // Simulate PATCH failure to test partial-effect Unknown handling (F-09)
+                (
+                    "HTTP/1.1 500 Internal Server Error",
+                    json!({ "message": "state patch failed" }).to_string(),
+                )
             } else {
                 (
                     "HTTP/1.1 404 Not Found",
@@ -253,4 +259,36 @@ fn github_connector_enforces_stdin_only_auth_and_idempotent_writeback() {
     };
     let out4 = client.writeback(&stale_op).unwrap();
     assert_eq!(out4, WritebackOutcome::Conflict { actual_revision: 2 });
+
+    // 9. Composite writeback where comment POST succeeds but state PATCH fails MUST return Unknown (NEVER Applied — F-09)
+    let composite_payload = r#"{"comment":"Closing issue","state":"closed"}"#.to_string();
+    let composite_op = LogicalOperation {
+        provider: "github".into(),
+        account_scope: "acme".into(),
+        external_id: "42".into(),
+        operation_id: "op-gh-42-close".into(),
+        operation_kind: "close".into(),
+        payload_digest: LogicalOperation::compute_payload_digest("close", &composite_payload),
+        payload_json: composite_payload,
+        expected_remote_revision: 2,
+    };
+    let out5 = client.writeback(&composite_op).unwrap();
+    assert_eq!(
+        out5,
+        WritebackOutcome::Unknown,
+        "partial composite writeback (PATCH failure) MUST return Unknown"
+    );
+
+    // 10. Non-HTTPS non-loopback api_base_url MUST be rejected during initialize (F-10)
+    let bad_init = JsonRpcTicketClient::spawn_and_initialize_with_params(
+        Path::new(connector_bin),
+        &["--ledger", ledger_path.to_str().unwrap()],
+        json!({
+            "protocol_version": "2.0",
+            "auth_token": secret,
+            "repo": "acme/tomo",
+            "api_base_url": "http://evil.example.com",
+        }),
+    );
+    assert!(bad_init.is_err(), "cleartext non-loopback api_base_url MUST be rejected");
 }

@@ -130,9 +130,67 @@ pub fn reject_if_submodules_present(repo_dir: &Path) -> Result<(), WorkspaceErro
     Ok(())
 }
 
+/// Inspects a workspace's local `.git/config` without executing hooks/filters and rejects
+/// any Bot-planted executable config keys (`filter.*`, `diff.*`, `merge.*`, `credential.*`,
+/// `alias.*`, `include*`, `core.fsmonitor`, `core.hooksPath`, `core.sshCommand`, `core.pager`,
+/// `core.editor`, `core.askPass`). Neutralizes F-08 host-Git local config escape.
+pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), WorkspaceError> {
+    let cfg_path = repo_dir.join(".git").join("config");
+    if !cfg_path.is_file() {
+        return Ok(());
+    }
+    let out = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["config", "--file"])
+        .arg(&cfg_path)
+        .arg("--list")
+        .output()?;
+    if !out.status.success() {
+        return Err(WorkspaceError::GitFailed {
+            cmd: "git config --file .git/config --list".to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    const FORBIDDEN_PREFIXES: &[&str] = &[
+        "filter.",
+        "diff.",
+        "merge.",
+        "credential.",
+        "alias.",
+        "include.",
+        "includeif.",
+        "uploadpack.",
+        "receivepack.",
+        "protocol.",
+        "core.fsmonitor",
+        "core.hookspath",
+        "core.sshcommand",
+        "core.pager",
+        "core.editor",
+        "core.askpass",
+        "core.attributesfile",
+    ];
+    let listing = String::from_utf8_lossy(&out.stdout);
+    for line in listing.lines() {
+        let key = line.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
+        if FORBIDDEN_PREFIXES.iter().any(|p| key.starts_with(p)) {
+            return Err(WorkspaceError::GitFailed {
+                cmd: "verify_no_untrusted_local_git_config".to_string(),
+                stderr: format!("rejected untrusted local git config key `{key}` in workspace"),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Computes an authoritative snapshot `tree_oid` including untracked files
 /// using a temporary `GIT_INDEX_FILE` so `.git/index` is never mutated.
 pub fn compute_working_tree_oid(repo_dir: &Path) -> Result<String, WorkspaceError> {
+    verify_no_untrusted_local_git_config(repo_dir)?;
     let tmp = tempfile::TempDir::new()?;
     let idx_path = tmp.path().join("ade-temp-index");
 

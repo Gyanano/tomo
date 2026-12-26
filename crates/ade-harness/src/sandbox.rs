@@ -372,3 +372,13 @@ pub fn auto_select_sandbox(preferred: SandboxTier) -> Box<dyn SandboxProvider> {
     }
     Box::new(LocalTrustedSandbox)
 }
+
+/// Strictly selects a sandbox meeting at least `required` tier; returns
+/// `HarnessError::SandboxUnavailable(required)` instead of silently downgrading to Tier 0.
+pub fn select_sandbox_strict(required: SandboxTier) -> Result<Box<dyn SandboxProvider>, HarnessError> {
+    let selected = auto_select_sandbox(required);
+    if selected.tier() < required {
+        return Err(HarnessError::SandboxUnavailable(required));
+    }
+    Ok(selected)
+}

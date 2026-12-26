@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use ade_harness::SandboxProvider;
 use ade_policy::{
     arbiter::{self, AuthenticatedHumanDecision},
-    evaluate_action, CapSet, CapabilityTree, PolicyAmendmentProof, PolicyEvalContext, ScopedGrant,
-    AuthorizationDecision,
+    evaluate_action, AuthorizationDecision, CapSet, CapabilityTree, PolicyAmendmentProof,
+    PolicyEvalContext, ScopedGrant,
 };
 use ade_proto::{
     ActionClass, ActionManifest, ArtifactRef, AttentionRequired, AttemptEpoch, AttemptId,
@@ -14,8 +14,10 @@ use ade_proto::{
     VerifyOutcome, WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
 };
 use ade_workspace::{
-    detect_default_target_ref, git_stdout, run_safe_git, CloneStrategy, ExclusiveWorktreeLease,
-    PrivateIntegrationRepo, WorkspaceError, WorkspaceLayout, WorkspaceManager,
+    compute_working_tree_oid, detect_default_target_ref,
+    git_safe::verify_no_untrusted_local_git_config, git_stdout, run_safe_git, CloneStrategy,
+    ExclusiveWorktreeLease, PrivateIntegrationRepo, WorkspaceError, WorkspaceLayout,
+    WorkspaceManager,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
@@ -24,9 +26,10 @@ use crate::credentials::{AttemptMachine, QueuedState};
 use crate::error::KernelError;
 use crate::merge_queue::MergeQueue;
 use crate::verify::{
-    inspect_anti_tampering, run_sandboxed_verification, HeavyPermitLedger, VerificationRecipe,
+    execute_sandboxed_verification_without_permit, inspect_anti_tampering, HeavyPermitLedger,
+    VerificationExecutionResult, VerificationRecipe,
 };
-use crate::wal::{EffectRecord, WalStore};
+use crate::wal::{patch_contains_secret_indicator, EffectRecord, WalStore};
 
 /// 3-tier long-session suspension & resume strategy (`docs/ade-spec.md` v2.0 §3 Domain 3).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +37,48 @@ pub enum ResumeStrategy {
     NativeSessionResume(SessionRef),
     ColdStartWithSpecAndDiff { summary: String },
     EscalateToHuman,
+}
+
+/// Exact bound protected-path approval artifact (neutralizes F-02 path-allowlist drift).
+/// Valid ONLY for the exact `(tree_oid, base_oid, policy_revision, lease_generation)` approved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovedProtectedProof {
+    pub tree_oid: String,
+    pub base_oid: Option<String>,
+    pub policy_revision: u64,
+    pub lease_generation: u64,
+    pub paths: BTreeSet<String>,
+}
+
+/// Frozen verification snapshot executed outside the global `Kernel` mutex (F-18).
+pub struct PreparedVerification {
+    pub attempt_id: AttemptId,
+    pub work_item_id: WorkItemId,
+    pub target_ref: TargetRef,
+    pub epoch: AttemptEpoch,
+    pub base_oid: String,
+    pub head_oid: String,
+    pub tree_oid: String,
+    pub changed_paths: Vec<String>,
+    pub protected_hits: Vec<String>,
+    pub pre_tamper_reasons: Vec<String>,
+    pub permit_id: u64,
+    pub verification_id: String,
+    pub policy_revision: u64,
+    pub private_integration_path: PathBuf,
+    pub repo_id: RepoId,
+    pub recipe: VerificationRecipe,
+    pub rev_ver: u64,
+}
+
+pub enum PrepareVerifyResult {
+    Ready(Box<PreparedVerification>),
+    Blocked(VerifyOutcome),
+}
+
+pub enum FinalizeVerifyStep {
+    Completed(VerifyOutcome),
+    NeedsReverify(Box<PreparedVerification>),
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +94,7 @@ pub struct WorkItemRecord {
     pub dependencies: Vec<WorkItemId>,
     pub spawn_budget_remaining: u32,
     pub winner_attempt_id: Option<AttemptId>,
+    pub verify_recipe: Option<VerificationRecipe>,
 }
 
 #[derive(Clone, Debug)]
@@ -61,9 +107,11 @@ pub struct AttemptRecord {
     pub state_revision: u64,
     pub spec_revision: u64,
     pub workspace_id: Option<WorkspaceId>,
+    pub initial_base_oid: Option<String>,
     pub base_oid: Option<String>,
     pub candidate_oid: Option<String>,
     pub candidate_tree_oid: Option<String>,
+    pub last_diff_summary: Option<String>,
     pub pending_manifest: Option<ActionManifest>,
     pub max_turns: u32,
     pub turns_used: u32,
@@ -78,7 +126,7 @@ pub struct AttemptRecord {
     pub active_wall_timeout_ms: u64,
     pub cooldown_deadline_ms: u64,
     pub session_ref: Option<SessionRef>,
-    pub approved_protected_paths: BTreeSet<String>,
+    pub approved_protected_proof: Option<ApprovedProtectedProof>,
 }
 
 /// Core ADE v2.0 microkernel orchestrating WorkItems, Attempts, Policy, Workspaces,
@@ -114,6 +162,18 @@ pub struct Kernel {
     event_log: Vec<EventEnvelope>,
 }
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn sanitize_diff_for_event(diff_text: &str) -> String {
+    if patch_contains_secret_indicator(diff_text) {
+        "[QUARANTINED: secret indicator detected in diff — inspect locally]".to_string()
+    } else {
+        diff_text.chars().take(4000).collect()
+    }
+}
+
 impl Kernel {
     pub fn new(
         repo_id: RepoId,
@@ -141,22 +201,29 @@ impl Kernel {
     }
 
     /// Initializes the kernel using an externalized `WorkspaceLayout` (e.g. `~/.tomo/...`),
-    /// ensuring zero TOMO/ADE runtime files are created inside the target repository.
+    /// preserving existing private backups and replaying WAL state across restarts (F-05, F-06).
     pub fn new_with_layout(
         repo_id: RepoId,
         layout: &WorkspaceLayout,
         strategy: CloneStrategy,
         max_heavy_permits: usize,
     ) -> Result<Self, KernelError> {
+        let canon_repo = std::fs::canonicalize(&layout.canonical_repo)?;
+        if paths_overlap(&layout.state_dir, &canon_repo)
+            || paths_overlap(&layout.workspaces_dir, &canon_repo)
+            || paths_overlap(&layout.state_dir, &layout.workspaces_dir)
+        {
+            return Err(KernelError::InvalidState(
+                "externalized state_dir/workspaces_dir must not overlap target repo or each other"
+                    .to_string(),
+            ));
+        }
         std::fs::create_dir_all(&layout.state_dir)?;
         std::fs::create_dir_all(&layout.workspaces_dir)?;
-        if layout.private_integration_dir.exists() {
-            let _ = std::fs::remove_dir_all(&layout.private_integration_dir);
-        }
-        let default_target_ref = detect_default_target_ref(&layout.canonical_repo)?;
+        let default_target_ref = detect_default_target_ref(&canon_repo)?;
         Self::init_internal(
             repo_id,
-            layout.canonical_repo.clone(),
+            canon_repo,
             layout.state_dir.clone(),
             layout.workspaces_dir.clone(),
             layout.private_integration_dir.clone(),
@@ -179,12 +246,112 @@ impl Kernel {
         strategy: CloneStrategy,
         max_heavy_permits: usize,
     ) -> Result<Self, KernelError> {
-        let private_integration = PrivateIntegrationRepo::init_from(&authoritative_repo, &priv_dir)?;
-        let workspaces = WorkspaceManager::new(&workspaces_dir, strategy)?;
+        // Preserve existing private-integration repo & Safe-GC backups across restarts (F-06).
+        let private_integration =
+            PrivateIntegrationRepo::open_or_init(&authoritative_repo, &priv_dir)?;
         let wal = WalStore::open(&wal_path)?;
+
+        // Replay existing WAL events first so ID watermarks & workspace counters never collide on restart.
+        let raw_rows = wal.load_raw_events()?;
+        let mut replayed_events = Vec::with_capacity(raw_rows.len());
+        let mut max_seq = 0u64;
+        let mut max_work = 0u64;
+        let mut max_attempt = 0u64;
+        let mut max_req = 0u64;
+        let mut max_tok = 0u64;
+        let mut max_grant = 0u64;
+        let mut max_effect = 0u64;
+        let mut max_verify = 0u64;
+        let mut max_ws_id = 0u64;
+        let mut max_ws_gen = 0u64;
+
+        for (seq_id, schema_ver, json_str) in raw_rows {
+            if schema_ver > EventEnvelope::CURRENT_SCHEMA_VERSION {
+                return Err(KernelError::RecoveryBlocked(format!(
+                    "unsupported WAL schema_version {schema_ver} at seq {seq_id}"
+                )));
+            }
+            let env: EventEnvelope = serde_json::from_str(&json_str)?;
+            max_seq = max_seq.max(env.seq_id).max(env.event_id);
+            if let Some(w) = env.work_item_id {
+                max_work = max_work.max(w.0);
+            }
+            if let Some(a) = env.attempt_id {
+                max_attempt = max_attempt.max(a.0);
+            }
+            match &env.payload {
+                KernelDomainEvent::WorkspaceTransitioned {
+                    workspace_id,
+                    generation,
+                    ..
+                } => {
+                    max_ws_id = max_ws_id.max(workspace_id.0);
+                    max_ws_gen = max_ws_gen.max(*generation);
+                }
+                KernelDomainEvent::ApprovalRequested { request_id, .. } => {
+                    max_req = max_req.max(request_id.0);
+                }
+                KernelDomainEvent::TokenIssued {
+                    token_id,
+                    request_id,
+                    ..
+                } => {
+                    max_tok = max_tok.max(token_id.0);
+                    max_req = max_req.max(request_id.0);
+                }
+                KernelDomainEvent::TokenConsumedAndEffectIntent {
+                    token_id,
+                    request_id,
+                    effect_id,
+                    ..
+                } => {
+                    max_tok = max_tok.max(token_id.0);
+                    max_req = max_req.max(request_id.0);
+                    max_effect = max_effect.max(effect_id.0);
+                }
+                KernelDomainEvent::ScopedGrantIssued { grant_id, .. } => {
+                    max_grant = max_grant.max(grant_id.0);
+                }
+                KernelDomainEvent::ScopedGrantUsedAndEffectIntent {
+                    grant_id,
+                    effect_id,
+                    ..
+                } => {
+                    max_grant = max_grant.max(grant_id.0);
+                    max_effect = max_effect.max(effect_id.0);
+                }
+                KernelDomainEvent::EffectPhaseChanged { effect_id, .. } => {
+                    max_effect = max_effect.max(effect_id.0);
+                }
+                KernelDomainEvent::VerificationCompleted {
+                    verification_id, ..
+                } => {
+                    if let Some(n) = verification_id
+                        .strip_prefix("ver-")
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        max_verify = max_verify.max(n);
+                    }
+                }
+                _ => {}
+            }
+            replayed_events.push(env);
+        }
+
+        let grants = wal.load_scoped_grants()?;
+        for g in &grants {
+            max_grant = max_grant.max(g.grant_id.0);
+        }
+
+        let workspaces = WorkspaceManager::new_with_watermarks(
+            &workspaces_dir,
+            strategy,
+            max_ws_id.saturating_add(1),
+            max_ws_gen.saturating_add(1),
+        )?;
         let (events_tx, _) = broadcast::channel(1024);
 
-        Ok(Self {
+        let mut kernel = Self {
             repo_id,
             authoritative_repo,
             state_dir,
@@ -194,7 +361,7 @@ impl Kernel {
             workspaces,
             wal,
             cap_tree: CapabilityTree::new(CapSet::DEFAULT_LOCAL_SAFE),
-            grants: Vec::new(),
+            grants,
             merge_queue: MergeQueue::new(),
             permits: HeavyPermitLedger::new(max_heavy_permits, 1),
             policy_revision: 1,
@@ -203,17 +370,170 @@ impl Kernel {
             work_items: BTreeMap::new(),
             attempts: BTreeMap::new(),
             active_leases: BTreeMap::new(),
-            next_seq: 1,
-            next_work_id: 1,
-            next_attempt_id: 1,
-            next_req_id: 1,
-            next_token_id: 1,
-            next_grant_id: 1,
-            next_effect_id: 1,
-            next_verify_id: 1,
+            next_seq: max_seq.saturating_add(1),
+            next_work_id: max_work.saturating_add(1),
+            next_attempt_id: max_attempt.saturating_add(1),
+            next_req_id: max_req.saturating_add(1),
+            next_token_id: max_tok.saturating_add(1),
+            next_grant_id: max_grant.saturating_add(1),
+            next_effect_id: max_effect.saturating_add(1),
+            next_verify_id: max_verify.saturating_add(1),
             events_tx,
             event_log: Vec::new(),
-        })
+        };
+
+        kernel.hydrate_from_replayed_events(replayed_events);
+        Ok(kernel)
+    }
+
+    fn hydrate_from_replayed_events(&mut self, events: Vec<EventEnvelope>) {
+        for ev in events {
+            match &ev.payload {
+                KernelDomainEvent::WorkItemCreated {
+                    title,
+                    spec_revision,
+                    payload_hash,
+                    trust,
+                    dependencies,
+                } => {
+                    if let Some(wid) = ev.work_item_id {
+                        self.work_items.insert(
+                            wid,
+                            WorkItemRecord {
+                                id: wid,
+                                repo_id: ev.repo_id,
+                                target_ref: ev
+                                    .target_ref
+                                    .clone()
+                                    .unwrap_or_else(|| self.default_target_ref.clone()),
+                                title: title.clone(),
+                                state: WorkState::Blocked,
+                                spec_revision: *spec_revision,
+                                payload_hash: *payload_hash,
+                                trust: *trust,
+                                dependencies: dependencies.clone(),
+                                spawn_budget_remaining: 0,
+                                winner_attempt_id: None,
+                                verify_recipe: None,
+                            },
+                        );
+                    }
+                }
+                KernelDomainEvent::WorkStateChanged {
+                    to,
+                    winner_attempt_id,
+                    ..
+                } => {
+                    if let Some(wid) = ev.work_item_id {
+                        if let Some(w) = self.work_items.get_mut(&wid) {
+                            w.state = *to;
+                            if winner_attempt_id.is_some() {
+                                w.winner_attempt_id = *winner_attempt_id;
+                            }
+                        }
+                    }
+                }
+                KernelDomainEvent::AttemptCreated {
+                    parent_attempt_id,
+                    spec_revision,
+                    epoch,
+                } => {
+                    if let (Some(wid), Some(aid)) = (ev.work_item_id, ev.attempt_id) {
+                        let depth = parent_attempt_id
+                            .and_then(|p| self.attempts.get(&p).map(|r| r.depth + 1))
+                            .unwrap_or(0);
+                        match parent_attempt_id {
+                            Some(pid) => {
+                                let _ = self.cap_tree.insert_child(
+                                    aid,
+                                    *pid,
+                                    CapSet::DEFAULT_LOCAL_SAFE,
+                                    CapSet::TOP,
+                                );
+                            }
+                            None => self.cap_tree.insert_root(aid, CapSet::DEFAULT_LOCAL_SAFE),
+                        }
+                        self.attempts.insert(
+                            aid,
+                            AttemptRecord {
+                                id: aid,
+                                work_item_id: wid,
+                                parent_attempt_id: *parent_attempt_id,
+                                epoch: *epoch,
+                                state: AttemptState::Queued,
+                                state_revision: ev.state_revision_to,
+                                spec_revision: *spec_revision,
+                                workspace_id: None,
+                                initial_base_oid: None,
+                                base_oid: None,
+                                candidate_oid: None,
+                                candidate_tree_oid: None,
+                                last_diff_summary: None,
+                                pending_manifest: None,
+                                max_turns: 20,
+                                turns_used: 0,
+                                max_cooldown_retries: 3,
+                                cooldown_retries_used: 0,
+                                reverify_budget: 2,
+                                command_seq: 0,
+                                queued_steers: Vec::new(),
+                                depth,
+                                max_depth: 3,
+                                active_wall_ms: 0,
+                                active_wall_timeout_ms: 3_600_000,
+                                cooldown_deadline_ms: ev.timestamp_ms.saturating_add(3_600_000),
+                                session_ref: None,
+                                approved_protected_proof: None,
+                            },
+                        );
+                    }
+                }
+                KernelDomainEvent::AttemptStateChanged { to, .. } => {
+                    if let Some(aid) = ev.attempt_id {
+                        if let Some(a) = self.attempts.get_mut(&aid) {
+                            a.state = *to;
+                            a.state_revision = a.state_revision.max(ev.state_revision_to);
+                        }
+                    }
+                }
+                KernelDomainEvent::WorkspaceTransitioned {
+                    workspace_id,
+                    base_oid,
+                    ..
+                } => {
+                    if let Some(aid) = ev.attempt_id {
+                        if let Some(a) = self.attempts.get_mut(&aid) {
+                            a.workspace_id = Some(*workspace_id);
+                            if let Some(b) = base_oid {
+                                if a.initial_base_oid.is_none() {
+                                    a.initial_base_oid = Some(b.clone());
+                                }
+                                a.base_oid = Some(b.clone());
+                            }
+                        }
+                    }
+                }
+                KernelDomainEvent::DiffUpdated {
+                    base_oid,
+                    candidate_oid,
+                    diff_summary,
+                    ..
+                } => {
+                    if let Some(aid) = ev.attempt_id {
+                        if let Some(a) = self.attempts.get_mut(&aid) {
+                            a.base_oid = Some(base_oid.clone());
+                            a.candidate_oid = Some(candidate_oid.clone());
+                            a.last_diff_summary = Some(diff_summary.clone());
+                        }
+                    }
+                }
+                KernelDomainEvent::PolicyAmended { new_revision, .. } => {
+                    self.policy_revision = self.policy_revision.max(*new_revision);
+                }
+                _ => {}
+            }
+            self.event_log.push(ev);
+        }
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -238,6 +558,19 @@ impl Kernel {
 
     pub fn next_seq_id(&self) -> u64 {
         self.next_seq
+    }
+
+    pub fn set_work_item_recipe(
+        &mut self,
+        work_item_id: WorkItemId,
+        recipe: VerificationRecipe,
+    ) -> Result<(), KernelError> {
+        let w = self
+            .work_items
+            .get_mut(&work_item_id)
+            .ok_or_else(|| KernelError::NotFound(format!("work item {}", work_item_id.0)))?;
+        w.verify_recipe = Some(recipe);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -308,10 +641,12 @@ impl Kernel {
         let id = WorkItemId(self.next_work_id);
         self.next_work_id += 1;
 
-        // DAG cycle check
         for dep in &dependencies {
             if !self.work_items.contains_key(dep) {
-                return Err(KernelError::NotFound(format!("dependency work item {}", dep.0)));
+                return Err(KernelError::NotFound(format!(
+                    "dependency work item {}",
+                    dep.0
+                )));
             }
             if self.reaches(*dep, id) {
                 return Err(KernelError::DagCycle(id.0));
@@ -344,6 +679,7 @@ impl Kernel {
                 dependencies: dependencies.clone(),
                 spawn_budget_remaining: spawn_budget,
                 winner_attempt_id: None,
+                verify_recipe: None,
             },
         );
 
@@ -399,6 +735,22 @@ impl Kernel {
         false
     }
 
+    fn is_ancestor_attempt(&self, ancestor: AttemptId, descendant: AttemptId) -> bool {
+        let mut cur = self.attempts.get(&descendant).and_then(|a| a.parent_attempt_id);
+        let mut hops = 0usize;
+        while let Some(pid) = cur {
+            if pid == ancestor {
+                return true;
+            }
+            hops += 1;
+            if hops > self.attempts.len() {
+                break;
+            }
+            cur = self.attempts.get(&pid).and_then(|a| a.parent_attempt_id);
+        }
+        false
+    }
+
     /// Propagate failure/cancellation through DAG dependents (`DependencyUnsatisfiable` -> inbox).
     pub fn mark_work_failed(
         &mut self,
@@ -430,7 +782,6 @@ impl Kernel {
         );
         self.emit(ev)?;
 
-        // Notify blocked direct dependents
         let affected: Vec<WorkItemId> = self
             .work_items
             .values()
@@ -469,6 +820,49 @@ impl Kernel {
         Ok(affected)
     }
 
+    fn validate_parent_for_spawn(
+        &self,
+        work_item_id: WorkItemId,
+        parent_attempt_id: AttemptId,
+    ) -> Result<(u32, u32), KernelError> {
+        let p = self
+            .attempts
+            .get(&parent_attempt_id)
+            .ok_or_else(|| KernelError::NotFound(format!("parent attempt {}", parent_attempt_id.0)))?;
+        if p.work_item_id != work_item_id {
+            return Err(KernelError::InvalidState(format!(
+                "parent attempt {} belongs to work item {}, not {}",
+                parent_attempt_id.0, p.work_item_id.0, work_item_id.0
+            )));
+        }
+        if p.state.is_terminal() {
+            return Err(KernelError::InvalidState(format!(
+                "parent attempt {} is terminal ({:?})",
+                parent_attempt_id.0, p.state
+            )));
+        }
+        let mut cur = p.parent_attempt_id;
+        let mut hops = 0usize;
+        while let Some(anc) = cur {
+            if anc == parent_attempt_id || hops > self.attempts.len() {
+                return Err(KernelError::InvalidState(format!(
+                    "parent attempt cycle detected at {}",
+                    parent_attempt_id.0
+                )));
+            }
+            hops += 1;
+            cur = self.attempts.get(&anc).and_then(|a| a.parent_attempt_id);
+        }
+        let child_depth = p.depth + 1;
+        if child_depth > p.max_depth {
+            return Err(KernelError::InvalidState(format!(
+                "delegation depth {child_depth} exceeds max_depth {}",
+                p.max_depth
+            )));
+        }
+        Ok((child_depth, p.max_depth))
+    }
+
     pub fn spawn_attempt(
         &mut self,
         work_item_id: WorkItemId,
@@ -476,6 +870,13 @@ impl Kernel {
         local_cap: CapSet,
         now_ms: u64,
     ) -> Result<AttemptId, KernelError> {
+        // Validate parent depth, acyclicity, and work_item ownership BEFORE deducting budget (F-14).
+        let (depth, max_depth) = if let Some(pid) = parent_attempt_id {
+            self.validate_parent_for_spawn(work_item_id, pid)?
+        } else {
+            (0, 3)
+        };
+
         let (spec_rev, target_ref) = {
             let w = self
                 .work_items
@@ -505,16 +906,6 @@ impl Kernel {
             None => self.cap_tree.insert_root(id, local_cap),
         }
 
-        let (depth, max_depth) = if let Some(pid) = parent_attempt_id {
-            let p = self
-                .attempts
-                .get(&pid)
-                .ok_or_else(|| KernelError::NotFound(format!("parent attempt {}", pid.0)))?;
-            (p.depth + 1, p.max_depth)
-        } else {
-            (0, 3)
-        };
-
         self.attempts.insert(
             id,
             AttemptRecord {
@@ -526,9 +917,11 @@ impl Kernel {
                 state_revision: 0,
                 spec_revision: spec_rev,
                 workspace_id: None,
+                initial_base_oid: None,
                 base_oid: None,
                 candidate_oid: None,
                 candidate_tree_oid: None,
+                last_diff_summary: None,
                 pending_manifest: None,
                 max_turns: 20,
                 turns_used: 0,
@@ -543,7 +936,7 @@ impl Kernel {
                 active_wall_timeout_ms: 3_600_000,
                 cooldown_deadline_ms: now_ms.saturating_add(3_600_000),
                 session_ref: None,
-                approved_protected_paths: BTreeSet::new(),
+                approved_protected_proof: None,
             },
         );
 
@@ -575,7 +968,7 @@ impl Kernel {
         local_cap: CapSet,
         now_ms: u64,
     ) -> Result<AttemptId, KernelError> {
-        let (wid, parent_state, parent_rev, parent_epoch, parent_depth, parent_max_depth) = {
+        let (wid, parent_state, parent_rev, parent_epoch) = {
             let p = self
                 .attempts
                 .get(&parent_attempt_id)
@@ -589,89 +982,12 @@ impl Kernel {
                     parent_attempt_id.0, p.state
                 )));
             }
-            // Acyclic parent chain verification
-            let mut cur = p.parent_attempt_id;
-            let mut hops = 0usize;
-            while let Some(anc) = cur {
-                if anc == parent_attempt_id || hops > self.attempts.len() {
-                    return Err(KernelError::InvalidState(format!(
-                        "parent attempt cycle detected at {}",
-                        parent_attempt_id.0
-                    )));
-                }
-                hops += 1;
-                cur = self.attempts.get(&anc).and_then(|a| a.parent_attempt_id);
-            }
-            (
-                p.work_item_id,
-                p.state,
-                p.state_revision,
-                p.epoch,
-                p.depth,
-                p.max_depth,
-            )
+            (p.work_item_id, p.state, p.state_revision, p.epoch)
         };
 
-        let child_depth = parent_depth + 1;
-        if child_depth > parent_max_depth {
-            return Err(KernelError::InvalidState(format!(
-                "delegation depth {child_depth} exceeds max_depth {parent_max_depth}"
-            )));
-        }
+        let child_id = self.spawn_attempt(wid, Some(parent_attempt_id), local_cap, now_ms)?;
+        let target_ref = self.work_items.get(&wid).map(|w| w.target_ref.clone());
 
-        let (spec_rev, target_ref) = {
-            let w = self
-                .work_items
-                .get_mut(&wid)
-                .ok_or_else(|| KernelError::NotFound(format!("work item {}", wid.0)))?;
-            if w.spawn_budget_remaining == 0 {
-                return Err(KernelError::SpawnBudgetExhausted(wid.0));
-            }
-            w.spawn_budget_remaining -= 1;
-            (w.spec_revision, w.target_ref.clone())
-        };
-
-        let child_id = AttemptId(self.next_attempt_id);
-        self.next_attempt_id += 1;
-        let _machine =
-            AttemptMachine::<QueuedState>::new_queued(child_id, wid, AttemptEpoch(1));
-
-        self.cap_tree
-            .insert_child(child_id, parent_attempt_id, local_cap, CapSet::TOP)?;
-
-        self.attempts.insert(
-            child_id,
-            AttemptRecord {
-                id: child_id,
-                work_item_id: wid,
-                parent_attempt_id: Some(parent_attempt_id),
-                epoch: AttemptEpoch(1),
-                state: AttemptState::Queued,
-                state_revision: 0,
-                spec_revision: spec_rev,
-                workspace_id: None,
-                base_oid: None,
-                candidate_oid: None,
-                candidate_tree_oid: None,
-                pending_manifest: None,
-                max_turns: 20,
-                turns_used: 0,
-                max_cooldown_retries: 3,
-                cooldown_retries_used: 0,
-                reverify_budget: 2,
-                command_seq: 0,
-                queued_steers: Vec::new(),
-                depth: child_depth,
-                max_depth: parent_max_depth,
-                active_wall_ms: 0,
-                active_wall_timeout_ms: 3_600_000,
-                cooldown_deadline_ms: now_ms.saturating_add(3_600_000),
-                session_ref: None,
-                approved_protected_paths: BTreeSet::new(),
-            },
-        );
-
-        // Release parent execution slot into WaitingChildren per T6
         if parent_state != AttemptState::WaitingChildren {
             let next_rev = parent_rev + 1;
             if let Some(p) = self.attempts.get_mut(&parent_attempt_id) {
@@ -680,7 +996,7 @@ impl Kernel {
             }
             let e_parent = self.build_envelope(
                 Principal::Kernel,
-                Some(target_ref.clone()),
+                target_ref,
                 Some(wid),
                 Some(parent_attempt_id),
                 parent_rev,
@@ -696,21 +1012,6 @@ impl Kernel {
             self.emit(e_parent)?;
         }
 
-        let e_child = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref),
-            Some(wid),
-            Some(child_id),
-            0,
-            0,
-            now_ms,
-            KernelDomainEvent::AttemptCreated {
-                parent_attempt_id: Some(parent_attempt_id),
-                spec_revision: spec_rev,
-                epoch: AttemptEpoch(1),
-            },
-        );
-        self.emit(e_child)?;
         Ok(child_id)
     }
 
@@ -877,9 +1178,10 @@ impl Kernel {
         Ok(AttemptState::WaitingHuman)
     }
 
-    /// 3-tier resume from `Cooldown`, `WaitingHuman`, or `Recovering`:
+    /// 3-tier resume from `Cooldown`, `WaitingHuman`, or `Recovering` (F-14 budget-gated):
+    /// All resume tiers require active wall-clock & turn budgets; exhausted budgets ALWAYS escalate.
     /// 1. `NativeSessionResume(SessionRef)` when `native_resume_ok && session_ref.is_some()`
-    /// 2. `ColdStartWithSpecAndDiff` when within active wall-clock & turn budgets
+    /// 2. `ColdStartWithSpecAndDiff` when within budgets
     /// 3. `EscalateToHuman` when budgets are exhausted.
     pub fn resume_from_cooldown_or_suspension(
         &mut self,
@@ -899,6 +1201,7 @@ impl Kernel {
             spec_rev,
             base_oid,
             cand_oid,
+            last_diff,
         ) = {
             let a = self
                 .attempts
@@ -927,10 +1230,60 @@ impl Kernel {
                 a.spec_revision,
                 a.base_oid.clone(),
                 a.candidate_oid.clone(),
+                a.last_diff_summary.clone(),
             )
         };
 
         let rev_to = rev_from + 1;
+        if !within_budget {
+            {
+                let a = self.attempts.get_mut(&attempt_id).unwrap();
+                a.state = AttemptState::WaitingHuman;
+                a.state_revision = rev_to;
+            }
+            let e_st = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_from,
+                rev_to,
+                now_ms,
+                KernelDomainEvent::AttemptStateChanged {
+                    from: from_state,
+                    to: AttemptState::WaitingHuman,
+                    epoch,
+                    reason: Some(WaitReason::BudgetExhausted),
+                },
+            );
+            self.emit(e_st)?;
+            let e_att = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref),
+                Some(wid),
+                Some(attempt_id),
+                rev_to,
+                rev_to,
+                now_ms,
+                KernelDomainEvent::AttentionRaised {
+                    attention: AttentionRequired {
+                        dedupe_key: format!("resume-escalate:{}", attempt_id.0),
+                        reason: WaitReason::BudgetExhausted,
+                        blocking: true,
+                        work_item_id: Some(wid),
+                        attempt_id: Some(attempt_id),
+                        request_id: None,
+                        summary: "Resume budget exhausted; escalating attempt to human arbiter"
+                            .to_string(),
+                        manifest_digest_hex: None,
+                        protected_paths: Vec::new(),
+                    },
+                },
+            );
+            self.emit(e_att)?;
+            return Ok(ResumeStrategy::EscalateToHuman);
+        }
+
         if native_resume_ok {
             if let Some(sref) = session_ref {
                 {
@@ -958,45 +1311,14 @@ impl Kernel {
             }
         }
 
-        if within_budget {
-            {
-                let a = self.attempts.get_mut(&attempt_id).unwrap();
-                a.state = AttemptState::Executing;
-                a.state_revision = rev_to;
-            }
-            let e_st = self.build_envelope(
-                Principal::Kernel,
-                Some(target_ref),
-                Some(wid),
-                Some(attempt_id),
-                rev_from,
-                rev_to,
-                now_ms,
-                KernelDomainEvent::AttemptStateChanged {
-                    from: from_state,
-                    to: AttemptState::Executing,
-                    epoch,
-                    reason: None,
-                },
-            );
-            self.emit(e_st)?;
-            let summary = format!(
-                "Cold-start resume for WorkItem #{wid_id} ({work_title}, spec_rev={spec_rev}, base={base:?}, candidate={cand:?})",
-                wid_id = wid.0,
-                base = base_oid,
-                cand = cand_oid,
-            );
-            return Ok(ResumeStrategy::ColdStartWithSpecAndDiff { summary });
-        }
-
         {
             let a = self.attempts.get_mut(&attempt_id).unwrap();
-            a.state = AttemptState::WaitingHuman;
+            a.state = AttemptState::Executing;
             a.state_revision = rev_to;
         }
         let e_st = self.build_envelope(
             Principal::Kernel,
-            Some(target_ref.clone()),
+            Some(target_ref),
             Some(wid),
             Some(attempt_id),
             rev_from,
@@ -1004,45 +1326,32 @@ impl Kernel {
             now_ms,
             KernelDomainEvent::AttemptStateChanged {
                 from: from_state,
-                to: AttemptState::WaitingHuman,
+                to: AttemptState::Executing,
                 epoch,
-                reason: Some(WaitReason::BudgetExhausted),
+                reason: None,
             },
         );
         self.emit(e_st)?;
-        let e_att = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref),
-            Some(wid),
-            Some(attempt_id),
-            rev_to,
-            rev_to,
-            now_ms,
-            KernelDomainEvent::AttentionRaised {
-                attention: AttentionRequired {
-                    dedupe_key: format!("resume-escalate:{}", attempt_id.0),
-                    reason: WaitReason::BudgetExhausted,
-                    blocking: true,
-                    work_item_id: Some(wid),
-                    attempt_id: Some(attempt_id),
-                    request_id: None,
-                    summary: "Resume budget exhausted; escalating attempt to human arbiter".to_string(),
-                    manifest_digest_hex: None,
-                    protected_paths: Vec::new(),
-                },
-            },
+        let diff_excerpt: String = last_diff
+            .unwrap_or_default()
+            .chars()
+            .take(500)
+            .collect();
+        let summary = format!(
+            "Cold-start resume for WorkItem #{} ({}, spec_rev={}, base={:?}, candidate={:?}); diff_excerpt={}",
+            wid.0, work_title, spec_rev, base_oid, cand_oid, diff_excerpt
         );
-        self.emit(e_att)?;
-        Ok(ResumeStrategy::EscalateToHuman)
+        Ok(ResumeStrategy::ColdStartWithSpecAndDiff { summary })
     }
 
     /// Commits all changes in an isolated workspace working tree (`git add -A && git commit --no-verify`)
-    /// if the working tree has staged, unstaged, or untracked changes.
+    /// after verifying `.git/config` contains zero untrusted local filter/hook overrides (F-08).
     pub fn commit_working_tree_if_dirty(
         &self,
         ws_path: &Path,
         message: &str,
     ) -> Result<bool, KernelError> {
+        verify_no_untrusted_local_git_config(ws_path)?;
         let status = git_stdout(ws_path, GitOpClass::ReadOnly, &["status", "--porcelain"])?;
         if status.trim().is_empty() {
             return Ok(false);
@@ -1065,9 +1374,82 @@ impl Kernel {
         Ok(true)
     }
 
+    /// Transitions an Attempt to `WaitingHuman` with a blocking `AttentionRequired` notice
+    /// (used for driver startup failures, non-zero exits, or turn timeouts — F-14).
+    pub fn escalate_attempt_to_human(
+        &mut self,
+        attempt_id: AttemptId,
+        reason: WaitReason,
+        dedupe_prefix: &str,
+        summary: String,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let (wid, target_ref, from_state, rev_from, epoch) = {
+            let a = self
+                .attempts
+                .get(&attempt_id)
+                .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
+            if a.state.is_terminal() {
+                return Ok(());
+            }
+            let w = self.work_items.get(&a.work_item_id).unwrap();
+            (
+                w.id,
+                w.target_ref.clone(),
+                a.state,
+                a.state_revision,
+                a.epoch,
+            )
+        };
+        let rev_to = rev_from + 1;
+        if let Some(a) = self.attempts.get_mut(&attempt_id) {
+            a.state = AttemptState::WaitingHuman;
+            a.state_revision = rev_to;
+        }
+        let e_st = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(attempt_id),
+            rev_from,
+            rev_to,
+            now_ms,
+            KernelDomainEvent::AttemptStateChanged {
+                from: from_state,
+                to: AttemptState::WaitingHuman,
+                epoch,
+                reason: Some(reason),
+            },
+        );
+        self.emit(e_st)?;
+        let e_att = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref),
+            Some(wid),
+            Some(attempt_id),
+            rev_to,
+            rev_to,
+            now_ms,
+            KernelDomainEvent::AttentionRaised {
+                attention: AttentionRequired {
+                    dedupe_key: format!("{dedupe_prefix}:{}", attempt_id.0),
+                    reason,
+                    blocking: true,
+                    work_item_id: Some(wid),
+                    attempt_id: Some(attempt_id),
+                    request_id: None,
+                    summary,
+                    manifest_digest_hex: None,
+                    protected_paths: Vec::new(),
+                },
+            },
+        );
+        self.emit(e_att)?;
+        Ok(())
+    }
+
     /// Fetches the current candidate commit from an Attempt's isolated workspace, emits `DiffUpdated`,
-    /// and raises `AttentionRequired` (either a frozen `ProtectedPathWrite` approval gate if protected
-    /// paths were touched, or a ready-for-review inbox item otherwise).
+    /// and raises `AttentionRequired` ONLY when the Attempt is still `Executing` (F-14).
     pub fn record_candidate_diff_and_attention(
         &mut self,
         attempt_id: AttemptId,
@@ -1080,12 +1462,19 @@ impl Kernel {
                 .attempts
                 .get(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
+            if a.state != AttemptState::Executing {
+                return Err(KernelError::InvalidState(format!(
+                    "attempt {} must be Executing to record candidate (is {:?})",
+                    attempt_id.0, a.state
+                )));
+            }
             let ws_id = a
                 .workspace_id
                 .ok_or_else(|| KernelError::InvalidState("attempt has no workspace".to_string()))?;
             let base_oid = a
-                .base_oid
+                .initial_base_oid
                 .clone()
+                .or_else(|| a.base_oid.clone())
                 .ok_or_else(|| KernelError::InvalidState("attempt has no base_oid".to_string()))?;
             let w = self.work_items.get(&a.work_item_id).unwrap();
             (
@@ -1113,9 +1502,11 @@ impl Kernel {
         )?;
         let protected_hits =
             ade_policy::find_protected_paths(&fetched.changed_paths, &self.extra_recipe_paths);
+        let safe_diff = sanitize_diff_for_event(&fetched.diff_text);
         if let Some(a) = self.attempts.get_mut(&attempt_id) {
             a.candidate_oid = Some(fetched.head_oid.clone());
             a.candidate_tree_oid = Some(fetched.tree_oid.clone());
+            a.last_diff_summary = Some(safe_diff.clone());
         }
 
         let e_diff = self.build_envelope(
@@ -1131,7 +1522,7 @@ impl Kernel {
                 candidate_oid: fetched.head_oid.clone(),
                 changed_paths: fetched.changed_paths.clone(),
                 protected_paths: protected_hits.clone(),
-                diff_summary: fetched.diff_text.chars().take(4000).collect(),
+                diff_summary: safe_diff,
             },
         );
         self.emit(e_diff)?;
@@ -1284,7 +1675,9 @@ impl Kernel {
                 .get(&a.work_item_id)
                 .ok_or_else(|| KernelError::NotFound(format!("work item {}", a.work_item_id.0)))?;
             if w.state == WorkState::Blocked {
-                return Err(KernelError::InvalidState("upstream DAG not succeeded".to_string()));
+                return Err(KernelError::InvalidState(
+                    "upstream DAG not succeeded".to_string(),
+                ));
             }
             (a.work_item_id, a.epoch, w.target_ref.clone())
         };
@@ -1298,11 +1691,7 @@ impl Kernel {
             .acquire_lease(ws_id, Principal::Attempt(attempt_id), epoch)?;
         let ws_path = lease.path().to_path_buf();
         let gen = lease.generation();
-        let base_oid = self
-            .workspaces
-            .base_oid(ws_id)
-            .unwrap_or("")
-            .to_string();
+        let base_oid = self.workspaces.base_oid(ws_id).unwrap_or("").to_string();
         self.active_leases.insert(attempt_id, lease);
 
         let rev_from;
@@ -1314,6 +1703,7 @@ impl Kernel {
             a.state_revision = rev_to;
             a.state = AttemptState::Executing;
             a.workspace_id = Some(ws_id);
+            a.initial_base_oid = Some(base_oid.clone());
             a.base_oid = Some(base_oid.clone());
         }
         if let Some(w) = self.work_items.get_mut(&wid) {
@@ -1384,7 +1774,7 @@ impl Kernel {
         &mut self,
         attempt_id: AttemptId,
         manifest: ActionManifest,
-        sandbox_tier: ade_proto::SandboxTier,
+        sandbox_tier: SandboxTier,
         now_ms: u64,
     ) -> Result<Option<EffectId>, KernelError> {
         let (wid, trust, target_ref, rev_from) = {
@@ -1476,10 +1866,7 @@ impl Kernel {
                 self.record_already_persisted(env);
                 Ok(Some(effect_id))
             }
-            AuthorizationDecision::RequireHumanApproval {
-                reason,
-                ..
-            }
+            AuthorizationDecision::RequireHumanApproval { reason, .. }
             | AuthorizationDecision::Deny { reason } => {
                 let protected_paths = ade_policy::find_protected_paths(
                     &manifest.affected_paths,
@@ -1581,7 +1968,8 @@ impl Kernel {
     }
 
     /// Authenticated human OneShotApproval: mints single-use `ApprovalToken`, atomically consumes
-    /// it in `Tx1` alongside `EffectRecord(Intent)`, and returns the Attempt strictly to `Executing`.
+    /// it in `Tx1` alongside `EffectRecord(Intent)`, binds the exact workspace tree/base/policy/lease
+    /// proof (F-02), and returns the Attempt strictly to `Executing`.
     pub fn approve_one_shot(
         &mut self,
         decision: &AuthenticatedHumanDecision,
@@ -1590,7 +1978,7 @@ impl Kernel {
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<EffectId, KernelError> {
-        let (wid, target_ref, rev_from, manifest) = {
+        let (wid, target_ref, rev_from, manifest, ws_id_opt, base_oid_opt) = {
             let a = self
                 .attempts
                 .get(&attempt_id)
@@ -1609,7 +1997,14 @@ impl Kernel {
                 return Err(KernelError::InvalidState("request_id mismatch".to_string()));
             }
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            (w.id, w.target_ref.clone(), a.state_revision, m)
+            (
+                w.id,
+                w.target_ref.clone(),
+                a.state_revision,
+                m,
+                a.workspace_id,
+                a.base_oid.clone(),
+            )
         };
 
         let token_id = TokenId(self.next_token_id);
@@ -1679,16 +2074,34 @@ impl Kernel {
             .tx1_consume_token_and_record_intent(tok, &manifest, &ef, &env_consume, now_ms)?;
         self.record_already_persisted(env_consume);
 
+        // Bind approved protected paths strictly to the exact current workspace tree_oid,
+        // base_oid, policy_revision, and lease_generation (F-02).
+        let bound_tree_oid = ws_id_opt
+            .and_then(|wid_ws| self.workspaces.path(wid_ws))
+            .and_then(|p| compute_working_tree_oid(p).ok())
+            .unwrap_or_else(|| manifest.tree_oid.clone());
+        let bound_lease_gen = ws_id_opt
+            .and_then(|wid_ws| self.workspaces.generation(wid_ws))
+            .unwrap_or(manifest.lease_generation);
+        let mut norm_paths = BTreeSet::new();
+        for p in &manifest.affected_paths {
+            let norm = ade_policy::normalize_repo_path(p)
+                .unwrap_or_else(|| p.to_ascii_lowercase());
+            norm_paths.insert(norm);
+        }
+
         {
             let a = self.attempts.get_mut(&attempt_id).unwrap();
             a.state = AttemptState::Executing;
             a.state_revision = rev_to;
             a.pending_manifest = None;
-            for p in &manifest.affected_paths {
-                let norm = ade_policy::normalize_repo_path(p)
-                    .unwrap_or_else(|| p.to_ascii_lowercase());
-                a.approved_protected_paths.insert(norm);
-            }
+            a.approved_protected_proof = Some(ApprovedProtectedProof {
+                tree_oid: bound_tree_oid,
+                base_oid: base_oid_opt,
+                policy_revision: self.policy_revision,
+                lease_generation: bound_lease_gen,
+                paths: norm_paths,
+            });
         }
         let e_res = self.build_envelope(
             Principal::Human(decision.principal().to_string()),
@@ -1724,6 +2137,8 @@ impl Kernel {
             let rev_from = a.state_revision;
             let epoch = a.epoch;
             a.pending_manifest = None;
+            // Invalidate any prior protected-path approval on rejection (F-02)
+            a.approved_protected_proof = None;
             a.state_revision += 1;
             a.state = if fail_attempt {
                 AttemptState::Failed
@@ -1820,7 +2235,24 @@ impl Kernel {
         attempt_id: AttemptId,
         now_ms: u64,
     ) -> Result<(), KernelError> {
-        let (wid, target_ref, from_state, rev_from, epoch, ws_opt) = {
+        self.abort_attempt_with_stop_confirmation(decision, attempt_id, true, now_ms)
+    }
+
+    /// Cancels an Attempt. Releases its exclusive workspace lease ONLY if `confirmed_stopped == true`;
+    /// otherwise transitions into `Cancelling` and holds the lease conservatively (F-07 / T6).
+    pub fn abort_attempt_with_stop_confirmation(
+        &mut self,
+        decision: &AuthenticatedHumanDecision,
+        attempt_id: AttemptId,
+        confirmed_stopped: bool,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let target_state = if confirmed_stopped {
+            AttemptState::Cancelled
+        } else {
+            AttemptState::Cancelling
+        };
+        let (wid, target_ref, from_state, rev_from, epoch) = {
             let a = self
                 .attempts
                 .get_mut(&attempt_id)
@@ -1829,16 +2261,17 @@ impl Kernel {
             let rev_from = a.state_revision;
             let epoch = a.epoch;
             a.pending_manifest = None;
-            a.state = AttemptState::Cancelled;
+            a.approved_protected_proof = None;
+            a.state = target_state;
             a.state_revision += 1;
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            (w.id, w.target_ref.clone(), from_state, rev_from, epoch, a.workspace_id)
+            (w.id, w.target_ref.clone(), from_state, rev_from, epoch)
         };
         self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
-        if let Some(lease) = self.active_leases.remove(&attempt_id) {
-            let _ = self.workspaces.release_to_retained(lease)?;
-        } else if let Some(_ws_id) = ws_opt {
-            // already released
+        if confirmed_stopped {
+            if let Some(lease) = self.active_leases.remove(&attempt_id) {
+                let _ = self.workspaces.release_to_retained(lease)?;
+            }
         }
         let ev = self.build_envelope(
             Principal::Human(decision.principal().to_string()),
@@ -1850,7 +2283,7 @@ impl Kernel {
             now_ms,
             KernelDomainEvent::AttemptStateChanged {
                 from: from_state,
-                to: AttemptState::Cancelled,
+                to: target_state,
                 epoch,
                 reason: None,
             },
@@ -1938,16 +2371,110 @@ impl Kernel {
         Ok(())
     }
 
-    /// Fetches candidate from isolated Attempt repo, executes kernel-owned sandboxed verification,
-    /// and commits via authoritative Git CAS (T7). Enforces Best-of-N unique winner (T1).
-    pub async fn verify_and_merge(
+    fn has_valid_protected_approval(
+        &self,
+        attempt_id: AttemptId,
+        tree_oid: &str,
+        base_oid: &str,
+        protected_hits: &[String],
+    ) -> bool {
+        if protected_hits.is_empty() {
+            return true;
+        }
+        let Some(a) = self.attempts.get(&attempt_id) else {
+            return false;
+        };
+        let Some(ref proof) = a.approved_protected_proof else {
+            return false;
+        };
+        let cur_lease_gen = a
+            .workspace_id
+            .and_then(|ws| self.workspaces.generation(ws))
+            .unwrap_or(0);
+        if proof.tree_oid != tree_oid
+            || proof.base_oid.as_deref() != Some(base_oid)
+            || proof.policy_revision != self.policy_revision
+            || proof.lease_generation != cur_lease_gen
+        {
+            return false;
+        }
+        protected_hits.iter().all(|p| {
+            let norm = ade_policy::normalize_repo_path(p)
+                .unwrap_or_else(|| p.to_ascii_lowercase());
+            proof.paths.contains(&norm)
+        })
+    }
+
+    fn evaluate_candidate_tamper_and_protected(
+        &self,
+        attempt_id: AttemptId,
+        base_oid: &str,
+        tree_oid: &str,
+        changed_paths: &[String],
+        diff_text: &str,
+    ) -> (Vec<String>, Vec<String>) {
+        let protected_hits =
+            ade_policy::find_protected_paths(changed_paths, &self.extra_recipe_paths);
+        let mut reasons = Vec::new();
+        let approved_exact =
+            self.has_valid_protected_approval(attempt_id, tree_oid, base_oid, &protected_hits);
+
+        if !protected_hits.is_empty() && !approved_exact {
+            reasons.push(format!(
+                "unapproved or modified protected path(s): {}",
+                protected_hits.join(", ")
+            ));
+        }
+
+        let paths_for_recipe_check: Vec<String> = if approved_exact {
+            changed_paths
+                .iter()
+                .filter(|p| !protected_hits.contains(*p))
+                .cloned()
+                .collect()
+        } else {
+            changed_paths.to_vec()
+        };
+        let report = inspect_anti_tampering(
+            diff_text,
+            &paths_for_recipe_check,
+            &self.extra_recipe_paths,
+            None,
+            None,
+        );
+        reasons.extend(report.reasons);
+        (protected_hits, reasons)
+    }
+
+    fn control_plane_denied_read_paths(&self) -> Vec<PathBuf> {
+        vec![
+            self.state_dir.clone(),
+            self.authoritative_repo.clone(),
+            self.workspaces_dir.clone(),
+        ]
+    }
+
+    /// Stage 1 of lock-free verification (F-02, F-03, F-04, F-18):
+    /// Fetches/validates candidate, checks exact protected-path approval & A6 diff rules,
+    /// acquires a heavy permit, transitions `Executing -> Verifying`, and returns a frozen
+    /// `PreparedVerification` that executes outside the `Kernel` mutex.
+    pub fn prepare_candidate_verification(
         &mut self,
         attempt_id: AttemptId,
         recipe: &VerificationRecipe,
-        sandbox: &dyn SandboxProvider,
         now_ms: u64,
-    ) -> Result<VerifyOutcome, KernelError> {
-        let (wid, target_ref, ws_id, base_oid, rev_from, epoch) = {
+    ) -> Result<PrepareVerifyResult, KernelError> {
+        let (
+            wid,
+            target_ref,
+            ws_id,
+            initial_base_oid,
+            cur_base_oid,
+            cur_cand_oid,
+            cur_tree_oid,
+            rev_from,
+            epoch,
+        ) = {
             let a = self
                 .attempts
                 .get(&attempt_id)
@@ -1965,8 +2492,22 @@ impl Kernel {
                 .base_oid
                 .clone()
                 .ok_or_else(|| KernelError::InvalidState("attempt has no base_oid".to_string()))?;
+            let init_base = a
+                .initial_base_oid
+                .clone()
+                .unwrap_or_else(|| base_oid.clone());
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            (w.id, w.target_ref.clone(), ws_id, base_oid, a.state_revision, a.epoch)
+            (
+                w.id,
+                w.target_ref.clone(),
+                ws_id,
+                init_base,
+                base_oid,
+                a.candidate_oid.clone(),
+                a.candidate_tree_oid.clone(),
+                a.state_revision,
+                a.epoch,
+            )
         };
 
         let ws_path = self
@@ -1974,38 +2515,84 @@ impl Kernel {
             .path(ws_id)
             .ok_or_else(|| KernelError::NotFound(format!("workspace {}", ws_id.0)))?
             .to_path_buf();
-        let branch = format!("ade/attempt-{}", attempt_id.0);
-        let fetched = self.private_integration.fetch_candidate(
-            &ws_path,
-            &branch,
-            &base_oid,
-            &format!("attempt-{}", attempt_id.0),
-        )?;
+        verify_no_untrusted_local_git_config(&ws_path)?;
 
-        let protected_hits =
-            ade_policy::find_protected_paths(&fetched.changed_paths, &self.extra_recipe_paths);
-        let approved_paths = self
-            .attempts
-            .get(&attempt_id)
-            .map(|a| a.approved_protected_paths.clone())
-            .unwrap_or_default();
-        let unapproved_changed_paths: Vec<String> = fetched
-            .changed_paths
-            .iter()
-            .filter(|p| {
-                let norm = ade_policy::normalize_repo_path(p)
-                    .unwrap_or_else(|| p.to_ascii_lowercase());
-                !approved_paths.contains(&norm)
-            })
-            .cloned()
-            .collect();
-        let tamper_report = inspect_anti_tampering(
-            &fetched.diff_text,
-            &unapproved_changed_paths,
-            &self.extra_recipe_paths,
-            None,
-            None,
+        // F-03 recovery consistency: if a previous CAS re-merge created a valid candidate `(H, M)`
+        // in private_integration (where base advanced beyond initial_base_oid), preserve `(H, M)`
+        // instead of re-fetching stale workspace `(H, C)` which would drop concurrent commits!
+        let (base_oid, head_oid, tree_oid, changed_paths, diff_text) = if cur_base_oid
+            != initial_base_oid
+        {
+            if let (Some(cand_oid), Some(cand_tree)) = (cur_cand_oid, cur_tree_oid) {
+                if self.private_integration.is_ancestor(&cur_base_oid, &cand_oid) {
+                    let (changed, diff) = self
+                        .private_integration
+                        .changed_paths_and_diff(&cur_base_oid, &cand_oid)?;
+                    (cur_base_oid, cand_oid, cand_tree, changed, diff)
+                } else {
+                    let branch = format!("ade/attempt-{}", attempt_id.0);
+                    let fetched = self.private_integration.fetch_candidate(
+                        &ws_path,
+                        &branch,
+                        &initial_base_oid,
+                        &format!("attempt-{}", attempt_id.0),
+                    )?;
+                    (
+                        fetched.base_oid,
+                        fetched.head_oid,
+                        fetched.tree_oid,
+                        fetched.changed_paths,
+                        fetched.diff_text,
+                    )
+                }
+            } else {
+                let branch = format!("ade/attempt-{}", attempt_id.0);
+                let fetched = self.private_integration.fetch_candidate(
+                    &ws_path,
+                    &branch,
+                    &initial_base_oid,
+                    &format!("attempt-{}", attempt_id.0),
+                )?;
+                (
+                    fetched.base_oid,
+                    fetched.head_oid,
+                    fetched.tree_oid,
+                    fetched.changed_paths,
+                    fetched.diff_text,
+                )
+            }
+        } else {
+            let branch = format!("ade/attempt-{}", attempt_id.0);
+            let fetched = self.private_integration.fetch_candidate(
+                &ws_path,
+                &branch,
+                &initial_base_oid,
+                &format!("attempt-{}", attempt_id.0),
+            )?;
+            (
+                fetched.base_oid,
+                fetched.head_oid,
+                fetched.tree_oid,
+                fetched.changed_paths,
+                fetched.diff_text,
+            )
+        };
+
+        let (protected_hits, pre_tamper_reasons) = self.evaluate_candidate_tamper_and_protected(
+            attempt_id,
+            &base_oid,
+            &tree_oid,
+            &changed_paths,
+            &diff_text,
         );
+        let safe_diff = sanitize_diff_for_event(&diff_text);
+
+        if let Some(a) = self.attempts.get_mut(&attempt_id) {
+            a.base_oid = Some(base_oid.clone());
+            a.candidate_oid = Some(head_oid.clone());
+            a.candidate_tree_oid = Some(tree_oid.clone());
+            a.last_diff_summary = Some(safe_diff.clone());
+        }
 
         let e_diff = self.build_envelope(
             Principal::Kernel,
@@ -2016,21 +2603,92 @@ impl Kernel {
             rev_from,
             now_ms,
             KernelDomainEvent::DiffUpdated {
-                base_oid: fetched.base_oid.clone(),
-                candidate_oid: fetched.head_oid.clone(),
-                changed_paths: fetched.changed_paths.clone(),
+                base_oid: base_oid.clone(),
+                candidate_oid: head_oid.clone(),
+                changed_paths: changed_paths.clone(),
                 protected_paths: protected_hits.clone(),
-                diff_summary: fetched.diff_text.chars().take(4000).collect(),
+                diff_summary: safe_diff,
             },
         );
         self.emit(e_diff)?;
 
-        // Executing -> Verifying
+        // Pre-execution A6 / unapproved protected-path block (F-02): refuse before running/merging!
+        if !pre_tamper_reasons.is_empty() {
+            let reason_text = pre_tamper_reasons.join("; ");
+            let rev_tamper = rev_from + 1;
+            {
+                let a = self.attempts.get_mut(&attempt_id).unwrap();
+                a.state = AttemptState::WaitingHuman;
+                a.state_revision = rev_tamper;
+            }
+            let ver_id = format!("ver-{}", self.next_verify_id);
+            self.next_verify_id += 1;
+            let e_vdone = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_from,
+                rev_tamper,
+                now_ms,
+                KernelDomainEvent::VerificationCompleted {
+                    verification_id: ver_id,
+                    base_oid,
+                    candidate_oid: head_oid,
+                    tree_oid,
+                    outcome: VerifyOutcome::Invalidated,
+                    policy_revision: self.policy_revision,
+                    env_id: "pre-check".to_string(),
+                    evidence_ref: format!("anti-tamper/protected-path blocked: {reason_text}"),
+                },
+            );
+            self.emit(e_vdone)?;
+            let e_st = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_from,
+                rev_tamper,
+                now_ms,
+                KernelDomainEvent::AttemptStateChanged {
+                    from: AttemptState::Executing,
+                    to: AttemptState::WaitingHuman,
+                    epoch,
+                    reason: Some(WaitReason::Approval),
+                },
+            );
+            self.emit(e_st)?;
+            let e_att = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref),
+                Some(wid),
+                Some(attempt_id),
+                rev_tamper,
+                rev_tamper,
+                now_ms,
+                KernelDomainEvent::AttentionRaised {
+                    attention: AttentionRequired {
+                        dedupe_key: format!("anti-tamper:{}", attempt_id.0),
+                        reason: WaitReason::Approval,
+                        blocking: true,
+                        work_item_id: Some(wid),
+                        attempt_id: Some(attempt_id),
+                        request_id: None,
+                        summary: format!("Anti-tamper/protected-path gate blocked merge: {reason_text}"),
+                        manifest_digest_hex: None,
+                        protected_paths: protected_hits,
+                    },
+                },
+            );
+            self.emit(e_att)?;
+            return Ok(PrepareVerifyResult::Blocked(VerifyOutcome::Invalidated));
+        }
+
+        let permit_id = self.permits.acquire(attempt_id, true)?;
         let rev_ver = rev_from + 1;
         {
             let a = self.attempts.get_mut(&attempt_id).unwrap();
-            a.candidate_oid = Some(fetched.head_oid.clone());
-            a.candidate_tree_oid = Some(fetched.tree_oid.clone());
             a.state = AttemptState::Verifying;
             a.state_revision = rev_ver;
         }
@@ -2053,29 +2711,79 @@ impl Kernel {
 
         let verification_id = format!("ver-{}", self.next_verify_id);
         self.next_verify_id += 1;
-        let mut vres = run_sandboxed_verification(
-            self.repo_id,
-            &target_ref,
-            self.private_integration.path(),
-            &fetched.base_oid,
-            &fetched.head_oid,
-            &fetched.tree_oid,
-            self.policy_revision,
-            recipe,
-            sandbox,
-            &mut self.permits,
-            attempt_id,
-            verification_id.clone(),
-        )
-        .await?;
-        vres.anti_tamper_reasons.extend(tamper_report.reasons);
+        let mut isolated_recipe = recipe.clone();
+        let mut denied = self.control_plane_denied_read_paths();
+        denied.extend(isolated_recipe.denied_read_paths.iter().cloned());
+        isolated_recipe.denied_read_paths = denied;
 
-        // A6 anti-tampering gate: never merge suspicious test-skip / recipe-edit / count-drop candidates.
+        Ok(PrepareVerifyResult::Ready(Box::new(PreparedVerification {
+            attempt_id,
+            work_item_id: wid,
+            target_ref,
+            epoch,
+            base_oid,
+            head_oid,
+            tree_oid,
+            changed_paths,
+            protected_hits,
+            pre_tamper_reasons,
+            permit_id,
+            verification_id,
+            policy_revision: self.policy_revision,
+            private_integration_path: self.private_integration.path().to_path_buf(),
+            repo_id: self.repo_id,
+            recipe: isolated_recipe,
+            rev_ver,
+        })))
+    }
+
+    /// Stage 2 of lock-free verification (F-18): executes external sandboxed verification
+    /// WITHOUT holding any lock on `Kernel`.
+    pub async fn execute_prepared_verification(
+        prepared: &PreparedVerification,
+        sandbox: &dyn SandboxProvider,
+    ) -> Result<VerificationExecutionResult, KernelError> {
+        execute_sandboxed_verification_without_permit(
+            prepared.repo_id,
+            &prepared.target_ref,
+            &prepared.private_integration_path,
+            &prepared.base_oid,
+            &prepared.head_oid,
+            &prepared.tree_oid,
+            prepared.policy_revision,
+            &prepared.recipe,
+            sandbox,
+            prepared.verification_id.clone(),
+        )
+        .await
+    }
+
+    /// Stage 3 of lock-free verification (F-03, F-12, F-14, F-18):
+    /// Finalizes heavy permit, emits `VerificationCompleted`, attempts CAS linearization,
+    /// persists `MergeCasCommitted` BEFORE downstream state changes, or prepares a fresh
+    /// full-audit CAS reverify round on `CasMismatch`.
+    pub fn finalize_prepared_verification(
+        &mut self,
+        prepared: PreparedVerification,
+        mut vres: VerificationExecutionResult,
+        env_tier: SandboxTier,
+        now_ms: u64,
+    ) -> Result<FinalizeVerifyStep, KernelError> {
+        self.permits.finalize(prepared.permit_id, vres.confirmed_stopped);
+        vres.anti_tamper_reasons.extend(prepared.pre_tamper_reasons);
+
+        let attempt_id = prepared.attempt_id;
+        let wid = prepared.work_item_id;
+        let target_ref = prepared.target_ref;
+        let epoch = prepared.epoch;
+        let rev_ver = prepared.rev_ver;
+
+        // Unified anti-tamper gate for BOTH initial verify AND CAS reverify (F-03)
         if !vres.anti_tamper_reasons.is_empty() {
+            self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
             let reason_text = vres.anti_tamper_reasons.join("; ");
             let rev_tamper = rev_ver + 1;
-            {
-                let a = self.attempts.get_mut(&attempt_id).unwrap();
+            if let Some(a) = self.attempts.get_mut(&attempt_id) {
                 a.state = AttemptState::WaitingHuman;
                 a.state_revision = rev_tamper;
             }
@@ -2088,13 +2796,13 @@ impl Kernel {
                 rev_tamper,
                 now_ms,
                 KernelDomainEvent::VerificationCompleted {
-                    verification_id,
-                    base_oid: fetched.base_oid.clone(),
-                    candidate_oid: fetched.head_oid.clone(),
-                    tree_oid: fetched.tree_oid.clone(),
+                    verification_id: prepared.verification_id,
+                    base_oid: prepared.base_oid,
+                    candidate_oid: prepared.head_oid,
+                    tree_oid: prepared.tree_oid,
                     outcome: VerifyOutcome::Invalidated,
                     policy_revision: self.policy_revision,
-                    env_id: format!("{:?}", sandbox.tier()),
+                    env_id: format!("{env_tier:?}"),
                     evidence_ref: format!("anti-tamper blocked: {reason_text}"),
                 },
             );
@@ -2133,15 +2841,22 @@ impl Kernel {
                         request_id: None,
                         summary: format!("Anti-tamper gate blocked merge: {reason_text}"),
                         manifest_digest_hex: None,
-                        protected_paths: protected_hits,
+                        protected_paths: prepared.protected_hits,
                     },
                 },
             );
             self.emit(e_att)?;
-            return Ok(VerifyOutcome::Invalidated);
+            return Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Invalidated));
         }
 
-        let verify_outcome: VerifyOutcome = vres.outcome.into();
+        let raw_outcome: VerifyOutcome = vres.outcome.into();
+        let effective_outcome = if vres.verified.is_none() && raw_outcome == VerifyOutcome::Passed {
+            // Never emit or return Passed without a valid VerifiedCandidate credential (F-03)
+            VerifyOutcome::Invalidated
+        } else {
+            raw_outcome
+        };
+
         let rev_after_ver = rev_ver + 1;
         let e_vdone = self.build_envelope(
             Principal::Kernel,
@@ -2152,25 +2867,27 @@ impl Kernel {
             rev_after_ver,
             now_ms,
             KernelDomainEvent::VerificationCompleted {
-                verification_id,
-                base_oid: fetched.base_oid.clone(),
-                candidate_oid: fetched.head_oid.clone(),
-                tree_oid: fetched.tree_oid.clone(),
-                outcome: verify_outcome,
+                verification_id: prepared.verification_id,
+                base_oid: prepared.base_oid.clone(),
+                candidate_oid: prepared.head_oid.clone(),
+                tree_oid: prepared.tree_oid.clone(),
+                outcome: effective_outcome,
                 policy_revision: self.policy_revision,
-                env_id: format!("{:?}", sandbox.tier()),
+                env_id: format!("{env_tier:?}"),
                 evidence_ref: vres.evidence_summary,
             },
         );
         self.emit(e_vdone)?;
 
         let Some(proof) = vres.verified else {
-            let target_state = match verify_outcome {
-                VerifyOutcome::Flaky | VerifyOutcome::InfraError => AttemptState::WaitingHuman,
+            self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
+            let target_state = match effective_outcome {
+                VerifyOutcome::Flaky | VerifyOutcome::InfraError | VerifyOutcome::Invalidated => {
+                    AttemptState::WaitingHuman
+                }
                 _ => AttemptState::Failed,
             };
-            {
-                let a = self.attempts.get_mut(&attempt_id).unwrap();
+            if let Some(a) = self.attempts.get_mut(&attempt_id) {
                 a.state = target_state;
                 a.state_revision = rev_after_ver;
             }
@@ -2211,7 +2928,7 @@ impl Kernel {
                             work_item_id: Some(wid),
                             attempt_id: Some(attempt_id),
                             request_id: None,
-                            summary: format!("Verification ended with {verify_outcome:?}"),
+                            summary: format!("Verification ended with {effective_outcome:?}"),
                             manifest_digest_hex: None,
                             protected_paths: Vec::new(),
                         },
@@ -2219,40 +2936,274 @@ impl Kernel {
                 );
                 self.emit(e_att)?;
             }
-            return Ok(verify_outcome);
+            return Ok(FinalizeVerifyStep::Completed(effective_outcome));
         };
 
-        {
-            let a = self.attempts.get_mut(&attempt_id).unwrap();
+        if let Some(a) = self.attempts.get_mut(&attempt_id) {
             a.state = AttemptState::ReadyToMerge;
             a.state_revision = rev_after_ver;
         }
-        self.merge_queue.enqueue(self.repo_id, target_ref.clone(), attempt_id);
+        self.merge_queue
+            .enqueue(self.repo_id, target_ref.clone(), attempt_id);
 
-        let mut current_proof = proof;
-        let mut current_base_oid = fetched.base_oid.clone();
-        let mut current_candidate_oid = fetched.head_oid.clone();
-        let mut current_rev = rev_after_ver;
+        match self.merge_queue.commit_head(
+            wid,
+            attempt_id,
+            proof,
+            self.policy_revision,
+            &self.private_integration,
+            &self.authoritative_repo,
+        ) {
+            Ok(receipt) => {
+                let rev_int = rev_after_ver + 1;
+                if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                    a.state = AttemptState::Integrated;
+                    a.state_revision = rev_int;
+                }
+                if let Some(w) = self.work_items.get_mut(&wid) {
+                    w.state = WorkState::Succeeded;
+                    w.winner_attempt_id = Some(attempt_id);
+                }
 
-        let receipt = loop {
-            match self.merge_queue.commit_head(
-                wid,
-                attempt_id,
-                current_proof,
-                self.policy_revision,
-                &self.private_integration,
-                &self.authoritative_repo,
-            ) {
-                Ok(r) => break r,
-                Err(KernelError::Workspace(WorkspaceError::CasMismatch { .. })) => {
-                    let budget = self
-                        .attempts
-                        .get(&attempt_id)
-                        .map(|a| a.reverify_budget)
-                        .unwrap_or(0);
-                    if budget == 0 {
+                // F-12 WAL ordering: persist MergeCasCommitted receipt FIRST before any derived
+                // sibling cancellations or downstream DAG unblocks!
+                let e_merge = self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    rev_after_ver,
+                    rev_int,
+                    now_ms,
+                    KernelDomainEvent::MergeCasCommitted {
+                        old_oid: receipt.old_oid().to_string(),
+                        new_oid: receipt.new_oid().to_string(),
+                        tree_oid: receipt.tree_oid().to_string(),
+                        verification_id: receipt.verification_id().to_string(),
+                    },
+                );
+                self.emit(e_merge)?;
+                let e_int_st = self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    rev_int,
+                    rev_int,
+                    now_ms,
+                    KernelDomainEvent::AttemptStateChanged {
+                        from: AttemptState::ReadyToMerge,
+                        to: AttemptState::Integrated,
+                        epoch,
+                        reason: None,
+                    },
+                );
+                self.emit(e_int_st)?;
+                let e_res_review = self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    rev_int,
+                    rev_int,
+                    now_ms,
+                    KernelDomainEvent::AttentionResolved {
+                        dedupe_key: format!("review-ready:{}", attempt_id.0),
+                        resolution: "verified-and-merged".to_string(),
+                    },
+                );
+                self.emit(e_res_review)?;
+                let e_win = self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    1,
+                    2,
+                    now_ms,
+                    KernelDomainEvent::WorkStateChanged {
+                        from: WorkState::Running,
+                        to: WorkState::Succeeded,
+                        winner_attempt_id: Some(attempt_id),
+                    },
+                );
+                self.emit(e_win)?;
+
+                // Release exclusive lease of winning attempt to Retained
+                if let Some(lease) = self.active_leases.remove(&attempt_id) {
+                    let _ = self.workspaces.release_to_retained(lease)?;
+                }
+
+                // Cancel racing Best-of-N siblings, but NEVER cancel a WaitingChildren ancestor (F-14)!
+                let siblings: Vec<(AttemptId, AttemptState, AttemptEpoch, u64)> = self
+                    .attempts
+                    .values()
+                    .filter(|a| {
+                        a.work_item_id == wid
+                            && a.id != attempt_id
+                            && !a.state.is_terminal()
+                            && !self.is_ancestor_attempt(a.id, attempt_id)
+                    })
+                    .map(|a| (a.id, a.state, a.epoch, a.state_revision))
+                    .collect();
+                for (sib, prev_state, sib_epoch, sib_rev) in siblings {
+                    self.merge_queue.remove(&self.repo_id, &target_ref, sib);
+                    if let Some(sib_lease) = self.active_leases.remove(&sib) {
+                        let _ = self.workspaces.release_to_retained(sib_lease)?;
+                    }
+                    if let Some(sa) = self.attempts.get_mut(&sib) {
+                        sa.state = AttemptState::Cancelled;
+                        sa.state_revision = sib_rev + 1;
+                    }
+                    let e_sib = self.build_envelope(
+                        Principal::Kernel,
+                        Some(target_ref.clone()),
+                        Some(wid),
+                        Some(sib),
+                        sib_rev,
+                        sib_rev + 1,
+                        now_ms,
+                        KernelDomainEvent::AttemptStateChanged {
+                            from: prev_state,
+                            to: AttemptState::Cancelled,
+                            epoch: sib_epoch,
+                            reason: None,
+                        },
+                    );
+                    self.emit(e_sib)?;
+                }
+
+                // Unlock downstream DAG dependents whose deps are ALL Succeeded
+                let now_runnable: Vec<WorkItemId> = self
+                    .work_items
+                    .values()
+                    .filter(|w| {
+                        w.state == WorkState::Blocked
+                            && w.dependencies.iter().all(|d| {
+                                self.work_items
+                                    .get(d)
+                                    .map(|dw| dw.state == WorkState::Succeeded)
+                                    .unwrap_or(false)
+                            })
+                    })
+                    .map(|w| w.id)
+                    .collect();
+                for rid in now_runnable {
+                    let rtgt = if let Some(rw) = self.work_items.get_mut(&rid) {
+                        rw.state = WorkState::Runnable;
+                        Some(rw.target_ref.clone())
+                    } else {
+                        None
+                    };
+                    let e_unblock = self.build_envelope(
+                        Principal::Kernel,
+                        rtgt,
+                        Some(rid),
+                        None,
+                        1,
+                        2,
+                        now_ms,
+                        KernelDomainEvent::WorkStateChanged {
+                            from: WorkState::Blocked,
+                            to: WorkState::Runnable,
+                            winner_attempt_id: None,
+                        },
+                    );
+                    self.emit(e_unblock)?;
+                }
+
+                Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Passed))
+            }
+            Err(KernelError::Workspace(WorkspaceError::CasMismatch { .. })) => {
+                let budget = self
+                    .attempts
+                    .get(&attempt_id)
+                    .map(|a| a.reverify_budget)
+                    .unwrap_or(0);
+                if budget == 0 {
+                    self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
+                    let next_rev = rev_after_ver + 1;
+                    if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                        a.state = AttemptState::WaitingHuman;
+                        a.state_revision = next_rev;
+                    }
+                    let e_st = self.build_envelope(
+                        Principal::Kernel,
+                        Some(target_ref.clone()),
+                        Some(wid),
+                        Some(attempt_id),
+                        rev_after_ver,
+                        next_rev,
+                        now_ms,
+                        KernelDomainEvent::AttemptStateChanged {
+                            from: AttemptState::ReadyToMerge,
+                            to: AttemptState::WaitingHuman,
+                            epoch,
+                            reason: Some(WaitReason::ReverifyExhausted),
+                        },
+                    );
+                    self.emit(e_st)?;
+                    let e_att = self.build_envelope(
+                        Principal::Kernel,
+                        Some(target_ref),
+                        Some(wid),
+                        Some(attempt_id),
+                        next_rev,
+                        next_rev,
+                        now_ms,
+                        KernelDomainEvent::AttentionRaised {
+                            attention: AttentionRequired {
+                                dedupe_key: format!("reverify-exhausted:{}", attempt_id.0),
+                                reason: WaitReason::ReverifyExhausted,
+                                blocking: true,
+                                work_item_id: Some(wid),
+                                attempt_id: Some(attempt_id),
+                                request_id: None,
+                                summary: "Reverify budget exhausted after target HEAD moved"
+                                    .to_string(),
+                                manifest_digest_hex: None,
+                                protected_paths: Vec::new(),
+                            },
+                        },
+                    );
+                    self.emit(e_att)?;
+                    return Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Invalidated));
+                }
+
+                if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                    a.reverify_budget -= 1;
+                }
+
+                let latest_head = match PrivateIntegrationRepo::target_head_oid(
+                    &self.authoritative_repo,
+                    &target_ref.0,
+                ) {
+                    Ok(h) => h,
+                    Err(err) => {
                         self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
-                        let next_rev = current_rev + 1;
+                        let _ = self.escalate_attempt_to_human(
+                            attempt_id,
+                            WaitReason::FlakyOrInfra,
+                            "reverify-head-error",
+                            format!("Failed to read latest target HEAD during reverify: {err}"),
+                            now_ms,
+                        );
+                        return Err(err.into());
+                    }
+                };
+
+                let (merged_oid, merged_tree_oid) = match self
+                    .private_integration
+                    .rebase_or_merge_candidate_onto(
+                        &prepared.base_oid,
+                        &prepared.head_oid,
+                        &latest_head,
+                        &self.authoritative_repo,
+                    ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
+                        let next_rev = rev_after_ver + 1;
                         if let Some(a) = self.attempts.get_mut(&attempt_id) {
                             a.state = AttemptState::WaitingHuman;
                             a.state_revision = next_rev;
@@ -2262,14 +3213,14 @@ impl Kernel {
                             Some(target_ref.clone()),
                             Some(wid),
                             Some(attempt_id),
-                            current_rev,
+                            rev_after_ver,
                             next_rev,
                             now_ms,
                             KernelDomainEvent::AttemptStateChanged {
                                 from: AttemptState::ReadyToMerge,
                                 to: AttemptState::WaitingHuman,
                                 epoch,
-                                reason: Some(WaitReason::ReverifyExhausted),
+                                reason: Some(WaitReason::MergeConflict),
                             },
                         );
                         self.emit(e_st)?;
@@ -2283,356 +3234,227 @@ impl Kernel {
                             now_ms,
                             KernelDomainEvent::AttentionRaised {
                                 attention: AttentionRequired {
-                                    dedupe_key: format!("reverify-exhausted:{}", attempt_id.0),
-                                    reason: WaitReason::ReverifyExhausted,
+                                    dedupe_key: format!("merge-conflict:{}", attempt_id.0),
+                                    reason: WaitReason::MergeConflict,
                                     blocking: true,
                                     work_item_id: Some(wid),
                                     attempt_id: Some(attempt_id),
                                     request_id: None,
-                                    summary: "Reverify budget exhausted after target HEAD moved".to_string(),
+                                    summary: format!(
+                                        "Merge conflict while re-merging onto {}: {err}",
+                                        &latest_head[..latest_head.len().min(12)]
+                                    ),
                                     manifest_digest_hex: None,
                                     protected_paths: Vec::new(),
                                 },
                             },
                         );
                         self.emit(e_att)?;
-                        return Ok(VerifyOutcome::Invalidated);
+                        return Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Invalidated));
                     }
+                };
 
-                    if let Some(a) = self.attempts.get_mut(&attempt_id) {
-                        a.reverify_budget -= 1;
+                // F-03: recompute FRESH diff, changed paths, protected paths & A6 on (latest_head, merged_oid)!
+                let (re_changed_paths, re_diff_text) = match self
+                    .private_integration
+                    .changed_paths_and_diff(&latest_head, &merged_oid)
+                {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
+                        let _ = self.escalate_attempt_to_human(
+                            attempt_id,
+                            WaitReason::FlakyOrInfra,
+                            "reverify-diff-error",
+                            format!("Failed to recompute merged diff during reverify: {err}"),
+                            now_ms,
+                        );
+                        return Err(err.into());
                     }
+                };
 
-                    let latest_head = PrivateIntegrationRepo::target_head_oid(
-                        &self.authoritative_repo,
-                        &target_ref.0,
-                    )?;
-                    let (merged_oid, merged_tree_oid) = match self
-                        .private_integration
-                        .rebase_or_merge_candidate_onto(
-                            &current_base_oid,
-                            &current_candidate_oid,
-                            &latest_head,
-                            &self.authoritative_repo,
-                        ) {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
-                            let next_rev = current_rev + 1;
-                            if let Some(a) = self.attempts.get_mut(&attempt_id) {
-                                a.state = AttemptState::WaitingHuman;
-                                a.state_revision = next_rev;
-                            }
-                            let e_st = self.build_envelope(
-                                Principal::Kernel,
-                                Some(target_ref.clone()),
-                                Some(wid),
-                                Some(attempt_id),
-                                current_rev,
-                                next_rev,
-                                now_ms,
-                                KernelDomainEvent::AttemptStateChanged {
-                                    from: AttemptState::ReadyToMerge,
-                                    to: AttemptState::WaitingHuman,
-                                    epoch,
-                                    reason: Some(WaitReason::MergeConflict),
-                                },
-                            );
-                            self.emit(e_st)?;
-                            let e_att = self.build_envelope(
-                                Principal::Kernel,
-                                Some(target_ref),
-                                Some(wid),
-                                Some(attempt_id),
-                                next_rev,
-                                next_rev,
-                                now_ms,
-                                KernelDomainEvent::AttentionRaised {
-                                    attention: AttentionRequired {
-                                        dedupe_key: format!("merge-conflict:{}", attempt_id.0),
-                                        reason: WaitReason::MergeConflict,
-                                        blocking: true,
-                                        work_item_id: Some(wid),
-                                        attempt_id: Some(attempt_id),
-                                        request_id: None,
-                                        summary: format!(
-                                            "Merge conflict while re-merging onto {}: {err}",
-                                            &latest_head[..latest_head.len().min(12)]
-                                        ),
-                                        manifest_digest_hex: None,
-                                        protected_paths: Vec::new(),
-                                    },
-                                },
-                            );
-                            self.emit(e_att)?;
-                            return Ok(VerifyOutcome::Invalidated);
-                        }
-                    };
-
-                    let rev_reverify = current_rev + 1;
-                    {
-                        let a = self.attempts.get_mut(&attempt_id).unwrap();
-                        a.base_oid = Some(latest_head.clone());
-                        a.candidate_oid = Some(merged_oid.clone());
-                        a.candidate_tree_oid = Some(merged_tree_oid.clone());
-                        a.state = AttemptState::Verifying;
-                        a.state_revision = rev_reverify;
-                    }
-                    let e_re_diff = self.build_envelope(
-                        Principal::Kernel,
-                        Some(target_ref.clone()),
-                        Some(wid),
-                        Some(attempt_id),
-                        current_rev,
-                        current_rev,
-                        now_ms,
-                        KernelDomainEvent::DiffUpdated {
-                            base_oid: latest_head.clone(),
-                            candidate_oid: merged_oid.clone(),
-                            changed_paths: fetched.changed_paths.clone(),
-                            protected_paths: protected_hits.clone(),
-                            diff_summary: fetched.diff_text.chars().take(4000).collect(),
-                        },
+                let (re_protected_hits, re_tamper_reasons) = self
+                    .evaluate_candidate_tamper_and_protected(
+                        attempt_id,
+                        &latest_head,
+                        &merged_tree_oid,
+                        &re_changed_paths,
+                        &re_diff_text,
                     );
-                    self.emit(e_re_diff)?;
-                    let e_re_st = self.build_envelope(
+                let safe_re_diff = sanitize_diff_for_event(&re_diff_text);
+
+                if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                    a.base_oid = Some(latest_head.clone());
+                    a.candidate_oid = Some(merged_oid.clone());
+                    a.candidate_tree_oid = Some(merged_tree_oid.clone());
+                    a.last_diff_summary = Some(safe_re_diff.clone());
+                }
+
+                let e_re_diff = self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    rev_after_ver,
+                    rev_after_ver,
+                    now_ms,
+                    KernelDomainEvent::DiffUpdated {
+                        base_oid: latest_head.clone(),
+                        candidate_oid: merged_oid.clone(),
+                        changed_paths: re_changed_paths.clone(),
+                        protected_paths: re_protected_hits.clone(),
+                        diff_summary: safe_re_diff,
+                    },
+                );
+                self.emit(e_re_diff)?;
+
+                if !re_tamper_reasons.is_empty() {
+                    self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
+                    let reason_text = re_tamper_reasons.join("; ");
+                    let next_rev = rev_after_ver + 1;
+                    if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                        a.state = AttemptState::WaitingHuman;
+                        a.state_revision = next_rev;
+                    }
+                    let e_st = self.build_envelope(
                         Principal::Kernel,
                         Some(target_ref.clone()),
                         Some(wid),
                         Some(attempt_id),
-                        current_rev,
-                        rev_reverify,
+                        rev_after_ver,
+                        next_rev,
                         now_ms,
                         KernelDomainEvent::AttemptStateChanged {
                             from: AttemptState::ReadyToMerge,
-                            to: AttemptState::Verifying,
+                            to: AttemptState::WaitingHuman,
                             epoch,
-                            reason: None,
+                            reason: Some(WaitReason::Approval),
                         },
                     );
-                    self.emit(e_re_st)?;
-
-                    let rever_id = format!("ver-{}", self.next_verify_id);
-                    self.next_verify_id += 1;
-                    let rev_res = run_sandboxed_verification(
-                        self.repo_id,
-                        &target_ref,
-                        self.private_integration.path(),
-                        &latest_head,
-                        &merged_oid,
-                        &merged_tree_oid,
-                        self.policy_revision,
-                        recipe,
-                        sandbox,
-                        &mut self.permits,
-                        attempt_id,
-                        rever_id.clone(),
-                    )
-                    .await?;
-
-                    let rev_outcome: VerifyOutcome = rev_res.outcome.into();
-                    let rev_after_reverify = rev_reverify + 1;
-                    let e_rev_done = self.build_envelope(
+                    self.emit(e_st)?;
+                    let e_att = self.build_envelope(
                         Principal::Kernel,
-                        Some(target_ref.clone()),
+                        Some(target_ref),
                         Some(wid),
                         Some(attempt_id),
-                        rev_reverify,
-                        rev_after_reverify,
+                        next_rev,
+                        next_rev,
                         now_ms,
-                        KernelDomainEvent::VerificationCompleted {
-                            verification_id: rever_id,
-                            base_oid: latest_head.clone(),
-                            candidate_oid: merged_oid.clone(),
-                            tree_oid: merged_tree_oid.clone(),
-                            outcome: rev_outcome,
-                            policy_revision: self.policy_revision,
-                            env_id: format!("{:?}", sandbox.tier()),
-                            evidence_ref: rev_res.evidence_summary,
+                        KernelDomainEvent::AttentionRaised {
+                            attention: AttentionRequired {
+                                dedupe_key: format!("reverify-tamper:{}", attempt_id.0),
+                                reason: WaitReason::Approval,
+                                blocking: true,
+                                work_item_id: Some(wid),
+                                attempt_id: Some(attempt_id),
+                                request_id: None,
+                                summary: format!(
+                                    "Re-merged candidate blocked by anti-tamper/protected-path gate: {reason_text}"
+                                ),
+                                manifest_digest_hex: None,
+                                protected_paths: re_protected_hits,
+                            },
                         },
                     );
-                    self.emit(e_rev_done)?;
+                    self.emit(e_att)?;
+                    return Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Invalidated));
+                }
 
-                    let Some(new_proof) = rev_res.verified else {
+                let next_permit = match self.permits.acquire(attempt_id, true) {
+                    Ok(p) => p,
+                    Err(err) => {
                         self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
-                        let target_state = match rev_outcome {
-                            VerifyOutcome::Flaky | VerifyOutcome::InfraError => {
-                                AttemptState::WaitingHuman
-                            }
-                            _ => AttemptState::Failed,
-                        };
-                        if let Some(a) = self.attempts.get_mut(&attempt_id) {
-                            a.state = target_state;
-                            a.state_revision = rev_after_reverify;
-                        }
-                        return Ok(rev_outcome);
-                    };
-
-                    if let Some(a) = self.attempts.get_mut(&attempt_id) {
-                        a.state = AttemptState::ReadyToMerge;
-                        a.state_revision = rev_after_reverify;
+                        let _ = self.escalate_attempt_to_human(
+                            attempt_id,
+                            WaitReason::FlakyOrInfra,
+                            "reverify-permit",
+                            format!("Heavy permit unavailable for reverify: {err}"),
+                            now_ms,
+                        );
+                        return Err(err);
                     }
-                    current_base_oid = latest_head;
-                    current_candidate_oid = merged_oid;
-                    current_proof = new_proof;
-                    current_rev = rev_after_reverify;
+                };
+
+                let rev_reverify = rev_after_ver + 1;
+                if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                    a.state = AttemptState::Verifying;
+                    a.state_revision = rev_reverify;
                 }
-                Err(other) => {
-                    self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
-                    return Err(other);
-                }
+                let e_re_st = self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    rev_after_ver,
+                    rev_reverify,
+                    now_ms,
+                    KernelDomainEvent::AttemptStateChanged {
+                        from: AttemptState::ReadyToMerge,
+                        to: AttemptState::Verifying,
+                        epoch,
+                        reason: None,
+                    },
+                );
+                self.emit(e_re_st)?;
+
+                let rever_id = format!("ver-{}", self.next_verify_id);
+                self.next_verify_id += 1;
+
+                Ok(FinalizeVerifyStep::NeedsReverify(Box::new(PreparedVerification {
+                    attempt_id,
+                    work_item_id: wid,
+                    target_ref,
+                    epoch,
+                    base_oid: latest_head,
+                    head_oid: merged_oid,
+                    tree_oid: merged_tree_oid,
+                    changed_paths: re_changed_paths,
+                    protected_hits: re_protected_hits,
+                    pre_tamper_reasons: re_tamper_reasons,
+                    permit_id: next_permit,
+                    verification_id: rever_id,
+                    policy_revision: self.policy_revision,
+                    private_integration_path: self.private_integration.path().to_path_buf(),
+                    repo_id: self.repo_id,
+                    recipe: prepared.recipe,
+                    rev_ver: rev_reverify,
+                })))
             }
+            Err(other) => {
+                // F-12: always remove head-of-line entry and leave Attempt in an explicit recoverable state
+                self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
+                let _ = self.escalate_attempt_to_human(
+                    attempt_id,
+                    WaitReason::FlakyOrInfra,
+                    "merge-error",
+                    format!("Merge queue error: {other}"),
+                    now_ms,
+                );
+                Err(other)
+            }
+        }
+    }
+
+    /// Fetches candidate from isolated Attempt repo, executes kernel-owned sandboxed verification,
+    /// and commits via authoritative Git CAS (T7). Enforces Best-of-N unique winner (T1).
+    pub async fn verify_and_merge(
+        &mut self,
+        attempt_id: AttemptId,
+        recipe: &VerificationRecipe,
+        sandbox: &dyn SandboxProvider,
+        now_ms: u64,
+    ) -> Result<VerifyOutcome, KernelError> {
+        let mut prepared = match self.prepare_candidate_verification(attempt_id, recipe, now_ms)? {
+            PrepareVerifyResult::Blocked(out) => return Ok(out),
+            PrepareVerifyResult::Ready(p) => *p,
         };
-
-        let rev_int = current_rev + 1;
-        {
-            let a = self.attempts.get_mut(&attempt_id).unwrap();
-            a.state = AttemptState::Integrated;
-            a.state_revision = rev_int;
-        }
-        if let Some(w) = self.work_items.get_mut(&wid) {
-            w.state = WorkState::Succeeded;
-            w.winner_attempt_id = Some(attempt_id);
-        }
-
-        // Release exclusive lease to Retained and cancel sibling racing attempts (Best-of-N T1).
-        if let Some(lease) = self.active_leases.remove(&attempt_id) {
-            let _ = self.workspaces.release_to_retained(lease)?;
-        }
-        let siblings: Vec<(AttemptId, AttemptState, AttemptEpoch, u64)> = self
-            .attempts
-            .values()
-            .filter(|a| a.work_item_id == wid && a.id != attempt_id && !a.state.is_terminal())
-            .map(|a| (a.id, a.state, a.epoch, a.state_revision))
-            .collect();
-        for (sib, prev_state, sib_epoch, sib_rev) in siblings {
-            self.merge_queue.remove(&self.repo_id, &target_ref, sib);
-            if let Some(sib_lease) = self.active_leases.remove(&sib) {
-                let _ = self.workspaces.release_to_retained(sib_lease)?;
+        loop {
+            let vres = Self::execute_prepared_verification(&prepared, sandbox).await?;
+            match self.finalize_prepared_verification(prepared, vres, sandbox.tier(), now_ms)? {
+                FinalizeVerifyStep::Completed(out) => return Ok(out),
+                FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,
             }
-            if let Some(sa) = self.attempts.get_mut(&sib) {
-                sa.state = AttemptState::Cancelled;
-                sa.state_revision = sib_rev + 1;
-            }
-            let e_sib = self.build_envelope(
-                Principal::Kernel,
-                Some(target_ref.clone()),
-                Some(wid),
-                Some(sib),
-                sib_rev,
-                sib_rev + 1,
-                now_ms,
-                KernelDomainEvent::AttemptStateChanged {
-                    from: prev_state,
-                    to: AttemptState::Cancelled,
-                    epoch: sib_epoch,
-                    reason: None,
-                },
-            );
-            self.emit(e_sib)?;
         }
-
-        // Unlock downstream DAG dependents whose deps are ALL Succeeded
-        let now_runnable: Vec<WorkItemId> = self
-            .work_items
-            .values()
-            .filter(|w| {
-                w.state == WorkState::Blocked
-                    && w.dependencies.iter().all(|d| {
-                        self.work_items
-                            .get(d)
-                            .map(|dw| dw.state == WorkState::Succeeded)
-                            .unwrap_or(false)
-                    })
-            })
-            .map(|w| w.id)
-            .collect();
-        for rid in now_runnable {
-            let rtgt = if let Some(rw) = self.work_items.get_mut(&rid) {
-                rw.state = WorkState::Runnable;
-                Some(rw.target_ref.clone())
-            } else {
-                None
-            };
-            let e_unblock = self.build_envelope(
-                Principal::Kernel,
-                rtgt,
-                Some(rid),
-                None,
-                1,
-                2,
-                now_ms,
-                KernelDomainEvent::WorkStateChanged {
-                    from: WorkState::Blocked,
-                    to: WorkState::Runnable,
-                    winner_attempt_id: None,
-                },
-            );
-            self.emit(e_unblock)?;
-        }
-
-        let e_merge = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref.clone()),
-            Some(wid),
-            Some(attempt_id),
-            current_rev,
-            rev_int,
-            now_ms,
-            KernelDomainEvent::MergeCasCommitted {
-                old_oid: receipt.old_oid().to_string(),
-                new_oid: receipt.new_oid().to_string(),
-                tree_oid: receipt.tree_oid().to_string(),
-                verification_id: receipt.verification_id().to_string(),
-            },
-        );
-        self.emit(e_merge)?;
-        let e_int_st = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref.clone()),
-            Some(wid),
-            Some(attempt_id),
-            rev_int,
-            rev_int,
-            now_ms,
-            KernelDomainEvent::AttemptStateChanged {
-                from: AttemptState::ReadyToMerge,
-                to: AttemptState::Integrated,
-                epoch,
-                reason: None,
-            },
-        );
-        self.emit(e_int_st)?;
-        let e_res_review = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref.clone()),
-            Some(wid),
-            Some(attempt_id),
-            rev_int,
-            rev_int,
-            now_ms,
-            KernelDomainEvent::AttentionResolved {
-                dedupe_key: format!("review-ready:{}", attempt_id.0),
-                resolution: "verified-and-merged".to_string(),
-            },
-        );
-        self.emit(e_res_review)?;
-        let e_win = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref),
-            Some(wid),
-            Some(attempt_id),
-            1,
-            2,
-            now_ms,
-            KernelDomainEvent::WorkStateChanged {
-                from: WorkState::Running,
-                to: WorkState::Succeeded,
-                winner_attempt_id: Some(attempt_id),
-            },
-        );
-        self.emit(e_win)?;
-        Ok(VerifyOutcome::Passed)
     }
 
     pub fn safe_gc_workspace(

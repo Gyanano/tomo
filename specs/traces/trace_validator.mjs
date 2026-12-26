@@ -134,9 +134,16 @@ function stepState(state, ev) {
     case "SubmitCandidate": {
       const a = ensureAttempt(s, ev.attempt_id);
       if (ev.attempt_epoch !== a.epoch) return { ok: false, guard: "attempt_epoch == current_epoch", theorem: "F33" };
-      if (a.state !== "Executing") return { ok: false, guard: "attempt.state == Executing", theorem: "T7" };
+      // Allow initial submission from Executing OR CAS-reverify re-submission from ReadyToMerge
+      // (invalidating prior verified credentials so a fresh VerifyPassed is mandatory before CAS).
+      if (a.state !== "Executing" && a.state !== "ReadyToMerge") {
+        return { ok: false, guard: "attempt.state == Executing || ReadyToMerge", theorem: "T7" };
+      }
       a.state = "Verifying";
       a.cand_oid = ev.candidate_oid;
+      a.verified_base = null;
+      a.verified_cand = null;
+      a.verify_outcome = null;
       a.rev = ev.state_revision_to;
       return { ok: true, next: s };
     }

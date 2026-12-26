@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use ade_proto::WorkspaceId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::git_safe::WorkspaceError;
 
@@ -101,7 +102,10 @@ impl WorkspaceProvisioner for IsolatedPortComposeProvisioner {
         })?;
 
         let compose_project = format!("tomo-{}-ws-{}", self.repo_slug, workspace_id.0);
-        let socket_dir_str = format!("/tmp/tomo-sock-{}", workspace_id.0);
+        let mut h = Sha256::new();
+        h.update(self.repo_slug.as_bytes());
+        let repo_hash = hex::encode(h.finalize());
+        let socket_dir_str = format!("/tmp/tomo-s-{}-{}", &repo_hash[..6], workspace_id.0);
         let socket_dir = PathBuf::from(&socket_dir_str);
 
         let mut env_vars = BTreeMap::new();

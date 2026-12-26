@@ -2,16 +2,10 @@
 
 use std::fs;
 use std::process::Command;
-use std::sync::Arc;
 use std::time::Duration;
-
 use ade_kernel::server::{build_router, generate_session_token, spawn_projector_pump, AppState};
 use ade_kernel::Kernel;
 use ade_policy::CapSet;
-use ade_projector::{
-    ArbiterInboxProjector, DagTopologyProjector, DiffArtifactProjector, KanbanBoardProjector,
-    TimelineSwimlaneProjector,
-};
 use ade_proto::{
     ActionClass, ActionManifest, AttemptEpoch, KernelCommand, RepoId, SandboxTier, TargetRef,
     TrustLevel,
@@ -20,7 +14,6 @@ use ade_workspace::{CloneStrategy, PrivateIntegrationRepo, WorkspaceLayout};
 use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use tempfile::TempDir;
-use tokio::sync::{Mutex, RwLock};
 use tower::ServiceExt;
 
 fn init_repo(dir: &std::path::Path) {
@@ -78,18 +71,7 @@ async fn arbiter_channel_enforces_host_origin_token_and_csp() {
 
     let port = 49152u16;
     let token = generate_session_token();
-    let state = AppState {
-        kernel: Arc::new(Mutex::new(kernel)),
-        inbox: Arc::new(RwLock::new(ArbiterInboxProjector::new())),
-        diffs: Arc::new(RwLock::new(DiffArtifactProjector::new())),
-        kanban: Arc::new(RwLock::new(KanbanBoardProjector::new())),
-        dag: Arc::new(RwLock::new(DagTopologyProjector::new())),
-        timeline: Arc::new(RwLock::new(TimelineSwimlaneProjector::new())),
-        session_token: Arc::new(token.clone()),
-        bound_port: port,
-        editor_bin: "echo".into(),
-        human_principal: "alice".into(),
-    };
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
     tokio::time::sleep(Duration::from_millis(60)).await;
 
@@ -249,18 +231,7 @@ async fn readonly_websocket_streams_monotonic_cursor_deltas() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let token = generate_session_token();
-    let state = AppState {
-        kernel: Arc::new(Mutex::new(kernel)),
-        inbox: Arc::new(RwLock::new(ArbiterInboxProjector::new())),
-        diffs: Arc::new(RwLock::new(DiffArtifactProjector::new())),
-        kanban: Arc::new(RwLock::new(KanbanBoardProjector::new())),
-        dag: Arc::new(RwLock::new(DagTopologyProjector::new())),
-        timeline: Arc::new(RwLock::new(TimelineSwimlaneProjector::new())),
-        session_token: Arc::new(token.clone()),
-        bound_port: port,
-        editor_bin: "echo".into(),
-        human_principal: "alice".into(),
-    };
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
     let router = build_router(state.clone());
     let server_task = tokio::spawn(async move {
@@ -335,18 +306,7 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
 
     let port = 49200u16;
     let token = generate_session_token();
-    let state = AppState {
-        kernel: Arc::new(Mutex::new(kernel)),
-        inbox: Arc::new(RwLock::new(ArbiterInboxProjector::new())),
-        diffs: Arc::new(RwLock::new(DiffArtifactProjector::new())),
-        kanban: Arc::new(RwLock::new(KanbanBoardProjector::new())),
-        dag: Arc::new(RwLock::new(DagTopologyProjector::new())),
-        timeline: Arc::new(RwLock::new(TimelineSwimlaneProjector::new())),
-        session_token: Arc::new(token.clone()),
-        bound_port: port,
-        editor_bin: "echo".into(),
-        human_principal: "alice".into(),
-    };
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
     let app = build_router(state.clone());
 
@@ -371,7 +331,90 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
         "UI MUST NOT use innerHTML (zero-XSS invariant)"
     );
 
-    // 2. Launch a mock task via authenticated POST /api/v1/arbiter/tasks
+    // 2a. Shell-interpolated verify_recipe MUST be rejected (F-01)
+    let bad_shell_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Bad shell task",
+                        "prompt": "nope",
+                        "driver": "mock",
+                        "verify_recipe": { "program": "/bin/sh", "args": ["-c", "true"] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_shell_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2b. Launch a mock task WITHOUT verify_recipe -> verify-merge with empty {} MUST be rejected (F-01 zero-verify guard!)
+    let no_recipe_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Unconfigured recipe task",
+                        "prompt": "Write summary",
+                        "driver": "mock",
+                        "best_of_n": 1,
+                        "sandbox_tier": "native"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_recipe_resp.status(), StatusCode::OK);
+    let no_recipe_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(no_recipe_resp.into_body(), 64 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let no_recipe_aid = no_recipe_json["attempt_ids"][0].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let empty_vm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{no_recipe_aid}/verify-merge"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        empty_vm.status(),
+        StatusCode::BAD_REQUEST,
+        "verify-merge MUST reject missing verification recipe (no default true)"
+    );
+    assert_eq!(
+        PrivateIntegrationRepo::target_head_oid(&repo, "refs/heads/main").unwrap(),
+        init_head
+    );
+
+    // 2c. Launch a mock task WITH a frozen structured trusted verification recipe
     let create_resp = app
         .clone()
         .oneshot(
@@ -388,7 +431,11 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
                         "prompt": "Write a concise summary file",
                         "driver": "mock",
                         "best_of_n": 1,
-                        "sandbox_tier": "native"
+                        "sandbox_tier": "native",
+                        "verify_recipe": {
+                            "program": "test",
+                            "args": ["-f", "app.txt"]
+                        }
                     })
                     .to_string(),
                 ))
@@ -436,8 +483,11 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
         }
     }
 
-    // 3. Verify GET /api/v1/query/views exposes all 5 projectors + externalized layout
+    // 3. Verify GET /api/v1/query/views exposes all 5 projectors + attempt_workspaces + externalized layout
     assert_eq!(views_json["default_target_ref"], "refs/heads/main");
+    assert!(views_json["attempt_workspaces"][attempt_id.to_string()]
+        .as_u64()
+        .is_some());
     let state_dir_str = views_json["state_dir"].as_str().unwrap();
     let workspaces_dir_str = views_json["workspaces_dir"].as_str().unwrap();
     assert!(
@@ -454,7 +504,7 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
     assert!(!views_json["dag"]["nodes"].as_object().unwrap().is_empty());
     assert!(!views_json["timeline"]["lanes"].as_object().unwrap().is_empty());
 
-    // 4. Verify & Merge via authenticated POST /api/v1/arbiter/attempts/{id}/verify-merge
+    // 4. Verify & Merge executes the FROZEN per-task recipe (even with empty {} body)
     let vm_resp = app
         .clone()
         .oneshot(
@@ -480,7 +530,10 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
 
     // 5. Authoritative repo HEAD advanced AND ZERO untracked/.tomo/.ade files inside target repo!
     let new_head = PrivateIntegrationRepo::target_head_oid(&repo, "refs/heads/main").unwrap();
-    assert_ne!(new_head, init_head, "target repo refs/heads/main must advance after verify-merge");
+    assert_ne!(
+        new_head, init_head,
+        "target repo refs/heads/main must advance after verify-merge"
+    );
     assert!(!repo.join(".tomo").exists(), "target repo MUST NOT contain .tomo/");
     assert!(!repo.join(".ade").exists(), "target repo MUST NOT contain .ade/");
     let status_out = Command::new("git")
@@ -497,4 +550,67 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
         untracked.is_empty(),
         "expected ZERO untracked files inside target repo, found: {untracked:?}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mock_driver_refuses_preplanted_symlink_escape() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("target-repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    let outside_secret = tmp.path().join("outside-host-file.txt");
+    fs::write(&outside_secret, "UNTOUCHED\n").unwrap();
+
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    // Plant a symlink inside repo matching mock output filename `tomo-attempt-1.md`
+    symlink(&outside_secret, repo.join("tomo-attempt-1.md")).unwrap();
+    assert!(Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "tomo-attempt-1.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .current_dir(&repo)
+        .args(["commit", "-m", "plant symlink"])
+        .status()
+        .unwrap()
+        .success());
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
+    let port = 49201u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let app = build_router(state.clone());
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Symlink escape test",
+                        "prompt": "write",
+                        "driver": "mock"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Outside host file MUST remain completely untouched!
+    assert_eq!(fs::read_to_string(&outside_secret).unwrap(), "UNTOUCHED\n");
 }

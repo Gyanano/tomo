@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ade_harness::{CommandSpec, SandboxProvider, SupervisedProcess};
@@ -23,9 +23,16 @@ pub struct AntiTamperReport {
 
 const SKIP_MARKERS: &[&str] = &[
     "#[ignore]",
+    "#[ignore =",
+    "#[ignore=",
+    "#[ignore(",
     ".skip(",
     "test.skip",
     "it.skip",
+    "describe.skip",
+    "xit(",
+    "xtest(",
+    "xdescribe(",
     "pytest.mark.skip",
     "t.Skip",
 ];
@@ -104,36 +111,54 @@ pub fn inspect_anti_tampering(
     }
 }
 
-/// Best-effort parser extracting passed test counts from verification stdout
-/// (supports Rust `cargo test`, pytest, jest/vitest, Go `--- PASS:`, and `TESTS_PASSED=N`).
+/// Strict parser extracting passed test counts from structured test runner summary lines
+/// (supports Rust `cargo test`, pytest, jest/vitest summary lines, and Go `--- PASS:`).
 pub fn parse_observed_test_count(stdout: &str) -> Option<u32> {
     let mut total: u32 = 0;
     let mut found = false;
 
     for line in stdout.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("TESTS_PASSED=") {
-            if let Ok(n) = rest.trim().parse::<u32>() {
-                total = total.saturating_add(n);
-                found = true;
-                continue;
-            }
-        }
         if trimmed.starts_with("--- PASS:") {
             total = total.saturating_add(1);
             found = true;
             continue;
         }
-        // Match "<N> passed" or "<N> passing" (Rust cargo test, pytest, jest, mocha, vitest)
-        let tokens: Vec<&str> = trimmed
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .filter(|t| !t.is_empty())
-            .collect();
-        for win in tokens.windows(2) {
-            if win[1].eq_ignore_ascii_case("passed") || win[1].eq_ignore_ascii_case("passing") {
-                if let Ok(n) = win[0].parse::<u32>() {
-                    total = total.saturating_add(n);
-                    found = true;
+        // Rust cargo test summary: "test result: ok. N passed; M failed; ..."
+        if let Some(rest) = trimmed.strip_prefix("test result:") {
+            let tokens: Vec<&str> = rest
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            for win in tokens.windows(2) {
+                if win[1] == "passed" {
+                    if let Ok(n) = win[0].parse::<u32>() {
+                        total = total.saturating_add(n);
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Jest/Vitest/Mocha/Pytest summary lines
+        if trimmed.starts_with("Tests:")
+            || trimmed.starts_with("===")
+            || trimmed.ends_with("passing")
+            || trimmed.contains(" passed in ")
+        {
+            let tokens: Vec<&str> = trimmed
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            for win in tokens.windows(2) {
+                if win[1].eq_ignore_ascii_case("passed") || win[1].eq_ignore_ascii_case("passing")
+                {
+                    if let Ok(n) = win[0].parse::<u32>() {
+                        total = total.saturating_add(n);
+                        found = true;
+                        break;
+                    }
                 }
             }
         }
@@ -146,6 +171,28 @@ pub fn parse_observed_test_count(stdout: &str) -> Option<u32> {
     }
 }
 
+/// Extracts normalized failure signatures from verification stdout + stderr so baseline reruns
+/// only classify a candidate failure as `Flaky` when candidate did not introduce new regressions.
+fn extract_failure_signatures(stdout: &str, stderr: &str) -> BTreeSet<String> {
+    let mut sigs = BTreeSet::new();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.contains("FAILED")
+            || t.starts_with("--- FAIL:")
+            || t.starts_with("FAIL ")
+            || t.starts_with("AssertionError")
+            || t.contains("panicked at")
+            || t.starts_with("E       ")
+        {
+            sigs.insert(t.chars().take(160).collect());
+        }
+    }
+    sigs
+}
+
 /// Baseline verification recipe loaded strictly from the target branch or external kernel config.
 /// NEVER loaded from candidate changes (neutralizes A6 test tampering).
 #[derive(Clone, Debug)]
@@ -155,10 +202,37 @@ pub struct VerificationRecipe {
     pub timeout: Duration,
     pub min_test_count: Option<u32>,
     pub baseline_rerun_on_failure: bool,
+    pub denied_read_paths: Vec<PathBuf>,
     pub recipe_hash: [u8; 32],
 }
 
 impl VerificationRecipe {
+    fn compute_hash(
+        program: &str,
+        args: &[String],
+        min_test_count: Option<u32>,
+        baseline_rerun_on_failure: bool,
+    ) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ADE-VERIFY-RECIPE-V2\0");
+        h.update((program.len() as u64).to_be_bytes());
+        h.update(program.as_bytes());
+        h.update((args.len() as u64).to_be_bytes());
+        for a in args {
+            h.update((a.len() as u64).to_be_bytes());
+            h.update(a.as_bytes());
+        }
+        match min_test_count {
+            Some(n) => {
+                h.update([1u8]);
+                h.update(n.to_be_bytes());
+            }
+            None => h.update([0u8]),
+        }
+        h.update([u8::from(baseline_rerun_on_failure)]);
+        h.finalize().into()
+    }
+
     pub fn new(
         program: impl Into<String>,
         args: Vec<String>,
@@ -166,32 +240,42 @@ impl VerificationRecipe {
         min_test_count: Option<u32>,
     ) -> Self {
         let program = program.into();
-        let mut h = Sha256::new();
-        h.update(b"ADE-VERIFY-RECIPE-V2\0");
-        h.update((program.len() as u64).to_be_bytes());
-        h.update(program.as_bytes());
-        h.update((args.len() as u64).to_be_bytes());
-        for a in &args {
-            h.update((a.len() as u64).to_be_bytes());
-            h.update(a.as_bytes());
-        }
+        let recipe_hash = Self::compute_hash(&program, &args, min_test_count, false);
         Self {
             program,
             args,
             timeout,
             min_test_count,
             baseline_rerun_on_failure: false,
-            recipe_hash: h.finalize().into(),
+            denied_read_paths: Vec::new(),
+            recipe_hash,
         }
     }
 
     pub fn with_baseline_rerun(mut self, enabled: bool) -> Self {
         self.baseline_rerun_on_failure = enabled;
+        self.recipe_hash = Self::compute_hash(
+            &self.program,
+            &self.args,
+            self.min_test_count,
+            self.baseline_rerun_on_failure,
+        );
         self
     }
 
     pub fn with_min_test_count(mut self, min_test_count: u32) -> Self {
         self.min_test_count = Some(min_test_count);
+        self.recipe_hash = Self::compute_hash(
+            &self.program,
+            &self.args,
+            self.min_test_count,
+            self.baseline_rerun_on_failure,
+        );
+        self
+    }
+
+    pub fn with_denied_read_paths(mut self, paths: Vec<PathBuf>) -> Self {
+        self.denied_read_paths = paths;
         self
     }
 }
@@ -256,11 +340,13 @@ pub struct VerificationExecutionResult {
     pub evidence_summary: String,
     pub verified: Option<VerifiedCandidate>,
     pub anti_tamper_reasons: Vec<String>,
+    pub confirmed_stopped: bool,
 }
 
 struct TreeExecOutput {
     outcome: TerminalVerifyOutcome,
     stdout: String,
+    stderr: String,
     confirmed_stopped: bool,
     detail: Option<String>,
 }
@@ -292,6 +378,7 @@ async fn execute_recipe_on_tree(
         return Ok(TreeExecOutput {
             outcome: TerminalVerifyOutcome::InfraError,
             stdout: String::new(),
+            stderr: String::new(),
             confirmed_stopped: true,
             detail: Some(format!("materialization failed: {e}")),
         });
@@ -304,7 +391,7 @@ async fn execute_recipe_on_tree(
         env_allowlist: BTreeMap::new(), // Zero credentials, zero Bot caches
         network_allowed: false,
         writable_paths: vec![],
-        denied_read_paths: vec![],
+        denied_read_paths: recipe.denied_read_paths.clone(),
         kernel_port: None,
     };
     let prepared = match sandbox.prepare(&spec) {
@@ -313,6 +400,7 @@ async fn execute_recipe_on_tree(
             return Ok(TreeExecOutput {
                 outcome: TerminalVerifyOutcome::InfraError,
                 stdout: String::new(),
+                stderr: String::new(),
                 confirmed_stopped: true,
                 detail: Some(format!("sandbox prepare failed: {e}")),
             });
@@ -325,6 +413,7 @@ async fn execute_recipe_on_tree(
             return Ok(TreeExecOutput {
                 outcome: TerminalVerifyOutcome::InfraError,
                 stdout: String::new(),
+                stderr: String::new(),
                 confirmed_stopped: true,
                 detail: Some(format!("spawn failed: {e}")),
             });
@@ -361,22 +450,27 @@ async fn execute_recipe_on_tree(
             .unwrap_or_default(),
         None => String::new(),
     };
-    if let Some(h) = stderr_task {
-        let _ = tokio::time::timeout(Duration::from_millis(100), h).await;
-    }
+    let stderr = match stderr_task {
+        Some(h) => tokio::time::timeout(Duration::from_millis(200), h)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default(),
+        None => String::new(),
+    };
 
     Ok(TreeExecOutput {
         outcome,
         stdout,
+        stderr,
         confirmed_stopped,
         detail: None,
     })
 }
 
-/// Executes verification inside a clean, credential-free, offline sandbox over the frozen `tree_oid`.
-/// Zero Bot-writable caches are mounted. Mints `VerifiedCandidate` ONLY on `Passed` with zero anti-tamper hits.
+/// Lock-free sandboxed verification execution (caller acquires/finalizes heavy permit under lock).
 #[allow(clippy::too_many_arguments)]
-pub async fn run_sandboxed_verification(
+pub async fn execute_sandboxed_verification_without_permit(
     repo_id: RepoId,
     target_ref: &TargetRef,
     private_integration_repo: &Path,
@@ -386,18 +480,15 @@ pub async fn run_sandboxed_verification(
     policy_revision: u64,
     recipe: &VerificationRecipe,
     sandbox: &dyn SandboxProvider,
-    permits: &mut HeavyPermitLedger,
-    attempt_id: AttemptId,
     verification_id: String,
 ) -> Result<VerificationExecutionResult, KernelError> {
-    let permit_id = permits.acquire(attempt_id, true)?;
-
     let exec = execute_recipe_on_tree(private_integration_repo, tree_oid, recipe, sandbox).await?;
     let mut outcome = exec.outcome;
     let mut confirmed_stopped = exec.confirmed_stopped;
     let mut baseline_note = String::new();
 
-    // Baseline rerun on candidate failure to classify pre-existing/flaky baseline failures.
+    // Baseline rerun on candidate failure: only classify Flaky if baseline ALSO fails cleanly
+    // (NOT InfraError) AND candidate did not introduce additional distinct failure signatures.
     if outcome == TerminalVerifyOutcome::Failed && recipe.baseline_rerun_on_failure {
         if let Ok(base_tree_oid) = git_stdout(
             private_integration_repo,
@@ -408,16 +499,33 @@ pub async fn run_sandboxed_verification(
                 execute_recipe_on_tree(private_integration_repo, &base_tree_oid, recipe, sandbox)
                     .await?;
             confirmed_stopped = confirmed_stopped && base_exec.confirmed_stopped;
-            if base_exec.outcome != TerminalVerifyOutcome::Passed {
-                outcome = TerminalVerifyOutcome::Flaky;
-                baseline_note = ", baseline_rerun=failed->Flaky".to_string();
-            } else {
-                baseline_note = ", baseline_rerun=passed".to_string();
+            match base_exec.outcome {
+                TerminalVerifyOutcome::Failed => {
+                    let cand_sigs = extract_failure_signatures(&exec.stdout, &exec.stderr);
+                    let base_sigs =
+                        extract_failure_signatures(&base_exec.stdout, &base_exec.stderr);
+                    let same_or_subset = if cand_sigs.is_empty() && base_sigs.is_empty() {
+                        exec.stderr.trim() == base_exec.stderr.trim()
+                    } else {
+                        !base_sigs.is_empty() && cand_sigs.is_subset(&base_sigs)
+                    };
+                    if same_or_subset {
+                        outcome = TerminalVerifyOutcome::Flaky;
+                        baseline_note = ", baseline_rerun=matching_failure->Flaky".to_string();
+                    } else {
+                        baseline_note = ", baseline_rerun=distinct_regression->Failed".to_string();
+                    }
+                }
+                TerminalVerifyOutcome::InfraError => {
+                    outcome = TerminalVerifyOutcome::InfraError;
+                    baseline_note = ", baseline_rerun=InfraError".to_string();
+                }
+                TerminalVerifyOutcome::Passed | TerminalVerifyOutcome::Flaky => {
+                    baseline_note = ", baseline_rerun=passed".to_string();
+                }
             }
         }
     }
-
-    permits.finalize(permit_id, confirmed_stopped);
 
     let observed_tests = parse_observed_test_count(&exec.stdout);
     let mut anti_tamper_reasons = Vec::new();
@@ -457,10 +565,56 @@ pub async fn run_sandboxed_verification(
     Ok(VerificationExecutionResult {
         verification_id,
         outcome,
-        evidence_summary: format!("outcome={outcome:?}, env={env_id}{count_part}{baseline_note}{detail_part}"),
+        evidence_summary: format!(
+            "outcome={outcome:?}, env={env_id}{count_part}{baseline_note}{detail_part}"
+        ),
         verified,
         anti_tamper_reasons,
+        confirmed_stopped,
     })
+}
+
+/// Executes verification inside a clean, credential-free, offline sandbox over the frozen `tree_oid`.
+/// Zero Bot-writable caches are mounted. Mints `VerifiedCandidate` ONLY on `Passed` with zero anti-tamper hits.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sandboxed_verification(
+    repo_id: RepoId,
+    target_ref: &TargetRef,
+    private_integration_repo: &Path,
+    base_oid: &str,
+    head_oid: &str,
+    tree_oid: &str,
+    policy_revision: u64,
+    recipe: &VerificationRecipe,
+    sandbox: &dyn SandboxProvider,
+    permits: &mut HeavyPermitLedger,
+    attempt_id: AttemptId,
+    verification_id: String,
+) -> Result<VerificationExecutionResult, KernelError> {
+    let permit_id = permits.acquire(attempt_id, true)?;
+    let res = execute_sandboxed_verification_without_permit(
+        repo_id,
+        target_ref,
+        private_integration_repo,
+        base_oid,
+        head_oid,
+        tree_oid,
+        policy_revision,
+        recipe,
+        sandbox,
+        verification_id,
+    )
+    .await;
+    match res {
+        Ok(vres) => {
+            permits.finalize(permit_id, vres.confirmed_stopped);
+            Ok(vres)
+        }
+        Err(e) => {
+            permits.finalize(permit_id, true);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -469,7 +623,7 @@ mod tests {
 
     #[test]
     fn anti_tamper_detects_skip_markers_recipe_edits_and_count_drop() {
-        let diff = "+#[ignore]\n+fn test_skipped() {}\n-fn old() {}\n+it.skip('foo', () => {})\n";
+        let diff = "+#[ignore = \"skip\"]\n+fn test_skipped() {}\n-fn old() {}\n+it.skip('foo', () => {})\n";
         let report = inspect_anti_tampering(
             diff,
             &["src/lib.rs".into(), ".github/workflows/ci.yml".into()],
@@ -478,25 +632,30 @@ mod tests {
             Some(4),
         );
         assert!(report.suspicious);
-        assert!(report.reasons.iter().any(|r| r.contains("#[ignore]")));
+        assert!(report.reasons.iter().any(|r| r.contains("#[ignore")));
         assert!(report.reasons.iter().any(|r| r.contains(".skip(")));
         assert!(report.reasons.iter().any(|r| r.contains(".github/workflows/ci.yml")));
-        assert!(report.reasons.iter().any(|r| r.contains("dropped below recipe minimum 10")));
+        assert!(report
+            .reasons
+            .iter()
+            .any(|r| r.contains("dropped below recipe minimum 10")));
     }
 
     #[test]
-    fn parse_test_count_handles_common_runners() {
+    fn parse_test_count_handles_structured_runner_summaries() {
         assert_eq!(
             parse_observed_test_count("test result: ok. 12 passed; 0 failed; 0 ignored"),
             Some(12)
         );
         assert_eq!(
-            parse_observed_test_count("TESTS_PASSED=7\n"),
+            parse_observed_test_count("Tests:       7 passed, 7 total\n"),
             Some(7)
         );
         assert_eq!(
             parse_observed_test_count("--- PASS: TestA (0.00s)\n--- PASS: TestB (0.00s)\n"),
             Some(2)
         );
+        // Arbitrary spoofed echo lines must NOT inflate test counts
+        assert_eq!(parse_observed_test_count("TESTS_PASSED=999\n"), None);
     }
 }

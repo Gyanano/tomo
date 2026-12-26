@@ -72,6 +72,16 @@ impl MergeQueue {
             )));
         }
 
+        // Verify candidate commit strictly contains verified base_oid so CAS can never drop
+        // concurrent target commits (F-03 / T7).
+        if !private_integration.is_ancestor(proof.base_oid(), proof.head_oid()) {
+            return Err(KernelError::VerificationRejected(format!(
+                "candidate {} is not a descendant of verified base {}",
+                proof.head_oid(),
+                proof.base_oid()
+            )));
+        }
+
         // Authoritative Git CAS (`update-ref target new old`).
         private_integration.cas_advance_target_ref(
             authoritative_repo,

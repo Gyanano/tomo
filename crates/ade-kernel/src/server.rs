@@ -1,20 +1,24 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
-    auto_select_sandbox, detect_installed_clis, ClaudeCodeDriver, CodexDriver, DriverRole,
+    detect_installed_clis, ClaudeCodeDriver, CodexDriver, DriverRole, SandboxProvider,
     TurnStartSpec,
 };
 use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
 use ade_policy::{CapSet, PolicyAmendmentProof};
 use ade_projector::{
     ArbiterInboxProjector, DagTopologyProjector, DiffArtifactProjector, KanbanBoardProjector,
-    TimelineSwimlaneProjector, ViewProjector,
+    ProjectionError, TimelineSwimlaneProjector, ViewProjector,
 };
 use ade_proto::{
     ActorEvent, AttemptEpoch, AttemptId, EventEnvelope, KernelCommand, Principal, SandboxTier,
-    TrustLevel, TurnId, VerifyOutcome, WorkspaceId,
+    TrustLevel, TurnId, VerifyOutcome, WaitReason, WorkspaceId,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -24,25 +28,103 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
-use crate::orchestrator::Kernel;
+use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
 use crate::verify::VerificationRecipe;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 
+/// Coherent 5-projector bundle protected by a single `RwLock` so every query observes
+/// all 5 views at the EXACT same monotonic event-log cursor (F-17 / T9).
+pub struct ProjectedViews {
+    pub inbox: ArbiterInboxProjector,
+    pub diffs: DiffArtifactProjector,
+    pub kanban: KanbanBoardProjector,
+    pub dag: DagTopologyProjector,
+    pub timeline: TimelineSwimlaneProjector,
+}
+
+impl Default for ProjectedViews {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProjectedViews {
+    pub fn new() -> Self {
+        Self {
+            inbox: ArbiterInboxProjector::new(),
+            diffs: DiffArtifactProjector::new(),
+            kanban: KanbanBoardProjector::new(),
+            dag: DagTopologyProjector::new(),
+            timeline: TimelineSwimlaneProjector::new(),
+        }
+    }
+
+    fn apply_checked_all(&mut self, ev: &EventEnvelope) -> Result<(), ProjectionError> {
+        self.inbox.apply_checked(ev)?;
+        self.diffs.apply_checked(ev)?;
+        self.kanban.apply_checked(ev)?;
+        self.dag.apply_checked(ev)?;
+        self.timeline.apply_checked(ev)?;
+        Ok(())
+    }
+
+    fn rebuild_from(events: &[EventEnvelope]) -> Self {
+        let mut fresh = Self::new();
+        for ev in events {
+            let _ = fresh.inbox.apply_checked(ev);
+            let _ = fresh.diffs.apply_checked(ev);
+            let _ = fresh.kanban.apply_checked(ev);
+            let _ = fresh.dag.apply_checked(ev);
+            let _ = fresh.timeline.apply_checked(ev);
+        }
+        fresh
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriverStopState {
+    Running,
+    ConfirmedStopped,
+    Unknown,
+}
+
+pub struct DriverSupervisorHandle {
+    cancel_tx: Option<oneshot::Sender<()>>,
+    stop_rx: watch::Receiver<DriverStopState>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub kernel: Arc<Mutex<Kernel>>,
-    pub inbox: Arc<RwLock<ArbiterInboxProjector>>,
-    pub diffs: Arc<RwLock<DiffArtifactProjector>>,
-    pub kanban: Arc<RwLock<KanbanBoardProjector>>,
-    pub dag: Arc<RwLock<DagTopologyProjector>>,
-    pub timeline: Arc<RwLock<TimelineSwimlaneProjector>>,
+    pub views: Arc<RwLock<ProjectedViews>>,
+    pub drivers: Arc<Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>>,
     pub session_token: Arc<String>,
     pub bound_port: u16,
     pub editor_bin: String,
     pub human_principal: String,
+}
+
+impl AppState {
+    pub fn new(
+        kernel: Kernel,
+        session_token: String,
+        bound_port: u16,
+        editor_bin: String,
+        human_principal: String,
+    ) -> Self {
+        Self {
+            kernel: Arc::new(Mutex::new(kernel)),
+            views: Arc::new(RwLock::new(ProjectedViews::new())),
+            drivers: Arc::new(Mutex::new(BTreeMap::new())),
+            session_token: Arc::new(session_token),
+            bound_port,
+            editor_bin,
+            human_principal,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,6 +152,18 @@ fn default_sandbox_tier() -> String {
     "native".to_string()
 }
 
+/// Structured, shell-free verification recipe input (F-01: forbids `/bin/sh -c` and no-op `true`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct VerifyRecipeInput {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub min_test_count: Option<u32>,
+    #[serde(default)]
+    pub baseline_rerun_on_failure: bool,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateTaskRequest {
     pub title: String,
@@ -81,7 +175,7 @@ pub struct CreateTaskRequest {
     #[serde(default = "default_sandbox_tier")]
     pub sandbox_tier: String,
     #[serde(default)]
-    pub verify_cmd: Option<String>,
+    pub verify_recipe: Option<VerifyRecipeInput>,
     #[serde(default)]
     pub trust: Option<TrustLevel>,
 }
@@ -89,7 +183,7 @@ pub struct CreateTaskRequest {
 #[derive(Debug, Default, Deserialize)]
 pub struct VerifyMergeRequest {
     #[serde(default)]
-    pub verify_cmd: Option<String>,
+    pub verify_recipe: Option<VerifyRecipeInput>,
     #[serde(default)]
     pub sandbox_tier: Option<String>,
 }
@@ -109,6 +203,7 @@ pub struct ViewsResponse {
     pub state_dir: String,
     pub workspaces_dir: String,
     pub installed_clis: Vec<String>,
+    pub attempt_workspaces: BTreeMap<u64, u64>,
     pub inbox: ade_projector::ArbiterInboxSnapshot,
     pub diffs: ade_projector::DiffArtifactSnapshot,
     pub kanban: ade_projector::KanbanBoardSnapshot,
@@ -157,6 +252,72 @@ fn parse_sandbox_tier(raw: &str) -> Result<SandboxTier, (StatusCode, String)> {
     }
 }
 
+/// Validates and builds a frozen structured `VerificationRecipe` (F-01):
+/// - Rejects empty program names
+/// - Rejects shell interpreters (`sh`, `bash`, `zsh`, `dash`, `cmd`, `powershell`, etc.) to prevent shell interpolation
+/// - Rejects no-op commands (`true`, `:`) to prevent zero-verification merges.
+fn build_validated_recipe(input: &VerifyRecipeInput) -> Result<VerificationRecipe, (StatusCode, String)> {
+    let prog = input.program.trim();
+    if prog.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "verify_recipe.program must not be empty".to_string(),
+        ));
+    }
+    let base = FsPath::new(prog)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(prog)
+        .to_ascii_lowercase();
+    const FORBIDDEN_PROGRAMS: &[&str] = &[
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "ksh",
+        "csh",
+        "tcsh",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "pwsh",
+        "true",
+        ":",
+    ];
+    if FORBIDDEN_PROGRAMS.contains(&base.as_str()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "verify_recipe.program '{prog}' is forbidden (no shell interpolation or no-op true; specify an executable + structured args)"
+            ),
+        ));
+    }
+    let mut recipe = VerificationRecipe::new(
+        prog.to_string(),
+        input.args.clone(),
+        Duration::from_secs(30),
+        input.min_test_count,
+    );
+    if input.baseline_rerun_on_failure {
+        recipe = recipe.with_baseline_rerun(true);
+    }
+    Ok(recipe)
+}
+
+fn select_admitted_sandbox(
+    requested: SandboxTier,
+    trust: TrustLevel,
+) -> Result<Box<dyn SandboxProvider>, (StatusCode, String)> {
+    // F-04: UntrustedExternal tasks MUST run at >= NativeLightweight; NEVER silent Tier 0 downgrade!
+    let required = if trust == TrustLevel::UntrustedExternal {
+        requested.max(SandboxTier::NativeLightweight)
+    } else {
+        requested
+    };
+    select_sandbox_strict(required).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 /// Validates Host allowlist (anti-DNS-rebinding), Origin (anti-CSRF), and constant-time session token.
 fn verify_arbiter_request(
     headers: &HeaderMap,
@@ -200,45 +361,30 @@ fn verify_arbiter_request(
     Ok(())
 }
 
-async fn apply_event_to_projectors(state: &AppState, ev: &EventEnvelope) {
-    let _ = state.inbox.write().await.apply_checked(ev);
-    let _ = state.diffs.write().await.apply_checked(ev);
-    let _ = state.kanban.write().await.apply_checked(ev);
-    let _ = state.dag.write().await.apply_checked(ev);
-    let _ = state.timeline.write().await.apply_checked(ev);
+async fn apply_event_or_resync(state: &AppState, ev: &EventEnvelope) {
+    let needs_rebuild = {
+        let mut views = state.views.write().await;
+        views.apply_checked_all(ev).is_err()
+    };
+    if needs_rebuild {
+        let full = state.kernel.lock().await.event_log().to_vec();
+        *state.views.write().await = ProjectedViews::rebuild_from(&full);
+    }
 }
 
 pub fn spawn_projector_pump(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut rx = state.kernel.lock().await.subscribe();
-        // Catch up initial log
-        let initial = state.kernel.lock().await.event_log().to_vec();
-        for ev in &initial {
-            apply_event_to_projectors(&state, ev).await;
-        }
+        let (mut rx, initial) = {
+            let k = state.kernel.lock().await;
+            (k.subscribe(), k.event_log().to_vec())
+        };
+        *state.views.write().await = ProjectedViews::rebuild_from(&initial);
         loop {
             match rx.recv().await {
-                Ok(ev) => apply_event_to_projectors(&state, &ev).await,
+                Ok(ev) => apply_event_or_resync(&state, &ev).await,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // Resync all 5 projectors from kernel event log without blocking write plane (T9)
                     let full = state.kernel.lock().await.event_log().to_vec();
-                    let mut inbox = ArbiterInboxProjector::new();
-                    let mut diffs = DiffArtifactProjector::new();
-                    let mut kanban = KanbanBoardProjector::new();
-                    let mut dag = DagTopologyProjector::new();
-                    let mut timeline = TimelineSwimlaneProjector::new();
-                    for ev in &full {
-                        let _ = inbox.apply_checked(ev);
-                        let _ = diffs.apply_checked(ev);
-                        let _ = kanban.apply_checked(ev);
-                        let _ = dag.apply_checked(ev);
-                        let _ = timeline.apply_checked(ev);
-                    }
-                    *state.inbox.write().await = inbox;
-                    *state.diffs.write().await = diffs;
-                    *state.kanban.write().await = kanban;
-                    *state.dag.write().await = dag;
-                    *state.timeline.write().await = timeline;
+                    *state.views.write().await = ProjectedViews::rebuild_from(&full);
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -264,8 +410,9 @@ async fn serve_index(State(state): State<AppState>) -> Response {
 }
 
 async fn query_snapshot(State(state): State<AppState>) -> Json<SnapshotResponse> {
-    let (c1, inbox) = state.inbox.read().await.snapshot();
-    let (_c2, diffs) = state.diffs.read().await.snapshot();
+    let views = state.views.read().await;
+    let (c1, inbox) = views.inbox.snapshot();
+    let (_c2, diffs) = views.diffs.snapshot();
     Json(SnapshotResponse {
         cursor: c1,
         inbox,
@@ -274,20 +421,29 @@ async fn query_snapshot(State(state): State<AppState>) -> Json<SnapshotResponse>
 }
 
 async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
-    let (repo_path, default_target_ref, state_dir, workspaces_dir) = {
+    let (repo_path, default_target_ref, state_dir, workspaces_dir, attempt_workspaces) = {
         let k = state.kernel.lock().await;
+        let ws_map: BTreeMap<u64, u64> = k
+            .attempts
+            .iter()
+            .filter_map(|(aid, rec)| rec.workspace_id.map(|ws| (aid.0, ws.0)))
+            .collect();
         (
             k.authoritative_repo.to_string_lossy().to_string(),
             k.default_target_ref().0.clone(),
             k.state_dir().to_string_lossy().to_string(),
             k.workspaces_dir().to_string_lossy().to_string(),
+            ws_map,
         )
     };
-    let (cursor, inbox) = state.inbox.read().await.snapshot();
-    let (_, diffs) = state.diffs.read().await.snapshot();
-    let (_, kanban) = state.kanban.read().await.snapshot();
-    let (_, dag) = state.dag.read().await.snapshot();
-    let (_, timeline) = state.timeline.read().await.snapshot();
+
+    // Single read lock guarantees all 5 views share the exact same monotonic cursor (F-17).
+    let views = state.views.read().await;
+    let (cursor, inbox) = views.inbox.snapshot();
+    let (_, diffs) = views.diffs.snapshot();
+    let (_, kanban) = views.kanban.snapshot();
+    let (_, dag) = views.dag.snapshot();
+    let (_, timeline) = views.timeline.snapshot();
 
     Json(ViewsResponse {
         cursor,
@@ -296,6 +452,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         state_dir,
         workspaces_dir,
         installed_clis: detect_installed_clis(),
+        attempt_workspaces,
         inbox,
         diffs,
         kanban,
@@ -305,7 +462,8 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
 }
 
 async fn query_inbox(State(state): State<AppState>) -> Json<ade_projector::ArbiterInboxSnapshot> {
-    let (_, inbox) = state.inbox.read().await.snapshot();
+    let views = state.views.read().await;
+    let (_, inbox) = views.inbox.snapshot();
     Json(inbox)
 }
 
@@ -313,7 +471,8 @@ async fn query_diff(
     State(state): State<AppState>,
     Path(attempt_id): Path<u64>,
 ) -> Result<Json<ade_projector::AttemptView>, StatusCode> {
-    let (_, diffs) = state.diffs.read().await.snapshot();
+    let views = state.views.read().await;
+    let (_, diffs) = views.diffs.snapshot();
     diffs
         .attempts
         .get(&attempt_id)
@@ -331,13 +490,17 @@ async fn handle_ws_readonly(mut socket: WebSocket, state: AppState) {
     let mut interval = tokio::time::interval(Duration::from_millis(80));
     loop {
         interval.tick().await;
-        let (cursor, inbox) = state.inbox.read().await.snapshot();
+        let (cursor, inbox_pending) = {
+            let views = state.views.read().await;
+            let (c, inbox) = views.inbox.snapshot();
+            (c, inbox.items.values().filter(|i| !i.resolved).count())
+        };
         if cursor > last_sent_cursor {
             let msg = serde_json::json!({
                 "projector_version": ArbiterInboxProjector::PROJECTOR_VERSION,
                 "from_cursor_exclusive": last_sent_cursor,
                 "to_cursor_inclusive": cursor,
-                "inbox_pending": inbox.items.values().filter(|i| !i.resolved).count(),
+                "inbox_pending": inbox_pending,
             });
             if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                 break;
@@ -347,8 +510,54 @@ async fn handle_ws_readonly(mut socket: WebSocket, state: AppState) {
     }
 }
 
+/// Safely creates a new file inside `ws_path` using atomic `create_new(true)` (`O_CREAT | O_EXCL`),
+/// which POSIX guarantees refuses pre-existing files AND symbolic links (even dangling ones — F-05).
+fn write_mock_summary_no_symlink(ws_path: &FsPath, file_name: &str, content: &str) -> std::io::Result<()> {
+    let canon_ws = std::fs::canonicalize(ws_path)?;
+    let target = canon_ws.join(file_name);
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("refusing to overwrite existing file or symlink: {file_name}"),
+        ));
+    }
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&target)?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()
+}
+
+async fn cancel_and_wait_driver_stop(state: &AppState, attempt_id: AttemptId) -> bool {
+    let mut rx_opt = {
+        let mut drivers = state.drivers.lock().await;
+        drivers.get_mut(&attempt_id).map(|h| {
+            if let Some(tx) = h.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            h.stop_rx.clone()
+        })
+    };
+    let Some(ref mut rx) = rx_opt else {
+        // No live driver was registered for this attempt (e.g. direct kernel API test)
+        return true;
+    };
+    if *rx.borrow() == DriverStopState::ConfirmedStopped {
+        return true;
+    }
+    let wait_res = tokio::time::timeout(Duration::from_secs(2), async {
+        while rx.changed().await.is_ok() {
+            let st = *rx.borrow();
+            if st != DriverStopState::Running {
+                return st == DriverStopState::ConfirmedStopped;
+            }
+        }
+        *rx.borrow() == DriverStopState::ConfirmedStopped
+    })
+    .await;
+    wait_res.unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn spawn_attempt_driver_task(
+async fn spawn_attempt_driver_task(
     state: AppState,
     attempt_id: AttemptId,
     ws_path: PathBuf,
@@ -358,32 +567,76 @@ fn spawn_attempt_driver_task(
     prompt: String,
     driver_kind: String,
     sandbox_tier: SandboxTier,
+    sandbox_iso: ade_proto::IsolationCapabilities,
 ) {
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (stop_tx, stop_rx) = watch::channel(DriverStopState::Running);
+    state.drivers.lock().await.insert(
+        attempt_id,
+        DriverSupervisorHandle {
+            cancel_tx: Some(cancel_tx),
+            stop_rx,
+        },
+    );
+
     tokio::spawn(async move {
+        let started_at = Instant::now();
+        {
+            let mut k = state.kernel.lock().await;
+            if let Some(a) = k.attempts.get_mut(&attempt_id) {
+                a.turns_used = a.turns_used.saturating_add(1);
+            }
+        }
+
         if driver_kind == "mock" {
-            let summary_file = ws_path.join(format!("tomo-attempt-{}.md", attempt_id.0));
+            let file_name = format!("tomo-attempt-{}.md", attempt_id.0);
             let content = format!(
                 "# TOMO Mock Task Summary\n\n- Attempt: {}\n- Title: {}\n- Prompt: {}\n",
                 attempt_id.0, title, prompt
             );
-            let _ = std::fs::write(&summary_file, content);
+            let write_res = write_mock_summary_no_symlink(&ws_path, &file_name, &content);
+            let elapsed_ms = started_at.elapsed().as_millis() as u64;
 
             let mut k = state.kernel.lock().await;
-            let _ = k.commit_working_tree_if_dirty(
-                &ws_path,
-                &format!("tomo(mock): {title}"),
-            );
-            let _ = k.record_candidate_diff_and_attention(
-                attempt_id,
-                &format!("mock driver completed for '{title}'"),
-                sandbox_tier,
-                now_ms(),
-            );
+            if let Some(a) = k.attempts.get_mut(&attempt_id) {
+                a.active_wall_ms = a.active_wall_ms.saturating_add(elapsed_ms);
+            }
+            match write_res {
+                Ok(()) => {
+                    if let Err(err) = k.commit_working_tree_if_dirty(
+                        &ws_path,
+                        &format!("tomo(mock): {title}"),
+                    ) {
+                        let _ = k.escalate_attempt_to_human(
+                            attempt_id,
+                            WaitReason::FlakyOrInfra,
+                            "mock-commit-failed",
+                            format!("Mock workspace commit blocked: {err}"),
+                            now_ms(),
+                        );
+                    } else {
+                        let _ = k.record_candidate_diff_and_attention(
+                            attempt_id,
+                            &format!("mock driver completed for '{title}'"),
+                            sandbox_tier,
+                            now_ms(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    let _ = k.escalate_attempt_to_human(
+                        attempt_id,
+                        WaitReason::FlakyOrInfra,
+                        "mock-write-blocked",
+                        format!("Mock driver refused unsafe write: {err}"),
+                        now_ms(),
+                    );
+                }
+            }
+            let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
             return;
         }
 
-        let sandbox = auto_select_sandbox(sandbox_tier);
-        let iso = sandbox.capabilities().clone();
         let spec = TurnStartSpec {
             attempt_id,
             epoch: AttemptEpoch(1),
@@ -399,30 +652,44 @@ fn spawn_attempt_driver_task(
         };
 
         let handler_res = match driver_kind.as_str() {
-            "claude" => ClaudeCodeDriver::new(iso).start_live_turn(&spec),
-            "codex" => CodexDriver::new(iso).start_live_turn(&spec),
-            _ => return,
+            "claude" => ClaudeCodeDriver::new(sandbox_iso).start_live_turn(&spec),
+            "codex" => CodexDriver::new(sandbox_iso).start_live_turn(&spec),
+            _ => {
+                let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
+                return;
+            }
         };
 
         let mut handler = match handler_res {
             Ok(h) => h,
             Err(err) => {
+                // F-14: Escalate startup failure directly to WaitingHuman (no dead-end Cooldown)
                 let mut k = state.kernel.lock().await;
-                let _ = k.handle_rate_limit_or_offline(
+                let _ = k.escalate_attempt_to_human(
                     attempt_id,
-                    &format!("driver start failed: {err}"),
-                    false,
-                    None,
+                    WaitReason::FlakyOrInfra,
+                    "driver-start-failed",
+                    format!("Driver '{driver_kind}' failed to start: {err}"),
                     now_ms(),
                 );
+                let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
                 return;
             }
         };
 
         let mut final_summary = format!("{driver_kind} turn completed");
-        let max_ticks = 6_000u32; // up to 10 min polling at 100ms
+        let mut final_exit_code: Option<i32> = None;
+        let mut saw_terminated = false;
+        let mut was_cancelled = false;
+        let mut saw_rate_limit_or_auth = false;
+        let max_ticks = 6_000u32;
+
         for _ in 0..max_ticks {
-            let mut terminated = false;
+            if cancel_rx.try_recv().is_ok() {
+                was_cancelled = true;
+                let _ = handler.cancel_turn();
+                break;
+            }
             while let Some(ev) = handler.poll_domain_event() {
                 if let Some(sref) = handler.session_ref() {
                     let mut k = state.kernel.lock().await;
@@ -436,6 +703,7 @@ fn spawn_attempt_driver_task(
                         retry_after_ms,
                         auth_expired,
                     } => {
+                        saw_rate_limit_or_auth = true;
                         let mut k = state.kernel.lock().await;
                         let _ = k.handle_rate_limit_or_offline(
                             attempt_id,
@@ -445,27 +713,111 @@ fn spawn_attempt_driver_task(
                             now_ms(),
                         );
                     }
-                    ActorEvent::TurnTerminated { summary, .. } => {
+                    ActorEvent::TurnTerminated {
+                        exit_code, summary, ..
+                    } => {
+                        final_exit_code = exit_code;
                         final_summary = summary;
-                        terminated = true;
+                        saw_terminated = true;
                         break;
                     }
                     _ => {}
                 }
             }
-            if terminated {
+            if saw_terminated {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    was_cancelled = true;
+                    let _ = handler.cancel_turn();
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
         }
 
+        if !saw_terminated && !was_cancelled {
+            // Timed out waiting for turn termination: cancel physical process and do NOT commit!
+            let _ = handler.cancel_turn();
+        }
+
+        // Wait up to 2s for physical OS process stop confirmation (F-07)
+        for _ in 0..40 {
+            if handler.is_process_stopped() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let confirmed_stopped = handler.is_process_stopped();
+        let stop_state = if confirmed_stopped {
+            DriverStopState::ConfirmedStopped
+        } else {
+            DriverStopState::Unknown
+        };
+        let _ = stop_tx.send(stop_state);
+
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
         let mut k = state.kernel.lock().await;
         if let Some(sref) = handler.session_ref() {
             if let Some(a) = k.attempts.get_mut(&attempt_id) {
                 a.session_ref = Some(sref);
             }
         }
-        let _ = k.commit_working_tree_if_dirty(&ws_path, &format!("tomo({driver_kind}): {title}"));
+        if let Some(a) = k.attempts.get_mut(&attempt_id) {
+            a.active_wall_ms = a.active_wall_ms.saturating_add(elapsed_ms);
+        }
+
+        if was_cancelled {
+            return;
+        }
+        if !saw_terminated {
+            let _ = k.escalate_attempt_to_human(
+                attempt_id,
+                WaitReason::BudgetExhausted,
+                "driver-timeout",
+                format!("Driver '{driver_kind}' timed out before completing turn"),
+                now_ms(),
+            );
+            return;
+        }
+        if final_exit_code != Some(0) {
+            if !saw_rate_limit_or_auth {
+                let _ = k.escalate_attempt_to_human(
+                    attempt_id,
+                    WaitReason::FlakyOrInfra,
+                    "driver-nonzero-exit",
+                    format!(
+                        "Driver '{driver_kind}' exited with code {final_exit_code:?}: {final_summary}"
+                    ),
+                    now_ms(),
+                );
+            }
+            return;
+        }
+        if !confirmed_stopped {
+            let _ = k.escalate_attempt_to_human(
+                attempt_id,
+                WaitReason::RecoveryUnknown,
+                "driver-unconfirmed-stop",
+                "Physical driver process stop could not be confirmed; workspace held".to_string(),
+                now_ms(),
+            );
+            return;
+        }
+
+        if let Err(err) =
+            k.commit_working_tree_if_dirty(&ws_path, &format!("tomo({driver_kind}): {title}"))
+        {
+            let _ = k.escalate_attempt_to_human(
+                attempt_id,
+                WaitReason::FlakyOrInfra,
+                "driver-commit-blocked",
+                format!("Workspace snapshot commit blocked: {err}"),
+                now_ms(),
+            );
+            return;
+        }
         let _ = k.record_candidate_diff_and_attention(
             attempt_id,
             &final_summary,
@@ -490,7 +842,10 @@ async fn create_task(
     if !matches!(req.driver.as_str(), "claude" | "codex" | "mock") {
         return Err((
             StatusCode::BAD_REQUEST,
-            format!("invalid driver '{}' (expected claude, codex, or mock)", req.driver),
+            format!(
+                "invalid driver '{}' (expected claude, codex, or mock)",
+                req.driver
+            ),
         ));
     }
     if !(1..=3).contains(&req.best_of_n) {
@@ -499,10 +854,20 @@ async fn create_task(
             "best_of_n must be between 1 and 3".to_string(),
         ));
     }
-    let sandbox_tier = parse_sandbox_tier(&req.sandbox_tier)?;
+    let requested_tier = parse_sandbox_tier(&req.sandbox_tier)?;
     let trust = req.trust.unwrap_or(TrustLevel::HumanAuthored);
-    let ts = now_ms();
+    // F-04: Strictly admit sandbox capabilities (no silent Tier 0 downgrade!).
+    let admitted_sandbox = select_admitted_sandbox(requested_tier, trust)?;
+    let admitted_tier = admitted_sandbox.tier();
+    let admitted_iso = admitted_sandbox.capabilities();
 
+    // F-01: Validate and freeze structured verification recipe if provided at task creation.
+    let frozen_recipe = match &req.verify_recipe {
+        Some(spec) => Some(build_validated_recipe(spec)?),
+        None => None,
+    };
+
+    let ts = now_ms();
     let (wid, target_ref, state_dir, auth_repo, launched) = {
         let mut k = state.kernel.lock().await;
         let target_ref = k.default_target_ref().clone();
@@ -518,6 +883,10 @@ async fn create_task(
                 ts,
             )
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        if let Some(recipe) = frozen_recipe {
+            k.set_work_item_recipe(wid, recipe)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
 
         let mut launched = Vec::with_capacity(req.best_of_n);
         for _ in 0..req.best_of_n {
@@ -544,8 +913,10 @@ async fn create_task(
             title.clone(),
             req.prompt.clone(),
             req.driver.clone(),
-            sandbox_tier,
-        );
+            admitted_tier,
+            admitted_iso.clone(),
+        )
+        .await;
     }
 
     Ok(Json(serde_json::json!({
@@ -553,7 +924,7 @@ async fn create_task(
         "work_item_id": wid.0,
         "attempt_ids": attempt_ids,
         "target_ref": target_ref.0,
-        "verify_cmd": req.verify_cmd,
+        "sandbox_tier": admitted_tier,
     })))
 }
 
@@ -573,55 +944,130 @@ async fn verify_and_merge_attempt(
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
     };
 
-    let tier = match req.sandbox_tier.as_deref() {
-        Some(raw) => parse_sandbox_tier(raw)?,
-        None => SandboxTier::NativeLightweight,
-    };
-    let sandbox = auto_select_sandbox(tier);
-    let recipe = match req.verify_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(cmd) => VerificationRecipe::new(
-            "/bin/sh".to_string(),
-            vec!["-c".to_string(), cmd.to_string()],
-            Duration::from_secs(30),
-            None,
-        ),
-        None => VerificationRecipe::new(
-            "/bin/sh".to_string(),
-            vec!["-c".to_string(), "true".to_string()],
-            Duration::from_secs(10),
-            None,
-        ),
-    };
-
     let aid = AttemptId(attempt_id);
-    let mut k = state.kernel.lock().await;
-    let ws_info = k.attempts.get(&aid).and_then(|a| {
-        a.workspace_id.and_then(|ws| {
-            k.workspaces
-                .path(ws)
-                .map(|p| (ws, p.to_path_buf()))
-        })
-    });
-    if let Some((_, ref ws_path)) = ws_info {
-        let _ = k.commit_working_tree_if_dirty(ws_path, "tomo: snapshot before verify");
-    }
 
-    let outcome = k
-        .verify_and_merge(aid, &recipe, sandbox.as_ref(), now_ms())
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    // F-07: Refuse verify-merge if physical writer driver is still active!
+    let driver_stop_state = {
+        let drivers = state.drivers.lock().await;
+        drivers.get(&aid).map(|h| *h.stop_rx.borrow())
+    };
+    if driver_stop_state == Some(DriverStopState::Running) {
+        return Err((
+            StatusCode::CONFLICT,
+            "cannot verify & merge while attempt driver process is still running".to_string(),
+        ));
+    }
+    let confirmed_stopped = match driver_stop_state {
+        Some(DriverStopState::ConfirmedStopped) | None => true,
+        Some(DriverStopState::Running | DriverStopState::Unknown) => false,
+    };
+
+    // F-01 & F-04 & F-18: Resolve frozen recipe + strict sandbox + Stage 1 under short lock
+    let (mut prepared, sandbox, ws_id_opt, work_item_id) = {
+        let mut k = state.kernel.lock().await;
+        let (wid, trust, ws_info, frozen_recipe) = {
+            let a = k
+                .attempts
+                .get(&aid)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, format!("attempt {attempt_id} not found")))?;
+            let w = k
+                .work_items
+                .get(&a.work_item_id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
+            let ws_info = a.workspace_id.and_then(|ws| {
+                k.workspaces.path(ws).map(|p| (ws, p.to_path_buf()))
+            });
+            (w.id, w.trust, ws_info, w.verify_recipe.clone())
+        };
+
+        // F-01: Frozen recipe mandatory; NO default `/bin/sh -c true`!
+        let recipe = match frozen_recipe {
+            Some(r) => r,
+            None => match &req.verify_recipe {
+                Some(spec) => {
+                    let r = build_validated_recipe(spec)?;
+                    k.set_work_item_recipe(wid, r.clone())
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+                    r
+                }
+                None => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "no trusted verification recipe configured for this work item (zero-verify merge forbidden)"
+                            .to_string(),
+                    ));
+                }
+            },
+        };
+
+        let requested_tier = match req.sandbox_tier.as_deref() {
+            Some(raw) => parse_sandbox_tier(raw)?,
+            None => SandboxTier::NativeLightweight,
+        };
+        let sandbox = select_admitted_sandbox(requested_tier, trust)?;
+
+        if let Some((_, ref ws_path)) = ws_info {
+            k.commit_working_tree_if_dirty(ws_path, "tomo: snapshot before verify")
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+
+        match k
+            .prepare_candidate_verification(aid, &recipe, now_ms())
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        {
+            PrepareVerifyResult::Blocked(out) => {
+                return Ok(Json(serde_json::json!({
+                    "ok": false,
+                    "attempt_id": attempt_id,
+                    "outcome": out,
+                    "backup_ref": null,
+                })));
+            }
+            PrepareVerifyResult::Ready(p) => (*p, sandbox, ws_info.map(|(ws, _)| ws), wid),
+        }
+    };
+
+    // F-18: Execute sandboxed verification OUTSIDE global `Mutex<Kernel>`!
+    let outcome = loop {
+        let vres = Kernel::execute_prepared_verification(&prepared, sandbox.as_ref())
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let step = {
+            let mut k = state.kernel.lock().await;
+            k.finalize_prepared_verification(prepared, vres, sandbox.tier(), now_ms())
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        };
+        match step {
+            FinalizeVerifyStep::Completed(out) => break out,
+            FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,
+        }
+    };
 
     let mut backup_ref = None;
     if outcome == VerifyOutcome::Passed {
-        if let Some((ws_id, _)) = ws_info {
-            if let Ok(bref) = k.safe_gc_workspace(ws_id, true, now_ms()) {
+        // Cancel any racing Best-of-N sibling driver tasks on the same work item (F-07)
+        let sibling_ids: Vec<AttemptId> = {
+            let k = state.kernel.lock().await;
+            k.attempts
+                .values()
+                .filter(|a| a.work_item_id == work_item_id && a.id != aid)
+                .map(|a| a.id)
+                .collect()
+        };
+        for sib in sibling_ids {
+            let _ = cancel_and_wait_driver_stop(&state, sib).await;
+        }
+
+        if let Some(ws_id) = ws_id_opt {
+            let mut k = state.kernel.lock().await;
+            if let Ok(bref) = k.safe_gc_workspace(ws_id, confirmed_stopped, now_ms()) {
                 backup_ref = Some(bref);
             }
         }
     }
 
     Ok(Json(serde_json::json!({
-        "ok": true,
+        "ok": outcome == VerifyOutcome::Passed,
         "attempt_id": attempt_id,
         "outcome": outcome,
         "backup_ref": backup_ref,
@@ -641,6 +1087,13 @@ async fn arbiter_command(
         AuthMethod::IpcSessionSecret,
     )
     .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+
+    // F-07: On Abort, signal live driver cancellation & await stop confirmation BEFORE releasing lease!
+    let abort_confirmed_stopped = if let KernelCommand::Abort { attempt_id, .. } = &cmd {
+        cancel_and_wait_driver_stop(&state, *attempt_id).await
+    } else {
+        true
+    };
 
     let ts = now_ms();
     let result = {
@@ -702,8 +1155,18 @@ async fn arbiter_command(
                 .steer_attempt(&decision, attempt_id, instruction, ts)
                 .map(|seq| serde_json::json!({ "ok": true, "command_seq": seq })),
             KernelCommand::Abort { attempt_id, .. } => k
-                .abort_attempt(&decision, attempt_id, ts)
-                .map(|_| serde_json::json!({ "ok": true })),
+                .abort_attempt_with_stop_confirmation(
+                    &decision,
+                    attempt_id,
+                    abort_confirmed_stopped,
+                    ts,
+                )
+                .map(|_| {
+                    serde_json::json!({
+                        "ok": true,
+                        "confirmed_stopped": abort_confirmed_stopped
+                    })
+                }),
             KernelCommand::ResolveUnknownEffect {
                 effect_id,
                 mark_committed,

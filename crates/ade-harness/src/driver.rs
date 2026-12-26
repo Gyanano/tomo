@@ -1,14 +1,18 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ade_proto::{
     ActorEvent, ActorEventEnvelope, AttemptEpoch, AttemptId, HarnessCapabilities,
-    IsolationCapabilities, RequestId, SandboxTier, SessionRef, TurnId,
+    IsolationCapabilities, ProcessState, RequestId, SandboxTier, SessionRef, TurnId,
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::oneshot;
+
+const MAX_LIVE_EVENT_QUEUE: usize = 1024;
+const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
 
 use crate::sandbox::{auto_select_sandbox, CommandSpec, HarnessError, SandboxProvider};
 use crate::supervisor::SupervisedProcess;
@@ -45,6 +49,10 @@ pub trait ActorHandler: Send {
     fn send_steer(&mut self, command_seq: u64, instruction: &str) -> Result<SteerOutcome, HarnessError>;
     fn cancel_turn(&mut self) -> Result<(), HarnessError>;
     fn session_ref(&self) -> Option<SessionRef>;
+    /// Returns true ONLY when the underlying physical OS process has been confirmed stopped.
+    fn is_process_stopped(&self) -> bool {
+        true
+    }
 }
 
 pub trait HarnessDriver: Send + Sync {
@@ -331,8 +339,13 @@ pub fn build_claude_args(spec: &TurnStartSpec) -> Vec<String> {
         permission_mode.to_string(),
     ];
     if let Some(ref s) = spec.resume {
-        args.push("--resume".to_string());
-        args.push(s.session_id.clone());
+        if !s.session_id.starts_with('-') && !s.session_id.is_empty() {
+            args.push("--resume".to_string());
+            args.push(s.session_id.clone());
+        }
+    }
+    if spec.prompt.starts_with('-') {
+        args.push("--".to_string());
     }
     args.push(spec.prompt.clone());
     args
@@ -341,7 +354,8 @@ pub fn build_claude_args(spec: &TurnStartSpec) -> Vec<String> {
 /// Builds CLI arguments for `codex exec` with §6.2 sandbox nesting negotiation.
 pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<String> {
     let mut nesting_flags = Vec::new();
-    if outer_tier >= SandboxTier::NativeLightweight {
+    // Never bypass sandbox/approvals for ReviewerReadOnly; always enforce read-only sandbox!
+    if outer_tier >= SandboxTier::NativeLightweight && spec.role == DriverRole::Coder {
         nesting_flags.push("--dangerously-bypass-approvals-and-sandbox".to_string());
     } else {
         let mode = match spec.role {
@@ -357,10 +371,17 @@ pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<St
             "exec".to_string(),
             "resume".to_string(),
             s.session_id.clone(),
-            spec.prompt.clone(),
-            "--json".to_string(),
         ];
-        args.extend(nesting_flags);
+        if spec.prompt.starts_with('-') {
+            args.push("--json".to_string());
+            args.extend(nesting_flags);
+            args.push("--".to_string());
+            args.push(spec.prompt.clone());
+        } else {
+            args.push(spec.prompt.clone());
+            args.push("--json".to_string());
+            args.extend(nesting_flags);
+        }
         args
     } else {
         let mut args = vec![
@@ -371,6 +392,9 @@ pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<St
             spec.work_dir.to_string_lossy().to_string(),
         ];
         args.extend(nesting_flags);
+        if spec.prompt.starts_with('-') {
+            args.push("--".to_string());
+        }
         args.push(spec.prompt.clone());
         args
     }
@@ -379,6 +403,7 @@ pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<St
 struct LiveActorHandler {
     events: Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
     session_ref: Arc<Mutex<Option<SessionRef>>>,
+    process_stopped: Arc<AtomicBool>,
     cancel_tx: Option<oneshot::Sender<()>>,
     queued_steers: Vec<(u64, String)>,
 }
@@ -403,6 +428,10 @@ impl ActorHandler for LiveActorHandler {
     fn session_ref(&self) -> Option<SessionRef> {
         self.session_ref.lock().ok()?.clone()
     }
+
+    fn is_process_stopped(&self) -> bool {
+        self.process_stopped.load(Ordering::SeqCst)
+    }
 }
 
 impl Drop for LiveActorHandler {
@@ -419,19 +448,22 @@ fn build_turn_command_spec(
     dot_config_dir: &str,
     spec: &TurnStartSpec,
 ) -> CommandSpec {
-    let mut writable_paths = vec![spec.work_dir.clone()];
-    if let Ok(tmpdir) = std::env::var("TMPDIR") {
-        if !tmpdir.is_empty() {
-            writable_paths.push(PathBuf::from(tmpdir));
+    let mut writable_paths = Vec::new();
+    if spec.role == DriverRole::Coder {
+        writable_paths.push(spec.work_dir.clone());
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            if !tmpdir.is_empty() {
+                writable_paths.push(PathBuf::from(tmpdir));
+            }
         }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let config_dir = PathBuf::from(home).join(dot_config_dir);
-        if config_dir.exists() {
-            writable_paths.push(config_dir);
+        if let Ok(home) = std::env::var("HOME") {
+            let config_dir = PathBuf::from(home).join(dot_config_dir);
+            if config_dir.exists() {
+                writable_paths.push(config_dir);
+            }
         }
+        writable_paths.extend(spec.extra_writable_paths.iter().cloned());
     }
-    writable_paths.extend(spec.extra_writable_paths.iter().cloned());
 
     CommandSpec {
         program,
@@ -456,6 +488,17 @@ fn push_envelope(
     let seq = *next_seq;
     *next_seq += 1;
     if let Ok(mut q) = events.lock() {
+        // Bound event queue memory (F-15): evict oldest non-terminal progress event if full.
+        if q.len() >= MAX_LIVE_EVENT_QUEUE {
+            if let Some(pos) = q
+                .iter()
+                .position(|e| matches!(e.payload, ActorEvent::ProgressUpdated { .. }))
+            {
+                q.remove(pos);
+            } else {
+                q.pop_front();
+            }
+        }
         q.push_back(ActorEventEnvelope {
             attempt_id,
             attempt_epoch: epoch,
@@ -467,6 +510,38 @@ fn push_envelope(
             payload,
         });
     }
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        // Drain rest of oversized line to next newline without unbounded buffering
+        loop {
+            let avail = reader.fill_buf().await?;
+            if avail.is_empty() {
+                break;
+            }
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = avail.len();
+            reader.consume(len);
+        }
+        buf.truncate(max_bytes);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).to_string()))
 }
 
 fn spawn_live_turn(
@@ -495,10 +570,12 @@ fn spawn_live_turn(
 
     let events = Arc::new(Mutex::new(VecDeque::new()));
     let session_ref = Arc::new(Mutex::new(spec.resume.clone()));
+    let process_stopped = Arc::new(AtomicBool::new(false));
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
 
     let events_bg = Arc::clone(&events);
     let session_bg = Arc::clone(&session_ref);
+    let stopped_bg = Arc::clone(&process_stopped);
     let attempt_id = spec.attempt_id;
     let epoch = spec.epoch;
     let turn_id = spec.turn_id;
@@ -522,44 +599,59 @@ fn spawn_live_turn(
             })
         });
 
-        let mut lines = BufReader::new(stdout).lines();
+        let mut reader = BufReader::new(stdout);
         let mut next_seq: u64 = 1;
-        let mut saw_terminated = false;
+        let mut deferred_terminated: Option<ActorEvent> = None;
         let mut cancelled = false;
 
         loop {
             tokio::select! {
                 _ = &mut cancel_rx, if !cancelled => {
                     cancelled = true;
-                    let _ = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+                    let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+                    if st == ProcessState::Stopped {
+                        stopped_bg.store(true, Ordering::SeqCst);
+                    }
                     break;
                 }
-                line_res = lines.next_line() => {
+                line_res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
                     match line_res {
                         Ok(Some(line)) => {
                             let (maybe_sid, maybe_ev) = parser(&line);
                             if let Some(sid) = maybe_sid {
-                                if let Ok(mut guard) = session_bg.lock() {
-                                    *guard = Some(SessionRef {
-                                        harness: harness_name.to_string(),
-                                        cli_version: "cli".to_string(),
-                                        session_id: sid,
-                                        last_turn: turn_id,
-                                    });
+                                // Validate SessionRef immutability & safe format (F-11):
+                                // bind once per turn; ignore unexpected session_id drift or flag-like values.
+                                if !sid.starts_with('-') && sid.len() <= 256 {
+                                    if let Ok(mut guard) = session_bg.lock() {
+                                        let should_set = match guard.as_ref() {
+                                            None => true,
+                                            Some(existing) => existing.session_id == sid,
+                                        };
+                                        if should_set {
+                                            *guard = Some(SessionRef {
+                                                harness: harness_name.to_string(),
+                                                cli_version: "stream-v1".to_string(),
+                                                session_id: sid,
+                                                last_turn: turn_id,
+                                            });
+                                        }
+                                    }
                                 }
                             }
                             if let Some(ev) = maybe_ev {
                                 if matches!(ev, ActorEvent::TurnTerminated { .. }) {
-                                    saw_terminated = true;
+                                    // Hold TurnTerminated until OS child exit is confirmed (F-07)
+                                    deferred_terminated = Some(ev);
+                                } else {
+                                    push_envelope(
+                                        &events_bg,
+                                        attempt_id,
+                                        epoch,
+                                        turn_id,
+                                        &mut next_seq,
+                                        ev,
+                                    );
                                 }
-                                push_envelope(
-                                    &events_bg,
-                                    attempt_id,
-                                    epoch,
-                                    turn_id,
-                                    &mut next_seq,
-                                    ev,
-                                );
                             }
                         }
                         Ok(None) | Err(_) => break,
@@ -569,58 +661,6 @@ fn spawn_live_turn(
         }
 
         if cancelled {
-            if !saw_terminated {
-                push_envelope(
-                    &events_bg,
-                    attempt_id,
-                    epoch,
-                    turn_id,
-                    &mut next_seq,
-                    ActorEvent::TurnTerminated {
-                        exit_code: None,
-                        summary: "turn cancelled".to_string(),
-                        candidate_branch: None,
-                    },
-                );
-            }
-            return;
-        }
-
-        let exit_code = tokio::select! {
-            _ = &mut cancel_rx => {
-                cancelled = true;
-                let _ = proc.terminate_and_confirm(Duration::from_millis(500)).await;
-                None
-            }
-            wait_res = proc.wait_with_timeout(Duration::from_secs(5)) => {
-                match wait_res {
-                    Ok(Some(status)) => status.code(),
-                    _ => {
-                        let _ = proc.terminate_and_confirm(Duration::from_millis(500)).await;
-                        None
-                    }
-                }
-            }
-        };
-
-        if !saw_terminated {
-            let stderr_note = match stderr_task {
-                Some(handle) => tokio::time::timeout(Duration::from_millis(200), handle)
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .unwrap_or_default(),
-                None => String::new(),
-            };
-            let summary = if cancelled {
-                "turn cancelled".to_string()
-            } else if exit_code == Some(0) {
-                "turn completed".to_string()
-            } else if !stderr_note.is_empty() {
-                stderr_note.chars().take(240).collect()
-            } else {
-                format!("process exited with code {exit_code:?}")
-            };
             push_envelope(
                 &events_bg,
                 attempt_id,
@@ -628,17 +668,89 @@ fn spawn_live_turn(
                 turn_id,
                 &mut next_seq,
                 ActorEvent::TurnTerminated {
-                    exit_code,
-                    summary,
+                    exit_code: None,
+                    summary: "turn cancelled".to_string(),
                     candidate_branch: None,
                 },
             );
+            return;
         }
+
+        let exit_code = tokio::select! {
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+                if st == ProcessState::Stopped {
+                    stopped_bg.store(true, Ordering::SeqCst);
+                }
+                None
+            }
+            wait_res = proc.wait_with_timeout(Duration::from_secs(5)) => {
+                match wait_res {
+                    Ok(Some(status)) => {
+                        stopped_bg.store(true, Ordering::SeqCst);
+                        status.code()
+                    }
+                    _ => {
+                        let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+                        if st == ProcessState::Stopped {
+                            stopped_bg.store(true, Ordering::SeqCst);
+                        }
+                        None
+                    }
+                }
+            }
+        };
+
+        if let Some(ev) = deferred_terminated {
+            if !cancelled {
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    &mut next_seq,
+                    ev,
+                );
+                return;
+            }
+        }
+
+        let stderr_note = match stderr_task {
+            Some(handle) => tokio::time::timeout(Duration::from_millis(200), handle)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default(),
+            None => String::new(),
+        };
+        let summary = if cancelled {
+            "turn cancelled".to_string()
+        } else if exit_code == Some(0) {
+            "turn completed".to_string()
+        } else if !stderr_note.is_empty() {
+            stderr_note.chars().take(240).collect()
+        } else {
+            format!("process exited with code {exit_code:?}")
+        };
+        push_envelope(
+            &events_bg,
+            attempt_id,
+            epoch,
+            turn_id,
+            &mut next_seq,
+            ActorEvent::TurnTerminated {
+                exit_code,
+                summary,
+                candidate_branch: None,
+            },
+        );
     });
 
     Ok(Box::new(LiveActorHandler {
         events,
         session_ref,
+        process_stopped,
         cancel_tx: Some(cancel_tx),
         queued_steers: Vec::new(),
     }))

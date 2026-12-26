@@ -131,14 +131,37 @@ pub struct WorkspaceManager {
 
 impl WorkspaceManager {
     pub fn new(root_dir: impl AsRef<Path>, strategy: CloneStrategy) -> Result<Self, WorkspaceError> {
+        Self::new_with_watermarks(root_dir, strategy, 1, 1)
+    }
+
+    /// Initializes `WorkspaceManager` preserving monotonic workspace IDs and lease generations
+    /// across restarts by combining WAL watermarks with any pre-existing `ws-<N>` directories on disk.
+    pub fn new_with_watermarks(
+        root_dir: impl AsRef<Path>,
+        strategy: CloneStrategy,
+        min_next_id: u64,
+        min_next_gen: u64,
+    ) -> Result<Self, WorkspaceError> {
         let root_dir = ensure_dir_exists(root_dir.as_ref())?;
         let quarantine_dir = ensure_dir_exists(&root_dir.join(".reclaiming"))?;
+        let mut next_id = min_next_id.max(1);
+        if let Ok(entries) = fs::read_dir(&root_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if let Some(rest) = name.strip_prefix("ws-") {
+                        if let Ok(id) = rest.parse::<u64>() {
+                            next_id = next_id.max(id.saturating_add(1));
+                        }
+                    }
+                }
+            }
+        }
         Ok(Self {
             root_dir,
             quarantine_dir,
             strategy,
-            next_id: 1,
-            next_gen: 1,
+            next_id,
+            next_gen: min_next_gen.max(1),
             records: BTreeMap::new(),
         })
     }

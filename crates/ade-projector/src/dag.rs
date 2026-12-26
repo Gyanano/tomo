@@ -59,11 +59,31 @@ impl ViewProjector for DagTopologyProjector {
         self.cursor
     }
 
-    fn from_snapshot(cursor: u64, snapshot: Self::Snapshot) -> Self {
+    fn from_snapshot(cursor: u64, mut snapshot: Self::Snapshot) -> Self {
         let mut attempt_to_work = BTreeMap::new();
-        for (&wid, node) in &snapshot.nodes {
-            for att in &node.attempts {
-                attempt_to_work.insert(att.attempt_id.0, wid);
+        // Deduplicate any AttemptId deterministically across nodes so snapshot round-trip
+        // always matches sequential apply (T9).
+        let node_ids: Vec<u64> = snapshot.nodes.keys().copied().collect();
+        let mut removals: Vec<(u64, AttemptId)> = Vec::new();
+        for wid in node_ids {
+            if let Some(node) = snapshot.nodes.get_mut(&wid) {
+                let mut seen = BTreeMap::new();
+                for att in node.attempts.drain(..) {
+                    seen.insert(att.attempt_id.0, att);
+                }
+                node.attempts = seen.into_values().collect();
+                for att in &node.attempts {
+                    if let Some(prev_wid) = attempt_to_work.insert(att.attempt_id.0, wid) {
+                        if prev_wid != wid {
+                            removals.push((prev_wid, att.attempt_id));
+                        }
+                    }
+                }
+            }
+        }
+        for (prev_wid, aid) in removals {
+            if let Some(prev_node) = snapshot.nodes.get_mut(&prev_wid) {
+                prev_node.attempts.retain(|a| a.attempt_id != aid);
             }
         }
         Self {
@@ -116,6 +136,17 @@ impl ViewProjector for DagTopologyProjector {
                 parent_attempt_id, ..
             } => event.attempt_id.and_then(|aid| {
                 let wid = event.work_item_id?;
+                if !self.nodes.contains_key(&wid.0) {
+                    return None;
+                }
+                // Remove any prior association of `aid` on a different work node
+                if let Some(prev_wid) = self.attempt_to_work.insert(aid.0, wid.0) {
+                    if prev_wid != wid.0 {
+                        if let Some(prev_node) = self.nodes.get_mut(&prev_wid) {
+                            prev_node.attempts.retain(|a| a.attempt_id != aid);
+                        }
+                    }
+                }
                 let node = self.nodes.get_mut(&wid.0)?;
                 let attempt = DagAttemptNode {
                     attempt_id: aid,
@@ -126,8 +157,8 @@ impl ViewProjector for DagTopologyProjector {
                     *existing = attempt.clone();
                 } else {
                     node.attempts.push(attempt.clone());
+                    node.attempts.sort_by_key(|a| a.attempt_id.0);
                 }
-                self.attempt_to_work.insert(aid.0, wid.0);
                 Some(DagTopologyDelta::AttemptNodeUpdated {
                     work_item_id: wid,
                     attempt,

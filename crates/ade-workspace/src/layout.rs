@@ -80,18 +80,108 @@ impl WorkspaceLayout {
             Some(p) => p.to_path_buf(),
             None => resolve_base()?.join("workspaces").join(&repo_slug),
         };
-        let wal_path = state_dir.join("tomo-kernel.db");
-        let private_integration_dir = state_dir.join("private-integration");
+
+        let state_dir_real = resolve_canonical_including_nonexistent(&state_dir)?;
+        let workspaces_dir_real = resolve_canonical_including_nonexistent(&workspaces_dir)?;
+
+        if paths_overlap(&state_dir_real, &canonical_repo) {
+            return Err(WorkspaceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "state_dir ({}) must not overlap target repository ({})",
+                    state_dir_real.display(),
+                    canonical_repo.display()
+                ),
+            )));
+        }
+        if paths_overlap(&workspaces_dir_real, &canonical_repo) {
+            return Err(WorkspaceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "workspaces_dir ({}) must not overlap target repository ({})",
+                    workspaces_dir_real.display(),
+                    canonical_repo.display()
+                ),
+            )));
+        }
+        if paths_overlap(&state_dir_real, &workspaces_dir_real) {
+            return Err(WorkspaceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "state_dir ({}) and workspaces_dir ({}) must not overlap",
+                    state_dir_real.display(),
+                    workspaces_dir_real.display()
+                ),
+            )));
+        }
+
+        let final_state_dir = if state_dir.is_absolute() {
+            state_dir
+        } else {
+            state_dir_real
+        };
+        let final_workspaces_dir = if workspaces_dir.is_absolute() {
+            workspaces_dir
+        } else {
+            workspaces_dir_real
+        };
+        let wal_path = final_state_dir.join("tomo-kernel.db");
+        let private_integration_dir = final_state_dir.join("private-integration");
 
         Ok(Self {
             repo_slug,
             canonical_repo,
-            state_dir,
+            state_dir: final_state_dir,
             wal_path,
             private_integration_dir,
-            workspaces_dir,
+            workspaces_dir: final_workspaces_dir,
         })
     }
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// Resolves symlinks on the nearest existing ancestor and normalizes remaining components
+/// so nonexistent target paths cannot alias inside the target repository via symlinks or `..`.
+fn resolve_canonical_including_nonexistent(path: &Path) -> Result<PathBuf, WorkspaceError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        if let Some(name) = existing.file_name() {
+            tail.push(name.to_os_string());
+        }
+        match existing.parent() {
+            Some(parent) => existing = parent,
+            None => break,
+        }
+    }
+    let mut resolved = if existing.exists() {
+        std::fs::canonicalize(existing)?
+    } else {
+        existing.to_path_buf()
+    };
+    for comp in tail.into_iter().rev() {
+        if comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            if !resolved.pop() {
+                return Err(WorkspaceError::UnsafeArchivePath(
+                    path.to_string_lossy().to_string(),
+                ));
+            }
+            continue;
+        }
+        resolved.push(comp);
+    }
+    Ok(resolved)
 }
 
 /// Detect the repository's default symbolic `HEAD` target ref, falling back to `refs/heads/main`.
