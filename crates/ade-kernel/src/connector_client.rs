@@ -26,6 +26,21 @@ impl JsonRpcTicketClient {
         args: &[&str],
         auth_token_over_stdin: Option<&str>,
     ) -> Result<Self, KernelError> {
+        Self::spawn_and_initialize_with_params(
+            binary,
+            args,
+            json!({
+                "protocol_version": "2.0",
+                "auth_token": auth_token_over_stdin,
+            }),
+        )
+    }
+
+    pub fn spawn_and_initialize_with_params(
+        binary: &Path,
+        args: &[&str],
+        init_params: serde_json::Value,
+    ) -> Result<Self, KernelError> {
         let mut cmd = Command::new(binary);
         cmd.args(args)
             .env_clear()
@@ -65,13 +80,7 @@ impl JsonRpcTicketClient {
             },
         };
 
-        let init_res = client.call(
-            "initialize",
-            json!({
-                "protocol_version": "2.0",
-                "auth_token": auth_token_over_stdin,
-            }),
-        )?;
+        let init_res = client.call("initialize", init_params)?;
         client.capabilities = serde_json::from_value(init_res)
             .map_err(|e| KernelError::Connector(format!("invalid capabilities: {e}")))?;
         Ok(client)

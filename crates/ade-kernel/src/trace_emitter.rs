@@ -17,8 +17,20 @@ pub fn export_wal_events_to_jsonl(
     let mut records = Vec::new();
     let mut pending_cand: std::collections::BTreeMap<u64, String> = Default::default();
     let mut last_ws: std::collections::BTreeMap<u64, (u64, u64, String)> = Default::default();
+    let mut last_verify_start: std::collections::BTreeMap<u64, usize> = Default::default();
+    for (idx, ev) in events.iter().enumerate() {
+        if let KernelDomainEvent::AttemptStateChanged {
+            to: ade_proto::AttemptState::Verifying,
+            ..
+        } = &ev.payload
+        {
+            if let Some(aid) = ev.attempt_id {
+                last_verify_start.insert(aid.0, idx);
+            }
+        }
+    }
 
-    for ev in events {
+    for (idx, ev) in events.iter().enumerate() {
         let mut rec = match &ev.payload {
             KernelDomainEvent::WorkspaceTransitioned {
                 workspace_id,
@@ -133,12 +145,16 @@ pub fn export_wal_events_to_jsonl(
                 ..
             } => {
                 let aid = ev.attempt_id.map(|a| a.0).unwrap_or(0);
-                let mut r = CanonicalTraceRecord::new(ev.seq_id, "SubmitCandidate");
-                r.attempt_id = Some(aid);
-                r.attempt_epoch = Some(epoch.0);
-                r.candidate_oid = pending_cand.get(&aid).cloned();
-                r.state_revision_to = Some(ev.state_revision_to);
-                Some(r)
+                if last_verify_start.get(&aid).copied().unwrap_or(idx) > idx {
+                    None
+                } else {
+                    let mut r = CanonicalTraceRecord::new(ev.seq_id, "SubmitCandidate");
+                    r.attempt_id = Some(aid);
+                    r.attempt_epoch = Some(epoch.0);
+                    r.candidate_oid = pending_cand.get(&aid).cloned();
+                    r.state_revision_to = Some(ev.state_revision_to);
+                    Some(r)
+                }
             }
             KernelDomainEvent::DiffUpdated { candidate_oid, .. } => {
                 if let Some(aid) = ev.attempt_id {
@@ -152,23 +168,33 @@ pub fn export_wal_events_to_jsonl(
                 outcome: VerifyOutcome::Passed,
                 ..
             } => {
-                let mut r = CanonicalTraceRecord::new(ev.seq_id, "VerifyPassed");
-                r.attempt_id = ev.attempt_id.map(|a| a.0);
-                r.base_oid = Some(base_oid.clone());
-                r.candidate_oid = Some(candidate_oid.clone());
-                r.verified_oid = Some(candidate_oid.clone());
-                r.verify_outcome = Some("Passed".to_string());
-                r.state_revision_to = Some(ev.state_revision_to);
-                Some(r)
+                let aid = ev.attempt_id.map(|a| a.0).unwrap_or(0);
+                if last_verify_start.get(&aid).copied().unwrap_or(0) > idx {
+                    None
+                } else {
+                    let mut r = CanonicalTraceRecord::new(ev.seq_id, "VerifyPassed");
+                    r.attempt_id = ev.attempt_id.map(|a| a.0);
+                    r.base_oid = Some(base_oid.clone());
+                    r.candidate_oid = Some(candidate_oid.clone());
+                    r.verified_oid = Some(candidate_oid.clone());
+                    r.verify_outcome = Some("Passed".to_string());
+                    r.state_revision_to = Some(ev.state_revision_to);
+                    Some(r)
+                }
             }
             KernelDomainEvent::VerificationCompleted {
                 outcome: VerifyOutcome::Flaky,
                 ..
             } => {
-                let mut r = CanonicalTraceRecord::new(ev.seq_id, "VerifyFlaky");
-                r.attempt_id = ev.attempt_id.map(|a| a.0);
-                r.verify_outcome = Some("Flaky".to_string());
-                Some(r)
+                let aid = ev.attempt_id.map(|a| a.0).unwrap_or(0);
+                if last_verify_start.get(&aid).copied().unwrap_or(0) > idx {
+                    None
+                } else {
+                    let mut r = CanonicalTraceRecord::new(ev.seq_id, "VerifyFlaky");
+                    r.attempt_id = ev.attempt_id.map(|a| a.0);
+                    r.verify_outcome = Some("Flaky".to_string());
+                    Some(r)
+                }
             }
             KernelDomainEvent::MergeCasCommitted {
                 old_oid, new_oid, ..

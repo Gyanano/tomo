@@ -17,10 +17,11 @@ pub use credentials::{
 };
 pub use error::KernelError;
 pub use merge_queue::MergeQueue;
-pub use orchestrator::{AttemptRecord, Kernel, WorkItemRecord};
+pub use orchestrator::{AttemptRecord, Kernel, ResumeStrategy, WorkItemRecord};
 pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, RevalidatedRuntimeState};
 pub use trace_emitter::export_wal_events_to_jsonl;
 pub use verify::{
-    run_sandboxed_verification, HeavyPermitLedger, VerificationExecutionResult, VerificationRecipe,
+    inspect_anti_tampering, parse_observed_test_count, run_sandboxed_verification,
+    AntiTamperReport, HeavyPermitLedger, VerificationExecutionResult, VerificationRecipe,
 };
 pub use wal::{patch_contains_secret_indicator, EffectRecord, HeavyReservationRecord, WalStore};

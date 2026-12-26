@@ -13,6 +13,10 @@ name = "ade-local-connector"
 path = "src/bin/ade-local-connector.rs"
 
 [[bin]]
+name = "ade-github-connector"
+path = "src/bin/ade-github-connector.rs"
+
+[[bin]]
 name = "ade-server"
 path = "src/bin/ade-server.rs"
 required-features = ["server"]
