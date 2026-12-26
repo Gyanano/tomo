@@ -29,7 +29,7 @@ impl MergeQueue {
 
     pub fn head(&self, repo_id: &RepoId, target_ref: &TargetRef) -> Option<AttemptId> {
         self.queues
-            .get(&(repo_id.clone(), target_ref.clone()))
+            .get(&(*repo_id, target_ref.clone()))
             .and_then(|q| q.front().copied())
     }
 

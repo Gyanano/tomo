@@ -6,7 +6,16 @@ license.workspace = true
 
 [features]
 default = []
-server = ["dep:ade-projector", "dep:axum", "dep:tower"]
+server = ["dep:ade-projector", "dep:axum", "dep:tower", "dep:getrandom"]
+
+[[bin]]
+name = "ade-local-connector"
+path = "src/bin/ade-local-connector.rs"
+
+[[bin]]
+name = "ade-server"
+path = "src/bin/ade-server.rs"
+required-features = ["server"]
 
 [dependencies]
 ade-proto.workspace = true
@@ -26,11 +35,14 @@ tempfile.workspace = true
 ade-projector = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 
 [dev-dependencies]
 trybuild.workspace = true
 proptest.workspace = true
 ade-projector.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 
 [lints]
 workspace = true

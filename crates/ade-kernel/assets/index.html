@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ADE Arbiter Console (Phase 1)</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #171a21;
+      --border: #2a303c;
+      --text: #e6e9ef;
+      --muted: #939db2;
+      --accent: #4c8bf5;
+      --danger: #e5534b;
+      --warn: #d29922;
+      --ok: #3fb950;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.45;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--panel);
+    }
+    header h1 { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: 0.02em; }
+    .status { font-size: 12px; color: var(--muted); }
+    main {
+      display: grid; grid-template-columns: 380px 1fr; gap: 16px;
+      padding: 16px 20px; max-width: 1400px; margin: 0 auto;
+    }
+    .panel {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+      padding: 16px; min-height: 220px;
+    }
+    .panel h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.06em; }
+    .card {
+      border: 1px solid var(--border); border-radius: 6px; padding: 12px; margin-bottom: 10px;
+      background: #12151b; cursor: pointer;
+    }
+    .card.selected { border-color: var(--accent); }
+    .badge {
+      display: inline-block; padding: 2px 6px; border-radius: 4px; font-size: 11px;
+      font-weight: 600; background: #262c36; color: var(--text); margin-right: 6px;
+    }
+    .badge.warn { background: rgba(210,153,34,0.18); color: var(--warn); }
+    .badge.danger { background: rgba(229,83,75,0.18); color: var(--danger); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    button {
+      padding: 6px 10px; border-radius: 5px; border: 1px solid var(--border);
+      background: #202530; color: var(--text); cursor: pointer; font-size: 12px;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.danger { background: rgba(229,83,75,0.16); border-color: var(--danger); color: var(--danger); }
+    pre {
+      margin: 8px 0 0; padding: 10px; border-radius: 6px; background: #0b0d11;
+      border: 1px solid var(--border); overflow: auto; font-size: 12px; max-height: 360px;
+    }
+    .meta { margin-top: 4px; font-size: 11px; color: var(--muted); }
+    .summary { margin-top: 6px; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+    .empty { color: var(--muted); font-size: 13px; }
+    @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ADE Arbiter Console · Phase 1</h1>
+    <div class="status" id="conn-status">Connecting…</div>
+  </header>
+  <main>
+    <section class="panel">
+      <h2>Arbiter Inbox</h2>
+      <div id="inbox-list" class="empty">No pending items.</div>
+    </section>
+    <section class="panel">
+      <h2>Read-Only Diff &amp; ActionManifest</h2>
+      <div id="diff-view" class="empty">Select an inbox item to inspect its frozen manifest and diff.</div>
+      <div class="actions">
+        <button id="btn-readonly" disabled>Open Read-Only</button>
+        <button id="btn-takeover" disabled>Take Over Turn Boundary</button>
+        <button id="btn-return" disabled>Return to Bot</button>
+      </div>
+    </section>
+  </main>
+  <script nonce="__ADE_NONCE__">
+    const hashParams = new URLSearchParams(location.hash.slice(1));
+    const token = hashParams.get("token") || "";
+    const statusEl = document.getElementById("conn-status");
+    const inboxEl = document.getElementById("inbox-list");
+    const diffEl = document.getElementById("diff-view");
+    const btnReadOnly = document.getElementById("btn-readonly");
+    const btnTakeOver = document.getElementById("btn-takeover");
+    const btnReturn = document.getElementById("btn-return");
+    let currentCursor = 0;
+    let selectedAttemptId = null;
+    let selectedWorkspaceId = null;
+
+    function updateEditorButtons() {
+      const enabled = Boolean(token && selectedWorkspaceId != null);
+      btnReadOnly.disabled = !enabled;
+      btnTakeOver.disabled = !enabled;
+      btnReturn.disabled = !enabled;
+    }
+
+    function clearEl(el) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+    }
+
+    function mkBadge(text, cls) {
+      const span = document.createElement("span");
+      span.className = "badge " + cls;
+      span.textContent = text;
+      return span;
+    }
+
+    async function postJson(url, payload) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-ADE-Arbiter-Token": token
+        },
+        body: JSON.stringify(payload)
+      });
+      if (!res.ok) {
+        statusEl.textContent = "Request failed: HTTP " + res.status;
+        return null;
+      }
+      return res.json();
+    }
+
+    async function sendCommand(payload) {
+      const out = await postJson("/api/v1/arbiter/command", payload);
+      if (out) await refreshSnapshot();
+    }
+
+    btnReadOnly.onclick = () => {
+      if (selectedWorkspaceId != null) {
+        postJson("/api/v1/arbiter/open-editor", { workspace_id: selectedWorkspaceId, mode: "read_only" });
+      }
+    };
+    btnTakeOver.onclick = () => {
+      if (selectedWorkspaceId != null) {
+        postJson("/api/v1/arbiter/open-editor", { workspace_id: selectedWorkspaceId, mode: "take_over" });
+      }
+    };
+    btnReturn.onclick = () => {
+      if (selectedWorkspaceId != null) {
+        sendCommand({ kind: "ReturnWorkspace", workspace_id: selectedWorkspaceId, human_id: "local-human" });
+      }
+    };
+
+    function renderDiff(data, attemptId) {
+      clearEl(diffEl);
+      const attempt = data.diffs && data.diffs.attempts && data.diffs.attempts[attemptId];
+      if (!attempt) {
+        diffEl.textContent = "No diff recorded yet for this item.";
+        return;
+      }
+      const header = document.createElement("div");
+      header.className = "summary";
+      header.textContent =
+        "Attempt #" + attempt.attempt_id +
+        " · State: " + attempt.state +
+        " · Verify: " + attempt.verify_outcome;
+      diffEl.appendChild(header);
+
+      if (attempt.pending_manifest) {
+        const pre = document.createElement("pre");
+        pre.textContent = JSON.stringify(attempt.pending_manifest, null, 2);
+        diffEl.appendChild(pre);
+      }
+      if (attempt.diff_summary) {
+        const pre = document.createElement("pre");
+        pre.textContent = attempt.diff_summary;
+        diffEl.appendChild(pre);
+      }
+    }
+
+    function renderSnapshot(data) {
+      currentCursor = data.cursor || 0;
+      statusEl.textContent =
+        "Cursor #" + currentCursor + (token ? " · Arbiter Authenticated" : " · Read-Only");
+      const items = Object.values((data.inbox && data.inbox.items) || {}).filter((i) => !i.resolved);
+      clearEl(inboxEl);
+      if (items.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = "No pending items.";
+        inboxEl.appendChild(empty);
+        return;
+      }
+      for (const item of items) {
+        const a = item.attention;
+        const card = document.createElement("div");
+        card.className = "card" + (selectedAttemptId === a.attempt_id ? " selected" : "");
+
+        const badges = document.createElement("div");
+        badges.appendChild(mkBadge(String(a.reason || "Attention"), "warn"));
+        if (a.protected_paths && a.protected_paths.length) {
+          badges.appendChild(mkBadge("Protected: " + a.protected_paths.join(", "), "danger"));
+        }
+        card.appendChild(badges);
+
+        const summary = document.createElement("div");
+        summary.className = "summary";
+        summary.textContent = a.summary || "";
+        card.appendChild(summary);
+
+        if (a.manifest_digest_hex) {
+          const digest = document.createElement("div");
+          digest.className = "meta";
+          digest.textContent = "digest: " + a.manifest_digest_hex.slice(0, 16) + "…";
+          card.appendChild(digest);
+        }
+
+        if (a.attempt_id != null && a.request_id != null && token) {
+          const acts = document.createElement("div");
+          acts.className = "actions";
+
+          const approve = document.createElement("button");
+          approve.className = "primary";
+          approve.textContent = "Approve";
+          approve.onclick = (e) => {
+            e.stopPropagation();
+            sendCommand({
+              kind: "ApproveOneShot",
+              attempt_id: a.attempt_id,
+              request_id: a.request_id,
+              expires_at_ms: Date.now() + 60000
+            });
+          };
+
+          const reject = document.createElement("button");
+          reject.textContent = "Reject";
+          reject.onclick = (e) => {
+            e.stopPropagation();
+            sendCommand({
+              kind: "CommentAndReject",
+              attempt_id: a.attempt_id,
+              request_id: a.request_id,
+              comment: "Rejected from Arbiter Inbox",
+              fail_attempt: false
+            });
+          };
+
+          const abort = document.createElement("button");
+          abort.className = "danger";
+          abort.textContent = "Abort";
+          abort.onclick = (e) => {
+            e.stopPropagation();
+            sendCommand({
+              kind: "Abort",
+              attempt_id: a.attempt_id,
+              reason: "Aborted by human"
+            });
+          };
+
+          acts.append(approve, reject, abort);
+          card.appendChild(acts);
+        }
+
+        card.onclick = () => {
+          selectedAttemptId = a.attempt_id;
+          selectedWorkspaceId = a.attempt_id;
+          updateEditorButtons();
+          renderDiff(data, a.attempt_id);
+        };
+        inboxEl.appendChild(card);
+      }
+      if (selectedAttemptId != null) {
+        renderDiff(data, selectedAttemptId);
+      }
+    }
+
+    async function refreshSnapshot() {
+      const res = await fetch("/api/v1/query/snapshot");
+      if (res.ok) renderSnapshot(await res.json());
+    }
+
+    updateEditorButtons();
+    refreshSnapshot();
+    const wsProto = location.protocol === "https:" ? "wss://" : "ws://";
+    const ws = new WebSocket(wsProto + location.host + "/ws/readonly");
+    ws.onmessage = () => refreshSnapshot();
+    ws.onerror = () => { statusEl.textContent = "WS disconnected · Polling disabled"; };
+  </script>
+</body>
+</html>

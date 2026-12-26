@@ -199,9 +199,8 @@ impl WalStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| {
+            .inspect_err(|_| {
                 self.halted.store(true, Ordering::SeqCst);
-                e
             })?;
         let issued_by = serde_json::to_string(&grant.issued_by)?;
         let action_class = serde_json::to_string(&grant.action_class)?;
@@ -275,9 +274,8 @@ impl WalStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| {
+            .inspect_err(|_| {
                 self.halted.store(true, Ordering::SeqCst);
-                e
             })?;
         let digest_hex = hex::encode(receipt.manifest_digest);
         let cls_json = serde_json::to_string(&effect.action_class)?;
@@ -319,7 +317,47 @@ impl WalStore {
         self.record_wal_error(r)
     }
 
+    /// Tx1 (AutoAllow): atomically insert `EffectRecord(Intent)` + append event.
+    pub fn tx1_record_auto_allow_intent(
+        &mut self,
+        effect: &EffectRecord,
+        env: &EventEnvelope,
+    ) -> Result<(), KernelError> {
+        self.check_not_halted()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .inspect_err(|_| {
+                self.halted.store(true, Ordering::SeqCst);
+            })?;
+        let cls_json = serde_json::to_string(&effect.action_class)?;
+        let phase_json = serde_json::to_string(&EffectPhase::Intent)?;
+        let env_json = serde_json::to_string(env)?;
+        let r = (|| -> rusqlite::Result<()> {
+            tx.execute(
+                "INSERT INTO effect_ledger (effect_id, attempt_id, action_class, target_resource, operation_id, phase, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    effect.effect_id.0 as i64,
+                    effect.attempt_id.0 as i64,
+                    cls_json,
+                    effect.target_resource,
+                    effect.operation_id,
+                    phase_json,
+                    effect.detail,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
+                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, env_json],
+            )?;
+            tx.commit()
+        })();
+        self.record_wal_error(r)
+    }
+
     /// Tx1 (ScopedGrant): atomically deduct grant + insert `EffectRecord(Intent)` + append event.
+    #[allow(clippy::too_many_arguments)]
     pub fn tx1_deduct_scoped_grant_and_record_intent(
         &mut self,
         grant: &mut ScopedGrant,
@@ -343,9 +381,8 @@ impl WalStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| {
+            .inspect_err(|_| {
                 self.halted.store(true, Ordering::SeqCst);
-                e
             })?;
         let cls_json = serde_json::to_string(&effect.action_class)?;
         let phase_json = serde_json::to_string(&EffectPhase::Intent)?;
@@ -400,9 +437,8 @@ impl WalStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| {
+            .inspect_err(|_| {
                 self.halted.store(true, Ordering::SeqCst);
-                e
             })?;
         let disp_json = serde_json::to_string(&EffectPhase::Dispatching)?;
         let intent_json = serde_json::to_string(&EffectPhase::Intent)?;
@@ -436,9 +472,8 @@ impl WalStore {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| {
+            .inspect_err(|_| {
                 self.halted.store(true, Ordering::SeqCst);
-                e
             })?;
         let phase_json = serde_json::to_string(&new_phase)?;
         let env_json = serde_json::to_string(env)?;

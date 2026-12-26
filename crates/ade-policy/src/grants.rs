@@ -20,6 +20,7 @@ pub struct ScopedGrant {
 }
 
 impl ScopedGrant {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         grant_id: GrantId,
         action_class: ActionClass,

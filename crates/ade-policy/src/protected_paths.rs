@@ -8,9 +8,7 @@ pub fn normalize_repo_path(path: &str) -> Option<String> {
         match seg {
             "" | "." => continue,
             ".." => {
-                if parts.pop().is_none() {
-                    return None;
-                }
+                parts.pop()?;
             }
             s => parts.push(s.to_ascii_lowercase()),
         }

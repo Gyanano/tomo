@@ -4,6 +4,8 @@ pub mod error;
 pub mod merge_queue;
 pub mod orchestrator;
 pub mod recovery;
+#[cfg(feature = "server")]
+pub mod server;
 pub mod trace_emitter;
 pub mod verify;
 pub mod wal;

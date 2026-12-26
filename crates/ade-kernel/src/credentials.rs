@@ -142,7 +142,9 @@ pub struct WaitingHumanState {
     pub(crate) lease: ExclusiveWorktreeLease,
 }
 pub struct ReadyToMergeState {
+    #[allow(dead_code)]
     pub(crate) lease: ExclusiveWorktreeLease,
+    #[allow(dead_code)]
     pub(crate) proof: VerifiedCandidate,
 }
 pub struct IntegratedState {
@@ -244,6 +246,7 @@ impl AttemptMachine<WaitingHumanState> {
 }
 
 impl AttemptMachine<ReadyToMergeState> {
+    #[allow(dead_code)]
     pub(crate) fn integrate(
         self,
         receipt: MergeReceipt,

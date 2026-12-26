@@ -43,7 +43,7 @@ pub struct DiffArtifactSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiffArtifactDelta {
     WorkItemUpdated(WorkItemView),
-    AttemptUpdated(AttemptView),
+    AttemptUpdated(Box<AttemptView>),
     ArtifactAdded(ArtifactRef),
 }
 
@@ -132,12 +132,12 @@ impl ViewProjector for DiffArtifactProjector {
                     diff_summary: None,
                 };
                 self.state.attempts.insert(aid.0, v.clone());
-                DiffArtifactDelta::AttemptUpdated(v)
+                DiffArtifactDelta::AttemptUpdated(Box::new(v))
             }),
             KernelDomainEvent::AttemptStateChanged { to, .. } => event.attempt_id.and_then(|aid| {
                 let v = self.state.attempts.get_mut(&aid.0)?;
                 v.state = *to;
-                Some(DiffArtifactDelta::AttemptUpdated(v.clone()))
+                Some(DiffArtifactDelta::AttemptUpdated(Box::new(v.clone())))
             }),
             KernelDomainEvent::ApprovalRequested {
                 manifest,
@@ -147,7 +147,7 @@ impl ViewProjector for DiffArtifactProjector {
                 let v = self.state.attempts.get_mut(&aid.0)?;
                 v.pending_manifest = Some(manifest.clone());
                 v.pending_protected_paths = protected_paths.clone();
-                Some(DiffArtifactDelta::AttemptUpdated(v.clone()))
+                Some(DiffArtifactDelta::AttemptUpdated(Box::new(v.clone())))
             }),
             KernelDomainEvent::DiffUpdated {
                 base_oid,
@@ -162,13 +162,13 @@ impl ViewProjector for DiffArtifactProjector {
                 v.changed_paths = changed_paths.clone();
                 v.protected_paths = protected_paths.clone();
                 v.diff_summary = Some(diff_summary.clone());
-                Some(DiffArtifactDelta::AttemptUpdated(v.clone()))
+                Some(DiffArtifactDelta::AttemptUpdated(Box::new(v.clone())))
             }),
             KernelDomainEvent::VerificationCompleted { outcome, .. } => {
                 event.attempt_id.and_then(|aid| {
                     let v = self.state.attempts.get_mut(&aid.0)?;
                     v.verify_outcome = *outcome;
-                    Some(DiffArtifactDelta::AttemptUpdated(v.clone()))
+                    Some(DiffArtifactDelta::AttemptUpdated(Box::new(v.clone())))
                 })
             }
             KernelDomainEvent::ArtifactPublished { artifact_ref, .. } => {

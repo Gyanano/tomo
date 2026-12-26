@@ -150,6 +150,7 @@ impl Kernel {
         self.next_seq
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_envelope(
         &mut self,
         principal: Principal,
@@ -715,7 +716,6 @@ impl Kernel {
             }
             AuthorizationDecision::RequireHumanApproval {
                 reason,
-                protected_paths: _,
                 ..
             }
             | AuthorizationDecision::Deny { reason } => {
@@ -775,6 +775,44 @@ impl Kernel {
             AuthorizationDecision::AutoAllow { .. } => {
                 let effect_id = EffectId(self.next_effect_id);
                 self.next_effect_id += 1;
+                let ef = EffectRecord {
+                    effect_id,
+                    attempt_id,
+                    action_class: manifest.action_class,
+                    target_resource: manifest.target_resource.clone(),
+                    operation_id: format!("op-{}-{}", attempt_id.0, effect_id.0),
+                    phase: EffectPhase::Intent,
+                    detail: "auto-allowed low-risk write".to_string(),
+                };
+                let seq = self.next_seq;
+                self.next_seq += 1;
+                let env = EventEnvelope {
+                    schema_version: EventEnvelope::CURRENT_SCHEMA_VERSION,
+                    event_id: seq,
+                    seq_id: seq,
+                    command_id: None,
+                    causation_id: None,
+                    transaction_id: seq,
+                    span_id: SpanId(seq),
+                    parent_span_id: None,
+                    correlation_id: None,
+                    principal: Principal::Kernel,
+                    repo_id: self.repo_id,
+                    target_ref: Some(target_ref),
+                    work_item_id: Some(wid),
+                    attempt_id: Some(attempt_id),
+                    state_revision_from: rev_from,
+                    state_revision_to: rev_from,
+                    timestamp_ms: now_ms,
+                    payload: KernelDomainEvent::EffectPhaseChanged {
+                        effect_id,
+                        from: EffectPhase::Intent,
+                        to: EffectPhase::Intent,
+                        detail: "auto-allow intent".to_string(),
+                    },
+                };
+                self.wal.tx1_record_auto_allow_intent(&ef, &env)?;
+                self.record_already_persisted(env);
                 Ok(Some(effect_id))
             }
         }
@@ -911,12 +949,13 @@ impl Kernel {
         fail_attempt: bool,
         now_ms: u64,
     ) -> Result<(), KernelError> {
-        let (wid, target_ref, rev_from) = {
+        let (wid, target_ref, rev_from, epoch) = {
             let a = self
                 .attempts
                 .get_mut(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
             let rev_from = a.state_revision;
+            let epoch = a.epoch;
             a.pending_manifest = None;
             a.state_revision += 1;
             a.state = if fail_attempt {
@@ -925,7 +964,7 @@ impl Kernel {
                 AttemptState::Executing
             };
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            (w.id, w.target_ref.clone(), rev_from)
+            (w.id, w.target_ref.clone(), rev_from, epoch)
         };
         let rev_to = rev_from + 1;
         let e1 = self.build_envelope(
@@ -943,7 +982,7 @@ impl Kernel {
                 } else {
                     AttemptState::Executing
                 },
-                epoch: AttemptEpoch(1),
+                epoch,
                 reason: Some(WaitReason::Approval),
             },
         );
@@ -972,13 +1011,14 @@ impl Kernel {
         instruction: String,
         now_ms: u64,
     ) -> Result<u64, KernelError> {
-        let (wid, target_ref, rev_from, cmd_seq) = {
+        let (wid, target_ref, rev_from, epoch, cmd_seq) = {
             let a = self
                 .attempts
                 .get_mut(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
             a.command_seq += 1;
             let seq = a.command_seq;
+            let epoch = a.epoch;
             a.pending_manifest = None;
             a.queued_steers.push((seq, instruction));
             if a.state == AttemptState::WaitingHuman {
@@ -986,7 +1026,7 @@ impl Kernel {
                 a.state_revision += 1;
             }
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            (w.id, w.target_ref.clone(), a.state_revision, seq)
+            (w.id, w.target_ref.clone(), a.state_revision, epoch, seq)
         };
         let ev = self.build_envelope(
             Principal::Human(decision.principal().to_string()),
@@ -999,7 +1039,7 @@ impl Kernel {
             KernelDomainEvent::AttemptStateChanged {
                 from: AttemptState::WaitingHuman,
                 to: AttemptState::Executing,
-                epoch: AttemptEpoch(1),
+                epoch,
                 reason: None,
             },
         );
@@ -1013,18 +1053,19 @@ impl Kernel {
         attempt_id: AttemptId,
         now_ms: u64,
     ) -> Result<(), KernelError> {
-        let (wid, target_ref, from_state, rev_from, ws_opt) = {
+        let (wid, target_ref, from_state, rev_from, epoch, ws_opt) = {
             let a = self
                 .attempts
                 .get_mut(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
             let from_state = a.state;
             let rev_from = a.state_revision;
+            let epoch = a.epoch;
             a.pending_manifest = None;
             a.state = AttemptState::Cancelled;
             a.state_revision += 1;
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            (w.id, w.target_ref.clone(), from_state, rev_from, a.workspace_id)
+            (w.id, w.target_ref.clone(), from_state, rev_from, epoch, a.workspace_id)
         };
         self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
         if let Some(lease) = self.active_leases.remove(&attempt_id) {
@@ -1043,7 +1084,7 @@ impl Kernel {
             KernelDomainEvent::AttemptStateChanged {
                 from: from_state,
                 to: AttemptState::Cancelled,
-                epoch: AttemptEpoch(1),
+                epoch,
                 reason: None,
             },
         );
@@ -1403,6 +1444,7 @@ impl Kernel {
         Ok(backup_ref)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn publish_artifact(
         &mut self,
         artifact_ref: ArtifactRef,
