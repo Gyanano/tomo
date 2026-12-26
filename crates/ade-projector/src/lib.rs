@@ -51,12 +51,24 @@ pub trait ViewProjector: Send + Sync {
     }
 }
 
-pub mod inbox;
+pub mod dag;
 pub mod diff;
+pub mod inbox;
+pub mod kanban;
+pub mod timeline;
 
-pub use diff::{AttemptView, DiffArtifactDelta, DiffArtifactProjector, DiffArtifactSnapshot, WorkItemView};
-pub use inbox::{ArbiterInboxDelta, ArbiterInboxProjector, ArbiterInboxSnapshot, InboxItem};
 pub use ade_proto::{AttentionRequired, AttemptState};
+pub use dag::{
+    DagAttemptNode, DagNode, DagTopologyDelta, DagTopologyProjector, DagTopologySnapshot,
+};
+pub use diff::{
+    AttemptView, DiffArtifactDelta, DiffArtifactProjector, DiffArtifactSnapshot, WorkItemView,
+};
+pub use inbox::{ArbiterInboxDelta, ArbiterInboxProjector, ArbiterInboxSnapshot, InboxItem};
+pub use kanban::{KanbanBoardDelta, KanbanBoardProjector, KanbanBoardSnapshot, KanbanCard};
+pub use timeline::{
+    TimelineEntry, TimelineSwimlaneDelta, TimelineSwimlaneProjector, TimelineSwimlaneSnapshot,
+};
 
 pub(crate) fn upsert_artifact_list(
     map: &mut BTreeMap<String, ArtifactRef>,

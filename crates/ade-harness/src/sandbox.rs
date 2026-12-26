@@ -183,16 +183,13 @@ impl MacOsSeatbeltSandbox {
         }
         for dp in &spec.denied_read_paths {
             let real = canonicalize_existing_or_parent(dp)?;
+            let escaped = escape_sbpl_str(&real.to_string_lossy());
             if real.is_dir() {
-                lines.push(format!(
-                    "(deny file-read* (subpath \"{}\"))",
-                    escape_sbpl_str(&real.to_string_lossy())
-                ));
+                lines.push(format!("(deny file-read* (subpath \"{escaped}\"))"));
+                lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
             } else {
-                lines.push(format!(
-                    "(deny file-read* (literal \"{}\"))",
-                    escape_sbpl_str(&real.to_string_lossy())
-                ));
+                lines.push(format!("(deny file-read* (literal \"{escaped}\"))"));
+                lines.push(format!("(deny file-write* (literal \"{escaped}\"))"));
             }
         }
 

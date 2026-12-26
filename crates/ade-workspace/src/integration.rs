@@ -127,6 +127,46 @@ impl PrivateIntegrationRepo {
         Ok(())
     }
 
+    /// Re-verify a candidate against an updated target head by fetching `new_target_head`
+    /// into `refs/ade-target/latest`, checking out a detached HEAD there, and performing
+    /// a non-fast-forward merge of `candidate_oid` in the bot-invisible private repo.
+    pub fn rebase_or_merge_candidate_onto(
+        &self,
+        _base_oid: &str,
+        candidate_oid: &str,
+        new_target_head: &str,
+        authoritative_repo: &Path,
+    ) -> Result<(String, String), WorkspaceError> {
+        let auth_str = authoritative_repo.to_string_lossy().to_string();
+        let refspec = format!("{new_target_head}:refs/ade-target/latest");
+        run_safe_git(
+            &self.path,
+            GitOpClass::SharedMeta,
+            &["fetch", "--force", &auth_str, &refspec],
+        )?;
+        run_safe_git(
+            &self.path,
+            GitOpClass::WorktreeLocal,
+            &["checkout", "--detach", "--force", new_target_head],
+        )?;
+        if let Err(err) = run_safe_git(
+            &self.path,
+            GitOpClass::WorktreeLocal,
+            &["merge", "--no-ff", "--no-edit", candidate_oid],
+        ) {
+            let _ = run_safe_git(&self.path, GitOpClass::WorktreeLocal, &["merge", "--abort"]);
+            return Err(err);
+        }
+        let merged_head_oid =
+            git_stdout(&self.path, GitOpClass::ReadOnly, &["rev-parse", "HEAD"])?;
+        let merged_tree_oid = git_stdout(
+            &self.path,
+            GitOpClass::ReadOnly,
+            &["rev-parse", "HEAD^{tree}"],
+        )?;
+        Ok((merged_head_oid, merged_tree_oid))
+    }
+
     /// Linearization point (T7): fetch verified candidate object into authoritative repo
     /// and atomically advance `target_ref` using real Git CAS (`update-ref target new old`).
     pub fn cas_advance_target_ref(

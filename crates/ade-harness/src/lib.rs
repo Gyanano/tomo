@@ -4,8 +4,10 @@ pub mod sandbox;
 pub mod supervisor;
 
 pub use driver::{
-    parse_claude_stream_json_line, ActorHandler, ClaudeCodeDriver, CodexDriver, HarnessDriver,
-    MockScriptedDriver, SteerOutcome,
+    build_claude_args, build_codex_args, detect_installed_clis, parse_claude_stream_json_line,
+    parse_claude_stream_json_line_with_session, parse_codex_json_line, ActorHandler,
+    ClaudeCodeDriver, CodexDriver, DriverRole, HarnessDriver, MockScriptedDriver, SteerOutcome,
+    TurnStartSpec,
 };
 pub use filter::{EnvelopeFilter, EnvelopeRejectReason};
 #[cfg(target_os = "macos")]
