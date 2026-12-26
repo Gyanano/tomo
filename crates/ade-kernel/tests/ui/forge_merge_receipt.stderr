@@ -1,0 +1,19 @@
+error[E0451]: fields `repo_id`, `target_ref`, `old_oid`, `new_oid`, `tree_oid`, `verification_id` and `_priv` of struct `MergeReceipt` are private
+  --> tests/ui/forge_merge_receipt.rs:6:9
+   |
+ 5 |     let _ = MergeReceipt {
+   |             ------------ in this type
+ 6 |         repo_id: RepoId(1),
+   |         ^^^^^^^ private field
+ 7 |         target_ref: TargetRef("main".into()),
+   |         ^^^^^^^^^^ private field
+ 8 |         old_oid: "a".into(),
+   |         ^^^^^^^ private field
+ 9 |         new_oid: "b".into(),
+   |         ^^^^^^^ private field
+10 |         tree_oid: "c".into(),
+   |         ^^^^^^^^ private field
+11 |         verification_id: "fake".into(),
+   |         ^^^^^^^^^^^^^^^ private field
+12 |         _priv: (),
+   |         ^^^^^ private field

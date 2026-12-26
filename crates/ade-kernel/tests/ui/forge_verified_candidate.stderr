@@ -1,0 +1,25 @@
+error[E0451]: fields `repo_id`, `target_ref`, `base_oid`, `head_oid`, `tree_oid`, `recipe_hash`, `policy_revision`, `env_id`, `evidence_ref` and `_priv` of struct `VerifiedCandidate` are private
+  --> tests/ui/forge_verified_candidate.rs:6:9
+   |
+ 5 |     let _ = VerifiedCandidate {
+   |             ----------------- in this type
+ 6 |         repo_id: RepoId(1),
+   |         ^^^^^^^ private field
+ 7 |         target_ref: TargetRef("main".into()),
+   |         ^^^^^^^^^^ private field
+ 8 |         base_oid: "a".into(),
+   |         ^^^^^^^^ private field
+ 9 |         head_oid: "b".into(),
+   |         ^^^^^^^^ private field
+10 |         tree_oid: "c".into(),
+   |         ^^^^^^^^ private field
+11 |         recipe_hash: [0; 32],
+   |         ^^^^^^^^^^^ private field
+12 |         policy_revision: 1,
+   |         ^^^^^^^^^^^^^^^ private field
+13 |         env_id: "fake".into(),
+   |         ^^^^^^ private field
+14 |         evidence_ref: "fake".into(),
+   |         ^^^^^^^^^^^^ private field
+15 |         _priv: (),
+   |         ^^^^^ private field

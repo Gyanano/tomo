@@ -1,0 +1,41 @@
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error("policy error: {0}")]
+    Policy(#[from] ade_policy::PolicyError),
+    #[error("workspace error: {0}")]
+    Workspace(#[from] ade_workspace::WorkspaceError),
+    #[error("harness error: {0}")]
+    Harness(#[from] ade_harness::HarnessError),
+    #[error("sqlite wal error: {0}")]
+    Wal(#[from] rusqlite::Error),
+    #[error("WAL halted after persistence failure; all side effects blocked")]
+    WalHalted,
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("unknown entity: {0}")]
+    NotFound(String),
+    #[error("invalid state transition: {0}")]
+    InvalidState(String),
+    #[error("DAG cycle detected involving work item {0}")]
+    DagCycle(u64),
+    #[error("spawn budget exhausted for root work item {0}")]
+    SpawnBudgetExhausted(u64),
+    #[error("heavy permit capacity exhausted")]
+    HeavyPermitExhausted,
+    #[error("effect {0} is in phase {1:?}, blind retry forbidden")]
+    EffectNotDispatchable(u64, ade_proto::EffectPhase),
+    #[error("artifact conflict for {0} (same ref, different content hash)")]
+    ArtifactConflict(String),
+    #[error("winner already selected for work item {0}")]
+    WinnerAlreadySelected(u64),
+    #[error("verification failed or ineligible: {0}")]
+    VerificationRejected(String),
+    #[error("connector error: {0}")]
+    Connector(String),
+    #[error("recovery blocked: {0}")]
+    RecoveryBlocked(String),
+}

@@ -21,13 +21,13 @@ sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+tempfile.workspace = true
 
 ade-projector = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 
 [dev-dependencies]
-tempfile.workspace = true
 trybuild.workspace = true
 proptest.workspace = true
 ade-projector.workspace = true

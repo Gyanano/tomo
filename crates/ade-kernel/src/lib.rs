@@ -1,1 +1,24 @@
-//! ADE microkernel crate (implemented in Milestone 1C).
+pub mod connector_client;
+pub mod credentials;
+pub mod error;
+pub mod merge_queue;
+pub mod orchestrator;
+pub mod recovery;
+pub mod trace_emitter;
+pub mod verify;
+pub mod wal;
+
+pub use connector_client::JsonRpcTicketClient;
+pub use credentials::{
+    AttemptMachine, ExecutingState, IntegratedState, MergeReceipt, QueuedState, ReadyToMergeState,
+    VerifiedCandidate, WaitingHumanState,
+};
+pub use error::KernelError;
+pub use merge_queue::MergeQueue;
+pub use orchestrator::{AttemptRecord, Kernel, WorkItemRecord};
+pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, RevalidatedRuntimeState};
+pub use trace_emitter::export_wal_events_to_jsonl;
+pub use verify::{
+    run_sandboxed_verification, HeavyPermitLedger, VerificationExecutionResult, VerificationRecipe,
+};
+pub use wal::{patch_contains_secret_indicator, EffectRecord, HeavyReservationRecord, WalStore};
