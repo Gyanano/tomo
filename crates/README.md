@@ -1,19 +1,19 @@
 # Rust Workspace 规划说明（`crates/`）
 
-> **Spec-First 禁令**：在 `docs/ade-spec.md` v2.0 冻结且 `specs/` 下 Phase 0 形式化模型验证全部通过之前，**严禁在本目录下创建 `Cargo.toml` 或任何 `.rs` 业务实现代码**。本文件仅用于锁定架构分层与依赖方向。
+> **Spec-First 禁令**：虽然 [docs/ade-spec.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/docs/ade-spec.md) **v2.0 已冻结**，但在 `specs/` 下 Phase 0 形式化模型验证与 `G1~G10` 准出门禁全部通过之前，**严禁在本目录下创建 `Cargo.toml` 或任何 `.rs` 业务实现代码**。本文件仅用于锁定架构分层与依赖方向。
 
-## 规划 Crate 分层（对应 `docs/ade-spec.md` 第 5.1 节）
+## 规划 Crate 分层（对应 `docs/ade-spec.md` v2.0 第 5.1 节，零新增）
 
-| Crate | 职责边界 | 允许依赖的下层 |
+| Crate | 职责边界（v2.0 修订） | 允许依赖的下层 |
 | :--- | :--- | :--- |
-| `ade-proto` | 零业务逻辑的数据契约层：强类型 ID、`EventEnvelope`、`KernelCommand`、JSON-RPC/MCP/ACP 协议消息与能力位图 | 无（纯契约） |
-| `ade-policy` | 纯函数策略求值器、权限偏序格（`⊆`）、单调棘轮与一次性哈希绑定 `ApprovalToken`（接入 `Kani` 与 `proptest`） | `ade-proto` |
-| `ade-workspace` | Git Worktree 池、仓库级 `.git` 串行队列、Bootstrap 初始化钩子、只读快照与安全 GC | `ade-proto` |
-| `ade-harness` | Driver + Handler 双层非阻塞执行体契约：OS 进程树强绑定（JobObject / PGID）、stdio 帧解析与超时/心跳解耦 | `ade-proto` |
-| `ade-kernel` | DAG 调度器、预算/重负载信号量、CAS 共享黑板、串行合并队列、人类仲裁与 SQLite WAL 事件溯源引擎 | `ade-proto`、`ade-policy`、`ade-workspace`、`ade-harness` |
-| `ade-projector` | 只读 `ViewProjector` 投影集（收件箱、看板、Bot 阵列宫格、只读预览、DAG/泳道）与节流 delta 推送器 | `ade-proto`（严禁逆向依赖内核可变状态） |
+| `ade-proto` | 零业务逻辑纯契约：`RepoId`/`TargetRef`/`Principal`/代际与因果 ID、`EventEnvelope`、`ActorEventEnvelope`、`ActionManifest`、效果账本状态、运行迹 DTO 与进程外 JSON-RPC 插件 Schema（已移除重复的 `TicketConnector` Rust Trait） | 无（纯契约） |
+| `ade-policy` | 纯函数权限格 `CapSet`、实时父子求交、受保护路径集、风险分级、Phase 1 原生 L0 三分授权（`OneShotApproval` / `ScopedGrant` / `AmendPolicy`）与 **`ApprovalToken` 唯一受控签发边界**（接入 `Kani` / `trybuild` / `proptest`） | `ade-proto` |
+| `ade-workspace` | 独立 `GIT_DIR`（APFS/btrfs/xfs 首选 CoW reflink，`alternates` 回退）+ 内核私有集成仓（禁用 Hook/`fsmonitor`/`filter.*`）、`GitOpClass` 锁、租约状态机（含人类/隔离/GC 前私有快照）与外置 `WorkspaceProvisioner` 接口 | `ade-proto` |
+| `ade-harness` | Driver + Handler 双层非阻塞执行体、三层可插拔 `SandboxProvider`（`LocalTrusted` / `NativeLightweight` / `ContainerOrRemote`）、跨平台进程监督（`(boot_id, pid, start_time)`）、`SessionRef` 恢复与 CLI 错误归一化 | `ade-proto` |
+| `ade-kernel` | `WorkItem`/`Attempt` 双层调度、DAG 守卫、唯一赢家、队首集成权合并队列、`VerifiedCandidate` 沙箱验证（四值 `VerifyOutcome`）、两阶段外部效果账本、认证裁决入口、监督者重型许可账本与 4 阶段受控 WAL 恢复 | `ade-proto`、`ade-policy`、`ade-workspace`、`ade-harness` |
+| `ade-projector` | 纯只读 `ViewProjector`（无副作用、写平面非阻塞、`(projector_version, from_cursor_exclusive, to_cursor_inclusive]` 游标前缀一致性） | `ade-proto`（严禁逆向依赖内核可变状态） |
 
 ## 准入条件
 
-1. Phase 0 形式化验证全部绿灯（见 `specs/README.md`）；
-2. 优先落地 `ade-proto` 与 `ade-policy` 的最小类型契约、Typestate 签名与 Kani Proof Harness，通过编译期与符号验证门禁后，再逐阶段推进 Phase 1+ 业务实现。
+1. `specs/` 下 Phase 0 形式化验证与 `G1~G10` 门禁全部绿灯（见 [specs/README.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/specs/README.md)）；
+2. 进入实现后，优先落地 `ade-proto` 与 `ade-policy` 的最小类型契约、4 类不可伪造凭证（`ExclusiveWorktreeLease`、`ApprovalToken`、`VerifiedCandidate`、`MergeReceipt`）与 Kani/`trybuild` 测试，再逐阶段推进 Phase 1+ 业务实现。
