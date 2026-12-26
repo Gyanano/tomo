@@ -39,9 +39,18 @@ echo "QUINT_BIN=$QUINT_BIN"
 "$JAVA_BIN" -version 2>&1 | head -n 1
 "$QUINT_BIN" --version
 "$JAVA_BIN" -cp "$TLA2TOOLS_JAR" tlc2.TLC -h 2>&1 | sed -n '1,2p'
+
+if [[ -x "$HOME/.elan/bin/lean" ]]; then
+  echo "LEAN_BIN=$HOME/.elan/bin/lean"
+  "$HOME/.elan/bin/lean" --version | head -n 1
+  "$HOME/.elan/bin/lake" --version | head -n 1
+else
+  echo "LEAN_BIN=NOT_INSTALLED"
+fi
+
 if command -v cargo-kani >/dev/null 2>&1; then
   echo "KANI_BIN=$(command -v cargo-kani)"
-  cargo-kani --version 2>&1 | head -n 1
+  cargo kani --version 2>&1 | head -n 2
 else
   echo "KANI_BIN=NOT_INSTALLED"
 fi

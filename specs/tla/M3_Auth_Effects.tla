@@ -1,134 +1,146 @@
 ------------------------ MODULE M3_Auth_Effects ------------------------
 EXTENDS Naturals, FiniteSets, TLC
 
-\* M3: L0 三分授权 + 实时父子权限格 + 两阶段外部效果账本与崩溃切点
+\* M3 (加厚版): 双 Attempt / 双请求 / 双令牌 / 双效果 + 跨请求重放拦截 + 实时父子权限格 + 两阶段崩溃对账
 CONSTANTS Mode
-\* Mode \in {"Fixed", "MutRetryUnknown"}
+\* Mode \in {"Fixed", "MutRetryUnknown", "MutCrossReqReplay"}
 
-VARIABLES tokState, effPhase, extCount, crashed, parentCap, childCap, scopedLeft
+VARIABLES
+    reqOwner, reqActive,
+    tokState, tokReq, tokEpoch,
+    effPhase, effAuth, extCount,
+    crashed, parentCap, childCap, scopedLeft
 
+Attempts == {1, 2}
+Reqs == {1, 2}
 AllCaps == {1, 2, 3, 4}
 EffChild == childCap \cap parentCap
 
 TypeOK ==
-    /\ tokState \in {"None", "Issued", "Spent", "Revoked"}
-    /\ effPhase \in {"None", "Intent", "Dispatching", "Committed", "FailedProven", "Unknown"}
-    /\ extCount \in 0..2
+    /\ reqOwner \in [Reqs -> Attempts]
+    /\ reqActive \in [Reqs -> BOOLEAN]
+    /\ tokState \in [Reqs -> {"None", "Issued", "Spent", "Revoked"}]
+    /\ tokReq \in [Reqs -> Reqs]
+    /\ tokEpoch \in [Reqs -> {1, 2}]
+    /\ effPhase \in [Reqs -> {"None", "Intent", "Dispatching", "Committed", "Unknown"}]
+    /\ effAuth \in [Reqs -> {"None", "OneShot", "ScopedGrant", "BadReplay"}]
+    /\ extCount \in [Reqs -> 0..2]
     /\ crashed \in BOOLEAN
     /\ parentCap \subseteq AllCaps
     /\ childCap \subseteq AllCaps
     /\ scopedLeft \in 0..1
 
 Init ==
-    /\ tokState = "None"
-    /\ effPhase = "None"
-    /\ extCount = 0
+    /\ reqOwner = [r \in Reqs |-> r]
+    /\ reqActive = [r \in Reqs |-> TRUE]
+    /\ tokState = [r \in Reqs |-> "None"]
+    /\ tokReq = [r \in Reqs |-> r]
+    /\ tokEpoch = [r \in Reqs |-> 1]
+    /\ effPhase = [r \in Reqs |-> "None"]
+    /\ effAuth = [r \in Reqs |-> "None"]
+    /\ extCount = [r \in Reqs |-> 0]
     /\ crashed = FALSE
     /\ parentCap = AllCaps
     /\ childCap = {1, 2, 3}
     /\ scopedLeft = 1
 
-IssueToken ==
+IssueToken(r) ==
     /\ ~crashed
-    /\ tokState = "None"
-    /\ effPhase = "None"
-    /\ tokState' = "Issued"
-    /\ UNCHANGED <<effPhase, extCount, crashed, parentCap, childCap, scopedLeft>>
+    /\ reqActive[r]
+    /\ tokState[r] = "None"
+    /\ tokState' = [tokState EXCEPT ![r] = "Issued"]
+    /\ UNCHANGED <<reqOwner, reqActive, tokReq, tokEpoch, effPhase, effAuth, extCount, crashed, parentCap, childCap, scopedLeft>>
 
-RevokeToken ==
+RevokeToken(r) ==
     /\ ~crashed
-    /\ tokState = "Issued"
-    /\ tokState' = "Revoked"
-    /\ UNCHANGED <<effPhase, extCount, crashed, parentCap, childCap, scopedLeft>>
+    /\ tokState[r] = "Issued"
+    /\ tokState' = [tokState EXCEPT ![r] = "Revoked"]
+    /\ reqActive' = [reqActive EXCEPT ![r] = FALSE]
+    /\ UNCHANGED <<reqOwner, tokReq, tokEpoch, effPhase, effAuth, extCount, crashed, parentCap, childCap, scopedLeft>>
 
-\* Tx1: 消费令牌并原子写入 Intent
-ConsumeAndIntent ==
+\* Tx1: 严格匹配 token.req == target.req 且 epoch 一致才消费
+ConsumeFor(tokId, targetReq) ==
     /\ ~crashed
-    /\ tokState = "Issued"
-    /\ effPhase = "None"
-    /\ tokState' = "Spent"
-    /\ effPhase' = "Intent"
-    /\ UNCHANGED <<extCount, crashed, parentCap, childCap, scopedLeft>>
+    /\ tokState[tokId] = "Issued"
+    /\ effPhase[targetReq] = "None"
+    /\ IF Mode = "MutCrossReqReplay"
+       THEN tokId # targetReq \* 故意跨请求重放
+       ELSE tokReq[tokId] = targetReq /\ reqActive[targetReq] /\ tokEpoch[tokId] = 1
+    /\ tokState' = [tokState EXCEPT ![tokId] = "Spent"]
+    /\ reqActive' = [reqActive EXCEPT ![targetReq] = FALSE]
+    /\ effPhase' = [effPhase EXCEPT ![targetReq] = "Intent"]
+    /\ effAuth' = [effAuth EXCEPT ![targetReq] = IF tokReq[tokId] = targetReq THEN "OneShot" ELSE "BadReplay"]
+    /\ UNCHANGED <<reqOwner, tokReq, tokEpoch, extCount, crashed, parentCap, childCap, scopedLeft>>
 
-\* ScopedGrant 替代路径（仅允许非禁止类别，此处代表已通过 Forbidden 检查）
-UseScopedAndIntent ==
+UseScopedAndIntent(r) ==
     /\ ~crashed
-    /\ effPhase = "None"
+    /\ effPhase[r] = "None"
     /\ scopedLeft > 0
     /\ scopedLeft' = scopedLeft - 1
-    /\ effPhase' = "Intent"
-    /\ UNCHANGED <<tokState, extCount, crashed, parentCap, childCap>>
+    /\ effPhase' = [effPhase EXCEPT ![r] = "Intent"]
+    /\ effAuth' = [effAuth EXCEPT ![r] = "ScopedGrant"]
+    /\ UNCHANGED <<reqOwner, reqActive, tokState, tokReq, tokEpoch, extCount, crashed, parentCap, childCap>>
 
 ParentRatchet ==
     /\ ~crashed
     /\ parentCap # {1}
     /\ parentCap' = {1}
-    /\ UNCHANGED <<tokState, effPhase, extCount, crashed, childCap, scopedLeft>>
+    /\ UNCHANGED <<reqOwner, reqActive, tokState, tokReq, tokEpoch, effPhase, effAuth, extCount, crashed, childCap, scopedLeft>>
 
-\* Tx2: Intent -> Dispatching
-BeginDispatch ==
+BeginDispatch(r) ==
     /\ ~crashed
-    /\ effPhase = "Intent"
-    /\ effPhase' = "Dispatching"
-    /\ UNCHANGED <<tokState, extCount, crashed, parentCap, childCap, scopedLeft>>
+    /\ effPhase[r] = "Intent"
+    /\ effPhase' = [effPhase EXCEPT ![r] = "Dispatching"]
+    /\ UNCHANGED <<reqOwner, reqActive, tokState, tokReq, tokEpoch, effAuth, extCount, crashed, parentCap, childCap, scopedLeft>>
 
-\* 外部世界执行（尚未写 Tx3 Committed）
-ExternalApply ==
+ExternalApply(r) ==
     /\ ~crashed
-    /\ effPhase = "Dispatching"
-    /\ extCount = 0
-    /\ extCount' = extCount + 1
-    /\ UNCHANGED <<tokState, effPhase, crashed, parentCap, childCap, scopedLeft>>
+    /\ effPhase[r] = "Dispatching"
+    /\ extCount[r] = 0
+    /\ extCount' = [extCount EXCEPT ![r] = 1]
+    /\ UNCHANGED <<reqOwner, reqActive, tokState, tokReq, tokEpoch, effPhase, effAuth, crashed, parentCap, childCap, scopedLeft>>
 
-\* Tx3: 提交回执
-CommitEffect ==
+CommitEffect(r) ==
     /\ ~crashed
-    /\ effPhase = "Dispatching"
-    /\ extCount = 1
-    /\ effPhase' = "Committed"
-    /\ UNCHANGED <<tokState, extCount, crashed, parentCap, childCap, scopedLeft>>
+    /\ effPhase[r] = "Dispatching"
+    /\ extCount[r] = 1
+    /\ effPhase' = [effPhase EXCEPT ![r] = "Committed"]
+    /\ UNCHANGED <<reqOwner, reqActive, tokState, tokReq, tokEpoch, effAuth, extCount, crashed, parentCap, childCap, scopedLeft>>
 
 Crash ==
     /\ ~crashed
     /\ crashed' = TRUE
-    /\ UNCHANGED <<tokState, effPhase, extCount, parentCap, childCap, scopedLeft>>
+    /\ UNCHANGED <<reqOwner, reqActive, tokState, tokReq, tokEpoch, effPhase, effAuth, extCount, parentCap, childCap, scopedLeft>>
 
-\* 崩溃恢复: Dispatching 探测可证实已应用 -> Committed；不可证实（哪怕外部已执行）-> Unknown（禁止盲重试）
 Recover ==
     /\ crashed
     /\ crashed' = FALSE
-    /\ IF effPhase = "Dispatching"
-       THEN \/ (extCount = 1 /\ effPhase' = "Committed")
-            \/ effPhase' = "Unknown"
-       ELSE UNCHANGED effPhase
-    /\ UNCHANGED <<tokState, extCount, parentCap, childCap, scopedLeft>>
+    /\ effPhase' = [r \in Reqs |->
+         IF effPhase[r] = "Dispatching" THEN "Unknown" ELSE effPhase[r]]
+    /\ UNCHANGED <<reqOwner, reqActive, tokState, tokReq, tokEpoch, effAuth, extCount, parentCap, childCap, scopedLeft>>
 
-\* 变异: 允许 Unknown 盲重试并再次执行外部动作（击穿 T8！）
-MutRetryUnknown ==
+MutRetryUnknown(r) ==
     /\ Mode = "MutRetryUnknown"
     /\ ~crashed
-    /\ effPhase = "Unknown"
-    /\ effPhase' = "Dispatching"
-    /\ extCount' = extCount + 1
-    /\ UNCHANGED <<tokState, crashed, parentCap, childCap, scopedLeft>>
+    /\ effPhase[r] = "Unknown"
+    /\ effPhase' = [effPhase EXCEPT ![r] = "Dispatching"]
+    /\ extCount' = [extCount EXCEPT ![r] = IF extCount[r] < 2 THEN extCount[r] + 1 ELSE 2]
+    /\ UNCHANGED <<reqOwner, reqActive, tokState, tokReq, tokEpoch, effAuth, crashed, parentCap, childCap, scopedLeft>>
 
-StutterDone ==
-    /\ ~crashed
-    /\ effPhase \in {"Committed", "Unknown"}
-    /\ Mode = "Fixed"
-    /\ UNCHANGED <<tokState, effPhase, extCount, crashed, parentCap, childCap, scopedLeft>>
-
-vars == <<tokState, effPhase, extCount, crashed, parentCap, childCap, scopedLeft>>
+vars == <<reqOwner, reqActive, tokState, tokReq, tokEpoch, effPhase, effAuth, extCount, crashed, parentCap, childCap, scopedLeft>>
 
 Next ==
-    \/ IssueToken \/ RevokeToken \/ ConsumeAndIntent \/ UseScopedAndIntent
-    \/ ParentRatchet \/ BeginDispatch \/ ExternalApply \/ CommitEffect
-    \/ Crash \/ Recover \/ MutRetryUnknown \/ StutterDone
+    \/ \E r \in Reqs : IssueToken(r) \/ RevokeToken(r) \/ UseScopedAndIntent(r)
+       \/ BeginDispatch(r) \/ ExternalApply(r) \/ CommitEffect(r) \/ MutRetryUnknown(r)
+    \/ \E t \in Reqs, r \in Reqs : ConsumeFor(t, r)
+    \/ ParentRatchet \/ Crash \/ Recover
 
 Spec == Init /\ [][Next]_vars
 
 InvParentChildLattice == EffChild \subseteq parentCap
-InvExternalAtMostOnce == extCount <= 1
-InvIntentRequiresAuth == (effPhase # "None" => (tokState = "Spent" \/ scopedLeft = 0))
+InvExternalAtMostOnce == \A r \in Reqs : extCount[r] <= 1
+InvNoCrossReqReplay == \A r \in Reqs : effAuth[r] # "BadReplay"
+InvIntentRequiresAuth ==
+    \A r \in Reqs : effPhase[r] # "None" => effAuth[r] \in {"OneShot", "ScopedGrant", "BadReplay"}
 
 ========================================================================

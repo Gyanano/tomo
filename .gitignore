@@ -16,12 +16,13 @@ dist/
 .env.local
 .env.*.local
 
-# Quint / TLA+ / Apalache generated outputs (keep .qnt, .tla, .cfg tracked)
+# Quint / TLA+ / Apalache / Lean generated outputs (keep .qnt, .tla, .cfg, .lean tracked)
 states/
 tlc-out/
 apalache-out/
 _apalache-out/
 .quint/
+specs/lean/.lake/
 *.tla.bak
 *.st
 *.fp

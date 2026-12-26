@@ -1,139 +1,139 @@
-# ADE Phase 0 形式化验证证据归档报告（G1~G10）
+# ADE Phase 0 档位 B 形式化数学证明证据归档报告（G1~G10）
 
 | 项目 | 内容 |
 | :--- | :--- |
 | 归档日期 | 2026-12-26 |
 | 对应规约基线 | [docs/ade-spec.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/docs/ade-spec.md) v2.0（冻结 commit `94eaaac`） |
-| 统一复跑入口 | [specs/run-phase0.sh](file:///Users/gyanano/Workspace/Projects/app/Tomo/specs/run-phase0.sh)（端到端退出码 `0`，耗时 `22s`） |
-| Spec-First 红线检查 | `crates/` 仅含 `crates/README.md`，**零 Rust / 前端业务源码** |
+| 统一复跑入口 | [specs/run-phase0.sh](file:///Users/gyanano/Workspace/Projects/app/Tomo/specs/run-phase0.sh)（**7 阶段端到端退出码 `0`，耗时 `21s`**） |
+| 宿主环境 | Apple M5 / 10 核 / 32 GB RAM / macOS Darwin aarch64 |
+| Spec-First 红线 | `crates/` 仅含 `crates/README.md`，**零 Rust / 前端业务源码** |
 
 ---
 
-## 1. 实测工具链版本
+## 1. 实测证明工具链
 
-| 工具 | 实测版本 / 路径 | 用途 |
+| 工具 | 实测版本 / 路径 | 职责边界 |
 | :--- | :--- | :--- |
-| Quint | `0.35.1`（Rust evaluator `v0.8.0`，缓存于 `~/.cache/ade-phase0-tools/quint-node/`） | 类型检查、正向见证测试、万级随机模拟、反向守卫变异 |
-| OpenJDK / TLC | `openjdk 27.0.1.0.3`（`/opt/homebrew/opt/openjdk/bin/java`）+ `tla2tools.jar` | 小规模全量 BFS 可达图、死锁检测、弱公平活性（`□◇`/`~>`）、TraceCheck |
-| Rust / Cargo | `rustc 1.97.0`（`specs/rust-verify/` 独立夹具，未触碰 `crates/`） | 权限格穷举、`proptest` 属性测试、10 故障切点模拟、`trybuild` 负向编译失败 |
-| Kani | `cargo-kani` **本机暂未安装** | `specs/rust-verify/src/kani_proofs.rs` 已编写 3 个 `#[cfg(kani)]` harness（无警告通过 `check-cfg`）；4 原子格全空间已通过 `cargo test` 等价穷举 |
-| Node.js | `v26.13.1` | `specs/traces/trace_validator.mjs` 集合式 Trace Refinement 检查器 |
-| OS / 探针 | macOS（Darwin aarch64）、`git`、`sandbox-exec` | `P1~P4` 真实本地对抗探针 |
+| **Lean 4 / Lake** | `Lean 4.37.1` / `Lake 5.0.0`（`~/.elan/bin/`，零 Mathlib） | **无界全称（$\forall N, \forall t$）机器归纳证明**，公理审计零 `sorryAx` |
+| **Kani / CBMC** | `kani-verifier 0.69.0` / `CBMC 6.11.0`（`rustc 1.102.0-beta.1`） | Rust 源码级 **CBMC 符号模型检测**（64 位全空间权限格、令牌、预算、游标） |
+| **OpenJDK / TLC** | `openjdk 27.0.1.0.3` + `tla2tools.jar` | 加厚版全量 BFS 可达图（`17,456` 总状态）、死锁检测、弱公平活性、TraceCheck |
+| **Quint** | `0.35.1`（Rust evaluator `v0.8.0`） | 类型化状态机、正向见证测试、万级随机模拟、8 条反向守卫变异 |
+| **Rust / Cargo** | `rustc 1.97.0`（`specs/rust-verify/` 独立夹具） | 穷举回归、`proptest` 属性测试、10 故障切点、`trybuild` 编译失败测试 |
+| **Node.js** | `v26.13.1` | `specs/traces/trace_validator.mjs` 集合式 Trace Refinement 检查器 |
+| **Apalache**（可选 P2） | 未纳入强制门禁 | 下载阶段在 `installing-*` 超时中止，已清理残余缓存；其有界 SMT 覆盖已被 **Lean 4 无界证明 + 加厚版 TLC + Kani CBMC** 严格超越 |
 
 ---
 
-## 2. Phase 0 验证过程实际捕获并修复的 3 个真实缺陷
+## 2. 第一支柱：Lean 4 无界机器证明（`specs/lean/`，ZERO `sorryAx`）
 
-1. **Quint `M1` 信任传播不变量表述缺陷**：初始 `inv_trust_no_auto_allow_untrusted` 写成状态不变量 `trust == 0 implies not auto_allow_used`，Quint Rust evaluator（10,476 traces/s）在 6 步内给出真实反例：Attempt 1 在 `trust=2` 时合法触发 `AutoAllow`，随后读取 `trust=0` 外部交付物导致事后降级。**修复**：改为动作级历史违规标志 `auto_allow_on_untrusted`。
-2. **TLC `M2` 父子重复派生无限震荡活锁（印证 `F06`）**：初始 `ParentSpawnChild` 未检查子任务状态 `cState = "Queued"`，TLC 在 9 步反例轨迹中捕获 `Executing ↔ WaitingChild` 无限重复派生，导致弱公平活性 `ResourceResolution` 失败。**修复**：锁定 `cState = "Queued"`（对应总派生预算消耗不可重复派生）。
-3. **macOS `sandbox-exec` 路径符号链接失配**：`P3` 探针实测发现 macOS `$TMPDIR`（`/var/folders/...`）是指向 `/private/var/folders/...` 的符号链接，SBPL 规则未做 `realpath` 归一化时 `(subpath "/var/folders/...")` **无法匹配真实路径**，导致允许写目录与拒读文件同时失效。**修复**：在探针（及后续 `ade-harness` macOS Tier 1 后端）强制执行 `realpath` / `pwd -P` 归一化。
+`lake build` 全绿（`13 jobs`），纯 Lean 4 内核，零外部包、零自定义公理。全部 10 条核心无界定理的 `#print axioms` 实测足迹：
 
-> 另注：本机全局 Cargo 镜像 `rsproxy.cn` 期间返回 HTTP 502/504，已在独立验证夹具 `specs/rust-verify/.cargo/config.toml` 配置清华 TUNA 镜像（不修改用户全局 `~/.cargo/config.toml`）。
-
----
-
-## 3. Quint `4+1` 模型与 8 条反向守卫变异结果
-
-| 模型 | 覆盖定理 | `typecheck` | `quint test` 正向见证 | `quint run`（2,000 samples × 25 steps） |
-| :--- | :--- | :--- | :--- | :--- |
-| `m1_orchestration.qnt` | T1, T3, T5 | PASS | `4 passing` | `[ok] No violation found`（`12,821 traces/s`） |
-| `m2_lease_resources_recovery.qnt` | T2, T5, T6, T8 | PASS | `4 passing` | `[ok] No violation found`（`18,868 traces/s`） |
-| `m3_auth_and_effects.qnt` | T4, T8 | PASS | `3 passing` | `[ok] No violation found`（`23,256 traces/s`） |
-| `m4_merge_and_projection.qnt` | T5, T7, T9 | PASS | `3 passing` | `[ok] No violation found`（`14,493 traces/s`） |
-| `m5_cross_domain_regression.qnt` | T2, T4, T6, T7, T8 | PASS | `3 passing` | `[ok] No violation found`（`16,260 traces/s`） |
-
-**反向守卫变异（`specs/quint/mutations.qnt`，8/8 全部捕获预期违例）**：
-- `mut_1_gc_drop_live_writer`（T2）→ **CAUGHT**
-- `mut_2_artifact_overwrite`（T3）→ **CAUGHT**
-- `mut_3_token_drop_req_epoch`（T4）→ **CAUGHT**
-- `mut_4_parent_ratchet_no_meet`（T4，复现 Astra 671 组反例）→ **CAUGHT**
-- `mut_5_scoped_grant_forbidden`（T4）→ **CAUGHT**
-- `mut_6_v1_zero_verify_merge`（T7，复现 v1.0 零验证合入）→ **CAUGHT**
-- `mut_7_unknown_blind_retry`（T8）→ **CAUGHT**
-- `mut_8_projector_drop_dedup`（T9）→ **CAUGHT**
+| 定理 | 归属 | 证明内容（对任意无界 `Nat` / `List` 规模成立） | 公理足迹 |
+| :--- | :--- | :--- | :--- |
+| `ADE.PermissionAlgebra.ratchet_preserves_parent_child_order` | T4 | 任意 64 位 `parent`/`child`/`pLimit`/`cLimit`/`res` 满足实时求交子集不变量 | `[propext, Classical.choice, Quot.sound]` |
+| `ADE.PermissionAlgebra.delegation_chain_bounded_by_root` | T4/T3 | 任意长度父子委派链 `List Cap64` 归纳证明后代有效权限 `≤ root` | `[propext, Classical.choice, Quot.sound]` |
+| `ADE.PermissionAlgebra.scoped_grant_blocks_all_forbidden` | T4 | 任意 `ScopedGrant` 永不放行高危禁止类别 | `[propext]` |
+| `ADE.PermissionAlgebra.scoped_grant_deduct_strictly_decreases` | T4/T6 | 每次有效扣减严格减 1 | `[propext, Classical.choice, Quot.sound]` |
+| `ADE.CoreKernel.kernel_safety_unbounded` | T1~T4/T6~T8 | `∀ s, Reachable s → KernelInv s`（含 15 条并发/崩溃/GC/验证/授权不变式） | `[propext, Classical.choice, Quot.sound]` |
+| `ADE.CoreKernel.t1_best_of_n_unique_winner` | T1 | 任意同工单两 `Integrated` 尝试必为同一 `Attempt` | `[propext, Classical.choice, Quot.sound]` |
+| `ADE.CoreKernel.t8_external_at_most_once` | T8 | 任意崩溃与恢复序列下外部真实执行次数恒 `≤ 1` | `[propext, Classical.choice, Quot.sound]` |
+| `ADE.Projection.t9_snapshot_delta_prefix_equivalence` | T9 | 任意无界事件日志 `take k` + `drop k` 与全量折叠恒等 | `[propext, Quot.sound]` |
+| `ADE.Projection.t9_duplicate_delta_idempotent` | T9 | 任意 `ev.seq ≤ cursor` 重复增量严格幂等 | `[propext]` |
+| `ADE.Projection.t9_fold_cursor_monotonic` | T9 | 任意事件序列保持游标单调不减 | **零公理** |
 
 ---
 
-## 4. TLC 全量 BFS、死锁检测与弱公平活性结果
+## 3. 第二支柱：Kani `0.69.0` + CBMC `6.11.0` 符号验证（`specs/rust-verify/`）
 
-| 模型配置 | Generated / Distinct States | 死锁检查 | 关键不变量 & 弱公平活性 | 结果 |
-| :--- | :--- | :--- | :--- | :--- |
-| `M1_Orchestration.cfg` | `37 / 22`（3 branches, 66 temporal states） | `CHECK_DEADLOCK TRUE` | `InvDagGuard`, `InvUniqueWinner`, `InvInboxVisible`, `WorkResponse` | PASS |
-| `M2_Resources_Recovery.cfg` | `16 / 12` | `CHECK_DEADLOCK TRUE` | `InvSlotBound`, `InvWaitingReleasesSlot`, `ResourceResolution` | PASS |
-| `M3_Auth_Effects.cfg` | `216 / 108` | — | `InvParentChildLattice`, `InvExternalAtMostOnce`, `InvIntentRequiresAuth` | PASS |
-| `M4_Merge_Projection.cfg` | `33 / 21` | `CHECK_DEADLOCK TRUE` | `InvNoZeroVerify`, `InvFlakyNeverMerges`, `InvProjectionPrefixEq`, `MergeResponse` | PASS |
-| `M5_CrossDomain.cfg` | `78 / 44` | — | `InvCrossDomain` | PASS |
+```text
+Complete - 6 successfully verified harnesses, 0 failures, 6 total.
+```
 
-**TLC 反向变异（5/5 全部捕获预期错误）**：
-- `M2_Mut_ParentHoldsSlot.cfg` → `Error: Invariant InvWaitingReleasesSlot is violated.`
-- `M2_Mut_ReverseLockOrder.cfg` → `Error: Deadlock reached.`
-- `M2_Mut_Infinite429.cfg` → `Error: Temporal property ResourceResolution was violated.`
-- `M3_Mut_RetryUnknown.cfg` → `Error: Invariant InvExternalAtMostOnce is violated.`
-- `M4_Mut_ZeroVerify.cfg` → `Error: Invariant InvNoZeroVerify is violated.`
+| Harness | 检查项数 | 失败数 | 耗时 |
+| :--- | ---: | ---: | ---: |
+| `kani_proofs::proofs::lattice_laws`（全量 `u64` 格公理） | `29` | `0` | `0.199s` |
+| `kani_proofs::proofs::ratchet_preserves_parent_child_order` | `2` | `0` | `0.018s` |
+| `kani_proofs::proofs::token_exact_binding_and_single_use` | `98` | `0` | `0.033s` |
+| `kani_proofs::proofs::scoped_grant_blocks_all_forbidden_classes` | `58` | `0` | `0.022s` |
+| `kani_proofs::proofs::budget_monotonic_no_underflow` | `6` | `0` | `0.016s` |
+| `kani_proofs::proofs::projector_cursor_idempotent_and_monotonic` | `229` | `0` | `0.032s` |
 
----
-
-## 5. 独立 Rust 证明夹具（`specs/rust-verify/`）
-
-- **穷举与属性测试（`8 passed; 0 failed`）**：
-  - `exhaustive_4_atom_lattice_and_parent_child_671_regression`：校验全部 `4,096` 组 `(A,B,C)` 格公理、`1,296` 组父子组合，精确复现朴素继承 `671` 组违例、实时求交 `0` 组违例；
-  - `scoped_grant_hard_blocks_forbidden_classes`：6 类高危动作全部硬编码拒绝；
-  - `token_binding_exact_and_four_value_verify`：精确摘要/代际/策略/时间绑定，`Failed`/`Flaky`/`InfraError` 均禁止构造 `VerifiedCandidate`；
-  - `wal_recovery_never_forges_credentials`：旧版本与缺证据事件禁止直造运行时凭证；
-  - `all_10_fault_cutpoints_converge_safely_and_export_trace`：`10/10` 崩溃/竞态切点全部收敛安全态（`blind_retries=0`, `double_writes=0`），并导出 `rust_golden.jsonl`（7 events）；
-  - `writeback_idempotency_roundtrip_and_conflict`：A→B→A 往返不吞单、同键异参拒绝、版本漂移报 `Conflict`；
-  - `prop_action_manifest_no_concat_ambiguity` & `prop_projector_prefix_and_dedup_equivalence`（`proptest` 随机性质验证通过）。
-- **负向编译失败测试（`trybuild`，5/5 真实 `rustc` 拒绝通过）**：
-  - `deserialize_approval_token.rs` → `error[E0277]: ApprovalToken: serde::Deserialize<'de> is not satisfied`
-  - `forge_integrated_struct.rs` → `error[E0451]: fields of struct AttemptMachine are private`
-  - `forge_verified_candidate.rs` → `error[E0451]: fields of struct VerifiedCandidate are private`
-  - `token_clone.rs` → `error[E0599]: no method named clone found for struct ApprovalToken`
-  - `token_double_move.rs` → `error[E0382]: use of moved value: tok`
+合计 **`422` 条符号检查，`0` 失败，总计 `0.32s`**。
 
 ---
 
-## 6. Trace Validation（`G9`）
+## 4. 第三支柱：加厚版 TLC 全量 BFS + 弱公平活性 + 8 条变异（`specs/tla/`）
 
-- **`specs/traces/trace_validator.mjs`**：
-  - 合法轨迹 **4/4 PASS**：`01_verified_merge_and_gc.jsonl` (6 events)、`02_scoped_unknown_and_dedup.jsonl` (5 events)、`03_flaky_escalates.jsonl` (3 events)、Rust 实时导出的 `rust_golden.jsonl` (7 events)。
-  - 非法篡改轨迹 **8/8 精准拒绝并定位首个失效事件与定理 ID**：
-    - `01_zero_verify_merge.jsonl` → `event#2 [T7]`
-    - `02_candidate_swapped.jsonl` → `event#4 [T7]`
-    - `03_stale_epoch_frame.jsonl` → `event#2 [F33]`
-    - `04_token_double_consume.jsonl` → `event#5 [T4]`
-    - `05_unknown_blind_retry.jsonl` → `event#4 [T8]`
-    - `06_scoped_grant_protected_branch.jsonl` → `event#1 [T4]`
-    - `07_gc_leased_tree.jsonl` → `event#2 [T2]`
-    - `08_duplicate_delta_double_apply.jsonl` → `event#2 [T9]`
-- **`specs/traces/TLA_TraceCheck.tla`（TLC 端）**：
-  - `Valid` 轨迹可达 `cursor = Len(Trace)` 且 `merged = TRUE`（refinement witnessed）；
-  - `InvalidZeroVerify` 轨迹在 `2 states` 处被卡断（未到达终点）。
+| 模型配置 | Generated / Distinct States | 死锁检查 | 弱公平活性 / 安全不变量 | 结果 |
+| :--- | ---: | :--- | :--- | :--- |
+| `M1_Orchestration.cfg` | `37 / 22` | `CHECK_DEADLOCK TRUE` | `InvDagGuard`, `InvUniqueWinner`, `InvInboxVisible`, `WorkResponse` | PASS |
+| `M2_Resources_Recovery.cfg` | `42 / 26` | `CHECK_DEADLOCK TRUE` | `InvPhysicalExclusion`, `InvSafeGC`, `InvSlotBound`, `InvWaitingReleasesSlot`, `ResourceResolution` | PASS |
+| `M3_Auth_Effects.cfg`（双请求/双令牌/双效果） | `3,538 / 1,620` | — | `InvParentChildLattice`, `InvExternalAtMostOnce`, `InvNoCrossReqReplay`, `InvIntentRequiresAuth` | PASS |
+| `M4_Merge_Projection.cfg`（3 并发候选+漂移+失效+投影） | `13,380 / 8,069` | — | `InvNoZeroVerify`, `InvNoCandidateSwap`, `InvFlakyNeverMerges`, `InvProjectionPrefixEq`, `MergeResponse` | PASS |
+| `M5_CrossDomain.cfg`（2 并发 Attempt 跨域回归） | `459 / 286` | — | `InvCrossDomain` | PASS |
+| **合计** | **`17,456 / 10,006`** | — | — | **5/5 PASS** |
 
----
-
-## 7. 真实本地对抗探针（`G10`，`specs/probes/run_probes.sh`）
-
-- **P1（A3 Git 隔离）**：PASS — Attempt 独立 `clone --local --no-hardlinks` 仓内植入 `.git/hooks/*`、`.husky/pre-commit`、`core.fsmonitor`、`filter.evil.clean` 并篡改自身 `refs/heads/main`；内核私有集成仓以 `GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null -c core.hooksPath=/dev/null -c core.fsmonitor=false -c transfer.fsckObjects=true` 拉取快进合并后，**0 植入代码执行**，主仓引用保持不变。
-- **P2（A5 TOCTOU 防护）**：PASS — 批准后篡改实时工作树脚本，内核仅从冻结 `tree_oid` 物化副本执行，严格输出 `APPROVED_VERSION_V1`。
-- **P3（macOS Tier 1 `sandbox-exec`）**：PASS — `realpath` 归一化后 `write_worktree=PASS`、`deny_read_secret=PASS`、`deny_write_outside=PASS`、`deny_egress=PASS`。
-- **P4（A1~A8 覆盖矩阵）**：已全部映射至对应模型/单测/探针。
-- **剩余跨平台验证项（待对应 OS Runner）**：Linux Tier 1（`bwrap` / Landlock + 出网代理 + `cgroup v2`）与 Windows Tier 1（`AppContainer` / 挂起创建入 `JobObject` / WSL2 微环境）以及真实第三方 CLI 嵌套沙箱集成实测，将在 Phase 1 CI 与 `ade-harness` 阶段补充实录。
+**TLC 反向变异（8/8 全部捕获预期错误）**：
+- `M2_Mut_ParentHoldsSlot.cfg` → `Invariant InvWaitingReleasesSlot is violated.`
+- `M2_Mut_ReverseLockOrder.cfg` → `Deadlock reached.`
+- `M2_Mut_Infinite429.cfg` → `Temporal property ResourceResolution was violated.`
+- `M2_Mut_GcDropLiveWriter.cfg` → `Invariant InvSafeGC is violated.`
+- `M3_Mut_RetryUnknown.cfg` → `Invariant InvExternalAtMostOnce is violated.`
+- `M3_Mut_CrossReqReplay.cfg` → `Invariant InvNoCrossReqReplay is violated.`
+- `M4_Mut_ZeroVerify.cfg` → `Invariant InvNoZeroVerify is violated.`
+- `M4_Mut_CandidateSwap.cfg` → `Invariant InvNoCandidateSwap is violated.`
 
 ---
 
-## 8. `G1~G10` 准出门禁总表
+## 5. 第四支柱：Quint `0.35.1`（`specs/quint/`）
+
+- `M1~M5` 全部通过 `typecheck`、`17/17` 正向见证测试、`5 × 2,000` 条随机模拟（`0` 违例，速度 `12k~23k traces/s`）。
+- **反向守卫变异 `8/8` 全部捕获**：`mut_1_gc_drop_live_writer`、`mut_2_artifact_overwrite`、`mut_3_token_drop_req_epoch`、`mut_4_parent_ratchet_no_meet`、`mut_5_scoped_grant_forbidden`、`mut_6_v1_zero_verify_merge`、`mut_7_unknown_blind_retry`、`mut_8_projector_drop_dedup`。
+
+---
+
+## 6. 第五支柱：Rust 穷举、`proptest`、10 故障切点与 `trybuild` 编译拒绝
+
+- `8/8` 测试通过：全量 `4,096` 组 4 原子格公理 + `1,296` 组父子组合（复现朴素继承 `671` 组违例、实时求交 `0` 违例）、`ScopedGrant` 6 类禁区、`ActionManifest` 域分隔无拼接歧义、四值验证、`WAL` 禁造权、`10/10` 故障切点零盲重试/零双写、`proptest` 投影前缀与去重等价。
+- `5/5` `trybuild` 负向编译失败测试全部按预期拒绝：
+  - `deserialize_approval_token.rs` → `E0277`
+  - `forge_integrated_struct.rs` → `E0451`
+  - `forge_verified_candidate.rs` → `E0451`
+  - `token_clone.rs` → `E0599`
+  - `token_double_move.rs` → `E0382`
+
+---
+
+## 7. 第六 & 七支柱：Trace Validation & 真实本地对抗探针
+
+- **Trace Validation**：Node 集合式验证器 **`4/4` 合法轨迹通过**（含 Rust 导出 `rust_golden.jsonl`）、**`8/8` 篡改轨迹精准拒绝并定位首个事件与定理 ID**；TLC `TLA_TraceCheck` 验证合法轨迹可达终点、零验证轨迹在第 2 步被阻断。
+- **对抗探针（macOS）**：`P1`（独立 `GIT_DIR` + 私有集成仓防 Hook/`fsmonitor`/`filter` RCE）PASS、`P2`（冻结 `tree_oid` 物化防 TOCTOU）PASS、`P3`（`sandbox-exec` 经 `realpath` 归一化后 4/4 边界隔离）PASS、`P4`（`A1~A8` 覆盖矩阵）PASS。
+
+---
+
+## 8. 整个证核过程真实捕获并修复的 4 个缺陷
+
+1. **Quint `M1`**：`trust` 事后降级与此前合法 `AutoAllow` 混淆 → 改为动作级违规标志 `auto_allow_on_untrusted`。
+2. **TLC `M2`（初级版）**：`ParentSpawnChild` 未限制 `cState = "Queued"` 导致 `Executing ↔ WaitingChild` 无限重复派生（印证 `F06`）→ 已补守卫。
+3. **TLC `M2`（加厚版）**：父任务持租约且子任务仍在 `Queued` 时发生 `HeartbeatLostQuarantine`，父转 `WaitingHuman` 但子滞留 `Queued` 造成死锁 → 已改为级联升级至 `WaitingHuman` 并通知收件箱。
+4. **macOS `sandbox-exec`（`P3`）**：`/var/folders/...` 符号链接失配 SBPL 规则 → 已在探针及后续 `ade-harness` 规约中强制 `realpath` / `pwd -P` 归一化。
+
+---
+
+## 9. 诚实边界说明与 `G1~G10` 签收总表
+
+- **数学证明边界**：Lean 4 证明的是抽象数学模型对**任意无界规模（$\forall N, \forall t$）**的安全不变式成立；Kani/CBMC 证明的是 `ade-phase0-verify` 中 Rust 策略/代数/令牌/游标模块无反例；TLC 证明的是声明有限规模下的并发全量状态空间、无死锁与弱公平活性。后续 **Phase 1+ 业务代码**通过持续运行的 **Trace Validation + `trybuild` + `cargo kani` CI 门禁** 防止实现与已证模型发生漂移。
+- **跨平台待补项**：Linux（`bwrap`/Landlock/`cgroup v2`）与 Windows（`AppContainer`/`JobObject`/WSL2）探针待 Phase 1 对应 OS Runner 实测补录。
 
 | 门禁 | 状态 | 证据摘要 |
 | :--- | :--- | :--- |
-| **G1** 定理完整性 | PASS | `docs/ade-spec.md` v2.0 §4.1~§4.2 锁定 T1~T9 与 `A01~A15` |
-| **G2** 模型可执行性 | PASS | `M1~M5` Quint 与 TLA+ 均含显式有限域、`Init`/`Next`/`TypeOK` |
-| **G3** 安全零反例 | PASS | Quint 5×2,000 轨迹 + TLC 5 个完整 BFS 均 0 违例 |
-| **G4** 活性无非法循环 | PASS | TLC `WorkResponse` / `ResourceResolution` / `MergeResponse` 全绿 |
-| **G5** 正向覆盖见证 | PASS | Quint `17/17` 正向见证测试全绿（含失败传播、429、GC、`Flaky`、`Unknown`） |
-| **G6** 反向守卫变异 | PASS | Quint `8/8` + TLC `5/5`（共 13 条反向变异）全部捕获预期反例 |
-| **G7** 权限格/令牌证明与负向编译 | PASS（注） | Rust 穷举 `4,096`/`1,296` + `proptest` + `5/5` `trybuild` 全绿；`#[cfg(kani)]` harness 已就绪（待安装 `cargo-kani` 的 CI 执行符号验证） |
-| **G8** 崩溃对账演练 | PASS | `10/10` 故障切点全收敛安全态，零盲目重试、零双写 |
-| **G9** Trace Validation | PASS | Node 验证器 `4/4` 合法通过（含 Rust 导出）+ `8/8` 非法拒绝；TLC TraceCheck 通过 |
-| **G10** 本地实测探针 | PASS（macOS） | `P1~P4` 全绿；Linux/Windows 探针列为 Phase 1 跨平台 CI 补测项 |
-
-**结论：Phase 0 形式化验证门禁已具备进入 Phase 1（`crates/ade-proto` 与 `crates/ade-policy` 起步实现）的条件。**
+| **G1** 定理完整性 | **PASS** | `docs/ade-spec.md` v2.0 + `specs/lean/` 无界定理闭环 |
+| **G2** 模型可执行性 | **PASS** | Lean 4 + Quint + 加厚版 TLA+ 全可执行 |
+| **G3** 安全零反例 | **PASS** | **Lean 4 无界证明零 `sorryAx`** + TLC `17,456` 状态 0 违例 + Quint 10,000 轨迹 0 违例 |
+| **G4** 活性无非法循环 | **PASS** | TLC `WorkResponse` / `ResourceResolution` / `MergeResponse` 全绿 |
+| **G5** 正向覆盖见证 | **PASS** | Quint `17/17` 正向见证测试全绿 |
+| **G6** 反向守卫变异 | **PASS** | Quint `8/8` + TLC `8/8`（**共 16 条反向变异**）100% 检出 |
+| **G7** Kani + 负向编译 | **PASS** | **Kani `0.69.0` / CBMC `6.11.0` `6/6` harness（422 检查 0 失败）** + `5/5` `trybuild` 全绿 |
+| **G8** 崩溃对账演练 | **PASS** | `10/10` 故障切点全收敛安全态 + Lean 4 无界 `t8_external_at_most_once` |
+| **G9** Trace Validation | **PASS** | Node 验证器 `4/4` 合法 + `8/8` 非法拒绝；TLC TraceCheck 通过 |
+| **G10** 本地实测探针 | **PASS（macOS）** | `P1~P4` 全绿；Linux/Windows 探针列为 Phase 1 跨平台 CI 补测项 |

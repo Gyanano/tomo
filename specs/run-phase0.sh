@@ -4,29 +4,41 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "=================================================="
-echo "ADE Phase 0 Complete Formal Verification Runner"
-echo "=================================================="
+echo "============================================================"
+echo "ADE Phase 0 Tier-B Complete Mathematical Proof & Gate Runner"
+echo "============================================================"
 
-# Ensure crates/ remains strictly free of business source code
+# [0/7] Spec-First guard: crates/ MUST remain free of business code
 CRATES_FILES="$(find crates -type f | sort)"
 if [[ "$CRATES_FILES" != "crates/README.md" ]]; then
   echo "SPEC-FIRST VIOLATION: unexpected files in crates/: $CRATES_FILES" >&2
   exit 1
 fi
-echo "[0/5] Spec-First guard OK (crates/ contains only README.md)"
+echo "[0/7] Spec-First guard OK (crates/ contains only README.md)"
 
 CACHE_DIR="${ADE_PHASE0_TOOLS_DIR:-$HOME/.cache/ade-phase0-tools}"
 QUINT="$CACHE_DIR/quint-node/node_modules/.bin/quint"
 JAVA="/opt/homebrew/opt/openjdk/bin/java"
 JAR="$CACHE_DIR/tla2tools.jar"
+LAKE="$HOME/.elan/bin/lake"
 
 [[ -x "$QUINT" && -s "$JAR" && -x "$JAVA" ]] || bash specs/scripts/ensure-tools.sh
+[[ -x "$LAKE" ]] || { echo "ERROR: Lean 4 / lake not found at $LAKE" >&2; exit 1; }
+command -v cargo-kani >/dev/null 2>&1 || { echo "ERROR: cargo-kani not found" >&2; exit 1; }
 
-echo "[1/5] Quint M1-M5 + 8 negative mutations"
+echo "[1/7] Lean 4 Unbounded Machine-Checked Proofs (zero sorryAx / zero custom axioms)"
+LEAN_OUT="$(cd specs/lean && "$LAKE" build 2>&1)"
+echo "$LEAN_OUT" | grep -E 'depends on axioms|does not depend on any axioms|Build completed'
+if echo "$LEAN_OUT" | grep -q 'sorryAx'; then
+  echo "ERROR: sorryAx detected in Lean 4 proof axioms!" >&2
+  exit 1
+fi
+echo "  PASS: Zero sorryAx across all unbounded Lean 4 theorems"
+
+echo "[2/7] Quint M1-M5 + 8 guard-deletion mutations"
 for f in m1_orchestration m2_lease_resources_recovery m3_auth_and_effects m4_merge_and_projection m5_cross_domain_regression; do
   "$QUINT" typecheck "specs/quint/${f}.qnt"
-  "$QUINT" test "specs/quint/${f}.qnt" --match='test_.*'
+  "$QUINT" test "specs/quint/${f}.qnt" --match='test_.*' | grep -E 'passing|failing' | tail -n 1
   inv="inv_all"
   [[ "$f" == "m5_cross_domain_regression" ]] && inv="inv_cross_domain_all"
   "$QUINT" run "specs/quint/${f}.qnt" --invariant="$inv" --max-steps=25 --max-samples=2000 --verbosity=1 | tail -n 2
@@ -40,7 +52,7 @@ for m in mut_1_gc_drop_live_writer mut_2_artifact_overwrite mut_3_token_drop_req
   echo "  CAUGHT: $m"
 done
 
-echo "[2/5] TLC M1-M5 BFS + Weak-Fairness Liveness + 5 negative mutations"
+echo "[3/7] Thickened TLC M1-M5 Exhaustive BFS + Weak-Fairness Liveness + 8 negative mutations"
 META="$(mktemp -d)"
 trap 'rm -rf "$META"; rm -f specs/tla/*_TTrace_*.tla specs/tla/*_TTrace_*.bin specs/traces/*_TTrace_*.tla specs/traces/*_TTrace_*.bin' EXIT
 for pair in \
@@ -50,40 +62,48 @@ for pair in \
   "M4_Merge_Projection:M4_Merge_Projection.cfg" \
   "M5_CrossDomain:M5_CrossDomain.cfg"; do
   mod="${pair%%:*}"; cfg="${pair##*:}"
-  "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -cleanup -metadir "$META/$mod" -config "specs/tla/$cfg" "specs/tla/${mod}.tla" | grep -E 'Model checking completed|states generated' | tail -n 2
+  out="$META/${mod}.out"
+  "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -cleanup -metadir "$META/$mod" -config "specs/tla/$cfg" "specs/tla/${mod}.tla" >"$out" 2>&1
+  echo "  PASS $cfg: $(grep -E 'states generated' "$out" | tail -n 1)"
 done
 for pair in \
   "M2_Resources_Recovery:M2_Mut_ParentHoldsSlot.cfg" \
   "M2_Resources_Recovery:M2_Mut_ReverseLockOrder.cfg" \
   "M2_Resources_Recovery:M2_Mut_Infinite429.cfg" \
+  "M2_Resources_Recovery:M2_Mut_GcDropLiveWriter.cfg" \
   "M3_Auth_Effects:M3_Mut_RetryUnknown.cfg" \
-  "M4_Merge_Projection:M4_Mut_ZeroVerify.cfg"; do
+  "M3_Auth_Effects:M3_Mut_CrossReqReplay.cfg" \
+  "M4_Merge_Projection:M4_Mut_ZeroVerify.cfg" \
+  "M4_Merge_Projection:M4_Mut_CandidateSwap.cfg"; do
   mod="${pair%%:*}"; cfg="${pair##*:}"
-  if "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/$cfg" -config "specs/tla/$cfg" "specs/tla/${mod}.tla" >/dev/null 2>&1; then
+  out="$META/${cfg}.out"
+  if "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/${cfg}" -config "specs/tla/$cfg" "specs/tla/${mod}.tla" >"$out" 2>&1; then
     echo "ERROR: TLC mutation $cfg unexpectedly passed!" >&2
     exit 1
   fi
-  echo "  CAUGHT: $cfg"
+  echo "  CAUGHT: $cfg -> $(grep -E 'Error: (Deadlock|Invariant|Temporal)' "$out" | head -n 1)"
 done
 
-echo "[3/5] Rust Verification Harness (exhaustive + proptest + 10 fault cutpoints + trybuild)"
+echo "[4/7] Kani / CBMC Symbolic Model Checking (6 harnesses)"
+(cd specs/rust-verify && cargo kani 2>&1 | grep -E 'Checking harness|0 of [0-9]+ failed|VERIFICATION:- |Verification Time:|Complete - ')
+
+echo "[5/7] Rust Exhaustive + proptest + 10 fault cutpoints + 5 trybuild compile-fail"
 RUST_TRACES="$META/rust-traces"
 (cd specs/rust-verify && ADE_RUST_TRACE_OUT="$RUST_TRACES" cargo test --offline --color=never)
 
-echo "[4/5] Trace Validation (Node set-based validator + TLC TraceCheck)"
+echo "[6/7] Trace Validation (Node set-based validator + TLC TraceCheck)"
 node specs/traces/trace_validator.mjs specs/traces/samples/valid specs/traces/samples/invalid "$RUST_TRACES"
 if "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/tr_valid" -config specs/traces/TLA_TraceCheck_Valid.cfg specs/traces/TLA_TraceCheck.tla >/dev/null 2>&1; then
   echo "ERROR: TLC valid trace unexpectedly failed to reach cursor=Len(Trace)!" >&2
   exit 1
-else
-  echo "  PASS: TLC valid trace reached cursor=Len(Trace) (refinement witnessed)"
 fi
-"$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/tr_invalid" -config specs/traces/TLA_TraceCheck_Invalid.cfg specs/traces/TLA_TraceCheck.tla | grep -E 'Model checking completed|states generated' | tail -n 2
+echo "  PASS: TLC valid trace reached cursor=Len(Trace)"
+"$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/tr_invalid" -config specs/traces/TLA_TraceCheck_Invalid.cfg specs/traces/TLA_TraceCheck.tla >/dev/null 2>&1
 echo "  PASS: TLC invalid zero-verify trace blocked before completion"
 
-echo "[5/5] Real Local Adversarial Probes (G10)"
+echo "[7/7] Real Local Adversarial Probes (G10)"
 bash specs/probes/run_probes.sh
 
-echo "=================================================="
-echo "PHASE 0 VERIFICATION SUITE: ALL CHECKS PASSED"
-echo "=================================================="
+echo "============================================================"
+echo "PHASE 0 TIER-B MATHEMATICAL PROOF SUITE: ALL 7 STAGES PASSED"
+echo "============================================================"

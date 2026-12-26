@@ -1,0 +1,6 @@
+name = "ADEProofs"
+version = "0.1.0"
+defaultTargets = ["ADEProofs"]
+
+[[lean_lib]]
+name = "ADEProofs"

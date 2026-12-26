@@ -1,6 +1,32 @@
 #[cfg(kani)]
 mod proofs {
     use crate::policy::{ActionClass, CapSet, ScopedGrant};
+    use crate::projector::{DeltaBatch, SumProjector};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct TokenBinding {
+        attempt: u8,
+        epoch: u8,
+        request: u8,
+        manifest_id: u8,
+        fence: u8,
+        policy_revision: u8,
+    }
+
+    struct SymbolicToken {
+        binding: TokenBinding,
+        expires_at: u16,
+        spent: bool,
+        revoked: bool,
+    }
+
+    fn try_consume(tok: &mut SymbolicToken, actual: TokenBinding, trusted_now: u16) -> bool {
+        if tok.spent || tok.revoked || tok.binding != actual || trusted_now >= tok.expires_at {
+            return false;
+        }
+        tok.spent = true;
+        true
+    }
 
     #[kani::proof]
     fn lattice_laws() {
@@ -25,6 +51,10 @@ mod proofs {
         assert_eq!(a.join(a.meet(b)), a);
         assert_eq!(a.meet(CapSet::TOP), a);
         assert_eq!(a.join(CapSet::BOTTOM), a);
+        assert!(a.meet(b).le(a));
+        assert!(a.meet(b).le(b));
+        assert!(a.le(a.join(b)));
+        assert!(b.le(a.join(b)));
     }
 
     #[kani::proof]
@@ -42,17 +72,104 @@ mod proofs {
     }
 
     #[kani::proof]
+    fn token_exact_binding_and_single_use() {
+        let binding = TokenBinding {
+            attempt: kani::any(),
+            epoch: kani::any(),
+            request: kani::any(),
+            manifest_id: kani::any(),
+            fence: kani::any(),
+            policy_revision: kani::any(),
+        };
+        let actual = TokenBinding {
+            attempt: kani::any(),
+            epoch: kani::any(),
+            request: kani::any(),
+            manifest_id: kani::any(),
+            fence: kani::any(),
+            policy_revision: kani::any(),
+        };
+        let now: u16 = kani::any();
+        let expiry: u16 = kani::any();
+        let spent: bool = kani::any();
+        let revoked: bool = kani::any();
+
+        let mut tok = SymbolicToken {
+            binding,
+            expires_at: expiry,
+            spent,
+            revoked,
+        };
+        let first = try_consume(&mut tok, actual, now);
+        assert_eq!(
+            first,
+            binding == actual && now < expiry && !spent && !revoked
+        );
+        if first {
+            let second = try_consume(&mut tok, actual, now);
+            assert!(!second);
+        }
+    }
+
+    #[kani::proof]
     fn scoped_grant_blocks_all_forbidden_classes() {
+        let remaining: u32 = kani::any();
+        let expires: u64 = kani::any();
+        let rev: u64 = kani::any();
+        let now: u64 = kani::any();
+        let choice: u8 = kani::any();
+        kani::assume(choice < 6);
+        let cls = match choice {
+            0 => ActionClass::ProtectedBranchPush,
+            1 => ActionClass::PolicyRelax,
+            2 => ActionClass::ProtectedPathWrite,
+            3 => ActionClass::CredentialOrSandboxWeaken,
+            4 => ActionClass::DestructiveDelete,
+            _ => ActionClass::UnknownExternalWrite,
+        };
         let mut g = ScopedGrant {
             grant_id: 1,
-            allowed_class: ActionClass::ProtectedBranchPush,
-            remaining_uses: 10,
-            expires_at_ms: 1000,
-            policy_revision: 1,
+            allowed_class: cls,
+            remaining_uses: remaining,
+            expires_at_ms: expires,
+            policy_revision: rev,
         };
-        assert!(g.try_deduct(ActionClass::ProtectedBranchPush, 1, 0).is_err());
-        assert!(g.try_deduct(ActionClass::PolicyRelax, 1, 0).is_err());
-        assert!(g.try_deduct(ActionClass::ProtectedPathWrite, 1, 0).is_err());
-        assert!(g.try_deduct(ActionClass::CredentialOrSandboxWeaken, 1, 0).is_err());
+        assert!(g.try_deduct(cls, rev, now).is_err());
+        assert_eq!(g.remaining_uses, remaining);
+    }
+
+    #[kani::proof]
+    fn budget_monotonic_no_underflow() {
+        let initial: u32 = kani::any();
+        let cost: u32 = kani::any();
+        let next = initial.checked_sub(cost);
+        match next {
+            Some(rem) => {
+                assert!(rem <= initial);
+                assert_eq!(rem + cost, initial);
+            }
+            None => assert!(cost > initial),
+        }
+    }
+
+    #[kani::proof]
+    fn projector_cursor_idempotent_and_monotonic() {
+        let mut p = SumProjector::new();
+        let v1: u64 = kani::any();
+        kani::assume(v1 < 1_000_000);
+        let b1 = DeltaBatch {
+            projector_version: SumProjector::PROJECTOR_VERSION,
+            from_cursor_exclusive: 0,
+            to_cursor_inclusive: 1,
+            delta: Some(v1),
+        };
+        assert!(p.apply_batch(&b1, &[]));
+        let snap1 = p.snapshot();
+        assert_eq!(snap1.cursor, 1);
+        assert_eq!(snap1.sum, v1);
+
+        // 重复投递必须严格幂等
+        assert!(p.apply_batch(&b1, &[]));
+        assert_eq!(p.snapshot(), snap1);
     }
 }

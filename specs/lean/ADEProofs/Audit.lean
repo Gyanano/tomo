@@ -1,0 +1,15 @@
+import ADEProofs.PermissionAlgebra
+import ADEProofs.CoreKernelInvariants
+import ADEProofs.ProjectionDeterminism
+
+-- 审计所有核心无界定理的公理足迹：严禁出现 sorryAx 或任何自定义公理！
+#print axioms ADE.PermissionAlgebra.ratchet_preserves_parent_child_order
+#print axioms ADE.PermissionAlgebra.delegation_chain_bounded_by_root
+#print axioms ADE.PermissionAlgebra.scoped_grant_blocks_all_forbidden
+#print axioms ADE.PermissionAlgebra.scoped_grant_deduct_strictly_decreases
+#print axioms ADE.CoreKernel.kernel_safety_unbounded
+#print axioms ADE.CoreKernel.t1_best_of_n_unique_winner
+#print axioms ADE.CoreKernel.t8_external_at_most_once
+#print axioms ADE.Projection.t9_snapshot_delta_prefix_equivalence
+#print axioms ADE.Projection.t9_duplicate_delta_idempotent
+#print axioms ADE.Projection.t9_fold_cursor_monotonic
