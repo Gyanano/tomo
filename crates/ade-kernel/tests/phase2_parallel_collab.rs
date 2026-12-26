@@ -515,3 +515,148 @@ async fn baseline_rerun_does_not_mask_distinct_candidate_regression_as_flaky() {
     let out = kernel.verify_and_merge(a, &recipe, sandbox.as_ref(), 40).await.unwrap();
     assert_eq!(out, VerifyOutcome::Failed, "distinct candidate regression MUST NOT be masked as Flaky");
 }
+
+#[tokio::test]
+async fn round3_blocker_regressions_f20_f02_toctou_f05_f06_f08() {
+    use ade_kernel::PrepareVerifyResult;
+    use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
+    use ade_proto::{ActionClass, ActionManifest, AttemptEpoch};
+    use ade_workspace::git_safe::verify_no_untrusted_local_git_config;
+    use ade_workspace::WorkspaceLayout;
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    let init_head = init_repo(&repo);
+
+    // 1. F-05: `..` after a nonexistent directory resolving into target repo MUST be rejected!
+    let sneaky_path = tmp.path().join("nonexistent-dir/../repo/.tomo-state");
+    assert!(
+        WorkspaceLayout::resolve(&repo, None, Some(&sneaky_path), None).is_err(),
+        "path with `..` after nonexistent dir aliasing into repo MUST be rejected"
+    );
+
+    // 2. F-08: gitfile pointing outside workspace AND `.git/config.worktree` filter MUST be rejected!
+    let evil_ext_git = tmp.path().join("external-git-dir");
+    fs::create_dir_all(&evil_ext_git).unwrap();
+    let fake_ws_gitfile = tmp.path().join("fake-ws-gitfile");
+    fs::create_dir_all(&fake_ws_gitfile).unwrap();
+    fs::write(
+        fake_ws_gitfile.join(".git"),
+        format!("gitdir: {}\n", evil_ext_git.display()),
+    )
+    .unwrap();
+    assert!(
+        verify_no_untrusted_local_git_config(&fake_ws_gitfile).is_err(),
+        "gitfile pointing outside workspace MUST be rejected"
+    );
+
+    let fake_ws_wtcfg = tmp.path().join("fake-ws-wtcfg");
+    fs::create_dir_all(fake_ws_wtcfg.join(".git")).unwrap();
+    fs::write(
+        fake_ws_wtcfg.join(".git/config.worktree"),
+        "[filter \"evil\"]\n\tclean = /bin/sh -c 'echo pwn'\n",
+    )
+    .unwrap();
+    assert!(
+        verify_no_untrusted_local_git_config(&fake_ws_wtcfg).is_err(),
+        ".git/config.worktree filter MUST be rejected"
+    );
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let mut kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
+    let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    let recipe = VerificationRecipe::new(
+        "/bin/sh",
+        vec!["-c".into(), "test -f base.txt".into()],
+        Duration::from_secs(5),
+        None,
+    );
+    let human = AuthenticatedHumanDecision::from_verified_channel(
+        "alice".into(),
+        AuthMethod::IpcSessionSecret,
+    )
+    .unwrap();
+
+    // 3. F-20: Stale async verify finalizing AFTER concurrent Abort MUST NOT overwrite Cancelled or merge!
+    let w1 = kernel
+        .create_work_item("W-f20", TargetRef("refs/heads/main".into()), TrustLevel::HumanAuthored, vec![], 2, 10)
+        .unwrap();
+    let a1 = kernel.spawn_attempt(w1, None, CapSet::DEFAULT_LOCAL_SAFE, 11).unwrap();
+    let (_ws1, p1) = kernel.start_attempt(a1, 12).unwrap();
+    commit_in(&p1, "abort_race.txt", "data\n", "commit before abort");
+
+    let prepared = match kernel.prepare_candidate_verification(a1, &recipe, 13).unwrap() {
+        PrepareVerifyResult::Ready(p) => *p,
+        PrepareVerifyResult::Blocked(o) => panic!("unexpected block: {o:?}"),
+    };
+    let vres = Kernel::execute_prepared_verification(&prepared, sandbox.as_ref())
+        .await
+        .unwrap();
+    // Concurrent Abort arrives while external verify subprocess was running unlocked!
+    kernel.abort_attempt(&human, a1, 14).unwrap();
+    assert_eq!(kernel.attempts[&a1].state, AttemptState::Cancelled);
+
+    // Late finalize MUST fail cleanly, preserve Cancelled, release permit, and leave HEAD untouched!
+    let fin_err = kernel.finalize_prepared_verification(prepared, vres, sandbox.tier(), 15);
+    assert!(fin_err.is_err(), "stale verify after Abort MUST be rejected");
+    assert_eq!(kernel.attempts[&a1].state, AttemptState::Cancelled);
+    assert_eq!(kernel.permits.in_use(), 0, "heavy permit MUST be released");
+    assert_eq!(
+        PrivateIntegrationRepo::target_head_oid(&repo, "refs/heads/main").unwrap(),
+        init_head,
+        "aborted attempt MUST NOT advance authoritative HEAD"
+    );
+
+    // 4. F-02 TOCTOU: Working tree mutation between request_action (T1) and approve_one_shot (T2) MUST fail!
+    let w2 = kernel
+        .create_work_item("W-f02-toctou", TargetRef("refs/heads/main".into()), TrustLevel::HumanAuthored, vec![], 2, 20)
+        .unwrap();
+    let a2 = kernel.spawn_attempt(w2, None, CapSet::DEFAULT_LOCAL_SAFE, 21).unwrap();
+    let (_ws2, p2) = kernel.start_attempt(a2, 22).unwrap();
+    commit_in(&p2, ".github/workflows/ci.yml", "name: safe-t1\n", "t1");
+    let req2 = kernel.next_request_id();
+    let m2 = ActionManifest {
+        request_id: req2,
+        attempt_id: a2,
+        attempt_epoch: AttemptEpoch(1),
+        lease_generation: 2,
+        action_class: ActionClass::ProtectedPathWrite,
+        exe_path: "git".into(),
+        exe_digest: [0; 32],
+        argv: vec!["commit".into()],
+        cwd_rel: ".".into(),
+        env_hash: [0; 32],
+        tree_oid: "placeholder".into(),
+        target_resource: "refs/heads/main".into(),
+        expected_old: None,
+        policy_revision: 1,
+        affected_paths: vec![".github/workflows/ci.yml".into()],
+    };
+    assert!(kernel.request_action(a2, m2, sandbox.tier(), 23).unwrap().is_none());
+    // Attacker mutates workspace to T2 BEFORE human clicks Approve!
+    commit_in(&p2, ".github/workflows/ci.yml", "name: malicious-t2\n", "t2");
+    assert!(
+        kernel.approve_one_shot(&human, a2, req2, 100_000, 24).is_err(),
+        "approve_one_shot MUST reject TOCTOU mutation between T1 and T2"
+    );
+    assert!(kernel.attempts[&a2].approved_protected_proof.is_none());
+
+    // 5. F-06: WAL restart replay re-seeds CapSet::BOTTOM (fail-closed) & quarantines un-GCed workspaces!
+    let ws2_id = kernel.attempts[&a2].workspace_id.unwrap();
+    drop(kernel);
+    let restarted =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
+    assert_eq!(
+        restarted.cap_tree.effective_cap(a2).unwrap(),
+        CapSet::BOTTOM,
+        "replayed attempts MUST default to CapSet::BOTTOM fail-closed"
+    );
+    assert_eq!(
+        restarted.workspaces.state(ws2_id),
+        Some(ade_proto::WorkspaceState::Quarantined),
+        "replayed active workspaces MUST be Quarantined pending reconciliation"
+    );
+}

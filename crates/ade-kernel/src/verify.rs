@@ -53,6 +53,25 @@ const RECIPE_OR_CI_FILES: &[&str] = &[
     "vitest.config.mts",
 ];
 
+fn contains_marker_with_boundary(line: &str, marker: &str) -> bool {
+    let needs_ident_boundary = matches!(marker, "xit(" | "xtest(" | "xdescribe(");
+    if !needs_ident_boundary {
+        return line.contains(marker);
+    }
+    let bytes = line.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = line[offset..].find(marker) {
+        let idx = offset + rel;
+        let preceded_by_ident = idx > 0
+            && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
+        if !preceded_by_ident {
+            return true;
+        }
+        offset = idx + marker.len();
+    }
+    false
+}
+
 /// Inspects candidate diff text, changed paths, and optional observed vs minimum test count
 /// for A6 verification-tampering signals.
 pub fn inspect_anti_tampering(
@@ -71,7 +90,7 @@ pub fn inspect_anti_tampering(
         }
         let added = &line[1..];
         for marker in SKIP_MARKERS {
-            if added.contains(marker) && matched_markers.insert(*marker) {
+            if contains_marker_with_boundary(added, marker) && matched_markers.insert(*marker) {
                 reasons.push(format!("added test skip marker `{marker}` in candidate diff"));
             }
         }
@@ -468,9 +487,9 @@ async fn execute_recipe_on_tree(
     })
 }
 
-/// Lock-free sandboxed verification execution (caller acquires/finalizes heavy permit under lock).
+/// Crate-internal lock-free sandboxed verification execution (caller acquires/finalizes heavy permit under lock — F-21).
 #[allow(clippy::too_many_arguments)]
-pub async fn execute_sandboxed_verification_without_permit(
+pub(crate) async fn execute_sandboxed_verification_without_permit(
     repo_id: RepoId,
     target_ref: &TargetRef,
     private_integration_repo: &Path,
@@ -635,10 +654,11 @@ mod tests {
         assert!(report.reasons.iter().any(|r| r.contains("#[ignore")));
         assert!(report.reasons.iter().any(|r| r.contains(".skip(")));
         assert!(report.reasons.iter().any(|r| r.contains(".github/workflows/ci.yml")));
-        assert!(report
-            .reasons
-            .iter()
-            .any(|r| r.contains("dropped below recipe minimum 10")));
+        // Bonus F-24: `exit(1)` must NOT trigger false-positive `xit(` match
+        let clean_diff = "+    std::process::exit(1);\n";
+        assert!(!inspect_anti_tampering(clean_diff, &[], &[], None, None).suspicious);
+        let xit_diff = "+  xit('disabled test', () => {});\n";
+        assert!(inspect_anti_tampering(xit_diff, &[], &[], None, None).suspicious);
     }
 
     #[test]

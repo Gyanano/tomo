@@ -115,16 +115,21 @@ impl WorkspaceLayout {
             )));
         }
 
-        let final_state_dir = if state_dir.is_absolute() {
+        let has_parent_dir = |p: &Path| {
+            p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        };
+        let final_state_dir = if state_dir.is_absolute() && !has_parent_dir(&state_dir) {
             state_dir
         } else {
             state_dir_real
         };
-        let final_workspaces_dir = if workspaces_dir.is_absolute() {
-            workspaces_dir
-        } else {
-            workspaces_dir_real
-        };
+        let final_workspaces_dir =
+            if workspaces_dir.is_absolute() && !has_parent_dir(&workspaces_dir) {
+                workspaces_dir
+            } else {
+                workspaces_dir_real
+            };
         let wal_path = final_state_dir.join("tomo-kernel.db");
         let private_integration_dir = final_state_dir.join("private-integration");
 
@@ -143,45 +148,40 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-/// Resolves symlinks on the nearest existing ancestor and normalizes remaining components
-/// so nonexistent target paths cannot alias inside the target repository via symlinks or `..`.
+/// Resolves symlinks on existing prefixes while lexically normalizing `.` and `..` across
+/// ALL components (including `..` appearing after nonexistent directories — F-05),
+/// refusing any `..` that escapes above root.
 fn resolve_canonical_including_nonexistent(path: &Path) -> Result<PathBuf, WorkspaceError> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
     };
-    let mut existing = abs.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.exists() {
-        if let Some(name) = existing.file_name() {
-            tail.push(name.to_os_string());
-        }
-        match existing.parent() {
-            Some(parent) => existing = parent,
-            None => break,
-        }
-    }
-    let mut resolved = if existing.exists() {
-        std::fs::canonicalize(existing)?
-    } else {
-        existing.to_path_buf()
-    };
-    for comp in tail.into_iter().rev() {
-        if comp == "." {
-            continue;
-        }
-        if comp == ".." {
-            if !resolved.pop() {
-                return Err(WorkspaceError::UnsafeArchivePath(
-                    path.to_string_lossy().to_string(),
-                ));
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::Prefix(p) => normalized.push(p.as_os_str()),
+            std::path::Component::RootDir => normalized.push(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normalized.exists() {
+                    normalized = std::fs::canonicalize(&normalized)?;
+                }
+                if !normalized.pop() {
+                    return Err(WorkspaceError::UnsafeArchivePath(
+                        path.to_string_lossy().to_string(),
+                    ));
+                }
             }
-            continue;
+            std::path::Component::Normal(seg) => {
+                normalized.push(seg);
+                if normalized.exists() {
+                    normalized = std::fs::canonicalize(&normalized)?;
+                }
+            }
         }
-        resolved.push(comp);
     }
-    Ok(resolved)
+    Ok(normalized)
 }
 
 /// Detect the repository's default symbolic `HEAD` target ref, falling back to `refs/heads/main`.

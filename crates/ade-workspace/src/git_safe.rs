@@ -130,14 +130,15 @@ pub fn reject_if_submodules_present(repo_dir: &Path) -> Result<(), WorkspaceErro
     Ok(())
 }
 
-/// Inspects a workspace's local `.git/config` without executing hooks/filters and rejects
-/// any Bot-planted executable config keys (`filter.*`, `diff.*`, `merge.*`, `credential.*`,
-/// `alias.*`, `include*`, `core.fsmonitor`, `core.hooksPath`, `core.sshCommand`, `core.pager`,
-/// `core.editor`, `core.askPass`). Neutralizes F-08 host-Git local config escape.
-pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), WorkspaceError> {
-    let cfg_path = repo_dir.join(".git").join("config");
-    if !cfg_path.is_file() {
+fn inspect_git_config_file_safe(cfg_path: &Path) -> Result<(), WorkspaceError> {
+    if !cfg_path.exists() {
         return Ok(());
+    }
+    if fs::symlink_metadata(cfg_path)?.file_type().is_symlink() {
+        return Err(WorkspaceError::GitFailed {
+            cmd: "verify_no_untrusted_local_git_config".to_string(),
+            stderr: format!("rejected symlinked git config file: {}", cfg_path.display()),
+        });
     }
     let out = Command::new("git")
         .env_remove("GIT_DIR")
@@ -146,12 +147,12 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["config", "--file"])
-        .arg(&cfg_path)
+        .arg(cfg_path)
         .arg("--list")
         .output()?;
     if !out.status.success() {
         return Err(WorkspaceError::GitFailed {
-            cmd: "git config --file .git/config --list".to_string(),
+            cmd: format!("git config --file {} --list", cfg_path.display()),
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
     }
@@ -173,6 +174,7 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
         "core.editor",
         "core.askpass",
         "core.attributesfile",
+        "extensions.",
     ];
     let listing = String::from_utf8_lossy(&out.stdout);
     for line in listing.lines() {
@@ -184,6 +186,86 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
             });
         }
     }
+    Ok(())
+}
+
+/// Inspects a workspace's `.git` directory/gitfile, `config`, `config.worktree`, and `info/attributes`
+/// without executing hooks/filters. Rejects symlinked `.git`, unexpected gitfiles pointing outside
+/// the workspace, and Bot-planted executable config/attribute keys (neutralizes F-08).
+pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), WorkspaceError> {
+    let canon_repo = fs::canonicalize(repo_dir)?;
+    let dot_git = canon_repo.join(".git");
+    if !dot_git.exists() && fs::symlink_metadata(&dot_git).is_err() {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(&dot_git)?;
+    if meta.file_type().is_symlink() {
+        return Err(WorkspaceError::GitFailed {
+            cmd: "verify_no_untrusted_local_git_config".to_string(),
+            stderr: "rejected symlinked .git in workspace".to_string(),
+        });
+    }
+
+    let git_dir = if meta.is_file() {
+        // Gitfile (`gitdir: <path>`): reject any gitfile redirecting outside this workspace
+        let raw = fs::read_to_string(&dot_git)?;
+        let Some(target) = raw.trim().strip_prefix("gitdir:").map(str::trim) else {
+            return Err(WorkspaceError::GitFailed {
+                cmd: "verify_no_untrusted_local_git_config".to_string(),
+                stderr: "rejected malformed .git gitfile in workspace".to_string(),
+            });
+        };
+        let target_path = if Path::new(target).is_absolute() {
+            PathBuf::from(target)
+        } else {
+            canon_repo.join(target)
+        };
+        let canon_target = fs::canonicalize(&target_path).map_err(|_| WorkspaceError::GitFailed {
+            cmd: "verify_no_untrusted_local_git_config".to_string(),
+            stderr: format!("rejected unresolvable .git gitfile target `{target}`"),
+        })?;
+        if !canon_target.starts_with(&canon_repo) {
+            return Err(WorkspaceError::GitFailed {
+                cmd: "verify_no_untrusted_local_git_config".to_string(),
+                stderr: format!(
+                    "rejected .git gitfile pointing outside workspace: {}",
+                    canon_target.display()
+                ),
+            });
+        }
+        canon_target
+    } else {
+        dot_git
+    };
+
+    inspect_git_config_file_safe(&git_dir.join("config"))?;
+    inspect_git_config_file_safe(&git_dir.join("config.worktree"))?;
+
+    let info_attrs = git_dir.join("info").join("attributes");
+    if info_attrs.exists() {
+        if fs::symlink_metadata(&info_attrs)?.file_type().is_symlink() {
+            return Err(WorkspaceError::GitFailed {
+                cmd: "verify_no_untrusted_local_git_config".to_string(),
+                stderr: "rejected symlinked .git/info/attributes".to_string(),
+            });
+        }
+        let attrs = fs::read_to_string(&info_attrs)?;
+        for line in attrs.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("filter=") || lower.contains("diff=") || lower.contains("merge=") {
+                return Err(WorkspaceError::GitFailed {
+                    cmd: "verify_no_untrusted_local_git_config".to_string(),
+                    stderr: "rejected untrusted filter/diff/merge attribute in .git/info/attributes"
+                        .to_string(),
+                });
+            }
+        }
+    }
+
     Ok(())
 }
 

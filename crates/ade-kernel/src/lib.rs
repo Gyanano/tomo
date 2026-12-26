@@ -24,8 +24,7 @@ pub use orchestrator::{
 pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, RevalidatedRuntimeState};
 pub use trace_emitter::export_wal_events_to_jsonl;
 pub use verify::{
-    execute_sandboxed_verification_without_permit, inspect_anti_tampering,
-    parse_observed_test_count, run_sandboxed_verification, AntiTamperReport, HeavyPermitLedger,
-    VerificationExecutionResult, VerificationRecipe,
+    inspect_anti_tampering, parse_observed_test_count, run_sandboxed_verification,
+    AntiTamperReport, HeavyPermitLedger, VerificationExecutionResult, VerificationRecipe,
 };
 pub use wal::{patch_contains_secret_indicator, EffectRecord, HeavyReservationRecord, WalStore};

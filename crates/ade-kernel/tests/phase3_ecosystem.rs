@@ -118,6 +118,27 @@ fn spawn_mock_github_server(expected_token: String) -> (u16, Arc<Mutex<MockGitHu
                 st.comments.push(comment_obj.clone());
                 st.issue_revision += 1;
                 ("HTTP/1.1 201 Created", comment_obj.to_string())
+            } else if method == "GET" && path == "/repos/acme/other/issues/42" {
+                (
+                    "HTTP/1.1 200 OK",
+                    json!({
+                        "number": 42,
+                        "title": "Other repo issue",
+                        "state": "open",
+                        "comments": 0,
+                        "remote_revision": 1
+                    })
+                    .to_string(),
+                )
+            } else if method == "GET" && path.starts_with("/repos/acme/other/issues/42/comments") {
+                ("HTTP/1.1 200 OK", "[]".to_string())
+            } else if method == "POST" && path == "/repos/acme/other/issues/42/comments" {
+                let parsed: Value = serde_json::from_str(&body_str).unwrap_or_default();
+                let comment_obj = json!({
+                    "id": 9001,
+                    "body": parsed.get("body").and_then(|v| v.as_str()).unwrap_or("")
+                });
+                ("HTTP/1.1 201 Created", comment_obj.to_string())
             } else if method == "PATCH" && path == "/repos/acme/tomo/issues/42" {
                 // Simulate PATCH failure to test partial-effect Unknown handling (F-09)
                 (
@@ -291,4 +312,34 @@ fn github_connector_enforces_stdin_only_auth_and_idempotent_writeback() {
         }),
     );
     assert!(bad_init.is_err(), "cleartext non-loopback api_base_url MUST be rejected");
+
+    // 11. F-22: A second repo (`acme/other`) sharing the EXACT same ledger file & `operation_id`
+    // MUST NOT collide with `acme/tomo`'s persisted entry!
+    let mut other_client = JsonRpcTicketClient::spawn_and_initialize_with_params(
+        Path::new(connector_bin),
+        &["--ledger", ledger_path.to_str().unwrap()],
+        json!({
+            "protocol_version": "2.0",
+            "auth_token": secret,
+            "repo": "acme/other",
+            "api_base_url": format!("http://127.0.0.1:{port}"),
+        }),
+    )
+    .expect("spawn second repo connector");
+    let other_payload = r#"{"comment":"Different payload on acme/other"}"#.to_string();
+    let other_op = LogicalOperation {
+        provider: "github".into(),
+        account_scope: "acme".into(),
+        external_id: "42".into(),
+        operation_id: "op-gh-42-1".into(), // Same operation_id as acme/tomo!
+        operation_kind: "comment".into(),
+        payload_digest: LogicalOperation::compute_payload_digest("comment", &other_payload),
+        payload_json: other_payload,
+        expected_remote_revision: 1,
+    };
+    let other_out = other_client.writeback(&other_op).unwrap();
+    assert!(
+        matches!(other_out, WritebackOutcome::Applied { new_revision: 2, .. }),
+        "different repo sharing ledger & operation_id MUST NOT collide: got {other_out:?}"
+    );
 }

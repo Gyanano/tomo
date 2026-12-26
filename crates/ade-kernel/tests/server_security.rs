@@ -357,6 +357,38 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
         .unwrap();
     assert_eq!(bad_shell_resp.status(), StatusCode::BAD_REQUEST);
 
+    // 2a-ii. Trampoline `/usr/bin/env` and candidate-relative `./verify` MUST also be rejected (F-01)
+    for bad_prog in ["/usr/bin/env", "./verify"] {
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/arbiter/tasks")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                    .header("x-ade-arbiter-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "title": "Bad recipe prog",
+                            "prompt": "nope",
+                            "driver": "mock",
+                            "verify_recipe": { "program": bad_prog, "args": ["true"] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "program `{bad_prog}` MUST be rejected"
+        );
+    }
+
     // 2b. Launch a mock task WITHOUT verify_recipe -> verify-merge with empty {} MUST be rejected (F-01 zero-verify guard!)
     let no_recipe_resp = app
         .clone()

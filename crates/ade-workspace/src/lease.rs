@@ -325,6 +325,42 @@ impl WorkspaceManager {
         Ok(())
     }
 
+    /// Re-registers a pre-existing workspace discovered during WAL restart replay in
+    /// conservative `Quarantined` state (`can_grant_lease() == false`, GC refused until reconciled — F-06).
+    pub fn register_replayed_quarantined(
+        &mut self,
+        ws_id: WorkspaceId,
+        repo_id: RepoId,
+        generation: u64,
+        base_oid: Option<String>,
+    ) {
+        let ws_path = self.root_dir.join(format!("ws-{}", ws_id.0));
+        if !ws_path.exists() {
+            return;
+        }
+        let Ok(physical_identity) = PhysicalIdentity::capture(&ws_path) else {
+            return;
+        };
+        self.next_id = self.next_id.max(ws_id.0.saturating_add(1));
+        self.next_gen = self.next_gen.max(generation.saturating_add(1));
+        self.records.insert(
+            ws_id,
+            WorkspaceRecord {
+                id: ws_id,
+                repo_id,
+                path: ws_path,
+                physical_identity,
+                state: WorkspaceState::Quarantined,
+                generation,
+                active_holder: None,
+                base_oid: base_oid.unwrap_or_default(),
+                last_tree_oid: String::new(),
+                takeover_prev_tree_oid: None,
+                backup_ref: None,
+            },
+        );
+    }
+
     /// Turn-boundary check for unowned external edits (spec v2.0 §3 Domain 2).
     pub fn detect_foreign_write(
         &self,

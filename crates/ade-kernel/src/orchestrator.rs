@@ -50,25 +50,51 @@ pub struct ApprovedProtectedProof {
     pub paths: BTreeSet<String>,
 }
 
-/// Frozen verification snapshot executed outside the global `Kernel` mutex (F-18).
+/// Frozen verification snapshot executed outside the global `Kernel` mutex (F-18, F-21).
+/// All fields are private so external callers cannot forge mismatched OIDs or bypass `HeavyPermitLedger`.
 pub struct PreparedVerification {
-    pub attempt_id: AttemptId,
-    pub work_item_id: WorkItemId,
-    pub target_ref: TargetRef,
-    pub epoch: AttemptEpoch,
-    pub base_oid: String,
-    pub head_oid: String,
-    pub tree_oid: String,
-    pub changed_paths: Vec<String>,
-    pub protected_hits: Vec<String>,
-    pub pre_tamper_reasons: Vec<String>,
-    pub permit_id: u64,
-    pub verification_id: String,
-    pub policy_revision: u64,
-    pub private_integration_path: PathBuf,
-    pub repo_id: RepoId,
-    pub recipe: VerificationRecipe,
-    pub rev_ver: u64,
+    attempt_id: AttemptId,
+    work_item_id: WorkItemId,
+    target_ref: TargetRef,
+    epoch: AttemptEpoch,
+    base_oid: String,
+    head_oid: String,
+    tree_oid: String,
+    #[allow(dead_code)]
+    changed_paths: Vec<String>,
+    protected_hits: Vec<String>,
+    pre_tamper_reasons: Vec<String>,
+    permit_id: u64,
+    verification_id: String,
+    policy_revision: u64,
+    private_integration_path: PathBuf,
+    repo_id: RepoId,
+    recipe: VerificationRecipe,
+    rev_ver: u64,
+}
+
+impl PreparedVerification {
+    pub fn attempt_id(&self) -> AttemptId {
+        self.attempt_id
+    }
+    pub fn work_item_id(&self) -> WorkItemId {
+        self.work_item_id
+    }
+    pub fn base_oid(&self) -> &str {
+        &self.base_oid
+    }
+    pub fn head_oid(&self) -> &str {
+        &self.head_oid
+    }
+    pub fn tree_oid(&self) -> &str {
+        &self.tree_oid
+    }
+    pub fn verification_id(&self) -> &str {
+        &self.verification_id
+    }
+    pub fn verifying_revision(&self) -> u64 {
+        self.rev_ver
+    }
 }
 
 pub enum PrepareVerifyResult {
@@ -113,6 +139,7 @@ pub struct AttemptRecord {
     pub candidate_tree_oid: Option<String>,
     pub last_diff_summary: Option<String>,
     pub pending_manifest: Option<ActionManifest>,
+    pub pending_approval_tree_oid: Option<String>,
     pub max_turns: u32,
     pub turns_used: u32,
     pub max_cooldown_retries: u32,
@@ -387,6 +414,10 @@ impl Kernel {
     }
 
     fn hydrate_from_replayed_events(&mut self, events: Vec<EventEnvelope>) {
+        // Track latest replayed workspace state so non-Absent workspaces are re-registered as Quarantined (F-06).
+        let mut replayed_ws: BTreeMap<WorkspaceId, (RepoId, WorkspaceState, u64, Option<String>)> =
+            BTreeMap::new();
+
         for ev in events {
             match &ev.payload {
                 KernelDomainEvent::WorkItemCreated {
@@ -442,16 +473,17 @@ impl Kernel {
                         let depth = parent_attempt_id
                             .and_then(|p| self.attempts.get(&p).map(|r| r.depth + 1))
                             .unwrap_or(0);
+                        // F-06 fail-closed conservative default: NEVER re-seed DEFAULT_LOCAL_SAFE on replay!
                         match parent_attempt_id {
                             Some(pid) => {
                                 let _ = self.cap_tree.insert_child(
                                     aid,
                                     *pid,
-                                    CapSet::DEFAULT_LOCAL_SAFE,
-                                    CapSet::TOP,
+                                    CapSet::BOTTOM,
+                                    CapSet::BOTTOM,
                                 );
                             }
-                            None => self.cap_tree.insert_root(aid, CapSet::DEFAULT_LOCAL_SAFE),
+                            None => self.cap_tree.insert_root(aid, CapSet::BOTTOM),
                         }
                         self.attempts.insert(
                             aid,
@@ -470,6 +502,7 @@ impl Kernel {
                                 candidate_tree_oid: None,
                                 last_diff_summary: None,
                                 pending_manifest: None,
+                                pending_approval_tree_oid: None,
                                 max_turns: 20,
                                 turns_used: 0,
                                 max_cooldown_retries: 3,
@@ -498,9 +531,12 @@ impl Kernel {
                 }
                 KernelDomainEvent::WorkspaceTransitioned {
                     workspace_id,
+                    to,
+                    generation,
                     base_oid,
                     ..
                 } => {
+                    replayed_ws.insert(*workspace_id, (ev.repo_id, *to, *generation, base_oid.clone()));
                     if let Some(aid) = ev.attempt_id {
                         if let Some(a) = self.attempts.get_mut(&aid) {
                             a.workspace_id = Some(*workspace_id);
@@ -533,6 +569,13 @@ impl Kernel {
                 _ => {}
             }
             self.event_log.push(ev);
+        }
+
+        for (ws_id, (repo_id, ws_state, gen, base_oid)) in replayed_ws {
+            if ws_state != WorkspaceState::Absent {
+                self.workspaces
+                    .register_replayed_quarantined(ws_id, repo_id, gen, base_oid);
+            }
         }
     }
 
@@ -923,6 +966,7 @@ impl Kernel {
                 candidate_tree_oid: None,
                 last_diff_summary: None,
                 pending_manifest: None,
+                pending_approval_tree_oid: None,
                 max_turns: 20,
                 turns_used: 0,
                 max_cooldown_retries: 3,
@@ -1868,6 +1912,31 @@ impl Kernel {
             }
             AuthorizationDecision::RequireHumanApproval { reason, .. }
             | AuthorizationDecision::Deny { reason } => {
+                // F-02: Capture authoritative T1 working tree OID at request_action time
+                // so approve_one_shot can reject any TOCTOU tree mutation between request & approval!
+                let live_tree = self
+                    .attempts
+                    .get(&attempt_id)
+                    .and_then(|a| a.workspace_id)
+                    .and_then(|ws| self.workspaces.path(ws))
+                    .and_then(|p| compute_working_tree_oid(p).ok());
+                let manifest_is_hex_oid = manifest.tree_oid.len() == 40
+                    && manifest.tree_oid.chars().all(|c| c.is_ascii_hexdigit());
+                if manifest_is_hex_oid {
+                    if let Some(ref lt) = live_tree {
+                        if lt != &manifest.tree_oid {
+                            return Err(KernelError::InvalidState(
+                                "manifest tree_oid does not match live workspace tree".to_string(),
+                            ));
+                        }
+                    }
+                }
+                let frozen_t1_tree = if manifest_is_hex_oid {
+                    manifest.tree_oid.clone()
+                } else {
+                    live_tree.unwrap_or_else(|| manifest.tree_oid.clone())
+                };
+
                 let protected_paths = ade_policy::find_protected_paths(
                     &manifest.affected_paths,
                     &self.extra_recipe_paths,
@@ -1880,6 +1949,7 @@ impl Kernel {
                     a.state = AttemptState::WaitingHuman;
                     a.state_revision = rev_to;
                     a.pending_manifest = Some(manifest.clone());
+                    a.pending_approval_tree_oid = Some(frozen_t1_tree);
                 }
                 let e_req = self.build_envelope(
                     Principal::Attempt(attempt_id),
@@ -1978,7 +2048,7 @@ impl Kernel {
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<EffectId, KernelError> {
-        let (wid, target_ref, rev_from, manifest, ws_id_opt, base_oid_opt) = {
+        let (wid, target_ref, rev_from, manifest, ws_id_opt, base_oid_opt, expected_t1_opt) = {
             let a = self
                 .attempts
                 .get(&attempt_id)
@@ -2004,8 +2074,26 @@ impl Kernel {
                 m,
                 a.workspace_id,
                 a.base_oid.clone(),
+                a.pending_approval_tree_oid.clone(),
             )
         };
+
+        // F-02 TOCTOU check: verify live working tree STILL equals manifest T1 captured at request_action!
+        // NEVER silently rebind to a mutated T2!
+        let expected_t1 = expected_t1_opt.unwrap_or_else(|| manifest.tree_oid.clone());
+        if let Some(ws_path) = ws_id_opt.and_then(|wid_ws| self.workspaces.path(wid_ws)) {
+            let current_tree = compute_working_tree_oid(ws_path)?;
+            if current_tree != expected_t1 {
+                if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                    a.pending_manifest = None;
+                    a.pending_approval_tree_oid = None;
+                    a.approved_protected_proof = None;
+                }
+                return Err(KernelError::InvalidState(
+                    "TOCTOU: working tree changed since approval request".to_string(),
+                ));
+            }
+        }
 
         let token_id = TokenId(self.next_token_id);
         self.next_token_id += 1;
@@ -2074,12 +2162,7 @@ impl Kernel {
             .tx1_consume_token_and_record_intent(tok, &manifest, &ef, &env_consume, now_ms)?;
         self.record_already_persisted(env_consume);
 
-        // Bind approved protected paths strictly to the exact current workspace tree_oid,
-        // base_oid, policy_revision, and lease_generation (F-02).
-        let bound_tree_oid = ws_id_opt
-            .and_then(|wid_ws| self.workspaces.path(wid_ws))
-            .and_then(|p| compute_working_tree_oid(p).ok())
-            .unwrap_or_else(|| manifest.tree_oid.clone());
+        // Bind approved protected paths strictly to verified manifest T1 (NEVER recomputed T2 — F-02).
         let bound_lease_gen = ws_id_opt
             .and_then(|wid_ws| self.workspaces.generation(wid_ws))
             .unwrap_or(manifest.lease_generation);
@@ -2095,8 +2178,9 @@ impl Kernel {
             a.state = AttemptState::Executing;
             a.state_revision = rev_to;
             a.pending_manifest = None;
+            a.pending_approval_tree_oid = None;
             a.approved_protected_proof = Some(ApprovedProtectedProof {
-                tree_oid: bound_tree_oid,
+                tree_oid: expected_t1,
                 base_oid: base_oid_opt,
                 policy_revision: self.policy_revision,
                 lease_generation: bound_lease_gen,
@@ -2137,6 +2221,7 @@ impl Kernel {
             let rev_from = a.state_revision;
             let epoch = a.epoch;
             a.pending_manifest = None;
+            a.pending_approval_tree_oid = None;
             // Invalidate any prior protected-path approval on rejection (F-02)
             a.approved_protected_proof = None;
             a.state_revision += 1;
@@ -2261,6 +2346,7 @@ impl Kernel {
             let rev_from = a.state_revision;
             let epoch = a.epoch;
             a.pending_manifest = None;
+            a.pending_approval_tree_oid = None;
             a.approved_protected_proof = None;
             a.state = target_state;
             a.state_revision += 1;
@@ -2758,15 +2844,76 @@ impl Kernel {
         .await
     }
 
-    /// Stage 3 of lock-free verification (F-03, F-12, F-14, F-18):
-    /// Finalizes heavy permit, emits `VerificationCompleted`, attempts CAS linearization,
-    /// persists `MergeCasCommitted` BEFORE downstream state changes, or prepares a fresh
-    /// full-audit CAS reverify round on `CasMismatch`.
+    /// Stage 3 of lock-free verification (F-03, F-07, F-12, F-14, F-18, F-20):
+    /// Releases heavy permit, validates `(state == Verifying, epoch, state_revision)` against
+    /// concurrent `Abort`/state mutations (F-20), persists `MergeCasCommitted` BEFORE downstream
+    /// state changes, and transitions racing Best-of-N siblings to `Cancelling` holding their leases
+    /// until the caller confirms physical driver stop via `complete_sibling_cancellation` (F-07).
     pub fn finalize_prepared_verification(
+        &mut self,
+        prepared: PreparedVerification,
+        vres: VerificationExecutionResult,
+        env_tier: SandboxTier,
+        now_ms: u64,
+    ) -> Result<FinalizeVerifyStep, KernelError> {
+        self.finalize_prepared_verification_inner(prepared, vres, env_tier, false, now_ms)
+    }
+
+    /// Completes cancellation of a Best-of-N sibling Attempt after its physical driver process
+    /// is confirmed stopped (F-07). Releases the sibling's exclusive lease ONLY if `confirmed_stopped == true`.
+    pub fn complete_sibling_cancellation(
+        &mut self,
+        sibling_id: AttemptId,
+        confirmed_stopped: bool,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        if !confirmed_stopped {
+            return Ok(());
+        }
+        let (wid, target_ref, prev_state, sib_epoch, sib_rev) = {
+            let Some(a) = self.attempts.get_mut(&sibling_id) else {
+                return Ok(());
+            };
+            if a.state != AttemptState::Cancelling {
+                return Ok(());
+            }
+            let prev = a.state;
+            let rev = a.state_revision;
+            let epoch = a.epoch;
+            a.state = AttemptState::Cancelled;
+            a.state_revision = rev + 1;
+            let w = self.work_items.get(&a.work_item_id).unwrap();
+            (w.id, w.target_ref.clone(), prev, epoch, rev)
+        };
+        self.merge_queue.remove(&self.repo_id, &target_ref, sibling_id);
+        if let Some(sib_lease) = self.active_leases.remove(&sibling_id) {
+            let _ = self.workspaces.release_to_retained(sib_lease)?;
+        }
+        let e_sib = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref),
+            Some(wid),
+            Some(sibling_id),
+            sib_rev,
+            sib_rev + 1,
+            now_ms,
+            KernelDomainEvent::AttemptStateChanged {
+                from: prev_state,
+                to: AttemptState::Cancelled,
+                epoch: sib_epoch,
+                reason: None,
+            },
+        );
+        self.emit(e_sib)?;
+        Ok(())
+    }
+
+    fn finalize_prepared_verification_inner(
         &mut self,
         prepared: PreparedVerification,
         mut vres: VerificationExecutionResult,
         env_tier: SandboxTier,
+        release_sibling_leases_immediately: bool,
         now_ms: u64,
     ) -> Result<FinalizeVerifyStep, KernelError> {
         self.permits.finalize(prepared.permit_id, vres.confirmed_stopped);
@@ -2777,6 +2924,25 @@ impl Kernel {
         let target_ref = prepared.target_ref;
         let epoch = prepared.epoch;
         let rev_ver = prepared.rev_ver;
+
+        // F-20 optimistic concurrency guard: if Attempt left Verifying or epoch/state_revision moved
+        // while external verification ran unlocked (e.g. concurrent Abort), abort finalization cleanly!
+        let still_valid = self
+            .attempts
+            .get(&attempt_id)
+            .map(|a| {
+                a.state == AttemptState::Verifying
+                    && a.epoch == epoch
+                    && a.state_revision == rev_ver
+            })
+            .unwrap_or(false);
+        if !still_valid {
+            self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
+            return Err(KernelError::InvalidState(format!(
+                "verification invalidated by state change for attempt {}",
+                attempt_id.0
+            )));
+        }
 
         // Unified anti-tamper gate for BOTH initial verify AND CAS reverify (F-03)
         if !vres.anti_tamper_reasons.is_empty() {
@@ -3034,7 +3200,14 @@ impl Kernel {
                     let _ = self.workspaces.release_to_retained(lease)?;
                 }
 
-                // Cancel racing Best-of-N siblings, but NEVER cancel a WaitingChildren ancestor (F-14)!
+                // F-07: Cancel racing Best-of-N siblings (skipping WaitingChildren ancestors).
+                // When live drivers may still be running (`!release_sibling_leases_immediately`),
+                // transition siblings to `Cancelling` and HOLD their leases until stop confirmation!
+                let sibling_target_state = if release_sibling_leases_immediately {
+                    AttemptState::Cancelled
+                } else {
+                    AttemptState::Cancelling
+                };
                 let siblings: Vec<(AttemptId, AttemptState, AttemptEpoch, u64)> = self
                     .attempts
                     .values()
@@ -3048,11 +3221,13 @@ impl Kernel {
                     .collect();
                 for (sib, prev_state, sib_epoch, sib_rev) in siblings {
                     self.merge_queue.remove(&self.repo_id, &target_ref, sib);
-                    if let Some(sib_lease) = self.active_leases.remove(&sib) {
-                        let _ = self.workspaces.release_to_retained(sib_lease)?;
+                    if release_sibling_leases_immediately {
+                        if let Some(sib_lease) = self.active_leases.remove(&sib) {
+                            let _ = self.workspaces.release_to_retained(sib_lease)?;
+                        }
                     }
                     if let Some(sa) = self.attempts.get_mut(&sib) {
-                        sa.state = AttemptState::Cancelled;
+                        sa.state = sibling_target_state;
                         sa.state_revision = sib_rev + 1;
                     }
                     let e_sib = self.build_envelope(
@@ -3065,7 +3240,7 @@ impl Kernel {
                         now_ms,
                         KernelDomainEvent::AttemptStateChanged {
                             from: prev_state,
-                            to: AttemptState::Cancelled,
+                            to: sibling_target_state,
                             epoch: sib_epoch,
                             reason: None,
                         },
@@ -3450,7 +3625,13 @@ impl Kernel {
         };
         loop {
             let vres = Self::execute_prepared_verification(&prepared, sandbox).await?;
-            match self.finalize_prepared_verification(prepared, vres, sandbox.tier(), now_ms)? {
+            match self.finalize_prepared_verification_inner(
+                prepared,
+                vres,
+                sandbox.tier(),
+                true,
+                now_ms,
+            )? {
                 FinalizeVerifyStep::Completed(out) => return Ok(out),
                 FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,
             }

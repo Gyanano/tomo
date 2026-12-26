@@ -19,6 +19,7 @@ const MAX_COMMENT_PAGES: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct LogicalOpFingerprint {
+    repo: String,
     provider: String,
     account_scope: String,
     external_id: String,
@@ -28,8 +29,9 @@ struct LogicalOpFingerprint {
 }
 
 impl LogicalOpFingerprint {
-    fn from_op(op: &LogicalOperation) -> Self {
+    fn from_op(repo: &str, op: &LogicalOperation) -> Self {
         Self {
+            repo: repo.to_string(),
             provider: op.provider.clone(),
             account_scope: op.account_scope.clone(),
             external_id: op.external_id.clone(),
@@ -38,6 +40,10 @@ impl LogicalOpFingerprint {
             expected_remote_revision: op.expected_remote_revision,
         }
     }
+}
+
+fn ledger_key(repo: &str, operation_id: &str) -> String {
+    format!("{repo}::{operation_id}")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -580,9 +586,10 @@ fn main() {
                     .get("operation_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
+                let key = ledger_key(&repo, op_id);
                 match load_ledger_strict(&ledger_path) {
                     Ok(ledger) => {
-                        let found = ledger.ops.get(op_id).map(|e| e.outcome.clone());
+                        let found = ledger.ops.get(&key).map(|e| e.outcome.clone());
                         JsonRpcResponse::ok(req.id, serde_json::to_value(found).unwrap())
                     }
                     Err(e) => JsonRpcResponse::err(req.id, -32003, e),
@@ -614,8 +621,9 @@ fn execute_writeback_locked(
         return WritebackOutcome::Unknown;
     };
 
-    let fp = LogicalOpFingerprint::from_op(op);
-    if let Some(prev) = ledger.ops.get(&op.operation_id) {
+    let fp = LogicalOpFingerprint::from_op(repo, op);
+    let key = ledger_key(repo, &op.operation_id);
+    if let Some(prev) = ledger.ops.get(&key) {
         if prev.fingerprint == fp {
             return match &prev.outcome {
                 WritebackOutcome::Applied {
@@ -685,7 +693,7 @@ fn execute_writeback_locked(
             revision: op.expected_remote_revision.saturating_add(1),
         };
         ledger.ops.insert(
-            op.operation_id.clone(),
+            key,
             LedgerEntry {
                 fingerprint: fp,
                 outcome: out.clone(),
@@ -759,7 +767,7 @@ fn execute_writeback_locked(
             Ok((p_status, _)) if (200..300).contains(&p_status) => {}
             _ => {
                 ledger.ops.insert(
-                    op.operation_id.clone(),
+                    key,
                     LedgerEntry {
                         fingerprint: fp,
                         outcome: WritebackOutcome::Unknown,
@@ -777,7 +785,7 @@ fn execute_writeback_locked(
         new_revision: new_rev,
     };
     ledger.ops.insert(
-        op.operation_id.clone(),
+        key,
         LedgerEntry {
             fingerprint: fp,
             outcome: out.clone(),

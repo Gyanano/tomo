@@ -183,8 +183,6 @@ pub struct CreateTaskRequest {
 #[derive(Debug, Default, Deserialize)]
 pub struct VerifyMergeRequest {
     #[serde(default)]
-    pub verify_recipe: Option<VerifyRecipeInput>,
-    #[serde(default)]
     pub sandbox_tier: Option<String>,
 }
 
@@ -253,9 +251,9 @@ fn parse_sandbox_tier(raw: &str) -> Result<SandboxTier, (StatusCode, String)> {
 }
 
 /// Validates and builds a frozen structured `VerificationRecipe` (F-01):
-/// - Rejects empty program names
-/// - Rejects shell interpreters (`sh`, `bash`, `zsh`, `dash`, `cmd`, `powershell`, etc.) to prevent shell interpolation
-/// - Rejects no-op commands (`true`, `:`) to prevent zero-verification merges.
+/// - Rejects empty program names and relative candidate-tree paths (e.g. `./verify`, `scripts/test.sh`)
+/// - Requires either an absolute host executable path OR a bare command name resolved from host `PATH`
+/// - Rejects shell/trampoline/no-op binaries (`sh`, `bash`, `env`, `true`, `false`, `:`, `xargs`, etc.).
 fn build_validated_recipe(input: &VerifyRecipeInput) -> Result<VerificationRecipe, (StatusCode, String)> {
     let prog = input.program.trim();
     if prog.is_empty() {
@@ -264,7 +262,17 @@ fn build_validated_recipe(input: &VerifyRecipeInput) -> Result<VerificationRecip
             "verify_recipe.program must not be empty".to_string(),
         ));
     }
-    let base = FsPath::new(prog)
+    let prog_path = FsPath::new(prog);
+    // Forbid relative paths pointing into the untrusted candidate working tree (e.g. `./verify`)
+    if !prog_path.is_absolute() && (prog.contains('/') || prog.contains('\\')) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "verify_recipe.program '{prog}' must be an absolute host path or bare PATH executable (candidate-relative paths forbidden)"
+            ),
+        ));
+    }
+    let base = prog_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(prog)
@@ -282,14 +290,22 @@ fn build_validated_recipe(input: &VerifyRecipeInput) -> Result<VerificationRecip
         "cmd.exe",
         "powershell",
         "pwsh",
+        "env",
         "true",
+        "false",
         ":",
+        "exec",
+        "xargs",
+        "nohup",
+        "nice",
+        "timeout",
+        "stdbuf",
     ];
     if FORBIDDEN_PROGRAMS.contains(&base.as_str()) {
         return Err((
             StatusCode::BAD_REQUEST,
             format!(
-                "verify_recipe.program '{prog}' is forbidden (no shell interpolation or no-op true; specify an executable + structured args)"
+                "verify_recipe.program '{prog}' is forbidden (no shells, trampolines like env, or no-op true)"
             ),
         ));
     }
@@ -980,24 +996,16 @@ async fn verify_and_merge_attempt(
             (w.id, w.trust, ws_info, w.verify_recipe.clone())
         };
 
-        // F-01: Frozen recipe mandatory; NO default `/bin/sh -c true`!
+        // F-01: Frozen recipe bound at WorkItem creation is mandatory; NO ad-hoc override or default `true`!
         let recipe = match frozen_recipe {
             Some(r) => r,
-            None => match &req.verify_recipe {
-                Some(spec) => {
-                    let r = build_validated_recipe(spec)?;
-                    k.set_work_item_recipe(wid, r.clone())
-                        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-                    r
-                }
-                None => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "no trusted verification recipe configured for this work item (zero-verify merge forbidden)"
-                            .to_string(),
-                    ));
-                }
-            },
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "no frozen verification recipe bound at WorkItem creation (zero-verify merge forbidden)"
+                        .to_string(),
+                ));
+            }
         };
 
         let requested_tier = match req.sandbox_tier.as_deref() {
@@ -1045,17 +1053,24 @@ async fn verify_and_merge_attempt(
 
     let mut backup_ref = None;
     if outcome == VerifyOutcome::Passed {
-        // Cancel any racing Best-of-N sibling driver tasks on the same work item (F-07)
+        // F-07: Siblings were transitioned to `Cancelling` holding their leases;
+        // await each sibling driver stop FIRST, then release their lease ONLY on ConfirmedStopped!
         let sibling_ids: Vec<AttemptId> = {
             let k = state.kernel.lock().await;
             k.attempts
                 .values()
-                .filter(|a| a.work_item_id == work_item_id && a.id != aid)
+                .filter(|a| {
+                    a.work_item_id == work_item_id
+                        && a.id != aid
+                        && a.state == ade_proto::AttemptState::Cancelling
+                })
                 .map(|a| a.id)
                 .collect()
         };
         for sib in sibling_ids {
-            let _ = cancel_and_wait_driver_stop(&state, sib).await;
+            let sib_stopped = cancel_and_wait_driver_stop(&state, sib).await;
+            let mut k = state.kernel.lock().await;
+            let _ = k.complete_sibling_cancellation(sib, sib_stopped, now_ms());
         }
 
         if let Some(ws_id) = ws_id_opt {
