@@ -238,6 +238,14 @@
     .diff-hunk { background: rgba(76, 139, 245, 0.14); color: #9cc2ff; }
     .diff-ctx { color: var(--muted); }
     .meta { margin-top: 4px; font-size: 11px; color: var(--muted); }
+    .section-label {
+      margin: 8px 0 6px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
     .summary { margin-top: 6px; font-size: 13px; white-space: pre-wrap; word-break: break-word; }
     .empty { color: var(--muted); font-size: 13px; }
     .modal-backdrop {
@@ -589,8 +597,13 @@
 
     function renderInspector(views, attemptId) {
       clearEl(inspectorBodyEl);
-      const attempt = views.diffs && views.diffs.attempts && views.diffs.attempts[attemptId];
-      if (!attempt) {
+      const key = String(attemptId);
+      const attempt = views.diffs && views.diffs.attempts && views.diffs.attempts[key];
+      const driverState = (views.attempt_drivers && views.attempt_drivers[key]) || null;
+      const logs = views.attempt_logs && views.attempt_logs[key];
+      const hasLogs = Array.isArray(logs) && logs.length > 0;
+
+      if (!attempt && !driverState && !hasLogs) {
         inspectorLabelEl.textContent = attemptId != null ? "Attempt #" + attemptId : "No attempt selected";
         const empty = document.createElement("div");
         empty.className = "empty";
@@ -599,23 +612,36 @@
         return;
       }
 
-      inspectorLabelEl.textContent = "Attempt #" + attempt.attempt_id;
+      inspectorLabelEl.textContent = "Attempt #" + attemptId;
       const top = document.createElement("div");
-      top.appendChild(mkBadge("State: " + attempt.state, stateBadgeClass(attempt.state)));
-      top.appendChild(mkBadge("Verify: " + attempt.verify_outcome, stateBadgeClass(attempt.verify_outcome)));
-      if (attempt.changed_paths && attempt.changed_paths.length) {
+      if (attempt) {
+        top.appendChild(mkBadge("State: " + attempt.state, stateBadgeClass(attempt.state)));
+        top.appendChild(mkBadge("Verify: " + attempt.verify_outcome, stateBadgeClass(attempt.verify_outcome)));
+      }
+      if (driverState) {
+        const dLabel =
+          driverState === "Running"
+            ? "Driver: Running…"
+            : driverState === "ConfirmedStopped"
+              ? "Driver: Stopped"
+              : "Driver: Unknown";
+        const dCls =
+          driverState === "Running" ? "accent" : driverState === "Unknown" ? "warn" : "";
+        top.appendChild(mkBadge(dLabel, dCls));
+      }
+      if (attempt && attempt.changed_paths && attempt.changed_paths.length) {
         top.appendChild(mkBadge(attempt.changed_paths.length + " file(s)", ""));
       }
       inspectorBodyEl.appendChild(top);
 
-      if (attempt.changed_paths && attempt.changed_paths.length) {
+      if (attempt && attempt.changed_paths && attempt.changed_paths.length) {
         const filesMeta = document.createElement("div");
         filesMeta.className = "meta";
         filesMeta.textContent = "Changed: " + attempt.changed_paths.join(", ");
         inspectorBodyEl.appendChild(filesMeta);
       }
 
-      if (attempt.pending_manifest) {
+      if (attempt && attempt.pending_manifest) {
         const lbl = document.createElement("div");
         lbl.className = "meta";
         lbl.textContent = "Frozen ActionManifest";
@@ -625,21 +651,7 @@
         inspectorBodyEl.appendChild(pre);
       }
 
-      if (attempt.diff_summary) {
-        const lbl = document.createElement("div");
-        lbl.className = "meta";
-        lbl.textContent = "Unified Diff (read-only)";
-        inspectorBodyEl.appendChild(lbl);
-        renderUnifiedDiff(inspectorBodyEl, attempt.diff_summary);
-      } else {
-        const emptyDiff = document.createElement("div");
-        emptyDiff.className = "empty";
-        emptyDiff.textContent = "No diff emitted yet.";
-        inspectorBodyEl.appendChild(emptyDiff);
-      }
-
-      const logs = views.attempt_logs && views.attempt_logs[String(attemptId)];
-      if (Array.isArray(logs) && logs.length > 0) {
+      if (hasLogs) {
         const lbl = document.createElement("div");
         lbl.className = "meta";
         lbl.textContent = "Live Execution Log (" + logs.length + ")";
@@ -648,16 +660,87 @@
         pre.textContent = logs.join("\n");
         inspectorBodyEl.appendChild(pre);
       }
+
+      if (attempt && attempt.diff_summary) {
+        const lbl = document.createElement("div");
+        lbl.className = "meta";
+        lbl.textContent = "Unified Diff (read-only)";
+        inspectorBodyEl.appendChild(lbl);
+        renderUnifiedDiff(inspectorBodyEl, attempt.diff_summary);
+      } else {
+        const emptyDiff = document.createElement("div");
+        emptyDiff.className = "empty";
+        emptyDiff.textContent =
+          driverState === "Running" ? "Agent is running — waiting for diff…" : "No diff emitted yet.";
+        inspectorBodyEl.appendChild(emptyDiff);
+      }
     }
 
     function renderInboxTab(views) {
+      const activeIds = new Set();
+      const drivers = views.attempt_drivers || {};
+      const attemptsMap = (views.diffs && views.diffs.attempts) || {};
+      for (const [idStr, dState] of Object.entries(drivers)) {
+        if (dState === "Running") activeIds.add(Number(idStr));
+      }
+      for (const [idStr, att] of Object.entries(attemptsMap)) {
+        if (att && (att.state === "Executing" || att.state === "Verifying")) {
+          activeIds.add(Number(idStr));
+        }
+      }
+
+      const activeList = Array.from(activeIds).sort((a, b) => a - b);
+      if (activeList.length > 0) {
+        const hdr = document.createElement("div");
+        hdr.className = "section-label";
+        hdr.textContent = "Active Attempts (" + activeList.length + ")";
+        viewBodyEl.appendChild(hdr);
+
+        for (const aid of activeList) {
+          const att = attemptsMap[String(aid)];
+          const dState = drivers[String(aid)];
+          const logs = views.attempt_logs && views.attempt_logs[String(aid)];
+          const card = document.createElement("div");
+          card.className = "card" + (selectedAttemptId === aid ? " selected" : "");
+
+          const badges = document.createElement("div");
+          badges.appendChild(mkBadge("Attempt #" + aid, "accent"));
+          if (dState === "Running") {
+            badges.appendChild(mkBadge("Running…", "ok"));
+          } else if (att) {
+            badges.appendChild(mkBadge(String(att.state), stateBadgeClass(att.state)));
+          }
+          card.appendChild(badges);
+
+          const summary = document.createElement("div");
+          summary.className = "summary";
+          if (Array.isArray(logs) && logs.length > 0) {
+            summary.textContent = logs[logs.length - 1];
+          } else {
+            summary.textContent = att ? "State: " + att.state : "Starting driver…";
+          }
+          card.appendChild(summary);
+
+          card.onclick = () => selectAttempt(aid);
+          viewBodyEl.appendChild(card);
+        }
+      }
+
       const items = Object.values((views.inbox && views.inbox.items) || {}).filter((i) => !i.resolved);
       if (items.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "empty";
-        empty.textContent = "No pending items in Arbiter Inbox.";
-        viewBodyEl.appendChild(empty);
+        if (activeList.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.textContent = "No pending items in Arbiter Inbox.";
+          viewBodyEl.appendChild(empty);
+        }
         return;
+      }
+      if (activeList.length > 0) {
+        const hdr = document.createElement("div");
+        hdr.className = "section-label";
+        hdr.textContent = "Pending Attention (" + items.length + ")";
+        viewBodyEl.appendChild(hdr);
       }
       for (const item of items) {
         const a = item.attention;
@@ -782,12 +865,26 @@
           title.className = "summary";
           title.textContent = "#" + cardData.work_item_id + " " + cardData.title;
           card.appendChild(title);
+          const dagNode = views.dag && views.dag.nodes && views.dag.nodes[String(cardData.work_item_id)];
+          const fallbackAttemptId =
+            dagNode && Array.isArray(dagNode.attempts) && dagNode.attempts.length > 0
+              ? dagNode.attempts[0].attempt_id
+              : null;
+          const targetAttemptId =
+            cardData.winner_attempt_id != null ? cardData.winner_attempt_id : fallbackAttemptId;
           const meta = document.createElement("div");
           meta.className = "meta";
-          meta.textContent = "Trust: " + cardData.trust + (cardData.winner_attempt_id ? " · Winner #" + cardData.winner_attempt_id : "");
+          meta.textContent =
+            "Trust: " +
+            cardData.trust +
+            (cardData.winner_attempt_id != null
+              ? " · Winner #" + cardData.winner_attempt_id
+              : fallbackAttemptId != null
+                ? " · Attempt #" + fallbackAttemptId
+                : "");
           card.appendChild(meta);
-          if (cardData.winner_attempt_id != null) {
-            card.onclick = () => selectAttempt(cardData.winner_attempt_id);
+          if (targetAttemptId != null) {
+            card.onclick = () => selectAttempt(targetAttemptId);
           }
           col.appendChild(card);
         }

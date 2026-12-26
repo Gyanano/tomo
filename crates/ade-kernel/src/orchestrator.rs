@@ -1762,6 +1762,11 @@ impl Kernel {
             a.initial_base_oid = Some(base_oid.clone());
             a.base_oid = Some(base_oid.clone());
         }
+        let prev_work_state = self
+            .work_items
+            .get(&wid)
+            .map(|w| w.state)
+            .unwrap_or(WorkState::Runnable);
         if let Some(w) = self.work_items.get_mut(&wid) {
             w.state = WorkState::Running;
         }
@@ -1799,21 +1804,23 @@ impl Kernel {
             },
         );
         self.emit(e_st)?;
-        let e_work = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref),
-            Some(wid),
-            Some(attempt_id),
-            1,
-            2,
-            now_ms,
-            KernelDomainEvent::WorkStateChanged {
-                from: WorkState::Runnable,
-                to: WorkState::Running,
-                winner_attempt_id: None,
-            },
-        );
-        self.emit(e_work)?;
+        if prev_work_state != WorkState::Running {
+            let e_work = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref),
+                Some(wid),
+                Some(attempt_id),
+                1,
+                2,
+                now_ms,
+                KernelDomainEvent::WorkStateChanged {
+                    from: prev_work_state,
+                    to: WorkState::Running,
+                    winner_attempt_id: None,
+                },
+            );
+            self.emit(e_work)?;
+        }
         Ok((ws_id, ws_path))
     }
 
