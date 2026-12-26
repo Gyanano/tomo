@@ -1,0 +1,56 @@
+# ADE 多模型统一协作规约（AGENTS.md）
+
+本文件为本仓库内所有本地模型与协作者（Claude、Codex、Gemini 等）的共同行为宪章。任何任务开工前必须先遵守以下四条铁律。
+
+## 一、四大核心铁律
+
+### 1. 单一事实源（Single Source of Truth）
+- `docs/ade-spec.md` 是本项目架构设计、形式化建模、评审与后续实现的唯一权威基线。
+- 未经双模型独立盲测评审与 `reviews/synthesis.md` 交叉收敛裁决（并经人类维护者确认），**严禁擅自修改 `docs/ade-spec.md`**。
+- 所有评审意见、状态机修订与契约改动均必须引用 `docs/ade-spec.md` 中的具体章节、原语域或定理编号。
+
+### 2. 盲测隔离原则（Blind Review Isolation）
+- 执行独立盲测评审时，评审模型**绝对禁止读取** `reviews/` 目录下除自身提示词以外的任何文件（包括但不限于 `reviews/opus-5.6.md`、`reviews/astra-6.3.md`、`reviews/synthesis.md`）。
+- 盲测评审必须仅基于 `docs/ade-spec.md` 独立推导问题、攻击路径或反例轨迹，杜绝锚定偏差与从众幻觉。
+- 仅在所有独立盲测产出均已落盘后，才允许执行 `reviews/prompts/synthesis.md` 读取全部评审结果进行交叉收敛与冲突裁决。
+
+### 3. 前置锁定 vs 后置扩展判准（P0 / P1 / P2 Triage）
+所有评审发现、风险项与修订建议必须严格归入以下三级分类之一，禁止含糊其辞：
+
+- **`[P0-前置锁定]`**：直接影响微内核数据模型、状态机不变量、安全/权限边界、合并队列线性化、或 WAL/崩溃恢复协议的根本约束。**必须在编码前先修订 `docs/ade-spec.md` 与 `specs/` 形式化模型**。
+- **`[P1-预留锚点]`**：具体功能留给后续阶段实现，但微内核接口、事件信封（`EventEnvelope`）、错误语义或协议契约**现在必须预留最小正交锚点**，避免日后推翻核心模型。
+- **`[P2-后置扩展]`**：完全可以通过进程外插件、外部连接器、CLI 适配器或只读视图投影（`ViewProjector`）实现，**严禁塞入微内核**。
+
+### 4. 先证核后编码（Spec-First & Verify Before Coding）
+- 在 `docs/ade-spec.md` v2.0 正式冻结、且 `specs/` 下 Phase 0 形式化模型（Quint / TLA+ 对九大核心定理 T1~T9 的检验及 Rust 策略/令牌代数约束）验证通过之前，**严禁在 `crates/` 中写入任何 Rust 业务源码，也严禁提前初始化前端业务代码**。
+- 任何后续编码阶段均须围绕已验证的不变量与最小接口契约推进；若发现规约与实现矛盾，先回到规约与模型修订，再同步代码。
+
+## 二、仓库目录结构
+
+```text
+.
+├── AGENTS.md                        # 多模型统一协作规约（本文件）
+├── .gitignore                       # Rust / Node / Quint / TLA+ / OS / IDE 通用忽略规则
+├── docs/
+│   └── ade-spec.md                  # 主架构规约（单一事实源）
+├── reviews/
+│   ├── prompts/
+│   │   ├── opus-5.6-review.md       # 架构与红队盲测评审指令
+│   │   ├── astra-6.3-review.md      # 形式化验证与反例审计盲测指令
+│   │   └── synthesis.md             # 交叉收敛与冲突裁决指令
+│   ├── opus-5.6.md                  # （盲测产出）架构与红队评审报告
+│   ├── astra-6.3.md                 # （盲测产出）形式化验证评审报告
+│   └── synthesis.md                 # （收敛产出）v2.0 裁决与修订清单
+├── specs/
+│   └── README.md                    # Phase 0 形式化规约目录说明（Quint / TLA+ / Trace）
+└── crates/
+    └── README.md                    # Phase 0+ Rust Workspace 规划说明（暂不含源码）
+```
+
+## 三、标准协作推进流程
+
+1. 锁定基线：`docs/ade-spec.md` 入库并提交基线。
+2. 并行盲测：隔离运行 `reviews/prompts/opus-5.6-review.md` 与 `reviews/prompts/astra-6.3-review.md`，分别产出 `reviews/opus-5.6.md` 与 `reviews/astra-6.3.md`。
+3. 交叉收敛：人类确认后运行 `reviews/prompts/synthesis.md`，产出 `reviews/synthesis.md`，形成 v2.0 最小修订清单。
+4. 规约冻结与证核：按裁决更新 `docs/ade-spec.md` 至 v2.0，在 `specs/` 完成 Phase 0 形式化建模与验证门禁。
+5. 分阶段实现：证核全部通过后，按 `crates/README.md` 规划启动 Rust 微内核与最小闭环开发。

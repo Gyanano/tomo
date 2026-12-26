@@ -1,0 +1,48 @@
+# Rust build & verification artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+.kani/
+
+# Node / Frontend artifacts
+node_modules/
+dist/
+.vite/
+.turbo/
+*.tsbuildinfo
+.env
+.env.local
+.env.*.local
+
+# Quint / TLA+ / Apalache generated outputs (keep .qnt, .tla, .cfg tracked)
+states/
+tlc-out/
+apalache-out/
+_apalache-out/
+.quint/
+*.tla.bak
+*.st
+*.fp
+*.dot
+
+# Local runtime / SQLite WAL files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+.ade/
+
+# OS / IDE / temp files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp
+*.swo
+*~
+*.log
