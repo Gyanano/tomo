@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path as FsPath, PathBuf};
@@ -19,7 +19,7 @@ use ade_projector::{
 };
 use ade_proto::{
     ActorEvent, AttemptEpoch, AttemptId, EventEnvelope, KernelCommand, Principal, SandboxTier,
-    TrustLevel, TurnId, VerifyOutcome, WaitReason, WorkspaceId,
+    SessionRef, TrustLevel, TurnId, VerifyOutcome, WaitReason, WorkItemId, WorkState, WorkspaceId,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -31,10 +31,16 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
+use crate::error::KernelError;
 use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
 use crate::verify::VerificationRecipe;
 
-const INDEX_HTML: &str = include_str!("../assets/index.html");
+const INDEX_HTML: &str = include_str!("../assets/dist/index.html");
+const APP_JS: &str = include_str!("../assets/dist/app.js");
+const APP_CSS: &str = include_str!("../assets/dist/app.css");
+const MAX_LIVE_DIFF_BYTES: usize = 128 * 1024;
+const MAX_LIVE_DIFF_FILES: usize = 64;
+const LIVE_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Coherent 5-projector bundle protected by a single `RwLock` so every query observes
 /// all 5 views at the EXACT same monotonic event-log cursor (F-17 / T9).
@@ -92,9 +98,183 @@ pub enum DriverStopState {
     Unknown,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttemptOpState {
+    Idle,
+    Starting,
+    Running,
+    Reviewing,
+    Verifying,
+    UnknownQuarantined,
+}
+
 pub struct DriverSupervisorHandle {
     cancel_tx: Option<oneshot::Sender<()>>,
     stop_rx: watch::Receiver<DriverStopState>,
+}
+
+struct OpReserveGuard {
+    attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
+    attempt_id: AttemptId,
+    expected: AttemptOpState,
+    armed: bool,
+    side_effects_started: bool,
+}
+
+impl OpReserveGuard {
+    fn new(
+        attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
+        attempt_id: AttemptId,
+        expected: AttemptOpState,
+    ) -> Self {
+        Self {
+            attempt_ops,
+            attempt_id,
+            expected,
+            armed: true,
+            side_effects_started: false,
+        }
+    }
+
+    fn mark_side_effects_started(&mut self) {
+        self.side_effects_started = true;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn complete_idle(&mut self) {
+        self.armed = false;
+        if let Ok(mut ops) = self.attempt_ops.lock() {
+            if ops.get(&self.attempt_id).copied() == Some(self.expected) {
+                ops.insert(self.attempt_id, AttemptOpState::Idle);
+            }
+        }
+    }
+}
+
+impl Drop for OpReserveGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut ops) = self.attempt_ops.lock() {
+            if ops.get(&self.attempt_id).copied() == Some(self.expected) {
+                // F-03(D): Fail-closed to UnknownQuarantined if dropped after side-effects started!
+                let next = if self.side_effects_started {
+                    AttemptOpState::UnknownQuarantined
+                } else {
+                    AttemptOpState::Idle
+                };
+                ops.insert(self.attempt_id, next);
+            }
+        }
+    }
+}
+
+/// Fail-closed guard for live driver/reviewer tasks: unless explicitly finished with
+/// `confirmed_stopped == true`, transitions the attempt to `UnknownQuarantined` and
+/// broadcasts `DriverStopState::Unknown` so waiters never hang on panic.
+struct LiveProcessOpGuard {
+    attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
+    attempt_id: AttemptId,
+    expected: AttemptOpState,
+    stop_tx: Option<watch::Sender<DriverStopState>>,
+    finished: bool,
+}
+
+impl LiveProcessOpGuard {
+    fn new(
+        attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
+        attempt_id: AttemptId,
+        expected: AttemptOpState,
+        stop_tx: watch::Sender<DriverStopState>,
+    ) -> Self {
+        Self {
+            attempt_ops,
+            attempt_id,
+            expected,
+            stop_tx: Some(stop_tx),
+            finished: false,
+        }
+    }
+
+    fn finish_confirmed_stopped(&mut self) {
+        self.finished = true;
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(DriverStopState::ConfirmedStopped);
+        }
+        if let Ok(mut ops) = self.attempt_ops.lock() {
+            // F-04(2): Never overwrite UnknownQuarantined!
+            if ops.get(&self.attempt_id).copied() == Some(self.expected) {
+                ops.insert(self.attempt_id, AttemptOpState::Idle);
+            }
+        }
+    }
+
+    fn finish_quarantined(&mut self) {
+        self.finished = true;
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(DriverStopState::Unknown);
+        }
+        if let Ok(mut ops) = self.attempt_ops.lock() {
+            ops.insert(self.attempt_id, AttemptOpState::UnknownQuarantined);
+        }
+    }
+}
+
+impl Drop for LiveProcessOpGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Some(tx) = self.stop_tx.take() {
+                let _ = tx.send(DriverStopState::Unknown);
+            }
+            if let Ok(mut ops) = self.attempt_ops.lock() {
+                ops.insert(self.attempt_id, AttemptOpState::UnknownQuarantined);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttemptLogEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AttemptRuntimeMeta {
+    pub attempt_id: u64,
+    pub work_item_id: u64,
+    pub title: String,
+    pub prompt: String,
+    pub driver: String,
+    pub sandbox_tier: String,
+    pub workspace_id: Option<u64>,
+    pub workspace_path: Option<String>,
+    pub session_id: Option<String>,
+    pub turns_used: u32,
+    pub started_at_ms: u64,
+    pub elapsed_ms: u64,
+    pub verify_program: Option<String>,
+    pub verify_args: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingDagLaunch {
+    pub work_item_id: WorkItemId,
+    pub title: String,
+    pub prompt: String,
+    pub drivers: Vec<String>,
+    pub trust: TrustLevel,
+    pub sandbox_tier: SandboxTier,
+    pub sandbox_iso: ade_proto::IsolationCapabilities,
+    pub verify_program: Option<String>,
+    pub verify_args: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -102,7 +282,17 @@ pub struct AppState {
     pub kernel: Arc<Mutex<Kernel>>,
     pub views: Arc<RwLock<ProjectedViews>>,
     pub drivers: Arc<Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>>,
+    pub review_drivers: Arc<Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>>,
+    pub attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
+    pub active_turn_started_at: Arc<RwLock<BTreeMap<u64, Instant>>>,
     pub attempt_logs: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
+    pub attempt_events: Arc<RwLock<BTreeMap<u64, Vec<AttemptLogEntry>>>>,
+    pub attempt_meta: Arc<RwLock<BTreeMap<u64, AttemptRuntimeMeta>>>,
+    pub pending_dag_launches: Arc<Mutex<Vec<PendingDagLaunch>>>,
+    pub active_reviews: Arc<Mutex<BTreeSet<u64>>>,
+    pub live_diff_sem: Arc<tokio::sync::Semaphore>,
+    pub installed_clis: Arc<Vec<String>>,
+    pub next_log_seq: Arc<AtomicU64>,
     pub log_version: Arc<AtomicU64>,
     pub session_token: Arc<String>,
     pub bound_port: u16,
@@ -122,7 +312,17 @@ impl AppState {
             kernel: Arc::new(Mutex::new(kernel)),
             views: Arc::new(RwLock::new(ProjectedViews::new())),
             drivers: Arc::new(Mutex::new(BTreeMap::new())),
+            review_drivers: Arc::new(Mutex::new(BTreeMap::new())),
+            attempt_ops: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            active_turn_started_at: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_logs: Arc::new(RwLock::new(BTreeMap::new())),
+            attempt_events: Arc::new(RwLock::new(BTreeMap::new())),
+            attempt_meta: Arc::new(RwLock::new(BTreeMap::new())),
+            pending_dag_launches: Arc::new(Mutex::new(Vec::new())),
+            active_reviews: Arc::new(Mutex::new(BTreeSet::new())),
+            live_diff_sem: Arc::new(tokio::sync::Semaphore::new(8)),
+            installed_clis: Arc::new(detect_installed_clis()),
+            next_log_seq: Arc::new(AtomicU64::new(1)),
             log_version: Arc::new(AtomicU64::new(0)),
             session_token: Arc::new(session_token),
             bound_port,
@@ -132,14 +332,160 @@ impl AppState {
     }
 }
 
+fn reserve_attempt_op(
+    state: &AppState,
+    aid: AttemptId,
+    target: AttemptOpState,
+) -> Result<OpReserveGuard, (StatusCode, String)> {
+    let mut ops = state
+        .attempt_ops
+        .lock()
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "attempt_ops lock poisoned".to_string()))?;
+    let cur = ops.get(&aid).copied().unwrap_or(AttemptOpState::Idle);
+    if cur != AttemptOpState::Idle {
+        let reason = match cur {
+            AttemptOpState::Starting => "attempt is currently starting a turn",
+            AttemptOpState::Running => "attempt driver is currently running",
+            AttemptOpState::Reviewing => "cross-review is currently running for this attempt",
+            AttemptOpState::Verifying => "verification & merge is currently running for this attempt",
+            AttemptOpState::UnknownQuarantined => {
+                "attempt is quarantined because a prior process stop could not be confirmed"
+            }
+            AttemptOpState::Idle => unreachable!(),
+        };
+        return Err((StatusCode::CONFLICT, reason.to_string()));
+    }
+    ops.insert(aid, target);
+    Ok(OpReserveGuard::new(state.attempt_ops.clone(), aid, target))
+}
+
+fn session_matches_driver(sref: &SessionRef, driver_kind: &str) -> bool {
+    match driver_kind {
+        "claude" => sref.harness == "claude-code" || sref.harness == "claude",
+        "codex" => sref.harness == "codex",
+        _ => false,
+    }
+}
+
+fn is_pre_execution_resume_error(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        "session",
+        "resume",
+        "not found",
+        "no conversation",
+        "invalid",
+        "unknown thread",
+        "thread_id",
+        "expired",
+    ];
+    PATTERNS.iter().any(|p| lower.contains(p))
+}
+
+fn is_side_effect_or_output_event(summary: &str) -> bool {
+    let trimmed = summary.trim_start();
+    trimmed.starts_with("[assistant]")
+        || trimmed.starts_with("[tool]")
+        || trimmed.starts_with("[tool-err]")
+        || trimmed.starts_with("[cmd]")
+        || trimmed.starts_with("[cmd-done]")
+        || trimmed.starts_with("[file]")
+}
+
+/// Maps prefixed driver/kernel log lines into structured `(kind, title, detail)` entries.
+pub fn classify_log_line(line: &str) -> (&'static str, String, String) {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("[tool-err]") {
+        return ("tool_error", "Tool error".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[tool]") {
+        let rest = rest.trim();
+        if let Some((name, arg)) = rest.split_once(':') {
+            return ("tool", name.trim().to_string(), arg.trim().to_string());
+        }
+        return ("tool", "Tool".to_string(), rest.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[cmd-done]") {
+        return ("cmd_done", "Command finished".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[cmd]") {
+        return ("cmd", "Run command".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[file]") {
+        return ("file", "File change".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[thinking]") {
+        return ("thinking", "Thinking".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[assistant]") {
+        return ("assistant", "Assistant".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[review]") {
+        return ("review", "Cross-Review".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[user]") {
+        return ("user", "Follow-up".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[verify]") {
+        return ("verify", "Verification".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[error]") {
+        return ("error", "Error".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[status]") {
+        return ("status", "Status".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[plan]") {
+        return ("plan", "Plan".to_string(), rest.trim().to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[rate-limit") {
+        let detail = rest
+            .split_once(']')
+            .map(|(_, after)| after.trim())
+            .unwrap_or(rest.trim());
+        return ("rate_limit", "Rate limit / Auth".to_string(), detail.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("[exit=") {
+        if let Some((code, after)) = rest.split_once(']') {
+            return (
+                "exit",
+                format!("Turn exit ({})", code.trim()),
+                after.trim().to_string(),
+            );
+        }
+        return ("exit", "Turn exit".to_string(), rest.trim().to_string());
+    }
+    ("status", "Log".to_string(), trimmed.to_string())
+}
+
 async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
     println!("[TOMO][Attempt #{attempt_id}] {line}");
-    let mut logs = state.attempt_logs.write().await;
-    let entry = logs.entry(attempt_id).or_default();
-    entry.push(line);
-    if entry.len() > 80 {
-        let drain_count = entry.len() - 80;
-        entry.drain(0..drain_count);
+    let (kind, title, detail) = classify_log_line(&line);
+    let seq = state.next_log_seq.fetch_add(1, Ordering::SeqCst);
+    let ts_ms = now_ms();
+    {
+        let mut logs = state.attempt_logs.write().await;
+        let entry = logs.entry(attempt_id).or_default();
+        entry.push(line);
+        if entry.len() > 80 {
+            let drain_count = entry.len() - 80;
+            entry.drain(0..drain_count);
+        }
+    }
+    {
+        let mut events = state.attempt_events.write().await;
+        let entry = events.entry(attempt_id).or_default();
+        entry.push(AttemptLogEntry {
+            seq,
+            ts_ms,
+            kind: kind.to_string(),
+            title,
+            detail,
+        });
+        if entry.len() > 300 {
+            let drain_count = entry.len() - 300;
+            entry.drain(0..drain_count);
+        }
     }
     state.log_version.fetch_add(1, Ordering::SeqCst);
 }
@@ -187,14 +533,39 @@ pub struct CreateTaskRequest {
     pub prompt: String,
     #[serde(default = "default_driver")]
     pub driver: String,
+    #[serde(default)]
+    pub drivers: Option<Vec<String>>,
     #[serde(default = "default_best_of_n")]
     pub best_of_n: usize,
     #[serde(default = "default_sandbox_tier")]
     pub sandbox_tier: String,
     #[serde(default)]
+    pub depends_on: Vec<u64>,
+    #[serde(default)]
     pub verify_recipe: Option<VerifyRecipeInput>,
     #[serde(default)]
     pub trust: Option<TrustLevel>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FollowUpRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub driver: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ReviewRequest {
+    #[serde(default)]
+    pub reviewer_driver: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LiveDiffResponse {
+    pub attempt_id: u64,
+    pub dirty: bool,
+    pub files: Vec<String>,
+    pub diff: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -218,9 +589,12 @@ pub struct ViewsResponse {
     pub state_dir: String,
     pub workspaces_dir: String,
     pub installed_clis: Vec<String>,
+    pub active_reviews: Vec<u64>,
     pub attempt_workspaces: BTreeMap<u64, u64>,
     pub attempt_drivers: BTreeMap<u64, String>,
     pub attempt_logs: BTreeMap<u64, Vec<String>>,
+    pub attempt_events: BTreeMap<u64, Vec<AttemptLogEntry>>,
+    pub attempt_meta: BTreeMap<u64, AttemptRuntimeMeta>,
     pub inbox: ade_projector::ArbiterInboxSnapshot,
     pub diffs: ade_projector::DiffArtifactSnapshot,
     pub kanban: ade_projector::KanbanBoardSnapshot,
@@ -266,6 +640,25 @@ fn parse_sandbox_tier(raw: &str) -> Result<SandboxTier, (StatusCode, String)> {
             StatusCode::BAD_REQUEST,
             format!("invalid sandbox_tier '{other}' (expected 'native' or 'local')"),
         )),
+    }
+}
+
+fn sandbox_tier_label(tier: SandboxTier) -> &'static str {
+    match tier {
+        SandboxTier::LocalTrusted => "local",
+        SandboxTier::NativeLightweight => "native",
+        SandboxTier::ContainerOrRemote => "container",
+    }
+}
+
+fn validate_driver_name(driver: &str) -> Result<(), (StatusCode, String)> {
+    if matches!(driver, "claude" | "codex" | "mock") {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid driver '{driver}' (expected claude, codex, or mock)"),
+        ))
     }
 }
 
@@ -444,6 +837,28 @@ async fn serve_index(State(state): State<AppState>) -> Response {
     resp
 }
 
+async fn serve_app_js() -> Response {
+    let mut resp = APP_JS.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/javascript; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+async fn serve_app_css() -> Response {
+    let mut resp = APP_CSS.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/css; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn query_snapshot(State(state): State<AppState>) -> Json<SnapshotResponse> {
     let views = state.views.read().await;
     let (c1, inbox) = views.inbox.snapshot();
@@ -487,7 +902,21 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
             .collect()
     };
 
+    let active_reviews: Vec<u64> = state.active_reviews.lock().await.iter().copied().collect();
     let attempt_logs = state.attempt_logs.read().await.clone();
+    let attempt_events = state.attempt_events.read().await.clone();
+    let mut attempt_meta = state.attempt_meta.read().await.clone();
+    // F-17: Accumulate ONLY active turn duration (never count idle human wait time).
+    {
+        let active_turns = state.active_turn_started_at.read().await;
+        for (aid, meta) in attempt_meta.iter_mut() {
+            if let Some(turn_started) = active_turns.get(aid) {
+                meta.elapsed_ms = meta
+                    .elapsed_ms
+                    .saturating_add(turn_started.elapsed().as_millis() as u64);
+            }
+        }
+    }
 
     // Single read lock guarantees all 5 views share the exact same monotonic cursor (F-17).
     let views = state.views.read().await;
@@ -503,10 +932,13 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         default_target_ref,
         state_dir,
         workspaces_dir,
-        installed_clis: detect_installed_clis(),
+        installed_clis: (*state.installed_clis).clone(),
+        active_reviews,
         attempt_workspaces,
         attempt_drivers,
         attempt_logs,
+        attempt_events,
+        attempt_meta,
         inbox,
         diffs,
         kanban,
@@ -533,6 +965,100 @@ async fn query_diff(
         .cloned()
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+fn collect_live_diff_blocking(
+    attempt_id: u64,
+    ws_path: PathBuf,
+    expected_dev_ino: Option<(u64, u64)>,
+) -> Result<LiveDiffResponse, String> {
+    // F-01, F-02, F-08, F-16: Delegate strictly to ade_workspace::collect_safe_live_diff_checked
+    // (O_NOFOLLOW pinned fd + expected (dev, ino) verification, dynamic filter overrides, bounded streaming reads).
+    let safe = ade_workspace::collect_safe_live_diff_checked(
+        &ws_path,
+        expected_dev_ino,
+        MAX_LIVE_DIFF_BYTES,
+        MAX_LIVE_DIFF_FILES,
+        LIVE_DIFF_TIMEOUT,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut diff = safe.diff;
+    if safe.truncated && !diff.contains("truncated") {
+        diff.push_str("\n... [diff truncated at 128 KB]\n");
+    }
+
+    // F-07: Quarantine secret-bearing live diffs (never expose raw secrets on unauthenticated query).
+    if crate::wal::patch_contains_secret_indicator(&diff) {
+        diff = "[QUARANTINED: secret indicator detected in live diff — inspect workspace locally]"
+            .to_string();
+    }
+
+    Ok(LiveDiffResponse {
+        attempt_id,
+        dirty: safe.dirty,
+        files: safe.files,
+        diff,
+    })
+}
+
+async fn query_live_diff(
+    State(state): State<AppState>,
+    Path(attempt_id): Path<u64>,
+) -> Result<Json<LiveDiffResponse>, (StatusCode, String)> {
+    // F-08: Acquire an owned semaphore permit and move it INTO spawn_blocking so
+    // HTTP client disconnect cannot prematurely release the permit while git runs!
+    let permit = state
+        .live_diff_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "live-diff limiter closed".to_string(),
+            )
+        })?;
+
+    let (ws_path, expected_dev_ino) = {
+        let k = state.kernel.lock().await;
+        let a = k
+            .attempts
+            .get(&AttemptId(attempt_id))
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("attempt {attempt_id} not found")))?;
+        let ws_id = a.workspace_id.ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("attempt {attempt_id} has no workspace"),
+            )
+        })?;
+        // F-02: Verify physical directory identity & extract expected (dev, ino) for pinned fd check.
+        let ws_path = k
+            .workspaces
+            .verify_workspace_identity(ws_id)
+            .map_err(|e| match e {
+                ade_workspace::WorkspaceError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+                other => (StatusCode::CONFLICT, other.to_string()),
+            })?;
+        let expected_dev_ino = k
+            .workspaces
+            .expected_physical_dev_ino(ws_id)
+            .map_err(|e| match e {
+                ade_workspace::WorkspaceError::NotFound(_) => (StatusCode::NOT_FOUND, e.to_string()),
+                other => (StatusCode::CONFLICT, other.to_string()),
+            })?;
+        (ws_path, expected_dev_ino)
+    };
+
+    let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        collect_live_diff_blocking(attempt_id, ws_path, expected_dev_ino)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("live-diff task failed: {e}")))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    Ok(Json(res))
 }
 
 async fn ws_readonly(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
@@ -593,22 +1119,25 @@ fn write_mock_summary_no_symlink(ws_path: &FsPath, file_name: &str, content: &st
     f.sync_all()
 }
 
-async fn cancel_and_wait_driver_stop(state: &AppState, attempt_id: AttemptId) -> bool {
+async fn cancel_and_wait_handle(
+    handles: &Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>,
+    attempt_id: AttemptId,
+) -> Option<bool> {
     let mut rx_opt = {
-        let mut drivers = state.drivers.lock().await;
-        drivers.get_mut(&attempt_id).map(|h| {
+        let mut map = handles.lock().await;
+        map.get_mut(&attempt_id).map(|h| {
             if let Some(tx) = h.cancel_tx.take() {
                 let _ = tx.send(());
             }
             h.stop_rx.clone()
         })
     };
-    let Some(ref mut rx) = rx_opt else {
-        // No live driver was registered for this attempt (e.g. direct kernel API test)
-        return true;
-    };
+    let rx = rx_opt.as_mut()?;
     if *rx.borrow() == DriverStopState::ConfirmedStopped {
-        return true;
+        return Some(true);
+    }
+    if *rx.borrow() == DriverStopState::Unknown {
+        return Some(false);
     }
     let wait_res = tokio::time::timeout(Duration::from_secs(2), async {
         while rx.changed().await.is_ok() {
@@ -620,24 +1149,91 @@ async fn cancel_and_wait_driver_stop(state: &AppState, attempt_id: AttemptId) ->
         *rx.borrow() == DriverStopState::ConfirmedStopped
     })
     .await;
-    wait_res.unwrap_or(false)
+    Some(wait_res.unwrap_or(false))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn spawn_attempt_driver_task(
-    state: AppState,
+/// F-03(A) & F-04(1)-(3): Cancels and confirms stop across BOTH coder drivers AND reviewers,
+/// and consults `attempt_ops` when no handle is registered (never returning `true` for
+/// `Starting`, `Running`, `Reviewing`, `Verifying`, or `UnknownQuarantined`).
+async fn cancel_and_wait_driver_stop(state: &AppState, attempt_id: AttemptId) -> bool {
+    // Check sticky quarantine first (F-04(2))
+    let op_before = state
+        .attempt_ops
+        .lock()
+        .map(|ops| ops.get(&attempt_id).copied().unwrap_or(AttemptOpState::Idle))
+        .unwrap_or(AttemptOpState::UnknownQuarantined);
+    if op_before == AttemptOpState::UnknownQuarantined {
+        return false;
+    }
+
+    let coder_res = cancel_and_wait_handle(&state.drivers, attempt_id).await;
+    let reviewer_res = cancel_and_wait_handle(&state.review_drivers, attempt_id).await;
+
+    if coder_res == Some(false) || reviewer_res == Some(false) {
+        if let Ok(mut ops) = state.attempt_ops.lock() {
+            ops.insert(attempt_id, AttemptOpState::UnknownQuarantined);
+        }
+        return false;
+    }
+
+    if state.active_reviews.lock().await.contains(&attempt_id.0) {
+        return false;
+    }
+
+    // F-03(A): When no live handle was registered (or after waiting), confirm `attempt_ops == Idle`.
+    let op_after = state
+        .attempt_ops
+        .lock()
+        .map(|ops| ops.get(&attempt_id).copied().unwrap_or(AttemptOpState::Idle))
+        .unwrap_or(AttemptOpState::UnknownQuarantined);
+    if coder_res.is_none() && reviewer_res.is_none() {
+        op_after == AttemptOpState::Idle
+    } else {
+        op_after != AttemptOpState::UnknownQuarantined
+            && op_after != AttemptOpState::Running
+            && op_after != AttemptOpState::Reviewing
+            && op_after != AttemptOpState::Starting
+    }
+}
+
+struct DriverTurnLaunch {
     attempt_id: AttemptId,
+    turn_num: u32,
     ws_path: PathBuf,
     state_dir: PathBuf,
     auth_repo: PathBuf,
     title: String,
+    original_prompt: String,
     prompt: String,
+    last_diff_summary: Option<String>,
     driver_kind: String,
+    resume: Option<SessionRef>,
     sandbox_tier: SandboxTier,
     sandbox_iso: ade_proto::IsolationCapabilities,
-) {
+    sandbox: Option<Box<dyn SandboxProvider>>,
+}
+
+async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
+    let attempt_id = launch.attempt_id;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (stop_tx, stop_rx) = watch::channel(DriverStopState::Running);
+
+    // F-03: Atomically transition Starting -> Running; abort if cancelled/quarantined before spawn.
+    let admitted_to_run = {
+        let mut ops = state.attempt_ops.lock().unwrap();
+        match ops.get(&attempt_id).copied() {
+            Some(AttemptOpState::Starting) => {
+                ops.insert(attempt_id, AttemptOpState::Running);
+                true
+            }
+            _ => false,
+        }
+    };
+    if !admitted_to_run {
+        let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
+        return;
+    }
+
     state.drivers.lock().await.insert(
         attempt_id,
         DriverSupervisorHandle {
@@ -647,41 +1243,76 @@ async fn spawn_attempt_driver_task(
     );
 
     tokio::spawn(async move {
+        let mut op_guard = LiveProcessOpGuard::new(
+            state.attempt_ops.clone(),
+            attempt_id,
+            AttemptOpState::Running,
+            stop_tx,
+        );
         let started_at = Instant::now();
-        {
+        state
+            .active_turn_started_at
+            .write()
+            .await
+            .insert(attempt_id.0, started_at);
+
+        let turn_num = launch.turn_num.max(1);
+        let new_turns_used = {
             let mut k = state.kernel.lock().await;
             if let Some(a) = k.attempts.get_mut(&attempt_id) {
                 a.turns_used = a.turns_used.saturating_add(1);
+                a.turns_used
+            } else {
+                turn_num
+            }
+        };
+        {
+            let mut meta = state.attempt_meta.write().await;
+            if let Some(m) = meta.get_mut(&attempt_id.0) {
+                m.turns_used = new_turns_used;
+                m.driver = launch.driver_kind.clone();
+                m.workspace_path = Some(launch.ws_path.to_string_lossy().to_string());
             }
         }
 
-        if driver_kind == "mock" {
+        if launch.driver_kind == "mock" {
             append_attempt_log(
                 &state,
                 attempt_id.0,
-                format!("Starting driver 'mock' in {}", ws_path.display()),
+                format!(
+                    "[status] Starting driver 'mock' (turn #{turn_num}) in {}",
+                    launch.ws_path.display()
+                ),
             )
             .await;
-            let file_name = format!("tomo-attempt-{}.md", attempt_id.0);
+            let file_name = if turn_num == 1 {
+                format!("tomo-attempt-{}.md", attempt_id.0)
+            } else {
+                format!("tomo-attempt-{}-turn-{}.md", attempt_id.0, turn_num)
+            };
             let content = format!(
-                "# TOMO Mock Task Summary\n\n- Attempt: {}\n- Title: {}\n- Prompt: {}\n",
-                attempt_id.0, title, prompt
+                "# TOMO Mock Task Summary\n\n- Attempt: {}\n- Turn: {}\n- Title: {}\n- Prompt: {}\n",
+                attempt_id.0, turn_num, launch.title, launch.prompt
             );
-            let write_res = write_mock_summary_no_symlink(&ws_path, &file_name, &content);
+            let write_res = write_mock_summary_no_symlink(&launch.ws_path, &file_name, &content);
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
+            state.active_turn_started_at.write().await.remove(&attempt_id.0);
 
-            let log_msg = {
+            let (log_msg, total_elapsed_ms) = {
                 let mut k = state.kernel.lock().await;
-                if let Some(a) = k.attempts.get_mut(&attempt_id) {
+                let total = if let Some(a) = k.attempts.get_mut(&attempt_id) {
                     a.active_wall_ms = a.active_wall_ms.saturating_add(elapsed_ms);
-                }
-                match write_res {
+                    a.active_wall_ms
+                } else {
+                    elapsed_ms
+                };
+                let msg = match write_res {
                     Ok(()) => {
                         if let Err(err) = k.commit_working_tree_if_dirty(
-                            &ws_path,
-                            &format!("tomo(mock): {title}"),
+                            &launch.ws_path,
+                            &format!("tomo(mock): {}", launch.title),
                         ) {
-                            let msg = format!("Mock workspace commit blocked: {err}");
+                            let msg = format!("[error] Mock workspace commit blocked: {err}");
                             let _ = k.escalate_attempt_to_human(
                                 attempt_id,
                                 WaitReason::FlakyOrInfra,
@@ -691,18 +1322,36 @@ async fn spawn_attempt_driver_task(
                             );
                             msg
                         } else {
-                            let msg = format!("mock driver completed for '{title}'");
-                            let _ = k.record_candidate_diff_and_attention(
-                                attempt_id,
-                                &msg,
-                                sandbox_tier,
-                                now_ms(),
+                            let summary = format!(
+                                "mock driver completed turn #{turn_num} for '{}'",
+                                launch.title
                             );
-                            msg
+                            // F-10: Do NOT swallow record_candidate_diff_and_attention errors!
+                            match k.record_candidate_diff_and_attention(
+                                attempt_id,
+                                &summary,
+                                launch.sandbox_tier,
+                                now_ms(),
+                            ) {
+                                Ok(_) => format!("[assistant] {summary}"),
+                                Err(err) => {
+                                    let msg = format!(
+                                        "[error] Failed to record mock candidate diff/attention: {err}"
+                                    );
+                                    let _ = k.escalate_attempt_to_human(
+                                        attempt_id,
+                                        WaitReason::FlakyOrInfra,
+                                        "mock-record-diff-failed",
+                                        msg.clone(),
+                                        now_ms(),
+                                    );
+                                    msg
+                                }
+                            }
                         }
                     }
                     Err(err) => {
-                        let msg = format!("Mock driver refused unsafe write: {err}");
+                        let msg = format!("[error] Mock driver refused unsafe write: {err}");
                         let _ = k.escalate_attempt_to_human(
                             attempt_id,
                             WaitReason::FlakyOrInfra,
@@ -712,277 +1361,591 @@ async fn spawn_attempt_driver_task(
                         );
                         msg
                     }
-                }
+                };
+                (msg, total)
             };
+            {
+                let mut meta = state.attempt_meta.write().await;
+                if let Some(m) = meta.get_mut(&attempt_id.0) {
+                    m.elapsed_ms = total_elapsed_ms;
+                }
+            }
             append_attempt_log(&state, attempt_id.0, log_msg).await;
-            let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
+            op_guard.finish_confirmed_stopped();
             return;
         }
 
-        append_attempt_log(
-            &state,
-            attempt_id.0,
-            format!("Starting driver '{driver_kind}' in {}", ws_path.display()),
-        )
-        .await;
-
-        let spec = TurnStartSpec {
-            attempt_id,
-            epoch: AttemptEpoch(1),
-            turn_id: TurnId(1),
-            work_dir: ws_path.clone(),
-            prompt: prompt.clone(),
-            role: DriverRole::Coder,
-            resume: None,
-            sandbox_tier,
-            kernel_port: Some(state.bound_port),
-            denied_read_paths: vec![state_dir, auth_repo],
-            extra_writable_paths: Vec::new(),
-        };
-
-        let handler_res = match driver_kind.as_str() {
-            "claude" => ClaudeCodeDriver::new(sandbox_iso).start_live_turn(&spec),
-            "codex" => CodexDriver::new(sandbox_iso).start_live_turn(&spec),
-            _ => {
-                append_attempt_log(
-                    &state,
-                    attempt_id.0,
-                    format!("Unsupported driver '{driver_kind}'"),
-                )
-                .await;
-                let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
-                return;
-            }
-        };
-
-        let mut handler = match handler_res {
-            Ok(h) => h,
-            Err(err) => {
-                let msg = format!("Driver '{driver_kind}' failed to start: {err}");
-                append_attempt_log(&state, attempt_id.0, msg.clone()).await;
-                // F-14: Escalate startup failure directly to WaitingHuman (no dead-end Cooldown)
-                let mut k = state.kernel.lock().await;
-                let _ = k.escalate_attempt_to_human(
-                    attempt_id,
-                    WaitReason::FlakyOrInfra,
-                    "driver-start-failed",
-                    msg,
-                    now_ms(),
-                );
-                let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
-                return;
-            }
-        };
-
-        let mut final_summary = format!("{driver_kind} turn completed");
+        let mut admitted_sandbox_opt = launch.sandbox;
+        let mut current_resume = launch
+            .resume
+            .clone()
+            .filter(|s| session_matches_driver(s, &launch.driver_kind));
+        let mut current_prompt = launch.prompt.clone();
+        let mut final_summary = format!("{} turn completed", launch.driver_kind);
         let mut final_exit_code: Option<i32> = None;
         let mut saw_terminated = false;
         let mut was_cancelled = false;
         let mut saw_rate_limit_or_auth = false;
-        let max_ticks = 6_000u32;
+        let mut confirmed_stopped = true;
+        let mut start_failed = false;
 
-        for _ in 0..max_ticks {
-            if cancel_rx.try_recv().is_ok() {
-                was_cancelled = true;
-                let _ = handler.cancel_turn();
-                break;
+        for attempt_pass in 0..2u8 {
+            let pass_started = Instant::now();
+            let mode_note = if current_resume.is_some() {
+                "resume"
+            } else if attempt_pass > 0 {
+                "cold-start-fallback"
+            } else {
+                "fresh"
+            };
+            append_attempt_log(
+                &state,
+                attempt_id.0,
+                format!(
+                    "[status] Starting driver '{}' (turn #{turn_num}, {mode_note}) in {}",
+                    launch.driver_kind,
+                    launch.ws_path.display()
+                ),
+            )
+            .await;
+
+            let spec = TurnStartSpec {
+                attempt_id,
+                epoch: AttemptEpoch(1),
+                turn_id: TurnId(u64::from(turn_num)),
+                work_dir: launch.ws_path.clone(),
+                prompt: current_prompt.clone(),
+                role: DriverRole::Coder,
+                resume: current_resume.clone(),
+                sandbox_tier: launch.sandbox_tier,
+                kernel_port: Some(state.bound_port),
+                denied_read_paths: vec![launch.state_dir.clone(), launch.auth_repo.clone()],
+                extra_writable_paths: Vec::new(),
+            };
+
+            let pass_sandbox = match admitted_sandbox_opt.take() {
+                Some(sb) => Ok(sb),
+                None => select_sandbox_strict(launch.sandbox_tier),
+            };
+            let handler_res = match pass_sandbox {
+                Ok(sb) => match launch.driver_kind.as_str() {
+                    "claude" => ClaudeCodeDriver::new(launch.sandbox_iso.clone())
+                        .start_live_turn_with_sandbox(&spec, sb),
+                    "codex" => CodexDriver::new(launch.sandbox_iso.clone())
+                        .start_live_turn_with_sandbox(&spec, sb),
+                    _ => {
+                        append_attempt_log(
+                            &state,
+                            attempt_id.0,
+                            format!("[error] Unsupported driver '{}'", launch.driver_kind),
+                        )
+                        .await;
+                        state.active_turn_started_at.write().await.remove(&attempt_id.0);
+                        op_guard.finish_confirmed_stopped();
+                        return;
+                    }
+                },
+                Err(e) => Err(e),
+            };
+
+            let mut handler = match handler_res {
+                Ok(h) => h,
+                Err(err) => {
+                    let msg = format!(
+                        "[error] Driver '{}' failed to start: {err}",
+                        launch.driver_kind
+                    );
+                    append_attempt_log(&state, attempt_id.0, msg.clone()).await;
+                    let mut k = state.kernel.lock().await;
+                    let _ = k.escalate_attempt_to_human(
+                        attempt_id,
+                        WaitReason::FlakyOrInfra,
+                        "driver-start-failed",
+                        msg,
+                        now_ms(),
+                    );
+                    start_failed = true;
+                    break;
+                }
+            };
+
+            final_summary = format!("{} turn completed", launch.driver_kind);
+            final_exit_code = None;
+            saw_terminated = false;
+            was_cancelled = false;
+            saw_rate_limit_or_auth = false;
+            let mut saw_side_effect_or_output = false;
+            let max_ticks = 6_000u32;
+
+            for _ in 0..max_ticks {
+                if cancel_rx.try_recv().is_ok() {
+                    was_cancelled = true;
+                    let _ = handler.cancel_turn();
+                    break;
+                }
+                while let Some(ev) = handler.poll_domain_event() {
+                    if let Some(sref) = handler.session_ref() {
+                        let sid = sref.session_id.clone();
+                        {
+                            let mut k = state.kernel.lock().await;
+                            if let Some(a) = k.attempts.get_mut(&attempt_id) {
+                                a.session_ref = Some(sref);
+                            }
+                        }
+                        {
+                            let mut meta = state.attempt_meta.write().await;
+                            if let Some(m) = meta.get_mut(&attempt_id.0) {
+                                m.session_id = Some(sid);
+                            }
+                        }
+                    }
+                    match ev.payload {
+                        ActorEvent::PlanProposed { ref summary, .. } => {
+                            saw_side_effect_or_output = true;
+                            append_attempt_log(&state, attempt_id.0, format!("[plan] {summary}"))
+                                .await;
+                        }
+                        ActorEvent::ArtifactEmitted { .. }
+                        | ActorEvent::CapabilityRequested { .. } => {
+                            saw_side_effect_or_output = true;
+                        }
+                        ActorEvent::ProgressUpdated { ref summary, .. } => {
+                            if is_side_effect_or_output_event(summary) {
+                                saw_side_effect_or_output = true;
+                            }
+                            append_attempt_log(&state, attempt_id.0, summary.clone()).await;
+                        }
+                        ActorEvent::RateLimitedOrOffline {
+                            reason,
+                            retry_after_ms,
+                            auth_expired,
+                        } => {
+                            append_attempt_log(
+                                &state,
+                                attempt_id.0,
+                                format!("[rate-limit/auth={auth_expired}] {reason}"),
+                            )
+                            .await;
+                            saw_rate_limit_or_auth = true;
+                            let mut k = state.kernel.lock().await;
+                            let _ = k.handle_rate_limit_or_offline(
+                                attempt_id,
+                                &reason,
+                                auth_expired,
+                                retry_after_ms,
+                                now_ms(),
+                            );
+                        }
+                        ActorEvent::TurnTerminated {
+                            exit_code, summary, ..
+                        } => {
+                            append_attempt_log(
+                                &state,
+                                attempt_id.0,
+                                format!("[exit={exit_code:?}] {summary}"),
+                            )
+                            .await;
+                            final_exit_code = exit_code;
+                            final_summary = summary;
+                            saw_terminated = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if saw_terminated {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        was_cancelled = true;
+                        let _ = handler.cancel_turn();
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
             }
-            while let Some(ev) = handler.poll_domain_event() {
-                if let Some(sref) = handler.session_ref() {
+
+            if !saw_terminated && !was_cancelled {
+                // Timed out waiting for turn termination: cancel physical process and do NOT commit!
+                let _ = handler.cancel_turn();
+            }
+
+            // Wait up to 2s for physical OS process stop confirmation (F-07)
+            for _ in 0..40 {
+                if handler.is_process_stopped() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            confirmed_stopped = handler.is_process_stopped();
+
+            if let Some(sref) = handler.session_ref() {
+                let sid = sref.session_id.clone();
+                {
                     let mut k = state.kernel.lock().await;
                     if let Some(a) = k.attempts.get_mut(&attempt_id) {
                         a.session_ref = Some(sref);
                     }
                 }
-                match ev.payload {
-                    ActorEvent::PlanProposed { ref summary, .. } => {
-                        append_attempt_log(&state, attempt_id.0, format!("[plan] {summary}")).await;
+                {
+                    let mut meta = state.attempt_meta.write().await;
+                    if let Some(m) = meta.get_mut(&attempt_id.0) {
+                        m.session_id = Some(sid);
                     }
-                    ActorEvent::ProgressUpdated { ref summary, .. } => {
-                        append_attempt_log(&state, attempt_id.0, summary.clone()).await;
-                    }
-                    ActorEvent::RateLimitedOrOffline {
-                        reason,
-                        retry_after_ms,
-                        auth_expired,
-                    } => {
-                        append_attempt_log(
-                            &state,
-                            attempt_id.0,
-                            format!("[rate-limit/auth={auth_expired}] {reason}"),
-                        )
-                        .await;
-                        saw_rate_limit_or_auth = true;
-                        let mut k = state.kernel.lock().await;
-                        let _ = k.handle_rate_limit_or_offline(
-                            attempt_id,
-                            &reason,
-                            auth_expired,
-                            retry_after_ms,
-                            now_ms(),
-                        );
-                    }
-                    ActorEvent::TurnTerminated {
-                        exit_code, summary, ..
-                    } => {
-                        append_attempt_log(
-                            &state,
-                            attempt_id.0,
-                            format!("[exit={exit_code:?}] {summary}"),
-                        )
-                        .await;
-                        final_exit_code = exit_code;
-                        final_summary = summary;
-                        saw_terminated = true;
-                        break;
-                    }
-                    _ => {}
                 }
             }
-            if saw_terminated {
-                break;
+
+            let pass_elapsed_ms = pass_started.elapsed().as_millis() as u64;
+            // F-13: Only trigger Level 2 cold-start fallback when ZERO tool/cmd/file/assistant
+            // events occurred AND exit summary indicates a pre-execution session/resume error.
+            let should_level2_fallback = attempt_pass == 0
+                && current_resume.is_some()
+                && !was_cancelled
+                && !saw_rate_limit_or_auth
+                && saw_terminated
+                && final_exit_code != Some(0)
+                && !saw_side_effect_or_output
+                && is_pre_execution_resume_error(&final_summary)
+                && pass_elapsed_ms < 15_000
+                && confirmed_stopped;
+
+            if should_level2_fallback {
+                append_attempt_log(
+                    &state,
+                    attempt_id.0,
+                    "[status] Native session resume failed pre-execution; retrying cold-start with context...".to_string(),
+                )
+                .await;
+                let diff_ctx = launch
+                    .last_diff_summary
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("(no prior diff summary)");
+                current_resume = None;
+                current_prompt = format!(
+                    "You are continuing an existing coding task in this workspace.\n\
+                     Original task title: {}\n\
+                     Original prompt: {}\n\
+                     Current diff summary:\n{}\n\n\
+                     Follow-up instruction from user:\n{}",
+                    launch.title, launch.original_prompt, diff_ctx, launch.prompt
+                );
+                continue;
             }
-            tokio::select! {
-                _ = &mut cancel_rx => {
-                    was_cancelled = true;
-                    let _ = handler.cancel_turn();
-                    break;
-                }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
+            break;
         }
 
-        if !saw_terminated && !was_cancelled {
-            // Timed out waiting for turn termination: cancel physical process and do NOT commit!
-            let _ = handler.cancel_turn();
-        }
-
-        // Wait up to 2s for physical OS process stop confirmation (F-07)
-        for _ in 0..40 {
-            if handler.is_process_stopped() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let confirmed_stopped = handler.is_process_stopped();
-        let stop_state = if confirmed_stopped {
-            DriverStopState::ConfirmedStopped
-        } else {
-            DriverStopState::Unknown
-        };
-        let _ = stop_tx.send(stop_state);
-
+        state.active_turn_started_at.write().await.remove(&attempt_id.0);
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
-        {
+        let total_elapsed_ms = {
             let mut k = state.kernel.lock().await;
-            if let Some(sref) = handler.session_ref() {
-                if let Some(a) = k.attempts.get_mut(&attempt_id) {
-                    a.session_ref = Some(sref);
-                }
-            }
             if let Some(a) = k.attempts.get_mut(&attempt_id) {
                 a.active_wall_ms = a.active_wall_ms.saturating_add(elapsed_ms);
+                a.active_wall_ms
+            } else {
+                elapsed_ms
+            }
+        };
+        {
+            let mut meta = state.attempt_meta.write().await;
+            if let Some(m) = meta.get_mut(&attempt_id.0) {
+                m.elapsed_ms = total_elapsed_ms;
             }
         }
 
-        if was_cancelled {
-            append_attempt_log(&state, attempt_id.0, "Driver cancelled by human".to_string()).await;
-            return;
-        }
-        if !saw_terminated {
-            let msg = format!("Driver '{driver_kind}' timed out before completing turn");
-            append_attempt_log(&state, attempt_id.0, msg.clone()).await;
-            let mut k = state.kernel.lock().await;
-            let _ = k.escalate_attempt_to_human(
-                attempt_id,
-                WaitReason::BudgetExhausted,
-                "driver-timeout",
-                msg,
-                now_ms(),
-            );
-            return;
-        }
-        if final_exit_code != Some(0) {
-            let msg = format!(
-                "Driver '{driver_kind}' exited with code {final_exit_code:?}: {final_summary}"
-            );
-            append_attempt_log(&state, attempt_id.0, msg.clone()).await;
-            if !saw_rate_limit_or_auth {
+        // F-03(B): Keep `attempt_ops == Running` until ALL post-turn git snapshots and
+        // WAL commits (`record_candidate_diff_and_attention` / `escalate_attempt_to_human`) finish!
+        if !start_failed {
+            if was_cancelled {
+                append_attempt_log(
+                    &state,
+                    attempt_id.0,
+                    "[status] Driver cancelled by human".to_string(),
+                )
+                .await;
+            } else if !saw_terminated {
+                let msg = format!(
+                    "[error] Driver '{}' timed out before completing turn",
+                    launch.driver_kind
+                );
+                append_attempt_log(&state, attempt_id.0, msg.clone()).await;
                 let mut k = state.kernel.lock().await;
                 let _ = k.escalate_attempt_to_human(
                     attempt_id,
+                    WaitReason::BudgetExhausted,
+                    "driver-timeout",
+                    msg,
+                    now_ms(),
+                );
+            } else if final_exit_code != Some(0) {
+                let msg = format!(
+                    "[error] Driver '{}' exited with code {final_exit_code:?}: {final_summary}",
+                    launch.driver_kind
+                );
+                append_attempt_log(&state, attempt_id.0, msg.clone()).await;
+                if !saw_rate_limit_or_auth {
+                    let mut k = state.kernel.lock().await;
+                    let _ = k.escalate_attempt_to_human(
+                        attempt_id,
+                        WaitReason::FlakyOrInfra,
+                        "driver-nonzero-exit",
+                        msg,
+                        now_ms(),
+                    );
+                }
+            } else if !confirmed_stopped {
+                let msg =
+                    "[error] Physical driver process stop could not be confirmed; workspace quarantined"
+                        .to_string();
+                append_attempt_log(&state, attempt_id.0, msg.clone()).await;
+                let mut k = state.kernel.lock().await;
+                let _ = k.escalate_attempt_to_human(
+                    attempt_id,
+                    WaitReason::RecoveryUnknown,
+                    "driver-unconfirmed-stop",
+                    msg,
+                    now_ms(),
+                );
+            } else {
+                let commit_and_record = {
+                    let mut k = state.kernel.lock().await;
+                    match k.commit_working_tree_if_dirty(
+                        &launch.ws_path,
+                        &format!("tomo({}): {}", launch.driver_kind, launch.title),
+                    ) {
+                        Ok(committed) => {
+                            // F-10: Never swallow record_candidate_diff_and_attention errors!
+                            match k.record_candidate_diff_and_attention(
+                                attempt_id,
+                                &final_summary,
+                                launch.sandbox_tier,
+                                now_ms(),
+                            ) {
+                                Ok(_) => Ok(committed),
+                                Err(err) => {
+                                    let msg = format!(
+                                        "Failed to record candidate diff/attention: {err}"
+                                    );
+                                    let _ = k.escalate_attempt_to_human(
+                                        attempt_id,
+                                        WaitReason::FlakyOrInfra,
+                                        "driver-record-diff-failed",
+                                        msg.clone(),
+                                        now_ms(),
+                                    );
+                                    Err(msg)
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format!("Workspace snapshot commit blocked: {err}");
+                            let _ = k.escalate_attempt_to_human(
+                                attempt_id,
+                                WaitReason::FlakyOrInfra,
+                                "driver-commit-blocked",
+                                msg.clone(),
+                                now_ms(),
+                            );
+                            Err(msg)
+                        }
+                    }
+                };
+                match commit_and_record {
+                    Ok(committed) => {
+                        let snap_note = if committed {
+                            "snapshot committed"
+                        } else {
+                            "working tree clean"
+                        };
+                        append_attempt_log(
+                            &state,
+                            attempt_id.0,
+                            format!(
+                                "[status] Driver '{}' completed turn #{turn_num} in {elapsed_ms}ms; {snap_note}",
+                                launch.driver_kind
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(msg) => {
+                        append_attempt_log(&state, attempt_id.0, format!("[error] {msg}")).await;
+                    }
+                }
+            }
+        }
+
+        // F-03(B) & F-04(2): Release op state ONLY at the very end after WAL commits complete!
+        if confirmed_stopped {
+            op_guard.finish_confirmed_stopped();
+        } else {
+            op_guard.finish_quarantined();
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn launch_work_item_attempts(
+    state: &AppState,
+    wid: WorkItemId,
+    title: &str,
+    prompt: &str,
+    drivers: &[String],
+    trust: TrustLevel,
+    admitted_tier: SandboxTier,
+    admitted_iso: &ade_proto::IsolationCapabilities,
+    verify_program: Option<String>,
+    verify_args: Vec<String>,
+    ts: u64,
+) -> Result<Vec<u64>, (StatusCode, String)> {
+    // F-15: Admit one concrete sandbox provider per attempt BEFORE mutating kernel state.
+    let mut sandboxes: Vec<Box<dyn SandboxProvider>> = Vec::with_capacity(drivers.len());
+    for _ in drivers {
+        sandboxes.push(select_admitted_sandbox(admitted_tier, trust)?);
+    }
+
+    let (state_dir, auth_repo, launched) = {
+        let mut k = state.kernel.lock().await;
+        let state_dir = k.state_dir().to_path_buf();
+        let auth_repo = k.authoritative_repo.clone();
+        let mut launched = Vec::with_capacity(drivers.len());
+        for (drv, sb) in drivers.iter().zip(sandboxes) {
+            let aid = k
+                .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, ts)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            let (ws_id, ws_path) = k
+                .start_attempt(aid, ts)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            // F-03(C): Reserve `Starting` atomically BEFORE releasing the `kernel` lock so
+            // concurrent Review/Abort/Verify cannot slip in between `start_attempt` and spawn!
+            {
+                let mut ops = state.attempt_ops.lock().unwrap();
+                if ops.get(&aid).copied() != Some(AttemptOpState::UnknownQuarantined) {
+                    ops.insert(aid, AttemptOpState::Starting);
+                }
+            }
+            launched.push((aid, ws_id, ws_path, drv.clone(), sb));
+        }
+        (state_dir, auth_repo, launched)
+    };
+
+    let mut attempt_ids = Vec::with_capacity(launched.len());
+    for (aid, ws_id, ws_path, drv, sb) in launched {
+        attempt_ids.push(aid.0);
+        {
+            let mut meta = state.attempt_meta.write().await;
+            meta.insert(
+                aid.0,
+                AttemptRuntimeMeta {
+                    attempt_id: aid.0,
+                    work_item_id: wid.0,
+                    title: title.to_string(),
+                    prompt: prompt.to_string(),
+                    driver: drv.clone(),
+                    sandbox_tier: sandbox_tier_label(admitted_tier).to_string(),
+                    workspace_id: Some(ws_id.0),
+                    workspace_path: Some(ws_path.to_string_lossy().to_string()),
+                    session_id: None,
+                    turns_used: 0,
+                    started_at_ms: ts,
+                    elapsed_ms: 0,
+                    verify_program: verify_program.clone(),
+                    verify_args: verify_args.clone(),
+                },
+            );
+        }
+        spawn_attempt_driver_task(
+            state.clone(),
+            DriverTurnLaunch {
+                attempt_id: aid,
+                turn_num: 1,
+                ws_path,
+                state_dir: state_dir.clone(),
+                auth_repo: auth_repo.clone(),
+                title: title.to_string(),
+                original_prompt: prompt.to_string(),
+                prompt: prompt.to_string(),
+                last_diff_summary: None,
+                driver_kind: drv,
+                resume: None,
+                sandbox_tier: admitted_tier,
+                sandbox_iso: admitted_iso.clone(),
+                sandbox: Some(sb),
+            },
+        )
+        .await;
+    }
+    Ok(attempt_ids)
+}
+
+async fn dispatch_unblocked_dag_launches(state: &AppState) {
+    // F-12: Always lock `pending_dag_launches` BEFORE `kernel` (matching `create_task`)
+    // so there is zero lost-wakeup window and zero lock-order inversion.
+    let ready: Vec<PendingDagLaunch> = {
+        let mut pending = state.pending_dag_launches.lock().await;
+        if pending.is_empty() {
+            return;
+        }
+        let k = state.kernel.lock().await;
+        let mut ready = Vec::new();
+        let mut still_waiting = Vec::new();
+        for item in pending.drain(..) {
+            let is_runnable = k
+                .work_items
+                .get(&item.work_item_id)
+                .map(|w| w.state == WorkState::Runnable)
+                .unwrap_or(false);
+            if is_runnable {
+                ready.push(item);
+            } else {
+                still_waiting.push(item);
+            }
+        }
+        *pending = still_waiting;
+        ready
+    };
+
+    for launch in ready {
+        let ts = now_ms();
+        match launch_work_item_attempts(
+            state,
+            launch.work_item_id,
+            &launch.title,
+            &launch.prompt,
+            &launch.drivers,
+            launch.trust,
+            launch.sandbox_tier,
+            &launch.sandbox_iso,
+            launch.verify_program,
+            launch.verify_args,
+            ts,
+        )
+        .await
+        {
+            Ok(ids) => {
+                println!(
+                    "[TOMO] DAG unblocked WorkItem #{} ({:?}) -> attempts {:?}",
+                    launch.work_item_id.0, launch.title, ids
+                );
+            }
+            Err((_, err)) => {
+                let msg = format!(
+                    "Failed to auto-dispatch unblocked WorkItem #{} ({:?}): {err}",
+                    launch.work_item_id.0, launch.title
+                );
+                eprintln!("[TOMO] {msg}");
+                // F-12: Surface auto-dispatch failure as blocking AttentionRequired in Inbox!
+                let mut k = state.kernel.lock().await;
+                let _ = k.raise_work_item_attention(
+                    launch.work_item_id,
                     WaitReason::FlakyOrInfra,
-                    "driver-nonzero-exit",
+                    format!("dag-dispatch-failed:{}", launch.work_item_id.0),
                     msg,
                     now_ms(),
                 );
             }
-            return;
         }
-        if !confirmed_stopped {
-            let msg =
-                "Physical driver process stop could not be confirmed; workspace held".to_string();
-            append_attempt_log(&state, attempt_id.0, msg.clone()).await;
-            let mut k = state.kernel.lock().await;
-            let _ = k.escalate_attempt_to_human(
-                attempt_id,
-                WaitReason::RecoveryUnknown,
-                "driver-unconfirmed-stop",
-                msg,
-                now_ms(),
-            );
-            return;
-        }
-
-        let commit_res = {
-            let mut k = state.kernel.lock().await;
-            let res =
-                k.commit_working_tree_if_dirty(&ws_path, &format!("tomo({driver_kind}): {title}"));
-            match &res {
-                Ok(_) => {
-                    let _ = k.record_candidate_diff_and_attention(
-                        attempt_id,
-                        &final_summary,
-                        sandbox_tier,
-                        now_ms(),
-                    );
-                }
-                Err(err) => {
-                    let _ = k.escalate_attempt_to_human(
-                        attempt_id,
-                        WaitReason::FlakyOrInfra,
-                        "driver-commit-blocked",
-                        format!("Workspace snapshot commit blocked: {err}"),
-                        now_ms(),
-                    );
-                }
-            }
-            res
-        };
-        match commit_res {
-            Ok(committed) => {
-                let snap_note = if committed {
-                    "snapshot committed"
-                } else {
-                    "working tree clean"
-                };
-                append_attempt_log(
-                    &state,
-                    attempt_id.0,
-                    format!("Driver '{driver_kind}' completed in {elapsed_ms}ms; {snap_note}"),
-                )
-                .await;
-            }
-            Err(err) => {
-                append_attempt_log(
-                    &state,
-                    attempt_id.0,
-                    format!("Workspace snapshot commit blocked: {err}"),
-                )
-                .await;
-            }
-        }
-    });
+    }
 }
 
 async fn create_task(
@@ -997,47 +1960,66 @@ async fn create_task(
     if title.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "title must not be empty".to_string()));
     }
-    if !matches!(req.driver.as_str(), "claude" | "codex" | "mock") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "invalid driver '{}' (expected claude, codex, or mock)",
-                req.driver
-            ),
-        ));
-    }
-    if !(1..=3).contains(&req.best_of_n) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "best_of_n must be between 1 and 3".to_string(),
-        ));
-    }
+
+    let driver_list: Vec<String> = match req.drivers {
+        Some(list) => {
+            if !(1..=3).contains(&list.len()) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "drivers list must contain between 1 and 3 entries".to_string(),
+                ));
+            }
+            for drv in &list {
+                validate_driver_name(drv)?;
+            }
+            list
+        }
+        None => {
+            validate_driver_name(&req.driver)?;
+            if !(1..=3).contains(&req.best_of_n) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "best_of_n must be between 1 and 3".to_string(),
+                ));
+            }
+            vec![req.driver.clone(); req.best_of_n]
+        }
+    };
+
     let requested_tier = parse_sandbox_tier(&req.sandbox_tier)?;
     let trust = req.trust.unwrap_or(TrustLevel::HumanAuthored);
     // F-04: Strictly admit sandbox capabilities (no silent Tier 0 downgrade!).
     let admitted_sandbox = select_admitted_sandbox(requested_tier, trust)?;
     let admitted_tier = admitted_sandbox.tier();
     let admitted_iso = admitted_sandbox.capabilities();
+    drop(admitted_sandbox);
 
     // F-01: Validate and freeze structured verification recipe if provided at task creation.
-    let frozen_recipe = match &req.verify_recipe {
-        Some(spec) => Some(build_validated_recipe(spec)?),
-        None => None,
+    let (frozen_recipe, verify_program, verify_args) = match &req.verify_recipe {
+        Some(spec) => {
+            let recipe = build_validated_recipe(spec)?;
+            let prog = Some(recipe.program.clone());
+            let args = recipe.args.clone();
+            (Some(recipe), prog, args)
+        }
+        None => (None, None, Vec::new()),
     };
 
+    let deps: Vec<WorkItemId> = req.depends_on.into_iter().map(WorkItemId).collect();
     let ts = now_ms();
-    let (wid, target_ref, state_dir, auth_repo, launched) = {
+    // F-12: Lock `pending_dag_launches` BEFORE `kernel` so creating a Blocked WorkItem and
+    // enqueuing its PendingDagLaunch are atomic with respect to `dispatch_unblocked_dag_launches`!
+    let (wid, target_ref, was_blocked) = {
+        let mut pending = state.pending_dag_launches.lock().await;
         let mut k = state.kernel.lock().await;
         let target_ref = k.default_target_ref().clone();
-        let state_dir = k.state_dir().to_path_buf();
-        let auth_repo = k.authoritative_repo.clone();
         let wid = k
             .create_work_item(
                 title.clone(),
                 target_ref.clone(),
                 trust,
-                Vec::new(),
-                (req.best_of_n as u32).max(3),
+                deps,
+                (driver_list.len() as u32).max(3),
                 ts,
             )
             .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1045,50 +2027,657 @@ async fn create_task(
             k.set_work_item_recipe(wid, recipe)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         }
-
-        let mut launched = Vec::with_capacity(req.best_of_n);
-        for _ in 0..req.best_of_n {
-            let aid = k
-                .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, ts)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            let (ws_id, ws_path) = k
-                .start_attempt(aid, ts)
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-            launched.push((aid, ws_id, ws_path));
+        let w_state = k
+            .work_items
+            .get(&wid)
+            .map(|w| w.state)
+            .unwrap_or(WorkState::Runnable);
+        if w_state == WorkState::Blocked {
+            pending.push(PendingDagLaunch {
+                work_item_id: wid,
+                title: title.clone(),
+                prompt: req.prompt.clone(),
+                drivers: driver_list.clone(),
+                trust,
+                sandbox_tier: admitted_tier,
+                sandbox_iso: admitted_iso.clone(),
+                verify_program: verify_program.clone(),
+                verify_args: verify_args.clone(),
+            });
+            (wid, target_ref, true)
+        } else {
+            (wid, target_ref, false)
         }
-        (wid, target_ref, state_dir, auth_repo, launched)
     };
 
-    let mut attempt_ids = Vec::with_capacity(launched.len());
-    for (aid, _ws_id, ws_path) in launched {
-        attempt_ids.push(aid.0);
-        spawn_attempt_driver_task(
-            state.clone(),
-            aid,
-            ws_path,
-            state_dir.clone(),
-            auth_repo.clone(),
-            title.clone(),
-            req.prompt.clone(),
-            req.driver.clone(),
-            admitted_tier,
-            admitted_iso.clone(),
-        )
-        .await;
+    if was_blocked {
+        println!(
+            "[TOMO] Task #{} queued as DAG-blocked: {:?} | drivers={:?} | sandbox={:?}",
+            wid.0, title, driver_list, admitted_tier
+        );
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "status": "blocked",
+            "work_item_id": wid.0,
+            "attempt_ids": Vec::<u64>::new(),
+            "target_ref": target_ref.0,
+            "sandbox_tier": admitted_tier,
+        })));
     }
 
+    let attempt_ids = launch_work_item_attempts(
+        &state,
+        wid,
+        &title,
+        &req.prompt,
+        &driver_list,
+        trust,
+        admitted_tier,
+        &admitted_iso,
+        verify_program,
+        verify_args,
+        ts,
+    )
+    .await?;
+
     println!(
-        "[TOMO] Task #{} created: {:?} | driver={} | sandbox={:?} | attempts={:?}",
-        wid.0, title, req.driver, admitted_tier, attempt_ids
+        "[TOMO] Task #{} created: {:?} | drivers={:?} | sandbox={:?} | attempts={:?}",
+        wid.0, title, driver_list, admitted_tier, attempt_ids
     );
 
     Ok(Json(serde_json::json!({
         "ok": true,
+        "status": "running",
         "work_item_id": wid.0,
         "attempt_ids": attempt_ids,
         "target_ref": target_ref.0,
         "sandbox_tier": admitted_tier,
     })))
+}
+
+async fn followup_attempt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(attempt_id): Path<u64>,
+    Json(req): Json<FollowUpRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+
+    let prompt = req.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "prompt must not be empty".to_string()));
+    }
+
+    // F-03(D): Run state transition + driver spawn inside a detached task so HTTP client
+    // disconnect/Future cancellation can never drop `OpReserveGuard` mid-transition!
+    tokio::spawn(async move {
+        let existing_meta = state.attempt_meta.read().await.get(&attempt_id).cloned();
+        let driver_kind = match req.driver {
+            Some(d) => {
+                validate_driver_name(&d)?;
+                d
+            }
+            None => existing_meta
+                .as_ref()
+                .map(|m| m.driver.clone())
+                .unwrap_or_else(|| "mock".to_string()),
+        };
+        validate_driver_name(&driver_kind)?;
+
+        let aid = AttemptId(attempt_id);
+
+        // F-03 & F-04: Atomically reserve Starting; reject Running, Reviewing, Verifying, or Unknown!
+        let mut op_guard = reserve_attempt_op(&state, aid, AttemptOpState::Starting)?;
+
+        let driver_stop_state = {
+            let drivers = state.drivers.lock().await;
+            drivers.get(&aid).map(|h| *h.stop_rx.borrow())
+        };
+        match driver_stop_state {
+            Some(DriverStopState::Running) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "cannot send follow-up while attempt driver is still running".to_string(),
+                ));
+            }
+            Some(DriverStopState::Unknown) => {
+                op_guard.disarm();
+                state
+                    .attempt_ops
+                    .lock()
+                    .unwrap()
+                    .insert(aid, AttemptOpState::UnknownQuarantined);
+                return Err((
+                    StatusCode::CONFLICT,
+                    "cannot send follow-up while prior driver stop state is Unknown (quarantined)"
+                        .to_string(),
+                ));
+            }
+            Some(DriverStopState::ConfirmedStopped) | None => {}
+        }
+        if state.active_reviews.lock().await.contains(&attempt_id) {
+            return Err((
+                StatusCode::CONFLICT,
+                "cannot send follow-up while cross-review is running for this attempt".to_string(),
+            ));
+        }
+
+        // F-15: Read trust & admit strict sandbox BEFORE mutating kernel state in resume_attempt_for_followup!
+        let trust = {
+            let k = state.kernel.lock().await;
+            let a = k
+                .attempts
+                .get(&aid)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, format!("attempt {attempt_id} not found")))?;
+            let w = k
+                .work_items
+                .get(&a.work_item_id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
+            w.trust
+        };
+        let requested_tier = existing_meta
+            .as_ref()
+            .and_then(|m| parse_sandbox_tier(&m.sandbox_tier).ok())
+            .unwrap_or(SandboxTier::NativeLightweight);
+        let admitted_sandbox = select_admitted_sandbox(requested_tier, trust)?;
+        let admitted_tier = admitted_sandbox.tier();
+        let admitted_iso = admitted_sandbox.capabilities();
+
+        let decision = AuthenticatedHumanDecision::from_verified_channel(
+            state.human_principal.clone(),
+            AuthMethod::IpcSessionSecret,
+        )
+        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+
+        let ts = now_ms();
+        let (
+            ws_id,
+            ws_path,
+            session_ref,
+            next_turn_id,
+            wid,
+            work_title,
+            last_diff_summary,
+            state_dir,
+            auth_repo,
+            verify_program,
+            verify_args,
+        ) = {
+            let mut k = state.kernel.lock().await;
+            let (ws_id, ws_path, session_ref, next_turn_id) = k
+                .resume_attempt_for_followup(&decision, aid, &prompt, ts)
+                .map_err(|e| match e {
+                    KernelError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
+                    other => (StatusCode::BAD_REQUEST, other.to_string()),
+                })?;
+            // Kernel state committed to Executing; mark side effects started on guard!
+            op_guard.mark_side_effects_started();
+            let a = k.attempts.get(&aid).unwrap();
+            let w = k.work_items.get(&a.work_item_id).unwrap();
+            let (vp, va) = match &w.verify_recipe {
+                Some(r) => (Some(r.program.clone()), r.args.clone()),
+                None => (None, Vec::new()),
+            };
+            (
+                ws_id,
+                ws_path,
+                session_ref,
+                next_turn_id,
+                w.id,
+                w.title.clone(),
+                a.last_diff_summary.clone(),
+                k.state_dir().to_path_buf(),
+                k.authoritative_repo.clone(),
+                vp,
+                va,
+            )
+        };
+
+        // F-14: Only pass SessionRef when its harness matches the requested driver!
+        let matched_resume = session_ref
+            .clone()
+            .filter(|s| session_matches_driver(s, &driver_kind));
+
+        let original_prompt = existing_meta
+            .as_ref()
+            .map(|m| m.prompt.clone())
+            .unwrap_or_else(|| work_title.clone());
+
+        {
+            let mut meta = state.attempt_meta.write().await;
+            meta.entry(attempt_id)
+                .and_modify(|m| {
+                    m.driver = driver_kind.clone();
+                    m.workspace_id = Some(ws_id.0);
+                    m.workspace_path = Some(ws_path.to_string_lossy().to_string());
+                    if let Some(ref sref) = matched_resume {
+                        m.session_id = Some(sref.session_id.clone());
+                    } else if existing_meta
+                        .as_ref()
+                        .map(|em| em.driver != driver_kind)
+                        .unwrap_or(false)
+                    {
+                        m.session_id = None;
+                    }
+                })
+                .or_insert_with(|| AttemptRuntimeMeta {
+                    attempt_id,
+                    work_item_id: wid.0,
+                    title: work_title.clone(),
+                    prompt: original_prompt.clone(),
+                    driver: driver_kind.clone(),
+                    sandbox_tier: sandbox_tier_label(admitted_tier).to_string(),
+                    workspace_id: Some(ws_id.0),
+                    workspace_path: Some(ws_path.to_string_lossy().to_string()),
+                    session_id: matched_resume.as_ref().map(|s| s.session_id.clone()),
+                    turns_used: next_turn_id.saturating_sub(1),
+                    started_at_ms: ts,
+                    elapsed_ms: 0,
+                    verify_program,
+                    verify_args,
+                });
+        }
+
+        append_attempt_log(&state, attempt_id, format!("[user] {prompt}")).await;
+
+        op_guard.disarm();
+        spawn_attempt_driver_task(
+            state.clone(),
+            DriverTurnLaunch {
+                attempt_id: aid,
+                turn_num: next_turn_id,
+                ws_path,
+                state_dir,
+                auth_repo,
+                title: work_title,
+                original_prompt,
+                prompt,
+                last_diff_summary,
+                driver_kind: driver_kind.clone(),
+                resume: matched_resume,
+                sandbox_tier: admitted_tier,
+                sandbox_iso: admitted_iso,
+                sandbox: Some(admitted_sandbox),
+            },
+        )
+        .await;
+
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "attempt_id": attempt_id,
+            "turn_id": next_turn_id,
+            "driver": driver_kind,
+        })))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("followup task failed: {e}"),
+        )
+    })?
+}
+
+async fn review_attempt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(attempt_id): Path<u64>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+
+    let req: ReviewRequest = if body.is_empty() {
+        ReviewRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
+    };
+
+    // F-03(D): Run reservation + reviewer spawn in a detached task immune to HTTP cancellation.
+    tokio::spawn(async move {
+        let existing_meta = state.attempt_meta.read().await.get(&attempt_id).cloned();
+        let reviewer_driver = match req.reviewer_driver {
+            Some(d) => {
+                validate_driver_name(&d)?;
+                d
+            }
+            None => match existing_meta.as_ref().map(|m| m.driver.as_str()) {
+                Some("claude") => "codex".to_string(),
+                _ => "claude".to_string(),
+            },
+        };
+
+        let aid = AttemptId(attempt_id);
+
+        // F-03 & F-04: Atomically reserve Reviewing; reject any active op or Unknown driver stop!
+        let mut op_guard = reserve_attempt_op(&state, aid, AttemptOpState::Reviewing)?;
+
+        let driver_stop_state = {
+            let drivers = state.drivers.lock().await;
+            drivers.get(&aid).map(|h| *h.stop_rx.borrow())
+        };
+        match driver_stop_state {
+            Some(DriverStopState::Running) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "cannot start review while attempt driver is still running".to_string(),
+                ));
+            }
+            Some(DriverStopState::Unknown) => {
+                op_guard.disarm();
+                state
+                    .attempt_ops
+                    .lock()
+                    .unwrap()
+                    .insert(aid, AttemptOpState::UnknownQuarantined);
+                return Err((
+                    StatusCode::CONFLICT,
+                    "cannot start review while prior driver stop state is Unknown (quarantined)"
+                        .to_string(),
+                ));
+            }
+            Some(DriverStopState::ConfirmedStopped) | None => {}
+        }
+
+        let (ws_path, expected_dev_ino, state_dir, auth_repo, trust, work_title, last_diff_summary) = {
+            let k = state.kernel.lock().await;
+            let a = k
+                .attempts
+                .get(&aid)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, format!("attempt {attempt_id} not found")))?;
+            let ws_id = a.workspace_id.ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("attempt {attempt_id} has no workspace"),
+                )
+            })?;
+            // F-02: Verify physical directory identity & extract expected (dev, ino) before starting review.
+            let ws_path = k
+                .workspaces
+                .verify_workspace_identity(ws_id)
+                .map_err(|e| match e {
+                    ade_workspace::WorkspaceError::NotFound(_) => {
+                        (StatusCode::NOT_FOUND, e.to_string())
+                    }
+                    other => (StatusCode::CONFLICT, other.to_string()),
+                })?;
+            let expected_dev_ino = k
+                .workspaces
+                .expected_physical_dev_ino(ws_id)
+                .map_err(|e| match e {
+                    ade_workspace::WorkspaceError::NotFound(_) => {
+                        (StatusCode::NOT_FOUND, e.to_string())
+                    }
+                    other => (StatusCode::CONFLICT, other.to_string()),
+                })?;
+            let w = k
+                .work_items
+                .get(&a.work_item_id)
+                .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
+            (
+                ws_path,
+                expected_dev_ino,
+                k.state_dir().to_path_buf(),
+                k.authoritative_repo.clone(),
+                w.trust,
+                w.title.clone(),
+                a.last_diff_summary.clone(),
+            )
+        };
+
+        let requested_tier = existing_meta
+            .as_ref()
+            .and_then(|m| parse_sandbox_tier(&m.sandbox_tier).ok())
+            .unwrap_or(SandboxTier::NativeLightweight);
+        let admitted_sandbox = select_admitted_sandbox(requested_tier, trust)?;
+        let admitted_tier = admitted_sandbox.tier();
+        let admitted_iso = admitted_sandbox.capabilities();
+
+        {
+            let mut reviews = state.active_reviews.lock().await;
+            if !reviews.insert(attempt_id) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "a review is already running for this attempt".to_string(),
+                ));
+            }
+        }
+
+        // F-04(3): Register an independent reviewer supervisor handle BEFORE spawning!
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let (stop_tx, stop_rx) = watch::channel(DriverStopState::Running);
+        state.review_drivers.lock().await.insert(
+            aid,
+            DriverSupervisorHandle {
+                cancel_tx: Some(cancel_tx),
+                stop_rx,
+            },
+        );
+
+        op_guard.disarm();
+        let state_clone = state.clone();
+        let reviewer_clone = reviewer_driver.clone();
+        tokio::spawn(async move {
+            let mut review_op_guard = LiveProcessOpGuard::new(
+                state_clone.attempt_ops.clone(),
+                aid,
+                AttemptOpState::Reviewing,
+                stop_tx,
+            );
+            append_attempt_log(
+                &state_clone,
+                attempt_id,
+                format!(
+                    "[review] Starting read-only cross-review with '{reviewer_clone}' for '{work_title}'"
+                ),
+            )
+            .await;
+
+            if reviewer_clone == "mock" {
+                let ws_for_diff = ws_path.clone();
+                // F-08 & F-02: Acquire live_diff_sem owned permit & run checked diff inside spawn_blocking.
+                let diff_res = match state_clone.live_diff_sem.clone().acquire_owned().await {
+                    Ok(permit) => tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        collect_live_diff_blocking(attempt_id, ws_for_diff, expected_dev_ino)
+                    })
+                    .await
+                    .map_err(|e| format!("mock review diff task failed: {e}"))
+                    .and_then(|r| r),
+                    Err(_) => Err("live-diff limiter closed".to_string()),
+                };
+                let diff_note = match diff_res {
+                    Ok(ld) if ld.dirty => format!(
+                        "working tree has {} dirty file(s): {}",
+                        ld.files.len(),
+                        ld.files.join(", ")
+                    ),
+                    Ok(_) => match last_diff_summary {
+                        Some(ref d) if !d.trim().is_empty() => {
+                            format!("committed diff snapshot ({} chars) inspected", d.len())
+                        }
+                        _ => "workspace clean; no uncommitted changes".to_string(),
+                    },
+                    Err(e) => format!("read-only inspection note: {e}"),
+                };
+                append_attempt_log(
+                    &state_clone,
+                    attempt_id,
+                    format!("[review] Verdict (mock, read-only): LGTM — {diff_note}"),
+                )
+                .await;
+                state_clone.active_reviews.lock().await.remove(&attempt_id);
+                review_op_guard.finish_confirmed_stopped();
+                return;
+            }
+
+            let review_prompt = format!(
+                "Perform a concise, strictly read-only code review of the changes in this workspace for task '{work_title}'. \
+                 Inspect `git status`, `git log -n 3`, and `git diff HEAD~1..HEAD` (plus `git diff HEAD` if dirty). \
+                 Do NOT edit files, commit, or run destructive commands. Report concrete bugs, edge cases, security issues, and a brief verdict."
+            );
+            let spec = TurnStartSpec {
+                attempt_id: aid,
+                epoch: AttemptEpoch(1),
+                turn_id: TurnId(1),
+                work_dir: ws_path,
+                prompt: review_prompt,
+                role: DriverRole::ReviewerReadOnly,
+                resume: None,
+                sandbox_tier: admitted_tier,
+                kernel_port: Some(state_clone.bound_port),
+                denied_read_paths: vec![state_dir, auth_repo],
+                extra_writable_paths: Vec::new(),
+            };
+
+            let handler_res = match reviewer_clone.as_str() {
+                "claude" => ClaudeCodeDriver::new(admitted_iso)
+                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+                "codex" => CodexDriver::new(admitted_iso)
+                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+                _ => {
+                    append_attempt_log(
+                        &state_clone,
+                        attempt_id,
+                        format!("[review] Unsupported reviewer driver '{reviewer_clone}'"),
+                    )
+                    .await;
+                    state_clone.active_reviews.lock().await.remove(&attempt_id);
+                    review_op_guard.finish_confirmed_stopped();
+                    return;
+                }
+            };
+
+            let mut handler = match handler_res {
+                Ok(h) => h,
+                Err(err) => {
+                    append_attempt_log(
+                        &state_clone,
+                        attempt_id,
+                        format!("[review] Reviewer '{reviewer_clone}' failed to start: {err}"),
+                    )
+                    .await;
+                    state_clone.active_reviews.lock().await.remove(&attempt_id);
+                    review_op_guard.finish_confirmed_stopped();
+                    return;
+                }
+            };
+
+            // F-04(3): Enforce an internal wall-clock deadline (including inside the drain loop)
+            // and honor cancel_rx so a hung/chatty reviewer always terminates cleanly.
+            let deadline = Instant::now() + Duration::from_secs(180);
+            let mut saw_terminated = false;
+            let mut was_cancelled = false;
+            let mut timed_out = false;
+
+            while Instant::now() < deadline {
+                if cancel_rx.try_recv().is_ok() {
+                    was_cancelled = true;
+                    let _ = handler.cancel_turn();
+                    break;
+                }
+                while let Some(ev) = handler.poll_domain_event() {
+                    if Instant::now() >= deadline {
+                        timed_out = true;
+                        break;
+                    }
+                    if cancel_rx.try_recv().is_ok() {
+                        was_cancelled = true;
+                        break;
+                    }
+                    match ev.payload {
+                        ActorEvent::PlanProposed { ref summary, .. }
+                        | ActorEvent::ProgressUpdated { ref summary, .. } => {
+                            append_attempt_log(
+                                &state_clone,
+                                attempt_id,
+                                format!("[review] {summary}"),
+                            )
+                            .await;
+                        }
+                        ActorEvent::RateLimitedOrOffline { reason, .. } => {
+                            append_attempt_log(
+                                &state_clone,
+                                attempt_id,
+                                format!("[review] Rate limited / offline: {reason}"),
+                            )
+                            .await;
+                        }
+                        ActorEvent::TurnTerminated {
+                            exit_code, summary, ..
+                        } => {
+                            append_attempt_log(
+                                &state_clone,
+                                attempt_id,
+                                format!(
+                                    "[review] Review finished (exit={exit_code:?}): {summary}"
+                                ),
+                            )
+                            .await;
+                            saw_terminated = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if saw_terminated || was_cancelled || timed_out {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut cancel_rx => {
+                        was_cancelled = true;
+                        let _ = handler.cancel_turn();
+                        break;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+            if !saw_terminated {
+                let _ = handler.cancel_turn();
+                let msg = if was_cancelled {
+                    format!("[review] Reviewer '{reviewer_clone}' cancelled")
+                } else {
+                    format!("[review] Reviewer '{reviewer_clone}' timed out")
+                };
+                append_attempt_log(&state_clone, attempt_id, msg).await;
+            }
+            for _ in 0..40 {
+                if handler.is_process_stopped() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // F-04(3): Only clear active_reviews & op lock once OS process stop is CONFIRMED!
+            if handler.is_process_stopped() {
+                state_clone.active_reviews.lock().await.remove(&attempt_id);
+                review_op_guard.finish_confirmed_stopped();
+            } else {
+                append_attempt_log(
+                    &state_clone,
+                    attempt_id,
+                    "[review] [error] Reviewer process stop could not be confirmed; attempt quarantined"
+                        .to_string(),
+                )
+                .await;
+                review_op_guard.finish_quarantined();
+            }
+        });
+
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "attempt_id": attempt_id,
+            "reviewer_driver": reviewer_driver,
+        })))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("review task failed: {e}"),
+        )
+    })?
 }
 
 async fn verify_and_merge_attempt(
@@ -1107,143 +2696,194 @@ async fn verify_and_merge_attempt(
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
     };
 
-    let aid = AttemptId(attempt_id);
+    // F-03(D): Run Verify & Merge inside a detached tokio::spawn task so HTTP client disconnect
+    // cannot drop `OpReserveGuard` prematurely while verification subprocesses or CAS run!
+    tokio::spawn(async move {
+        let aid = AttemptId(attempt_id);
 
-    // F-07: Refuse verify-merge if physical writer driver is still active!
-    let driver_stop_state = {
-        let drivers = state.drivers.lock().await;
-        drivers.get(&aid).map(|h| *h.stop_rx.borrow())
-    };
-    if driver_stop_state == Some(DriverStopState::Running) {
-        return Err((
-            StatusCode::CONFLICT,
-            "cannot verify & merge while attempt driver process is still running".to_string(),
-        ));
-    }
-    let confirmed_stopped = match driver_stop_state {
-        Some(DriverStopState::ConfirmedStopped) | None => true,
-        Some(DriverStopState::Running | DriverStopState::Unknown) => false,
-    };
+        // F-03 & F-04: Atomically reserve Verifying; refuse Running, Reviewing, Starting, or Unknown!
+        let mut op_guard = reserve_attempt_op(&state, aid, AttemptOpState::Verifying)?;
 
-    // F-01 & F-04 & F-18: Resolve frozen recipe + strict sandbox + Stage 1 under short lock
-    append_attempt_log(&state, attempt_id, "Starting Verify & Merge...".to_string()).await;
-    let (mut prepared, sandbox, ws_id_opt, work_item_id) = {
-        let mut k = state.kernel.lock().await;
-        let (wid, trust, ws_info, frozen_recipe) = {
-            let a = k
-                .attempts
-                .get(&aid)
-                .ok_or_else(|| (StatusCode::NOT_FOUND, format!("attempt {attempt_id} not found")))?;
-            let w = k
-                .work_items
-                .get(&a.work_item_id)
-                .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
-            let ws_info = a.workspace_id.and_then(|ws| {
-                k.workspaces.path(ws).map(|p| (ws, p.to_path_buf()))
-            });
-            (w.id, w.trust, ws_info, w.verify_recipe.clone())
+        let driver_stop_state = {
+            let drivers = state.drivers.lock().await;
+            drivers.get(&aid).map(|h| *h.stop_rx.borrow())
         };
-
-        // F-01: Frozen recipe bound at WorkItem creation is mandatory; NO ad-hoc override or default `true`!
-        let recipe = match frozen_recipe {
-            Some(r) => r,
-            None => {
+        match driver_stop_state {
+            Some(DriverStopState::Running) => {
                 return Err((
-                    StatusCode::BAD_REQUEST,
-                    "no frozen verification recipe bound at WorkItem creation (zero-verify merge forbidden)"
+                    StatusCode::CONFLICT,
+                    "cannot verify & merge while attempt driver process is still running"
                         .to_string(),
                 ));
             }
-        };
-
-        let requested_tier = match req.sandbox_tier.as_deref() {
-            Some(raw) => parse_sandbox_tier(raw)?,
-            None => SandboxTier::NativeLightweight,
-        };
-        let sandbox = select_admitted_sandbox(requested_tier, trust)?;
-
-        if let Some((_, ref ws_path)) = ws_info {
-            k.commit_working_tree_if_dirty(ws_path, "tomo: snapshot before verify")
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-        }
-
-        match k
-            .prepare_candidate_verification(aid, &recipe, now_ms())
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-        {
-            PrepareVerifyResult::Blocked(out) => {
-                return Ok(Json(serde_json::json!({
-                    "ok": false,
-                    "attempt_id": attempt_id,
-                    "outcome": out,
-                    "backup_ref": null,
-                })));
+            Some(DriverStopState::Unknown) => {
+                op_guard.disarm();
+                state
+                    .attempt_ops
+                    .lock()
+                    .unwrap()
+                    .insert(aid, AttemptOpState::UnknownQuarantined);
+                return Err((
+                    StatusCode::CONFLICT,
+                    "cannot verify & merge while prior driver stop state is Unknown (quarantined)"
+                        .to_string(),
+                ));
             }
-            PrepareVerifyResult::Ready(p) => (*p, sandbox, ws_info.map(|(ws, _)| ws), wid),
+            Some(DriverStopState::ConfirmedStopped) | None => {}
         }
-    };
+        if state.active_reviews.lock().await.contains(&attempt_id) {
+            return Err((
+                StatusCode::CONFLICT,
+                "cannot verify & merge while cross-review is running for this attempt".to_string(),
+            ));
+        }
+        let confirmed_stopped = true;
 
-    // F-18 & F-21: Execute sandboxed verification OUTSIDE global `Mutex<Kernel>`,
-    // moving `prepared` by value so one heavy permit cannot spawn concurrent runs.
-    let outcome = loop {
-        let (prepared_back, vres) =
-            Kernel::execute_prepared_verification(prepared, sandbox.as_ref())
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let step = {
+        // F-01 & F-04 & F-18: Resolve frozen recipe + strict sandbox + Stage 1 under short lock
+        append_attempt_log(&state, attempt_id, "[verify] Starting Verify & Merge...".to_string())
+            .await;
+        let (mut prepared, sandbox, ws_id_opt, work_item_id) = {
             let mut k = state.kernel.lock().await;
-            k.finalize_prepared_verification(prepared_back, vres, sandbox.tier(), now_ms())
+            let (wid, trust, ws_info, frozen_recipe) = {
+                let a = k.attempts.get(&aid).ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        format!("attempt {attempt_id} not found"),
+                    )
+                })?;
+                let w = k
+                    .work_items
+                    .get(&a.work_item_id)
+                    .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
+                let ws_info = a.workspace_id.and_then(|ws| {
+                    k.workspaces.path(ws).map(|p| (ws, p.to_path_buf()))
+                });
+                (w.id, w.trust, ws_info, w.verify_recipe.clone())
+            };
+
+            // F-01: Frozen recipe bound at WorkItem creation is mandatory; NO ad-hoc override or default `true`!
+            let recipe = match frozen_recipe {
+                Some(r) => r,
+                None => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "no frozen verification recipe bound at WorkItem creation (zero-verify merge forbidden)"
+                            .to_string(),
+                    ));
+                }
+            };
+
+            let requested_tier = match req.sandbox_tier.as_deref() {
+                Some(raw) => parse_sandbox_tier(raw)?,
+                None => SandboxTier::NativeLightweight,
+            };
+            let sandbox = select_admitted_sandbox(requested_tier, trust)?;
+
+            if let Some((_, ref ws_path)) = ws_info {
+                k.commit_working_tree_if_dirty(ws_path, "tomo: snapshot before verify")
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            }
+
+            match k
+                .prepare_candidate_verification(aid, &recipe, now_ms())
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-        };
-        match step {
-            FinalizeVerifyStep::Completed(out) => break out,
-            FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,
-        }
-    };
-
-    let mut backup_ref = None;
-    if outcome == VerifyOutcome::Passed {
-        // F-07: Siblings were transitioned to `Cancelling` holding their leases;
-        // await each sibling driver stop FIRST, then release their lease ONLY on ConfirmedStopped!
-        let sibling_ids: Vec<AttemptId> = {
-            let k = state.kernel.lock().await;
-            k.attempts
-                .values()
-                .filter(|a| {
-                    a.work_item_id == work_item_id
-                        && a.id != aid
-                        && a.state == ade_proto::AttemptState::Cancelling
-                })
-                .map(|a| a.id)
-                .collect()
-        };
-        for sib in sibling_ids {
-            let sib_stopped = cancel_and_wait_driver_stop(&state, sib).await;
-            let mut k = state.kernel.lock().await;
-            let _ = k.complete_sibling_cancellation(sib, sib_stopped, now_ms());
-        }
-
-        if let Some(ws_id) = ws_id_opt {
-            let mut k = state.kernel.lock().await;
-            if let Ok(bref) = k.safe_gc_workspace(ws_id, confirmed_stopped, now_ms()) {
-                backup_ref = Some(bref);
+            {
+                PrepareVerifyResult::Blocked(out) => {
+                    op_guard.complete_idle();
+                    return Ok(Json(serde_json::json!({
+                        "ok": false,
+                        "attempt_id": attempt_id,
+                        "outcome": out,
+                        "backup_ref": null,
+                    })));
+                }
+                PrepareVerifyResult::Ready(p) => {
+                    op_guard.mark_side_effects_started();
+                    (*p, sandbox, ws_info.map(|(ws, _)| ws), wid)
+                }
             }
+        };
+
+        // F-18 & F-21: Execute sandboxed verification OUTSIDE global `Mutex<Kernel>`,
+        // moving `prepared` by value so one heavy permit cannot spawn concurrent runs.
+        let outcome = loop {
+            let (prepared_back, vres) =
+                Kernel::execute_prepared_verification(prepared, sandbox.as_ref())
+                    .await
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let step = {
+                let mut k = state.kernel.lock().await;
+                k.finalize_prepared_verification(prepared_back, vres, sandbox.tier(), now_ms())
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+            };
+            match step {
+                FinalizeVerifyStep::Completed(out) => break out,
+                FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,
+            }
+        };
+
+        let mut backup_ref = None;
+        if outcome == VerifyOutcome::Passed {
+            // F-07 & F-04(1): Siblings were transitioned to `Cancelling` holding their leases;
+            // cancel & await BOTH coder AND reviewer stop confirmation BEFORE releasing leases!
+            let sibling_ids: Vec<AttemptId> = {
+                let k = state.kernel.lock().await;
+                k.attempts
+                    .values()
+                    .filter(|a| {
+                        a.work_item_id == work_item_id
+                            && a.id != aid
+                            && a.state == ade_proto::AttemptState::Cancelling
+                    })
+                    .map(|a| a.id)
+                    .collect()
+            };
+            for sib in sibling_ids {
+                let sib_stopped = cancel_and_wait_driver_stop(&state, sib).await;
+                if !sib_stopped {
+                    state
+                        .attempt_ops
+                        .lock()
+                        .unwrap()
+                        .insert(sib, AttemptOpState::UnknownQuarantined);
+                }
+                let mut k = state.kernel.lock().await;
+                let _ = k.complete_sibling_cancellation(sib, sib_stopped, now_ms());
+            }
+
+            if let Some(ws_id) = ws_id_opt {
+                let mut k = state.kernel.lock().await;
+                if let Ok(bref) = k.safe_gc_workspace(ws_id, confirmed_stopped, now_ms()) {
+                    backup_ref = Some(bref);
+                }
+            }
+
+            // Auto-dispatch any DAG-blocked WorkItems that became Runnable after this merge
+            dispatch_unblocked_dag_launches(&state).await;
         }
-    }
 
-    append_attempt_log(
-        &state,
-        attempt_id,
-        format!("Verify & Merge outcome: {outcome:?}"),
-    )
-    .await;
+        append_attempt_log(
+            &state,
+            attempt_id,
+            format!("[verify] Verify & Merge outcome: {outcome:?}"),
+        )
+        .await;
 
-    Ok(Json(serde_json::json!({
-        "ok": outcome == VerifyOutcome::Passed,
-        "attempt_id": attempt_id,
-        "outcome": outcome,
-        "backup_ref": backup_ref,
-    })))
+        op_guard.complete_idle();
+        Ok(Json(serde_json::json!({
+            "ok": outcome == VerifyOutcome::Passed,
+            "attempt_id": attempt_id,
+            "outcome": outcome,
+            "backup_ref": backup_ref,
+        })))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("verify-merge task failed: {e}"),
+        )
+    })?
 }
 
 async fn arbiter_command(
@@ -1260,9 +2900,30 @@ async fn arbiter_command(
     )
     .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
 
-    // F-07: On Abort, signal live driver cancellation & await stop confirmation BEFORE releasing lease!
+    // F-07, F-03 & F-04: On Abort, cancel reserved Starting ops, signal BOTH coder driver
+    // AND reviewer cancellation & await stop confirmation BEFORE releasing lease!
     let abort_confirmed_stopped = if let KernelCommand::Abort { attempt_id, .. } = &cmd {
-        cancel_and_wait_driver_stop(&state, *attempt_id).await
+        let op_before = {
+            let mut ops = state.attempt_ops.lock().unwrap();
+            let cur = ops.get(attempt_id).copied().unwrap_or(AttemptOpState::Idle);
+            if cur == AttemptOpState::Starting {
+                ops.insert(*attempt_id, AttemptOpState::Idle);
+            }
+            cur
+        };
+        if op_before == AttemptOpState::UnknownQuarantined {
+            false
+        } else {
+            let stopped = cancel_and_wait_driver_stop(&state, *attempt_id).await;
+            if !stopped {
+                state
+                    .attempt_ops
+                    .lock()
+                    .unwrap()
+                    .insert(*attempt_id, AttemptOpState::UnknownQuarantined);
+            }
+            stopped
+        }
     } else {
         true
     };
@@ -1414,18 +3075,32 @@ async fn open_editor(
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        // Read-Only Query Channel
+        // Static UI Assets & Read-Only Query Channel
         .route("/", get(serve_index))
+        .route("/assets/app.js", get(serve_app_js))
+        .route("/assets/app.css", get(serve_app_css))
         .route("/api/v1/query/snapshot", get(query_snapshot))
         .route("/api/v1/query/views", get(query_views))
         .route("/api/v1/query/inbox", get(query_inbox))
         .route("/api/v1/query/diffs/{attempt_id}", get(query_diff))
+        .route(
+            "/api/v1/query/attempts/{attempt_id}/live-diff",
+            get(query_live_diff),
+        )
         .route("/ws/readonly", get(ws_readonly))
         // Authenticated Arbiter Channel
         .route("/api/v1/arbiter/tasks", post(create_task))
         .route(
             "/api/v1/arbiter/attempts/{attempt_id}/verify-merge",
             post(verify_and_merge_attempt),
+        )
+        .route(
+            "/api/v1/arbiter/attempts/{attempt_id}/followup",
+            post(followup_attempt),
+        )
+        .route(
+            "/api/v1/arbiter/attempts/{attempt_id}/review",
+            post(review_attempt),
         )
         .route("/api/v1/arbiter/command", post(arbiter_command))
         .route("/api/v1/arbiter/open-editor", post(open_editor))

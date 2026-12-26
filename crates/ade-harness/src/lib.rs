@@ -4,7 +4,8 @@ pub mod sandbox;
 pub mod supervisor;
 
 pub use driver::{
-    build_claude_args, build_codex_args, detect_installed_clis, parse_claude_stream_json_line,
+    build_claude_args, build_claude_args_with_tier, build_codex_args, detect_installed_clis,
+    parse_claude_stream_json_events, parse_claude_stream_json_line,
     parse_claude_stream_json_line_with_session, parse_codex_json_line, ActorHandler,
     ClaudeCodeDriver, CodexDriver, DriverRole, HarnessDriver, MockScriptedDriver, SteerOutcome,
     TurnStartSpec,
@@ -13,8 +14,8 @@ pub use filter::{EnvelopeFilter, EnvelopeRejectReason};
 #[cfg(target_os = "macos")]
 pub use sandbox::MacOsSeatbeltSandbox;
 pub use sandbox::{
-    auto_select_sandbox, CommandSpec, ContainerOrRemoteProvider, HarnessError,
-    LinuxLightweightProvider, LocalTrustedSandbox, PreparedCommand, SandboxProvider,
-    WindowsLightweightProvider,
+    auto_select_sandbox, parse_scutil_proxy_output, select_sandbox_strict, CommandSpec,
+    ContainerOrRemoteProvider, HarnessError, LinuxLightweightProvider, LocalTrustedSandbox,
+    PreparedCommand, SandboxProvider, WindowsLightweightProvider,
 };
 pub use supervisor::{launch_external_editor, ProcessIdentity, SupervisedProcess};

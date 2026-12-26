@@ -1,0 +1,182 @@
+import type {
+  ArbiterCommandBody,
+  CreateTaskBody,
+  CreateTaskResponse,
+  FollowUpResponse,
+  LiveDiffResponse,
+  ReviewResponse,
+  VerifyMergeResponse,
+  ViewsSnapshot,
+} from "./types";
+
+export function readArbiterToken(): string | null {
+  try {
+    const hash = window.location.hash.startsWith("#")
+      ? window.location.hash.slice(1)
+      : window.location.hash;
+    const token = new URLSearchParams(hash).get("token");
+    if (token && token.trim().length > 0) {
+      return token.trim();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export class ApiError extends Error {
+  status: number;
+  body: string;
+
+  constructor(status: number, body: string) {
+    super(body || `HTTP ${status}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function parseError(res: Response): Promise<string> {
+  const text = await res.text().catch(() => "");
+  if (!text) return `Request failed with HTTP ${res.status}`;
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (typeof parsed.error === "string" && parsed.error.trim()) {
+      return parsed.error;
+    }
+    if (typeof parsed.message === "string" && parsed.message.trim()) {
+      return parsed.message;
+    }
+  } catch {
+    // Plain text error body.
+  }
+  return text;
+}
+
+async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(url, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await parseError(res));
+  }
+  return (await res.json()) as T;
+}
+
+async function postJson<T>(
+  url: string,
+  token: string | null,
+  body: unknown,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json",
+  };
+  if (token) {
+    headers["X-ADE-Arbiter-Token"] = token;
+  }
+  const res = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await parseError(res));
+  }
+  const text = await res.text();
+  if (!text) {
+    return {} as T;
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return { ok: true } as T;
+  }
+}
+
+export function fetchViews(signal?: AbortSignal): Promise<ViewsSnapshot> {
+  return getJson<ViewsSnapshot>("/api/v1/query/views", signal);
+}
+
+export function fetchLiveDiff(
+  attemptId: number,
+  signal?: AbortSignal,
+): Promise<LiveDiffResponse> {
+  return getJson<LiveDiffResponse>(
+    `/api/v1/query/attempts/${attemptId}/live-diff`,
+    signal,
+  );
+}
+
+export function createTask(
+  token: string | null,
+  body: CreateTaskBody,
+): Promise<CreateTaskResponse> {
+  return postJson<CreateTaskResponse>("/api/v1/arbiter/tasks", token, body);
+}
+
+export function sendFollowUp(
+  token: string | null,
+  attemptId: number,
+  body: { prompt: string; driver?: string },
+): Promise<FollowUpResponse> {
+  return postJson<FollowUpResponse>(
+    `/api/v1/arbiter/attempts/${attemptId}/followup`,
+    token,
+    body,
+  );
+}
+
+export function requestReview(
+  token: string | null,
+  attemptId: number,
+  reviewerDriver?: string,
+): Promise<ReviewResponse> {
+  return postJson<ReviewResponse>(
+    `/api/v1/arbiter/attempts/${attemptId}/review`,
+    token,
+    reviewerDriver ? { reviewer_driver: reviewerDriver } : {},
+  );
+}
+
+export function verifyAndMerge(
+  token: string | null,
+  attemptId: number,
+): Promise<VerifyMergeResponse> {
+  return postJson<VerifyMergeResponse>(
+    `/api/v1/arbiter/attempts/${attemptId}/verify-merge`,
+    token,
+    {},
+  );
+}
+
+export function sendCommand(
+  token: string | null,
+  body: ArbiterCommandBody,
+): Promise<Record<string, unknown>> {
+  return postJson<Record<string, unknown>>(
+    "/api/v1/arbiter/command",
+    token,
+    body,
+  );
+}
+
+export function openEditor(
+  token: string | null,
+  workspaceId: number,
+  mode: "read_only" | "take_over",
+): Promise<Record<string, unknown>> {
+  return postJson<Record<string, unknown>>(
+    "/api/v1/arbiter/open-editor",
+    token,
+    { workspace_id: workspaceId, mode },
+  );
+}
+
+export function wsReadonlyUrl(): string {
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/ws/readonly`;
+}

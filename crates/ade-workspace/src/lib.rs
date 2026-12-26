@@ -2,16 +2,25 @@ pub mod git_safe;
 pub mod integration;
 pub mod layout;
 pub mod lease;
+pub mod live_diff;
 pub mod provisioner;
 
 pub use git_safe::{
     changed_paths_between, compute_working_tree_oid, diff_between_trees, git_stdout,
-    materialize_frozen_tree, reject_if_submodules_present, run_safe_git, WorkspaceError,
+    materialize_frozen_tree, reject_if_submodules_present, run_safe_git,
+    verify_no_untrusted_local_git_config, WorkspaceError,
 };
-pub use integration::{FetchedCandidate, PrivateIntegrationRepo};
+pub use integration::{
+    sync_checked_out_branch_after_cas, FetchedCandidate, PrivateIntegrationRepo,
+};
 pub use layout::{detect_default_target_ref, WorkspaceLayout};
 pub use lease::{
     ExclusiveWorktreeLease, ForeignWriteReport, HumanEditRecord, PhysicalIdentity, WorkspaceManager,
+};
+pub use live_diff::{
+    collect_safe_live_diff, collect_safe_live_diff_checked, SafeLiveDiff,
+    DEFAULT_LIVE_DIFF_MAX_BYTES, DEFAULT_LIVE_DIFF_MAX_FILES, DEFAULT_LIVE_DIFF_TIMEOUT,
+    MAX_UNTRACKED_FILE_BYTES,
 };
 pub use provisioner::{
     CloneStrategy, DefaultLocalProvisioner, IsolatedPortComposeProvisioner, ProvisionReceipt,

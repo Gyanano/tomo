@@ -1559,12 +1559,8 @@ impl Kernel {
         let protected_hits =
             ade_policy::find_protected_paths(&fetched.changed_paths, &self.extra_recipe_paths);
         let safe_diff = sanitize_diff_for_event(&fetched.diff_text);
-        if let Some(a) = self.attempts.get_mut(&attempt_id) {
-            a.candidate_oid = Some(fetched.head_oid.clone());
-            a.candidate_tree_oid = Some(fetched.tree_oid.clone());
-            a.last_diff_summary = Some(safe_diff.clone());
-        }
 
+        // F-10: Persist DiffUpdated to WAL BEFORE mutating visible in-memory Attempt fields.
         let e_diff = self.build_envelope(
             Principal::Kernel,
             Some(target_ref.clone()),
@@ -1578,10 +1574,16 @@ impl Kernel {
                 candidate_oid: fetched.head_oid.clone(),
                 changed_paths: fetched.changed_paths.clone(),
                 protected_paths: protected_hits.clone(),
-                diff_summary: safe_diff,
+                diff_summary: safe_diff.clone(),
             },
         );
         self.emit(e_diff)?;
+
+        if let Some(a) = self.attempts.get_mut(&attempt_id) {
+            a.candidate_oid = Some(fetched.head_oid.clone());
+            a.candidate_tree_oid = Some(fetched.tree_oid.clone());
+            a.last_diff_summary = Some(safe_diff);
+        }
 
         if !protected_hits.is_empty() && state == AttemptState::Executing {
             let req_id = self.next_request_id();
@@ -1605,13 +1607,35 @@ impl Kernel {
             };
             let _ = self.request_action(attempt_id, manifest, sandbox_tier, now_ms)?;
         } else {
+            let rev_to = rev_from + 1;
+            let e_st = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_from,
+                rev_to,
+                now_ms,
+                KernelDomainEvent::AttemptStateChanged {
+                    from: AttemptState::Executing,
+                    to: AttemptState::WaitingHuman,
+                    epoch,
+                    reason: Some(WaitReason::Approval),
+                },
+            );
+            // F-10: Persist state transition to WAL before updating in-memory AttemptState.
+            self.emit(e_st)?;
+            if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                a.state = AttemptState::WaitingHuman;
+                a.state_revision = rev_to;
+            }
             let e_att = self.build_envelope(
                 Principal::Kernel,
                 Some(target_ref),
                 Some(wid),
                 Some(attempt_id),
-                rev_from,
-                rev_from,
+                rev_to,
+                rev_to,
                 now_ms,
                 KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
@@ -1634,6 +1658,47 @@ impl Kernel {
         }
 
         Ok(fetched.changed_paths)
+    }
+
+    /// Surfaces a blocking work-item-level attention item in the Arbiter Inbox (e.g. failed DAG auto-dispatch).
+    pub fn raise_work_item_attention(
+        &mut self,
+        work_item_id: WorkItemId,
+        reason: WaitReason,
+        dedupe_key: String,
+        summary: String,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let target_ref = self
+            .work_items
+            .get(&work_item_id)
+            .ok_or_else(|| KernelError::NotFound(format!("work item {}", work_item_id.0)))?
+            .target_ref
+            .clone();
+        let e_att = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref),
+            Some(work_item_id),
+            None,
+            1,
+            1,
+            now_ms,
+            KernelDomainEvent::AttentionRaised {
+                attention: AttentionRequired {
+                    dedupe_key,
+                    reason,
+                    blocking: true,
+                    work_item_id: Some(work_item_id),
+                    attempt_id: None,
+                    request_id: None,
+                    summary,
+                    manifest_digest_hex: None,
+                    protected_paths: Vec::new(),
+                },
+            },
+        );
+        self.emit(e_att)?;
+        Ok(())
     }
 
     pub fn issue_scoped_grant(
@@ -2235,24 +2300,31 @@ impl Kernel {
         let (wid, target_ref, rev_from, epoch) = {
             let a = self
                 .attempts
-                .get_mut(&attempt_id)
+                .get(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
-            let rev_from = a.state_revision;
-            let epoch = a.epoch;
-            a.pending_manifest = None;
-            a.pending_approval_tree_oid = None;
-            // Invalidate any prior protected-path approval on rejection (F-02)
-            a.approved_protected_proof = None;
-            a.state_revision += 1;
-            a.state = if fail_attempt {
-                AttemptState::Failed
-            } else {
-                AttemptState::Executing
-            };
+            // F-11: Require WaitingHuman state AND exact matching pending request_id.
+            if a.state != AttemptState::WaitingHuman {
+                return Err(KernelError::InvalidState(format!(
+                    "attempt {} must be WaitingHuman to reject approval (is {:?})",
+                    attempt_id.0, a.state
+                )));
+            }
+            let pending_req_id = a.pending_manifest.as_ref().map(|m| m.request_id);
+            if pending_req_id != Some(request_id) {
+                return Err(KernelError::InvalidState(format!(
+                    "stale or mismatched approval request_id {} for attempt {} (pending: {:?})",
+                    request_id.0, attempt_id.0, pending_req_id
+                )));
+            }
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            (w.id, w.target_ref.clone(), rev_from, epoch)
+            (w.id, w.target_ref.clone(), a.state_revision, a.epoch)
         };
         let rev_to = rev_from + 1;
+        let next_state = if fail_attempt {
+            AttemptState::Failed
+        } else {
+            AttemptState::Executing
+        };
         let e1 = self.build_envelope(
             Principal::Human(decision.principal().to_string()),
             Some(target_ref.clone()),
@@ -2263,16 +2335,21 @@ impl Kernel {
             now_ms,
             KernelDomainEvent::AttemptStateChanged {
                 from: AttemptState::WaitingHuman,
-                to: if fail_attempt {
-                    AttemptState::Failed
-                } else {
-                    AttemptState::Executing
-                },
+                to: next_state,
                 epoch,
                 reason: Some(WaitReason::Approval),
             },
         );
+        // F-10: Persist state transition to WAL BEFORE mutating visible Attempt state.
         self.emit(e1)?;
+        if let Some(a) = self.attempts.get_mut(&attempt_id) {
+            a.pending_manifest = None;
+            a.pending_approval_tree_oid = None;
+            // Invalidate any prior protected-path approval on rejection (F-02)
+            a.approved_protected_proof = None;
+            a.state_revision = rev_to;
+            a.state = next_state;
+        }
         let e2 = self.build_envelope(
             Principal::Human(decision.principal().to_string()),
             Some(target_ref),
@@ -2331,6 +2408,238 @@ impl Kernel {
         );
         self.emit(ev)?;
         Ok(cmd_seq)
+    }
+
+    /// Resumes an idle/paused Attempt (`WaitingHuman | Cooldown | Failed`) for a human multi-turn
+    /// follow-up inside its existing leased isolated workspace.
+    ///
+    /// Enforces T1/T2/T4/T6 invariants (F-02, F-09, F-10, F-11):
+    /// - Rejects `Integrated`, `Cancelled`, `Verifying`, `Executing`, `Cancelling`, etc.
+    /// - Enforces turn & active wall-clock budgets (`turns_used < max_turns`, `active_wall_ms < active_wall_timeout_ms`).
+    /// - Rejects if parent `WorkItem` is `Succeeded`, `Cancelled`, `Failed`, `Blocked`, or `IntegrationPending`,
+    ///   if any upstream DAG dependency is not `Succeeded`, or if `spec_revision` drifted.
+    /// - Requires an active `ExclusiveWorktreeLease` matching a `WorkspaceState::Leased` workspace
+    ///   with unchanged generation and verified physical identity.
+    /// - Persists WAL events BEFORE mutating visible in-memory state (F-10) and resolves any superseded
+    ///   `approval:{attempt_id}:{request_id}` attention item (F-11).
+    /// - Returns `(workspace_id, workspace_path, session_ref, next_turn_id)` without incrementing
+    ///   `turns_used` (the spawned driver task increments `turns_used` when execution begins).
+    pub fn resume_attempt_for_followup(
+        &mut self,
+        decision: &AuthenticatedHumanDecision,
+        attempt_id: AttemptId,
+        instruction: &str,
+        now_ms: u64,
+    ) -> Result<(WorkspaceId, PathBuf, Option<SessionRef>, u32), KernelError> {
+        let (
+            wid,
+            target_ref,
+            ws_id,
+            from_state,
+            rev_from,
+            epoch,
+            session_ref,
+            next_turn_id,
+            superseded_req_id,
+            work_was_runnable,
+        ) = {
+            let a = self
+                .attempts
+                .get(&attempt_id)
+                .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
+            if !matches!(
+                a.state,
+                AttemptState::WaitingHuman | AttemptState::Cooldown | AttemptState::Failed
+            ) {
+                return Err(KernelError::InvalidState(format!(
+                    "attempt {} cannot resume for follow-up from state {:?}",
+                    attempt_id.0, a.state
+                )));
+            }
+            if a.turns_used >= a.max_turns {
+                return Err(KernelError::InvalidState(format!(
+                    "attempt {} exhausted turn budget ({}/{})",
+                    attempt_id.0, a.turns_used, a.max_turns
+                )));
+            }
+            if a.active_wall_ms >= a.active_wall_timeout_ms {
+                return Err(KernelError::InvalidState(format!(
+                    "attempt {} exhausted active wall-clock budget ({}ms/{}ms)",
+                    attempt_id.0, a.active_wall_ms, a.active_wall_timeout_ms
+                )));
+            }
+            let w = self
+                .work_items
+                .get(&a.work_item_id)
+                .ok_or_else(|| KernelError::NotFound(format!("work item {}", a.work_item_id.0)))?;
+            if !matches!(
+                w.state,
+                WorkState::Runnable | WorkState::Running | WorkState::WaitingHuman
+            ) {
+                return Err(KernelError::InvalidState(format!(
+                    "work item {} is in state {:?} and cannot accept follow-ups",
+                    w.id.0, w.state
+                )));
+            }
+            for dep in &w.dependencies {
+                let dep_ok = self
+                    .work_items
+                    .get(dep)
+                    .map(|dw| dw.state == WorkState::Succeeded)
+                    .unwrap_or(false);
+                if !dep_ok {
+                    return Err(KernelError::InvalidState(format!(
+                        "work item {} dependency {} is not Succeeded",
+                        w.id.0, dep.0
+                    )));
+                }
+            }
+            if a.spec_revision != w.spec_revision {
+                return Err(KernelError::InvalidState(format!(
+                    "attempt {} spec_revision {} drifted from work item {} spec_revision {}",
+                    attempt_id.0, a.spec_revision, w.id.0, w.spec_revision
+                )));
+            }
+            let ws_id = a.workspace_id.ok_or_else(|| {
+                KernelError::InvalidState(format!("attempt {} has no workspace", attempt_id.0))
+            })?;
+            (
+                w.id,
+                w.target_ref.clone(),
+                ws_id,
+                a.state,
+                a.state_revision,
+                a.epoch,
+                a.session_ref.clone(),
+                a.turns_used.saturating_add(1),
+                a.pending_manifest.as_ref().map(|m| m.request_id),
+                w.state == WorkState::Runnable,
+            )
+        };
+
+        let lease_gen = {
+            let lease = self.active_leases.get(&attempt_id).ok_or_else(|| {
+                KernelError::InvalidState(format!(
+                    "attempt {} has no active workspace lease (released or quarantined)",
+                    attempt_id.0
+                ))
+            })?;
+            if lease.workspace_id() != ws_id {
+                return Err(KernelError::InvalidState(format!(
+                    "attempt {} lease workspace mismatch",
+                    attempt_id.0
+                )));
+            }
+            lease.generation()
+        };
+
+        match self.workspaces.state(ws_id) {
+            Some(WorkspaceState::Leased) => {}
+            Some(other) => {
+                return Err(KernelError::InvalidState(format!(
+                    "workspace {} is in state {:?} and cannot resume for follow-up",
+                    ws_id.0, other
+                )));
+            }
+            None => return Err(KernelError::NotFound(format!("workspace {}", ws_id.0))),
+        }
+        if self.workspaces.generation(ws_id) != Some(lease_gen) {
+            return Err(KernelError::InvalidState(format!(
+                "workspace {} lease generation changed (e.g. human takeover active)",
+                ws_id.0
+            )));
+        }
+        // F-02: Verify live physical directory identity (dev/ino & containment) before resuming.
+        let ws_path = self.workspaces.verify_workspace_identity(ws_id)?;
+
+        let rev_to = rev_from + 1;
+        let human = Principal::Human(decision.principal().to_string());
+        let e_st = self.build_envelope(
+            human.clone(),
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(attempt_id),
+            rev_from,
+            rev_to,
+            now_ms,
+            KernelDomainEvent::AttemptStateChanged {
+                from: from_state,
+                to: AttemptState::Executing,
+                epoch,
+                reason: None,
+            },
+        );
+        // F-10: Persist state transition to WAL BEFORE mutating visible Attempt state.
+        self.emit(e_st)?;
+
+        {
+            let a = self.attempts.get_mut(&attempt_id).unwrap();
+            a.command_seq = a.command_seq.saturating_add(1);
+            let cmd_seq = a.command_seq;
+            a.queued_steers.push((cmd_seq, instruction.to_string()));
+            // Invalidate any stale approval manifest/proof before starting a new editing turn (F-02).
+            a.pending_manifest = None;
+            a.pending_approval_tree_oid = None;
+            a.approved_protected_proof = None;
+            a.state = AttemptState::Executing;
+            a.state_revision = rev_to;
+        }
+
+        // F-11: Resolve exact superseded pending approval attention item if one existed.
+        if let Some(req_id) = superseded_req_id {
+            let e_res_approval = self.build_envelope(
+                human.clone(),
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_to,
+                rev_to,
+                now_ms,
+                KernelDomainEvent::AttentionResolved {
+                    dedupe_key: format!("approval:{}:{}", attempt_id.0, req_id.0),
+                    resolution: "superseded-by-followup".to_string(),
+                },
+            );
+            self.emit(e_res_approval)?;
+        }
+
+        let e_res = self.build_envelope(
+            human,
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(attempt_id),
+            rev_to,
+            rev_to,
+            now_ms,
+            KernelDomainEvent::AttentionResolved {
+                dedupe_key: format!("review-ready:{}", attempt_id.0),
+                resolution: "resumed-for-followup".to_string(),
+            },
+        );
+        self.emit(e_res)?;
+
+        if work_was_runnable {
+            let e_work = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref),
+                Some(wid),
+                Some(attempt_id),
+                1,
+                2,
+                now_ms,
+                KernelDomainEvent::WorkStateChanged {
+                    from: WorkState::Runnable,
+                    to: WorkState::Running,
+                    winner_attempt_id: None,
+                },
+            );
+            self.emit(e_work)?;
+            if let Some(w) = self.work_items.get_mut(&wid) {
+                w.state = WorkState::Running;
+            }
+        }
+
+        Ok((ws_id, ws_path, session_ref, next_turn_id))
     }
 
     pub fn abort_attempt(
@@ -2577,6 +2886,7 @@ impl Kernel {
             cur_base_oid,
             cur_cand_oid,
             cur_tree_oid,
+            from_state,
             rev_from,
             epoch,
         ) = {
@@ -2584,10 +2894,12 @@ impl Kernel {
                 .attempts
                 .get(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
-            if a.state != AttemptState::Executing {
+            let can_verify = a.state == AttemptState::Executing
+                || (a.state == AttemptState::WaitingHuman && a.pending_manifest.is_none());
+            if !can_verify {
                 return Err(KernelError::InvalidState(format!(
-                    "attempt {} must be Executing to verify",
-                    attempt_id.0
+                    "attempt {} must be Executing (or WaitingHuman without pending approval) to verify (is {:?})",
+                    attempt_id.0, a.state
                 )));
             }
             let ws_id = a
@@ -2610,6 +2922,7 @@ impl Kernel {
                 base_oid,
                 a.candidate_oid.clone(),
                 a.candidate_tree_oid.clone(),
+                a.state,
                 a.state_revision,
                 a.epoch,
             )
@@ -2769,7 +3082,7 @@ impl Kernel {
                 rev_tamper,
                 now_ms,
                 KernelDomainEvent::AttemptStateChanged {
-                    from: AttemptState::Executing,
+                    from: from_state,
                     to: AttemptState::WaitingHuman,
                     epoch,
                     reason: Some(WaitReason::Approval),
@@ -2818,7 +3131,7 @@ impl Kernel {
             rev_ver,
             now_ms,
             KernelDomainEvent::AttemptStateChanged {
-                from: AttemptState::Executing,
+                from: from_state,
                 to: AttemptState::Verifying,
                 epoch,
                 reason: None,
@@ -3164,8 +3477,8 @@ impl Kernel {
                     w.winner_attempt_id = Some(attempt_id);
                 }
 
-                // F-12 WAL ordering: persist MergeCasCommitted receipt FIRST before any derived
-                // sibling cancellations or downstream DAG unblocks!
+                // F-12 & F-23 WAL ordering: persist MergeCasCommitted receipt FIRST before syncing
+                // the checked-out working tree or emitting derived sibling/DAG transitions!
                 let e_merge = self.build_envelope(
                     Principal::Kernel,
                     Some(target_ref.clone()),
@@ -3182,6 +3495,20 @@ impl Kernel {
                     },
                 );
                 self.emit(e_merge)?;
+                if let Err(err) = ade_workspace::sync_checked_out_branch_after_cas(
+                    &self.authoritative_repo,
+                    &target_ref.0,
+                    receipt.old_oid(),
+                    receipt.new_oid(),
+                ) {
+                    tracing::warn!(
+                        work_item_id = wid.0,
+                        attempt_id = attempt_id.0,
+                        target_ref = %target_ref.0,
+                        error = %err,
+                        "post-CAS working tree sync skipped or failed after MergeCasCommitted WAL persistence"
+                    );
+                }
                 let e_int_st = self.build_envelope(
                     Principal::Kernel,
                     Some(target_ref.clone()),

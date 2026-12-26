@@ -64,6 +64,7 @@ pub fn run_safe_git(
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .current_dir(repo_dir);
 
@@ -81,7 +82,17 @@ pub fn run_safe_git(
             "-c",
             "core.autocrlf=false",
             "-c",
+            "core.pager=cat",
+            "-c",
             "diff.external=",
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
             "-c",
             "transfer.fsckObjects=true",
             "-c",
@@ -130,14 +141,27 @@ pub fn reject_if_submodules_present(repo_dir: &Path) -> Result<(), WorkspaceErro
     Ok(())
 }
 
+const MAX_LOCAL_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
+
 fn inspect_git_config_file_safe(cfg_path: &Path) -> Result<(), WorkspaceError> {
-    if !cfg_path.exists() {
+    if !cfg_path.exists() && fs::symlink_metadata(cfg_path).is_err() {
         return Ok(());
     }
-    if fs::symlink_metadata(cfg_path)?.file_type().is_symlink() {
+    let meta = fs::symlink_metadata(cfg_path)?;
+    if meta.file_type().is_symlink() {
         return Err(WorkspaceError::GitFailed {
             cmd: "verify_no_untrusted_local_git_config".to_string(),
             stderr: format!("rejected symlinked git config file: {}", cfg_path.display()),
+        });
+    }
+    if meta.len() > MAX_LOCAL_GIT_CONFIG_BYTES {
+        return Err(WorkspaceError::GitFailed {
+            cmd: "verify_no_untrusted_local_git_config".to_string(),
+            stderr: format!(
+                "rejected oversized git config file ({} bytes): {}",
+                meta.len(),
+                cfg_path.display()
+            ),
         });
     }
     let out = Command::new("git")
@@ -145,14 +169,15 @@ fn inspect_git_config_file_safe(cfg_path: &Path) -> Result<(), WorkspaceError> {
         .env_remove("GIT_WORK_TREE")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["config", "--file"])
+        .args(["config", "--no-includes", "--file"])
         .arg(cfg_path)
-        .arg("--list")
+        .args(["--list", "-z"])
         .output()?;
     if !out.status.success() {
         return Err(WorkspaceError::GitFailed {
-            cmd: format!("git config --file {} --list", cfg_path.display()),
+            cmd: format!("git config --no-includes --file {} --list -z", cfg_path.display()),
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
     }
@@ -174,11 +199,16 @@ fn inspect_git_config_file_safe(cfg_path: &Path) -> Result<(), WorkspaceError> {
         "core.editor",
         "core.askpass",
         "core.attributesfile",
+        "core.worktree",
+        "core.gitproxy",
         "extensions.",
     ];
-    let listing = String::from_utf8_lossy(&out.stdout);
-    for line in listing.lines() {
-        let key = line.split('=').next().unwrap_or("").trim().to_ascii_lowercase();
+    for entry in out.stdout.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let key_bytes = match entry.iter().position(|&b| b == b'\n') {
+            Some(pos) => &entry[..pos],
+            None => entry,
+        };
+        let key = String::from_utf8_lossy(key_bytes).trim().to_ascii_lowercase();
         if FORBIDDEN_PREFIXES.iter().any(|p| key.starts_with(p)) {
             return Err(WorkspaceError::GitFailed {
                 cmd: "verify_no_untrusted_local_git_config".to_string(),
@@ -276,11 +306,18 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
     }
 
     let info_attrs = git_dir.join("info").join("attributes");
-    if info_attrs.exists() {
-        if fs::symlink_metadata(&info_attrs)?.file_type().is_symlink() {
+    if info_attrs.exists() || fs::symlink_metadata(&info_attrs).is_ok() {
+        let attrs_meta = fs::symlink_metadata(&info_attrs)?;
+        if attrs_meta.file_type().is_symlink() {
             return Err(WorkspaceError::GitFailed {
                 cmd: "verify_no_untrusted_local_git_config".to_string(),
                 stderr: "rejected symlinked .git/info/attributes".to_string(),
+            });
+        }
+        if attrs_meta.len() > MAX_LOCAL_GIT_CONFIG_BYTES {
+            return Err(WorkspaceError::GitFailed {
+                cmd: "verify_no_untrusted_local_git_config".to_string(),
+                stderr: "rejected oversized .git/info/attributes".to_string(),
             });
         }
         let attrs = fs::read_to_string(&info_attrs)?;
@@ -301,6 +338,81 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
     }
 
     Ok(())
+}
+
+/// Inspects a repository's local git configuration using NUL-delimited
+/// `git config --no-includes --local --list -z` without executing hooks or filters,
+/// returning `true` if any `filter.*.smudge`/`clean`/`process` driver or
+/// `include.`/`includeif.` directive is configured (or if any local config file is a symlink
+/// or oversized).
+pub(crate) fn has_local_filter_or_include_config(repo_dir: &Path) -> Result<bool, WorkspaceError> {
+    let git_dir_raw = git_stdout(repo_dir, GitOpClass::ReadOnly, &["rev-parse", "--git-dir"])?;
+    let common_dir_raw = git_stdout(
+        repo_dir,
+        GitOpClass::ReadOnly,
+        &["rev-parse", "--git-common-dir"],
+    )?;
+
+    let resolve_dir = |raw: &str| {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo_dir.join(p)
+        }
+    };
+
+    let git_dir = resolve_dir(&git_dir_raw);
+    let common_dir = resolve_dir(&common_dir_raw);
+
+    let mut cfg_paths = vec![git_dir.join("config"), git_dir.join("config.worktree")];
+    if common_dir != git_dir {
+        cfg_paths.push(common_dir.join("config"));
+        cfg_paths.push(common_dir.join("config.worktree"));
+    }
+
+    for cfg_path in &cfg_paths {
+        if !cfg_path.exists() && fs::symlink_metadata(cfg_path).is_err() {
+            continue;
+        }
+        let meta = fs::symlink_metadata(cfg_path)?;
+        if meta.file_type().is_symlink() || meta.len() > MAX_LOCAL_GIT_CONFIG_BYTES {
+            return Ok(true);
+        }
+    }
+
+    let out = match run_safe_git(
+        repo_dir,
+        GitOpClass::ReadOnly,
+        &["config", "--no-includes", "--local", "--list", "-z"],
+    ) {
+        Ok(out) => out,
+        Err(WorkspaceError::GitFailed { .. }) => return Ok(true),
+        Err(e) => return Err(e),
+    };
+
+    Ok(nul_config_has_filter_or_include(&out.stdout))
+}
+
+pub(crate) fn nul_config_has_filter_or_include(raw: &[u8]) -> bool {
+    for entry in raw.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+        let (key_bytes, val_bytes) = match entry.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&entry[..pos], &entry[pos + 1..]),
+            None => (entry, &[][..]),
+        };
+        let key = String::from_utf8_lossy(key_bytes).trim().to_ascii_lowercase();
+        let val = String::from_utf8_lossy(val_bytes);
+        if key.starts_with("include.") || key.starts_with("includeif.") {
+            return true;
+        }
+        if key.starts_with("filter.")
+            && (key.ends_with(".smudge") || key.ends_with(".clean") || key.ends_with(".process"))
+            && !val.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Computes an authoritative snapshot `tree_oid` including untracked files

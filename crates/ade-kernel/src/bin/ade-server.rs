@@ -72,9 +72,32 @@ fn ensure_repo_ready(repo: &Path, auto_init: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn print_usage() {
+    println!(
+        "TOMO Arbiter Console Server (ade-server)\n\
+         \n\
+         USAGE:\n\
+           ade-server [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+           --repo <PATH>             Target Git repository path (default: .)\n\
+           --init                    Initialize Git repo with an initial commit if needed\n\
+           --port <PORT>             TCP port to bind on 127.0.0.1 (default: 0 = random)\n\
+           --max-concurrency <N>     Max heavy verification/execution permits (default: 4)\n\
+           --state-dir <DIR>         Override externalized kernel state directory\n\
+           --workspaces-dir <DIR>    Override externalized isolated workspaces directory\n\
+           --editor <BIN>            External editor binary for open-editor (default: code)\n\
+           -h, --help                Print this help message and exit"
+    );
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+        print_usage();
+        std::process::exit(0);
+    }
     let repo = args
         .windows(2)
         .find(|w| w[0] == "--repo")
@@ -99,6 +122,12 @@ async fn main() {
         .find(|w| w[0] == "--editor")
         .map(|w| w[1].clone())
         .unwrap_or_else(|| "code".to_string());
+    let max_concurrency: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--max-concurrency")
+        .and_then(|w| w[1].parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(4);
 
     if let Err(msg) = ensure_repo_ready(&repo, auto_init) {
         eprintln!("Error: {msg}");
@@ -122,7 +151,7 @@ async fn main() {
         RepoId(1),
         &layout,
         CloneStrategy::CowLocalNoHardlinks,
-        2,
+        max_concurrency,
     ) {
         Ok(k) => k,
         Err(e) => {

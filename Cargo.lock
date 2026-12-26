@@ -83,11 +83,13 @@ version = "0.1.0"
 dependencies = [
  "ade-proto",
  "hex",
+ "nix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
+ "tracing",
  "trybuild",
 ]
 

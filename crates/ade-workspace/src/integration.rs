@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use ade_proto::GitOpClass;
 
 use crate::git_safe::{
-    changed_paths_between, diff_between_trees, ensure_dir_exists, git_stdout, run_safe_git,
-    WorkspaceError,
+    changed_paths_between, diff_between_trees, ensure_dir_exists, git_stdout,
+    has_local_filter_or_include_config, run_safe_git, WorkspaceError,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,8 +217,12 @@ impl PrivateIntegrationRepo {
     }
 
     /// Linearization point (T7): fetch verified candidate object into authoritative repo
-    /// and atomically advance `target_ref` using real Git CAS (`update-ref target new old`).
-    pub fn cas_advance_target_ref(
+    /// and atomically advance `target_ref` using real Git CAS (`update-ref target new old`),
+    /// WITHOUT synchronizing the checked-out working tree.
+    ///
+    /// Callers persisting a WAL receipt (`MergeCasCommitted`) should invoke this first,
+    /// durably commit the receipt, and then call `sync_checked_out_branch_after_cas` (F-23).
+    pub fn cas_advance_target_ref_no_sync(
         &self,
         authoritative_repo: &Path,
         target_ref: &str,
@@ -235,11 +239,7 @@ impl PrivateIntegrationRepo {
             &["fetch", "--force", &priv_str, &refspec],
         )?;
 
-        let full_target = if target_ref.starts_with("refs/") {
-            target_ref.to_string()
-        } else {
-            format!("refs/heads/{target_ref}")
-        };
+        let full_target = normalize_target_ref(target_ref);
 
         let cas_res = run_safe_git(
             authoritative_repo,
@@ -261,5 +261,136 @@ impl PrivateIntegrationRepo {
             }),
             Err(e) => Err(e),
         }
+    }
+
+    /// Linearization point (T7): fetch verified candidate object into authoritative repo,
+    /// atomically advance `target_ref` using real Git CAS (`update-ref target new old`),
+    /// and attempt safe working-tree sync if `target_ref` is currently checked out.
+    pub fn cas_advance_target_ref(
+        &self,
+        authoritative_repo: &Path,
+        target_ref: &str,
+        old_oid: &str,
+        new_oid: &str,
+    ) -> Result<(), WorkspaceError> {
+        self.cas_advance_target_ref_no_sync(authoritative_repo, target_ref, old_oid, new_oid)?;
+        let full_target = normalize_target_ref(target_ref);
+        // T7 linearization has already committed; attempt safe working-tree sync if
+        // `full_target` is currently checked out, never failing or undoing the CAS.
+        if let Err(err) = sync_checked_out_branch_after_cas(
+            authoritative_repo,
+            &full_target,
+            old_oid,
+            new_oid,
+        ) {
+            tracing::warn!(
+                repo = %authoritative_repo.display(),
+                target_ref = %full_target,
+                old_oid,
+                new_oid,
+                error = %err,
+                "CAS update-ref succeeded, but working-tree sync failed"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn normalize_target_ref(target_ref: &str) -> String {
+    if target_ref.starts_with("refs/") {
+        target_ref.to_string()
+    } else {
+        format!("refs/heads/{target_ref}")
+    }
+}
+
+/// Safely synchronizes the checked-out index and working tree of a non-bare authoritative
+/// repository after a committed CAS `update-ref` from `old_oid` to `new_oid`.
+///
+/// Returns `Ok(true)` if the working tree was updated (or already matched), or `Ok(false)` if
+/// the repository is bare, `HEAD` is detached or on a different branch, `HEAD` no longer resolves
+/// to `new_oid` (F-23), local filter/include drivers are configured (F-01), or
+/// `git read-tree -m -u` declined to overwrite dirty local edits.
+pub fn sync_checked_out_branch_after_cas(
+    authoritative_repo: &Path,
+    full_target: &str,
+    old_oid: &str,
+    new_oid: &str,
+) -> Result<bool, WorkspaceError> {
+    let is_bare = git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["rev-parse", "--is-bare-repository"],
+    )?;
+    if is_bare != "false" {
+        return Ok(false);
+    }
+
+    let normalized_target = normalize_target_ref(full_target);
+    let head_ref = match git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["symbolic-ref", "-q", "HEAD"],
+    ) {
+        Ok(r) => r,
+        Err(WorkspaceError::GitFailed { .. }) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if head_ref != normalized_target {
+        return Ok(false);
+    }
+
+    // F-23: Verify HEAD actually resolves to `new_oid` before syncing the working tree.
+    let head_oid = match git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["rev-parse", "-q", "--verify", "HEAD"],
+    ) {
+        Ok(oid) => oid,
+        Err(WorkspaceError::GitFailed { .. }) => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if head_oid != new_oid {
+        tracing::warn!(
+            repo = %authoritative_repo.display(),
+            target_ref = %normalized_target,
+            expected_new_oid = new_oid,
+            actual_head_oid = %head_oid,
+            "skipping working-tree sync after CAS because HEAD does not match new_oid"
+        );
+        return Ok(false);
+    }
+
+    if has_local_filter_or_include_config(authoritative_repo)? {
+        tracing::warn!(
+            repo = %authoritative_repo.display(),
+            target_ref = %normalized_target,
+            "skipping working-tree sync after CAS because local filter/include git config is present"
+        );
+        return Ok(false);
+    }
+
+    if old_oid == new_oid {
+        return Ok(true);
+    }
+
+    match run_safe_git(
+        authoritative_repo,
+        GitOpClass::WorktreeLocal,
+        &["read-tree", "-m", "-u", old_oid, new_oid],
+    ) {
+        Ok(_) => Ok(true),
+        Err(WorkspaceError::GitFailed { stderr, .. }) => {
+            tracing::warn!(
+                repo = %authoritative_repo.display(),
+                target_ref = %normalized_target,
+                old_oid,
+                new_oid,
+                stderr = %stderr,
+                "working-tree sync via `git read-tree -m -u` declined after CAS; preserving local user edits"
+            );
+            Ok(false)
+        }
+        Err(e) => Err(e),
     }
 }

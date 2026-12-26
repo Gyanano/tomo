@@ -9,6 +9,8 @@
 # Node / Frontend artifacts
 node_modules/
 dist/
+!crates/ade-kernel/assets/dist/
+!crates/ade-kernel/assets/dist/**
 .vite/
 .turbo/
 *.tsbuildinfo

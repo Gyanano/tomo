@@ -29,9 +29,20 @@ pub struct PhysicalIdentity {
 
 impl PhysicalIdentity {
     pub fn capture(path: &Path) -> Result<Self, WorkspaceError> {
-        let meta = fs::metadata(path)?;
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(WorkspaceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("workspace path is not a real directory: {}", path.display()),
+            )));
+        }
+        Self::from_metadata(path, &meta)
+    }
+
+    fn from_metadata(path: &Path, meta: &fs::Metadata) -> Result<Self, WorkspaceError> {
         #[cfg(unix)]
         {
+            let _ = path;
             use std::os::unix::fs::MetadataExt;
             Ok(Self {
                 dev: meta.dev(),
@@ -40,6 +51,7 @@ impl PhysicalIdentity {
         }
         #[cfg(not(unix))]
         {
+            let _ = meta;
             let canon = fs::canonicalize(path)?;
             let mut h = Sha256::new();
             h.update(canon.to_string_lossy().as_bytes());
@@ -180,6 +192,63 @@ impl WorkspaceManager {
 
     pub fn backup_ref(&self, ws_id: WorkspaceId) -> Option<&str> {
         self.records.get(&ws_id).and_then(|r| r.backup_ref.as_deref())
+    }
+
+    /// Verifies that the live directory on disk still matches the stored physical identity
+    /// (`(dev, ino)` on Unix / canonical path digest on non-Unix), is not a symlink, and
+    /// canonicalizes strictly under `root_dir` (F-02). Returns the canonical path if clean.
+    pub fn verify_workspace_identity(&self, ws_id: WorkspaceId) -> Result<PathBuf, WorkspaceError> {
+        let rec = self
+            .records
+            .get(&ws_id)
+            .ok_or(WorkspaceError::NotFound(ws_id.0))?;
+        if matches!(rec.state, WorkspaceState::Deleting | WorkspaceState::Absent) {
+            return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
+        }
+
+        let sym_meta = fs::symlink_metadata(&rec.path)?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.file_type().is_dir() {
+            return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
+        }
+
+        let live_identity = PhysicalIdentity::from_metadata(&rec.path, &sym_meta)?;
+        if live_identity != rec.physical_identity {
+            return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
+        }
+
+        let canon = fs::canonicalize(&rec.path)?;
+        if !canon.starts_with(&self.root_dir) {
+            return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
+        }
+        let canon_identity = PhysicalIdentity::capture(&canon)?;
+        if canon_identity != rec.physical_identity {
+            return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
+        }
+
+        Ok(canon)
+    }
+
+    /// Verifies live workspace physical identity (`verify_workspace_identity`) and returns
+    /// the stored `(dev, ino)` pair on Unix (`None` on non-Unix) for fd-pinned checks such
+    /// as `collect_safe_live_diff_checked` (F-02).
+    pub fn expected_physical_dev_ino(
+        &self,
+        ws_id: WorkspaceId,
+    ) -> Result<Option<(u64, u64)>, WorkspaceError> {
+        let _ = self.verify_workspace_identity(ws_id)?;
+        let rec = self
+            .records
+            .get(&ws_id)
+            .ok_or(WorkspaceError::NotFound(ws_id.0))?;
+        #[cfg(unix)]
+        {
+            Ok(Some((rec.physical_identity.dev, rec.physical_identity.ino)))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = rec;
+            Ok(None)
+        }
     }
 
     /// Provisions an isolated `GIT_DIR` clone with zero shared writable `.git` state.
@@ -461,16 +530,13 @@ impl WorkspaceManager {
             ));
         }
 
-        let current_identity = PhysicalIdentity::capture(&rec.path)?;
-        if current_identity != rec.physical_identity {
-            return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
-        }
+        let verified_path = self.verify_workspace_identity(ws_id)?;
 
         // Snapshot full working tree (including untracked files) via temp index.
-        let tree_oid = compute_working_tree_oid(&rec.path)?;
-        let parent_head = git_stdout(&rec.path, GitOpClass::ReadOnly, &["rev-parse", "HEAD"])?;
+        let tree_oid = compute_working_tree_oid(&verified_path)?;
+        let parent_head = git_stdout(&verified_path, GitOpClass::ReadOnly, &["rev-parse", "HEAD"])?;
         let backup_commit = git_stdout(
-            &rec.path,
+            &verified_path,
             GitOpClass::WorktreeLocal,
             &[
                 "commit-tree",
@@ -482,7 +548,7 @@ impl WorkspaceManager {
             ],
         )?;
         let backup_ref = format!("refs/ade-backup/ws-{}-gen-{}", ws_id.0, rec.generation);
-        private_integration.fetch_object_to_ref(&rec.path, &backup_commit, &backup_ref)?;
+        private_integration.fetch_object_to_ref(&verified_path, &backup_commit, &backup_ref)?;
 
         // Backup succeeded; freeze generation and transition Deleting -> Absent.
         let rec_mut = self.records.get_mut(&ws_id).unwrap();

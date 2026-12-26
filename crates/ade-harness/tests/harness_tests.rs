@@ -1,17 +1,52 @@
 use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use ade_harness::{
-    auto_select_sandbox, build_claude_args, build_codex_args, detect_installed_clis,
-    parse_claude_stream_json_line, parse_claude_stream_json_line_with_session,
-    parse_codex_json_line, ActorHandler, ClaudeCodeDriver, CodexDriver, CommandSpec, DriverRole,
-    EnvelopeFilter, EnvelopeRejectReason, SupervisedProcess, TurnStartSpec,
+    auto_select_sandbox, build_claude_args, build_claude_args_with_tier, build_codex_args,
+    detect_installed_clis, parse_claude_stream_json_events, parse_claude_stream_json_line,
+    parse_claude_stream_json_line_with_session, parse_codex_json_line, parse_scutil_proxy_output,
+    select_sandbox_strict, ActorHandler, ClaudeCodeDriver, CodexDriver, CommandSpec, DriverRole,
+    EnvelopeFilter, EnvelopeRejectReason, LocalTrustedSandbox, SupervisedProcess, TurnStartSpec,
 };
 use ade_proto::{
     ActorEvent, ActorEventEnvelope, AttemptEpoch, AttemptId, IsolationCapabilities, ProcessState,
     SandboxTier, TurnId,
 };
 use tempfile::TempDir;
+
+static ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvGuard {
+    _lock: MutexGuard<'static, ()>,
+    saved: Vec<(String, Option<String>)>,
+}
+
+impl EnvGuard {
+    fn new(overrides: &[(&str, Option<&str>)]) -> Self {
+        let lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = Vec::with_capacity(overrides.len());
+        for (k, v) in overrides {
+            saved.push(((*k).to_string(), std::env::var(k).ok()));
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        Self { _lock: lock, saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in self.saved.drain(..) {
+            match prev {
+                Some(val) => std::env::set_var(&k, val),
+                None => std::env::remove_var(&k),
+            }
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
@@ -43,6 +78,7 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
         writable_paths: vec![],
         denied_read_paths: vec![secret.clone()],
         kernel_port: None,
+        read_only_cwd: false,
     };
     let mut p_ok = SupervisedProcess::spawn(&sb.prepare(&spec_no_net).unwrap()).unwrap();
     assert_eq!(p_ok.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(), Some(0));
@@ -88,6 +124,7 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
         writable_paths: vec![],
         denied_read_paths: vec![],
         kernel_port: Some(kernel_port),
+        read_only_cwd: false,
     };
 
     // Positive control A: `/bin/echo HELLO_OK` exits 0 with zero sandbox-exec error
@@ -158,6 +195,7 @@ async fn supervised_process_tree_kills_child_and_grandchild() {
         writable_paths: vec![tmp.path().to_path_buf()],
         denied_read_paths: vec![],
         kernel_port: None,
+        read_only_cwd: false,
     };
     let mut proc = SupervisedProcess::spawn(&sb.prepare(&spec).unwrap()).unwrap();
     // Wait briefly until grandchild writes its PID
@@ -276,6 +314,7 @@ async fn state_dir_denied_read_and_write_in_seatbelt() {
         writable_paths: vec![work_dir.clone(), tmp.path().to_path_buf()],
         denied_read_paths: vec![state_dir.clone()],
         kernel_port: None,
+        read_only_cwd: false,
     };
 
     // Reading tomo-kernel.db must fail.
@@ -341,42 +380,135 @@ async fn state_dir_denied_read_and_write_in_seatbelt() {
     assert_eq!(fs::read_to_string(&ok_file).unwrap().trim(), "ok");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_seatbelt_read_only_cwd_physically_blocks_writes() {
+    use ade_harness::{MacOsSeatbeltSandbox, SandboxProvider};
+    use std::fs;
+
+    let tmp = TempDir::new().unwrap();
+    let work_dir = tmp.path().join("work");
+    let cli_tmp = tmp.path().join("cli_tmp");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::create_dir_all(&cli_tmp).unwrap();
+    let existing = work_dir.join("existing.txt");
+    fs::write(&existing, "READ_ONLY_CONTENT").unwrap();
+    let attempted = work_dir.join("evil_write.txt");
+    let scratch = cli_tmp.join("ok_scratch.txt");
+
+    let sb = MacOsSeatbeltSandbox;
+    assert!(sb.is_available());
+
+    // Even when parent tmp dir (like TMPDIR) is in writable_paths, read_only_cwd MUST deny
+    // all writes inside cwd while still permitting reads in cwd and writes to cli_tmp.
+    let base = CommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec![],
+        cwd: work_dir.clone(),
+        env_allowlist: BTreeMap::new(),
+        network_allowed: true,
+        writable_paths: vec![tmp.path().to_path_buf(), cli_tmp.clone()],
+        denied_read_paths: vec![],
+        kernel_port: None,
+        read_only_cwd: true,
+    };
+
+    let write_cwd = CommandSpec {
+        args: vec![
+            "-c".to_string(),
+            format!("echo bad > '{}'", attempted.display()),
+        ],
+        ..base.clone()
+    };
+    let mut p_w = SupervisedProcess::spawn(&sb.prepare(&write_cwd).unwrap()).unwrap();
+    assert_ne!(
+        p_w.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(),
+        Some(0),
+        "read_only_cwd=true allowed writing inside cwd!"
+    );
+    assert!(!attempted.exists());
+
+    let read_cwd = CommandSpec {
+        program: "/bin/cat".to_string(),
+        args: vec![existing.to_string_lossy().to_string()],
+        ..base.clone()
+    };
+    let mut p_r = SupervisedProcess::spawn(&sb.prepare(&read_cwd).unwrap()).unwrap();
+    assert_eq!(
+        p_r.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(),
+        Some(0),
+        "read_only_cwd=true blocked reading existing file in cwd"
+    );
+
+    let write_tmp = CommandSpec {
+        args: vec![
+            "-c".to_string(),
+            format!("echo ok > '{}'", scratch.display()),
+        ],
+        ..base
+    };
+    let mut p_t = SupervisedProcess::spawn(&sb.prepare(&write_tmp).unwrap()).unwrap();
+    assert_eq!(
+        p_t.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(),
+        Some(0),
+        "read_only_cwd=true blocked writing to cli_tmp outside cwd"
+    );
+    assert_eq!(fs::read_to_string(&scratch).unwrap().trim(), "ok");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn live_claude_shim_captures_session_writes_file_and_resumes() {
     let tmp = TempDir::new().unwrap();
     let work_dir = tmp.path().join("work");
     std::fs::create_dir_all(&work_dir).unwrap();
+    let args_log = tmp.path().join("claude_args.log");
     let shim = tmp.path().join("claude-shim.sh");
 
     write_executable_shim(
         &shim,
-        r#"#!/bin/sh
+        &format!(
+            r#"#!/bin/sh
 set -eu
-printf '%s\n' "$@" > "$PWD/claude_args.log"
+printf '%s\n' "$@" > "{}"
 is_resume=0
+is_sleep=0
 for arg in "$@"; do
   if [ "$arg" = "--resume" ]; then
     is_resume=1
   fi
+  if [ "$arg" = "sleep" ]; then
+    is_sleep=1
+  fi
 done
 if [ "$is_resume" -eq 1 ]; then
-  echo "resumed" > "$PWD/resumed.txt"
-  echo '{"type":"result","subtype":"success","is_error":false,"result":"resumed ok","session_id":"claude-sess-42"}'
-elif [ "${11:-}" = "sleep" ] || [ "${9:-}" = "sleep" ]; then
+  # ReviewerReadOnly under macOS Seatbelt MUST physically block this write to $PWD:
+  (echo "resumed" > "$PWD/resumed.txt") 2>/dev/null || true
+  echo '{{"type":"result","subtype":"success","is_error":false,"result":"resumed ok","session_id":"claude-sess-42"}}'
+elif [ "$is_sleep" -eq 1 ]; then
   sleep 30
 else
   echo "hello from claude" > "$PWD/hello.txt"
-  echo '{"type":"system","subtype":"init","session_id":"claude-sess-42"}'
-  echo '{"type":"assistant","session_id":"claude-sess-42","message":{"content":[{"type":"text","text":"wrote hello.txt"}]}}'
-  echo '{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"claude-sess-42"}'
+  echo '{{"type":"system","subtype":"init","session_id":"claude-sess-42"}}'
+  echo '{{"type":"system","subtype":"hook_started","session_id":"claude-sess-42"}}'
+  echo '{{"type":"system","subtype":"hook_response","session_id":"claude-sess-42"}}'
+  echo '{{"type":"system","subtype":"thinking_tokens","session_id":"claude-sess-42"}}'
+  echo '{{"type":"assistant","session_id":"claude-sess-42","message":{{"content":[{{"type":"thinking","thinking":"planning write"}},{{"type":"tool_use","name":"Write","input":{{"file_path":"hello.txt"}}}},{{"type":"text","text":"wrote hello.txt"}}]}} }}'
+  echo '{{"type":"user","session_id":"claude-sess-42","message":{{"content":[{{"type":"tool_result","is_error":true,"content":"lint warning"}}]}}}}'
+  echo '{{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"claude-sess-42"}}'
 fi
 "#,
+            args_log.display()
+        ),
     );
 
-    let prev_env = std::env::var("ADE_CLAUDE_BIN").ok();
-    std::env::set_var("ADE_CLAUDE_BIN", &shim);
+    let shim_str = shim.to_string_lossy().to_string();
+    let _env_guard = EnvGuard::new(&[
+        ("ADE_CLAUDE_BIN", Some(&shim_str)),
+        ("ADE_CLAUDE_KEEP_USER_MCP", None),
+    ]);
 
+    let active_tier = auto_select_sandbox(SandboxTier::NativeLightweight).tier();
     let driver = ClaudeCodeDriver::new(IsolationCapabilities::tier0_local("test", "shim"));
     let turn1_spec = TurnStartSpec {
         attempt_id: AttemptId(10),
@@ -386,17 +518,43 @@ fi
         prompt: "write hello.txt".to_string(),
         role: DriverRole::Coder,
         resume: None,
-        sandbox_tier: SandboxTier::NativeLightweight,
+        sandbox_tier: active_tier,
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
     };
 
-    let mut h1 = driver.start_live_turn(&turn1_spec).unwrap();
-    let mut f1 = EnvelopeFilter::new(AttemptId(10), AttemptEpoch(1), TurnId(1), 1);
+    // Verify F-15: passing a Tier 0 sandbox for a NativeLightweight spec is rejected.
+    if active_tier >= SandboxTier::NativeLightweight {
+        let downgraded = driver.start_live_turn_with_sandbox(
+            &turn1_spec,
+            Box::new(LocalTrustedSandbox),
+        );
+        assert!(downgraded.is_err(), "start_live_turn_with_sandbox must reject tier downgrade");
+    }
+
+    let admitted_sb = select_sandbox_strict(active_tier).unwrap();
+    let mut h1 = driver
+        .start_live_turn_with_sandbox(&turn1_spec, admitted_sb)
+        .unwrap();
+    let id1 = h1.driver_instance_id();
+    assert!(id1 > 0);
+    let mut f1 = EnvelopeFilter::new(AttemptId(10), AttemptEpoch(1), TurnId(1), id1);
     let evs1 = collect_until_terminated(&mut h1, &mut f1).await;
 
-    assert!(evs1.iter().any(|e| matches!(e, ActorEvent::ProgressUpdated { summary, .. } if summary == "wrote hello.txt")));
+    // Noisy internal system events (init, hook_started, hook_response, thinking_tokens) dropped.
+    assert!(!evs1.iter().any(|e| matches!(
+        e,
+        ActorEvent::ProgressUpdated { summary, .. }
+            if summary.contains("hook_started")
+                || summary.contains("hook_response")
+                || summary.contains("thinking_tokens")
+                || summary == "init"
+    )));
+    assert!(evs1.iter().any(|e| matches!(e, ActorEvent::ProgressUpdated { summary, .. } if summary == "[thinking] planning write")));
+    assert!(evs1.iter().any(|e| matches!(e, ActorEvent::ProgressUpdated { summary, .. } if summary == "[tool] Write: hello.txt")));
+    assert!(evs1.iter().any(|e| matches!(e, ActorEvent::ProgressUpdated { summary, .. } if summary == "[assistant] wrote hello.txt")));
+    assert!(evs1.iter().any(|e| matches!(e, ActorEvent::ProgressUpdated { summary, .. } if summary == "[tool-err] lint warning")));
     assert!(evs1.iter().any(|e| matches!(e, ActorEvent::TurnTerminated { exit_code: Some(0), .. })));
     assert_eq!(
         std::fs::read_to_string(work_dir.join("hello.txt")).unwrap().trim(),
@@ -408,24 +566,45 @@ fi
     assert_eq!(sess.session_id, "claude-sess-42");
     assert_eq!(sess.last_turn, TurnId(1));
 
-    let turn1_args = std::fs::read_to_string(work_dir.join("claude_args.log")).unwrap();
+    let turn1_args = std::fs::read_to_string(&args_log).unwrap();
     let turn1_lines: Vec<&str> = turn1_args.lines().collect();
-    assert_eq!(
-        turn1_lines,
-        vec![
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--setting-sources",
-            "user",
-            "--permission-mode",
-            "acceptEdits",
-            "write hello.txt",
-        ]
-    );
+    if active_tier >= SandboxTier::NativeLightweight {
+        assert_eq!(
+            turn1_lines,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--setting-sources",
+                "user",
+                "--permission-mode",
+                "bypassPermissions",
+                "--settings",
+                r#"{"sandbox":{"enabled":false}}"#,
+                "--strict-mcp-config",
+                "write hello.txt",
+            ]
+        );
+    } else {
+        assert_eq!(
+            turn1_lines,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--setting-sources",
+                "user",
+                "--permission-mode",
+                "acceptEdits",
+                "--strict-mcp-config",
+                "write hello.txt",
+            ]
+        );
+    }
 
-    // Turn 2: resume in ReviewerReadOnly role
+    // Turn 2: resume in ReviewerReadOnly role -> macOS Seatbelt physically blocks writing to work_dir
     let turn2_spec = TurnStartSpec {
         attempt_id: AttemptId(10),
         epoch: AttemptEpoch(1),
@@ -434,35 +613,47 @@ fi
         prompt: "review changes".to_string(),
         role: DriverRole::ReviewerReadOnly,
         resume: Some(sess),
-        sandbox_tier: SandboxTier::NativeLightweight,
+        sandbox_tier: active_tier,
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
     };
     let mut h2 = driver.start_live_turn(&turn2_spec).unwrap();
-    let mut f2 = EnvelopeFilter::new(AttemptId(10), AttemptEpoch(1), TurnId(2), 2);
+    let id2 = h2.driver_instance_id();
+    assert!(id2 > id1, "driver_instance_id must be monotonically unique");
+    let mut f2 = EnvelopeFilter::new(AttemptId(10), AttemptEpoch(1), TurnId(2), id2);
     let evs2 = collect_until_terminated(&mut h2, &mut f2).await;
     assert!(evs2.iter().any(|e| matches!(e, ActorEvent::TurnTerminated { exit_code: Some(0), .. })));
-    assert!(work_dir.join("resumed.txt").exists());
+    if active_tier >= SandboxTier::NativeLightweight {
+        assert!(
+            !work_dir.join("resumed.txt").exists(),
+            "ReviewerReadOnly Seatbelt must physically deny writes inside work_dir"
+        );
+    }
 
-    let turn2_args = std::fs::read_to_string(work_dir.join("claude_args.log")).unwrap();
+    let turn2_args = std::fs::read_to_string(&args_log).unwrap();
     let turn2_lines: Vec<&str> = turn2_args.lines().collect();
-    assert_eq!(
-        turn2_lines,
-        vec![
-            "-p",
-            "--output-format",
-            "stream-json",
-            "--verbose",
-            "--setting-sources",
-            "user",
-            "--permission-mode",
-            "plan",
-            "--resume",
-            "claude-sess-42",
-            "review changes",
-        ]
-    );
+    if active_tier >= SandboxTier::NativeLightweight {
+        assert_eq!(
+            turn2_lines,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--setting-sources",
+                "user",
+                "--permission-mode",
+                "plan",
+                "--settings",
+                r#"{"sandbox":{"enabled":false}}"#,
+                "--strict-mcp-config",
+                "--resume",
+                "claude-sess-42",
+                "review changes",
+            ]
+        );
+    }
 
     // Turn 3: cancel_turn terminates running process group and emits TurnTerminated
     let turn3_spec = TurnStartSpec {
@@ -479,16 +670,13 @@ fi
         extra_writable_paths: vec![],
     };
     let mut h3 = driver.start_live_turn(&turn3_spec).unwrap();
+    let id3 = h3.driver_instance_id();
+    assert!(id3 > id2);
     tokio::time::sleep(Duration::from_millis(30)).await;
     h3.cancel_turn().unwrap();
-    let mut f3 = EnvelopeFilter::new(AttemptId(10), AttemptEpoch(1), TurnId(3), 3);
+    let mut f3 = EnvelopeFilter::new(AttemptId(10), AttemptEpoch(1), TurnId(3), id3);
     let evs3 = collect_until_terminated(&mut h3, &mut f3).await;
     assert!(evs3.iter().any(|e| matches!(e, ActorEvent::TurnTerminated { exit_code: None, .. })));
-
-    match prev_env {
-        Some(v) => std::env::set_var("ADE_CLAUDE_BIN", v),
-        None => std::env::remove_var("ADE_CLAUDE_BIN"),
-    }
 
     // Verify parse_claude_stream_json_line_with_session directly.
     let (sid, ev) = parse_claude_stream_json_line_with_session(
@@ -520,9 +708,13 @@ echo '{"type":"turn.completed","summary":"codex done"}'
 "#,
     );
 
-    let prev_env = std::env::var("ADE_CODEX_BIN").ok();
-    std::env::set_var("ADE_CODEX_BIN", &shim);
+    let shim_str = shim.to_string_lossy().to_string();
+    let _env_guard = EnvGuard::new(&[
+        ("ADE_CODEX_BIN", Some(&shim_str)),
+        ("ADE_CODEX_KEEP_USER_CONFIG", None),
+    ]);
 
+    let active_tier = auto_select_sandbox(SandboxTier::NativeLightweight).tier();
     let driver = CodexDriver::new(IsolationCapabilities::tier0_local("test", "shim"));
 
     // 1. NativeLightweight -> bypass outer nesting when native sandbox is active
@@ -534,16 +726,17 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         prompt: "implement feature".to_string(),
         role: DriverRole::Coder,
         resume: None,
-        sandbox_tier: SandboxTier::NativeLightweight,
+        sandbox_tier: active_tier,
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
     };
     let mut h1 = driver.start_live_turn(&spec_native).unwrap();
-    let mut f1 = EnvelopeFilter::new(AttemptId(20), AttemptEpoch(1), TurnId(1), 1);
+    let id1 = h1.driver_instance_id();
+    let mut f1 = EnvelopeFilter::new(AttemptId(20), AttemptEpoch(1), TurnId(1), id1);
     let evs1 = collect_until_terminated(&mut h1, &mut f1).await;
 
-    assert!(evs1.iter().any(|e| matches!(e, ActorEvent::ProgressUpdated { summary, .. } if summary == "codex working")));
+    assert!(evs1.iter().any(|e| matches!(e, ActorEvent::ProgressUpdated { summary, .. } if summary == "[assistant] codex working")));
     assert!(evs1.iter().any(|e| matches!(e, ActorEvent::RateLimitedOrOffline { auth_expired: false, .. })));
     assert!(evs1.iter().any(|e| matches!(e, ActorEvent::RateLimitedOrOffline { auth_expired: true, .. })));
     assert!(evs1.iter().any(|e| matches!(e, ActorEvent::TurnTerminated { exit_code: Some(0), .. })));
@@ -554,12 +747,15 @@ echo '{"type":"turn.completed","summary":"codex done"}'
 
     let args1 = std::fs::read_to_string(work_dir.join("codex_args.log")).unwrap();
     let lines1: Vec<&str> = args1.lines().collect();
-    if auto_select_sandbox(SandboxTier::NativeLightweight).tier() >= SandboxTier::NativeLightweight {
+    assert!(lines1.contains(&"--ignore-user-config"));
+    assert!(lines1.contains(&"--ignore-rules"));
+    assert!(lines1.contains(&"--skip-git-repo-check"));
+    if active_tier >= SandboxTier::NativeLightweight {
         assert!(lines1.contains(&"--dangerously-bypass-approvals-and-sandbox"));
         assert!(!lines1.contains(&"--sandbox"));
     }
 
-    // 2. LocalTrusted + resume -> --sandbox workspace-write
+    // 2. LocalTrusted + resume -> NEVER passes --sandbox on `exec resume`!
     let spec_local = TurnStartSpec {
         attempt_id: AttemptId(20),
         epoch: AttemptEpoch(1),
@@ -574,22 +770,36 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         extra_writable_paths: vec![],
     };
     let mut h2 = driver.start_live_turn(&spec_local).unwrap();
-    let mut f2 = EnvelopeFilter::new(AttemptId(20), AttemptEpoch(1), TurnId(2), 2);
+    let id2 = h2.driver_instance_id();
+    assert!(id2 > id1);
+    let mut f2 = EnvelopeFilter::new(AttemptId(20), AttemptEpoch(1), TurnId(2), id2);
     let evs2 = collect_until_terminated(&mut h2, &mut f2).await;
     assert!(evs2.iter().any(|e| matches!(e, ActorEvent::TurnTerminated { exit_code: Some(0), .. })));
 
+    // F-14: Re-spawning with the SAME TurnId (e.g. Level 2 cold-start retry) allocates a fresh
+    // globally unique driver_instance_id so (driver_instance_id, source_seq) never collides.
+    let mut h2_retry = driver
+        .start_live_turn_with_sandbox(&spec_local, Box::new(LocalTrustedSandbox))
+        .unwrap();
+    let id2_retry = h2_retry.driver_instance_id();
+    assert!(id2_retry > id2, "retry on same turn_id must allocate new driver_instance_id");
+    let mut f2_retry = EnvelopeFilter::new(AttemptId(20), AttemptEpoch(1), TurnId(2), id2_retry);
+    let _ = collect_until_terminated(&mut h2_retry, &mut f2_retry).await;
+
     let args2 = std::fs::read_to_string(work_dir.join("codex_args.log")).unwrap();
     let lines2: Vec<&str> = args2.lines().collect();
+    assert!(!lines2.contains(&"--sandbox"), "codex exec resume must NEVER pass --sandbox");
     assert_eq!(
         lines2,
         vec![
             "exec",
             "resume",
+            "--json",
+            "--ignore-user-config",
+            "--ignore-rules",
+            "--skip-git-repo-check",
             "codex-thread-99",
             "continue task",
-            "--json",
-            "--sandbox",
-            "workspace-write",
         ]
     );
 
@@ -601,15 +811,216 @@ echo '{"type":"turn.completed","summary":"codex done"}'
     };
     let ro_args = build_codex_args(&ro_spec, SandboxTier::LocalTrusted);
     assert!(ro_args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(ro_args.contains(&"--ignore-user-config".to_string()));
+    assert!(ro_args.contains(&"--ignore-rules".to_string()));
+    assert!(ro_args.contains(&"--skip-git-repo-check".to_string()));
 
     let (tid, ev_tf) = parse_codex_json_line(r#"{"type":"turn.failed","error":{"message":"need user input"}}"#);
     assert!(tid.is_none());
     assert!(matches!(ev_tf, Some(ActorEvent::ClarificationNeeded { .. })));
 
     let _clis = detect_installed_clis();
+}
 
-    match prev_env {
-        Some(v) => std::env::set_var("ADE_CODEX_BIN", v),
-        None => std::env::remove_var("ADE_CODEX_BIN"),
+#[test]
+fn codex_args_and_rich_event_parser() {
+    let _env_guard = EnvGuard::new(&[("ADE_CODEX_KEEP_USER_CONFIG", None)]);
+    let base_spec = TurnStartSpec {
+        attempt_id: AttemptId(30),
+        epoch: AttemptEpoch(1),
+        turn_id: TurnId(1),
+        work_dir: std::path::PathBuf::from("/tmp/repo"),
+        prompt: "fix bug".to_string(),
+        role: DriverRole::Coder,
+        resume: None,
+        sandbox_tier: SandboxTier::LocalTrusted,
+        kernel_port: None,
+        denied_read_paths: vec![],
+        extra_writable_paths: vec![],
+    };
+
+    // Fresh Tier 0 Coder -> --sandbox workspace-write + isolation flags
+    let fresh_t0 = build_codex_args(&base_spec, SandboxTier::LocalTrusted);
+    assert!(fresh_t0.windows(2).any(|w| w == ["--sandbox", "workspace-write"]));
+    assert!(fresh_t0.contains(&"--ignore-user-config".to_string()));
+    assert!(fresh_t0.contains(&"--ignore-rules".to_string()));
+    assert!(fresh_t0.contains(&"--skip-git-repo-check".to_string()));
+
+    // Fresh Tier 1 Coder -> --dangerously-bypass-approvals-and-sandbox
+    let fresh_t1 = build_codex_args(&base_spec, SandboxTier::NativeLightweight);
+    assert!(fresh_t1.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+    assert!(!fresh_t1.contains(&"--sandbox".to_string()));
+
+    // Fresh Tier 1 ReviewerReadOnly -> outer Seatbelt physically enforces read_only_cwd,
+    // so bypass inner Codex sandbox to avoid nested sandbox_apply EPERM crash.
+    let ro_fresh = TurnStartSpec {
+        role: DriverRole::ReviewerReadOnly,
+        ..base_spec.clone()
+    };
+    let ro_t1_args = build_codex_args(&ro_fresh, SandboxTier::NativeLightweight);
+    assert!(ro_t1_args.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+    assert!(!ro_t1_args.contains(&"--sandbox".to_string()));
+
+    // Fresh Tier 0 ReviewerReadOnly -> --sandbox read-only (no outer Seatbelt)
+    let ro_t0_args = build_codex_args(&ro_fresh, SandboxTier::LocalTrusted);
+    assert!(ro_t0_args.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(!ro_t0_args.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+
+    // Resume Tier 1 Coder -> bypass flag, no --sandbox
+    let resume_spec = TurnStartSpec {
+        resume: Some(ade_proto::SessionRef {
+            harness: "codex".to_string(),
+            cli_version: "stream-v1".to_string(),
+            session_id: "thr-123".to_string(),
+            last_turn: TurnId(1),
+        }),
+        ..base_spec.clone()
+    };
+    let res_t1 = build_codex_args(&resume_spec, SandboxTier::NativeLightweight);
+    assert!(res_t1.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+    assert!(!res_t1.contains(&"--sandbox".to_string()));
+    assert!(res_t1.contains(&"--ignore-rules".to_string()));
+    assert!(res_t1.contains(&"--skip-git-repo-check".to_string()));
+
+    // Resume Tier 0 ReviewerReadOnly -> converts to fresh exec --sandbox read-only (F-06)
+    let res_ro = TurnStartSpec {
+        role: DriverRole::ReviewerReadOnly,
+        ..resume_spec
+    };
+    let res_ro_t0 = build_codex_args(&res_ro, SandboxTier::LocalTrusted);
+    assert_ne!(res_ro_t0.get(1).map(String::as_str), Some("resume"));
+    assert!(res_ro_t0.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+    assert!(!res_ro_t0.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+
+    // Resume Tier 1 ReviewerReadOnly -> outer Seatbelt enforces read_only_cwd, bypass inner sandbox
+    let res_ro_t1 = build_codex_args(&res_ro, SandboxTier::NativeLightweight);
+    assert!(!res_ro_t1.contains(&"--sandbox".to_string()));
+    assert!(res_ro_t1.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+
+    // Rich structured event parsing
+    let (_, started) = parse_codex_json_line(r#"{"type":"turn.started"}"#);
+    assert!(matches!(started, Some(ActorEvent::ProgressUpdated { summary, .. }) if summary == "[status] Turn started"));
+
+    let (_, cmd_start) = parse_codex_json_line(
+        r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"cargo test -p ade-harness"}}"#,
+    );
+    assert!(matches!(cmd_start, Some(ActorEvent::ProgressUpdated { summary, .. }) if summary == "[cmd] cargo test -p ade-harness"));
+
+    let (_, cmd_done) = parse_codex_json_line(
+        r#"{"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"cargo test -p ade-harness","exit_code":0}}"#,
+    );
+    assert!(matches!(cmd_done, Some(ActorEvent::ProgressUpdated { summary, .. }) if summary == "[cmd-done] cargo test -p ade-harness (exit=0)"));
+
+    let (_, file_ev) = parse_codex_json_line(
+        r#"{"type":"item.completed","item":{"id":"i2","type":"file_change","changes":[{"path":"src/driver.rs","kind":"update"}]}}"#,
+    );
+    assert!(matches!(file_ev, Some(ActorEvent::ProgressUpdated { summary, .. }) if summary == "[file] update src/driver.rs"));
+
+    let (_, think_ev) = parse_codex_json_line(
+        r#"{"type":"item.completed","item":{"id":"i3","type":"reasoning","text":"checking edge cases"}}"#,
+    );
+    assert!(matches!(think_ev, Some(ActorEvent::ProgressUpdated { summary, .. }) if summary == "[thinking] checking edge cases"));
+
+    let (_, mcp_ev) = parse_codex_json_line(
+        r#"{"type":"item.started","item":{"id":"i4","type":"mcp_tool_call","server":"docs","tool":"search"}}"#,
+    );
+    assert!(matches!(mcp_ev, Some(ActorEvent::ProgressUpdated { summary, .. }) if summary == "[tool] docs/search"));
+
+    let (_, done_usage) = parse_codex_json_line(
+        r#"{"type":"turn.completed","usage":{"input_tokens":1500,"output_tokens":320}}"#,
+    );
+    assert!(matches!(
+        done_usage,
+        Some(ActorEvent::TurnTerminated {
+            exit_code: Some(0),
+            summary,
+            candidate_branch: None
+        }) if summary == "turn completed (in=1500, out=320)"
+    ));
+}
+
+#[test]
+fn claude_args_tiers_and_multi_block_stream_parser() {
+    let _env_guard = EnvGuard::new(&[("ADE_CLAUDE_KEEP_USER_MCP", None)]);
+    let base_spec = TurnStartSpec {
+        attempt_id: AttemptId(31),
+        epoch: AttemptEpoch(1),
+        turn_id: TurnId(1),
+        work_dir: std::path::PathBuf::from("/tmp/repo"),
+        prompt: "implement".to_string(),
+        role: DriverRole::Coder,
+        resume: None,
+        sandbox_tier: SandboxTier::LocalTrusted,
+        kernel_port: None,
+        denied_read_paths: vec![],
+        extra_writable_paths: vec![],
+    };
+
+    let t0 = build_claude_args_with_tier(&base_spec, SandboxTier::LocalTrusted);
+    assert!(t0.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+    assert!(t0.contains(&"--strict-mcp-config".to_string()));
+    assert!(!t0.contains(&"--settings".to_string()));
+
+    let t1 = build_claude_args_with_tier(&base_spec, SandboxTier::NativeLightweight);
+    assert!(t1.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
+    assert!(t1.windows(2).any(|w| w == ["--settings", r#"{"sandbox":{"enabled":false}}"#]));
+    assert!(t1.contains(&"--strict-mcp-config".to_string()));
+
+    let ro = TurnStartSpec {
+        role: DriverRole::ReviewerReadOnly,
+        sandbox_tier: SandboxTier::NativeLightweight,
+        ..base_spec.clone()
+    };
+    let ro_args = build_claude_args_with_tier(&ro, SandboxTier::NativeLightweight);
+    assert!(ro_args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+    assert!(ro_args.windows(2).any(|w| w == ["--settings", r#"{"sandbox":{"enabled":false}}"#]));
+    assert_eq!(build_claude_args(&ro), ro_args);
+
+    // Noisy internal system subtypes are suppressed while session_id is still captured
+    for noisy in ["init", "hook_started", "hook_response", "thinking_tokens"] {
+        let line = format!(r#"{{"type":"system","subtype":"{noisy}","session_id":"s-sys"}}"#);
+        let (sid, evs) = parse_claude_stream_json_events(&line);
+        assert_eq!(sid.as_deref(), Some("s-sys"));
+        assert!(evs.is_empty(), "noisy subtype {noisy} should be dropped");
     }
+    let (_, sys_meaningful) =
+        parse_claude_stream_json_events(r#"{"type":"system","subtype":"compact_boundary"}"#);
+    assert_eq!(sys_meaningful.len(), 1);
+    assert!(matches!(
+        &sys_meaningful[0],
+        ActorEvent::ProgressUpdated { summary, .. } if summary == "[status] compact_boundary"
+    ));
+
+    // Multi-block assistant message
+    let multi_line = r#"{"type":"assistant","session_id":"s-multi","message":{"content":[{"type":"thinking","thinking":"analyzing codebase"},{"type":"tool_use","name":"Read","input":{"file_path":"src/lib.rs"}},{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}},{"type":"tool_use","name":"Grep","input":{"pattern":"OnceLock"}},{"type":"tool_use","name":"WebFetch","input":{"url":"https://example.com"}},{"type":"text","text":"All checks look good"}]}}"#;
+    let (sid, events) = parse_claude_stream_json_events(multi_line);
+    assert_eq!(sid.as_deref(), Some("s-multi"));
+    let summaries: Vec<String> = events
+        .into_iter()
+        .map(|e| match e {
+            ActorEvent::ProgressUpdated { summary, .. } => summary,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![
+            "[thinking] analyzing codebase",
+            "[tool] Read: src/lib.rs",
+            "[tool] Bash: cargo test",
+            "[tool] Grep: OnceLock",
+            "[tool] WebFetch: https://example.com",
+            "[assistant] All checks look good",
+        ]
+    );
+
+    // User tool_result with is_error=true vs is_error=false
+    let user_err_line = r#"{"type":"user","session_id":"s-multi","message":{"content":[{"type":"tool_result","is_error":false,"content":"ok output"},{"type":"tool_result","is_error":true,"content":"Exit code 1: failed"}]}}"#;
+    let (_, err_events) = parse_claude_stream_json_events(user_err_line);
+    assert_eq!(err_events.len(), 1);
+    assert!(matches!(&err_events[0], ActorEvent::ProgressUpdated { summary, .. } if summary == "[tool-err] Exit code 1: failed"));
+
+    // Public re-export smoke check for parse_scutil_proxy_output
+    let parsed = parse_scutil_proxy_output("HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 6152\n");
+    assert_eq!(parsed.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:6152"));
 }

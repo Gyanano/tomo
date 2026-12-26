@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +14,13 @@ use tokio::sync::oneshot;
 const MAX_LIVE_EVENT_QUEUE: usize = 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
 
-use crate::sandbox::{auto_select_sandbox, CommandSpec, HarnessError, SandboxProvider};
+static NEXT_DRIVER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_driver_instance_id() -> u64 {
+    NEXT_DRIVER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+use crate::sandbox::{select_sandbox_strict, CommandSpec, HarnessError, SandboxProvider};
 use crate::supervisor::SupervisedProcess;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +58,10 @@ pub trait ActorHandler: Send {
     /// Returns true ONLY when the underlying physical OS process has been confirmed stopped.
     fn is_process_stopped(&self) -> bool {
         true
+    }
+    /// Returns the globally unique physical driver instance ID assigned to this turn handler.
+    fn driver_instance_id(&self) -> u64 {
+        0
     }
 }
 
@@ -176,13 +186,61 @@ fn classify_error_event(msg: &str) -> ActorEvent {
     })
 }
 
-/// Parses a Claude Code `--output-format stream-json` NDJSON line, returning an optional
-/// `session_id` and mapped `ActorEvent`.
-pub fn parse_claude_stream_json_line_with_session(
-    line: &str,
-) -> (Option<String>, Option<ActorEvent>) {
+fn compact_excerpt(s: &str, max_chars: usize) -> String {
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    let mut chars = collapsed.chars();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => out.push(c),
+            None => return out,
+        }
+    }
+    if chars.next().is_some() && max_chars > 1 {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+fn format_prefixed(prefix: &str, body: &str, max_total_chars: usize) -> String {
+    let budget = max_total_chars.saturating_sub(prefix.chars().count() + 1);
+    let excerpt = compact_excerpt(body, budget);
+    if excerpt.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix} {excerpt}")
+    }
+}
+
+fn extract_tool_result_text(content: Option<&serde_json::Value>) -> String {
+    let Some(val) = content else {
+        return String::new();
+    };
+    if let Some(s) = val.as_str() {
+        return s.to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|item| {
+                item.as_str()
+                    .or_else(|| item.get("text").and_then(|t| t.as_str()))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        return parts.join(" ");
+    }
+    String::new()
+}
+
+/// Parses a Claude Code `--output-format stream-json` NDJSON line into an optional
+/// `session_id` and all structured `ActorEvent`s contained in that line (supporting
+/// multi-block `/message/content` arrays).
+pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<ActorEvent>) {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
-        return (None, None);
+        return (None, Vec::new());
     };
     let session_id = val
         .get("session_id")
@@ -191,27 +249,122 @@ pub fn parse_claude_stream_json_line_with_session(
         .map(str::to_string);
 
     let Some(ty) = val.get("type").and_then(|s| s.as_str()) else {
-        return (session_id, None);
+        return (session_id, Vec::new());
     };
-    let event = match ty {
-        "system" => Some(ActorEvent::ProgressUpdated {
-            summary: val
+
+    let mut events = Vec::new();
+    match ty {
+        "system" => {
+            let subtype = val
                 .get("subtype")
                 .and_then(|s| s.as_str())
                 .unwrap_or("system")
-                .to_string(),
-            percent: None,
-        }),
+                .trim();
+            if !matches!(
+                subtype,
+                "hook_started" | "hook_response" | "init" | "thinking_tokens"
+            ) && !subtype.is_empty()
+            {
+                events.push(ActorEvent::ProgressUpdated {
+                    summary: format_prefixed("[status]", subtype, 240),
+                    percent: None,
+                });
+            }
+        }
         "assistant" => {
-            let text = val
-                .pointer("/message/content/0/text")
-                .and_then(|s| s.as_str())
-                .unwrap_or("assistant step")
-                .to_string();
-            Some(ActorEvent::ProgressUpdated {
-                summary: text.chars().take(240).collect(),
-                percent: None,
-            })
+            if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                for block in blocks {
+                    match block.get("type").and_then(|s| s.as_str()) {
+                        Some("tool_use") => {
+                            let name = block
+                                .get("name")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("tool");
+                            let key_arg = block.get("input").and_then(|input| {
+                                ["file_path", "command", "pattern", "path", "url"]
+                                    .into_iter()
+                                    .find_map(|k| {
+                                        input
+                                            .get(k)
+                                            .and_then(|v| v.as_str())
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                    })
+                            });
+                            let summary = match key_arg {
+                                Some(arg) => format_prefixed(&format!("[tool] {name}:"), arg, 240),
+                                None => format_prefixed("[tool]", name, 240),
+                            };
+                            events.push(ActorEvent::ProgressUpdated {
+                                summary,
+                                percent: None,
+                            });
+                        }
+                        Some("thinking") => {
+                            let thinking = block
+                                .get("thinking")
+                                .and_then(|s| s.as_str())
+                                .or_else(|| block.get("text").and_then(|s| s.as_str()))
+                                .unwrap_or("")
+                                .trim();
+                            if !thinking.is_empty() {
+                                events.push(ActorEvent::ProgressUpdated {
+                                    summary: format_prefixed("[thinking]", thinking, 240),
+                                    percent: None,
+                                });
+                            }
+                        }
+                        Some("text") => {
+                            let text = block
+                                .get("text")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !text.is_empty() {
+                                events.push(ActorEvent::ProgressUpdated {
+                                    summary: format_prefixed("[assistant]", text, 240),
+                                    percent: None,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let Some(text) = val
+                .pointer("/message/content")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                events.push(ActorEvent::ProgressUpdated {
+                    summary: format_prefixed("[assistant]", text, 240),
+                    percent: None,
+                });
+            }
+        }
+        "user" => {
+            if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                for block in blocks {
+                    let is_tool_result =
+                        block.get("type").and_then(|s| s.as_str()) == Some("tool_result");
+                    let is_err = block
+                        .get("is_error")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(false);
+                    if is_tool_result && is_err {
+                        let raw = extract_tool_result_text(block.get("content"));
+                        let body = if raw.trim().is_empty() {
+                            "tool error"
+                        } else {
+                            raw.as_str()
+                        };
+                        events.push(ActorEvent::ProgressUpdated {
+                            summary: format_prefixed("[tool-err]", body, 240),
+                            percent: None,
+                        });
+                    }
+                }
+            }
         }
         "result" => {
             let is_error = val.get("is_error").and_then(|b| b.as_bool()).unwrap_or(false);
@@ -222,14 +375,14 @@ pub fn parse_claude_stream_json_line_with_session(
                 .to_string();
             if is_error {
                 if let Some(rate_or_auth) = classify_rate_limit_or_auth(&result_text) {
-                    return (session_id, Some(rate_or_auth));
+                    return (session_id, vec![rate_or_auth]);
                 }
             }
-            Some(ActorEvent::TurnTerminated {
+            events.push(ActorEvent::TurnTerminated {
                 exit_code: Some(if is_error { 1 } else { 0 }),
                 summary: result_text.chars().take(240).collect(),
                 candidate_branch: None,
-            })
+            });
         }
         "error" => {
             let msg = val
@@ -238,16 +391,120 @@ pub fn parse_claude_stream_json_line_with_session(
                 .or_else(|| val.pointer("/error/message").and_then(|s| s.as_str()))
                 .or_else(|| val.get("message").and_then(|s| s.as_str()))
                 .unwrap_or("unknown error");
-            Some(classify_error_event(msg))
+            events.push(classify_error_event(msg));
         }
-        _ => None,
-    };
-    (session_id, event)
+        _ => {}
+    }
+    (session_id, events)
+}
+
+/// Parses a Claude Code `--output-format stream-json` NDJSON line, returning an optional
+/// `session_id` and the first mapped `ActorEvent`.
+pub fn parse_claude_stream_json_line_with_session(
+    line: &str,
+) -> (Option<String>, Option<ActorEvent>) {
+    let (session_id, events) = parse_claude_stream_json_events(line);
+    (session_id, events.into_iter().next())
 }
 
 /// Thin parser for Claude Code `--output-format stream-json` NDJSON lines into the 7 `ActorEvent`s.
 pub fn parse_claude_stream_json_line(line: &str) -> Option<ActorEvent> {
     parse_claude_stream_json_line_with_session(line).1
+}
+
+fn extract_codex_command(item: &serde_json::Value) -> String {
+    if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
+        return cmd.to_string();
+    }
+    if let Some(arr) = item.get("command").and_then(|v| v.as_array()) {
+        let parts: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+        if !parts.is_empty() {
+            return parts.join(" ");
+        }
+    }
+    "command".to_string()
+}
+
+fn format_codex_file_change(item: &serde_json::Value) -> Option<String> {
+    if let Some(changes) = item.get("changes").and_then(|v| v.as_array()) {
+        if !changes.is_empty() {
+            let mut parts = Vec::new();
+            for ch in changes.iter().take(4) {
+                let path = ch.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let kind = ch.get("kind").and_then(|v| v.as_str()).unwrap_or("").trim();
+                match (kind.is_empty(), path.is_empty()) {
+                    (false, false) => parts.push(format!("{kind} {path}")),
+                    (true, false) => parts.push(path.to_string()),
+                    (false, true) => parts.push(kind.to_string()),
+                    (true, true) => {}
+                }
+            }
+            if changes.len() > 4 {
+                parts.push(format!("+{} more", changes.len() - 4));
+            }
+            if !parts.is_empty() {
+                return Some(parts.join(", "));
+            }
+        }
+    }
+    let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let kind = item.get("kind").and_then(|v| v.as_str()).unwrap_or("").trim();
+    match (kind.is_empty(), path.is_empty()) {
+        (false, false) => Some(format!("{kind} {path}")),
+        (true, false) => Some(path.to_string()),
+        (false, true) => Some(kind.to_string()),
+        (true, true) => None,
+    }
+}
+
+fn extract_codex_reasoning(item: &serde_json::Value) -> Option<String> {
+    if let Some(s) = item
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    if let Some(s) = item
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = item.get("summary").and_then(|v| v.as_array()) {
+        let joined: Vec<&str> = arr
+            .iter()
+            .filter_map(|v| {
+                v.as_str()
+                    .or_else(|| v.get("text").and_then(|t| t.as_str()))
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            return Some(joined.join(" "));
+        }
+    }
+    None
+}
+
+fn format_codex_mcp_tool(item: &serde_json::Value) -> String {
+    let tool = item
+        .get("tool")
+        .and_then(|s| s.as_str())
+        .or_else(|| item.get("name").and_then(|s| s.as_str()))
+        .unwrap_or("mcp_tool");
+    match item
+        .get("server")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        Some(srv) => format!("{srv}/{tool}"),
+        None => tool.to_string(),
+    }
 }
 
 /// Parses a Codex `--json` NDJSON line, returning an optional `thread_id` (as `session_id`)
@@ -277,20 +534,98 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
             }
             None
         }
+        "turn.started" => Some(ActorEvent::ProgressUpdated {
+            summary: "[status] Turn started".to_string(),
+            percent: None,
+        }),
+        "item.started" => {
+            let item = val.get("item");
+            let item_type = item.and_then(|i| i.get("type")).and_then(|s| s.as_str());
+            match (item, item_type) {
+                (Some(it), Some("command_execution")) => {
+                    let cmd = extract_codex_command(it);
+                    Some(ActorEvent::ProgressUpdated {
+                        summary: format_prefixed("[cmd]", &cmd, 240),
+                        percent: None,
+                    })
+                }
+                (Some(it), Some("file_change")) => {
+                    format_codex_file_change(it).map(|detail| ActorEvent::ProgressUpdated {
+                        summary: format_prefixed("[file]", &detail, 240),
+                        percent: None,
+                    })
+                }
+                (Some(it), Some("reasoning")) => {
+                    extract_codex_reasoning(it).map(|text| ActorEvent::ProgressUpdated {
+                        summary: format_prefixed("[thinking]", &text, 240),
+                        percent: None,
+                    })
+                }
+                (Some(it), Some("mcp_tool_call")) => {
+                    let tool = format_codex_mcp_tool(it);
+                    Some(ActorEvent::ProgressUpdated {
+                        summary: format_prefixed("[tool]", &tool, 240),
+                        percent: None,
+                    })
+                }
+                _ => None,
+            }
+        }
         "item.completed" => {
-            let item_type = val.pointer("/item/type").and_then(|s| s.as_str());
-            if item_type == Some("agent_message") {
-                let text = val
-                    .pointer("/item/text")
-                    .and_then(|s| s.as_str())
-                    .or_else(|| val.pointer("/item/message").and_then(|s| s.as_str()))
-                    .unwrap_or("agent message");
-                Some(ActorEvent::ProgressUpdated {
-                    summary: text.chars().take(240).collect(),
-                    percent: None,
-                })
-            } else {
-                None
+            let item = val.get("item");
+            let item_type = item.and_then(|i| i.get("type")).and_then(|s| s.as_str());
+            match (item, item_type) {
+                (Some(it), Some("agent_message")) => {
+                    let text = it
+                        .get("text")
+                        .and_then(|s| s.as_str())
+                        .or_else(|| it.get("message").and_then(|s| s.as_str()))
+                        .unwrap_or("agent message");
+                    Some(ActorEvent::ProgressUpdated {
+                        summary: format_prefixed("[assistant]", text, 240),
+                        percent: None,
+                    })
+                }
+                (Some(it), Some("command_execution")) => {
+                    let cmd = extract_codex_command(it);
+                    let exit_code = it
+                        .get("exit_code")
+                        .and_then(|v| v.as_i64())
+                        .or_else(|| it.get("exitCode").and_then(|v| v.as_i64()));
+                    let exit_str = match exit_code {
+                        Some(code) => format!("(exit={code})"),
+                        None => "(exit=?)".to_string(),
+                    };
+                    let prefix = "[cmd-done]";
+                    let budget = 240usize.saturating_sub(prefix.len() + 2 + exit_str.len());
+                    let cmd_excerpt = compact_excerpt(&cmd, budget);
+                    Some(ActorEvent::ProgressUpdated {
+                        summary: format!("{prefix} {cmd_excerpt} {exit_str}"),
+                        percent: None,
+                    })
+                }
+                (Some(it), Some("file_change")) => {
+                    let detail =
+                        format_codex_file_change(it).unwrap_or_else(|| "file_change".to_string());
+                    Some(ActorEvent::ProgressUpdated {
+                        summary: format_prefixed("[file]", &detail, 240),
+                        percent: None,
+                    })
+                }
+                (Some(it), Some("reasoning")) => {
+                    extract_codex_reasoning(it).map(|text| ActorEvent::ProgressUpdated {
+                        summary: format_prefixed("[thinking]", &text, 240),
+                        percent: None,
+                    })
+                }
+                (Some(it), Some("mcp_tool_call")) => {
+                    let tool = format_codex_mcp_tool(it);
+                    Some(ActorEvent::ProgressUpdated {
+                        summary: format_prefixed("[tool]", &tool, 240),
+                        percent: None,
+                    })
+                }
+                _ => None,
             }
         }
         "error" | "turn.failed" => {
@@ -303,17 +638,28 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
             Some(classify_error_event(msg))
         }
         "turn.completed" => {
-            let summary = val
+            let base = val
                 .get("summary")
                 .and_then(|s| s.as_str())
                 .or_else(|| val.get("result").and_then(|s| s.as_str()))
-                .unwrap_or("turn completed")
-                .chars()
-                .take(240)
-                .collect();
+                .unwrap_or("turn completed");
+            let usage_note = val.get("usage").and_then(|u| {
+                let input = u.get("input_tokens").and_then(|v| v.as_u64());
+                let output = u.get("output_tokens").and_then(|v| v.as_u64());
+                match (input, output) {
+                    (Some(i), Some(o)) => Some(format!("in={i}, out={o}")),
+                    (Some(i), None) => Some(format!("in={i}")),
+                    (None, Some(o)) => Some(format!("out={o}")),
+                    (None, None) => None,
+                }
+            });
+            let summary_full = match usage_note {
+                Some(note) => format!("{base} ({note})"),
+                None => base.to_string(),
+            };
             Some(ActorEvent::TurnTerminated {
                 exit_code: Some(0),
-                summary,
+                summary: summary_full.chars().take(240).collect(),
                 candidate_branch: None,
             })
         }
@@ -322,10 +668,20 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
     (session_id, event)
 }
 
-/// Builds CLI arguments for `claude` in headless stream-json mode.
-pub fn build_claude_args(spec: &TurnStartSpec) -> Vec<String> {
+fn parse_codex_json_events(line: &str) -> (Option<String>, Vec<ActorEvent>) {
+    let (sid, ev) = parse_codex_json_line(line);
+    (sid, ev.into_iter().collect())
+}
+
+/// Builds CLI arguments for `claude` in headless stream-json mode, accounting for the active
+fn build_claude_args_inner(
+    spec: &TurnStartSpec,
+    outer_tier: SandboxTier,
+    keep_user_mcp: bool,
+) -> Vec<String> {
     let permission_mode = match spec.role {
         DriverRole::ReviewerReadOnly => "plan",
+        DriverRole::Coder if outer_tier >= SandboxTier::NativeLightweight => "bypassPermissions",
         DriverRole::Coder => "acceptEdits",
     };
     let mut args = vec![
@@ -338,6 +694,15 @@ pub fn build_claude_args(spec: &TurnStartSpec) -> Vec<String> {
         "--permission-mode".to_string(),
         permission_mode.to_string(),
     ];
+    if outer_tier >= SandboxTier::NativeLightweight {
+        // Prevent nested macOS Seatbelt `Exit code 71 sandbox_apply: Operation not permitted`
+        // inside TOMO's outer sandbox.
+        args.push("--settings".to_string());
+        args.push(r#"{"sandbox":{"enabled":false}}"#.to_string());
+    }
+    if !keep_user_mcp {
+        args.push("--strict-mcp-config".to_string());
+    }
     if let Some(ref s) = spec.resume {
         if !s.session_id.starts_with('-') && !s.session_id.is_empty() {
             args.push("--resume".to_string());
@@ -351,47 +716,72 @@ pub fn build_claude_args(spec: &TurnStartSpec) -> Vec<String> {
     args
 }
 
-/// Builds CLI arguments for `codex exec` with §6.2 sandbox nesting negotiation.
-pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<String> {
-    let mut nesting_flags = Vec::new();
-    // Never bypass sandbox/approvals for ReviewerReadOnly; always enforce read-only sandbox!
-    if outer_tier >= SandboxTier::NativeLightweight && spec.role == DriverRole::Coder {
-        nesting_flags.push("--dangerously-bypass-approvals-and-sandbox".to_string());
-    } else {
-        let mode = match spec.role {
-            DriverRole::ReviewerReadOnly => "read-only",
-            DriverRole::Coder => "workspace-write",
-        };
-        nesting_flags.push("--sandbox".to_string());
-        nesting_flags.push(mode.to_string());
-    }
+/// Builds CLI arguments for `claude` in headless stream-json mode, accounting for the active
+/// outer sandbox tier.
+pub fn build_claude_args_with_tier(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<String> {
+    let keep_user_mcp = std::env::var("ADE_CLAUDE_KEEP_USER_MCP").ok().as_deref() == Some("1");
+    build_claude_args_inner(spec, outer_tier, keep_user_mcp)
+}
 
-    if let Some(ref s) = spec.resume {
-        let mut args = vec![
-            "exec".to_string(),
-            "resume".to_string(),
-            s.session_id.clone(),
-        ];
-        if spec.prompt.starts_with('-') {
-            args.push("--json".to_string());
-            args.extend(nesting_flags);
-            args.push("--".to_string());
-            args.push(spec.prompt.clone());
-        } else {
-            args.push(spec.prompt.clone());
-            args.push("--json".to_string());
-            args.extend(nesting_flags);
+/// Backward-compatible wrapper around `build_claude_args_with_tier` using `spec.sandbox_tier`.
+pub fn build_claude_args(spec: &TurnStartSpec) -> Vec<String> {
+    build_claude_args_with_tier(spec, spec.sandbox_tier)
+}
+
+fn build_codex_args_inner(
+    spec: &TurnStartSpec,
+    outer_tier: SandboxTier,
+    keep_user_config: bool,
+) -> Vec<String> {
+    let mut common_flags = vec!["--json".to_string()];
+    if !keep_user_config {
+        common_flags.push("--ignore-user-config".to_string());
+    }
+    common_flags.push("--ignore-rules".to_string());
+    common_flags.push("--skip-git-repo-check".to_string());
+
+    // On Tier 0 (no outer Seatbelt), `codex exec resume` cannot accept `--sandbox read-only`,
+    // so never allow `ReviewerReadOnly` to resume an existing writable thread without read-only
+    // confinement; fall back to fresh `exec --sandbox read-only` instead (F-06).
+    let effective_resume = match (&spec.resume, spec.role, outer_tier) {
+        (Some(_), DriverRole::ReviewerReadOnly, tier) if tier < SandboxTier::NativeLightweight => {
+            None
         }
+        (res, _, _) => res.as_ref(),
+    };
+
+    if let Some(s) = effective_resume {
+        // `codex exec resume` does NOT accept `--sandbox`; only pass bypass flag when
+        // outer NativeLightweight+ Seatbelt physically enforces cwd isolation (incl. read_only_cwd).
+        let mut args = vec!["exec".to_string(), "resume".to_string()];
+        args.extend(common_flags);
+        if outer_tier >= SandboxTier::NativeLightweight {
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+        }
+        if spec.prompt.starts_with('-') {
+            args.push("--".to_string());
+        }
+        args.push(s.session_id.clone());
+        args.push(spec.prompt.clone());
         args
     } else {
-        let mut args = vec![
-            "exec".to_string(),
-            "--json".to_string(),
-            "--ignore-rules".to_string(),
-            "-C".to_string(),
-            spec.work_dir.to_string_lossy().to_string(),
-        ];
-        args.extend(nesting_flags);
+        let mut args = vec!["exec".to_string()];
+        args.extend(common_flags);
+        args.push("-C".to_string());
+        args.push(spec.work_dir.to_string_lossy().to_string());
+        if outer_tier >= SandboxTier::NativeLightweight {
+            // Outer Seatbelt physically enforces `read_only_cwd` for ReviewerReadOnly and
+            // worktree confinement for Coder; bypass inner Codex Seatbelt to avoid nested
+            // `sandbox_apply` failures on macOS.
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+        } else {
+            let mode = match spec.role {
+                DriverRole::ReviewerReadOnly => "read-only",
+                DriverRole::Coder => "workspace-write",
+            };
+            args.push("--sandbox".to_string());
+            args.push(mode.to_string());
+        }
         if spec.prompt.starts_with('-') {
             args.push("--".to_string());
         }
@@ -400,7 +790,15 @@ pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<St
     }
 }
 
+/// Builds CLI arguments for `codex exec` / `codex exec resume` with §6.2 sandbox nesting negotiation.
+pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<String> {
+    let keep_user_config =
+        std::env::var("ADE_CODEX_KEEP_USER_CONFIG").ok().as_deref() == Some("1");
+    build_codex_args_inner(spec, outer_tier, keep_user_config)
+}
+
 struct LiveActorHandler {
+    driver_instance_id: u64,
     events: Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
     session_ref: Arc<Mutex<Option<SessionRef>>>,
     process_stopped: Arc<AtomicBool>,
@@ -432,6 +830,10 @@ impl ActorHandler for LiveActorHandler {
     fn is_process_stopped(&self) -> bool {
         self.process_stopped.load(Ordering::SeqCst)
     }
+
+    fn driver_instance_id(&self) -> u64 {
+        self.driver_instance_id
+    }
 }
 
 impl Drop for LiveActorHandler {
@@ -449,26 +851,29 @@ fn build_turn_command_spec(
     spec: &TurnStartSpec,
 ) -> CommandSpec {
     let mut writable_paths = Vec::new();
+    // Always grant CLI runtime access to TMPDIR and its own config dir (even for ReviewerReadOnly)
+    // so Codex/Claude can initialize in-process helpers/PATH aliases without failing with EPERM,
+    // while `read_only_cwd` physically blocks all writes inside `spec.work_dir`.
+    if let Ok(tmpdir) = std::env::var("TMPDIR") {
+        if !tmpdir.is_empty() {
+            writable_paths.push(PathBuf::from(tmpdir));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home_path = PathBuf::from(home);
+        let config_dir = home_path.join(dot_config_dir);
+        if config_dir.exists() {
+            writable_paths.push(config_dir);
+        }
+        if dot_config_dir == ".claude" {
+            let claude_json = home_path.join(".claude.json");
+            if claude_json.exists() {
+                writable_paths.push(claude_json);
+            }
+        }
+    }
     if spec.role == DriverRole::Coder {
         writable_paths.push(spec.work_dir.clone());
-        if let Ok(tmpdir) = std::env::var("TMPDIR") {
-            if !tmpdir.is_empty() {
-                writable_paths.push(PathBuf::from(tmpdir));
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            let home_path = PathBuf::from(home);
-            let config_dir = home_path.join(dot_config_dir);
-            if config_dir.exists() {
-                writable_paths.push(config_dir);
-            }
-            if dot_config_dir == ".claude" {
-                let claude_json = home_path.join(".claude.json");
-                if claude_json.exists() {
-                    writable_paths.push(claude_json);
-                }
-            }
-        }
         writable_paths.extend(spec.extra_writable_paths.iter().cloned());
     }
 
@@ -481,6 +886,7 @@ fn build_turn_command_spec(
         writable_paths,
         denied_read_paths: spec.denied_read_paths.clone(),
         kernel_port: spec.kernel_port,
+        read_only_cwd: spec.role == DriverRole::ReviewerReadOnly,
     }
 }
 
@@ -489,6 +895,7 @@ fn push_envelope(
     attempt_id: AttemptId,
     epoch: AttemptEpoch,
     turn_id: TurnId,
+    driver_instance_id: u64,
     next_seq: &mut u64,
     payload: ActorEvent,
 ) {
@@ -510,7 +917,7 @@ fn push_envelope(
             attempt_id,
             attempt_epoch: epoch,
             turn_id,
-            driver_instance_id: turn_id.0,
+            driver_instance_id,
             source_seq: seq,
             caused_by_command: None,
             applied_command_seq: None,
@@ -558,7 +965,7 @@ fn spawn_live_turn(
     args: Vec<String>,
     spec: &TurnStartSpec,
     sandbox: Box<dyn SandboxProvider>,
-    parser: fn(&str) -> (Option<String>, Option<ActorEvent>),
+    parser: fn(&str) -> (Option<String>, Vec<ActorEvent>),
 ) -> Result<Box<dyn ActorHandler>, HarnessError> {
     let rt = tokio::runtime::Handle::try_current().map_err(|_| {
         HarnessError::Driver("live harness turn requires an active tokio runtime".to_string())
@@ -586,6 +993,7 @@ fn spawn_live_turn(
     let attempt_id = spec.attempt_id;
     let epoch = spec.epoch;
     let turn_id = spec.turn_id;
+    let driver_instance_id = allocate_driver_instance_id();
 
     rt.spawn(async move {
         let _prepared_guard = prepared;
@@ -624,7 +1032,7 @@ fn spawn_live_turn(
                 line_res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
                     match line_res {
                         Ok(Some(line)) => {
-                            let (maybe_sid, maybe_ev) = parser(&line);
+                            let (maybe_sid, parsed_events) = parser(&line);
                             if let Some(sid) = maybe_sid {
                                 // Validate SessionRef immutability & safe format (F-11):
                                 // bind once per turn; ignore unexpected session_id drift or flag-like values.
@@ -645,7 +1053,7 @@ fn spawn_live_turn(
                                     }
                                 }
                             }
-                            if let Some(ev) = maybe_ev {
+                            for ev in parsed_events {
                                 if matches!(ev, ActorEvent::TurnTerminated { .. }) {
                                     // Hold TurnTerminated until OS child exit is confirmed (F-07)
                                     deferred_terminated = Some(ev);
@@ -655,6 +1063,7 @@ fn spawn_live_turn(
                                         attempt_id,
                                         epoch,
                                         turn_id,
+                                        driver_instance_id,
                                         &mut next_seq,
                                         ev,
                                     );
@@ -673,6 +1082,7 @@ fn spawn_live_turn(
                 attempt_id,
                 epoch,
                 turn_id,
+                driver_instance_id,
                 &mut next_seq,
                 ActorEvent::TurnTerminated {
                     exit_code: None,
@@ -716,6 +1126,7 @@ fn spawn_live_turn(
                     attempt_id,
                     epoch,
                     turn_id,
+                    driver_instance_id,
                     &mut next_seq,
                     ev,
                 );
@@ -745,6 +1156,7 @@ fn spawn_live_turn(
             attempt_id,
             epoch,
             turn_id,
+            driver_instance_id,
             &mut next_seq,
             ActorEvent::TurnTerminated {
                 exit_code,
@@ -755,6 +1167,7 @@ fn spawn_live_turn(
     });
 
     Ok(Box::new(LiveActorHandler {
+        driver_instance_id,
         events,
         session_ref,
         process_stopped,
@@ -773,10 +1186,18 @@ impl ClaudeCodeDriver {
         Self { isolation }
     }
 
-    pub fn start_live_turn(&self, spec: &TurnStartSpec) -> Result<Box<dyn ActorHandler>, HarnessError> {
+    /// Starts a live Claude turn using an already-admitted `SandboxProvider` (F-15),
+    /// preventing silent tier downgrades after kernel state admission.
+    pub fn start_live_turn_with_sandbox(
+        &self,
+        spec: &TurnStartSpec,
+        sandbox: Box<dyn SandboxProvider>,
+    ) -> Result<Box<dyn ActorHandler>, HarnessError> {
+        if sandbox.tier() < spec.sandbox_tier {
+            return Err(HarnessError::SandboxUnavailable(spec.sandbox_tier));
+        }
         let bin = resolve_driver_binary("ADE_CLAUDE_BIN", "claude")?;
-        let sandbox = auto_select_sandbox(spec.sandbox_tier);
-        let args = build_claude_args(spec);
+        let args = build_claude_args_with_tier(spec, sandbox.tier());
         spawn_live_turn(
             "claude-code",
             ".claude",
@@ -784,8 +1205,13 @@ impl ClaudeCodeDriver {
             args,
             spec,
             sandbox,
-            parse_claude_stream_json_line_with_session,
+            parse_claude_stream_json_events,
         )
+    }
+
+    pub fn start_live_turn(&self, spec: &TurnStartSpec) -> Result<Box<dyn ActorHandler>, HarnessError> {
+        let sandbox = select_sandbox_strict(spec.sandbox_tier)?;
+        self.start_live_turn_with_sandbox(spec, sandbox)
     }
 }
 
@@ -839,9 +1265,17 @@ impl CodexDriver {
         Self { isolation }
     }
 
-    pub fn start_live_turn(&self, spec: &TurnStartSpec) -> Result<Box<dyn ActorHandler>, HarnessError> {
+    /// Starts a live Codex turn using an already-admitted `SandboxProvider` (F-15),
+    /// preventing silent tier downgrades after kernel state admission.
+    pub fn start_live_turn_with_sandbox(
+        &self,
+        spec: &TurnStartSpec,
+        sandbox: Box<dyn SandboxProvider>,
+    ) -> Result<Box<dyn ActorHandler>, HarnessError> {
+        if sandbox.tier() < spec.sandbox_tier {
+            return Err(HarnessError::SandboxUnavailable(spec.sandbox_tier));
+        }
         let bin = resolve_driver_binary("ADE_CODEX_BIN", "codex")?;
-        let sandbox = auto_select_sandbox(spec.sandbox_tier);
         let args = build_codex_args(spec, sandbox.tier());
         spawn_live_turn(
             "codex",
@@ -850,8 +1284,13 @@ impl CodexDriver {
             args,
             spec,
             sandbox,
-            parse_codex_json_line,
+            parse_codex_json_events,
         )
+    }
+
+    pub fn start_live_turn(&self, spec: &TurnStartSpec) -> Result<Box<dyn ActorHandler>, HarnessError> {
+        let sandbox = select_sandbox_strict(spec.sandbox_tier)?;
+        self.start_live_turn_with_sandbox(spec, sandbox)
     }
 }
 
@@ -957,6 +1396,10 @@ impl ActorHandler for MockHandler {
             last_turn: self.turn_id,
         })
     }
+
+    fn driver_instance_id(&self) -> u64 {
+        self.driver_instance_id
+    }
 }
 
 impl HarnessDriver for MockScriptedDriver {
@@ -986,10 +1429,105 @@ impl HarnessDriver for MockScriptedDriver {
             attempt_id,
             epoch,
             turn_id,
-            driver_instance_id: turn_id.0,
+            driver_instance_id: allocate_driver_instance_id(),
             next_seq: 1,
             events: Arc::clone(&self.events),
             queued_steers: Vec::new(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_spec(role: DriverRole, resume: Option<SessionRef>) -> TurnStartSpec {
+        TurnStartSpec {
+            attempt_id: AttemptId(1),
+            epoch: AttemptEpoch(1),
+            turn_id: TurnId(1),
+            work_dir: PathBuf::from("/tmp/ws"),
+            prompt: "check code".to_string(),
+            role,
+            resume,
+            sandbox_tier: SandboxTier::LocalTrusted,
+            kernel_port: None,
+            denied_read_paths: vec![],
+            extra_writable_paths: vec![],
+        }
+    }
+
+    #[test]
+    fn claude_args_inner_is_env_independent_and_sets_nested_sandbox_disable() {
+        let coder = sample_spec(DriverRole::Coder, None);
+        let t0 = build_claude_args_inner(&coder, SandboxTier::LocalTrusted, false);
+        assert!(t0.windows(2).any(|w| w == ["--permission-mode", "acceptEdits"]));
+        assert!(t0.contains(&"--strict-mcp-config".to_string()));
+        assert!(!t0.contains(&"--settings".to_string()));
+
+        let t1 = build_claude_args_inner(&coder, SandboxTier::NativeLightweight, false);
+        assert!(t1.windows(2).any(|w| w == ["--permission-mode", "bypassPermissions"]));
+        assert!(t1.windows(2).any(|w| w == ["--settings", r#"{"sandbox":{"enabled":false}}"#]));
+        assert!(t1.contains(&"--strict-mcp-config".to_string()));
+
+        let keep_mcp = build_claude_args_inner(&coder, SandboxTier::NativeLightweight, true);
+        assert!(!keep_mcp.contains(&"--strict-mcp-config".to_string()));
+
+        let reviewer = sample_spec(DriverRole::ReviewerReadOnly, None);
+        let ro_t1 = build_claude_args_inner(&reviewer, SandboxTier::NativeLightweight, false);
+        assert!(ro_t1.windows(2).any(|w| w == ["--permission-mode", "plan"]));
+        assert!(ro_t1.windows(2).any(|w| w == ["--settings", r#"{"sandbox":{"enabled":false}}"#]));
+    }
+
+    #[test]
+    fn codex_args_inner_enforces_tier_and_readonly_invariants() {
+        let resume = Some(SessionRef {
+            harness: "codex".to_string(),
+            cli_version: "stream-v1".to_string(),
+            session_id: "thr-1".to_string(),
+            last_turn: TurnId(1),
+        });
+
+        let ro_fresh = sample_spec(DriverRole::ReviewerReadOnly, None);
+        let ro_t0 = build_codex_args_inner(&ro_fresh, SandboxTier::LocalTrusted, false);
+        assert!(ro_t0.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(ro_t0.contains(&"--ignore-user-config".to_string()));
+
+        let ro_t1 = build_codex_args_inner(&ro_fresh, SandboxTier::NativeLightweight, false);
+        assert!(ro_t1.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(!ro_t1.contains(&"--sandbox".to_string()));
+
+        // Tier 0 ReviewerReadOnly + resume falls back to fresh exec --sandbox read-only (F-06)
+        let ro_resume = sample_spec(DriverRole::ReviewerReadOnly, resume.clone());
+        let ro_res_t0 = build_codex_args_inner(&ro_resume, SandboxTier::LocalTrusted, false);
+        assert_eq!(ro_res_t0.first().map(String::as_str), Some("exec"));
+        assert_ne!(ro_res_t0.get(1).map(String::as_str), Some("resume"));
+        assert!(ro_res_t0.windows(2).any(|w| w == ["--sandbox", "read-only"]));
+        assert!(!ro_res_t0.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+
+        // Tier 1 ReviewerReadOnly + resume uses bypass because outer Seatbelt enforces read_only_cwd
+        let ro_res_t1 = build_codex_args_inner(&ro_resume, SandboxTier::NativeLightweight, false);
+        assert_eq!(ro_res_t1.get(1).map(String::as_str), Some("resume"));
+        assert!(ro_res_t1.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+        assert!(!ro_res_t1.contains(&"--sandbox".to_string()));
+
+        // Tier 0 keep_user_config toggle
+        let coder_keep = build_codex_args_inner(&sample_spec(DriverRole::Coder, resume), SandboxTier::LocalTrusted, true);
+        assert!(!coder_keep.contains(&"--ignore-user-config".to_string()));
+        assert!(!coder_keep.contains(&"--sandbox".to_string()));
+        assert!(!coder_keep.contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
+    }
+
+    #[test]
+    fn turn_command_spec_sets_read_only_cwd_and_keeps_cli_runtime_paths() {
+        let reviewer = sample_spec(DriverRole::ReviewerReadOnly, None);
+        let cmd = build_turn_command_spec("codex".to_string(), vec![], ".codex", &reviewer);
+        assert!(cmd.read_only_cwd);
+        assert!(!cmd.writable_paths.contains(&reviewer.work_dir));
+
+        let coder = sample_spec(DriverRole::Coder, None);
+        let cmd_coder = build_turn_command_spec("codex".to_string(), vec![], ".codex", &coder);
+        assert!(!cmd_coder.read_only_cwd);
+        assert!(cmd_coder.writable_paths.contains(&coder.work_dir));
     }
 }

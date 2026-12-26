@@ -16,6 +16,17 @@ use axum::http::{header, Request, StatusCode};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+fn test_sandbox_tier() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "native"
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "local"
+    }
+}
+
 fn init_repo(dir: &std::path::Path) {
     for args in [
         vec!["init", "-b", "main"],
@@ -310,7 +321,7 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
     let _pump = spawn_projector_pump(state.clone());
     let app = build_router(state.clone());
 
-    // 1. Verify rendered UI HTML uses TOMO branding and ZERO innerHTML
+    // 1. Verify rendered UI HTML references embedded dist assets, substitutes nonce, and has ZERO innerHTML
     let idx_resp = app
         .clone()
         .oneshot(
@@ -325,7 +336,9 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
     assert_eq!(idx_resp.status(), StatusCode::OK);
     let html_bytes = to_bytes(idx_resp.into_body(), 1024 * 1024).await.unwrap();
     let html_text = String::from_utf8(html_bytes.to_vec()).unwrap();
-    assert!(html_text.contains("TOMO Arbiter Console"));
+    assert!(html_text.contains("/assets/app.js"));
+    assert!(html_text.contains("/assets/app.css"));
+    assert!(!html_text.contains("__ADE_NONCE__"));
     assert!(
         !html_text.contains("innerHTML"),
         "UI MUST NOT use innerHTML (zero-XSS invariant)"
@@ -406,7 +419,7 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
                         "prompt": "Write summary",
                         "driver": "mock",
                         "best_of_n": 1,
-                        "sandbox_tier": "native"
+                        "sandbox_tier": test_sandbox_tier()
                     })
                     .to_string(),
                 ))
@@ -463,7 +476,7 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
                         "prompt": "Write a concise summary file",
                         "driver": "mock",
                         "best_of_n": 1,
-                        "sandbox_tier": "native",
+                        "sandbox_tier": test_sandbox_tier(),
                         "verify_recipe": {
                             "program": "test",
                             "args": ["-f", "app.txt"]
@@ -547,7 +560,9 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
                 .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
                 .header("x-ade-arbiter-token", &token)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from("{}"))
+                .body(Body::from(
+                    serde_json::json!({ "sandbox_tier": test_sandbox_tier() }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -560,11 +575,16 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
     assert_eq!(vm_json["outcome"], "Passed");
     assert!(vm_json["backup_ref"].as_str().is_some());
 
-    // 5. Authoritative repo HEAD advanced AND ZERO untracked/.tomo/.ade files inside target repo!
+    // 5. Authoritative repo HEAD advanced, working tree synced on disk (E2E Blocker #1),
+    // AND ZERO untracked/.tomo/.ade files inside target repo!
     let new_head = PrivateIntegrationRepo::target_head_oid(&repo, "refs/heads/main").unwrap();
     assert_ne!(
         new_head, init_head,
         "target repo refs/heads/main must advance after verify-merge"
+    );
+    assert!(
+        repo.join(format!("tomo-attempt-{attempt_id}.md")).exists(),
+        "merged file must be synced into authoritative repo working tree"
     );
     assert!(!repo.join(".tomo").exists(), "target repo MUST NOT contain .tomo/");
     assert!(!repo.join(".ade").exists(), "target repo MUST NOT contain .ade/");
@@ -573,14 +593,10 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
         .args(["status", "--porcelain", "--untracked-files=all"])
         .output()
         .unwrap();
-    let untracked: Vec<&str> = std::str::from_utf8(&status_out.stdout)
-        .unwrap()
-        .lines()
-        .filter(|l| l.starts_with("??"))
-        .collect();
+    let status_str = std::str::from_utf8(&status_out.stdout).unwrap().trim();
     assert!(
-        untracked.is_empty(),
-        "expected ZERO untracked files inside target repo, found: {untracked:?}"
+        status_str.is_empty(),
+        "expected completely clean target repo after verify-merge, found: {status_str:?}"
     );
 }
 
@@ -645,4 +661,831 @@ async fn mock_driver_refuses_preplanted_symlink_escape() {
 
     // Outside host file MUST remain completely untouched!
     assert_eq!(fs::read_to_string(&outside_secret).unwrap(), "UNTOUCHED\n");
+}
+
+#[tokio::test]
+async fn static_dist_assets_and_csp_headers() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4).unwrap();
+    let port = 49210u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token, port, "echo".into(), "alice".into());
+    let app = build_router(state);
+
+    let idx = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idx.status(), StatusCode::OK);
+    let csp = idx
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("script-src 'self' 'nonce-"));
+    assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+    assert!(csp.contains(&format!(
+        "connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}"
+    )));
+    assert!(csp.contains("img-src 'none'"));
+    assert!(csp.contains("font-src 'none'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert_eq!(
+        idx.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+        "no-store"
+    );
+    let html = String::from_utf8(to_bytes(idx.into_body(), 1024 * 1024).await.unwrap().to_vec())
+        .unwrap();
+    assert!(html.contains("/assets/app.js"));
+    assert!(html.contains("/assets/app.css"));
+    assert!(!html.contains("__ADE_NONCE__"));
+
+    let js = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.js")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(js.status(), StatusCode::OK);
+    assert_eq!(
+        js.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "application/javascript; charset=utf-8"
+    );
+    assert_eq!(
+        js.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+        "no-store"
+    );
+
+    let css = app
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.css")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(css.status(), StatusCode::OK);
+    assert_eq!(
+        css.headers().get(header::CONTENT_TYPE).unwrap().to_str().unwrap(),
+        "text/css; charset=utf-8"
+    );
+    assert_eq!(
+        css.headers().get(header::CACHE_CONTROL).unwrap().to_str().unwrap(),
+        "no-store"
+    );
+}
+
+#[tokio::test]
+async fn parallel_drivers_and_dag_auto_dispatch() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4).unwrap();
+    let port = 49211u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+
+    // 1. Create upstream WorkItem with explicit `drivers: ["mock", "mock"]`
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Upstream parallel task",
+                        "prompt": "Generate parallel mock outputs",
+                        "drivers": ["mock", "mock"],
+                        "sandbox_tier": test_sandbox_tier(),
+                        "verify_recipe": { "program": "test", "args": ["-f", "app.txt"] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(up_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(up_json["status"], "running");
+    let up_wid = up_json["work_item_id"].as_u64().unwrap();
+    let up_aids: Vec<u64> = up_json["attempt_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(up_aids.len(), 2);
+
+    // 2. Create downstream WorkItem depending on upstream -> MUST start blocked with 0 attempts
+    let down_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Downstream dependent task",
+                        "prompt": "Runs only after upstream merges",
+                        "drivers": ["mock"],
+                        "depends_on": [up_wid],
+                        "sandbox_tier": test_sandbox_tier(),
+                        "verify_recipe": { "program": "test", "args": ["-f", "app.txt"] }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(down_resp.status(), StatusCode::OK);
+    let down_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(down_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(down_json["status"], "blocked");
+    let down_wid = down_json["work_item_id"].as_u64().unwrap();
+    assert!(down_json["attempt_ids"].as_array().unwrap().is_empty());
+
+    // Wait for upstream attempts to finish their mock turns
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        let all_stopped = up_aids
+            .iter()
+            .all(|aid| vj["attempt_drivers"][aid.to_string()] == "ConfirmedStopped");
+        if all_stopped {
+            // Confirm attempt_meta populated for both parallel attempts
+            assert_eq!(vj["attempt_meta"][up_aids[0].to_string()]["driver"], "mock");
+            assert_eq!(vj["attempt_meta"][up_aids[1].to_string()]["driver"], "mock");
+            break;
+        }
+    }
+
+    // 3. Verify & Merge upstream attempt #1 -> MUST auto-dispatch downstream DAG WorkItem!
+    let vm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{}/verify-merge", up_aids[0]))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "sandbox_tier": test_sandbox_tier() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vm_resp.status(), StatusCode::OK);
+    let vm_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(vm_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(vm_json["outcome"], "Passed");
+
+    // 4. Poll views until downstream WorkItem has an auto-dispatched attempt that completed its mock turn
+    let mut down_dispatched = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        if let Some(attempts) = vj["dag"]["nodes"][down_wid.to_string()]["attempts"].as_array() {
+            if let Some(first_aid) = attempts.first().and_then(|a| a["attempt_id"].as_u64()) {
+                if vj["attempt_drivers"][first_aid.to_string()] == "ConfirmedStopped" {
+                    down_dispatched = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        down_dispatched,
+        "downstream DAG WorkItem MUST auto-dispatch once upstream verify-merge passes"
+    );
+}
+
+#[tokio::test]
+async fn live_diff_followup_and_readonly_review() {
+    use ade_kernel::server::classify_log_line;
+
+    assert_eq!(classify_log_line("[tool] Read: src/lib.rs").0, "tool");
+    assert_eq!(classify_log_line("[tool-err] permission denied").0, "tool_error");
+    assert_eq!(classify_log_line("[cmd] cargo test").0, "cmd");
+    assert_eq!(classify_log_line("[cmd-done] cargo test (exit=0)").0, "cmd_done");
+    assert_eq!(classify_log_line("[file] src/main.rs").0, "file");
+    assert_eq!(classify_log_line("[thinking] checking invariants").0, "thinking");
+    assert_eq!(classify_log_line("[assistant] Done").0, "assistant");
+    assert_eq!(classify_log_line("[review] Looks good").0, "review");
+    assert_eq!(classify_log_line("[user] Fix edge case").0, "user");
+    assert_eq!(classify_log_line("[verify] Passed").0, "verify");
+    assert_eq!(classify_log_line("[error] boom").0, "error");
+    assert_eq!(classify_log_line("[status] started").0, "status");
+    assert_eq!(classify_log_line("[plan] step 1").0, "plan");
+    assert_eq!(classify_log_line("[rate-limit/auth=false] 429").0, "rate_limit");
+    assert_eq!(classify_log_line("[exit=Some(0)] ok").0, "exit");
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4).unwrap();
+    let port = 49212u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+
+    // 1. Missing attempt live-diff -> 404
+    let miss_ld = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/query/attempts/999/live-diff")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(miss_ld.status(), StatusCode::NOT_FOUND);
+
+    // 2. Create mock task and wait for Turn 1 completion (WaitingHuman + ConfirmedStopped)
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Follow-up and review test",
+                        "prompt": "Turn 1 prompt",
+                        "driver": "mock",
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(create_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    let aid = create_json["attempt_ids"][0].as_u64().unwrap();
+
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        if vj["attempt_drivers"][aid.to_string()] == "ConfirmedStopped"
+            && vj["diffs"]["attempts"][aid.to_string()]["state"] == "WaitingHuman"
+        {
+            break;
+        }
+    }
+
+    // 3. Test live-diff on clean vs dirty workspace (tracked modification + untracked text file)
+    let clean_ld = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/query/attempts/{aid}/live-diff"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clean_ld.status(), StatusCode::OK);
+    let clean_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(clean_ld.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(clean_json["attempt_id"], aid);
+    assert_eq!(clean_json["dirty"], false);
+
+    let ws_path = {
+        let k = state.kernel.lock().await;
+        let ws_id = k.attempts[&ade_proto::AttemptId(aid)].workspace_id.unwrap();
+        k.workspaces.path(ws_id).unwrap().to_path_buf()
+    };
+    fs::write(ws_path.join("app.txt"), "hi\nmodified\n").unwrap();
+    fs::write(ws_path.join("untracked.txt"), "hello untracked\n").unwrap();
+
+    let dirty_ld = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/query/attempts/{aid}/live-diff"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dirty_ld.status(), StatusCode::OK);
+    let dirty_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(dirty_ld.into_body(), 256 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(dirty_json["dirty"], true);
+    let files: Vec<String> = dirty_json["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(files.iter().any(|f| f == "app.txt"));
+    assert!(files.iter().any(|f| f == "untracked.txt"));
+    let diff_str = dirty_json["diff"].as_str().unwrap();
+    assert!(diff_str.contains("+modified"));
+    assert!(diff_str.contains("+hello untracked"));
+
+    // Clean up our scratch files before testing secret quarantine & read-only review & followup
+    fs::remove_file(ws_path.join("untracked.txt")).unwrap();
+    fs::write(ws_path.join("app.txt"), "hi\n").unwrap();
+
+    // 3b. F-07: Secret-bearing live diff MUST be quarantined (never expose raw secret on unauthenticated GET!)
+    let fake_secret = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n";
+    fs::write(ws_path.join("leak.pem"), fake_secret).unwrap();
+    let secret_ld = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/query/attempts/{aid}/live-diff"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret_ld.status(), StatusCode::OK);
+    let secret_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(secret_ld.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let secret_diff = secret_json["diff"].as_str().unwrap();
+    assert!(
+        secret_diff.contains("QUARANTINED"),
+        "expected secret quarantine notice, got: {secret_diff}"
+    );
+    assert!(
+        !secret_diff.contains("BEGIN PRIVATE KEY"),
+        "raw secret MUST NEVER appear in /live-diff response"
+    );
+    fs::remove_file(ws_path.join("leak.pem")).unwrap();
+
+    // 4. Test followup auth check -> 401
+    let unauth_fu = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/followup"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "prompt": "hi" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_fu.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Test active_reviews exposure in ViewsResponse + 409 Conflict when busy or UnknownQuarantined (F-03/F-04)
+    state.active_reviews.lock().await.insert(aid);
+    {
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        let active_revs: Vec<u64> = vj["active_reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(active_revs, vec![aid]);
+    }
+    let conflict_fu = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/followup"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "prompt": "blocked while busy" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_fu.status(), StatusCode::CONFLICT);
+    state.active_reviews.lock().await.remove(&aid);
+
+    // F-04: UnknownQuarantined MUST block followup, review, and verify-merge with 409 Conflict!
+    {
+        state.attempt_ops.lock().unwrap().insert(
+            ade_proto::AttemptId(aid),
+            ade_kernel::server::AttemptOpState::UnknownQuarantined,
+        );
+    }
+    for (uri, body_str) in [
+        (
+            format!("/api/v1/arbiter/attempts/{aid}/followup"),
+            serde_json::json!({ "prompt": "blocked when quarantined" }).to_string(),
+        ),
+        (
+            format!("/api/v1/arbiter/attempts/{aid}/review"),
+            serde_json::json!({ "reviewer_driver": "mock" }).to_string(),
+        ),
+        (
+            format!("/api/v1/arbiter/attempts/{aid}/verify-merge"),
+            "{}".to_string(),
+        ),
+    ] {
+        let q_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                    .header("x-ade-arbiter-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_str))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            q_resp.status(),
+            StatusCode::CONFLICT,
+            "UnknownQuarantined MUST reject {uri} with 409 Conflict"
+        );
+    }
+    state
+        .attempt_ops
+        .lock()
+        .unwrap()
+        .insert(ade_proto::AttemptId(aid), ade_kernel::server::AttemptOpState::Idle);
+
+    // 6. Test read-only review (mock): streams [review] events WITHOUT changing workspace HEAD or AttemptState
+    let head_before_review = String::from_utf8(
+        Command::new("git")
+            .current_dir(&ws_path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let rev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/review"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "reviewer_driver": "mock" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+    let rev_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(rev_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(rev_json["ok"], true);
+    assert_eq!(rev_json["reviewer_driver"], "mock");
+
+    let mut saw_review_verdict = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        if let Some(evts) = vj["attempt_events"][aid.to_string()].as_array() {
+            if evts
+                .iter()
+                .any(|e| e["kind"] == "review" && e["detail"].as_str().unwrap_or("").contains("Verdict"))
+            {
+                saw_review_verdict = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_review_verdict, "expected read-only review verdict in attempt_events");
+    let head_after_review = String::from_utf8(
+        Command::new("git")
+            .current_dir(&ws_path)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(head_before_review, head_after_review, "review MUST NOT commit or modify workspace");
+    assert_eq!(
+        state.kernel.lock().await.attempts[&ade_proto::AttemptId(aid)].state,
+        ade_proto::AttemptState::WaitingHuman,
+        "review MUST NOT change AttemptState"
+    );
+
+    // Wait briefly for ActiveReviewGuard drop cleanup
+    for _ in 0..20 {
+        if !state.active_reviews.lock().await.contains(&aid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 7. Test successful follow-up after WaitingHuman -> Turn 2 executes & completes
+    let fu_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/followup"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "prompt": "Add turn 2 details" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fu_resp.status(), StatusCode::OK);
+    let fu_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(fu_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(fu_json["ok"], true);
+    assert_eq!(fu_json["attempt_id"], aid);
+    assert_eq!(fu_json["turn_id"], 2);
+    assert_eq!(fu_json["driver"], "mock");
+
+    let mut turn2_done = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        let turns = vj["attempt_meta"][aid.to_string()]["turns_used"]
+            .as_u64()
+            .unwrap_or(0);
+        let stopped = vj["attempt_drivers"][aid.to_string()] == "ConfirmedStopped";
+        let has_user_evt = vj["attempt_events"][aid.to_string()]
+            .as_array()
+            .map(|arr| arr.iter().any(|e| e["kind"] == "user"))
+            .unwrap_or(false);
+        if turns >= 2 && stopped && has_user_evt {
+            turn2_done = true;
+            break;
+        }
+    }
+    assert!(turn2_done, "expected follow-up turn 2 to complete and record structured events");
+    assert!(
+        ws_path.join(format!("tomo-attempt-{aid}-turn-2.md")).exists(),
+        "expected turn 2 mock artifact in workspace"
+    );
+
+    // 8. Verify kernel `resume_attempt_for_followup` rejects disallowed states & missing/quarantined leases
+    {
+        let decision = ade_policy::arbiter::AuthenticatedHumanDecision::from_verified_channel(
+            "alice".to_string(),
+            ade_policy::arbiter::AuthMethod::IpcSessionSecret,
+        )
+        .unwrap();
+        let mut k = state.kernel.lock().await;
+        for disallowed in [
+            ade_proto::AttemptState::Executing,
+            ade_proto::AttemptState::Verifying,
+            ade_proto::AttemptState::Cancelling,
+            ade_proto::AttemptState::Integrated,
+            ade_proto::AttemptState::Cancelled,
+        ] {
+            k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().state = disallowed;
+            let err = k
+                .resume_attempt_for_followup(&decision, ade_proto::AttemptId(aid), "nope", 999)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("cannot resume for follow-up"),
+                "expected InvalidState for {disallowed:?}, got {err}"
+            );
+        }
+        // Quarantined workspace MUST also be rejected even from WaitingHuman
+        k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().state =
+            ade_proto::AttemptState::WaitingHuman;
+
+        // F-09: Exhausted turn budget & wall-clock budget & spec_revision drift MUST be rejected
+        let orig_turns = k.attempts[&ade_proto::AttemptId(aid)].turns_used;
+        let max_turns = k.attempts[&ade_proto::AttemptId(aid)].max_turns;
+        k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().turns_used = max_turns;
+        let tb_err = k
+            .resume_attempt_for_followup(&decision, ade_proto::AttemptId(aid), "over turns", 1000)
+            .unwrap_err();
+        assert!(tb_err.to_string().contains("turn budget"), "got: {tb_err}");
+        k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().turns_used = orig_turns;
+
+        let orig_wall = k.attempts[&ade_proto::AttemptId(aid)].active_wall_ms;
+        let wall_cap = k.attempts[&ade_proto::AttemptId(aid)].active_wall_timeout_ms;
+        k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().active_wall_ms = wall_cap;
+        let wb_err = k
+            .resume_attempt_for_followup(&decision, ade_proto::AttemptId(aid), "over wall", 1001)
+            .unwrap_err();
+        assert!(wb_err.to_string().contains("wall-clock budget"), "got: {wb_err}");
+        k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().active_wall_ms = orig_wall;
+
+        // F-11: Stale/mismatched CommentAndReject request_id MUST be rejected
+        let stale_rej = k
+            .comment_and_reject(
+                &decision,
+                ade_proto::AttemptId(aid),
+                ade_proto::RequestId(9999),
+                "stale".into(),
+                false,
+                1002,
+            )
+            .unwrap_err();
+        assert!(
+            stale_rej.to_string().contains("stale or mismatched"),
+            "got: {stale_rej}"
+        );
+
+        let ws_id = k.attempts[&ade_proto::AttemptId(aid)].workspace_id.unwrap();
+        k.workspaces.mark_quarantined(ws_id).unwrap();
+        let q_err = k
+            .resume_attempt_for_followup(&decision, ade_proto::AttemptId(aid), "nope", 1003)
+            .unwrap_err();
+        assert!(
+            q_err.to_string().contains("Quarantined"),
+            "expected Quarantined rejection, got {q_err}"
+        );
+    }
+
+    // 9. F-03(A) & F-04(1)/(2): Abort while UnknownQuarantined MUST return confirmed_stopped=false
+    // and keep UnknownQuarantined sticky (never silently releasing lease or resetting to Idle).
+    state.attempt_ops.lock().unwrap().insert(
+        ade_proto::AttemptId(aid),
+        ade_kernel::server::AttemptOpState::UnknownQuarantined,
+    );
+    let abort_q = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/command")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_string(&KernelCommand::Abort {
+                        attempt_id: ade_proto::AttemptId(aid),
+                        reason: "test sticky quarantine".into(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abort_q.status(), StatusCode::OK);
+    let abort_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(abort_q.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(abort_json["confirmed_stopped"], false);
+    assert_eq!(
+        state
+            .attempt_ops
+            .lock()
+            .unwrap()
+            .get(&ade_proto::AttemptId(aid))
+            .copied(),
+        Some(ade_kernel::server::AttemptOpState::UnknownQuarantined)
+    );
 }

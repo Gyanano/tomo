@@ -412,6 +412,7 @@ async fn execute_recipe_on_tree(
         writable_paths: vec![],
         denied_read_paths: recipe.denied_read_paths.clone(),
         kernel_port: None,
+        read_only_cwd: false,
     };
     let prepared = match sandbox.prepare(&spec) {
         Ok(p) => p,

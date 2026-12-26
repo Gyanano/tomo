@@ -82,8 +82,10 @@ impl MergeQueue {
             )));
         }
 
-        // Authoritative Git CAS (`update-ref target new old`).
-        private_integration.cas_advance_target_ref(
+        // Authoritative Git CAS (`update-ref target new old`) WITHOUT syncing disk yet (F-23):
+        // the caller persists `MergeCasCommitted` to WAL first, then invokes
+        // `sync_checked_out_branch_after_cas`.
+        private_integration.cas_advance_target_ref_no_sync(
             authoritative_repo,
             &proof.target_ref().0,
             proof.base_oid(),
