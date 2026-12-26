@@ -262,6 +262,9 @@ async fn phase1_five_ticket_end_to_end_closed_loop_and_live_trace_validation() {
     let (_wr2, _wr2_path) = kernel.start_attempt(r2, 551).unwrap();
     commit_in(&wr1_path, "race.txt", "winner\n", "race winner");
     assert_eq!(kernel.verify_and_merge(r1, &recipe, sandbox.as_ref(), 560).await.unwrap(), VerifyOutcome::Passed);
+    // F-07: Sibling holds lease in `Cancelling` until physical driver stop is confirmed!
+    assert_eq!(kernel.attempts.get(&r2).unwrap().state, ade_proto::AttemptState::Cancelling);
+    kernel.complete_sibling_cancellation(r2, true, 565).unwrap();
     assert_eq!(kernel.attempts.get(&r2).unwrap().state, ade_proto::AttemptState::Cancelled);
     assert_eq!(kernel.work_items.get(&w5_race).unwrap().winner_attempt_id, Some(r1));
 

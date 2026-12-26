@@ -592,7 +592,7 @@ async fn round3_blocker_regressions_f20_f02_toctou_f05_f06_f08() {
         PrepareVerifyResult::Ready(p) => *p,
         PrepareVerifyResult::Blocked(o) => panic!("unexpected block: {o:?}"),
     };
-    let vres = Kernel::execute_prepared_verification(&prepared, sandbox.as_ref())
+    let (prepared, vres) = Kernel::execute_prepared_verification(prepared, sandbox.as_ref())
         .await
         .unwrap();
     // Concurrent Abort arrives while external verify subprocess was running unlocked!

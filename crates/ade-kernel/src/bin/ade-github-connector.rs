@@ -19,6 +19,7 @@ const MAX_COMMENT_PAGES: usize = 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct LogicalOpFingerprint {
+    #[serde(default)]
     repo: String,
     provider: String,
     account_scope: String,

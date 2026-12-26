@@ -101,6 +101,7 @@ pub struct AppState {
     pub kernel: Arc<Mutex<Kernel>>,
     pub views: Arc<RwLock<ProjectedViews>>,
     pub drivers: Arc<Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>>,
+    pub attempt_logs: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
     pub session_token: Arc<String>,
     pub bound_port: u16,
     pub editor_bin: String,
@@ -119,11 +120,22 @@ impl AppState {
             kernel: Arc::new(Mutex::new(kernel)),
             views: Arc::new(RwLock::new(ProjectedViews::new())),
             drivers: Arc::new(Mutex::new(BTreeMap::new())),
+            attempt_logs: Arc::new(RwLock::new(BTreeMap::new())),
             session_token: Arc::new(session_token),
             bound_port,
             editor_bin,
             human_principal,
         }
+    }
+}
+
+async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
+    let mut logs = state.attempt_logs.write().await;
+    let entry = logs.entry(attempt_id).or_default();
+    entry.push(line);
+    if entry.len() > 80 {
+        let drain_count = entry.len() - 80;
+        entry.drain(0..drain_count);
     }
 }
 
@@ -202,6 +214,7 @@ pub struct ViewsResponse {
     pub workspaces_dir: String,
     pub installed_clis: Vec<String>,
     pub attempt_workspaces: BTreeMap<u64, u64>,
+    pub attempt_logs: BTreeMap<u64, Vec<String>>,
     pub inbox: ade_projector::ArbiterInboxSnapshot,
     pub diffs: ade_projector::DiffArtifactSnapshot,
     pub kanban: ade_projector::KanbanBoardSnapshot,
@@ -453,6 +466,8 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         )
     };
 
+    let attempt_logs = state.attempt_logs.read().await.clone();
+
     // Single read lock guarantees all 5 views share the exact same monotonic cursor (F-17).
     let views = state.views.read().await;
     let (cursor, inbox) = views.inbox.snapshot();
@@ -469,6 +484,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         workspaces_dir,
         installed_clis: detect_installed_clis(),
         attempt_workspaces,
+        attempt_logs,
         inbox,
         diffs,
         kanban,
@@ -714,11 +730,23 @@ async fn spawn_attempt_driver_task(
                     }
                 }
                 match ev.payload {
+                    ActorEvent::PlanProposed { ref summary, .. } => {
+                        append_attempt_log(&state, attempt_id.0, format!("[plan] {summary}")).await;
+                    }
+                    ActorEvent::ProgressUpdated { ref summary, .. } => {
+                        append_attempt_log(&state, attempt_id.0, summary.clone()).await;
+                    }
                     ActorEvent::RateLimitedOrOffline {
                         reason,
                         retry_after_ms,
                         auth_expired,
                     } => {
+                        append_attempt_log(
+                            &state,
+                            attempt_id.0,
+                            format!("[rate-limit/auth={auth_expired}] {reason}"),
+                        )
+                        .await;
                         saw_rate_limit_or_auth = true;
                         let mut k = state.kernel.lock().await;
                         let _ = k.handle_rate_limit_or_offline(
@@ -732,6 +760,12 @@ async fn spawn_attempt_driver_task(
                     ActorEvent::TurnTerminated {
                         exit_code, summary, ..
                     } => {
+                        append_attempt_log(
+                            &state,
+                            attempt_id.0,
+                            format!("[exit={exit_code:?}] {summary}"),
+                        )
+                        .await;
                         final_exit_code = exit_code;
                         final_summary = summary;
                         saw_terminated = true;
@@ -1035,14 +1069,16 @@ async fn verify_and_merge_attempt(
         }
     };
 
-    // F-18: Execute sandboxed verification OUTSIDE global `Mutex<Kernel>`!
+    // F-18 & F-21: Execute sandboxed verification OUTSIDE global `Mutex<Kernel>`,
+    // moving `prepared` by value so one heavy permit cannot spawn concurrent runs.
     let outcome = loop {
-        let vres = Kernel::execute_prepared_verification(&prepared, sandbox.as_ref())
-            .await
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let (prepared_back, vres) =
+            Kernel::execute_prepared_verification(prepared, sandbox.as_ref())
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let step = {
             let mut k = state.kernel.lock().await;
-            k.finalize_prepared_verification(prepared, vres, sandbox.tier(), now_ms())
+            k.finalize_prepared_verification(prepared_back, vres, sandbox.tier(), now_ms())
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
         };
         match step {

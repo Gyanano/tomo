@@ -52,6 +52,9 @@ pub trait SandboxProvider: Send + Sync {
 const SAFE_BASE_ENV_KEYS: &[&str] = &[
     "PATH",
     "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
     "LANG",
     "LC_ALL",
     "TMPDIR",
@@ -65,11 +68,37 @@ const SAFE_BASE_ENV_KEYS: &[&str] = &[
     "LOCALAPPDATA",
 ];
 
-fn build_sanitized_env(allowlist: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+const NETWORK_CLI_ENV_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "NODE_EXTRA_CA_CERTS",
+    "CODEX_HOME",
+    "CLAUDE_CONFIG_DIR",
+];
+
+fn build_sanitized_env(
+    allowlist: &BTreeMap<String, String>,
+    network_allowed: bool,
+) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for key in SAFE_BASE_ENV_KEYS {
         if let Ok(val) = std::env::var(key) {
             env.insert((*key).to_string(), val);
+        }
+    }
+    if network_allowed {
+        for key in NETWORK_CLI_ENV_KEYS {
+            if let Ok(val) = std::env::var(key) {
+                env.insert((*key).to_string(), val);
+            }
         }
     }
     // Copy explicit non-secret allowlist entries; block known credential env vars defensively.
@@ -115,7 +144,7 @@ impl SandboxProvider for LocalTrustedSandbox {
             program: spec.program.clone(),
             args: spec.args.clone(),
             cwd: spec.cwd.clone(),
-            env: build_sanitized_env(&spec.env_allowlist),
+            env: build_sanitized_env(&spec.env_allowlist, spec.network_allowed),
             _profile_guard: None,
         })
     }
@@ -153,8 +182,14 @@ impl MacOsSeatbeltSandbox {
         let mut lines = vec![
             "(version 1)".to_string(),
             "(allow default)".to_string(),
-            // Deny all writes globally, then allow only canonical writable worktrees/temp dirs.
+            // Deny all writes globally, then allow only canonical writable worktrees/temp dirs/devices.
             "(deny file-write* (subpath \"/\"))".to_string(),
+            "(allow file-write* (literal \"/dev/null\"))".to_string(),
+            "(allow file-write* (literal \"/dev/zero\"))".to_string(),
+            "(allow file-write* (literal \"/dev/tty\"))".to_string(),
+            "(allow file-write* (literal \"/dev/ptmx\"))".to_string(),
+            "(allow file-write* (subpath \"/dev/fd\"))".to_string(),
+            "(allow file-write* (subpath \"/private/tmp\"))".to_string(),
         ];
 
         let cwd_real = canonicalize_existing_or_parent(&spec.cwd)?;
@@ -164,10 +199,24 @@ impl MacOsSeatbeltSandbox {
         ));
         for wp in &spec.writable_paths {
             let real = canonicalize_existing_or_parent(wp)?;
-            lines.push(format!(
-                "(allow file-write* (subpath \"{}\"))",
-                escape_sbpl_str(&real.to_string_lossy())
-            ));
+            let real_str = real.to_string_lossy();
+            let escaped = escape_sbpl_str(&real_str);
+            let is_file_like = real.is_file() || real_str.ends_with(".json");
+            if is_file_like {
+                lines.push(format!("(allow file-write* (literal \"{escaped}\"))"));
+                // Allow atomic lock/temp siblings for `~/.claude.json`
+                if real_str.ends_with("/.claude.json") {
+                    let regex_escaped = real_str
+                        .replace('\\', "\\\\")
+                        .replace('.', "\\.")
+                        .replace('"', "\\\"");
+                    lines.push(format!(
+                        "(allow file-write* (regex #\"^{regex_escaped}\\.\"))"
+                    ));
+                }
+            } else {
+                lines.push(format!("(allow file-write* (subpath \"{escaped}\"))"));
+            }
         }
 
         // Deny standard credential directories in canonical HOME.
@@ -196,11 +245,10 @@ impl MacOsSeatbeltSandbox {
         if !spec.network_allowed {
             lines.push("(deny network-outbound (remote ip))".to_string());
         } else if let Some(port) = spec.kernel_port {
+            // macOS SBPL only accepts `*` or `localhost` (rejects literal "127.0.0.1" with exit 65);
+            // `localhost:<port>` blocks both 127.0.0.1:<port> and localhost:<port>.
             lines.push(format!(
                 "(deny network-outbound (remote tcp \"localhost:{port}\"))"
-            ));
-            lines.push(format!(
-                "(deny network-outbound (remote tcp \"127.0.0.1:{port}\"))"
             ));
         }
         Ok(lines.join("\n"))
@@ -253,7 +301,7 @@ impl SandboxProvider for MacOsSeatbeltSandbox {
             program: "/usr/bin/sandbox-exec".to_string(),
             args,
             cwd: spec.cwd.clone(),
-            env: build_sanitized_env(&spec.env_allowlist),
+            env: build_sanitized_env(&spec.env_allowlist, spec.network_allowed),
             _profile_guard: Some(temp_path),
         })
     }

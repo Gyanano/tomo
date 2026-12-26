@@ -457,9 +457,16 @@ fn build_turn_command_spec(
             }
         }
         if let Ok(home) = std::env::var("HOME") {
-            let config_dir = PathBuf::from(home).join(dot_config_dir);
+            let home_path = PathBuf::from(home);
+            let config_dir = home_path.join(dot_config_dir);
             if config_dir.exists() {
                 writable_paths.push(config_dir);
+            }
+            if dot_config_dir == ".claude" {
+                let claude_json = home_path.join(".claude.json");
+                if claude_json.exists() {
+                    writable_paths.push(claude_json);
+                }
             }
         }
         writable_paths.extend(spec.extra_writable_paths.iter().cloned());

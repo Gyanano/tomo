@@ -460,7 +460,7 @@
       });
       if (!res.ok) {
         const msg = await res.text();
-        statusEl.textContent = "Error HTTP " + res.status + (msg ? ": " + msg.slice(0, 80) : "");
+        statusEl.textContent = "Error HTTP " + res.status + (msg ? ": " + msg : "");
         return null;
       }
       return res.json();
@@ -637,6 +637,17 @@
         emptyDiff.textContent = "No diff emitted yet.";
         inspectorBodyEl.appendChild(emptyDiff);
       }
+
+      const logs = views.attempt_logs && views.attempt_logs[String(attemptId)];
+      if (Array.isArray(logs) && logs.length > 0) {
+        const lbl = document.createElement("div");
+        lbl.className = "meta";
+        lbl.textContent = "Live Execution Log (" + logs.length + ")";
+        inspectorBodyEl.appendChild(lbl);
+        const pre = document.createElement("pre");
+        pre.textContent = logs.join("\n");
+        inspectorBodyEl.appendChild(pre);
+      }
     }
 
     function renderInboxTab(views) {
@@ -704,7 +715,11 @@
               });
             };
             acts.append(approve, reject);
-          } else {
+          } else if (
+            !["FlakyOrInfra", "BudgetExhausted", "RateLimitExhausted", "RecoveryUnknown", "AuthExpired"].includes(
+              String(a.reason)
+            )
+          ) {
             const vm = document.createElement("button");
             vm.className = "ok";
             vm.textContent = "Verify & Merge";

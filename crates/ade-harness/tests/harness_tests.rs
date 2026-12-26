@@ -72,12 +72,16 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
     let mut p_net = SupervisedProcess::spawn(&sb.prepare(&spec_egress).unwrap()).unwrap();
     assert_ne!(p_net.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(), Some(0));
 
-    // 5: kernel_port loopback connection MUST be denied even when network_allowed = true
+    // 5: kernel_port loopback connection MUST be denied even when network_allowed = true,
+    // WITH MANDATORY positive controls verifying valid SBPL syntax (never exit code 65!)
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let kernel_port = listener.local_addr().unwrap().port();
-    let spec_kport = CommandSpec {
-        program: "/usr/bin/nc".to_string(),
-        args: vec!["-z".to_string(), "-w".to_string(), "1".to_string(), "127.0.0.1".to_string(), kernel_port.to_string()],
+    let control_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let control_port = control_listener.local_addr().unwrap().port();
+
+    let spec_kport_base = CommandSpec {
+        program: "/bin/echo".to_string(),
+        args: vec!["HELLO_OK".to_string()],
         cwd: work_dir,
         env_allowlist: BTreeMap::new(),
         network_allowed: true,
@@ -85,9 +89,55 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
         denied_read_paths: vec![],
         kernel_port: Some(kernel_port),
     };
-    let mut p_kp = SupervisedProcess::spawn(&sb.prepare(&spec_kport).unwrap()).unwrap();
-    let kp_status = p_kp.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
-    assert_ne!(kp_status.code(), Some(0), "sandbox allowed connection to kernel_port {kernel_port}!");
+
+    // Positive control A: `/bin/echo HELLO_OK` exits 0 with zero sandbox-exec error
+    let mut p_echo = SupervisedProcess::spawn(&sb.prepare(&spec_kport_base).unwrap()).unwrap();
+    let echo_stderr = p_echo.take_stderr();
+    let echo_status = p_echo.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
+    assert_eq!(echo_status.code(), Some(0), "SBPL profile failed syntax check!");
+    if let Some(mut err) = echo_stderr {
+        use tokio::io::AsyncReadExt;
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s).await;
+        assert!(!s.contains("sandbox-exec:"), "unexpected sandbox-exec stderr: {s}");
+    }
+
+    // Positive control B: writing to /dev/null succeeds inside Seatbelt
+    let spec_devnull = CommandSpec {
+        program: "/bin/sh".to_string(),
+        args: vec!["-c".to_string(), "echo ok > /dev/null".to_string()],
+        ..spec_kport_base.clone()
+    };
+    let mut p_dn = SupervisedProcess::spawn(&sb.prepare(&spec_devnull).unwrap()).unwrap();
+    assert_eq!(p_dn.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(), Some(0));
+
+    // Positive control C: connecting to an unrelated loopback control port succeeds
+    let spec_ctrl = CommandSpec {
+        program: "/usr/bin/nc".to_string(),
+        args: vec!["-z".to_string(), "-w".to_string(), "1".to_string(), "127.0.0.1".to_string(), control_port.to_string()],
+        ..spec_kport_base.clone()
+    };
+    let mut p_ctrl = SupervisedProcess::spawn(&sb.prepare(&spec_ctrl).unwrap()).unwrap();
+    assert_eq!(p_ctrl.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(), Some(0), "control loopback port should remain reachable");
+
+    // Negative checks: BOTH 127.0.0.1:<kernel_port> and localhost:<kernel_port> are denied cleanly (not exit 65)
+    for host in ["127.0.0.1", "localhost"] {
+        let spec_kport = CommandSpec {
+            program: "/usr/bin/nc".to_string(),
+            args: vec!["-z".to_string(), "-w".to_string(), "1".to_string(), host.to_string(), kernel_port.to_string()],
+            ..spec_kport_base.clone()
+        };
+        let mut p_kp = SupervisedProcess::spawn(&sb.prepare(&spec_kport).unwrap()).unwrap();
+        let kp_stderr = p_kp.take_stderr();
+        let kp_status = p_kp.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
+        assert_ne!(kp_status.code(), Some(0), "sandbox allowed connection to {host}:{kernel_port}!");
+        if let Some(mut err) = kp_stderr {
+            use tokio::io::AsyncReadExt;
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s).await;
+            assert!(!s.contains("sandbox-exec:"), "sandbox-exec syntax error instead of deny: {s}");
+        }
+    }
 }
 
 #[cfg(unix)]

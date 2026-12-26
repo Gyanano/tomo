@@ -1532,6 +1532,18 @@ impl Kernel {
             )
         };
 
+        // F-06: Refuse verification on quarantined or invalid-state workspaces (e.g. after WAL replay).
+        match self.workspaces.state(ws_id) {
+            Some(WorkspaceState::Leased | WorkspaceState::Retained) => {}
+            Some(other) => {
+                return Err(KernelError::InvalidState(format!(
+                    "workspace {} is in state {:?} and cannot be verified until reconciled",
+                    ws_id.0, other
+                )));
+            }
+            None => return Err(KernelError::NotFound(format!("workspace {}", ws_id.0))),
+        }
+
         let ws_path = self
             .workspaces
             .path(ws_id)
@@ -2596,6 +2608,18 @@ impl Kernel {
             )
         };
 
+        // F-06: Refuse verification on quarantined or invalid-state workspaces (e.g. after WAL replay).
+        match self.workspaces.state(ws_id) {
+            Some(WorkspaceState::Leased | WorkspaceState::Retained) => {}
+            Some(other) => {
+                return Err(KernelError::InvalidState(format!(
+                    "workspace {} is in state {:?} and cannot be verified until reconciled",
+                    ws_id.0, other
+                )));
+            }
+            None => return Err(KernelError::NotFound(format!("workspace {}", ws_id.0))),
+        }
+
         let ws_path = self
             .workspaces
             .path(ws_id)
@@ -2823,13 +2847,14 @@ impl Kernel {
         })))
     }
 
-    /// Stage 2 of lock-free verification (F-18): executes external sandboxed verification
-    /// WITHOUT holding any lock on `Kernel`.
+    /// Stage 2 of lock-free verification (F-18, F-21): executes external sandboxed verification
+    /// WITHOUT holding any lock on `Kernel`. Consumes `PreparedVerification` by value (move)
+    /// so a single heavy permit can NEVER launch concurrent verification subprocesses.
     pub async fn execute_prepared_verification(
-        prepared: &PreparedVerification,
+        prepared: PreparedVerification,
         sandbox: &dyn SandboxProvider,
-    ) -> Result<VerificationExecutionResult, KernelError> {
-        execute_sandboxed_verification_without_permit(
+    ) -> Result<(PreparedVerification, VerificationExecutionResult), KernelError> {
+        let vres = execute_sandboxed_verification_without_permit(
             prepared.repo_id,
             &prepared.target_ref,
             &prepared.private_integration_path,
@@ -2841,7 +2866,8 @@ impl Kernel {
             sandbox,
             prepared.verification_id.clone(),
         )
-        .await
+        .await?;
+        Ok((prepared, vres))
     }
 
     /// Stage 3 of lock-free verification (F-03, F-07, F-12, F-14, F-18, F-20):
@@ -3624,12 +3650,13 @@ impl Kernel {
             PrepareVerifyResult::Ready(p) => *p,
         };
         loop {
-            let vres = Self::execute_prepared_verification(&prepared, sandbox).await?;
+            let (prepared_back, vres) = Self::execute_prepared_verification(prepared, sandbox).await?;
+            // F-07: Never silently release sibling leases inside convenience API before confirming stop.
             match self.finalize_prepared_verification_inner(
-                prepared,
+                prepared_back,
                 vres,
                 sandbox.tier(),
-                true,
+                false,
                 now_ms,
             )? {
                 FinalizeVerifyStep::Completed(out) => return Ok(out),

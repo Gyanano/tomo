@@ -241,6 +241,40 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
     inspect_git_config_file_safe(&git_dir.join("config"))?;
     inspect_git_config_file_safe(&git_dir.join("config.worktree"))?;
 
+    // F-08: Guard `commondir` indirection against redirecting config/attributes outside workspace.
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.exists() || fs::symlink_metadata(&commondir_file).is_ok() {
+        if fs::symlink_metadata(&commondir_file)?.file_type().is_symlink() {
+            return Err(WorkspaceError::GitFailed {
+                cmd: "verify_no_untrusted_local_git_config".to_string(),
+                stderr: "rejected symlinked .git/commondir".to_string(),
+            });
+        }
+        let raw_common = fs::read_to_string(&commondir_file)?;
+        let rel = raw_common.trim();
+        let common_path = if Path::new(rel).is_absolute() {
+            PathBuf::from(rel)
+        } else {
+            git_dir.join(rel)
+        };
+        let canon_common =
+            fs::canonicalize(&common_path).map_err(|_| WorkspaceError::GitFailed {
+                cmd: "verify_no_untrusted_local_git_config".to_string(),
+                stderr: format!("rejected unresolvable .git/commondir `{rel}`"),
+            })?;
+        if !canon_common.starts_with(&canon_repo) {
+            return Err(WorkspaceError::GitFailed {
+                cmd: "verify_no_untrusted_local_git_config".to_string(),
+                stderr: format!(
+                    "rejected .git/commondir pointing outside workspace: {}",
+                    canon_common.display()
+                ),
+            });
+        }
+        inspect_git_config_file_safe(&canon_common.join("config"))?;
+        inspect_git_config_file_safe(&canon_common.join("config.worktree"))?;
+    }
+
     let info_attrs = git_dir.join("info").join("attributes");
     if info_attrs.exists() {
         if fs::symlink_metadata(&info_attrs)?.file_type().is_symlink() {
