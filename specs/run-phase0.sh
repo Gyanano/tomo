@@ -8,13 +8,24 @@ echo "============================================================"
 echo "ADE Phase 0 Tier-B Complete Mathematical Proof & Gate Runner"
 echo "============================================================"
 
-# [0/7] Spec-First guard: crates/ MUST remain free of business code
-CRATES_FILES="$(find crates -type f | sort)"
-if [[ "$CRATES_FILES" != "crates/README.md" ]]; then
-  echo "SPEC-FIRST VIOLATION: unexpected files in crates/: $CRATES_FILES" >&2
+# [0/7] Architecture boundary guard: strictly 6 approved crates + acyclic dependency DAG
+CRATE_DIRS="$(find crates -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort | tr '\n' ' ')"
+EXPECTED_DIRS="ade-harness ade-kernel ade-policy ade-projector ade-proto ade-workspace "
+if [[ "$CRATE_DIRS" != "$EXPECTED_DIRS" ]]; then
+  echo "ARCHITECTURE VIOLATION: unexpected crate dirs: '$CRATE_DIRS' (expected '$EXPECTED_DIRS')" >&2
   exit 1
 fi
-echo "[0/7] Spec-First guard OK (crates/ contains only README.md)"
+if grep -v '^name =' crates/ade-projector/Cargo.toml | grep -qE 'ade-(kernel|policy|workspace|harness)'; then
+  echo "ARCHITECTURE VIOLATION: ade-projector must depend ONLY on ade-proto" >&2
+  exit 1
+fi
+for c in ade-policy ade-workspace ade-harness; do
+  if grep -v '^name =' "crates/${c}/Cargo.toml" | grep -qE 'ade-(kernel|policy|workspace|harness|projector)'; then
+    echo "ARCHITECTURE VIOLATION: ${c} must depend ONLY on ade-proto among workspace crates" >&2
+    exit 1
+  fi
+done
+echo "[0/7] Architecture boundary guard OK (6 crates, acyclic DAG, ade-projector isolated)"
 
 CACHE_DIR="${ADE_PHASE0_TOOLS_DIR:-$HOME/.cache/ade-phase0-tools}"
 QUINT="$CACHE_DIR/quint-node/node_modules/.bin/quint"

@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ade-proto",
+    "crates/ade-policy",
+    "crates/ade-workspace",
+    "crates/ade-harness",
+    "crates/ade-kernel",
+    "crates/ade-projector",
+]
+exclude = ["specs/rust-verify"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
+[workspace.dependencies]
+ade-proto = { path = "crates/ade-proto" }
+ade-policy = { path = "crates/ade-policy" }
+ade-workspace = { path = "crates/ade-workspace" }
+ade-harness = { path = "crates/ade-harness" }
+ade-projector = { path = "crates/ade-projector" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+nix = { version = "0.31", features = ["process", "signal", "fs"] }
+tracing = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+tower = "0.5"
+proptest = "1"
+trybuild = "1"
+tempfile = "3"

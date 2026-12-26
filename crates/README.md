@@ -1,6 +1,6 @@
 # Rust Workspace 规划说明（`crates/`）
 
-> **Spec-First 禁令**：虽然 [docs/ade-spec.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/docs/ade-spec.md) **v2.0 已冻结**，但在 `specs/` 下 Phase 0 形式化模型验证与 `G1~G10` 准出门禁全部通过之前，**严禁在本目录下创建 `Cargo.toml` 或任何 `.rs` 业务实现代码**。本文件仅用于锁定架构分层与依赖方向。
+> **Phase 1 准入已达成**：Phase 0 Tier-B 形式化证明与 `G1~G10` 门禁已全部通过（见 [specs/PHASE0_EVIDENCE.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/specs/PHASE0_EVIDENCE.md)），本目录严格遵循 [docs/ade-spec.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/docs/ade-spec.md) v2.0 第 5.1 节的六 Crate 单向无环分层推进 Phase 1 实现。
 
 ## 规划 Crate 分层（对应 `docs/ade-spec.md` v2.0 第 5.1 节，零新增）
 

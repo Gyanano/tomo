@@ -1,0 +1,36 @@
+[package]
+name = "ade-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+server = ["dep:ade-projector", "dep:axum", "dep:tower"]
+
+[dependencies]
+ade-proto.workspace = true
+ade-policy.workspace = true
+ade-workspace.workspace = true
+ade-harness.workspace = true
+rusqlite.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+ade-projector = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+trybuild.workspace = true
+proptest.workspace = true
+ade-projector.workspace = true
+
+[lints]
+workspace = true
