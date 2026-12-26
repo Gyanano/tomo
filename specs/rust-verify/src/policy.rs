@@ -1,0 +1,289 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttemptId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AttemptEpoch(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RequestId(pub u64);
+
+/// 独立能力原子幂集格（仅表示已规范化、相互独立的能力原子）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CapSet(pub u64);
+
+impl CapSet {
+    pub const BOTTOM: Self = Self(0);
+    pub const TOP: Self = Self(u64::MAX);
+
+    pub fn le(self, other: Self) -> bool {
+        (self.0 & !other.0) == 0
+    }
+
+    pub fn meet(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    pub fn join(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn ratchet(self, limit: Self) -> Self {
+        self.meet(limit)
+    }
+
+    pub fn effective_child(local: Self, parent_eff: Self, resource_bound: Self) -> Self {
+        local.meet(parent_eff).meet(resource_bound)
+    }
+}
+
+/// 带域分隔与长度前缀的规范化动作清单（防止字段拼接碰撞）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionManifest {
+    pub request_id: RequestId,
+    pub attempt_id: AttemptId,
+    pub attempt_epoch: AttemptEpoch,
+    pub lease_generation: u64,
+    pub exe_digest: [u8; 32],
+    pub argv: Vec<String>,
+    pub cwd_rel: String,
+    pub env_hash: [u8; 32],
+    pub tree_oid: String,
+    pub target_resource: String,
+    pub expected_old: Option<String>,
+    pub policy_revision: u64,
+}
+
+impl ActionManifest {
+    pub fn canonical_digest(&self) -> [u8; 32] {
+        fn put_bytes(h: &mut Sha256, b: &[u8]) {
+            h.update((b.len() as u64).to_be_bytes());
+            h.update(b);
+        }
+        fn put_str(h: &mut Sha256, s: &str) {
+            put_bytes(h, s.as_bytes());
+        }
+
+        let mut h = Sha256::new();
+        h.update(b"ADE-ACTION-MANIFEST-V2\0");
+        h.update(self.request_id.0.to_be_bytes());
+        h.update(self.attempt_id.0.to_be_bytes());
+        h.update(self.attempt_epoch.0.to_be_bytes());
+        h.update(self.lease_generation.to_be_bytes());
+        h.update(self.exe_digest);
+        h.update((self.argv.len() as u64).to_be_bytes());
+        for arg in &self.argv {
+            put_str(&mut h, arg);
+        }
+        put_str(&mut h, &self.cwd_rel);
+        h.update(self.env_hash);
+        put_str(&mut h, &self.tree_oid);
+        put_str(&mut h, &self.target_resource);
+        match &self.expected_old {
+            Some(old) => {
+                h.update([1u8]);
+                put_str(&mut h, old);
+            }
+            None => h.update([0u8]),
+        }
+        h.update(self.policy_revision.to_be_bytes());
+        h.finalize().into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionClass {
+    TicketWriteback,
+    NonProtectedBranchPush,
+    ProtectedBranchPush,
+    PolicyRelax,
+    ProtectedPathWrite,
+    CredentialOrSandboxWeaken,
+    DestructiveDelete,
+    UnknownExternalWrite,
+}
+
+impl ActionClass {
+    pub fn is_scoped_grant_allowed(self) -> bool {
+        matches!(
+            self,
+            ActionClass::TicketWriteback | ActionClass::NonProtectedBranchPush
+        )
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PolicyError {
+    ForbiddenForScopedGrant,
+    GrantExhaustedOrExpired,
+    PolicyRevisionMismatch,
+    TokenBindingMismatch,
+    TokenExpired,
+}
+
+/// Phase 1 原生限域授权（硬编码禁止覆盖高危类别）
+pub struct ScopedGrant {
+    pub grant_id: u64,
+    pub allowed_class: ActionClass,
+    pub remaining_uses: u32,
+    pub expires_at_ms: u64,
+    pub policy_revision: u64,
+}
+
+impl ScopedGrant {
+    pub fn try_deduct(
+        &mut self,
+        requested_class: ActionClass,
+        policy_revision: u64,
+        now_ms: u64,
+    ) -> Result<u64, PolicyError> {
+        if !requested_class.is_scoped_grant_allowed() || requested_class != self.allowed_class {
+            return Err(PolicyError::ForbiddenForScopedGrant);
+        }
+        if policy_revision != self.policy_revision {
+            return Err(PolicyError::PolicyRevisionMismatch);
+        }
+        if self.remaining_uses == 0 || now_ms >= self.expires_at_ms {
+            return Err(PolicyError::GrantExhaustedOrExpired);
+        }
+        self.remaining_uses -= 1;
+        Ok(self.grant_id)
+    }
+}
+
+/// 私有字段 + 无 Clone / Copy / Deserialize；仅 arbiter 模块可签发
+#[must_use = "ApprovalToken 必须按值消费以建立 EffectIntent"]
+pub struct ApprovalToken {
+    token_id: u64,
+    attempt_id: AttemptId,
+    attempt_epoch: AttemptEpoch,
+    request_id: RequestId,
+    manifest_digest: [u8; 32],
+    fence: u64,
+    policy_revision: u64,
+    expires_at_ms: u64,
+    _private: (),
+}
+
+pub mod arbiter {
+    use super::*;
+
+    /// 模拟已通过独立认证人类裁决后的唯一签发入口
+    pub struct AuthenticatedHumanDecision {
+        pub principal: String,
+        _priv: (),
+    }
+
+    impl AuthenticatedHumanDecision {
+        pub fn from_verified_ipc(principal: String) -> Self {
+            Self {
+                principal,
+                _priv: (),
+            }
+        }
+    }
+
+    pub fn mint_token(
+        _decision: &AuthenticatedHumanDecision,
+        token_id: u64,
+        manifest: &ActionManifest,
+        expires_at_ms: u64,
+    ) -> ApprovalToken {
+        ApprovalToken {
+            token_id,
+            attempt_id: manifest.attempt_id,
+            attempt_epoch: manifest.attempt_epoch,
+            request_id: manifest.request_id,
+            manifest_digest: manifest.canonical_digest(),
+            fence: manifest.lease_generation,
+            policy_revision: manifest.policy_revision,
+            expires_at_ms,
+            _private: (),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConsumedTokenReceipt {
+    pub token_id: u64,
+    pub request_id: RequestId,
+    pub manifest_digest: [u8; 32],
+}
+
+impl ApprovalToken {
+    /// 按值 Move 消费；必须对照实际待执行 ActionManifest 与可信时间
+    pub fn consume(
+        self,
+        actual_manifest: &ActionManifest,
+        now_ms: u64,
+    ) -> Result<ConsumedTokenReceipt, PolicyError> {
+        let actual_digest = actual_manifest.canonical_digest();
+        if self.attempt_id != actual_manifest.attempt_id
+            || self.attempt_epoch != actual_manifest.attempt_epoch
+            || self.request_id != actual_manifest.request_id
+            || self.manifest_digest != actual_digest
+            || self.fence != actual_manifest.lease_generation
+            || self.policy_revision != actual_manifest.policy_revision
+        {
+            return Err(PolicyError::TokenBindingMismatch);
+        }
+        if now_ms >= self.expires_at_ms {
+            return Err(PolicyError::TokenExpired);
+        }
+        Ok(ConsumedTokenReceipt {
+            token_id: self.token_id,
+            request_id: self.request_id,
+            manifest_digest: actual_digest,
+        })
+    }
+}
+
+/// 外部工单回写四态幂等语义
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogicalWriteback {
+    pub provider: String,
+    pub external_id: String,
+    pub operation_id: String,
+    pub payload_digest: [u8; 32],
+    pub expected_remote_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WritebackOutcome {
+    Applied { new_revision: u64 },
+    AlreadyApplied { revision: u64 },
+    Conflict { actual_revision: u64 },
+    Unknown,
+    DigestMismatchRejected,
+}
+
+#[derive(Default)]
+pub struct MockIdempotentRemote {
+    pub revision: u64,
+    pub seen_ops: std::collections::BTreeMap<String, ([u8; 32], u64)>,
+}
+
+impl MockIdempotentRemote {
+    pub fn push(&mut self, op: &LogicalWriteback) -> WritebackOutcome {
+        if let Some((prev_digest, prev_rev)) = self.seen_ops.get(&op.operation_id) {
+            if prev_digest == &op.payload_digest {
+                return WritebackOutcome::AlreadyApplied { revision: *prev_rev };
+            } else {
+                return WritebackOutcome::DigestMismatchRejected;
+            }
+        }
+        if self.revision != op.expected_remote_revision {
+            return WritebackOutcome::Conflict {
+                actual_revision: self.revision,
+            };
+        }
+        self.revision += 1;
+        self.seen_ops
+            .insert(op.operation_id.clone(), (op.payload_digest, self.revision));
+        WritebackOutcome::Applied {
+            new_revision: self.revision,
+        }
+    }
+}

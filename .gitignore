@@ -1,5 +1,5 @@
 # Rust build & verification artifacts
-/target/
+**/target/
 **/*.rs.bk
 *.pdb
 *.profraw

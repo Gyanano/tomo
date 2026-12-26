@@ -1,0 +1,5 @@
+{"seq_id":1,"action_name":"AcquireLease","attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"seq_id":2,"action_name":"RequestApproval","attempt_id":1,"attempt_epoch":1,"request_id":10,"state_revision_to":2}
+{"seq_id":3,"action_name":"IssueToken","attempt_id":1,"attempt_epoch":1,"request_id":10,"token_id":1,"policy_revision":1}
+{"seq_id":4,"action_name":"ConsumeAndRecordIntent","attempt_id":1,"attempt_epoch":1,"request_id":10,"token_id":1,"effect_id":1,"policy_revision":1,"state_revision_to":3}
+{"seq_id":5,"action_name":"ConsumeAndRecordIntent","attempt_id":1,"attempt_epoch":1,"request_id":10,"token_id":1,"effect_id":2,"policy_revision":1,"state_revision_to":4}

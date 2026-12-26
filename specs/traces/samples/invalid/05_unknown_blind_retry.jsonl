@@ -1,0 +1,4 @@
+{"seq_id":1,"action_name":"UseScopedGrant","effect_id":1,"action_class":"TicketWriteback"}
+{"seq_id":2,"action_name":"DispatchEffect","effect_id":1}
+{"seq_id":3,"action_name":"MarkEffectUnknown","effect_id":1}
+{"seq_id":4,"action_name":"DispatchEffect","effect_id":1}

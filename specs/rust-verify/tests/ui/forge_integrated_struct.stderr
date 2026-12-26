@@ -1,0 +1,33 @@
+error[E0451]: fields `id`, `work_item_id`, `epoch`, `state_revision` and `state` of struct `AttemptMachine` are private
+  --> tests/ui/forge_integrated_struct.rs:6:9
+   |
+ 5 |     let _ = AttemptMachine::<Integrated> {
+   |             ---------------------------- in this type
+ 6 |         id: AttemptId(1),
+   |         ^^ private field
+ 7 |         work_item_id: WorkItemId(1),
+   |         ^^^^^^^^^^^^ private field
+ 8 |         epoch: AttemptEpoch(1),
+   |         ^^^^^ private field
+ 9 |         state_revision: 99,
+   |         ^^^^^^^^^^^^^^ private field
+10 |         state: Integrated {
+   |         ^^^^^ private field
+
+error[E0451]: field `receipt` of struct `Integrated` is private
+  --> tests/ui/forge_integrated_struct.rs:11:13
+   |
+10 |         state: Integrated {
+   |                ---------- in this type
+11 |             receipt: MergeReceipt {
+   |             ^^^^^^^ private field
+
+error[E0451]: fields `merged_oid` and `_priv` of struct `MergeReceipt` are private
+  --> tests/ui/forge_integrated_struct.rs:12:17
+   |
+11 |             receipt: MergeReceipt {
+   |                      ------------ in this type
+12 |                 merged_oid: "fake".into(),
+   |                 ^^^^^^^^^^ private field
+13 |                 _priv: (),
+   |                 ^^^^^ private field

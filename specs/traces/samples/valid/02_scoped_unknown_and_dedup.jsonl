@@ -1,0 +1,5 @@
+{"seq_id":1,"action_name":"UseScopedGrant","effect_id":1,"action_class":"NonProtectedBranchPush"}
+{"seq_id":2,"action_name":"DispatchEffect","effect_id":1}
+{"seq_id":3,"action_name":"MarkEffectUnknown","effect_id":1}
+{"seq_id":4,"action_name":"ApplyDelta","from_cursor_exclusive":0,"to_cursor_inclusive":1,"delta":10,"applied_sum":10}
+{"seq_id":5,"action_name":"ApplyDelta","from_cursor_exclusive":0,"to_cursor_inclusive":1,"delta":10,"applied_sum":10}

@@ -1,0 +1,2 @@
+{"seq_id":1,"action_name":"ApplyDelta","from_cursor_exclusive":0,"to_cursor_inclusive":1,"delta":10,"applied_sum":10}
+{"seq_id":2,"action_name":"ApplyDelta","from_cursor_exclusive":0,"to_cursor_inclusive":1,"delta":10,"applied_sum":20}
