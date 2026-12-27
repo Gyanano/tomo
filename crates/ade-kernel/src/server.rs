@@ -8,10 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
-    detect_installed_clis, detect_installed_editors, parse_editor_spec, test_api_provider_connection,
-    ApiTurnConfig, ApiVendor, ClaudeCodeDriver, CodexDriver, CursorDriver, DetectedEditor,
-    DirectApiDriver, DriverRole, GeminiDriver, OpenCodeDriver, PiDriver, SandboxProvider,
-    TurnStartSpec,
+    describe_effective_proxy, detect_installed_clis, detect_installed_editors, fetch_github_issues,
+    fetch_linear_issues, parse_editor_spec, test_api_provider_connection, test_github_connection,
+    test_linear_connection, ApiTurnConfig, ApiVendor, ClaudeCodeDriver, CodexDriver, CursorDriver,
+    DetectedEditor, DirectApiDriver, DriverRole, GeminiDriver, OpenCodeDriver, PiDriver,
+    SandboxProvider, TrackerProvider, TurnStartSpec,
 };
 use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
 use ade_policy::{CapSet, PolicyAmendmentProof};
@@ -26,7 +27,7 @@ use ade_proto::{
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -42,6 +43,7 @@ use crate::chat::{
     PlanRequest, RepoStatusSummary, MAX_CHAT_MESSAGE_BYTES,
 };
 use crate::error::KernelError;
+use crate::logging::{default_logs_dir_from_settings, read_recent_log_lines};
 use crate::memory::{
     discover_local_skills_for_bot, extract_memory_updates_from_text, format_bot_context_prompt,
     resolve_skills_prompt_and_writable_dirs, validate_bot_id, BotMemoryRecord,
@@ -52,7 +54,8 @@ use crate::settings::{
     canonical_settings_deny_paths, check_bot_repo_allowed, ensure_settings_config_dir,
     load_settings, save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
     validate_verify_program, ApiProviderStatus, BotProfile, ChatCategory, ChatGroup,
-    SaveSettingsOutcome, SuperAgentRouterMode, UserSettings, API_KEY_CLEAR_SENTINEL,
+    SaveSettingsOutcome, SuperAgentRouterMode, TrackerStatus, UserSettings,
+    API_KEY_CLEAR_SENTINEL,
 };
 use crate::verify::VerificationRecipe;
 
@@ -912,6 +915,9 @@ pub struct SettingsQueryResponse {
     pub installed_clis: Vec<String>,
     pub ready_api_providers: Vec<String>,
     pub api_provider_status: BTreeMap<String, ApiProviderStatus>,
+    pub tracker_status: BTreeMap<String, TrackerStatus>,
+    pub effective_cli_proxy: String,
+    pub effective_api_proxy: String,
     pub detected_editors: Vec<DetectedEditor>,
     pub kernel_locks: KernelLocksResponse,
 }
@@ -1725,17 +1731,30 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
 }
 
 async fn build_settings_response(state: &AppState, redact: bool) -> SettingsQueryResponse {
-    let (settings, ready_api_providers, api_provider_status) = {
+    let (
+        settings,
+        ready_api_providers,
+        api_provider_status,
+        tracker_status,
+        effective_cli_proxy,
+        effective_api_proxy,
+    ) = {
         let s = state.settings.read().await;
         let out_settings = if redact {
             s.redacted_for_public()
         } else {
             s.stripped_api_keys()
         };
+        let proxy_map = s.proxy_env_overrides();
+        let eff_cli = describe_effective_proxy(s.auto_system_proxy, &proxy_map, true);
+        let eff_api = describe_effective_proxy(s.auto_system_proxy, &proxy_map, s.auto_system_proxy);
         (
             out_settings,
             s.ready_api_driver_ids(),
             s.api_provider_statuses(!redact),
+            s.tracker_statuses(!redact),
+            eff_cli,
+            eff_api,
         )
     };
     let installed_clis = state.installed_clis.read().await.clone();
@@ -1746,6 +1765,9 @@ async fn build_settings_response(state: &AppState, redact: bool) -> SettingsQuer
         installed_clis,
         ready_api_providers,
         api_provider_status,
+        tracker_status,
+        effective_cli_proxy,
+        effective_api_proxy,
         detected_editors,
         kernel_locks: KernelLocksResponse {
             untrusted_min_sandbox: "native",
@@ -1866,12 +1888,27 @@ async fn update_settings(
         if let SaveSettingsOutcome::SavedWithoutDirSync(sync_err) = save_outcome {
             tracing::warn!(error = %sync_err, "settings persisted on disk but parent dir sync_all failed");
         }
+        let proxy_map = req.proxy_env_overrides();
+        let eff_cli = describe_effective_proxy(req.auto_system_proxy, &proxy_map, true);
+        let eff_api = describe_effective_proxy(
+            req.auto_system_proxy,
+            &proxy_map,
+            req.auto_system_proxy,
+        );
+        tracing::info!(
+            default_driver = %req.default_driver,
+            ready_apis = %req.ready_api_driver_ids().join(","),
+            "settings updated and persisted"
+        );
         *state.settings.write().await = req.clone();
         Ok(Json(serde_json::json!({
             "ok": true,
             "settings": req.stripped_api_keys(),
             "ready_api_providers": req.ready_api_driver_ids(),
             "api_provider_status": req.api_provider_statuses(true),
+            "tracker_status": req.tracker_statuses(true),
+            "effective_cli_proxy": eff_cli,
+            "effective_api_proxy": eff_api,
         })))
     })
     .await
@@ -1958,7 +1995,194 @@ async fn test_api_provider(
     };
 
     let result = test_api_provider_connection(&cfg).await;
+    tracing::info!(vendor = %vendor.vendor_key(), ok = result.ok, latency_ms = result.latency_ms, "api provider test finished");
     Ok(Json(serde_json::to_value(result).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct TrackerIssuesQuery {
+    provider: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TestTrackerRequest {
+    provider: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    team_or_repo: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsTailQuery {
+    #[serde(default)]
+    lines: Option<usize>,
+}
+
+async fn list_tracker_issues(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TrackerIssuesQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let provider = TrackerProvider::parse(&q.provider).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid tracker provider '{}' (expected linear or github)", q.provider),
+        )
+    })?;
+    let s = state.settings.read().await.clone();
+    let proxy_map = s.proxy_env_overrides();
+    let issues = match provider {
+        TrackerProvider::Linear => {
+            if !s.trackers.linear.enabled {
+                return Err((StatusCode::BAD_REQUEST, "Linear integration is disabled".to_string()));
+            }
+            let Some((_, key)) = s.resolve_linear_api_key() else {
+                return Err((StatusCode::BAD_REQUEST, "Linear API key not configured".to_string()));
+            };
+            fetch_linear_issues(
+                &key,
+                &s.trackers.linear.team_key,
+                &q.query,
+                &q.state,
+                s.auto_system_proxy,
+                &proxy_map,
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(provider = "linear", error = %e, "failed to fetch Linear issues");
+                (StatusCode::BAD_GATEWAY, e)
+            })?
+        }
+        TrackerProvider::GitHub => {
+            if !s.trackers.github.enabled {
+                return Err((StatusCode::BAD_REQUEST, "GitHub integration is disabled".to_string()));
+            }
+            let tok = s
+                .resolve_github_token()
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            if s.trackers.github.default_repo.trim().is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "GitHub default repository (owner/repo) is required".to_string(),
+                ));
+            }
+            fetch_github_issues(
+                &tok,
+                &s.trackers.github.default_repo,
+                &q.query,
+                &q.state,
+                s.auto_system_proxy,
+                &proxy_map,
+            )
+            .await
+            .map_err(|e| {
+                tracing::warn!(provider = "github", error = %e, "failed to fetch GitHub issues");
+                (StatusCode::BAD_GATEWAY, e)
+            })?
+        }
+    };
+    tracing::info!(provider = %provider.as_str(), count = issues.len(), "tracker issues fetched");
+    Ok(Json(serde_json::json!({
+        "provider": provider.as_str(),
+        "issues": issues,
+    })))
+}
+
+async fn test_tracker_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TestTrackerRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let provider = TrackerProvider::parse(&req.provider).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid tracker provider '{}' (expected linear or github)", req.provider),
+        )
+    })?;
+    let s = state.settings.read().await.clone();
+    let proxy_map = s.proxy_env_overrides();
+    let incoming_key = req.api_key.trim();
+    let result = match provider {
+        TrackerProvider::Linear => {
+            let key = if !incoming_key.is_empty() && incoming_key != API_KEY_CLEAR_SENTINEL {
+                incoming_key.to_string()
+            } else {
+                s.resolve_linear_api_key().map(|(_, v)| v).unwrap_or_default()
+            };
+            let team = if req.team_or_repo.trim().is_empty() {
+                s.trackers.linear.team_key.clone()
+            } else {
+                req.team_or_repo.trim().to_string()
+            };
+            test_linear_connection(&key, &team, s.auto_system_proxy, &proxy_map).await
+        }
+        TrackerProvider::GitHub => {
+            let tok = if !incoming_key.is_empty() && incoming_key != API_KEY_CLEAR_SENTINEL {
+                incoming_key.to_string()
+            } else {
+                s.resolve_github_token().map(|(_, v)| v).unwrap_or_default()
+            };
+            let repo = if req.team_or_repo.trim().is_empty() {
+                s.trackers.github.default_repo.clone()
+            } else {
+                req.team_or_repo.trim().to_string()
+            };
+            test_github_connection(&tok, &repo, s.auto_system_proxy, &proxy_map).await
+        }
+    };
+    tracing::info!(provider = %provider.as_str(), ok = result.ok, count = result.count, "tracker test finished");
+    Ok(Json(serde_json::to_value(result).unwrap_or_default()))
+}
+
+async fn get_logs_tail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<LogsTailQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let logs_dir = default_logs_dir_from_settings(&state.settings_path);
+    let max_lines = q.lines.unwrap_or(200).clamp(1, 500);
+    let lines = tokio::task::spawn_blocking(move || read_recent_log_lines(&logs_dir, max_lines))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("log read failed: {e}")))?;
+    Ok(Json(serde_json::json!({
+        "logs_dir": default_logs_dir_from_settings(&state.settings_path).to_string_lossy().to_string(),
+        "lines": lines,
+    })))
+}
+
+async fn open_logs_dir(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let logs_dir = default_logs_dir_from_settings(&state.settings_path);
+    let _ = std::fs::create_dir_all(&logs_dir);
+    #[cfg(target_os = "macos")]
+    let cmd_res = std::process::Command::new("/usr/bin/open").arg(&logs_dir).spawn();
+    #[cfg(target_os = "linux")]
+    let cmd_res = std::process::Command::new("xdg-open").arg(&logs_dir).spawn();
+    #[cfg(target_os = "windows")]
+    let cmd_res = std::process::Command::new("explorer").arg(&logs_dir).spawn();
+    match cmd_res {
+        Ok(_) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "logs_dir": logs_dir.to_string_lossy().to_string(),
+        }))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open logs dir: {e}"))),
+    }
 }
 
 async fn redetect_settings(
@@ -4118,15 +4342,7 @@ async fn start_readonly_review_for_attempt_inner(
                     .as_ref()
                     .map(|m| m.driver.as_str())
                     .unwrap_or("codex");
-                match settings_snap.default_review_driver.as_str() {
-                    "claude" | "codex" | "gemini" | "opencode" | "pi" | "cursor" | "mock" => {
-                        settings_snap.default_review_driver.clone()
-                    }
-                    _ => match coder_driver {
-                        "claude" => "codex".to_string(),
-                        _ => "claude".to_string(),
-                    },
-                }
+                resolve_auto_review_driver(coder_driver, &settings_snap)
             }
         },
     };
@@ -7261,6 +7477,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/arbiter/settings/redetect", post(redetect_settings))
         .route("/api/v1/arbiter/providers/test", post(test_api_provider))
+        .route("/api/v1/arbiter/trackers/issues", get(list_tracker_issues))
+        .route("/api/v1/arbiter/trackers/test", post(test_tracker_provider))
+        .route("/api/v1/arbiter/logs/tail", get(get_logs_tail))
+        .route("/api/v1/arbiter/logs/open", post(open_logs_dir))
         .route("/api/v1/arbiter/tasks", post(create_task))
         .route(
             "/api/v1/arbiter/attempts/{attempt_id}/verify-merge",

@@ -2,6 +2,7 @@ pub mod chat;
 pub mod connector_client;
 pub mod credentials;
 pub mod error;
+pub mod logging;
 pub mod merge_queue;
 pub mod memory;
 pub mod orchestrator;

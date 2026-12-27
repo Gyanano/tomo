@@ -394,7 +394,6 @@ export function UiReviewWorkbench({
               <Button
                 variant="default"
                 onClick={() => {
-                  mark("accepted");
                   onDispatch(
                     [
                       t("review.name") + " · " + item.title,

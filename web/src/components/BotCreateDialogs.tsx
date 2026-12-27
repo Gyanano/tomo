@@ -111,12 +111,19 @@ export function CreateBotDialog({
   const [uploading, setUploading] = useState(false);
   const uploadEpochRef = useRef(0);
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
     uploadEpochRef.current += 1;
     setUploading(false);
     setCreating(false);
     setEditingAvatar(false);
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
     setName(initialDraft?.name ?? "");
     setRole(initialDraft?.role ?? "");
     setAvatar(
@@ -213,10 +220,7 @@ export function CreateBotDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid="create-bot-dialog"
-        className={cn(
-          "gap-0 overflow-hidden p-0",
-          editingAvatar ? "max-w-[680px]" : "max-w-[480px]",
-        )}
+        className="max-w-[520px] gap-0 overflow-hidden p-0"
       >
         {editingAvatar ? (
           <div className="max-h-[min(86vh,720px)] overflow-y-auto p-5">
@@ -225,6 +229,7 @@ export function CreateBotDialog({
               initialAvatar={avatar}
               uploading={uploading}
               canUpload={hasToken}
+              saveLabel={t("avatarStudio.useAvatar")}
               onUploadCustom={handleUploadCustom}
               onSave={(nextAvatar) => {
                 setAvatar(nextAvatar);

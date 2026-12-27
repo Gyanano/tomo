@@ -256,22 +256,58 @@ pub fn build_http_client(
     proxy_env: &BTreeMap<String, String>,
 ) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder().timeout(timeout);
-    let has_explicit = find_proxy_override(proxy_env, &["HTTPS_PROXY", "https_proxy"]).is_some()
-        || find_proxy_override(proxy_env, &["HTTP_PROXY", "http_proxy"]).is_some()
-        || find_proxy_override(proxy_env, &["ALL_PROXY", "all_proxy"]).is_some();
+    let mut effective_env = BTreeMap::new();
+    for (k, v) in proxy_env {
+        let t = v.trim();
+        if !t.is_empty() {
+            effective_env.insert(k.clone(), t.to_string());
+        }
+    }
+    let has_manual = find_proxy_override(&effective_env, &["HTTPS_PROXY", "https_proxy"]).is_some()
+        || find_proxy_override(&effective_env, &["HTTP_PROXY", "http_proxy"]).is_some()
+        || find_proxy_override(&effective_env, &["ALL_PROXY", "all_proxy"]).is_some();
 
-    if has_explicit {
-        let no_proxy = find_proxy_override(proxy_env, &["NO_PROXY", "no_proxy"])
+    if !has_manual && auto_system_proxy {
+        // Fill from process env first, then macOS `scutil --proxy` (covers Finder-launched TOMO.app).
+        for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
+            if !effective_env.contains_key(k) {
+                if let Ok(val) = std::env::var(k) {
+                    let t = val.trim();
+                    if !t.is_empty() {
+                        effective_env.insert(k.to_string(), t.to_string());
+                    }
+                }
+            }
+        }
+        let has_proc = find_proxy_override(&effective_env, &["HTTPS_PROXY", "https_proxy"]).is_some()
+            || find_proxy_override(&effective_env, &["HTTP_PROXY", "http_proxy"]).is_some()
+            || find_proxy_override(&effective_env, &["ALL_PROXY", "all_proxy"]).is_some();
+        if !has_proc {
+            for (k, v) in crate::sandbox::detect_system_proxy_env() {
+                effective_env.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    let has_any_proxy = find_proxy_override(&effective_env, &["HTTPS_PROXY", "https_proxy"]).is_some()
+        || find_proxy_override(&effective_env, &["HTTP_PROXY", "http_proxy"]).is_some()
+        || find_proxy_override(&effective_env, &["ALL_PROXY", "all_proxy"]).is_some();
+
+    if has_any_proxy {
+        let no_proxy = find_proxy_override(&effective_env, &["NO_PROXY", "no_proxy"])
             .and_then(|s| reqwest::NoProxy::from_string(&s));
-        if let Some(all) = find_proxy_override(proxy_env, &["ALL_PROXY", "all_proxy"]) {
-            let mut p = reqwest::Proxy::all(&all)
-                .map_err(|e| format!("invalid ALL_PROXY URL: {e}"))?;
+        // Always disable reqwest implicit env lookup when we explicitly register proxies so
+        // precedence is deterministic: HTTPS_PROXY / HTTP_PROXY strictly precede ALL_PROXY.
+        builder = builder.no_proxy();
+        if let Some(https) = find_proxy_override(&effective_env, &["HTTPS_PROXY", "https_proxy"]) {
+            let mut p = reqwest::Proxy::https(&https)
+                .map_err(|e| format!("invalid HTTPS_PROXY URL: {e}"))?;
             if let Some(np) = no_proxy.clone() {
                 p = p.no_proxy(Some(np));
             }
             builder = builder.proxy(p);
         }
-        if let Some(http) = find_proxy_override(proxy_env, &["HTTP_PROXY", "http_proxy"]) {
+        if let Some(http) = find_proxy_override(&effective_env, &["HTTP_PROXY", "http_proxy"]) {
             let mut p = reqwest::Proxy::http(&http)
                 .map_err(|e| format!("invalid HTTP_PROXY URL: {e}"))?;
             if let Some(np) = no_proxy.clone() {
@@ -279,15 +315,15 @@ pub fn build_http_client(
             }
             builder = builder.proxy(p);
         }
-        if let Some(https) = find_proxy_override(proxy_env, &["HTTPS_PROXY", "https_proxy"]) {
-            let mut p = reqwest::Proxy::https(&https)
-                .map_err(|e| format!("invalid HTTPS_PROXY URL: {e}"))?;
+        if let Some(all) = find_proxy_override(&effective_env, &["ALL_PROXY", "all_proxy"]) {
+            let mut p = reqwest::Proxy::all(&all)
+                .map_err(|e| format!("invalid ALL_PROXY URL: {e}"))?;
             if let Some(np) = no_proxy {
                 p = p.no_proxy(Some(np));
             }
             builder = builder.proxy(p);
         }
-    } else if !auto_system_proxy {
+    } else {
         builder = builder.no_proxy();
     }
 

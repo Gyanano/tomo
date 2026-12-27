@@ -36,18 +36,28 @@ export function RejectDialog({
     if (target) setComment("");
   }, [target]);
 
+  const isApprovalReject = typeof target?.requestId === "number";
+
   const handleConfirm = () => {
-    if (!target) return;
-    onSubmit(target, comment.trim() || t("reject.defaultComment"));
+    const trimmed = comment.trim();
+    if (!target || !trimmed) return;
+    onSubmit(target, trimmed);
   };
 
   return (
     <Dialog open={Boolean(target)} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>{t("reject.title")}</DialogTitle>
+          <DialogTitle>
+            {isApprovalReject
+              ? t("reject.approvalTitle")
+              : t("reject.abortTitle")}
+          </DialogTitle>
           <DialogDescription>
-            {target?.summary || t("reject.defaultDescription")}
+            {target?.summary ||
+              (isApprovalReject
+                ? t("reject.approvalDesc")
+                : t("reject.abortDesc"))}
           </DialogDescription>
         </DialogHeader>
         <div className="p-4">
@@ -55,7 +65,9 @@ export function RejectDialog({
             htmlFor="reject-comment"
             className="mb-1.5 block text-[11px] font-medium text-fg-muted"
           >
-            {t("reject.feedbackLabel")}
+            {isApprovalReject
+              ? t("reject.feedbackLabel")
+              : t("reject.abortReasonLabel")}
             {typeof target?.attemptId === "number"
               ? ` #${target.attemptId}`
               : ""}
@@ -65,7 +77,11 @@ export function RejectDialog({
             autoFocus
             value={comment}
             onChange={(e) => setComment(e.target.value)}
-            placeholder={t("reject.placeholder")}
+            placeholder={
+              isApprovalReject
+                ? t("reject.placeholder")
+                : t("reject.abortPlaceholder")
+            }
             rows={4}
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -83,8 +99,16 @@ export function RejectDialog({
           >
             {t("common.cancel")}
           </Button>
-          <Button variant="danger" onClick={handleConfirm} disabled={busy}>
-            {busy ? t("reject.confirming") : t("reject.confirm")}
+          <Button
+            variant="danger"
+            onClick={handleConfirm}
+            disabled={busy || comment.trim().length === 0}
+          >
+            {busy
+              ? t("reject.confirming")
+              : isApprovalReject
+                ? t("reject.approvalConfirm")
+                : t("reject.abortConfirm")}
           </Button>
         </DialogFooter>
       </DialogContent>

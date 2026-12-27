@@ -8,6 +8,7 @@ import {
 } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
+  CaretDown,
   Command,
   GitBranch,
   GitDiff,
@@ -23,6 +24,7 @@ import type {
   ChatStateResponse,
   CreateTaskBody,
   DetectedEditor,
+  ExternalIssue,
   InboxItem,
   KernelLocks,
   LanguageSetting,
@@ -31,6 +33,8 @@ import type {
   ResolvedTheme,
   SuperAgentRouterMode,
   ThemeMode,
+  TrackerProviderId,
+  TrackerStatus,
   UnifiedInboxResponse,
   UpdateChatOrganizationBody,
   UserSettings,
@@ -69,9 +73,11 @@ import {
   openRepository,
   pickRepositoryFolder,
   removeRecentRepo,
+  sendDesktopNotification,
+  setDockBadge,
 } from "@/lib/desktop";
 import { LANG_STORAGE_KEY, isLanguageSetting, useI18n, type TranslationKey } from "@/lib/i18n";
-import { getAvailableBots, isBotProviderAvailable, pickPreferredProvider } from "@/lib/bots";
+import { getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider } from "@/lib/bots";
 import type { BotRolePreset } from "@/lib/avatar-kit";
 import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
 import { VIEW_TRANSITION } from "@/lib/motion";
@@ -80,6 +86,7 @@ import {
   getAttemptDiff,
   getAttemptDriverState,
   getAttemptWorkspaceId,
+  getPendingAttentionItems,
   getPrimaryAttemptId,
   isTerminalState,
 } from "@/lib/selectors";
@@ -106,9 +113,16 @@ import {
   SheetDescription,
   SheetTitle,
 } from "@/components/ui/sheet";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "@/components/ui/sonner";
 import { Sidebar } from "@/components/Sidebar";
-import { WelcomeView } from "@/components/WelcomeView";
+import { OnboardingView, WelcomeView } from "@/components/WelcomeView";
+import { ExternalTicketsView } from "@/components/ExternalTicketsView";
 import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
 import { Composer } from "@/components/Composer";
@@ -197,11 +211,17 @@ export function App() {
   const [apiProviderStatus, setApiProviderStatus] = useState<
     Record<string, import("./lib/types").ApiProviderStatus>
   >({});
+  const [trackerStatus, setTrackerStatus] = useState<
+    Record<string, TrackerStatus>
+  >({});
+  const [effectiveCliProxy, setEffectiveCliProxy] = useState("direct");
+  const [effectiveApiProxy, setEffectiveApiProxy] = useState("direct");
+  const [taskPlatform, setTaskPlatform] = useState<"tomo" | TrackerProviderId>(
+    "tomo",
+  );
   const [detectedEditors, setDetectedEditors] = useState<DetectedEditor[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [unifiedInbox, setUnifiedInbox] = useState<UnifiedInboxResponse | null>(
-    null,
-  );
+  const [, setUnifiedInbox] = useState<UnifiedInboxResponse | null>(null);
   const [kernelLocks, setKernelLocks] = useState<KernelLocks | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
@@ -266,6 +286,11 @@ export function App() {
     plugins: true,
     autoHide: false,
   });
+  const [onboardingPrefs, setOnboardingPrefs] = usePreferences<{
+    completed: boolean;
+  }>("tomo.onboarding.v1", { completed: false });
+  const seenBlockingKeysRef = useRef<Set<string>>(new Set());
+  const hasSeededBlockingRef = useRef(false);
   const [sidebarOpen, setSidebarOpen] = useState(
     () => getIsDesktop() && !rail.autoHide,
   );
@@ -677,6 +702,15 @@ export function App() {
       if (data.api_provider_status) {
         setApiProviderStatus(data.api_provider_status);
       }
+      if (data.tracker_status) {
+        setTrackerStatus(data.tracker_status);
+      }
+      if (data.effective_cli_proxy) {
+        setEffectiveCliProxy(data.effective_cli_proxy);
+      }
+      if (data.effective_api_proxy) {
+        setEffectiveApiProxy(data.effective_api_proxy);
+      }
       setDetectedEditors(data.detected_editors);
       setKernelLocks(data.kernel_locks);
 
@@ -963,6 +997,49 @@ export function App() {
 
   const hasToken = Boolean(token);
 
+  const blockingAttentionItems = useMemo(
+    () =>
+      getPendingAttentionItems(views).filter((item) => item.attention.blocking),
+    [views],
+  );
+  const blockingAttentionCount = blockingAttentionItems.length;
+  const runningThreadCount = useMemo(
+    () => threads.filter((th) => th.isRunning || th.isReviewing).length,
+    [threads],
+  );
+
+  // Sync macOS Dock badge & fire one-shot notifications for NEW blocking items when unfocused.
+  useEffect(() => {
+    if (!isTauri) return;
+    void setDockBadge(blockingAttentionCount);
+  }, [isTauri, blockingAttentionCount]);
+
+  useEffect(() => {
+    if (!views) return;
+    const currentKeys = new Set(
+      blockingAttentionItems.map((item) => item.attention.dedupe_key),
+    );
+    if (!hasSeededBlockingRef.current) {
+      hasSeededBlockingRef.current = true;
+      seenBlockingKeysRef.current = currentKeys;
+      return;
+    }
+    const newlyAdded = blockingAttentionItems.filter(
+      (item) => !seenBlockingKeysRef.current.has(item.attention.dedupe_key),
+    );
+    for (const k of currentKeys) seenBlockingKeysRef.current.add(k);
+    if (isTauri && newlyAdded.length > 0 && !document.hasFocus()) {
+      const first = newlyAdded[0];
+      const body =
+        newlyAdded.length === 1
+          ? first.attention.summary || t("inbox.needsDecision")
+          : t("desktop.blockingNotificationMany", {
+              count: newlyAdded.length,
+            });
+      void sendDesktopNotification(t("desktop.blockingNotificationTitle"), body);
+    }
+  }, [isTauri, views, blockingAttentionItems, t]);
+
   const handleToggleTheme = useCallback(() => {
     setThemeMode(resolvedTheme === "dark" ? "light" : "dark");
   }, [resolvedTheme]);
@@ -993,6 +1070,15 @@ export function App() {
           }
           if (res.api_provider_status) {
             setApiProviderStatus(res.api_provider_status);
+          }
+          if (res.tracker_status) {
+            setTrackerStatus(res.tracker_status);
+          }
+          if (res.effective_cli_proxy) {
+            setEffectiveCliProxy(res.effective_cli_proxy);
+          }
+          if (res.effective_api_proxy) {
+            setEffectiveApiProxy(res.effective_api_proxy);
           }
           setLanguageSetting(res.settings.language);
           setThemeMode(res.settings.theme);
@@ -1068,9 +1154,72 @@ export function App() {
     }
   }, [token, t]);
 
+  const handleCreateTask = useCallback(
+    async (body: CreateTaskBody) => {
+      setBusyAction("create-task");
+      try {
+        const res = await createTask(token, body);
+        toast.success(
+          res.status === "blocked"
+            ? t("toast.taskBlocked", { id: res.work_item_id })
+            : t("toast.taskStarted", { id: res.work_item_id }),
+          {
+            description:
+              res.attempt_ids.length > 0
+                ? t("toast.attemptsList", {
+                    list: res.attempt_ids.map((id) => `#${id}`).join(", "),
+                  })
+                : undefined,
+          },
+        );
+        setSelectedWorkItemId(res.work_item_id);
+        setSelectedAttemptId(res.attempt_ids[0] ?? null);
+        setComposing(false);
+        setComposerDeps([]);
+        setActiveView("threads");
+        if (settings?.auto_open_diff && window.innerWidth >= 1100) {
+          setInspectorOpen(true);
+        }
+        await refreshViews();
+      } catch (err) {
+        toast.error(t("toast.taskFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [token, refreshViews, settings?.auto_open_diff, t],
+  );
+
+  const handleDispatchExternalIssue = useCallback(
+    async (issue: ExternalIssue, bot: BotProfile) => {
+      const promptLines = [
+        `[${issue.provider.toUpperCase()} ${issue.key}] ${issue.title}`,
+        issue.url ? `Link: ${issue.url}` : "",
+        issue.description?.trim() ? `\n${issue.description.trim()}` : "",
+      ].filter(Boolean);
+      setTaskPlatform("tomo");
+      await handleCreateTask({
+        title: `${issue.key}: ${issue.title}`.slice(0, 120),
+        prompt: promptLines.join("\n"),
+        driver: bot.driver,
+        bot_ids: [bot.id],
+        best_of_n: 1,
+        sandbox_tier:
+          bot.sandbox_tier || settings?.default_sandbox_tier || "native",
+      });
+    },
+    [handleCreateTask, settings?.default_sandbox_tier],
+  );
+
   const handleSelectView = useCallback(
     (v: WorkspaceView) => {
       setActiveView(v);
+      if (taskTabs.some((tab) => tab === v)) {
+        setTaskPlatform("tomo");
+      }
       if (
         v === "board" ||
         v === "plugins" ||
@@ -1115,45 +1264,6 @@ export function App() {
       if (!getIsDesktop()) setSidebarOpen(false);
     },
     [settings?.auto_open_diff],
-  );
-
-  const handleCreateTask = useCallback(
-    async (body: CreateTaskBody) => {
-      setBusyAction("create-task");
-      try {
-        const res = await createTask(token, body);
-        toast.success(
-          res.status === "blocked"
-            ? t("toast.taskBlocked", { id: res.work_item_id })
-            : t("toast.taskStarted", { id: res.work_item_id }),
-          {
-            description:
-              res.attempt_ids.length > 0
-                ? t("toast.attemptsList", {
-                    list: res.attempt_ids.map((id) => `#${id}`).join(", "),
-                  })
-                : undefined,
-          },
-        );
-        setSelectedWorkItemId(res.work_item_id);
-        setSelectedAttemptId(res.attempt_ids[0] ?? null);
-        setComposing(false);
-        setComposerDeps([]);
-        setActiveView("threads");
-        if (settings?.auto_open_diff && window.innerWidth >= 1100) {
-          setInspectorOpen(true);
-        }
-        await refreshViews();
-      } catch (err) {
-        toast.error(t("toast.taskFailed"), {
-          description: err instanceof Error ? err.message : String(err),
-        });
-        throw err;
-      } finally {
-        setBusyAction(null);
-      }
-    },
-    [token, refreshViews, settings?.auto_open_diff, t],
   );
 
   const handleCreateFullstackDag = useCallback(
@@ -1999,35 +2109,107 @@ export function App() {
       )}
 
       {taskTabs.some((tab) => tab === activeView) && (
-        <Tabs
-          value={activeView}
-          onValueChange={(value) => handleSelectView(value as WorkspaceView)}
-          className="shrink-0 overflow-x-auto px-4 py-2"
-        >
-          <TabsList
-            aria-label={t("rail.tasks")}
-            className="rounded-xl border-transparent bg-muted p-1"
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 overflow-x-auto border-b border-border/50 px-4 py-2">
+          <Tabs
+            value={taskPlatform}
+            onValueChange={(value) => {
+              const next = value as "tomo" | TrackerProviderId;
+              setTaskPlatform(next);
+              if (next === "tomo" && !taskTabs.some((tab) => tab === activeView)) {
+                setActiveView("threads");
+              }
+            }}
           >
-            {taskTabs.map((tab) => (
+            <TabsList
+              aria-label={t("trackers.platformLabel")}
+              className="rounded-xl border-transparent bg-muted p-1"
+            >
               <TabsTrigger
-                key={tab}
-                value={tab}
+                value="tomo"
                 className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
               >
-                {t(
-                  (
-                    {
-                      threads: "sidebar.navThreads",
-                      board: "sidebar.navBoard",
-                      dag: "sidebar.navDag",
-                      timeline: "sidebar.navTimeline",
-                    } as const
-                  )[tab],
-                )}
+                {t("trackers.platformTomo")}
               </TabsTrigger>
-            ))}
-          </TabsList>
-        </Tabs>
+              <TabsTrigger
+                value="linear"
+                className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
+              >
+                Linear
+              </TabsTrigger>
+              <TabsTrigger
+                value="github"
+                className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
+              >
+                GitHub
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+
+          {taskPlatform === "tomo" && (
+            <div className="flex items-center gap-1.5">
+              <Tabs
+                value={
+                  activeView === "threads" || activeView === "board"
+                    ? activeView
+                    : ""
+                }
+                onValueChange={(value) => {
+                  if (value === "threads" || value === "board") {
+                    handleSelectView(value);
+                  }
+                }}
+              >
+                <TabsList
+                  aria-label={t("rail.tasks")}
+                  className="rounded-xl border-transparent bg-muted p-1"
+                >
+                  <TabsTrigger
+                    value="threads"
+                    className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
+                  >
+                    {t("sidebar.navThreads")}
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value="board"
+                    className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
+                  >
+                    {t("sidebar.navBoard")}
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    variant={
+                      activeView === "dag" || activeView === "timeline"
+                        ? "secondary"
+                        : "ghost"
+                    }
+                    size="sm"
+                    className="h-8 gap-1 px-2.5 text-xs"
+                  >
+                    {activeView === "dag"
+                      ? t("sidebar.navDag")
+                      : activeView === "timeline"
+                        ? t("sidebar.navTimeline")
+                        : t("tasks.moreViews")}
+                    <CaretDown className="h-3.5 w-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => handleSelectView("dag")}>
+                    {t("sidebar.navDag")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    onSelect={() => handleSelectView("timeline")}
+                  >
+                    {t("sidebar.navTimeline")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          )}
+        </div>
       )}
 
       {/* Error banner if initial/refresh fetch fails */}
@@ -2124,6 +2306,7 @@ export function App() {
               activeSessionNode={
                 activeBotSessionId !== null ? (
                   <ThreadView
+                    embedded
                     views={views}
                     settings={settings}
                     workItemId={activeBotSessionId}
@@ -2149,6 +2332,17 @@ export function App() {
               }
               rightSidebarOpen={inspectorOpen}
               onToggleRightSidebar={() => setInspectorOpen((prev) => !prev)}
+            />
+          ) : taskTabs.some((tab) => tab === activeView) &&
+            taskPlatform !== "tomo" ? (
+            <ExternalTicketsView
+              provider={taskPlatform}
+              token={token}
+              hasToken={hasToken}
+              settings={settings}
+              trackerStatus={trackerStatus}
+              onOpenTrackerSettings={() => openSettings("trackers")}
+              onDispatchIssue={handleDispatchExternalIssue}
             />
           ) : activeView === "threads" ? (
             composing || selectedWorkItemId === null ? (
@@ -2289,6 +2483,19 @@ export function App() {
             {gitInitDialog}
             <Toaster theme={resolvedTheme} />
           </div>
+        ) : !onboardingPrefs.completed ? (
+          <div className="h-full w-full overflow-hidden bg-bg-base text-fg">
+            <OnboardingView
+              installedClis={installedClis}
+              readyApiProviders={effectiveReadyApiProviders}
+              onComplete={() => setOnboardingPrefs({ completed: true })}
+              onOpenModelsSettings={() => {
+                setOnboardingPrefs({ completed: true });
+                openSettings("models");
+              }}
+            />
+            <Toaster theme={resolvedTheme} />
+          </div>
         ) : (
           <div className="flex h-full w-full flex-col overflow-hidden bg-bg-base text-fg">
             {isTauri && (
@@ -2297,7 +2504,7 @@ export function App() {
                 data-testid="macos-titlebar"
                 className="flex h-[38px] w-full shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-bg-surface/95 pl-[78px] pr-3"
               >
-                <div className="flex items-center gap-1.5" data-no-drag>
+                <div className="flex items-center gap-2" data-no-drag>
                   <Tip
                     label={
                       sidebarOpen ? t("sidebar.collapse") : t("sidebar.expand")
@@ -2319,7 +2526,12 @@ export function App() {
                     </Button>
                   </Tip>
                   <span className="pointer-events-none select-none text-xs font-medium tracking-tight text-fg-muted">
-                    TOMO
+                    {runningThreadCount > 0 || blockingAttentionCount > 0
+                      ? t("desktop.titlebarPulse", {
+                          running: runningThreadCount,
+                          waiting: blockingAttentionCount,
+                        })
+                      : "TOMO"}
                   </span>
                 </div>
               </header>
@@ -2338,11 +2550,7 @@ export function App() {
                   setSidebarOpen((open) => !open);
                 else handleSelectView(view);
               }}
-              unread={
-                projects.length > 1 && unifiedInbox
-                  ? Math.max(activity.unreadCount, unifiedInbox.total_waiting)
-                  : activity.unreadCount
-              }
+              unread={blockingAttentionCount}
               theme={resolvedTheme}
               onTheme={handleToggleTheme}
               onSettings={() => openSettings("general")}
@@ -2433,12 +2641,14 @@ export function App() {
               open={paletteOpen}
               onOpenChange={setPaletteOpen}
               threads={threads}
+              bots={getEnabledBots(settings)}
               selectedAttemptId={effectiveAttemptId}
               hasToken={hasToken}
               resolvedTheme={resolvedTheme}
               isTauri={isTauri}
               onOpenRepo={() => void handlePickRepositoryFolder()}
               onSelectView={handleSelectView}
+              onSelectBot={(botId) => handleSelectChannel(`bot:${botId}`)}
               onSelectThread={handleSelectThread}
               onNewThread={() => handleNewThread([])}
               onToggleInspector={() => setInspectorOpen((p) => !p)}
@@ -2460,6 +2670,9 @@ export function App() {
               installedClis={installedClis}
               readyApiProviders={effectiveReadyApiProviders}
               apiProviderStatus={apiProviderStatus}
+              trackerStatus={trackerStatus}
+              effectiveCliProxy={effectiveCliProxy}
+              effectiveApiProxy={effectiveApiProxy}
               detectedEditors={detectedEditors}
               projects={projects}
               kernelLocks={kernelLocks}
@@ -2482,6 +2695,10 @@ export function App() {
               onSave={handleSaveSettings}
               onRedetect={handleRedetect}
               onRequestCreateBot={() => openCreateBotModal(null)}
+              onReplayOnboarding={() => {
+                setSettingsOpen(false);
+                setOnboardingPrefs({ completed: false });
+              }}
             />
 
             <CreateBotDialog

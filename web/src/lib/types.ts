@@ -659,6 +659,67 @@ export interface BotWorkspaceSearchResult {
   hits: BotWorkspaceSearchHit[];
 }
 
+export type TrackerProviderId = "linear" | "github";
+
+export interface LinearTrackerConfig {
+  enabled: boolean;
+  api_key: string;
+  team_key: string;
+}
+
+export interface GitHubTrackerConfig {
+  enabled: boolean;
+  token: string;
+  default_repo: string;
+}
+
+export interface TrackerIntegrationsSettings {
+  linear: LinearTrackerConfig;
+  github: GitHubTrackerConfig;
+}
+
+export interface TrackerStatus {
+  enabled: boolean;
+  configured: boolean;
+  ready: boolean;
+  source: string;
+  key_hint: string;
+  env_var: string;
+}
+
+export interface ExternalIssue {
+  provider: TrackerProviderId;
+  id: string;
+  key: string;
+  title: string;
+  description: string;
+  state: string;
+  state_type: string;
+  priority: number;
+  assignee?: string | null;
+  labels: string[];
+  url: string;
+  team_or_repo: string;
+  updated_at: string;
+}
+
+export interface TrackerIssuesResponse {
+  provider: TrackerProviderId;
+  issues: ExternalIssue[];
+}
+
+export interface TrackerTestResult {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  count: number;
+}
+
+export interface LogsTailResponse {
+  logs_dir: string;
+  lines: string[];
+}
+
 export interface UserSettings {
   language: LanguageSetting;
   theme: ThemeMode;
@@ -681,6 +742,7 @@ export interface UserSettings {
   pi_keep_user_mcp?: boolean;
   cursor_keep_user_mcp?: boolean;
   api_providers?: ApiProvidersSettings;
+  trackers?: TrackerIntegrationsSettings;
   auto_system_proxy: boolean;
   http_proxy: string;
   https_proxy: string;
@@ -704,6 +766,9 @@ export interface SettingsResponse {
   installed_clis: string[];
   ready_api_providers?: string[];
   api_provider_status?: Record<string, ApiProviderStatus>;
+  tracker_status?: Record<string, TrackerStatus>;
+  effective_cli_proxy?: string;
+  effective_api_proxy?: string;
   detected_editors: DetectedEditor[];
   kernel_locks: KernelLocks;
 }
@@ -713,6 +778,9 @@ export interface SaveSettingsResponse {
   settings: UserSettings;
   ready_api_providers?: string[];
   api_provider_status?: Record<string, ApiProviderStatus>;
+  tracker_status?: Record<string, TrackerStatus>;
+  effective_cli_proxy?: string;
+  effective_api_proxy?: string;
 }
 
 export interface RedetectResponse {

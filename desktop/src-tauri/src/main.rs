@@ -1236,7 +1236,43 @@ fn build_native_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Men
     )
 }
 
+#[tauri::command]
+fn set_dock_badge(window: tauri::WebviewWindow, count: u32) -> Result<(), String> {
+    let badge = if count == 0 { None } else { Some(count as i64) };
+    window
+        .set_badge_count(badge)
+        .map_err(|e| format!("set_badge_count failed: {e}"))
+}
+
+#[tauri::command]
+fn send_desktop_notification(title: String, body: String) -> Result<(), String> {
+    let safe_title: String = title.chars().take(120).collect();
+    let safe_body: String = body.chars().take(320).collect();
+    #[cfg(target_os = "macos")]
+    {
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display notification (item 2 of argv) with title (item 1 of argv)",
+                    "-e",
+                    "end run",
+                    "--",
+                    &safe_title,
+                    &safe_body,
+                ])
+                .status();
+        });
+    }
+    Ok(())
+}
+
 fn main() {
+    let settings_path = default_settings_path();
+    let logs_dir = ade_kernel::logging::default_logs_dir_from_settings(&settings_path);
+    ade_kernel::logging::init_tomo_logging(&logs_dir);
     let server_state = Arc::new(Mutex::new(None));
     let boot_lock = Arc::new(Mutex::new(()));
     let recent_lock = Arc::new(std::sync::Mutex::new(()));
@@ -1299,7 +1335,9 @@ fn main() {
             get_active_backend,
             open_repository,
             pick_repository_folder,
-            remove_recent_repo
+            remove_recent_repo,
+            set_dock_badge,
+            send_desktop_notification
         ])
         .build(tauri::generate_context!())
         .expect("error while building TOMO desktop application");

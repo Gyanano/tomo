@@ -1,6 +1,5 @@
 import { useMemo, useRef, useState } from "react";
 import {
-  ArrowClockwise,
   ArrowCounterClockwise,
   ArrowLeft,
   Check,
@@ -11,11 +10,8 @@ import {
 import {
   AVATAR_COLORS,
   AVATAR_SLOT_OPTIONS,
-  ORIGINAL_AVATAR_KIT,
   avatarIdToKitSelection,
   encodeAvatarKit,
-  getAvatarColorHex,
-  getAvatarColorLabelKey,
   isSameAvatarKit,
   randomizeAvatarKit,
   renderAccessoryPreviewDataUrl,
@@ -27,7 +23,6 @@ import { useI18n, type TranslationKey } from "@/lib/i18n";
 import type { BotAvatarId } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Tip } from "@/components/ui/tooltip";
@@ -39,6 +34,7 @@ interface AvatarStudioPanelProps {
   saving?: boolean;
   uploading?: boolean;
   canUpload?: boolean;
+  saveLabel?: string;
   onUploadCustom?: (file: File) => Promise<BotAvatarId | null>;
   onSave: (nextAvatar: BotAvatarId) => void | Promise<void>;
   onCancel: () => void;
@@ -61,6 +57,7 @@ export function AvatarStudioPanel({
   saving = false,
   uploading = false,
   canUpload = false,
+  saveLabel,
   onUploadCustom,
   onSave,
   onCancel,
@@ -76,12 +73,10 @@ export function AvatarStudioPanel({
     isInitialCustom ? (initialAvatar as BotAvatarId) : null,
   );
   const [undoStack, setUndoStack] = useState<AvatarKitSelection[]>([]);
-  const [redoStack, setRedoStack] = useState<AvatarKitSelection[]>([]);
 
   const applySelection = (next: AvatarKitSelection) => {
     if (customId === null && isSameAvatarKit(next, selection)) return;
-    setUndoStack((prev) => [...prev.slice(-99), selection]);
-    setRedoStack([]);
+    setUndoStack((prev) => [...prev.slice(-49), selection]);
     setCustomId(null);
     setSelection(next);
   };
@@ -90,18 +85,8 @@ export function AvatarStudioPanel({
     if (undoStack.length === 0) return;
     const prevSel = undoStack[undoStack.length - 1];
     setUndoStack((prev) => prev.slice(0, -1));
-    setRedoStack((prev) => [...prev, selection]);
     setCustomId(null);
     setSelection(prevSel);
-  };
-
-  const handleRedo = () => {
-    if (redoStack.length === 0) return;
-    const nextSel = redoStack[redoStack.length - 1];
-    setRedoStack((prev) => prev.slice(0, -1));
-    setUndoStack((prev) => [...prev, selection]);
-    setCustomId(null);
-    setSelection(nextSel);
   };
 
   const handleRandomize = () => {
@@ -123,36 +108,14 @@ export function AvatarStudioPanel({
     [customId, selection],
   );
 
-  const traitLabels = useMemo(() => {
-    if (customId) return [t("avatarStudio.customUploadedHint")];
-    const items: string[] = [
-      t(getAvatarColorLabelKey(selection.color) as TranslationKey),
-    ];
-    for (const slot of SLOT_ORDER) {
-      const id = selection[slot.key];
-      if (id === "none") continue;
-      const opt = AVATAR_SLOT_OPTIONS[slot.key].find((o) => o.id === id);
-      if (opt) items.push(t(opt.labelKey as TranslationKey));
-    }
-    return items;
-  }, [customId, selection, t]);
-
-  const titleLabel = customId
-    ? t("avatarStudio.customUploadedHint")
-    : isSameAvatarKit(selection, ORIGINAL_AVATAR_KIT)
-      ? t("avatarStudio.originalLogo")
-      : t("avatarStudio.customAvatar");
-
-  const activeColorHex = getAvatarColorHex(selection.color);
-
   return (
     <div
       data-testid="avatar-studio-panel"
       className="flex flex-col gap-3"
     >
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1.5">
+      {/* Compact Header */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1">
           <Button
             variant="ghost"
             size="sm"
@@ -166,11 +129,6 @@ export function AvatarStudioPanel({
           <span className="truncate text-xs font-semibold text-fg">
             {t("avatarStudio.title")}
           </span>
-          {!compact && (
-            <Badge variant="neutral" className="max-w-[140px] truncate">
-              {botName}
-            </Badge>
-          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -187,19 +145,6 @@ export function AvatarStudioPanel({
               <ArrowCounterClockwise className="h-3.5 w-3.5" />
             </Button>
           </Tip>
-          <Tip label={t("avatarStudio.redo")} side="bottom">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              type="button"
-              disabled={redoStack.length === 0}
-              onClick={handleRedo}
-              aria-label={t("avatarStudio.redo")}
-              className="h-7 w-7"
-            >
-              <ArrowClockwise className="h-3.5 w-3.5" />
-            </Button>
-          </Tip>
           <Button
             variant="secondary"
             size="sm"
@@ -214,23 +159,23 @@ export function AvatarStudioPanel({
         </div>
       </div>
 
-      {/* Live Preview Stage */}
-      <div className="flex flex-row items-center gap-3.5 rounded-xl border border-border bg-bg-base/70 p-3.5">
+      {/* Preview + 10 Color Swatches Side-by-Side (Zero scroll!) */}
+      <div className="flex flex-row items-center gap-3 rounded-xl border border-border bg-bg-base/60 p-3">
         <div
           className={cn(
-            "flex shrink-0 items-center justify-center rounded-xl border border-border/70 bg-bg-surface p-2.5",
-            compact ? "h-[84px] w-[84px]" : "h-[104px] w-[104px]",
+            "flex shrink-0 items-center justify-center rounded-xl border border-border/70 bg-bg-surface",
+            compact ? "h-[82px] w-[82px] p-2" : "h-[92px] w-[92px] p-2.5",
           )}
           style={{
             backgroundImage:
               "radial-gradient(hsl(var(--border-strong) / 0.55) 1px, transparent 1px)",
-            backgroundSize: "14px 14px",
+            backgroundSize: "12px 12px",
           }}
         >
           {customId ? (
             <BotAvatar
               avatar={customId}
-              size={compact ? 64 : 84}
+              size={compact ? 64 : 72}
               label={botName}
             />
           ) : (
@@ -239,28 +184,44 @@ export function AvatarStudioPanel({
               alt={botName}
               className={cn(
                 "select-none object-contain drop-shadow-md",
-                compact ? "h-16 w-16" : "h-[84px] w-[84px]",
+                compact ? "h-16 w-16" : "h-[72px] w-[72px]",
               )}
             />
           )}
         </div>
 
-        <div className="flex min-w-0 flex-1 flex-col items-start gap-2">
-          <div className="flex w-full min-w-0 flex-col items-start gap-1">
-            <span className="truncate text-xs font-semibold text-fg">
-              {titleLabel}
-            </span>
-            <div className="flex flex-wrap items-center justify-start gap-1">
-              {traitLabels.map((lbl) => (
-                <Badge
-                  key={lbl}
-                  variant="neutral"
-                  className="px-1.5 py-0 text-[10px] font-normal"
+        <div className="flex min-w-0 flex-1 flex-col gap-2">
+          <div className="grid grid-cols-5 gap-1.5">
+            {AVATAR_COLORS.map((c) => {
+              const selected = !customId && selection.color === c.id;
+              return (
+                <Tip
+                  key={c.id}
+                  label={t(c.labelKey as TranslationKey)}
+                  side="top"
                 >
-                  {lbl}
-                </Badge>
-              ))}
-            </div>
+                  <Button
+                    data-no-press-scale
+                    variant="ghost"
+                    size="icon-sm"
+                    type="button"
+                    aria-pressed={selected}
+                    aria-label={t(c.labelKey as TranslationKey)}
+                    onClick={() =>
+                      applySelection({ ...selection, color: c.id })
+                    }
+                    style={{ backgroundColor: c.hex }}
+                    className={cn(
+                      "mx-auto h-6 w-6 rounded-full border border-black/15 p-0 text-black/85 hover:opacity-90",
+                      selected &&
+                        "ring-2 ring-ring ring-offset-2 ring-offset-bg-base",
+                    )}
+                  >
+                    {selected && <Check className="h-3 w-3" weight="bold" />}
+                  </Button>
+                </Tip>
+              );
+            })}
           </div>
 
           {onUploadCustom && (
@@ -283,9 +244,9 @@ export function AvatarStudioPanel({
                 type="button"
                 disabled={!canUpload || uploading || saving}
                 onClick={() => fileRef.current?.click()}
-                className="h-7 gap-1.5 text-[11px]"
+                className="h-7 w-fit gap-1.5 px-2.5 text-[11px]"
               >
-                <Upload className="h-3.5 w-3.5" />
+                <Upload className="h-3 w-3" />
                 <span>
                   {t(uploading ? "bot.uploading" : "avatarStudio.uploadCustom")}
                 </span>
@@ -295,134 +256,71 @@ export function AvatarStudioPanel({
         </div>
       </div>
 
-      {/* Controls Card */}
-      <div className="flex flex-col gap-3 rounded-xl border border-border bg-bg-base/50 p-3.5">
-        {/* Color Swatches */}
-        <div className="flex flex-col gap-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold text-fg">
-              {t("avatarStudio.slotColor")}
-            </span>
-            <span className="font-mono text-[10px] text-fg-subtle">
-              {t(getAvatarColorLabelKey(selection.color) as TranslationKey)} ·{" "}
-              {activeColorHex}
-            </span>
-          </div>
-          <div
-            className={cn(
-              "grid gap-2",
-              compact ? "grid-cols-5" : "grid-cols-10",
-            )}
-          >
-            {AVATAR_COLORS.map((c) => {
-              const selected = !customId && selection.color === c.id;
-              return (
-                <Tip
-                  key={c.id}
-                  label={t(c.labelKey as TranslationKey)}
-                  side="top"
-                >
-                  <Button
-                    data-no-press-scale
-                    variant="ghost"
-                    size="icon-sm"
-                    type="button"
-                    aria-pressed={selected}
-                    aria-label={t(c.labelKey as TranslationKey)}
-                    onClick={() =>
-                      applySelection({ ...selection, color: c.id })
-                    }
-                    style={{ backgroundColor: c.hex }}
-                    className={cn(
-                      "mx-auto h-7 w-7 rounded-full border border-black/15 p-0 text-black/85 hover:opacity-90",
-                      selected &&
-                        "ring-2 ring-ring ring-offset-2 ring-offset-bg-base",
-                    )}
-                  >
-                    {selected && <Check className="h-3.5 w-3.5" weight="bold" />}
-                  </Button>
-                </Tip>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Accessory Slot Grids */}
-        {SLOT_ORDER.map(({ key, labelKey }) => {
+      {/* 4 Compact 6-Column Icon Tile Rows (all 21 options fit in ~208px) */}
+      <div className="flex flex-col gap-2 rounded-xl border border-border bg-bg-base/40 p-2.5">
+        {SLOT_ORDER.map(({ key, labelKey }, idx) => {
           const opts = AVATAR_SLOT_OPTIONS[key];
           const currentId = selection[key];
-          const currentOpt = opts.find((o) => o.id === currentId);
           return (
-            <div key={key} className="flex flex-col gap-2">
-              <Separator className="opacity-60" />
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-fg">
+            <div key={key} className="flex flex-col gap-1.5">
+              {idx > 0 && <Separator className="opacity-50" />}
+              <div className="flex items-center gap-2">
+                <span className="w-10 shrink-0 text-[10px] font-medium text-fg-muted truncate">
                   {t(labelKey)}
                 </span>
-                <span className="text-[10px] text-fg-subtle">
-                  {currentOpt
-                    ? t(currentOpt.labelKey as TranslationKey)
-                    : t("avatarStudio.optNone")}
-                </span>
-              </div>
-              <div
-                className={cn(
-                  "grid gap-1.5",
-                  compact ? "grid-cols-3" : "grid-cols-6",
-                )}
-              >
-                {opts.map((opt) => {
-                  const selected = !customId && currentId === opt.id;
-                  const previewUrl =
-                    opt.id === "none"
-                      ? null
-                      : renderAccessoryPreviewDataUrl(
-                          selection.color,
-                          key,
-                          opt.id,
-                        );
-                  return (
-                    <Button
-                      key={opt.id}
-                      data-no-press-scale
-                      variant="ghost"
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() =>
-                        applySelection({ ...selection, [key]: opt.id })
-                      }
-                      className={cn(
-                        "h-auto flex-col gap-1 whitespace-normal rounded-lg border px-1 py-1.5 text-[10px]",
-                        selected
-                          ? "border-accent bg-accent-soft text-fg"
-                          : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
-                      )}
-                    >
-                      {previewUrl ? (
-                        <img
-                          src={previewUrl}
-                          alt={t(opt.labelKey as TranslationKey)}
-                          className="h-9 w-9 rounded object-contain"
-                        />
-                      ) : (
-                        <span className="flex h-9 w-9 items-center justify-center rounded bg-bg-elevated/60 text-fg-subtle">
-                          <Prohibit className="h-4 w-4" />
-                        </span>
-                      )}
-                      <span className="max-w-full truncate">
-                        {t(opt.labelKey as TranslationKey)}
-                      </span>
-                    </Button>
-                  );
-                })}
+                <div className="grid flex-1 grid-cols-6 gap-1">
+                  {opts.map((opt) => {
+                    const selected = !customId && currentId === opt.id;
+                    const previewUrl =
+                      opt.id === "none"
+                        ? null
+                        : renderAccessoryPreviewDataUrl(
+                            selection.color,
+                            key,
+                            opt.id,
+                          );
+                    const optLabel = t(opt.labelKey as TranslationKey);
+                    return (
+                      <Tip key={opt.id} label={optLabel} side="top">
+                        <Button
+                          data-no-press-scale
+                          variant="ghost"
+                          size="icon-sm"
+                          type="button"
+                          aria-pressed={selected}
+                          aria-label={optLabel}
+                          onClick={() =>
+                            applySelection({ ...selection, [key]: opt.id })
+                          }
+                          className={cn(
+                            "h-9 w-full rounded-lg border p-0.5",
+                            selected
+                              ? "border-accent bg-accent-soft text-fg"
+                              : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
+                          )}
+                        >
+                          {previewUrl ? (
+                            <img
+                              src={previewUrl}
+                              alt={optLabel}
+                              className="h-7 w-7 rounded object-contain"
+                            />
+                          ) : (
+                            <Prohibit className="h-3.5 w-3.5 text-fg-subtle" />
+                          )}
+                        </Button>
+                      </Tip>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           );
         })}
       </div>
 
-      {/* Actions */}
-      <div className="flex items-center justify-end gap-2 pt-1">
+      {/* Sticky Action Footer */}
+      <div className="sticky bottom-0 flex items-center justify-end gap-2 bg-inherit pt-1">
         <Button
           variant="outline"
           size="sm"
@@ -439,7 +337,7 @@ export function AvatarStudioPanel({
           disabled={saving || uploading}
           onClick={() => void onSave(effectiveAvatarId)}
         >
-          {t("avatarStudio.save")}
+          {saveLabel ?? t("avatarStudio.save")}
         </Button>
       </div>
     </div>

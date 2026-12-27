@@ -3,10 +3,15 @@ pub mod driver;
 pub mod filter;
 pub mod sandbox;
 pub mod supervisor;
+pub mod trackers;
 
 pub use api_driver::{
     test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
     DirectApiDriver,
+};
+pub use trackers::{
+    fetch_github_issues, fetch_linear_issues, test_github_connection, test_linear_connection,
+    ExternalIssue, TrackerProvider, TrackerTestResult,
 };
 pub use driver::{
     build_claude_args, build_claude_args_with_tier, build_codex_args, build_cursor_args,
@@ -21,7 +26,8 @@ pub use filter::{EnvelopeFilter, EnvelopeRejectReason};
 #[cfg(target_os = "macos")]
 pub use sandbox::MacOsSeatbeltSandbox;
 pub use sandbox::{
-    auto_select_sandbox, parse_scutil_proxy_output, select_sandbox_strict, CommandSpec,
+    auto_select_sandbox, describe_effective_proxy, detect_system_proxy_env,
+    parse_scutil_proxy_output, select_sandbox_strict, CommandSpec,
     ContainerOrRemoteProvider, HarnessError, LinuxLightweightProvider, LocalTrustedSandbox,
     PreparedCommand, SandboxProvider, WindowsLightweightProvider,
 };

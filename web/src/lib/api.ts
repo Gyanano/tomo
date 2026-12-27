@@ -2,6 +2,10 @@ import type {
   ApiConnectionTestResult,
   ApiVendorId,
   ArbiterCommandBody,
+  LogsTailResponse,
+  TrackerIssuesResponse,
+  TrackerProviderId,
+  TrackerTestResult,
   BotMemoryResponse,
   BotWorkspaceFileContent,
   BotWorkspaceListing,
@@ -275,6 +279,52 @@ export function testApiProvider(
     "/api/v1/arbiter/providers/test",
     token,
     body,
+  );
+}
+
+export function fetchTrackerIssues(
+  token: string | null,
+  params: { provider: TrackerProviderId; query?: string; state?: string },
+): Promise<TrackerIssuesResponse> {
+  const qs = new URLSearchParams({ provider: params.provider });
+  if (params.query) qs.set("query", params.query);
+  if (params.state) qs.set("state", params.state);
+  return getJson<TrackerIssuesResponse>(
+    `/api/v1/arbiter/trackers/issues?${qs.toString()}`,
+    undefined,
+    token ?? undefined,
+  );
+}
+
+export function testTrackerProvider(
+  token: string | null,
+  body: { provider: TrackerProviderId; api_key?: string; team_or_repo?: string },
+): Promise<TrackerTestResult> {
+  return postJson<TrackerTestResult>(
+    "/api/v1/arbiter/trackers/test",
+    token,
+    body,
+  );
+}
+
+export function fetchLogsTail(
+  token: string | null,
+  lines = 200,
+): Promise<LogsTailResponse> {
+  return getJson<LogsTailResponse>(
+    `/api/v1/arbiter/logs/tail?lines=${lines}`,
+    undefined,
+    token ?? undefined,
+  );
+}
+
+export function openLogsDir(
+  token: string | null,
+): Promise<{ ok: boolean; logs_dir: string }> {
+  return postJson<{ ok: boolean; logs_dir: string }>(
+    "/api/v1/arbiter/logs/open",
+    token,
+    {},
   );
 }
 

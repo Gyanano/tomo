@@ -130,6 +130,7 @@ interface ThreadViewProps {
   selectedAttemptId: number | null;
   hasToken: boolean;
   inspectorOpen: boolean;
+  embedded?: boolean;
   busyAction: string | null;
   onSelectAttempt: (attemptId: number) => void;
   onToggleInspector: () => void;
@@ -156,6 +157,7 @@ export function ThreadView({
   selectedAttemptId,
   hasToken,
   inspectorOpen,
+  embedded = false,
   busyAction,
   onSelectAttempt,
   onToggleInspector,
@@ -293,8 +295,12 @@ export function ThreadView({
       return;
     }
     const text = followUp.trim();
-    setFollowUp("");
-    await onFollowUp(activeAttemptId, text);
+    try {
+      await onFollowUp(activeAttemptId, text);
+      setFollowUp((prev) => (prev.trim() === text ? "" : prev));
+    } catch {
+      // Preserve draft text on failure so the user can retry without retyping.
+    }
   };
 
   const submitStatus: PromptSubmitStatus =
@@ -315,6 +321,7 @@ export function ThreadView({
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-bg-base">
       {/* Header */}
+      {!embedded && (
       <header className="flex flex-col gap-2 border-b border-border bg-bg-surface px-4 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
@@ -447,20 +454,43 @@ export function ThreadView({
                       </DropdownMenuTrigger>
                     </span>
                   </Tip>
-                  <DropdownMenuContent align="end">
-                    {enabledBots.slice(0, 4).map((b) => (
-                      <DropdownMenuItem
-                        key={b.id}
-                        onSelect={() =>
-                          onReview(activeAttemptId, b.driver, b.id)
-                        }
-                      >
-                        <BotAvatar avatar={b.avatar} size={16} />
-                        <span>
-                          {b.name} ({b.role})
-                        </span>
-                      </DropdownMenuItem>
-                    ))}
+                  <DropdownMenuContent
+                    align="end"
+                    className="max-h-72 w-60 overflow-y-auto thin-scroll"
+                  >
+                    {enabledBots.map((b) => {
+                      const isAuthor = activeBot?.id === b.id;
+                      const isSameDriver =
+                        !isAuthor && activeBot?.driver === b.driver;
+                      return (
+                        <DropdownMenuItem
+                          key={b.id}
+                          disabled={isAuthor}
+                          onSelect={() => {
+                            if (isAuthor) return;
+                            onReview(activeAttemptId, b.driver, b.id);
+                          }}
+                          className="gap-2"
+                        >
+                          <BotAvatar avatar={b.avatar} size={16} />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs">
+                              {b.name} ({b.role})
+                            </div>
+                            {isAuthor && (
+                              <div className="text-[10px] text-fg-subtle">
+                                {t("thread.cannotSelfReview")}
+                              </div>
+                            )}
+                            {isSameDriver && (
+                              <div className="text-[10px] text-status-warn">
+                                {t("thread.sameDriverReviewWarn")}
+                              </div>
+                            )}
+                          </div>
+                        </DropdownMenuItem>
+                      );
+                    })}
                   </DropdownMenuContent>
                 </DropdownMenu>
 
@@ -640,6 +670,7 @@ export function ThreadView({
           </div>
         )}
       </header>
+      )}
 
       {/* Conversation stream with smart stick-to-bottom + floating jump button */}
       <Conversation

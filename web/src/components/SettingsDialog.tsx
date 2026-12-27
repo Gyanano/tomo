@@ -1,4 +1,10 @@
-import { testApiProvider, uploadCustomAvatar } from "@/lib/api";
+import {
+  fetchLogsTail,
+  openLogsDir,
+  testApiProvider,
+  testTrackerProvider,
+  uploadCustomAvatar,
+} from "@/lib/api";
 import { toast } from "@/components/ui/sonner";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -8,8 +14,11 @@ import {
   Cpu,
   Eye,
   EyeSlash,
+  FileText,
   FlowArrow,
+  FolderOpen,
   Globe,
+  LinkSimple,
   Lock,
   PencilSimple,
   PlugCharging,
@@ -40,6 +49,10 @@ import {
   type SandboxChoice,
   type SuperAgentRouterMode,
   type ThemeMode,
+  type TrackerIntegrationsSettings,
+  type TrackerProviderId,
+  type TrackerStatus,
+  type TrackerTestResult,
   type UserSettings,
   type WorkflowMode,
   type WorkflowPreset,
@@ -78,6 +91,17 @@ import { Switch } from "@/components/ui/switch";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { DriverSelect } from "./DriverSelect";
 import { Tip } from "@/components/ui/tooltip";
 import {
   Select,
@@ -248,6 +272,7 @@ const PROVIDER_CARDS = [
 export type SettingsTab =
   | "general"
   | "models"
+  | "trackers"
   | "network"
   | "sandbox"
   | "workflows"
@@ -323,6 +348,9 @@ interface SettingsDialogProps {
   installedClis: string[];
   readyApiProviders?: string[];
   apiProviderStatus?: Record<string, ApiProviderStatus>;
+  trackerStatus?: Record<string, TrackerStatus>;
+  effectiveCliProxy?: string;
+  effectiveApiProxy?: string;
   detectedEditors: DetectedEditor[];
   projects?: ProjectSummary[];
   kernelLocks: KernelLocks | null;
@@ -339,6 +367,7 @@ interface SettingsDialogProps {
   onSave: (next: UserSettings) => Promise<void>;
   onRedetect: () => Promise<void>;
   onRequestCreateBot?: () => void;
+  onReplayOnboarding?: () => void;
 }
 
 export function SettingsDialog({
@@ -352,6 +381,9 @@ export function SettingsDialog({
   installedClis,
   readyApiProviders = [],
   apiProviderStatus = {},
+  trackerStatus = {},
+  effectiveCliProxy = "direct",
+  effectiveApiProxy = "direct",
   detectedEditors,
   projects = [],
   kernelLocks,
@@ -368,6 +400,7 @@ export function SettingsDialog({
   onSave,
   onRedetect,
   onRequestCreateBot,
+  onReplayOnboarding,
 }: SettingsDialogProps) {
   const { t } = useI18n();
   const [uploading, setUploading] = useState(false);
@@ -400,8 +433,112 @@ export function SettingsDialog({
   const [testResults, setTestResults] = useState<
     Partial<Record<ApiVendorId, ApiConnectionTestResult>>
   >({});
+  const [selectedTracker, setSelectedTracker] =
+    useState<TrackerProviderId>("linear");
+  const [testingTracker, setTestingTracker] =
+    useState<TrackerProviderId | null>(null);
+  const [trackerTestRes, setTrackerTestRes] = useState<
+    Partial<Record<TrackerProviderId, TrackerTestResult>>
+  >({});
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+  const [pendingAction, setPendingAction] = useState<"close" | "createBot" | null>(
+    null,
+  );
+  const [logsDialogOpen, setLogsDialogOpen] = useState(false);
+  const [logLines, setLogLines] = useState<string[]>([]);
+  const [logsDir, setLogsDir] = useState("");
+  const [logsLoading, setLogsLoading] = useState(false);
 
-  // Sync draft when modal opens or server settings arrive cleanly.
+  const trackers: TrackerIntegrationsSettings = useMemo(
+    () => ({
+      linear: {
+        enabled: false,
+        api_key: "",
+        team_key: "",
+        ...(draft.trackers?.linear ?? {}),
+      },
+      github: {
+        enabled: false,
+        token: "",
+        default_repo: "",
+        ...(draft.trackers?.github ?? {}),
+      },
+    }),
+    [draft.trackers],
+  );
+
+  const updateTracker = (
+    provider: TrackerProviderId,
+    patch: Partial<TrackerIntegrationsSettings["linear"]> &
+      Partial<TrackerIntegrationsSettings["github"]>,
+  ) => {
+    setDraft((prev) => {
+      const lin = {
+        enabled: false,
+        api_key: "",
+        team_key: "",
+        ...(prev.trackers?.linear ?? {}),
+      };
+      const gh = {
+        enabled: false,
+        token: "",
+        default_repo: "",
+        ...(prev.trackers?.github ?? {}),
+      };
+      return {
+        ...prev,
+        trackers:
+          provider === "linear"
+            ? { linear: { ...lin, ...patch }, github: gh }
+            : { linear: lin, github: { ...gh, ...patch } },
+      };
+    });
+  };
+
+  const handleTestTracker = async (provider: TrackerProviderId) => {
+    if (!hasToken || testingTracker) return;
+    setTestingTracker(provider);
+    try {
+      const res = await testTrackerProvider(token, {
+        provider,
+        api_key:
+          provider === "linear" ? trackers.linear.api_key : trackers.github.token,
+        team_or_repo:
+          provider === "linear"
+            ? trackers.linear.team_key
+            : trackers.github.default_repo,
+      });
+      setTrackerTestRes((prev) => ({ ...prev, [provider]: res }));
+    } catch (err) {
+      setTrackerTestRes((prev) => ({
+        ...prev,
+        [provider]: {
+          ok: false,
+          latency_ms: 0,
+          message: err instanceof Error ? err.message : String(err),
+          count: 0,
+        },
+      }));
+    } finally {
+      setTestingTracker(null);
+    }
+  };
+
+  const handleOpenLogs = async () => {
+    setLogsDialogOpen(true);
+    setLogsLoading(true);
+    try {
+      const res = await fetchLogsTail(token, 200);
+      setLogLines(res.lines);
+      setLogsDir(res.logs_dir);
+    } catch (err) {
+      setLogLines([err instanceof Error ? err.message : String(err)]);
+    } finally {
+      setLogsLoading(false);
+    }
+  };
+
+  // Sync draft ONLY when modal transitions from closed -> open (D4: never wipe dirty edits!).
   useEffect(() => {
     uploadEpoch.current++;
     setUploading(false);
@@ -409,10 +546,9 @@ export function SettingsDialog({
       wasOpenRef.current = false;
       return;
     }
-    if (!wasOpenRef.current) {
-      wasOpenRef.current = true;
-      setTab(initialTab);
-    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    setTab(initialTab);
     const base = settings
       ? cloneSettings(settings)
       : makeFallbackSettings(currentLanguage, currentTheme);
@@ -429,6 +565,7 @@ export function SettingsDialog({
     setAvatarEditingBotId(null);
     setShowKeyMap({});
     setTestResults({});
+    setTrackerTestRes({});
     const argsMap: Record<string, string> = {};
     for (const wf of base.workflows) {
       argsMap[wf.id] = formatArgs(wf.verify_args);
@@ -677,6 +814,7 @@ export function SettingsDialog({
   }> = [
     { id: "general", label: t("settings.tabGeneral"), icon: SlidersHorizontal },
     { id: "models", label: t("settings.tabModels"), icon: Cpu },
+    { id: "trackers", label: t("settings.tabTrackers"), icon: LinkSimple },
     { id: "network", label: t("settings.tabNetwork"), icon: Globe },
     { id: "sandbox", label: t("settings.tabSandbox"), icon: ShieldCheck },
     { id: "workflows", label: t("settings.tabWorkflows"), icon: FlowArrow },
@@ -691,8 +829,23 @@ export function SettingsDialog({
 
   const canEditServerFields = hasToken;
 
+  const handleRequestOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen && isDirty) {
+      setPendingAction("close");
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onOpenChange(nextOpen);
+  };
+
+  void superagentAutoDispatch;
+  void superagentRouterMode;
+  void onSuperagentAutoDispatchChange;
+  void onSuperagentRouterModeChange;
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <>
+    <Dialog open={open} onOpenChange={handleRequestOpenChange}>
       <DialogContent className="flex h-[min(640px,calc(100vh-2rem))] max-w-[820px] flex-col overflow-hidden p-0">
         {/* Header */}
         <div className="flex flex-col gap-1 border-b border-border px-5 py-4 pr-12 shrink-0">
@@ -894,52 +1047,307 @@ export function SettingsDialog({
                   />
                 </SettingRow>
 
-                <div className="flex flex-col gap-4 border-t border-border pt-5">
-                  <div className="text-[11px] font-semibold uppercase tracking-wider text-fg-subtle">
-                    {t("chat.settingsTitle")}
-                  </div>
-                  <SettingRow
-                    label={t("chat.autoDispatch")}
-                    description={t("chat.settingsAutoDesc")}
-                  >
-                    <Switch
-                      checked={superagentAutoDispatch}
-                      disabled={!canEditServerFields}
-                      onCheckedChange={(checked) =>
-                        onSuperagentAutoDispatchChange?.(checked)
-                      }
-                      aria-label={t("chat.autoDispatch")}
-                    />
-                  </SettingRow>
-                  <SettingRow
-                    label={t("chat.settingsRouterMode")}
-                    description={t("chat.settingsRouterDesc")}
-                  >
-                    <div className="inline-flex items-center rounded-md border border-border bg-bg-base p-0.5 text-xs">
-                      {(["auto", "rule_only"] as const).map((mode) => {
-                        const active = superagentRouterMode === mode;
-                        return (
-                          <Button variant="ghost"
-                            key={mode}
-                            type="button"
-                            disabled={!canEditServerFields}
-                            onClick={() => onSuperagentRouterModeChange?.(mode)}
-                            className={cn(
-                              "h-auto justify-start whitespace-normal p-0 press-scale rounded px-2.5 py-1 font-medium whitespace-nowrap disabled:opacity-45",
-                              active
-                                ? "border border-border-strong bg-bg-elevated text-fg"
-                                : "border border-transparent text-fg-muted hover:text-fg",
-                            )}
-                          >
-                            {mode === "auto"
-                              ? t("chat.routerHybrid")
-                              : t("chat.routerRule")}
-                          </Button>
-                        );
-                      })}
+                <div className="flex flex-col gap-3 border-t border-border pt-5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-xs font-medium text-fg">
+                        {t("settings.diagnosticsLogsTitle")}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-fg-muted">
+                        {t("settings.diagnosticsLogsDesc")}
+                      </div>
                     </div>
-                  </SettingRow>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!hasToken}
+                        onClick={() => void handleOpenLogs()}
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                        {t("settings.viewLogs")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={!hasToken}
+                        onClick={() => void openLogsDir(token)}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        {t("settings.openLogsFolder")}
+                      </Button>
+                    </div>
+                  </div>
+                  {onReplayOnboarding && (
+                    <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-3">
+                      <span className="text-xs text-fg-muted">
+                        {t("settings.replayOnboardingLabel")}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          onOpenChange(false);
+                          onReplayOnboarding();
+                        }}
+                      >
+                        {t("settings.replayOnboardingBtn")}
+                      </Button>
+                    </div>
+                  )}
                 </div>
+              </div>
+            )}
+
+            {tab === "trackers" && (
+              <div className="flex flex-col gap-4">
+                <p className="text-xs leading-relaxed text-fg-muted">
+                  {t("settings.trackersDesc")}
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  {(["linear", "github"] as const).map((prov) => {
+                    const st = trackerStatus[prov];
+                    const active = selectedTracker === prov;
+                    const enabled =
+                      prov === "linear"
+                        ? trackers.linear.enabled
+                        : trackers.github.enabled;
+                    const label = prov === "linear" ? "Linear" : "GitHub Issues";
+                    return (
+                      <Button
+                        key={prov}
+                        type="button"
+                        variant="outline"
+                        onClick={() => setSelectedTracker(prov)}
+                        className={cn(
+                          "flex h-auto flex-col items-start gap-1 rounded-lg p-3 text-left",
+                          active
+                            ? "border-border-strong bg-bg-elevated ring-1 ring-ring/40"
+                            : "border-border bg-bg-base/40",
+                        )}
+                      >
+                        <div className="flex w-full items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-fg">
+                            {label}
+                          </span>
+                          <span
+                            className={cn(
+                              "h-2 w-2 rounded-full",
+                              st?.ready
+                                ? "bg-status-ok"
+                                : enabled
+                                  ? "bg-status-warn"
+                                  : "bg-border-strong",
+                            )}
+                          />
+                        </div>
+                        <span className="text-[10px] font-normal text-fg-muted">
+                          {st?.ready
+                            ? t("settings.apiStatusReady")
+                            : enabled
+                              ? t("settings.apiStatusMissing")
+                              : t("settings.apiStatusDisabled")}
+                        </span>
+                      </Button>
+                    );
+                  })}
+                </div>
+
+                {selectedTracker === "linear" ? (
+                  <Card className="flex flex-col gap-3.5 border-border bg-card p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-fg">
+                          Linear
+                        </span>
+                        <Badge variant="neutral" className="font-mono text-[10px]">
+                          LINEAR_API_KEY
+                        </Badge>
+                      </div>
+                      <Switch
+                        checked={trackers.linear.enabled}
+                        disabled={!canEditServerFields}
+                        onCheckedChange={(checked) =>
+                          updateTracker("linear", { enabled: checked })
+                        }
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11px] font-medium text-fg-muted">
+                        {t("settings.apiKeyLabel")}
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          type="password"
+                          autoComplete="off"
+                          disabled={!canEditServerFields}
+                          value={
+                            trackers.linear.api_key === API_KEY_CLEAR_SENTINEL
+                              ? ""
+                              : trackers.linear.api_key
+                          }
+                          onChange={(e) =>
+                            updateTracker("linear", { api_key: e.target.value })
+                          }
+                          placeholder={
+                            trackerStatus.linear?.key_hint
+                              ? t("settings.apiKeySavedHint", {
+                                  hint: trackerStatus.linear.key_hint,
+                                })
+                              : "lin_api_..."
+                          }
+                          className="h-8 flex-1 font-mono text-[11px]"
+                        />
+                        {trackerStatus.linear?.source === "saved" && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 px-2 text-[11px]"
+                            onClick={() =>
+                              updateTracker("linear", {
+                                api_key: API_KEY_CLEAR_SENTINEL,
+                              })
+                            }
+                          >
+                            {t("settings.apiKeyClear")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11px] font-medium text-fg-muted">
+                        {t("settings.linearTeamKey")}
+                      </label>
+                      <Input
+                        disabled={!canEditServerFields}
+                        value={trackers.linear.team_key}
+                        onChange={(e) =>
+                          updateTracker("linear", { team_key: e.target.value })
+                        }
+                        placeholder="ENG"
+                        className="h-8 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 border-t border-border/60 pt-3">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!hasToken || testingTracker === "linear"}
+                        onClick={() => void handleTestTracker("linear")}
+                      >
+                        {testingTracker === "linear"
+                          ? t("settings.apiTesting")
+                          : t("settings.apiTestConnection")}
+                      </Button>
+                      {trackerTestRes.linear && (
+                        <Badge
+                          variant={trackerTestRes.linear.ok ? "ok" : "warn"}
+                          className="max-w-[280px] truncate text-[10px]"
+                        >
+                          {trackerTestRes.linear.message}
+                        </Badge>
+                      )}
+                    </div>
+                  </Card>
+                ) : (
+                  <Card className="flex flex-col gap-3.5 border-border bg-card p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-fg">
+                          GitHub Issues
+                        </span>
+                        <Badge variant="neutral" className="font-mono text-[10px]">
+                          GITHUB_TOKEN
+                        </Badge>
+                      </div>
+                      <Switch
+                        checked={trackers.github.enabled}
+                        disabled={!canEditServerFields}
+                        onCheckedChange={(checked) =>
+                          updateTracker("github", { enabled: checked })
+                        }
+                      />
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11px] font-medium text-fg-muted">
+                        {t("settings.apiKeyLabel")}
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          type="password"
+                          autoComplete="off"
+                          disabled={!canEditServerFields}
+                          value={
+                            trackers.github.token === API_KEY_CLEAR_SENTINEL
+                              ? ""
+                              : trackers.github.token
+                          }
+                          onChange={(e) =>
+                            updateTracker("github", { token: e.target.value })
+                          }
+                          placeholder={
+                            trackerStatus.github?.key_hint
+                              ? t("settings.apiKeySavedHint", {
+                                  hint: trackerStatus.github.key_hint,
+                                })
+                              : "ghp_..."
+                          }
+                          className="h-8 flex-1 font-mono text-[11px]"
+                        />
+                        {trackerStatus.github?.source === "saved" && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="h-8 px-2 text-[11px]"
+                            onClick={() =>
+                              updateTracker("github", {
+                                token: API_KEY_CLEAR_SENTINEL,
+                              })
+                            }
+                          >
+                            {t("settings.apiKeyClear")}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <label className="text-[11px] font-medium text-fg-muted">
+                        {t("settings.githubDefaultRepo")}
+                      </label>
+                      <Input
+                        disabled={!canEditServerFields}
+                        value={trackers.github.default_repo}
+                        onChange={(e) =>
+                          updateTracker("github", {
+                            default_repo: e.target.value,
+                          })
+                        }
+                        placeholder="owner/repo"
+                        className="h-8 font-mono text-[11px]"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2 border-t border-border/60 pt-3">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!hasToken || testingTracker === "github"}
+                        onClick={() => void handleTestTracker("github")}
+                      >
+                        {testingTracker === "github"
+                          ? t("settings.apiTesting")
+                          : t("settings.apiTestConnection")}
+                      </Button>
+                      {trackerTestRes.github && (
+                        <Badge
+                          variant={trackerTestRes.github.ok ? "ok" : "warn"}
+                          className="max-w-[280px] truncate text-[10px]"
+                        >
+                          {trackerTestRes.github.message}
+                        </Badge>
+                      )}
+                    </div>
+                  </Card>
+                )}
               </div>
             )}
 
@@ -1501,18 +1909,6 @@ export function SettingsDialog({
                               </Badge>
                             </div>
 
-                            <div className="flex flex-wrap gap-1">
-                              <Badge variant="neutral" className="text-[9px]">
-                                {t("settings.capStreamJson")}
-                              </Badge>
-                              <Badge variant="neutral" className="text-[9px]">
-                                {t("settings.capResume")}
-                              </Badge>
-                              <Badge variant="neutral" className="text-[9px]">
-                                {t("settings.capReadonlyReview")}
-                              </Badge>
-                            </div>
-
                             <Input
                               id={`settings-${provider.id}-bin`}
                               value={binVal}
@@ -1635,6 +2031,11 @@ export function SettingsDialog({
                   </div>
                 </div>
 
+                <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-bg-base/50 p-3 text-[11px] font-mono text-fg-muted">
+                  <div>CLI: {effectiveCliProxy}</div>
+                  <div>API: {effectiveApiProxy}</div>
+                </div>
+
                 <div className="flex items-start gap-2.5 rounded-lg border border-status-ok/30 bg-status-ok-soft p-3 text-xs text-status-ok">
                   <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
                   <span className="leading-relaxed">
@@ -1663,10 +2064,10 @@ export function SettingsDialog({
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="native">
-                          {t("composer.sandboxNative")}
+                          {t("settings.sandboxNativeHonest")}
                         </SelectItem>
                         <SelectItem value="local">
-                          {t("composer.sandboxLocal")}
+                          {t("settings.sandboxLocalHonest")}
                         </SelectItem>
                       </SelectContent>
                     </Select>
@@ -1974,41 +2375,17 @@ export function SettingsDialog({
                                   <label className="text-[11px] font-medium text-fg-muted">
                                     {t("settings.wfDriver")}
                                   </label>
-                                  <Select
+                                  <DriverSelect
                                     value={wf.driver}
+                                    installedClis={installedClis}
+                                    readyApiProviders={readyApiProviders}
+                                    includeCompare
                                     onValueChange={(v) =>
                                       updateWorkflow(wf.id, {
                                         driver: v as DriverChoice,
                                       })
                                     }
-                                  >
-                                    <SelectTrigger>
-                                      <SelectValue />
-                                    </SelectTrigger>
-                                    <SelectContent>
-                                      <SelectItem value="claude">
-                                        {t("composer.driverClaude")}
-                                      </SelectItem>
-                                      <SelectItem value="codex">
-                                        {t("composer.driverCodex")}
-                                      </SelectItem>
-                                      <SelectItem value="gemini">
-                                        {t("composer.driverGemini")}
-                                      </SelectItem>
-                                      <SelectItem value="opencode">
-                                        {t("composer.driverOpenCode")}
-                                      </SelectItem>
-                                      <SelectItem value="pi">
-                                        {t("composer.driverPi")}
-                                      </SelectItem>
-                                      <SelectItem value="cursor">
-                                        {t("composer.driverCursor")}
-                                      </SelectItem>
-                                      <SelectItem value="compare">
-                                        {t("composer.driverCompare")}
-                                      </SelectItem>
-                                    </SelectContent>
-                                  </Select>
+                                  />
                                 </div>
                               </div>
 
@@ -2144,10 +2521,10 @@ export function SettingsDialog({
                     saving={saving}
                     uploading={uploading}
                     canUpload={hasToken && canEditServerFields}
+                    saveLabel={t("avatarStudio.useAvatar")}
                     onUploadCustom={uploadAvatarFile}
                     onSave={(nextAvatar) => {
                       updateBot(avatarTarget.id, { avatar: nextAvatar });
-                      toast.success(t("avatarStudio.saved"));
                       setAvatarEditingBotId(null);
                     }}
                     onCancel={() => setAvatarEditingBotId(null)}
@@ -2165,6 +2542,11 @@ export function SettingsDialog({
                     size="sm"
                     disabled={!canEditServerFields}
                     onClick={() => {
+                      if (isDirty) {
+                        setPendingAction("createBot");
+                        setConfirmDiscardOpen(true);
+                        return;
+                      }
                       onOpenChange(false);
                       onRequestCreateBot?.();
                     }}
@@ -2174,7 +2556,8 @@ export function SettingsDialog({
                   </Button>
                 </div>
 
-                {getInstalledRealProviders(installedClis).length === 0 && (
+                {getInstalledRealProviders(installedClis, readyApiProviders)
+                  .length === 0 && (
                   <Alert
                     variant="warn"
                     className="flex flex-wrap items-center justify-between gap-2 py-2.5"
@@ -2556,48 +2939,115 @@ export function SettingsDialog({
           </div>
         </div>
 
-        {/* Bottom action bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-bg-base/60 px-5 py-3 shrink-0">
-          <div className="flex min-w-0 flex-col gap-0.5">
-            <span
-              className={cn(
-                "text-[11px] font-medium",
-                isDirty ? "text-status-warn" : "text-fg-subtle",
-              )}
-            >
-              {isDirty ? t("settings.unsaved") : t("settings.savedState")}
-            </span>
-            {settingsPath && (
-              <span
-                className="truncate max-w-[300px] font-mono text-[10px] text-fg-subtle"
-                title={settingsPath}
-              >
-                {t("settings.pathLabel", { path: settingsPath })}
+        {/* Bottom action bar — appears ONLY when there are unsaved changes */}
+        {isDirty && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-bg-base/80 px-5 py-3 shrink-0">
+            <div className="flex min-w-0 flex-col gap-0.5">
+              <span className="text-[11px] font-medium text-status-warn">
+                {t("settings.unsaved")}
               </span>
-            )}
-          </div>
+              {settingsPath && (
+                <span
+                  className="truncate max-w-[300px] font-mono text-[10px] text-fg-subtle"
+                  title={settingsPath}
+                >
+                  {t("settings.pathLabel", { path: settingsPath })}
+                </span>
+              )}
+            </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={!isDirty || saving || uploading}
-              onClick={handleReset}
-            >
-              {t("settings.reset")}
-            </Button>
-            <Button
-              variant="default"
-              size="sm"
-              disabled={!hasToken || !isDirty || saving || uploading}
-              onClick={() => void handleSave()}
-            >
-              {saving ? t("settings.saving") : t("settings.save")}
-            </Button>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={saving || uploading}
+                onClick={handleReset}
+              >
+                {t("settings.reset")}
+              </Button>
+              <Button
+                variant="default"
+                size="sm"
+                disabled={!hasToken || saving || uploading}
+                onClick={() => void handleSave()}
+              >
+                {saving ? t("settings.saving") : t("settings.save")}
+              </Button>
+            </div>
           </div>
+        )}
+      </DialogContent>
+    </Dialog>
+
+    <AlertDialog open={confirmDiscardOpen} onOpenChange={setConfirmDiscardOpen}>
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("settings.unsavedDialogTitle")}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("settings.unsavedDialogDesc")}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel onClick={() => setPendingAction(null)}>
+            {t("settings.keepEditing")}
+          </AlertDialogCancel>
+          <Button
+            variant="danger"
+            onClick={() => {
+              const act = pendingAction;
+              handleReset();
+              setConfirmDiscardOpen(false);
+              setPendingAction(null);
+              onOpenChange(false);
+              if (act === "createBot") onRequestCreateBot?.();
+            }}
+          >
+            {t("settings.discardChanges")}
+          </Button>
+          <AlertDialogAction
+            onClick={async () => {
+              const act = pendingAction;
+              await handleSave();
+              setConfirmDiscardOpen(false);
+              setPendingAction(null);
+              onOpenChange(false);
+              if (act === "createBot") onRequestCreateBot?.();
+            }}
+          >
+            {t("settings.saveAndClose")}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+
+    <Dialog open={logsDialogOpen} onOpenChange={setLogsDialogOpen}>
+      <DialogContent className="max-w-3xl">
+        <div className="flex flex-col gap-1 pr-8">
+          <DialogTitle className="text-sm font-semibold">
+            {t("settings.diagnosticsLogsTitle")}
+          </DialogTitle>
+          {logsDir && (
+            <DialogDescription className="font-mono text-[10px] truncate">
+              {logsDir}
+            </DialogDescription>
+          )}
+        </div>
+        <div className="max-h-[60vh] overflow-auto rounded-lg border border-border bg-bg-base p-3 font-mono text-[11px] leading-relaxed text-fg-muted thin-scroll">
+          {logsLoading ? (
+            <span>{t("common.loading")}</span>
+          ) : logLines.length === 0 ? (
+            <span>{t("settings.logsEmpty")}</span>
+          ) : (
+            logLines.map((line, i) => (
+              <div key={i} className="whitespace-pre-wrap break-all">
+                {line}
+              </div>
+            ))
+          )}
         </div>
       </DialogContent>
     </Dialog>
+    </>
   );
 }
 

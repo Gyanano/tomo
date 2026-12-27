@@ -332,6 +332,39 @@ impl ApiProvidersSettings {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinearTrackerConfig {
+    pub enabled: bool,
+    pub api_key: String,
+    pub team_key: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitHubTrackerConfig {
+    pub enabled: bool,
+    pub token: String,
+    pub default_repo: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrackerIntegrationsSettings {
+    pub linear: LinearTrackerConfig,
+    pub github: GitHubTrackerConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackerStatus {
+    pub enabled: bool,
+    pub configured: bool,
+    pub ready: bool,
+    pub source: String,
+    pub key_hint: String,
+    pub env_var: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiProviderStatus {
     pub enabled: bool,
@@ -465,6 +498,8 @@ pub struct UserSettings {
     pub cursor_keep_user_mcp: bool,
     #[serde(default)]
     pub api_providers: ApiProvidersSettings,
+    #[serde(default)]
+    pub trackers: TrackerIntegrationsSettings,
     pub auto_system_proxy: bool,
     pub http_proxy: String,
     pub https_proxy: String,
@@ -654,6 +689,7 @@ impl Default for UserSettings {
             pi_keep_user_mcp: false,
             cursor_keep_user_mcp: false,
             api_providers: ApiProvidersSettings::default(),
+            trackers: TrackerIntegrationsSettings::default(),
             auto_system_proxy: true,
             http_proxy: String::new(),
             https_proxy: String::new(),
@@ -743,6 +779,16 @@ impl UserSettings {
                 cfg.reasoning_effort = "medium".to_string();
             }
         }
+        copy.trackers.linear.api_key = copy.trackers.linear.api_key.trim().to_string();
+        copy.trackers.linear.team_key = copy.trackers.linear.team_key.trim().to_string();
+        copy.trackers.github.token = copy.trackers.github.token.trim().to_string();
+        copy.trackers.github.default_repo = copy
+            .trackers
+            .github
+            .default_repo
+            .trim()
+            .trim_matches('/')
+            .to_string();
         for cat in &mut copy.chat_categories {
             cat.id = cat.id.trim().to_string();
             cat.name = cat.name.trim().to_string();
@@ -810,14 +856,111 @@ impl UserSettings {
             };
             self.api_providers.get_mut(*vendor).api_key = next;
         }
+        let lin_in = self.trackers.linear.api_key.trim().to_string();
+        self.trackers.linear.api_key = if lin_in.is_empty() {
+            existing.trackers.linear.api_key.clone()
+        } else if lin_in == API_KEY_CLEAR_SENTINEL {
+            String::new()
+        } else {
+            lin_in
+        };
+        let gh_in = self.trackers.github.token.trim().to_string();
+        self.trackers.github.token = if gh_in.is_empty() {
+            existing.trackers.github.token.clone()
+        } else if gh_in == API_KEY_CLEAR_SENTINEL {
+            String::new()
+        } else {
+            gh_in
+        };
     }
 
-    /// Returns a copy with all stored API keys cleared so secrets are never echoed over HTTP.
+    pub fn resolve_linear_api_key(&self) -> Option<(String, String)> {
+        let saved = self.trackers.linear.api_key.trim();
+        if !saved.is_empty() {
+            return Some(("saved".to_string(), saved.to_string()));
+        }
+        std::env::var("LINEAR_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| ("env:LINEAR_API_KEY".to_string(), v))
+    }
+
+    pub fn resolve_github_token(&self) -> Option<(String, String)> {
+        let saved = self.trackers.github.token.trim();
+        if !saved.is_empty() {
+            return Some(("saved".to_string(), saved.to_string()));
+        }
+        std::env::var("GITHUB_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GH_TOKEN").ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(|v| ("env:GITHUB_TOKEN".to_string(), v))
+    }
+
+    pub fn tracker_statuses(&self, include_key_hint: bool) -> BTreeMap<String, TrackerStatus> {
+        let mut out = BTreeMap::new();
+        let lin_res = self.resolve_linear_api_key();
+        let (lin_conf, lin_src, lin_hint) = match lin_res {
+            Some((src, k)) => (
+                true,
+                src.clone(),
+                if include_key_hint && src == "saved" {
+                    format_api_key_hint(&k)
+                } else {
+                    String::new()
+                },
+            ),
+            None => (false, "none".to_string(), String::new()),
+        };
+        out.insert(
+            "linear".to_string(),
+            TrackerStatus {
+                enabled: self.trackers.linear.enabled,
+                configured: lin_conf,
+                ready: self.trackers.linear.enabled && lin_conf,
+                source: lin_src,
+                key_hint: lin_hint,
+                env_var: "LINEAR_API_KEY".to_string(),
+            },
+        );
+        let gh_res = self.resolve_github_token();
+        let (gh_conf, gh_src, gh_hint) = match gh_res {
+            Some((src, k)) => (
+                true,
+                src.clone(),
+                if include_key_hint && src == "saved" {
+                    format_api_key_hint(&k)
+                } else {
+                    String::new()
+                },
+            ),
+            None => (false, "none".to_string(), String::new()),
+        };
+        let gh_repo_ok = !self.trackers.github.default_repo.trim().is_empty();
+        out.insert(
+            "github".to_string(),
+            TrackerStatus {
+                enabled: self.trackers.github.enabled,
+                configured: gh_conf && gh_repo_ok,
+                ready: self.trackers.github.enabled && gh_conf && gh_repo_ok,
+                source: gh_src,
+                key_hint: gh_hint,
+                env_var: "GITHUB_TOKEN".to_string(),
+            },
+        );
+        out
+    }
+
+    /// Returns a copy with all stored API keys and tracker tokens cleared so secrets are never echoed over HTTP.
     pub fn stripped_api_keys(&self) -> Self {
         let mut copy = self.clone();
         for vendor in ApiVendor::ALL {
             copy.api_providers.get_mut(*vendor).api_key.clear();
         }
+        copy.trackers.linear.api_key.clear();
+        copy.trackers.github.token.clear();
         copy
     }
 

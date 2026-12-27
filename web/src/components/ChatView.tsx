@@ -5,10 +5,10 @@ import {
   Plus,
   CaretDown,
   CheckCircle,
+  Command,
   DotsThree,
   FlowArrow,
   GitMerge,
-  MagnifyingGlass,
   Paperclip,
   PencilSimple,
   Play,
@@ -703,7 +703,7 @@ export function ChatView({
                   onClick={onOpenPalette}
                   aria-label={t("chat.searchCommands")}
                 >
-                  <MagnifyingGlass className="h-4 w-4" />
+                  <Command className="h-4 w-4" />
                 </Button>
               </Tip>
             )}
@@ -842,36 +842,56 @@ export function ChatView({
                   </div>
                 </div>
               ) : messages.length === 0 ? (
-                <ConversationEmptyState
-                  icon={
-                    isSuperAgent ? (
-                      <TomoLogo
-                        size={40}
-                        className="rounded-xl dark:bg-secondary ring-0"
-                      />
-                    ) : isGroup ? (
-                      <GroupAvatarMosaic bots={groupMembers} size={40} />
-                    ) : (
-                      <BotAvatar avatar={activeBot?.avatar} size={40} />
-                    )
-                  }
-                  title={
-                    isSuperAgent
-                      ? t("chat.emptySuperTitle")
-                      : isGroup
-                        ? (activeGroup?.name ?? t("chat.groupsSection"))
-                        : (activeBot?.name ?? "Bot")
-                  }
-                  description={
-                    isSuperAgent
-                      ? t("chat.emptySuperDesc")
-                      : isGroup
-                        ? t("chat.emptyGroupDesc")
-                        : t("chat.emptyBotDesc", {
-                            name: activeBot?.name ?? "Bot",
-                          })
-                  }
-                />
+                <div className="flex flex-col items-center gap-4">
+                  <ConversationEmptyState
+                    icon={
+                      isSuperAgent ? (
+                        <TomoLogo
+                          size={40}
+                          className="rounded-xl dark:bg-secondary ring-0"
+                        />
+                      ) : isGroup ? (
+                        <GroupAvatarMosaic bots={groupMembers} size={40} />
+                      ) : (
+                        <BotAvatar avatar={activeBot?.avatar} size={40} />
+                      )
+                    }
+                    title={
+                      isSuperAgent
+                        ? t("chat.emptySuperTitle")
+                        : isGroup
+                          ? (activeGroup?.name ?? t("chat.groupsSection"))
+                          : (activeBot?.name ?? "Bot")
+                    }
+                    description={
+                      isSuperAgent
+                        ? t("chat.emptySuperDesc")
+                        : isGroup
+                          ? t("chat.emptyGroupDesc")
+                          : t("chat.emptyBotDesc", {
+                              name: activeBot?.name ?? "Bot",
+                            })
+                    }
+                  />
+                  <div className="flex max-w-xl flex-wrap items-center justify-center gap-2 px-4">
+                    {starterSuggestions.map((s) => (
+                      <Button
+                        key={s}
+                        variant="outline"
+                        size="sm"
+                        type="button"
+                        className="h-7 rounded-full px-3 text-[11px] font-normal text-fg-muted hover:text-fg"
+                        onClick={() =>
+                          setDraftForChannel(channelId, (prev) =>
+                            prev.trim() ? `${prev}\n${s}` : s,
+                          )
+                        }
+                      >
+                        {s}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
               ) : (
                 messages.map((msg) => (
                   <motion.div

@@ -101,7 +101,7 @@ export function RightSidebar({
   chatState,
   views,
   settings,
-  installedClis,
+  installedClis: _installedClis,
   threads,
   attemptId,
   liveDiff,
@@ -165,7 +165,11 @@ export function RightSidebar({
     ) {
       return attemptId;
     }
-    const allIds = botThreads.flatMap((th) => th.attemptIds);
+    const allIds = botThreads
+      .flatMap((th) => th.attemptIds)
+      .filter(
+        (aid) => resolveBotForAttempt(views, settings, aid)?.id === activeBot.id,
+      );
     return allIds.length > 0 ? Math.max(...allIds) : null;
   }, [isBotDm, activeBot, attemptId, views, settings, botThreads]);
 
@@ -714,39 +718,6 @@ export function RightSidebar({
 
           {activeTab === "skills" && (
             <div className="flex flex-col gap-3">
-              <div className="flex flex-col gap-1.5">
-                <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                  CLI
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {(
-                    [
-                      "claude",
-                      "codex",
-                      "gemini",
-                      "opencode",
-                      "pi",
-                      "cursor",
-                    ] as const
-                  ).map((cli) => {
-                    const installed = installedClis.some(
-                      (c) => c.toLowerCase() === cli,
-                    );
-                    return (
-                      <Badge
-                        key={cli}
-                        variant={installed ? "ok" : "neutral"}
-                        className="text-[10px]"
-                      >
-                        {driverLabel(cli)}
-                      </Badge>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <Separator />
-
               <div
                 data-testid="local-skills-section"
                 className="flex flex-col gap-1.5"

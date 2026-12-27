@@ -64,6 +64,29 @@ export async function removeRecentRepo(path: string): Promise<string[]> {
   return invoke<string[]>("remove_recent_repo", { path });
 }
 
+export async function setDockBadge(count: number): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("set_dock_badge", { count: Math.max(0, Math.floor(count)) });
+  } catch {
+    // Best-effort desktop integration.
+  }
+}
+
+export async function sendDesktopNotification(
+  title: string,
+  body: string,
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("send_desktop_notification", { title, body });
+  } catch {
+    // Best-effort desktop integration.
+  }
+}
+
 export async function listenDesktopMenuEvents(
   handlers: DesktopMenuHandlers,
 ): Promise<() => void> {

@@ -1,4 +1,6 @@
 import {
+  CalendarBlank,
+  ChatCircle,
   ChatText,
   CheckCircle,
   ClockCounterClockwise,
@@ -10,13 +12,19 @@ import {
   Kanban,
   Moon,
   Plus,
+  PuzzlePiece,
   StopCircle,
   Sun,
   Tray,
 } from "@phosphor-icons/react";
-import type { AppView, ResolvedTheme } from "@/lib/types";
+import type {
+  BotProfile,
+  ResolvedTheme,
+} from "@/lib/types";
+import type { WorkspaceView } from "@/components/IconRail";
 import type { ThreadSummary } from "@/lib/selectors";
 import { useI18n } from "@/lib/i18n";
+import { BotAvatar } from "./BotAvatar";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
   Command,
@@ -26,17 +34,20 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
+import { Kbd } from "@/components/ui/kbd";
 
 interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   threads: ThreadSummary[];
+  bots?: BotProfile[];
   selectedAttemptId: number | null;
   hasToken: boolean;
   resolvedTheme: ResolvedTheme;
   isTauri?: boolean;
   onOpenRepo?: () => void;
-  onSelectView: (view: AppView) => void;
+  onSelectView: (view: WorkspaceView) => void;
+  onSelectBot?: (botId: string) => void;
   onSelectThread: (workItemId: number) => void;
   onNewThread: () => void;
   onToggleInspector: () => void;
@@ -51,12 +62,14 @@ export function CommandPalette({
   open,
   onOpenChange,
   threads,
+  bots = [],
   selectedAttemptId,
   hasToken,
   resolvedTheme,
   isTauri = false,
   onOpenRepo,
   onSelectView,
+  onSelectBot,
   onSelectThread,
   onNewThread,
   onToggleInspector,
@@ -91,19 +104,19 @@ export function CommandPalette({
               <CommandItem onSelect={() => run(onNewThread)}>
                 <Plus className="h-3.5 w-3.5" />
                 <span className="flex-1">{t("palette.newThread")}</span>
-                <kbd className="font-mono text-[10px] text-fg-subtle">⌘N</kbd>
+                <Kbd>⌘N</Kbd>
               </CommandItem>
               {isTauri && onOpenRepo && (
                 <CommandItem onSelect={() => run(onOpenRepo)}>
                   <FolderOpen className="h-3.5 w-3.5" />
                   <span className="flex-1">{t("desktop.openRepository")}</span>
-                  <kbd className="font-mono text-[10px] text-fg-subtle">⌘O</kbd>
+                  <Kbd>⌘O</Kbd>
                 </CommandItem>
               )}
               <CommandItem onSelect={() => run(onOpenSettings)}>
                 <GearSix className="h-3.5 w-3.5" />
                 <span className="flex-1">{t("palette.openSettings")}</span>
-                <kbd className="font-mono text-[10px] text-fg-subtle">⌘,</kbd>
+                <Kbd>⌘,</Kbd>
               </CommandItem>
               <CommandItem onSelect={() => run(onToggleInspector)}>
                 <GitDiff className="h-3.5 w-3.5" />
@@ -120,6 +133,24 @@ export function CommandPalette({
                   : t("palette.switchToDark")}
               </CommandItem>
             </CommandGroup>
+
+            {bots.length > 0 && onSelectBot && (
+              <CommandGroup heading={t("palette.groupBots")}>
+                {bots.map((bot) => (
+                  <CommandItem
+                    key={bot.id}
+                    value={`${bot.name} ${bot.role} ${bot.id}`}
+                    onSelect={() => run(() => onSelectBot(bot.id))}
+                  >
+                    <BotAvatar avatar={bot.avatar} size={18} />
+                    <span className="flex-1 truncate">{bot.name}</span>
+                    <span className="text-[10px] text-fg-subtle">
+                      {bot.role}
+                    </span>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
 
             {selectedAttemptId !== null && hasToken && (
               <CommandGroup
@@ -147,13 +178,17 @@ export function CommandPalette({
             )}
 
             <CommandGroup heading={t("palette.groupViews")}>
-              <CommandItem onSelect={() => run(() => onSelectView("threads"))}>
-                <ChatText className="h-3.5 w-3.5" />
-                {t("palette.goThreads")}
+              <CommandItem onSelect={() => run(() => onSelectView("chat"))}>
+                <ChatCircle className="h-3.5 w-3.5" />
+                {t("palette.goChat")}
               </CommandItem>
               <CommandItem onSelect={() => run(() => onSelectView("inbox"))}>
                 <Tray className="h-3.5 w-3.5" />
                 {t("palette.goInbox")}
+              </CommandItem>
+              <CommandItem onSelect={() => run(() => onSelectView("threads"))}>
+                <ChatText className="h-3.5 w-3.5" />
+                {t("palette.goThreads")}
               </CommandItem>
               <CommandItem onSelect={() => run(() => onSelectView("board"))}>
                 <Kanban className="h-3.5 w-3.5" />
@@ -166,6 +201,14 @@ export function CommandPalette({
               <CommandItem onSelect={() => run(() => onSelectView("timeline"))}>
                 <ClockCounterClockwise className="h-3.5 w-3.5" />
                 {t("palette.goTimeline")}
+              </CommandItem>
+              <CommandItem onSelect={() => run(() => onSelectView("schedule"))}>
+                <CalendarBlank className="h-3.5 w-3.5" />
+                {t("palette.goSchedule")}
+              </CommandItem>
+              <CommandItem onSelect={() => run(() => onSelectView("plugins"))}>
+                <PuzzlePiece className="h-3.5 w-3.5" />
+                {t("palette.goPlugins")}
               </CommandItem>
             </CommandGroup>
 
@@ -187,6 +230,22 @@ export function CommandPalette({
               </CommandGroup>
             )}
           </CommandList>
+          <div className="flex items-center justify-between border-t border-border bg-bg-base/60 px-3 py-2 text-[10px] text-fg-subtle">
+            <div className="flex items-center gap-3">
+              <span className="flex items-center gap-1">
+                <Kbd className="h-4 px-1 text-[9px]">↑↓</Kbd>
+                {t("palette.hintNavigate")}
+              </span>
+              <span className="flex items-center gap-1">
+                <Kbd className="h-4 px-1 text-[9px]">↵</Kbd>
+                {t("palette.hintSelect")}
+              </span>
+            </div>
+            <span className="flex items-center gap-1">
+              <Kbd className="h-4 px-1 text-[9px]">Esc</Kbd>
+              {t("palette.hintClose")}
+            </span>
+          </div>
         </Command>
       </DialogContent>
     </Dialog>

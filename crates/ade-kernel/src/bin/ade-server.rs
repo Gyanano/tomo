@@ -215,6 +215,8 @@ async fn main() {
         }
     }
     let settings = load_settings(&settings_path);
+    let logs_dir = ade_kernel::logging::default_logs_dir_from_settings(&settings_path);
+    ade_kernel::logging::init_tomo_logging(&logs_dir);
     let editor_bin = explicit_editor.clone().unwrap_or_else(|| {
         if !settings.editor.trim().is_empty() {
             settings.editor.clone()

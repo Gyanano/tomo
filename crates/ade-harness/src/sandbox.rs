@@ -389,6 +389,101 @@ fn build_sanitized_env_inner(
     env
 }
 
+pub fn detect_system_proxy_env() -> BTreeMap<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        detect_macos_system_proxy().clone()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        BTreeMap::new()
+    }
+}
+
+fn redact_proxy_userinfo(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return "***".to_string();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    let suffix = &rest[end..];
+    if let Some((_, host)) = auth.rsplit_once('@') {
+        format!("{scheme}://***@{host}{suffix}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Computes a redacted human-readable summary of the effective proxy configuration
+/// shared by CLI sandboxes and Direct API / Tracker HTTP clients.
+pub fn describe_effective_proxy(
+    auto_system_proxy: bool,
+    manual: &BTreeMap<String, String>,
+    include_process_env: bool,
+) -> String {
+    let pick = |keys: &[&str]| -> Option<String> {
+        for k in keys {
+            if let Some(v) = manual.get(*k) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    return Some(redact_proxy_userinfo(t));
+                }
+            }
+        }
+        None
+    };
+    let http = pick(&["HTTP_PROXY", "http_proxy"]);
+    let https = pick(&["HTTPS_PROXY", "https_proxy"]);
+    let all = pick(&["ALL_PROXY", "all_proxy"]);
+    if http.is_some() || https.is_some() || all.is_some() {
+        let mut parts = Vec::new();
+        if let Some(h) = https {
+            parts.push(format!("HTTPS={h}"));
+        }
+        if let Some(h) = http {
+            parts.push(format!("HTTP={h}"));
+        }
+        if let Some(a) = all {
+            parts.push(format!("ALL={a}"));
+        }
+        return format!("manual ({})", parts.join(", "));
+    }
+    if include_process_env {
+        let mut proc_parts = Vec::new();
+        for (label, k1, k2) in [
+            ("HTTPS", "HTTPS_PROXY", "https_proxy"),
+            ("HTTP", "HTTP_PROXY", "http_proxy"),
+            ("ALL", "ALL_PROXY", "all_proxy"),
+        ] {
+            if let Some(v) = std::env::var(k1).ok().or_else(|| std::env::var(k2).ok()) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    proc_parts.push(format!("{label}={}", redact_proxy_userinfo(t)));
+                }
+            }
+        }
+        if !proc_parts.is_empty() {
+            return format!("env ({})", proc_parts.join(", "));
+        }
+    }
+    if auto_system_proxy {
+        let sys = detect_system_proxy_env();
+        if !sys.is_empty() {
+            let mut parts = Vec::new();
+            for (label, k) in [("HTTPS", "HTTPS_PROXY"), ("HTTP", "HTTP_PROXY"), ("ALL", "ALL_PROXY")] {
+                if let Some(v) = sys.get(k) {
+                    parts.push(format!("{label}={}", redact_proxy_userinfo(v)));
+                }
+            }
+            if !parts.is_empty() {
+                return format!("system ({})", parts.join(", "));
+            }
+        }
+    }
+    "direct".to_string()
+}
+
 fn build_sanitized_env(
     allowlist: &BTreeMap<String, String>,
     network_allowed: bool,
