@@ -1,12 +1,9 @@
 import { useEffect, useState } from "react";
 import { Check, SpinnerGap } from "@phosphor-icons/react";
-import type {
-  BotProfile,
-  ChatCategory,
-  ChatGroup,
-} from "@/lib/types";
+import type { BotProfile, ChatCategory, ChatGroup } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { Avatar, AvatarFallback } from "./ui/avatar";
 import { BotAvatar } from "./BotAvatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -50,9 +47,11 @@ export function GroupAvatarMosaic({
     );
   }
   if (shown.length === 1) {
-    return <BotAvatar variant={shown[0].avatar} size={size} className={className} />;
+    return (
+      <BotAvatar avatar={shown[0].avatar} size={size} className={className} />
+    );
   }
-  const tile = Math.max(8, Math.floor((size - 3) / 2));
+  const tile = Math.max(8, Math.floor((size - 5) / 2));
   return (
     <span
       style={{ width: size, height: size }}
@@ -61,9 +60,27 @@ export function GroupAvatarMosaic({
         className,
       )}
     >
-      {shown.map((bot) => (
-        <BotAvatar key={bot.id} variant={bot.avatar} size={tile} />
-      ))}
+      {Array.from({ length: 4 }, (_, i) => {
+        const bot = shown[i];
+        return bot ? (
+          <BotAvatar
+            key={bot.id}
+            label={bot.name}
+            avatar={bot.avatar}
+            size={tile}
+            className="rounded-sm ring-0"
+          />
+        ) : (
+          <Avatar
+            aria-hidden
+            key={i}
+            className="rounded-sm"
+            style={{ width: tile, height: tile }}
+          >
+            <AvatarFallback className="rounded-sm bg-secondary" />
+          </Avatar>
+        );
+      })}
     </span>
   );
 }
@@ -192,27 +209,30 @@ export function GroupDialog({
               {bots.map((bot) => {
                 const active = memberIds.includes(bot.id);
                 return (
-                  <button
+                  <Button
+                    variant="ghost"
                     key={bot.id}
                     type="button"
                     disabled={saving}
                     onClick={() => toggleMember(bot.id)}
                     className={cn(
-                      "press-scale flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-xs disabled:opacity-50",
+                      "h-auto justify-start whitespace-normal p-0 press-scale flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-left text-xs disabled:opacity-50",
                       active
                         ? "border-border-strong bg-bg-elevated text-fg"
                         : "border-border bg-bg-base text-fg-muted hover:bg-bg-hover hover:text-fg",
                     )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
-                      <BotAvatar variant={bot.avatar} size={20} />
+                      <BotAvatar avatar={bot.avatar} size={20} />
                       <span className="truncate font-medium">{bot.name}</span>
                       <span className="truncate text-[10px] text-fg-subtle">
                         {bot.role}
                       </span>
                     </span>
-                    {active && <Check className="h-3.5 w-3.5 shrink-0 text-fg" />}
-                  </button>
+                    {active && (
+                      <Check className="h-3.5 w-3.5 shrink-0 text-fg" />
+                    )}
+                  </Button>
                 );
               })}
             </div>

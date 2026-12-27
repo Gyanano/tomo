@@ -310,6 +310,26 @@ export function confirmChatDispatch(
   );
 }
 
+export async function uploadCustomAvatar(
+  token: string | null,
+  file: File,
+): Promise<{ ok: boolean; avatar_id: string; url: string }> {
+  const headers: Record<string, string> = {
+    "Content-Type": file.type || "application/octet-stream",
+  };
+  if (token) headers["x-ade-arbiter-token"] = token;
+  const res = await fetch(resolveApiUrl("/api/v1/arbiter/avatars"), {
+    method: "POST",
+    headers,
+    body: await file.arrayBuffer(),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(text || `Avatar upload failed (${res.status})`);
+  }
+  return res.json();
+}
+
 export function updateChatOrganization(
   token: string | null,
   body: UpdateChatOrganizationBody,

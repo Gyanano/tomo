@@ -18,18 +18,20 @@ export interface ResolvedBot {
 export const BOT_AVATAR_OPTIONS: ReadonlyArray<{
   id: BotAvatarId;
   labelKey:
-    | "bot.avatarOctopus"
-    | "bot.avatarJelly"
-    | "bot.avatarOtter"
-    | "bot.avatarFox"
-    | "bot.avatarOwl";
+    | "bot.avatarArch"
+    | "bot.avatarCodex"
+    | "bot.avatarUi"
+    | "bot.avatarOps"
+    | "bot.avatarSec"
+    | "bot.avatarMock";
   swatch: string;
 }> = [
-  { id: "octopus-coral", labelKey: "bot.avatarOctopus", swatch: "#e07a6d" },
-  { id: "jelly-violet", labelKey: "bot.avatarJelly", swatch: "#8e7cc3" },
-  { id: "otter-sky", labelKey: "bot.avatarOtter", swatch: "#5aa0d6" },
-  { id: "fox-amber", labelKey: "bot.avatarFox", swatch: "#d99b43" },
-  { id: "owl-emerald", labelKey: "bot.avatarOwl", swatch: "#4aa683" },
+  { id: "avatar-arch", labelKey: "bot.avatarArch", swatch: "#e07a6d" },
+  { id: "avatar-codex", labelKey: "bot.avatarCodex", swatch: "#6ea8fe" },
+  { id: "avatar-ui", labelKey: "bot.avatarUi", swatch: "#4fb08b" },
+  { id: "avatar-ops", labelKey: "bot.avatarOps", swatch: "#e5a646" },
+  { id: "avatar-sec", labelKey: "bot.avatarSec", swatch: "#9f8ae6" },
+  { id: "avatar-mock", labelKey: "bot.avatarMock", swatch: "#d4d4d8" },
 ];
 
 export const DEFAULT_BOTS: BotProfile[] = [
@@ -37,7 +39,7 @@ export const DEFAULT_BOTS: BotProfile[] = [
     id: "bot-arch",
     name: "阿克",
     role: "架构工程师",
-    avatar: "otter-sky",
+    avatar: "avatar-arch",
     driver: "claude",
     sandbox_tier: "native",
     persona_prompt:
@@ -49,7 +51,7 @@ export const DEFAULT_BOTS: BotProfile[] = [
     id: "bot-codex",
     name: "柯德",
     role: "全栈审查员",
-    avatar: "octopus-coral",
+    avatar: "avatar-codex",
     driver: "codex",
     sandbox_tier: "native",
     persona_prompt:
@@ -61,7 +63,7 @@ export const DEFAULT_BOTS: BotProfile[] = [
     id: "bot-ui",
     name: "小艺",
     role: "界面工程师",
-    avatar: "jelly-violet",
+    avatar: "avatar-ui",
     driver: "claude",
     sandbox_tier: "native",
     persona_prompt:
@@ -73,7 +75,7 @@ export const DEFAULT_BOTS: BotProfile[] = [
     id: "bot-mock",
     name: "演练",
     role: "工程管家",
-    avatar: "owl-emerald",
+    avatar: "avatar-mock",
     driver: "mock",
     sandbox_tier: "native",
     persona_prompt: "Keep builds, scripts, and configs clean and reproducible.",
@@ -86,7 +88,13 @@ const DEFAULT_BOT_MAP = new Map<string, BotProfile>(
   DEFAULT_BOTS.map((b) => [b.id, b]),
 );
 
-const VALID_AVATARS = new Set<BotAvatarId>([
+const VALID_AVATARS = new Set<string>([
+  "avatar-arch",
+  "avatar-codex",
+  "avatar-ui",
+  "avatar-ops",
+  "avatar-sec",
+  "avatar-mock",
   "octopus-coral",
   "jelly-violet",
   "otter-sky",
@@ -95,10 +103,17 @@ const VALID_AVATARS = new Set<BotAvatarId>([
 ]);
 
 function safeAvatar(val?: string | null): BotAvatarId {
-  if (val && VALID_AVATARS.has(val as BotAvatarId)) {
-    return val as BotAvatarId;
+  const raw = (val ?? "").trim();
+  if (raw && VALID_AVATARS.has(raw)) {
+    return raw as BotAvatarId;
   }
-  return "octopus-coral";
+  if (raw.startsWith("custom:")) {
+    const file = raw.slice("custom:".length);
+    if (/^[a-f0-9]{16,32}\.(png|jpg|webp)$/.test(file)) {
+      return raw as BotAvatarId;
+    }
+  }
+  return "avatar-arch";
 }
 
 function toResolved(b: BotProfile): ResolvedBot {

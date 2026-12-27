@@ -72,45 +72,14 @@ interface ActivityEntry {
   isUnread: boolean;
 }
 
-interface InboxViewProps {
-  views: ViewsSnapshot | null;
-  settings?: UserSettings | null;
-  hasToken: boolean;
-  busyAction: string | null;
-  onOpenAttempt: (workItemId: number, attemptId: number) => void;
-  onApprove: (item: InboxItem) => void;
-  onOpenReject: (target: RejectTarget) => void;
-  onVerifyMerge: (attemptId: number) => void;
-  onAbort: (attemptId: number) => void;
-}
-
-export function InboxView({
-  views,
-  settings = null,
-  hasToken,
-  busyAction,
-  onOpenAttempt,
-  onApprove,
-  onOpenReject,
-  onVerifyMerge,
-  onAbort,
-}: InboxViewProps) {
+export function useActivity(
+  views: ViewsSnapshot | null,
+  settings: UserSettings | null,
+) {
   const { t } = useI18n();
   const [readKeys, setReadKeys] = useState<Set<string>>(() =>
     readActivityReadKeys(),
   );
-  const [botFilter, setBotFilter] = useState<string>("all");
-  const [unreadOnly, setUnreadOnly] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState("");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-
-  const availableBots = useMemo(
-    () => getAvailableBots(settings),
-    [settings],
-  );
-
   const entries = useMemo<ActivityEntry[]>(() => {
     if (!views) return [];
     const list: ActivityEntry[] = [];
@@ -124,13 +93,9 @@ export function InboxView({
         attentionByAttempt.add(attemptId);
       }
       const meta =
-        typeof attemptId === "number"
-          ? getAttemptMeta(views, attemptId)
-          : null;
+        typeof attemptId === "number" ? getAttemptMeta(views, attemptId) : null;
       const events =
-        typeof attemptId === "number"
-          ? getAttemptEvents(views, attemptId)
-          : [];
+        typeof attemptId === "number" ? getAttemptEvents(views, attemptId) : [];
       const lastTs =
         meta?.updated_at_ms ||
         events[events.length - 1]?.ts_ms ||
@@ -228,22 +193,6 @@ export function InboxView({
     });
   }, [views, settings, readKeys, t]);
 
-  const filteredEntries = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return entries.filter((entry) => {
-      if (botFilter !== "all" && entry.bot.id !== botFilter) return false;
-      if (unreadOnly && !entry.isUnread) return false;
-      if (statusFilter !== "all" && entry.category !== statusFilter) {
-        return false;
-      }
-      if (q) {
-        const hay = `${entry.title} ${entry.summary} ${entry.bot.name} ${entry.bot.role} #${entry.workItemId ?? ""} #${entry.attemptId ?? ""}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [entries, botFilter, unreadOnly, statusFilter, searchQuery]);
-
   const unreadCount = useMemo(
     () => entries.filter((e) => e.isUnread).length,
     [entries],
@@ -269,12 +218,66 @@ export function InboxView({
     persistRead(next);
   };
 
+  return { entries, unreadCount, markRead, handleMarkAllRead };
+}
+
+interface InboxViewProps {
+  activity: ReturnType<typeof useActivity>;
+  settings?: UserSettings | null;
+  hasToken: boolean;
+  busyAction: string | null;
+  onOpenAttempt: (workItemId: number, attemptId: number) => void;
+  onApprove: (item: InboxItem) => void;
+  onOpenReject: (target: RejectTarget) => void;
+  onVerifyMerge: (attemptId: number) => void;
+  onAbort: (attemptId: number) => void;
+}
+
+export function InboxView({
+  activity,
+  settings = null,
+  hasToken,
+  busyAction,
+  onOpenAttempt,
+  onApprove,
+  onOpenReject,
+  onVerifyMerge,
+  onAbort,
+}: InboxViewProps) {
+  const { t } = useI18n();
+  const { entries, unreadCount, markRead, handleMarkAllRead } = activity;
+  const [botFilter, setBotFilter] = useState<string>("all");
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
+
+  const availableBots = useMemo(() => getAvailableBots(settings), [settings]);
+
+  const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (botFilter !== "all" && entry.bot.id !== botFilter) return false;
+      if (unreadOnly && !entry.isUnread) return false;
+      if (statusFilter !== "all" && entry.category !== statusFilter) {
+        return false;
+      }
+      if (q) {
+        const hay =
+          `${entry.title} ${entry.summary} ${entry.bot.name} ${entry.bot.role} #${entry.workItemId ?? ""} #${entry.attemptId ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [entries, botFilter, unreadOnly, statusFilter, searchQuery]);
+
   const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-bg-base">
       {/* Header matching Orca clean Activity feed */}
-      <header className="flex shrink-0 flex-col gap-2.5 border-b border-border bg-bg-surface px-5 py-3.5">
+      <header className="flex shrink-0 flex-col gap-2.5 mx-auto w-full max-w-3xl px-5 pb-2 pt-5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-baseline gap-2">
             <h1 className="text-[15px] font-semibold tracking-tight text-fg">
@@ -316,7 +319,7 @@ export function InboxView({
                 {availableBots.map((b) => (
                   <SelectItem key={b.id} value={b.id}>
                     <span className="inline-flex items-center gap-1.5">
-                      <BotAvatar variant={b.avatar} size={14} />
+                      <BotAvatar avatar={b.avatar} size={14} />
                       <span>{formatBotLabel(b)}</span>
                     </span>
                   </SelectItem>
@@ -325,11 +328,13 @@ export function InboxView({
             </Select>
           </div>
 
-          <button
+          <Button
+            variant="ghost"
             type="button"
+            aria-pressed={unreadOnly}
             onClick={() => setUnreadOnly((p) => !p)}
             className={cn(
-              "press-scale inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium whitespace-nowrap",
+              "h-auto justify-start whitespace-normal p-0 press-scale inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium whitespace-nowrap",
               unreadOnly
                 ? "border-accent/50 bg-accent-soft text-accent"
                 : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
@@ -344,7 +349,7 @@ export function InboxView({
                 {unreadCount}
               </span>
             )}
-          </button>
+          </Button>
 
           <div className="w-[124px]">
             <Select
@@ -417,7 +422,7 @@ export function InboxView({
 
       {/* Feed list */}
       <ScrollArea className="min-h-0 flex-1">
-        <div className="mx-auto flex w-full max-w-3xl flex-col divide-y divide-border/70 px-2 py-2 sm:px-4">
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-1.5 px-2 py-4 sm:px-4">
           {filteredEntries.length === 0 ? (
             <div className="py-16 text-center text-xs text-fg-subtle">
               {entries.length === 0
@@ -438,28 +443,34 @@ export function InboxView({
                   initial={{ opacity: 0, y: 4 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={VIEW_TRANSITION}
-                  onClick={() => {
-                    markRead(entry.key);
-                    setSelectedKey((prev) =>
-                      prev === entry.key ? null : entry.key,
-                    );
-                  }}
                   className={cn(
-                    "group relative my-0.5 flex cursor-pointer flex-col gap-1.5 rounded-lg border px-3.5 py-3 transition-colors",
+                    "group relative flex flex-col gap-2 rounded-xl border px-4 py-4 transition-colors",
                     selectedKey === entry.key
                       ? "border-border-strong bg-bg-elevated/80"
                       : entry.attentionItem
-                        ? "border-status-warn/30 bg-status-warn-soft/40 hover:bg-status-warn-soft/65"
+                        ? "border-border bg-card hover:bg-secondary"
                         : "border-transparent hover:bg-bg-surface",
                   )}
                 >
+                  <Button
+                    variant="ghost"
+                    className="absolute inset-0 h-full w-full rounded-xl hover:bg-transparent"
+                    aria-label={entry.title}
+                    aria-expanded={selected}
+                    onClick={() => {
+                      markRead(entry.key);
+                      setSelectedKey((prev) =>
+                        prev === entry.key ? null : entry.key,
+                      );
+                    }}
+                  />
                   {/* Row 1: Avatar + Role-Name + Relative Time */}
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
                       <BotAvatar
-                        variant={entry.bot.avatar}
+                        avatar={entry.bot.avatar}
                         size={24}
-                        title={formatBotLabel(entry.bot)}
+                        label={formatBotLabel(entry.bot)}
                       />
                       <span className="truncate text-xs font-semibold text-fg">
                         {formatBotLabel(entry.bot)}
@@ -505,7 +516,7 @@ export function InboxView({
                         animate={{ height: "auto", opacity: 1 }}
                         exit={{ height: 0, opacity: 0 }}
                         transition={COLLAPSE_TRANSITION}
-                        className="overflow-hidden"
+                        className="relative overflow-hidden"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <ConfirmationActions className="pl-8 pt-2">
@@ -602,11 +613,7 @@ export function InboxView({
   );
 }
 
-function CategoryIcon({
-  category,
-}: {
-  category: ActivityEntry["category"];
-}) {
+function CategoryIcon({ category }: { category: ActivityEntry["category"] }) {
   if (category === "done") {
     return (
       <CheckCircle
@@ -631,7 +638,5 @@ function CategoryIcon({
       />
     );
   }
-  return (
-    <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
-  );
+  return <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />;
 }

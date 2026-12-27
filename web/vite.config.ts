@@ -7,6 +7,7 @@ const isDesktopBuild = process.env.VITE_TARGET === "desktop";
 function adeHtmlPlugin(desktop: boolean): Plugin {
   return {
     name: "ade-csp-html",
+    apply: "build",
     enforce: "post",
     transformIndexHtml() {
       if (desktop) {

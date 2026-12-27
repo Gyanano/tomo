@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import { useMemo, useState } from "react";
 import { FileCode, ShieldWarning } from "@phosphor-icons/react";
 import { useI18n } from "@/lib/i18n";
@@ -181,11 +182,11 @@ export function DiffViewer({
 
       {allFiles.length > 0 && (
         <div className="overflow-hidden rounded-md border border-border bg-bg-base">
-          <button
+          <Button variant="ghost"
             type="button"
             onClick={() => setSelectedFile("__all__")}
             className={cn(
-              "flex w-full items-center justify-between gap-2 border-b border-border px-2.5 py-1.5 text-left text-[11px] transition-colors",
+              "h-auto justify-start whitespace-normal p-0 flex w-full items-center justify-between gap-2 border-b border-border px-2.5 py-1.5 text-left text-[11px] transition-colors",
               selectedFile === "__all__"
                 ? "bg-bg-elevated font-medium text-fg"
                 : "text-fg-muted hover:bg-bg-hover hover:text-fg",
@@ -195,18 +196,18 @@ export function DiffViewer({
             <span className="font-mono text-[10px] text-fg-subtle">
               {allFiles.length}
             </span>
-          </button>
+          </Button>
           <div className="max-h-40 divide-y divide-border/60 overflow-y-auto thin-scroll">
             {allFiles.map((filePath) => {
               const st = statsMap.get(filePath);
               const isProtected = protectedSet.has(filePath);
               return (
-                <button
+                <Button variant="ghost"
                   key={filePath}
                   type="button"
                   onClick={() => setSelectedFile(filePath)}
                   className={cn(
-                    "flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] transition-colors",
+                    "h-auto justify-start whitespace-normal p-0 flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] transition-colors",
                     selectedFile === filePath
                       ? "bg-accent-soft text-fg"
                       : "text-fg-muted hover:bg-bg-hover hover:text-fg",
@@ -226,7 +227,7 @@ export function DiffViewer({
                       <span className="text-status-danger">-{st.del}</span>
                     </span>
                   )}
-                </button>
+                </Button>
               );
             })}
           </div>

@@ -65,6 +65,7 @@ import {
   MessageBranch,
   MessageContent,
   MessageCopyAction,
+  MessageDivider,
 } from "@/components/ai/message";
 import {
   PromptInput,
@@ -113,7 +114,11 @@ import {
   PlanTitle,
   PlanTrigger,
 } from "@/components/ai/plan";
-import { Context, ContextContent, ContextTrigger } from "@/components/ai/context";
+import {
+  Context,
+  ContextContent,
+  ContextTrigger,
+} from "@/components/ai/context";
 import { Shimmer } from "@/components/ai/shimmer";
 import { Suggestion, Suggestions } from "@/components/ai/suggestion";
 import type { RejectTarget } from "./RejectDialog";
@@ -182,7 +187,7 @@ export function ThreadView({
       : wiDiff?.winner_attempt_id &&
           attemptIds.includes(wiDiff.winner_attempt_id)
         ? wiDiff.winner_attempt_id
-        : attemptIds[attemptIds.length - 1] ?? null;
+        : (attemptIds[attemptIds.length - 1] ?? null);
 
   const activeBranchIdx =
     activeAttemptId !== null ? attemptIds.indexOf(activeAttemptId) : -1;
@@ -214,7 +219,7 @@ export function ThreadView({
     activeAttemptId !== null ? getAttemptEvents(views, activeAttemptId) : [];
   const rawLogs =
     activeAttemptId !== null
-      ? views?.attempt_logs[String(activeAttemptId)] ?? []
+      ? (views?.attempt_logs[String(activeAttemptId)] ?? [])
       : [];
   const isAttemptTerminal = diff ? isTerminalState(diff.state) : false;
   const pendingAttention =
@@ -253,12 +258,11 @@ export function ThreadView({
   // while newly arriving stream events fade/slide gently.
   if (seenAttemptRef.current !== activeAttemptId) {
     seenAttemptRef.current = activeAttemptId;
-    initialSeqsRef.current = new Set(events.map((ev) => `${ev.seq}-${ev.ts_ms}`));
+    initialSeqsRef.current = new Set(
+      events.map((ev) => `${ev.seq}-${ev.ts_ms}`),
+    );
   }
-  const initialKeys = useMemo(
-    () => initialSeqsRef.current,
-    [activeAttemptId],
-  );
+  const initialKeys = useMemo(() => initialSeqsRef.current, [activeAttemptId]);
 
   // Gather tool/cmd/think events for ChainOfThought overview
   const stepEvents = useMemo(
@@ -451,7 +455,7 @@ export function ThreadView({
                           onReview(activeAttemptId, b.driver, b.id)
                         }
                       >
-                        <BotAvatar variant={b.avatar} size={16} />
+                        <BotAvatar avatar={b.avatar} size={16} />
                         <span>
                           {b.name} ({b.role})
                         </span>
@@ -529,22 +533,26 @@ export function ThreadView({
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
             {upstreamBot && (
               <span className="inline-flex items-center gap-1 rounded-full border border-border bg-bg-elevated px-2 py-0.5">
-                <span className="text-fg-subtle">{t("bot.upstreamLabel")}:</span>
-                <BotAvatar variant={upstreamBot.avatar} size={14} />
+                <span className="text-fg-subtle">
+                  {t("bot.upstreamLabel")}:
+                </span>
+                <BotAvatar avatar={upstreamBot.avatar} size={14} />
                 <span className="text-fg">{upstreamBot.name}</span>
                 <span className="text-fg-subtle">→</span>
               </span>
             )}
             <span className="inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-bg-elevated px-2 py-0.5 text-fg">
-              <BotAvatar variant={activeBot.avatar} size={15} />
+              <BotAvatar avatar={activeBot.avatar} size={15} />
               <span className="font-medium">{activeBot.name}</span>
-              <span className="text-[10px] text-fg-subtle">{activeBot.role}</span>
+              <span className="text-[10px] text-fg-subtle">
+                {activeBot.role}
+              </span>
             </span>
             {comparePartnerBot && (
               <span className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted">
                 <span className="text-fg-subtle">{t("bot.versusLabel")}</span>
                 <span className="inline-flex items-center gap-1 rounded-full border border-border bg-bg-elevated px-2 py-0.5">
-                  <BotAvatar variant={comparePartnerBot.avatar} size={14} />
+                  <BotAvatar avatar={comparePartnerBot.avatar} size={14} />
                   <span className="text-fg">{comparePartnerBot.name}</span>
                 </span>
               </span>
@@ -552,7 +560,7 @@ export function ThreadView({
             {isReviewing && reviewerBot && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-accent/35 bg-accent-soft px-2 py-0.5 text-accent">
                 <span>⇄</span>
-                <BotAvatar variant={reviewerBot.avatar} size={14} />
+                <BotAvatar avatar={reviewerBot.avatar} size={14} />
                 <span className="font-medium">{reviewerBot.name}</span>
                 <span className="text-[10px]">({t("bot.reviewingBy")})</span>
               </span>
@@ -571,12 +579,13 @@ export function ThreadView({
                 const aSelected = aid === activeAttemptId;
                 const isWinner = wiDiff?.winner_attempt_id === aid;
                 return (
-                  <button
+                  <Button
+                    variant="ghost"
                     key={aid}
                     type="button"
                     onClick={() => onSelectAttempt(aid)}
                     className={cn(
-                      "press-scale relative inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium",
+                      "h-auto justify-start whitespace-normal p-0 press-scale relative inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium",
                       aSelected
                         ? "border-transparent text-fg"
                         : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
@@ -593,20 +602,22 @@ export function ThreadView({
                       {aRun || aReview ? (
                         <SpinnerGap className="h-3 w-3 animate-spin text-accent" />
                       ) : (
-                        <BotAvatar variant={aBot.avatar} size={14} />
+                        <BotAvatar avatar={aBot.avatar} size={14} />
                       )}
                       <span>{aBot.name}</span>
                       <span className="font-mono text-[10px] text-fg-subtle">
                         #{aid}
                       </span>
                       {aReview && (
-                        <Badge variant="accent">{t("thread.reviewingTag")}</Badge>
+                        <Badge variant="accent">
+                          {t("thread.reviewingTag")}
+                        </Badge>
                       )}
                       {isWinner && (
                         <Badge variant="ok">{t("thread.winnerTag")}</Badge>
                       )}
                     </span>
-                  </button>
+                  </Button>
                 );
               })}
 
@@ -631,7 +642,10 @@ export function ThreadView({
       </header>
 
       {/* Conversation stream with smart stick-to-bottom + floating jump button */}
-      <Conversation itemCount={events.length + rawLogs.length} autoStick={isRunning}>
+      <Conversation
+        itemCount={events.length + rawLogs.length}
+        autoStick={isRunning}
+      >
         <ConversationContent>
           {activeAttemptId === null ? (
             <ConversationEmptyState
@@ -643,20 +657,21 @@ export function ThreadView({
               {/* Prompt message */}
               {meta?.prompt && (
                 <Message from="user">
-                  <MessageContent from="user">
-                    <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                      <span>{t("thread.prompt")}</span>
-                      <span className="font-mono font-normal normal-case">
-                        {translateDriver(t, driver)} / {meta.sandbox_tier}
-                      </span>
-                    </div>
-                    <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg">
+                  <div className="flex max-w-[85%] flex-col items-end">
+                    <MessageContent
+                      from="user"
+                      className="max-w-full whitespace-pre-wrap"
+                    >
                       {meta.prompt}
-                    </div>
+                    </MessageContent>
                     <MessageActions>
+                      <span className="text-[11px] text-muted-foreground">
+                        {t("thread.prompt")} · {translateDriver(t, driver)} /{" "}
+                        {meta.sandbox_tier}
+                      </span>
                       <MessageCopyAction text={meta.prompt} />
                     </MessageActions>
-                  </MessageContent>
+                  </div>
                 </Message>
               )}
 
@@ -665,32 +680,15 @@ export function ThreadView({
                 diff.verify_outcome &&
                 diff.verify_outcome.toLowerCase() !== "none" &&
                 diff.verify_outcome.toLowerCase() !== "notrun" && (
-                  <div
-                    className={cn(
-                      "flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-xs",
-                      stateTone(diff.verify_outcome) === "ok" &&
-                        "border-status-ok/35 bg-status-ok-soft text-status-ok",
-                      stateTone(diff.verify_outcome) === "danger" &&
-                        "border-status-danger/35 bg-status-danger-soft text-status-danger",
-                      stateTone(diff.verify_outcome) === "warn" &&
-                        "border-status-warn/35 bg-status-warn-soft text-status-warn",
-                      (stateTone(diff.verify_outcome) === "info" ||
-                        stateTone(diff.verify_outcome) === "neutral") &&
-                        "border-border-strong bg-bg-surface text-fg",
-                    )}
-                  >
-                    <span className="flex items-center gap-2 font-medium">
-                      <ShieldCheck className="h-4 w-4 shrink-0" />
-                      {t("thread.verificationLabel", {
-                        outcome: translateState(t, diff.verify_outcome),
-                      })}
-                    </span>
-                    <span className="font-mono text-[11px] opacity-80">
-                      {t("thread.changedCount", {
-                        count: diff.changed_paths.length,
-                      })}
-                    </span>
-                  </div>
+                  <MessageDivider>
+                    <ShieldCheck className="h-4 w-4 shrink-0" />
+                    {t("thread.verificationLabel", {
+                      outcome: translateState(t, diff.verify_outcome),
+                    })}
+                    {t("thread.changedCount", {
+                      count: diff.changed_paths.length,
+                    })}
+                  </MessageDivider>
                 )}
 
               {/* ChainOfThought summary when multiple steps ran */}
@@ -786,7 +784,7 @@ export function ThreadView({
 
       {/* Follow-up PromptInput + contextual Suggestions */}
       {activeAttemptId !== null && (
-        <div className="border-t border-border bg-bg-surface px-4 py-3">
+        <div className="px-4 pb-5 pt-2">
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
             {hasToken && !isBusy && !followUp.trim() && (
               <Suggestions>
@@ -854,7 +852,8 @@ export function ThreadView({
                       locked={!hasToken}
                       disabled={
                         !hasToken ||
-                        (!isRunning && (!followUp.trim() || busyAction !== null))
+                        (!isRunning &&
+                          (!followUp.trim() || busyAction !== null))
                       }
                       onStop={
                         isRunning && hasToken
@@ -919,6 +918,14 @@ function EventCard({
       node
     );
 
+  if (/checkpoint|milestone|context|state_change/.test(k)) {
+    return wrapMotion(
+      <MessageDivider>
+        {event.title || event.kind} {event.detail} · {formatClock(event.ts_ms)}
+      </MessageDivider>,
+    );
+  }
+
   if (isPlan) {
     return wrapMotion(
       <Plan defaultOpen>
@@ -937,18 +944,26 @@ function EventCard({
   if (isReview) {
     return wrapMotion(
       <Message from="assistant">
-        <MessageAvatar variant={reviewerAvatar} label={reviewerName} size={24} />
-        <MessageContent className="border-accent/35 bg-accent-soft">
+        <MessageAvatar
+          variant={reviewerAvatar}
+          label={reviewerName}
+          size={24}
+        />
+        <MessageContent>
           <div className="mb-1 flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-[11px] font-semibold text-accent">
               <CheckCircle className="h-3.5 w-3.5" />
-              {event.title || t("thread.defaultReviewTitle")}
+              {reviewerName} · {event.title || t("thread.defaultReviewTitle")}
             </span>
             <span className="font-mono text-[10px] text-fg-subtle">
               {formatClock(event.ts_ms)}
             </span>
           </div>
-          <MessageContent from="assistant" text={event.detail} className="border-0 bg-transparent p-0" />
+          <MessageContent
+            from="assistant"
+            text={event.detail}
+            className="border-0 bg-transparent p-0"
+          />
           <MessageActions>
             <MessageCopyAction text={event.detail} />
           </MessageActions>
@@ -1008,7 +1023,9 @@ function EventCard({
           meta={formatClock(event.ts_ms)}
         />
         <ToolContent>
-          {event.title && <ToolInput label={t("ai.toolInput")} value={event.title} />}
+          {event.title && (
+            <ToolInput label={t("ai.toolInput")} value={event.title} />
+          )}
           {event.detail && (
             <ToolOutput label={t("ai.toolOutput")} value={event.detail} />
           )}
@@ -1017,22 +1034,40 @@ function EventCard({
     );
   }
 
+  if (isUser) {
+    return wrapMotion(
+      <Message from="user">
+        <div className="flex max-w-[85%] flex-col items-end">
+          <MessageContent
+            from="user"
+            text={event.detail || event.title}
+            className="max-w-full"
+          />
+          <MessageActions>
+            <span className="text-[11px] text-muted-foreground">
+              {event.title} · {formatClock(event.ts_ms)}
+            </span>
+            <MessageCopyAction text={event.detail || event.title} />
+          </MessageActions>
+        </div>
+      </Message>,
+    );
+  }
+
   return wrapMotion(
-    <Message from={isUser ? "user" : "assistant"}>
-      {!isUser && (
-        <MessageAvatar variant={botAvatar} label={botName} size={24} />
-      )}
-      <MessageContent from={isUser ? "user" : "assistant"}>
-        <div className="mb-1 flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-fg-subtle">
-          <span className="font-semibold">
-            {isUser ? event.title || event.kind : botName || event.title || event.kind}
+    <Message from="assistant">
+      <MessageAvatar variant={botAvatar} label={botName} size={24} />
+      <MessageContent>
+        <div className="mb-1 flex items-center gap-2 text-xs text-muted-foreground">
+          <span className="font-semibold text-foreground">
+            {botName || event.title || event.kind}
           </span>
           <span className="font-mono normal-case">
             {formatClock(event.ts_ms)}
           </span>
         </div>
         <MessageContent
-          from={isUser ? "user" : "assistant"}
+          from="assistant"
           text={event.detail}
           className="border-0 bg-transparent p-0"
         />

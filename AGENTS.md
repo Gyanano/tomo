@@ -54,3 +54,16 @@
 3. 交叉收敛：人类确认后运行 `reviews/prompts/synthesis.md`，产出 `reviews/synthesis.md`，形成 v2.0 最小修订清单。
 4. 规约冻结与证核：按裁决更新 `docs/ade-spec.md` 至 v2.0，在 `specs/` 完成 Phase 0 形式化建模与验证门禁。
 5. 分阶段实现：证核全部通过后，按 `crates/README.md` 规划启动 Rust 微内核与最小闭环开发。
+
+## 四、前端 UI 铁律（严格官方 shadcn/ui 组件规范）
+
+本仓库所有 Web / macOS 桌面端 UI 必须严格遵守以下组件边界，并由自动化门禁 `pnpm --dir web run lint:shadcn` 强制校验：
+
+1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
+2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`、`web/src/plugins/**/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
+   - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 3 处组合实现：
+   - **UI 迭代审阅工作台「拖动分界线前后对比」**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `Separator` + `ScrollArea` 组合实现；
+   - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
+   - **多 Bot 群聊 2×2 拼图头像**：由 4 个官方 `Avatar` (`AvatarImage` + `AvatarFallback`) 组合实现。
+4. **本地严格安全策略**：保持零 `innerHTML` / `dangerouslySetInnerHTML`、零外部 CDN/图片源（CSP `img-src 'self' data:`，仅允许内置头像与经魔数校验的本地上传头像）。

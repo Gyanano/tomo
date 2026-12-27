@@ -93,7 +93,7 @@ export function ConversationContent({
   return (
     <div
       className={cn(
-        "mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 py-5",
+        "mx-auto flex w-full max-w-3xl flex-col gap-5 px-4 py-6",
         className,
       )}
     >
@@ -116,14 +116,18 @@ export function ConversationEmptyState({
   return (
     <div
       className={cn(
-        "flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-bg-surface/60 px-6 py-10 text-center",
+        "flex flex-col items-center justify-center gap-2 px-4 py-8 text-center",
         className,
       )}
     >
-      {icon && <div className="text-fg-subtle">{icon}</div>}
-      <div className="text-xs font-medium text-fg">{title}</div>
+      {icon && (
+        <div className="mb-2 grid h-10 w-10 place-items-center rounded-xl bg-secondary text-foreground">
+          {icon}
+        </div>
+      )}
+      <div className="text-lg font-medium tracking-tight text-fg">{title}</div>
       {description && (
-        <div className="max-w-sm text-[11px] leading-relaxed text-fg-muted">
+        <div className="max-w-sm text-balance text-sm leading-relaxed text-fg-muted">
           {description}
         </div>
       )}

@@ -1247,7 +1247,7 @@ async fn serve_index(State(state): State<AppState>) -> Response {
     let nonce = generate_csp_nonce();
     let html = INDEX_HTML.replace("__ADE_NONCE__", &nonce);
     let csp = format!(
-        "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{0} ws://localhost:{0}; img-src 'none'; font-src 'none'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{0} ws://localhost:{0}; img-src 'self' data:; font-src 'none'; frame-ancestors 'none'",
         state.bound_port
     );
     let mut resp = Html(html).into_response();
@@ -1269,6 +1269,247 @@ async fn serve_app_js() -> Response {
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
+}
+
+const BUILTIN_AVATAR_ARCH: &[u8] = include_bytes!("../../../web/public/avatars/avatar-arch.png");
+const BUILTIN_AVATAR_CODEX: &[u8] = include_bytes!("../../../web/public/avatars/avatar-codex.png");
+const BUILTIN_AVATAR_UI: &[u8] = include_bytes!("../../../web/public/avatars/avatar-ui.png");
+const BUILTIN_AVATAR_OPS: &[u8] = include_bytes!("../../../web/public/avatars/avatar-ops.png");
+const BUILTIN_AVATAR_SEC: &[u8] = include_bytes!("../../../web/public/avatars/avatar-sec.png");
+const BUILTIN_AVATAR_MOCK: &[u8] = include_bytes!("../../../web/public/avatars/avatar-mock.png");
+const MAX_CUSTOM_AVATAR_BYTES: usize = 512 * 1024;
+
+fn sniff_avatar_image_format(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    // Reject SVG/HTML/XML explicitly and accept strictly PNG, JPEG, or WebP magic bytes.
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some(("png", "image/png"))
+    } else if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
+        Some(("jpg", "image/jpeg"))
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(("webp", "image/webp"))
+    } else {
+        None
+    }
+}
+
+fn custom_avatars_dir() -> Result<std::path::PathBuf, String> {
+    let settings_path = crate::settings::default_settings_path();
+    let config_dir = crate::settings::ensure_settings_config_dir(&settings_path)?;
+    let dir = config_dir.join("avatars");
+    if !dir.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .map_err(|e| format!("failed to create avatars dir '{}': {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+async fn serve_builtin_avatar(Path(file): Path<String>) -> Response {
+    let bytes = match file.as_str() {
+        "avatar-arch.png" => BUILTIN_AVATAR_ARCH,
+        "avatar-codex.png" => BUILTIN_AVATAR_CODEX,
+        "avatar-ui.png" => BUILTIN_AVATAR_UI,
+        "avatar-ops.png" => BUILTIN_AVATAR_OPS,
+        "avatar-sec.png" => BUILTIN_AVATAR_SEC,
+        "avatar-mock.png" => BUILTIN_AVATAR_MOCK,
+        _ => return (StatusCode::NOT_FOUND, "avatar not found").into_response(),
+    };
+    let mut resp = bytes.into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
+    resp
+}
+
+async fn serve_custom_avatar(Path(file): Path<String>) -> Response {
+    if !crate::settings::is_valid_custom_avatar_file(&file) {
+        return (StatusCode::BAD_REQUEST, "invalid avatar filename").into_response();
+    }
+    let content_type = match file.rsplit_once('.').map(|(_, e)| e) {
+        Some("png") => "image/png",
+        Some("jpg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => return (StatusCode::BAD_REQUEST, "unsupported avatar extension").into_response(),
+    };
+    let dir = match custom_avatars_dir() {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    #[cfg(unix)]
+    let bytes = {
+        use nix::fcntl::{open, openat, OFlag};
+        use nix::sys::stat::{fstat, Mode, SFlag};
+        use std::io::Read;
+        let Ok(dir_fd) = open(
+            &dir,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return (StatusCode::NOT_FOUND, "avatar not found").into_response();
+        };
+        let Ok(raw_fd) = openat(
+            &dir_fd,
+            file.as_str(),
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return (StatusCode::NOT_FOUND, "avatar not found").into_response();
+        };
+        let Ok(st) = fstat(&raw_fd) else {
+            return (StatusCode::NOT_FOUND, "avatar not found").into_response();
+        };
+        if !SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFREG)
+            || st.st_size < 0
+            || st.st_size as usize > MAX_CUSTOM_AVATAR_BYTES
+        {
+            return (StatusCode::BAD_REQUEST, "invalid avatar file").into_response();
+        }
+        let mut f = std::fs::File::from(raw_fd);
+        let mut buf = Vec::with_capacity((st.st_size as usize).min(MAX_CUSTOM_AVATAR_BYTES));
+        if f.read_to_end(&mut buf).is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "failed to read avatar").into_response();
+        }
+        buf
+    };
+    #[cfg(not(unix))]
+    let bytes = match std::fs::read(dir.join(&file)) {
+        Ok(b) if b.len() <= MAX_CUSTOM_AVATAR_BYTES => b,
+        _ => return (StatusCode::NOT_FOUND, "avatar not found").into_response(),
+    };
+    let mut resp = bytes.into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    resp
+}
+
+async fn upload_custom_avatar(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+    if body.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "avatar payload is empty".to_string()));
+    }
+    if body.len() > MAX_CUSTOM_AVATAR_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("avatar exceeds maximum size of {MAX_CUSTOM_AVATAR_BYTES} bytes"),
+        ));
+    }
+    let Some((ext, _mime)) = sniff_avatar_image_format(&body) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unsupported image format (only binary PNG, JPEG, or WebP allowed; SVG/HTML rejected)"
+                .to_string(),
+        ));
+    };
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(&body));
+    let file_name = format!("{}.{ext}", &hash[..16]);
+    let dir = custom_avatars_dir().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{open, openat, renameat, OFlag};
+        use nix::sys::stat::{fchmod, fstat, Mode, SFlag};
+        use nix::unistd::{unlinkat, UnlinkatFlags};
+        use std::io::Write;
+        let dir_fd = open(
+            &dir,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to open avatars directory: {e}"),
+            )
+        })?;
+        let st = fstat(&dir_fd).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to stat avatars directory: {e}"),
+            )
+        })?;
+        if !SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFDIR) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "avatars path is not a directory".to_string(),
+            ));
+        }
+        let _ = fchmod(&dir_fd, Mode::from_bits_truncate(0o700));
+        let tmp_name = format!(".{file_name}.tmp.{}", std::process::id());
+        let _ = unlinkat(&dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+        let raw_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create temp avatar file: {e}"),
+            )
+        })?;
+        let _ = fchmod(&raw_fd, Mode::from_bits_truncate(0o600));
+        let mut f = std::fs::File::from(raw_fd);
+        if let Err(e) = f.write_all(&body).and_then(|()| f.sync_all()) {
+            let _ = unlinkat(&dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to write avatar file: {e}"),
+            ));
+        }
+        drop(f);
+        if let Err(e) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name.as_str()) {
+            let _ = unlinkat(&dir_fd, tmp_name.as_str(), UnlinkatFlags::NoRemoveDir);
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to commit avatar file: {e}"),
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(dir.join(&file_name), &body).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to save avatar file: {e}"),
+            )
+        })?;
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "avatar_id": format!("custom:{file_name}"),
+        "url": format!("/api/v1/avatars/{file_name}"),
+    })))
 }
 
 async fn serve_app_css() -> Response {
@@ -5193,6 +5434,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(serve_index))
         .route("/assets/app.js", get(serve_app_js))
         .route("/assets/app.css", get(serve_app_css))
+        .route("/avatars/{file}", get(serve_builtin_avatar))
+        .route("/api/v1/avatars/{file}", get(serve_custom_avatar))
+        .route("/api/v1/arbiter/avatars", post(upload_custom_avatar))
         .route("/api/v1/query/snapshot", get(query_snapshot))
         .route("/api/v1/query/views", get(query_views))
         .route("/api/v1/query/settings", get(query_settings))

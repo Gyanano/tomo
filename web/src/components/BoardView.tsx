@@ -1,3 +1,4 @@
+import { Button } from "@/components/ui/button";
 import type { UserSettings, ViewsSnapshot } from "@/lib/types";
 import { translateState, useI18n } from "@/lib/i18n";
 import { resolveBotForAttempt } from "@/lib/bots";
@@ -84,11 +85,11 @@ export function BoardView({
                           resolveBotForAttempt(views, settings, aid),
                         );
                       return (
-                        <button
+                        <Button variant="ghost"
                           key={card.work_item_id}
                           type="button"
                           onClick={() => onSelectThread(card.work_item_id)}
-                          className="press-scale flex w-full flex-col gap-1.5 rounded-md border border-border bg-bg-elevated p-2.5 text-left hover:border-border-strong hover:bg-bg-hover"
+                          className="h-auto justify-start whitespace-normal p-0 press-scale flex w-full flex-col gap-1.5 rounded-md border border-border bg-bg-elevated p-2.5 text-left hover:border-border-strong hover:bg-bg-hover"
                         >
                           <div className="flex items-center justify-between gap-2">
                             <span className="font-mono text-[10px] text-fg-subtle">
@@ -96,7 +97,7 @@ export function BoardView({
                             </span>
                             {bots.length > 0 && (
                               <span className="inline-flex items-center gap-1 text-[10px] text-fg-muted">
-                                <BotAvatar variant={bots[0].avatar} size={16} />
+                                <BotAvatar avatar={bots[0].avatar} size={16} />
                                 <span className="truncate max-w-[84px]">
                                   {bots.length > 1
                                     ? `${bots[0].name} ${t("bot.versusLabel")} ${bots[1].name}`
@@ -113,7 +114,7 @@ export function BoardView({
                               {t("board.winner", { id: card.winner_attempt_id })}
                             </div>
                           )}
-                        </button>
+                        </Button>
                       );
                     })}
                   </div>

@@ -60,17 +60,17 @@ export function DagView({
                 <Card key={node.work_item_id}>
                   <CardContent className="flex flex-col gap-3 p-4">
                     <div className="flex flex-wrap items-start justify-between gap-2">
-                      <button
+                      <Button variant="ghost"
                         type="button"
                         onClick={() => onSelectThread(node.work_item_id)}
-                        className="group flex min-w-0 flex-col items-start gap-1 text-left"
+                        className="h-auto justify-start whitespace-normal p-0 group flex min-w-0 flex-col items-start gap-1 text-left"
                       >
                         <div className="flex flex-wrap items-center gap-2">
                           {nodeBot && (
                             <BotAvatar
-                              variant={nodeBot.avatar}
+                              avatar={nodeBot.avatar}
                               size={22}
-                              title={nodeBot.name}
+                              label={nodeBot.name}
                             />
                           )}
                           <span className="font-mono text-[11px] text-fg-subtle">
@@ -83,7 +83,7 @@ export function DagView({
                             {translateState(t, node.state)}
                           </Badge>
                         </div>
-                      </button>
+                      </Button>
 
                       <Button
                         variant="outline"
@@ -105,14 +105,14 @@ export function DagView({
                           const depNode = nodeById.get(depId);
                           const depBot = primaryBotForNode(depId);
                           return (
-                            <button
+                            <Button variant="ghost"
                               key={depId}
                               type="button"
                               onClick={() => onSelectThread(depId)}
-                              className="press-scale inline-flex items-center gap-1.5 rounded-full border border-border bg-bg-elevated px-2.5 py-0.5 text-[11px] text-fg-muted hover:border-border-strong hover:text-fg"
+                              className="h-auto justify-start whitespace-normal p-0 press-scale inline-flex items-center gap-1.5 rounded-full border border-border bg-bg-elevated px-2.5 py-0.5 text-[11px] text-fg-muted hover:border-border-strong hover:text-fg"
                             >
                               {depBot && (
-                                <BotAvatar variant={depBot.avatar} size={14} />
+                                <BotAvatar avatar={depBot.avatar} size={14} />
                               )}
                               <span className="font-mono text-[10px]">
                                 #{depId}
@@ -126,13 +126,13 @@ export function DagView({
                               {nodeBot && (
                                 <span className="inline-flex items-center gap-1 text-fg">
                                   <BotAvatar
-                                    variant={nodeBot.avatar}
+                                    avatar={nodeBot.avatar}
                                     size={14}
                                   />
                                   <span>{nodeBot.name}</span>
                                 </span>
                               )}
-                            </button>
+                            </Button>
                           );
                         })}
                       </div>
@@ -152,15 +152,15 @@ export function DagView({
                             att.attempt_id,
                           );
                           return (
-                            <button
+                            <Button variant="ghost"
                               key={att.attempt_id}
                               type="button"
                               onClick={() =>
                                 onOpenAttempt(node.work_item_id, att.attempt_id)
                               }
-                              className="press-scale inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-base px-2.5 py-1 text-[11px] hover:border-accent"
+                              className="h-auto justify-start whitespace-normal p-0 press-scale inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-base px-2.5 py-1 text-[11px] hover:border-accent"
                             >
-                              <BotAvatar variant={bot.avatar} size={16} />
+                              <BotAvatar avatar={bot.avatar} size={16} />
                               <span className="font-medium text-fg">
                                 {bot.name}
                               </span>
@@ -177,7 +177,7 @@ export function DagView({
                               <Badge variant={stateTone(att.state)}>
                                 {translateState(t, att.state)}
                               </Badge>
-                            </button>
+                            </Button>
                           );
                         })
                       )}

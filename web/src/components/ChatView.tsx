@@ -2,7 +2,8 @@ import { useMemo, useState } from "react";
 import { motion } from "motion/react";
 import {
   ArrowRight,
-  At,
+  Plus,
+  CaretDown,
   CheckCircle,
   FlowArrow,
   GitMerge,
@@ -48,6 +49,18 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import {
+  Collapsible,
+  CollapsibleTrigger,
+  CollapsibleContent,
+} from "./ui/collapsible";
+import {
+  Select,
+  SelectTrigger,
+  SelectValue,
+  SelectItem,
+  SelectContent,
+} from "./ui/select";
 import { Switch } from "@/components/ui/switch";
 import {
   Conversation,
@@ -61,6 +74,7 @@ import {
   MessageAvatar,
   MessageContent,
   MessageCopyAction,
+  MessageDivider,
 } from "@/components/ai/message";
 import {
   PromptInput,
@@ -75,14 +89,6 @@ import {
   ChainOfThoughtHeader,
   ChainOfThoughtStep,
 } from "@/components/ai/chain-of-thought";
-import {
-  Plan,
-  PlanContent,
-  PlanDescription,
-  PlanHeader,
-  PlanTitle,
-  PlanTrigger,
-} from "@/components/ai/plan";
 import { Shimmer } from "@/components/ai/shimmer";
 import { Suggestion, Suggestions } from "@/components/ai/suggestion";
 import {
@@ -91,6 +97,9 @@ import {
 } from "@/components/ai/confirmation";
 
 interface ChatViewProps {
+  drafts: Record<string, string>;
+  setDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
+  onSelectChannel: (id: string) => void;
   channelId: string;
   chatState: ChatStateResponse | null;
   views: ViewsSnapshot | null;
@@ -100,7 +109,7 @@ interface ChatViewProps {
   confirmingIds: Record<number, boolean>;
   busyAction: string | null;
   chatOrgBusy?: boolean;
-  onSendMessage: (channelId: string, content: string) => Promise<void>;
+  onSendMessage: (channelId: string, content: string) => Promise<boolean>;
   onConfirmDispatch: (messageId: number) => Promise<void>;
   onToggleAutoDispatch: (next: boolean) => void;
   onChangeRouterMode: (mode: SuperAgentRouterMode) => void;
@@ -111,6 +120,9 @@ interface ChatViewProps {
 }
 
 export function ChatView({
+  drafts,
+  setDrafts,
+  onSelectChannel,
   channelId,
   chatState,
   views,
@@ -131,7 +143,7 @@ export function ChatView({
 }: ChatViewProps) {
   const { t } = useI18n();
   // Per-channel draft state (F-20) so switching channels never leaks drafts.
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+
   const [mentionOpen, setMentionOpen] = useState(false);
 
   const draft = drafts[channelId] ?? "";
@@ -166,9 +178,8 @@ export function ChatView({
   const activeGroup = useMemo(
     () =>
       isGroup
-        ? chatState?.chat_groups.find(
-            (g) => `group:${g.id}` === channelId,
-          ) ?? null
+        ? (chatState?.chat_groups.find((g) => `group:${g.id}` === channelId) ??
+          null)
         : null,
     [isGroup, chatState, channelId],
   );
@@ -184,7 +195,7 @@ export function ChatView({
   );
 
   const activeBot = useMemo(
-    () => (isBotDm ? botById.get(channelId.slice(4)) ?? null : null),
+    () => (isBotDm ? (botById.get(channelId.slice(4)) ?? null) : null),
     [isBotDm, botById, channelId],
   );
 
@@ -197,9 +208,10 @@ export function ChatView({
     const cid = channelId;
     const text = (drafts[cid] ?? "").trim();
     if (!text || !hasToken || sendingChannels[cid]) return;
-    setDraftForChannel(cid, "");
     setMentionOpen(false);
-    await onSendMessage(cid, text);
+    if (await onSendMessage(cid, text)) {
+      setDraftForChannel(cid, (current) => (current === draft ? "" : current));
+    }
   };
 
   const insertMention = (bot: BotProfile) => {
@@ -228,11 +240,10 @@ export function ChatView({
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-bg-base">
       {/* Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-bg-surface px-4 py-2.5">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-4">
         <div className="flex min-w-0 items-center gap-2.5">
           {isSuperAgent ? (
             <>
-              <TomoLogo size={28} />
               <div className="min-w-0">
                 <div className="truncate text-sm font-semibold text-fg">
                   {t("chat.superagentTitle")}
@@ -274,7 +285,7 @@ export function ChatView({
             </>
           ) : (
             <>
-              <BotAvatar variant={activeBot?.avatar} size={28} />
+              <BotAvatar avatar={activeBot?.avatar} size={28} />
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
                   <span className="truncate text-sm font-semibold text-fg">
@@ -295,65 +306,36 @@ export function ChatView({
             </>
           )}
         </div>
-
-        {/* Right dispatch controls */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-1.5 rounded-md border border-border bg-bg-elevated px-2 py-1 text-[11px]">
-            <span className="text-fg-muted">{t("chat.autoDispatch")}</span>
-            <Switch
-              checked={autoDispatch}
-              disabled={!hasToken || chatOrgBusy}
-              onCheckedChange={onToggleAutoDispatch}
-              aria-label={t("chat.autoDispatch")}
-            />
-          </div>
-
-          <div className="inline-flex items-center rounded-md border border-border bg-bg-base p-0.5 text-[11px]">
-            {(["auto", "rule_only"] as const).map((mode) => {
-              const active = routerMode === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  disabled={!hasToken || chatOrgBusy}
-                  onClick={() => onChangeRouterMode(mode)}
-                  className={cn(
-                    "press-scale rounded px-2 py-0.5 font-medium whitespace-nowrap disabled:opacity-45",
-                    active
-                      ? "border border-border-strong bg-bg-elevated text-fg"
-                      : "border border-transparent text-fg-muted hover:text-fg",
-                  )}
-                >
-                  {mode === "auto"
-                    ? t("chat.routerHybrid")
-                    : t("chat.routerRule")}
-                </button>
-              );
-            })}
-          </div>
-        </div>
       </header>
 
       {/* Stream */}
       <Conversation itemCount={messages.length} autoStick>
-        <ConversationContent key={channelId}>
+        <ConversationContent
+          key={channelId}
+          className={
+            messages.length === 0 ? "min-h-full justify-center" : undefined
+          }
+        >
           {messages.length === 0 ? (
             <ConversationEmptyState
               icon={
                 isSuperAgent ? (
-                  <TomoLogo size={40} />
+                  <TomoLogo
+                    size={40}
+                    className="rounded-xl dark:bg-secondary ring-0"
+                  />
                 ) : isGroup ? (
                   <GroupAvatarMosaic bots={groupMembers} size={40} />
                 ) : (
-                  <BotAvatar variant={activeBot?.avatar} size={40} />
+                  <BotAvatar avatar={activeBot?.avatar} size={40} />
                 )
               }
               title={
                 isSuperAgent
                   ? t("chat.emptySuperTitle")
                   : isGroup
-                    ? activeGroup?.name ?? t("chat.groupsSection")
-                    : activeBot?.name ?? "Bot"
+                    ? (activeGroup?.name ?? t("chat.groupsSection"))
+                    : (activeBot?.name ?? "Bot")
               }
               description={
                 isSuperAgent
@@ -399,20 +381,8 @@ export function ChatView({
       </Conversation>
 
       {/* Omni-Composer */}
-      <div className="shrink-0 border-t border-border bg-bg-surface px-4 py-3">
+      <div className="shrink-0 px-3 pb-5 pt-2 sm:px-6">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
-          {messages.length === 0 && !draft.trim() && (
-            <Suggestions>
-              {starterSuggestions.map((s) => (
-                <Suggestion
-                  key={s}
-                  suggestion={s}
-                  onClick={(val) => setDraftForChannel(channelId, val)}
-                />
-              ))}
-            </Suggestions>
-          )}
-
           <PromptInput onSubmit={() => void handleSubmit()}>
             <PromptInputTextarea
               value={draft}
@@ -424,45 +394,132 @@ export function ChatView({
               }
             />
             <PromptInputToolbar>
-              <PromptInputTools>
+              <PromptInputTools className="shrink-0">
                 <Popover open={mentionOpen} onOpenChange={setMentionOpen}>
                   <PopoverTrigger asChild>
                     <Button
                       type="button"
                       variant="ghost"
                       size="icon-sm"
-                      className="h-7 w-7"
-                      disabled={!hasToken || mentionCandidates.length === 0}
+                      className="h-8 w-8 rounded-full border border-border-strong"
+                      disabled={!hasToken}
                       aria-label={t("chat.mentionButton")}
                       title={t("chat.mentionButton")}
                     >
-                      <At className="h-3.5 w-3.5" />
+                      <Plus size={16} />
                     </Button>
                   </PopoverTrigger>
-                  <PopoverContent align="start" side="top" className="w-56 p-1">
+                  <PopoverContent
+                    align="start"
+                    side="top"
+                    className="max-h-[50vh] w-64 overflow-y-auto rounded-xl p-1.5"
+                  >
                     {mentionCandidates.map((bot) => (
-                      <button
+                      <Button
+                        variant="ghost"
                         key={bot.id}
                         type="button"
                         onClick={() => insertMention(bot)}
-                        className="press-scale flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-fg hover:bg-bg-hover"
+                        className="h-auto justify-start whitespace-normal p-0 press-scale flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-fg hover:bg-bg-hover"
                       >
-                        <BotAvatar variant={bot.avatar} size={20} />
+                        <BotAvatar avatar={bot.avatar} size={20} />
                         <span className="font-medium">{bot.name}</span>
                         <span className="ml-auto truncate text-[10px] text-fg-subtle">
                           {bot.role}
                         </span>
-                      </button>
+                      </Button>
                     ))}
+                    {messages.length === 0 && !draft.trim() && (
+                      <Suggestions className="flex-col items-stretch">
+                        {starterSuggestions.map((s) => (
+                          <Suggestion
+                            key={s}
+                            suggestion={s}
+                            className="h-auto justify-start whitespace-normal rounded-lg border-transparent py-2 text-left"
+                            onClick={(val) => {
+                              setDraftForChannel(channelId, val);
+                              setMentionOpen(false);
+                            }}
+                          />
+                        ))}
+                      </Suggestions>
+                    )}
                   </PopoverContent>
                 </Popover>
               </PromptInputTools>
 
+              <PromptInputTools className="ml-auto justify-end">
+                <Select
+                  value={routerMode}
+                  disabled={!hasToken || chatOrgBusy}
+                  onValueChange={(value) =>
+                    onChangeRouterMode(value as SuperAgentRouterMode)
+                  }
+                >
+                  <SelectTrigger
+                    aria-label={t("chat.router")}
+                    title={t(
+                      routerMode === "auto"
+                        ? "chat.routerHybrid"
+                        : "chat.routerRule",
+                    )}
+                    className="w-auto max-w-[128px] rounded-full border-border-strong bg-transparent text-muted-foreground"
+                  >
+                    <span>
+                      {t(
+                        routerMode === "auto"
+                          ? "chat.router"
+                          : "chat.routerRule",
+                      )}
+                    </span>
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="auto">
+                      {t("chat.routerHybrid")}
+                    </SelectItem>
+                    <SelectItem value="rule_only">
+                      {t("chat.routerRule")}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                <div className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-border-strong px-2.5 text-xs text-muted-foreground">
+                  <span className="truncate">{t("chat.autoDispatch")}</span>
+                  <Switch
+                    checked={autoDispatch}
+                    disabled={!hasToken || chatOrgBusy}
+                    onCheckedChange={onToggleAutoDispatch}
+                    aria-label={t("chat.autoDispatch")}
+                  />
+                </div>
+                <Select value={channelId} onValueChange={onSelectChannel}>
+                  <SelectTrigger
+                    className="w-auto min-w-0 max-w-[145px] rounded-full border-border-strong bg-transparent text-muted-foreground"
+                    aria-label={t("bot.pickBot")}
+                  >
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="superagent">
+                      {t("chat.superagentTitle")}
+                    </SelectItem>
+                    {chatState?.chat_groups.map((group) => (
+                      <SelectItem key={group.id} value={"group:" + group.id}>
+                        {group.name}
+                      </SelectItem>
+                    ))}
+                    {enabledBots.map((bot) => (
+                      <SelectItem key={bot.id} value={"bot:" + bot.id}>
+                        {bot.name}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </PromptInputTools>
               <PromptInputSubmit
                 status={sending ? "submitted" : "ready"}
                 locked={!hasToken}
                 disabled={!hasToken || !draft.trim() || sending}
-                ariaLabel={t("chat.navTab")}
+                ariaLabel={t("chat.send")}
               />
             </PromptInputToolbar>
           </PromptInput>
@@ -504,7 +561,9 @@ function ChatMessageRow({
     formatRelativeTime(message.created_at_ms, t) ||
     formatClock(message.created_at_ms);
 
-  const senderBot = message.bot_id ? botById.get(message.bot_id) ?? null : null;
+  const senderBot = message.bot_id
+    ? (botById.get(message.bot_id) ?? null)
+    : null;
 
   const linkedIds = useMemo(() => {
     const set = new Set<number>(message.linked_work_item_ids ?? []);
@@ -537,33 +596,29 @@ function ChatMessageRow({
           isUser && "items-end",
         )}
       >
+        {!isUser && (
+          <div className="flex items-center gap-2 text-xs">
+            <span className="font-semibold">
+              {message.author_name ||
+                (isSuper
+                  ? t("chat.superagentTitle")
+                  : senderBot?.name || "Bot")}
+            </span>
+            <span className="text-[11px] tabular-nums text-muted-foreground">
+              {relTime}
+            </span>
+          </div>
+        )}
         <MessageContent
           from={isUser ? "user" : "assistant"}
-          className={cn(isUser ? "max-w-[85%]" : "w-full")}
-        >
-          <div className="mb-1 flex items-center justify-between gap-2 text-[10px] text-fg-subtle">
-            <span className="font-semibold text-fg-muted">
-              {isUser
-                ? message.author_name || "You"
-                : isSuper
-                  ? message.author_name || t("chat.superagentTitle")
-                  : message.author_name || senderBot?.name || "Bot"}
-            </span>
-            {relTime && (
-              <span className="font-mono tabular-nums">{relTime}</span>
-            )}
-          </div>
-
-          <MessageContent
-            from={isUser ? "user" : "assistant"}
-            text={message.content}
-            className="border-0 bg-transparent p-0"
-          />
-
-          <MessageActions>
-            <MessageCopyAction text={message.content} />
-          </MessageActions>
-        </MessageContent>
+          text={message.content}
+        />
+        <MessageActions className="-mt-1 h-5">
+          {isUser && (
+            <span className="text-[10px] text-muted-foreground">{relTime}</span>
+          )}
+          <MessageCopyAction text={message.content} />
+        </MessageActions>
 
         {/* Inline SuperAgent Dispatch Plan card (F-02 exact schema) */}
         {message.dispatch && (
@@ -633,92 +688,97 @@ function DispatchPlanCard({
     steps.length > 0 && steps.every((s) => s.status === "dispatched");
 
   return (
-    <Plan defaultOpen={pendingConfirmation || steps.length > 0} className="w-full">
-      <PlanHeader>
-        <div className="min-w-0 flex-1">
-          <PlanTitle>{t("chat.denoisedIntent")}</PlanTitle>
-          <PlanDescription>
+    <div className="w-full">
+      {allDispatched && (
+        <MessageDivider>{t("chat.dispatchedBadge")}</MessageDivider>
+      )}
+      <Collapsible
+        defaultOpen={pendingConfirmation}
+        className="rounded-2xl border border-border bg-card"
+      >
+        <CollapsibleTrigger asChild>
+          <Button
+            variant="ghost"
+            className="group h-auto w-full justify-start gap-2 rounded-2xl px-3 py-2.5 text-foreground"
+          >
+            <FlowArrow size={16} />
+            <span className="min-w-0 flex-1 truncate text-left">
+              {modeLabel} ·{" "}
+              {plan.denoised_summary ||
+                plan.rationale ||
+                t("chat.denoisedIntent")}
+            </span>
+            {pendingConfirmation && (
+              <Badge variant="warn">{t("chat.awaitingConfirm")}</Badge>
+            )}
+            <CaretDown
+              size={14}
+              className="group-data-[state=open]:rotate-180"
+            />
+          </Button>
+        </CollapsibleTrigger>
+        <CollapsibleContent className="flex flex-col gap-2.5 px-3 pb-3 text-xs leading-relaxed text-muted-foreground data-[state=closed]:hidden">
+          <div>
+            {engineLabel} ·{" "}
             {plan.denoised_summary || plan.rationale || modeLabel}
-          </PlanDescription>
-          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-            <Badge variant="neutral" className="text-[10px]">
-              <FlowArrow className="h-3 w-3" />
-              {modeLabel}
-            </Badge>
-            <Badge variant="neutral" className="text-[10px]">
-              {engineLabel}
-            </Badge>
-            {pendingConfirmation ? (
-              <Badge variant="warn" className="text-[10px]">
-                {t("chat.awaitingConfirm")}
-              </Badge>
-            ) : allDispatched ? (
-              <Badge variant="ok" className="text-[10px]">
-                {t("chat.dispatchedBadge")}
-              </Badge>
-            ) : null}
           </div>
-        </div>
-        <PlanTrigger />
-      </PlanHeader>
-
-      <PlanContent className="flex flex-col gap-2.5">
-        {steps.length > 0 && (
-          <ChainOfThought defaultOpen>
-            <ChainOfThoughtHeader>
-              <span>{t("ai.cotHeader", { count: steps.length })}</span>
-            </ChainOfThoughtHeader>
-            <ChainOfThoughtContent>
-              {steps.map((step) => {
-                const bot = botById.get(step.bot_id);
-                const labelName = step.bot_name || bot?.name || step.bot_id;
-                const status =
-                  step.status === "dispatched"
-                    ? "complete"
-                    : step.status === "failed"
-                      ? "pending"
-                      : pendingConfirmation
+          {steps.length > 0 && (
+            <ChainOfThought defaultOpen>
+              <ChainOfThoughtHeader>
+                <span>{t("ai.cotHeader", { count: steps.length })}</span>
+              </ChainOfThoughtHeader>
+              <ChainOfThoughtContent>
+                {steps.map((step) => {
+                  const bot = botById.get(step.bot_id);
+                  const labelName = step.bot_name || bot?.name || step.bot_id;
+                  const status =
+                    step.status === "dispatched"
+                      ? "complete"
+                      : step.status === "failed"
                         ? "pending"
-                        : "active";
-                const desc = step.error
-                  ? step.error
-                  : step.work_item_id !== null
-                    ? `#${step.work_item_id}${step.attempt_id !== null ? ` / #${step.attempt_id}` : ""}`
-                    : step.target_attempt_id !== null
-                      ? `#${step.target_attempt_id}`
-                      : step.driver;
-                return (
-                  <ChainOfThoughtStep
-                    key={step.step_index}
-                    status={status}
-                    label={`${step.step_index + 1}. ${step.title} (${labelName})`}
-                    description={desc}
-                  />
-                );
-              })}
-            </ChainOfThoughtContent>
-          </ChainOfThought>
-        )}
+                        : pendingConfirmation
+                          ? "pending"
+                          : "active";
+                  const desc = step.error
+                    ? step.error
+                    : step.work_item_id !== null
+                      ? `#${step.work_item_id}${step.attempt_id !== null ? ` / #${step.attempt_id}` : ""}`
+                      : step.target_attempt_id !== null
+                        ? `#${step.target_attempt_id}`
+                        : step.driver;
+                  return (
+                    <ChainOfThoughtStep
+                      key={step.step_index}
+                      status={status}
+                      label={`${step.step_index + 1}. ${step.title} (${labelName})`}
+                      description={desc}
+                    />
+                  );
+                })}
+              </ChainOfThoughtContent>
+            </ChainOfThought>
+          )}
 
-        {pendingConfirmation && (
-          <div className="flex items-center justify-end">
-            <Button
-              variant="default"
-              size="sm"
-              disabled={!hasToken || confirming}
-              onClick={onConfirm}
-            >
-              {confirming && (
-                <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
-              )}
-              {confirming
-                ? t("chat.confirmingDispatch")
-                : t("chat.confirmDispatch")}
-            </Button>
-          </div>
-        )}
-      </PlanContent>
-    </Plan>
+          {pendingConfirmation && (
+            <div className="flex items-center justify-end">
+              <Button
+                variant="default"
+                size="sm"
+                disabled={!hasToken || confirming}
+                onClick={onConfirm}
+              >
+                {confirming && (
+                  <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+                )}
+                {confirming
+                  ? t("chat.confirmingDispatch")
+                  : t("chat.confirmDispatch")}
+              </Button>
+            </div>
+          )}
+        </CollapsibleContent>
+      </Collapsible>
+    </div>
   );
 }
 
@@ -763,9 +823,7 @@ function LinkedWorkItemCard({
 
   // F-14: Strict gating for Approve (must be blocking AND have request_id).
   const pendingAttention =
-    activeAid !== undefined
-      ? getAttemptPendingAttention(views, activeAid)
-      : [];
+    activeAid !== undefined ? getAttemptPendingAttention(views, activeAid) : [];
   const approvableAttention =
     pendingAttention.find(
       (item) =>
@@ -784,8 +842,7 @@ function LinkedWorkItemCard({
     attStateNorm === "running" ||
     attStateNorm === "verifying" ||
     attStateNorm === "integrating";
-  const isDone =
-    attStateNorm === "integrated" || attStateNorm === "succeeded";
+  const isDone = attStateNorm === "integrated" || attStateNorm === "succeeded";
   const isFailed = attStateNorm === "failed";
 
   // F-14: Strict gating for Verify & Merge (mergeable state AND verify recipe configured).
@@ -817,7 +874,7 @@ function LinkedWorkItemCard({
     <div className="flex flex-col gap-2 rounded-lg border border-border bg-bg-surface p-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          {bot && <BotAvatar variant={bot.avatar} size={20} />}
+          {bot && <BotAvatar avatar={bot.avatar} size={20} />}
           <span className="font-mono text-[11px] text-fg-subtle">
             #{workItemId}
           </span>
@@ -841,11 +898,7 @@ function LinkedWorkItemCard({
           )}
         </div>
 
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => onOpen(activeAid)}
-        >
+        <Button variant="outline" size="sm" onClick={() => onOpen(activeAid)}>
           <span>{t("chat.openWorkItem")}</span>
           <ArrowRight className="h-3.5 w-3.5" />
         </Button>

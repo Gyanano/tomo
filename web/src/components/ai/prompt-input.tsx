@@ -6,7 +6,13 @@ import {
   type ReactNode,
   type TextareaHTMLAttributes,
 } from "react";
-import { ArrowUp, Lock, SpinnerGap, Stop, WarningCircle } from "@phosphor-icons/react";
+import {
+  ArrowUp,
+  Lock,
+  SpinnerGap,
+  Stop,
+  WarningCircle,
+} from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 
@@ -30,7 +36,7 @@ export function PromptInput({
     <form
       onSubmit={handleSubmit}
       className={cn(
-        "flex flex-col rounded-lg border border-border bg-bg-elevated p-2 transition-colors focus-within:border-accent",
+        "flex flex-col rounded-3xl border border-border bg-card shadow-sm px-4 pt-3 pb-2.5 transition-colors focus-within:border-border-strong",
         className,
       )}
     >
@@ -58,7 +64,7 @@ export function PromptInputTextarea({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     props.onKeyDown?.(e);
-    if (e.defaultPrevented) return;
+    if (e.defaultPrevented || e.nativeEvent.isComposing) return;
     if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       onSubmitShortcut?.();
@@ -72,7 +78,7 @@ export function PromptInputTextarea({
       rows={1}
       onKeyDown={handleKeyDown}
       className={cn(
-        "max-h-[168px] min-h-[36px] w-full resize-none bg-transparent px-1.5 py-1.5 text-[13px] leading-relaxed text-fg placeholder:text-fg-subtle outline-none disabled:cursor-not-allowed disabled:opacity-50 thin-scroll",
+        "max-h-[168px] min-h-[50px] w-full resize-none bg-transparent px-0 py-0.5 text-sm leading-relaxed text-fg placeholder:text-fg-subtle outline-none disabled:cursor-not-allowed disabled:opacity-50 thin-scroll",
         className,
       )}
       {...props}
@@ -88,7 +94,7 @@ export function PromptInputToolbar({
   children: ReactNode;
 }) {
   return (
-    <div className={cn("mt-1 flex items-center justify-between gap-2", className)}>
+    <div className={cn("mt-2 flex items-end justify-between gap-2", className)}>
       {children}
     </div>
   );
@@ -102,7 +108,9 @@ export function PromptInputTools({
   children: ReactNode;
 }) {
   return (
-    <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", className)}>
+    <div
+      className={cn("flex min-w-0 flex-wrap items-center gap-1.5", className)}
+    >
       {children}
     </div>
   );
@@ -135,7 +143,7 @@ export function PromptInputSubmit({
         size="icon"
         onClick={onStop}
         aria-label={ariaLabel}
-        className={cn("h-7 w-7 rounded-md", className)}
+        className={cn("h-8 w-8 rounded-full", className)}
       >
         <Stop className="h-3.5 w-3.5" weight="fill" />
       </Button>
@@ -149,7 +157,7 @@ export function PromptInputSubmit({
       size="icon"
       disabled={disabled || isSubmitted}
       aria-label={ariaLabel}
-      className={cn("h-7 w-7 rounded-md", className)}
+      className={cn("h-8 w-8 rounded-full", className)}
     >
       {isSubmitted ? (
         <SpinnerGap className="h-3.5 w-3.5 animate-spin" />

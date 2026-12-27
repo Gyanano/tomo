@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Activity,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
   Command,
-  FolderOpen,
-  GearSix,
   GitBranch,
   GitDiff,
   Plus,
@@ -11,7 +16,6 @@ import {
   SpinnerGap,
 } from "@phosphor-icons/react";
 import type {
-  AppView,
   ChatCategory,
   ChatGroup,
   ChatStateResponse,
@@ -66,7 +70,6 @@ import {
   getAttemptDiff,
   getAttemptDriverState,
   getAttemptWorkspaceId,
-  getPendingAttentionItems,
   getPrimaryAttemptId,
   isTerminalState,
 } from "@/lib/selectors";
@@ -95,14 +98,23 @@ import {
 } from "@/components/ui/sheet";
 import { Toaster, toast } from "@/components/ui/sonner";
 import { Sidebar } from "@/components/Sidebar";
-import { TomoLogo } from "@/components/TomoLogo";
 import { WelcomeView } from "@/components/WelcomeView";
 import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
 import { Composer } from "@/components/Composer";
 import { ThreadView } from "@/components/ThreadView";
 import { InspectorDrawer } from "@/components/InspectorDrawer";
-import { InboxView } from "@/components/InboxView";
+import {
+  IconRail,
+  taskTabs,
+  type WorkspaceView,
+  type RailPreferences,
+} from "@/components/IconRail";
+import { ScheduleView, useSchedule } from "@/components/ScheduleView";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePreferences } from "@/lib/preferences";
+import { plugins } from "@/plugins/registry";
+import { InboxView, useActivity } from "@/components/InboxView";
 import { BoardView } from "@/components/BoardView";
 import { DagView } from "@/components/DagView";
 import { TimelineView } from "@/components/TimelineView";
@@ -174,7 +186,7 @@ export function App() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [redetecting, setRedetecting] = useState(false);
 
-  const [activeView, setActiveView] = useState<AppView>("chat");
+  const [activeView, setActiveView] = useState<WorkspaceView>("chat");
   const [chatState, setChatState] = useState<ChatStateResponse | null>(null);
   const [activeChannelId, setActiveChannelId] = useState<string>("superagent");
   const [sendingChannels, setSendingChannels] = useState<
@@ -199,10 +211,18 @@ export function App() {
   const [composing, setComposing] = useState(true);
   const [composerDeps, setComposerDeps] = useState<number[]>([]);
 
-  const [sidebarOpen, setSidebarOpen] = useState(() => getIsDesktop());
-  const [inspectorOpen, setInspectorOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1100 : true,
+  const [rail, setRail] = usePreferences<RailPreferences>("tomo.rail", {
+    schedule: true,
+    plugins: true,
+    autoHide: false,
+  });
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => getIsDesktop() && !rail.autoHide,
   );
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const schedule = useSchedule();
+  const activity = useActivity(views, settings);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [rejectTarget, setRejectTarget] = useState<RejectTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -224,7 +244,8 @@ export function App() {
   const resolvedTheme: ResolvedTheme =
     themeMode === "system" ? systemTheme : themeMode;
 
-  const hasBackendConnection = !isTauri || (desktopReady && activeRepoPath !== null);
+  const hasBackendConnection =
+    !isTauri || (desktopReady && activeRepoPath !== null);
 
   const installedClis = useMemo(
     () => settingsClis ?? views?.installed_clis ?? [],
@@ -338,6 +359,7 @@ export function App() {
         setViews(null);
         chatStateRef.current = null;
         setChatState(null);
+        setDrafts({});
         setActiveChannelId("superagent");
         setLoadError(null);
         setSelectedWorkItemId(null);
@@ -662,7 +684,6 @@ export function App() {
   }, [hasBackendConnection, backendEpoch, scheduleRefresh, refreshChatState]);
 
   const threads = useMemo(() => buildThreadSummaries(views), [views]);
-  const pendingItems = useMemo(() => getPendingAttentionItems(views), [views]);
 
   const effectiveAttemptId = useMemo(() => {
     if (selectedWorkItemId === null) return selectedAttemptId;
@@ -796,17 +817,24 @@ export function App() {
   }, [token, t]);
 
   const handleSelectView = useCallback(
-    (v: AppView) => {
+    (v: WorkspaceView) => {
       setActiveView(v);
-      if (v === "board") {
+      if (
+        v === "board" ||
+        v === "plugins" ||
+        v === "schedule" ||
+        v === "inbox"
+      ) {
         setInspectorOpen(false);
       }
       if (v === "threads" && selectedWorkItemId === null) {
         setComposing(true);
       }
-      if (!getIsDesktop()) setSidebarOpen(false);
+      setSidebarOpen(
+        getIsDesktop() && !rail.autoHide && v !== "schedule" && v !== "inbox",
+      );
     },
-    [selectedWorkItemId],
+    [selectedWorkItemId, rail.autoHide],
   );
 
   const handleSelectThread = useCallback(
@@ -945,7 +973,9 @@ export function App() {
           reviewerBotId,
         );
         toast.success(t("toast.reviewStarted", { id: attemptId }), {
-          description: t("toast.reviewerDetail", { driver: res.reviewer_driver }),
+          description: t("toast.reviewerDetail", {
+            driver: res.reviewer_driver,
+          }),
         });
         await refreshViews();
       } catch (err) {
@@ -1093,7 +1123,9 @@ export function App() {
     (
       patchOrUpdater:
         | UpdateChatOrganizationBody
-        | ((latest: ChatStateResponse | null) => UpdateChatOrganizationBody | null),
+        | ((
+            latest: ChatStateResponse | null,
+          ) => UpdateChatOrganizationBody | null),
     ): Promise<boolean> => {
       if (!hasToken) return Promise.resolve(false);
       const repoEpoch = backendEpochRef.current;
@@ -1140,7 +1172,7 @@ export function App() {
 
   const handleSendChatMessage = useCallback(
     async (channelId: string, content: string) => {
-      if (!hasToken) return;
+      if (!hasToken) return false;
       setSendingChannels((prev) => ({ ...prev, [channelId]: true }));
       try {
         await sendChatMessage(token, channelId, {
@@ -1149,10 +1181,12 @@ export function App() {
           auto_dispatch: chatState?.superagent_auto_dispatch ?? false,
         });
         await Promise.all([refreshChatState(), refreshViews()]);
+        return true;
       } catch (err) {
         toast.error(t("chat.sendFailed"), {
           description: err instanceof Error ? err.message : String(err),
         });
+        return false;
       } finally {
         setSendingChannels((prev) => ({ ...prev, [channelId]: false }));
       }
@@ -1178,18 +1212,19 @@ export function App() {
     [hasToken, token, refreshChatState, refreshViews, t],
   );
 
-  const handleSelectChannel = useCallback((channelId: string) => {
-    setActiveChannelId(channelId);
-    setActiveView("chat");
-    if (!getIsDesktop()) setSidebarOpen(false);
-  }, []);
+  const handleSelectChannel = useCallback(
+    (channelId: string) => {
+      setActiveChannelId(channelId);
+      setActiveView("chat");
+      if (!getIsDesktop() || rail.autoHide) setSidebarOpen(false);
+    },
+    [rail.autoHide],
+  );
 
   const handleOpenWorkItemFromChat = useCallback(
     (workItemId: number, attemptId?: number) => {
       setSelectedWorkItemId(workItemId);
-      setSelectedAttemptId(
-        attemptId ?? getPrimaryAttemptId(views, workItemId),
-      );
+      setSelectedAttemptId(attemptId ?? getPrimaryAttemptId(views, workItemId));
       setComposing(false);
       setActiveView("threads");
       if (window.innerWidth >= 1100) {
@@ -1355,8 +1390,26 @@ export function App() {
     [handleUpdateChatOrg],
   );
 
+  const openDraft = (brief: string, forUi = false) => {
+    const channel =
+      forUi &&
+      getAvailableBots(settings).some(
+        (bot) => bot.id === "bot-ui" && bot.enabled,
+      )
+        ? "bot:bot-ui"
+        : "superagent";
+    setDrafts((prev) => ({
+      ...prev,
+      [channel]: [prev[channel], brief].filter(Boolean).join("\n\n"),
+    }));
+    handleSelectChannel(channel);
+    setSidebarOpen(isDesktop && !rail.autoHide);
+  };
+
+  const Plugin = plugins[0].component;
   const sidebarElement = (
     <Sidebar
+      key={activeView === "chat" ? "channels" : "queue"}
       views={views}
       settings={settings}
       chatState={chatState}
@@ -1364,11 +1417,9 @@ export function App() {
       installedClis={installedClis}
       wsStatus={wsStatus}
       hasToken={hasToken}
-      resolvedTheme={resolvedTheme}
       activeView={activeView}
       selectedWorkItemId={selectedWorkItemId}
       composing={composing}
-      pendingCount={pendingItems.length}
       threads={threads}
       isTauri={isTauri}
       activeRepoPath={activeRepoPath}
@@ -1376,7 +1427,6 @@ export function App() {
       onSwitchRepo={(p) => void handleOpenRepository(p, false)}
       onOpenRepoPicker={() => void handlePickRepositoryFolder()}
       onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
-      onSelectView={handleSelectView}
       onSelectChannel={handleSelectChannel}
       onCreateGroup={() => {
         setEditingGroup(null);
@@ -1402,9 +1452,8 @@ export function App() {
       chatOrgBusy={chatOrgBusy}
       onNewThread={() => handleNewThread([])}
       onSelectThread={handleSelectThread}
-      onToggleTheme={handleToggleTheme}
       onOpenPalette={() => setPaletteOpen(true)}
-      onOpenSettings={() => setSettingsOpen(true)}
+      onToggleInspector={() => setInspectorOpen((prev) => !prev)}
       onCollapse={() => setSidebarOpen(false)}
     />
   );
@@ -1420,7 +1469,7 @@ export function App() {
     />
   );
 
-  // F-20: Keep <ChatView /> mounted across channel switches so per-channel drafts survive.
+  // Keep the stream mounted across channel changes. Drafts also survive view changes.
   const activeContentKey =
     !views && !loadError
       ? "loading"
@@ -1433,12 +1482,17 @@ export function App() {
           : activeView;
 
   const mainContentElement = (
-    <main className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg-base">
+    <main
+      onClick={() => {
+        if (rail.autoHide && isDesktop && sidebarOpen) setSidebarOpen(false);
+      }}
+      className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg-base"
+    >
       {/* Subtle macOS drag strip when sidebar is visible on desktop */}
       {isTauri && sidebarOpen && isDesktop && (
         <div
           data-tauri-drag-region
-          className="h-8 w-full shrink-0 bg-bg-surface border-b border-border/50"
+          className="h-9 w-full shrink-0"
           aria-hidden="true"
         />
       )}
@@ -1463,12 +1517,6 @@ export function App() {
                 <SidebarSimple className="h-4 w-4" />
               </Button>
             </Tip>
-            <div className="flex items-center gap-1.5">
-              <TomoLogo size={22} />
-              <span className="text-xs font-semibold text-fg">
-                {t("sidebar.brand")}
-              </span>
-            </div>
             <Button
               variant="ghost"
               size="sm"
@@ -1479,28 +1527,6 @@ export function App() {
             </Button>
           </div>
           <div className="flex items-center gap-1" data-no-drag>
-            {isTauri && (
-              <Tip label={t("desktop.openRepoShortcut")}>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={() => void handlePickRepositoryFolder()}
-                  aria-label={t("desktop.openRepository")}
-                >
-                  <FolderOpen className="h-4 w-4" />
-                </Button>
-              </Tip>
-            )}
-            <Tip label={`${t("sidebar.settings")} (⌘,)`}>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                onClick={() => setSettingsOpen(true)}
-                aria-label={t("sidebar.settings")}
-              >
-                <GearSix className="h-4 w-4" />
-              </Button>
-            </Tip>
             <Tip label={t("sidebar.paletteShortcut")}>
               <Button
                 variant="ghost"
@@ -1525,8 +1551,40 @@ export function App() {
         </div>
       )}
 
+      {taskTabs.some((tab) => tab === activeView) && (
+        <Tabs
+          value={activeView}
+          onValueChange={(value) => handleSelectView(value as WorkspaceView)}
+          className="shrink-0 overflow-x-auto px-4 py-2"
+        >
+          <TabsList
+            aria-label={t("rail.tasks")}
+            className="rounded-xl border-transparent bg-muted p-1"
+          >
+            {taskTabs.map((tab) => (
+              <TabsTrigger
+                key={tab}
+                value={tab}
+                className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
+              >
+                {t(
+                  (
+                    {
+                      threads: "sidebar.navThreads",
+                      board: "sidebar.navBoard",
+                      dag: "sidebar.navDag",
+                      timeline: "sidebar.navTimeline",
+                    } as const
+                  )[tab],
+                )}
+              </TabsTrigger>
+            ))}
+          </TabsList>
+        </Tabs>
+      )}
+
       {/* Error banner if initial/refresh fetch fails */}
-      {loadError && (
+      {loadError && activeView !== "schedule" && (
         <Alert
           variant="danger"
           className="shrink-0 items-center justify-between rounded-none border-x-0 border-t-0 py-2"
@@ -1554,7 +1612,9 @@ export function App() {
           transition={VIEW_TRANSITION}
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
-          {!views && !loadError ? (
+          {activeView === "schedule" ? (
+            <ScheduleView {...schedule} onDraft={openDraft} />
+          ) : !views && !loadError ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-xs text-fg-muted">
               <SpinnerGap className="h-4 w-4 animate-spin text-accent" />
               {t("common.connecting")}
@@ -1562,6 +1622,9 @@ export function App() {
           ) : activeView === "chat" ? (
             <ChatView
               channelId={activeChannelId}
+              drafts={drafts}
+              setDrafts={setDrafts}
+              onSelectChannel={handleSelectChannel}
               chatState={chatState}
               views={views}
               settings={settings}
@@ -1621,7 +1684,7 @@ export function App() {
             )
           ) : activeView === "inbox" ? (
             <InboxView
-              views={views}
+              activity={activity}
               settings={settings}
               hasToken={hasToken}
               busyAction={busyAction}
@@ -1667,7 +1730,9 @@ export function App() {
             <GitBranch className="h-4 w-4 text-accent" />
             {t("desktop.gitInitTitle")}
           </DialogTitle>
-          <DialogDescription>{t("desktop.gitInitDescription")}</DialogDescription>
+          <DialogDescription>
+            {t("desktop.gitInitDescription")}
+          </DialogDescription>
         </DialogHeader>
         {gitInitPath && (
           <div className="px-4 py-3">
@@ -1725,11 +1790,44 @@ export function App() {
           </div>
         ) : (
           <div className="flex h-full w-full overflow-hidden bg-bg-base text-fg">
-            {isDesktop ? (
-              <ResizablePanelGroup
-                key={`${sidebarOpen ? "s" : "ns"}-${inspectorOpen ? "i" : "ni"}`}
-                orientation="horizontal"
-              >
+            <IconRail
+              view={activeView}
+              prefs={rail}
+              onPrefs={(next) => {
+                if (next.autoHide !== rail.autoHide)
+                  setSidebarOpen(isDesktop && !next.autoHide);
+                setRail(next);
+              }}
+              onNavigate={(view) => {
+                if (view === activeView && view !== "schedule")
+                  setSidebarOpen((open) => !open);
+                else handleSelectView(view);
+              }}
+              unread={activity.unreadCount}
+              theme={resolvedTheme}
+              onTheme={handleToggleTheme}
+              onSettings={() => setSettingsOpen(true)}
+              desktop={isTauri}
+              repos={recentRepos}
+              onOpen={() => void handlePickRepositoryFolder()}
+              onSwitch={(path) => void handleOpenRepository(path, false)}
+            />
+            {/* Keep locally imported comparisons in memory until the repository changes. */}
+            <Activity
+              key={backendEpoch}
+              mode={activeView === "plugins" ? "visible" : "hidden"}
+            >
+              <Plugin
+                isDesktop={isDesktop}
+                isTauri={isTauri}
+                panelOpen={sidebarOpen}
+                setPanelOpen={setSidebarOpen}
+                autoHide={rail.autoHide}
+                onDispatch={(brief) => openDraft(brief, true)}
+              />
+            </Activity>
+            {activeView === "plugins" ? null : isDesktop ? (
+              <ResizablePanelGroup className="flex-1" orientation="horizontal">
                 {sidebarOpen && (
                   <>
                     <ResizablePanel
@@ -1816,6 +1914,7 @@ export function App() {
             />
 
             <SettingsDialog
+              token={token}
               open={settingsOpen}
               onOpenChange={setSettingsOpen}
               hasToken={hasToken}
@@ -1831,9 +1930,7 @@ export function App() {
               superagentAutoDispatch={
                 chatState?.superagent_auto_dispatch ?? false
               }
-              superagentRouterMode={
-                chatState?.superagent_router_mode ?? "auto"
-              }
+              superagentRouterMode={chatState?.superagent_router_mode ?? "auto"}
               onSuperagentAutoDispatchChange={(next) =>
                 void handleUpdateChatOrg({ superagent_auto_dispatch: next })
               }

@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { uploadCustomAvatar } from "@/lib/api";
+import { toast } from "@/components/ui/sonner";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowsClockwise,
@@ -12,6 +14,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash,
+  Upload,
   Users,
   WarningCircle,
 } from "@phosphor-icons/react";
@@ -120,6 +123,7 @@ function cloneSettings(s: UserSettings): UserSettings {
 interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  token: string | null;
   hasToken: boolean;
   settings: UserSettings | null;
   settingsPath: string;
@@ -143,6 +147,7 @@ interface SettingsDialogProps {
 export function SettingsDialog({
   open,
   onOpenChange,
+  token,
   hasToken,
   settings,
   settingsPath,
@@ -163,6 +168,9 @@ export function SettingsDialog({
   onRedetect,
 }: SettingsDialogProps) {
   const { t } = useI18n();
+  const [uploading, setUploading] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const uploadEpoch = useRef(0);
   const [tab, setTab] = useState<SettingsTab>("general");
   const [draft, setDraft] = useState<UserSettings>(() =>
     settings
@@ -181,6 +189,8 @@ export function SettingsDialog({
 
   // Sync draft when modal opens or server settings arrive cleanly.
   useEffect(() => {
+    uploadEpoch.current++;
+    setUploading(false);
     if (!open) return;
     const base = settings
       ? cloneSettings(settings)
@@ -279,7 +289,7 @@ export function SettingsDialog({
   };
 
   const handleSave = async () => {
-    if (!hasToken || saving) return;
+    if (!hasToken || saving || uploading) return;
     await onSave(normalizedDraft);
     setEditingWorkflowId(null);
     setEditingBotId(null);
@@ -367,6 +377,27 @@ export function SettingsDialog({
     }));
   };
 
+  const uploadAvatar = async (id: string, file: File) => {
+    if (!token || uploading) return;
+    const epoch = uploadEpoch.current;
+    const notice = toast.loading(t("bot.uploading"));
+    setUploading(true);
+    try {
+      const res = await uploadCustomAvatar(token, file);
+      if (epoch !== uploadEpoch.current) return;
+      if (!res.ok || !/^custom:[a-f0-9]{16,32}\.(png|jpg|webp)$/.test(res.avatar_id)) {
+        throw new Error(t("bot.uploadError"));
+      }
+      updateBot(id, { avatar: res.avatar_id as BotAvatarId });
+      toast.success(t("bot.uploaded"));
+    } catch (error) {
+      toast.error(t("bot.uploadError"), { description: String(error) });
+    } finally {
+      toast.dismiss(notice);
+      if (epoch === uploadEpoch.current) setUploading(false);
+    }
+  };
+
   const deleteBot = (id: string) => {
     setDraft((prev) => ({
       ...prev,
@@ -431,12 +462,12 @@ export function SettingsDialog({
               const Icon = item.icon;
               const active = tab === item.id;
               return (
-                <button
+                <Button variant="ghost"
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
                   className={cn(
-                    "press-scale relative flex h-8 shrink-0 items-center gap-2 rounded-md border px-2.5 text-left text-xs font-medium whitespace-nowrap min-[720px]:w-full",
+                    "h-auto justify-start whitespace-normal p-0 press-scale relative flex h-8 shrink-0 items-center gap-2 rounded-md border px-2.5 text-left text-xs font-medium whitespace-nowrap min-[720px]:w-full",
                     active
                       ? "border-transparent text-fg"
                       : "border-transparent text-fg-muted hover:bg-bg-hover/70 hover:text-fg",
@@ -451,7 +482,7 @@ export function SettingsDialog({
                   )}
                   <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
                   <span className="relative z-10 truncate">{item.label}</span>
-                </button>
+                </Button>
               );
             })}
           </nav>
@@ -510,12 +541,12 @@ export function SettingsDialog({
                     ).map(([mode, label]) => {
                       const active = draft.theme === mode;
                       return (
-                        <button
+                        <Button variant="ghost"
                           key={mode}
                           type="button"
                           onClick={() => handleThemeChange(mode)}
                           className={cn(
-                            "press-scale relative rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap",
+                            "h-auto justify-start whitespace-normal p-0 press-scale relative rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap",
                             active
                               ? "text-fg"
                               : "text-fg-muted hover:text-fg",
@@ -529,7 +560,7 @@ export function SettingsDialog({
                             />
                           )}
                           <span className="relative z-10">{label}</span>
-                        </button>
+                        </Button>
                       );
                     })}
                   </div>
@@ -626,13 +657,13 @@ export function SettingsDialog({
                       {(["auto", "rule_only"] as const).map((mode) => {
                         const active = superagentRouterMode === mode;
                         return (
-                          <button
+                          <Button variant="ghost"
                             key={mode}
                             type="button"
                             disabled={!canEditServerFields}
                             onClick={() => onSuperagentRouterModeChange?.(mode)}
                             className={cn(
-                              "press-scale rounded px-2.5 py-1 font-medium whitespace-nowrap disabled:opacity-45",
+                              "h-auto justify-start whitespace-normal p-0 press-scale rounded px-2.5 py-1 font-medium whitespace-nowrap disabled:opacity-45",
                               active
                                 ? "border border-border-strong bg-bg-elevated text-fg"
                                 : "border border-transparent text-fg-muted hover:text-fg",
@@ -641,7 +672,7 @@ export function SettingsDialog({
                             {mode === "auto"
                               ? t("chat.routerHybrid")
                               : t("chat.routerRule")}
-                          </button>
+                          </Button>
                         );
                       })}
                     </div>
@@ -1448,7 +1479,7 @@ export function SettingsDialog({
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                              <BotAvatar variant={bot.avatar} size={32} />
+                              <BotAvatar avatar={bot.avatar} size={32} />
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <span className="truncate text-xs font-semibold text-fg">
@@ -1554,8 +1585,10 @@ export function SettingsDialog({
                                       {BOT_AVATAR_OPTIONS.map((opt) => {
                                         const selected = bot.avatar === opt.id;
                                         return (
-                                          <button
+                                          <Button variant="ghost"
                                             key={opt.id}
+                                            aria-pressed={selected}
+                                            disabled={uploading}
                                             type="button"
                                             title={t(opt.labelKey)}
                                             onClick={() =>
@@ -1564,20 +1597,32 @@ export function SettingsDialog({
                                               })
                                             }
                                             className={cn(
-                                              "press-scale inline-flex items-center gap-1.5 rounded-full border p-1 pr-2.5 text-[11px]",
+                                              "h-auto justify-start whitespace-normal p-0 press-scale inline-flex items-center gap-1.5 rounded-full border p-1 pr-2.5 text-[11px]",
                                               selected
                                                 ? "border-accent bg-accent-soft text-fg"
                                                 : "border-border bg-bg-surface text-fg-muted hover:border-border-strong",
                                             )}
                                           >
                                             <BotAvatar
-                                              variant={opt.id}
-                                              size={22}
+                                              avatar={opt.id}
+                                              size={26}
                                             />
                                             <span>{t(opt.labelKey)}</span>
-                                          </button>
+                                          </Button>
                                         );
                                       })}
+                                      {/* shadcn-file-input */}
+                                      <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden"
+                                        ref={fileRef} onChange={(e) => {
+                                          const file = e.target.files?.[0];
+                                          e.target.value = "";
+                                          if (file) void uploadAvatar(bot.id, file);
+                                        }} />
+                                      <Button type="button" variant="outline" className="rounded-full" disabled={!hasToken || uploading || saving}
+                                        onClick={() => fileRef.current?.click()}>
+                                        <Upload size={14} />
+                                        {t(uploading ? "bot.uploading" : "bot.upload")}
+                                      </Button>
                                     </div>
                                   </div>
 
@@ -1705,7 +1750,7 @@ export function SettingsDialog({
             <Button
               variant="ghost"
               size="sm"
-              disabled={!isDirty || saving}
+              disabled={!isDirty || saving || uploading}
               onClick={handleReset}
             >
               {t("settings.reset")}
@@ -1713,7 +1758,7 @@ export function SettingsDialog({
             <Button
               variant="default"
               size="sm"
-              disabled={!hasToken || !isDirty || saving}
+              disabled={!hasToken || !isDirty || saving || uploading}
               onClick={() => void handleSave()}
             >
               {saving ? t("settings.saving") : t("settings.save")}

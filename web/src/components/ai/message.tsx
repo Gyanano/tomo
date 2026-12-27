@@ -1,3 +1,5 @@
+import { Separator } from "@/components/ui/separator";
+import { Badge } from "@/components/ui/badge";
 import { Fragment, useState, type ReactNode } from "react";
 import { CaretLeft, CaretRight, Check, Copy } from "@phosphor-icons/react";
 import { useI18n } from "@/lib/i18n";
@@ -5,6 +7,18 @@ import { cn, copyText } from "@/lib/utils";
 import { BotAvatar } from "@/components/BotAvatar";
 import { Button } from "@/components/ui/button";
 import { CodeBlock } from "./code-block";
+
+export function MessageDivider({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex w-full items-center gap-3 py-1">
+      <Separator className="flex-1" />
+      <Badge className="max-w-[88%] flex-wrap justify-center gap-2 whitespace-normal rounded-full border-transparent bg-transparent text-center text-xs font-normal text-muted-foreground">
+        {children}
+      </Badge>
+      <Separator className="flex-1" />
+    </div>
+  );
+}
 
 export function Message({
   from = "assistant",
@@ -42,7 +56,7 @@ export function MessageAvatar({
 }) {
   return (
     <div className={cn("mt-0.5 shrink-0", className)}>
-      <BotAvatar variant={variant} size={size} title={label} />
+      <BotAvatar avatar={variant} size={size} label={label} />
     </div>
   );
 }
@@ -61,10 +75,10 @@ export function MessageContent({
   return (
     <div
       className={cn(
-        "min-w-0 max-w-full flex-1 rounded-lg border px-3.5 py-2.5 text-[13px] leading-relaxed text-fg",
+        "min-w-0 max-w-full text-sm leading-relaxed text-foreground [overflow-wrap:anywhere]",
         from === "user"
-          ? "border-border-strong bg-bg-elevated"
-          : "border-border bg-bg-surface",
+          ? "max-w-[85%] rounded-3xl bg-secondary px-4 py-2.5"
+          : "flex-1",
         className,
       )}
     >

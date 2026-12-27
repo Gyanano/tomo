@@ -108,7 +108,8 @@ async fn arbiter_channel_enforces_host_origin_token_and_csp() {
         .to_str()
         .unwrap();
     assert!(csp.contains("default-src 'none'"));
-    assert!(csp.contains("img-src 'none'"));
+    assert!(csp.contains("img-src 'self' data:"));
+    assert!(!csp.contains("img-src *") && !csp.contains("http:"));
     assert!(csp.contains("font-src 'none'"));
 
     let body = serde_json::to_string(&KernelCommand::ApproveOneShot {
@@ -704,7 +705,8 @@ async fn static_dist_assets_and_csp_headers() {
     assert!(csp.contains(&format!(
         "connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}"
     )));
-    assert!(csp.contains("img-src 'none'"));
+    assert!(csp.contains("img-src 'self' data:"));
+    assert!(!csp.contains("img-src *") && !csp.contains("http:"));
     assert!(csp.contains("font-src 'none'"));
     assert!(csp.contains("frame-ancestors 'none'"));
     assert_eq!(
@@ -2764,7 +2766,7 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
     assert_eq!(meta["bot_id"], "bot-mock");
     assert_eq!(meta["bot_name"], "演练");
     assert_eq!(meta["bot_role"], "离线助手");
-    assert_eq!(meta["bot_avatar"], "owl-emerald");
+    assert_eq!(meta["bot_avatar"], "avatar-mock");
     let updated_before_review = meta["updated_at_ms"].as_u64().unwrap();
     assert!(updated_before_review >= meta["started_at_ms"].as_u64().unwrap());
     assert!(updated_before_review > 0);
@@ -3009,6 +3011,156 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
             "endpoint {uri} MUST reject with 503 during shutdown"
         );
     }
+}
+
+#[tokio::test]
+async fn custom_avatar_upload_enforces_auth_magic_bytes_size_and_roundtrips() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let state_dir = tmp.path().join("state");
+    let kernel = Kernel::new(
+        RepoId(99),
+        repo,
+        &state_dir,
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    let port = 49199u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let app = build_router(state);
+
+    // 1. Unauthenticated upload rejected
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/avatars")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .body(Body::from(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. SVG payload rejected (strict binary PNG/JPEG/WebP only)
+    let svg_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/avatars")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::from("<svg><script>alert(1)</script></svg>"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svg_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Oversized payload rejected (> 512 KiB)
+    let mut big = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    big.resize(512 * 1024 + 16, 0);
+    let big_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/avatars")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::from(big))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(big_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 4. Built-in avatar served cleanly with nosniff
+    let builtin_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/avatars/avatar-arch.png")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(builtin_resp.status(), StatusCode::OK);
+    assert_eq!(
+        builtin_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        builtin_resp
+            .headers()
+            .get(header::X_CONTENT_TYPE_OPTIONS)
+            .unwrap(),
+        "nosniff"
+    );
+
+    // 5. Path traversal on custom avatar endpoint rejected
+    let trav = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/avatars/..settings.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trav.status(), StatusCode::BAD_REQUEST);
+
+    // 6. Valid PNG upload + roundtrip GET
+    let png_bytes = vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+    ];
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/avatars")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::from(png_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(ok_resp.into_body(), 16 * 1024).await.unwrap()).unwrap();
+    let url = ok_json["url"].as_str().unwrap().to_string();
+    let avatar_id = ok_json["avatar_id"].as_str().unwrap().to_string();
+    assert!(ade_kernel::settings::is_valid_bot_avatar(&avatar_id));
+    let get_resp = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let got = to_bytes(get_resp.into_body(), 16 * 1024).await.unwrap();
+    assert_eq!(&got[..], &png_bytes[..]);
 }
 
 #[tokio::test]

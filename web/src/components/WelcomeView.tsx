@@ -90,11 +90,11 @@ export function WelcomeView({
                       transition={VIEW_TRANSITION}
                       className="group flex items-center gap-2 px-3 py-2 transition-colors hover:bg-bg-hover"
                     >
-                      <button
+                      <Button variant="ghost"
                         type="button"
                         disabled={busy}
                         onClick={() => onOpenRepo(repoPath)}
-                        className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:opacity-50"
+                        className="h-auto justify-start whitespace-normal p-0 flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:opacity-50"
                       >
                         {isOpeningThis ? (
                           <SpinnerGap className="h-4 w-4 shrink-0 animate-spin text-accent" />
@@ -109,7 +109,7 @@ export function WelcomeView({
                             {repoPath}
                           </div>
                         </div>
-                      </button>
+                      </Button>
                       <Button
                         variant="ghost"
                         size="icon-sm"

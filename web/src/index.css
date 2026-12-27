@@ -29,6 +29,29 @@
   --status-danger-hsl: 0 84.2% 60.2%;
   --status-info-hsl: 213 94% 68%;
 
+  /* Official shadcn/ui semantic tokens (automatically flip with .light) */
+  --radius: 0.625rem;
+  --background: var(--bg-base-hsl);
+  --foreground: var(--fg-hsl);
+  --card: 0 0% 9%;
+  --card-foreground: var(--fg-hsl);
+  --popover: var(--bg-surface-hsl);
+  --popover-foreground: var(--fg-hsl);
+  --primary: var(--accent-hsl);
+  --primary-foreground: var(--accent-fg-hsl);
+  --secondary: 0 0% 14.9%;
+  --secondary-foreground: var(--fg-hsl);
+  --muted: var(--bg-elevated-hsl);
+  --muted-foreground: var(--fg-muted-hsl);
+  --destructive: var(--status-danger-hsl);
+  --destructive-foreground: 0 0% 98%;
+  --input: var(--border-strong-hsl);
+  --sidebar-background: var(--bg-surface-hsl);
+  --sidebar-foreground: var(--fg-muted-hsl);
+  --sidebar-accent: var(--bg-hover-hsl);
+  --sidebar-accent-foreground: var(--fg-hsl);
+  --sidebar-border: var(--border-hsl);
+
   /* Concrete aliases for raw CSS rules */
   --bg-base: hsl(var(--bg-base-hsl));
   --bg-surface: hsl(var(--bg-surface-hsl));
@@ -65,6 +88,8 @@
 
 .light {
   color-scheme: light;
+  --secondary: 0 0% 96.1%;
+  --card: 0 0% 96.1%;
 
   /* Official shadcn/ui Neutral light HSL triplets */
   --bg-base-hsl: 0 0% 100%;

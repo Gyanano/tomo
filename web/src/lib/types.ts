@@ -9,11 +9,18 @@ export interface AttemptEvent {
 }
 
 export type BotAvatarId =
+  | "avatar-arch"
+  | "avatar-codex"
+  | "avatar-ui"
+  | "avatar-ops"
+  | "avatar-sec"
+  | "avatar-mock"
   | "octopus-coral"
   | "jelly-violet"
   | "otter-sky"
   | "fox-amber"
-  | "owl-emerald";
+  | "owl-emerald"
+  | `custom:${string}`;
 
 export interface BotProfile {
   id: string;

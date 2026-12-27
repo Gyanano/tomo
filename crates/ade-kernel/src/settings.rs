@@ -25,12 +25,45 @@ pub const ALLOWED_REVIEW_DRIVERS: &[&str] = &["auto", "claude", "codex", "mock"]
 pub const ALLOWED_SANDBOX_TIERS: &[&str] = &["native", "local"];
 pub const ALLOWED_WORKFLOW_MODES: &[&str] = &["single", "compare", "fullstack_dag"];
 pub const ALLOWED_BOT_AVATARS: &[&str] = &[
+    // Nano Banana built-in Opus 2B-style avatars
+    "avatar-arch",
+    "avatar-codex",
+    "avatar-ui",
+    "avatar-ops",
+    "avatar-sec",
+    "avatar-mock",
+    // Legacy built-in keys kept for backward compatibility
     "octopus-coral",
     "jelly-violet",
     "otter-sky",
     "fox-amber",
     "owl-emerald",
 ];
+
+/// Validates a custom uploaded avatar filename (`<16..=32 lowercase hex>.(png|jpg|webp)`).
+pub fn is_valid_custom_avatar_file(file: &str) -> bool {
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "png" | "jpg" | "webp") {
+        return false;
+    }
+    (16..=32).contains(&stem.len())
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validates either a built-in avatar key or a `custom:<file>` uploaded avatar identifier.
+pub fn is_valid_bot_avatar(avatar: &str) -> bool {
+    if ALLOWED_BOT_AVATARS.contains(&avatar) {
+        return true;
+    }
+    if let Some(file) = avatar.strip_prefix("custom:") {
+        return is_valid_custom_avatar_file(file);
+    }
+    false
+}
 pub const ALLOWED_BOT_DRIVERS: &[&str] = &["claude", "codex", "mock"];
 pub const MAX_WORKFLOWS: usize = 20;
 pub const MAX_BOTS: usize = 20;
@@ -363,7 +396,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             id: "bot-arch".to_string(),
             name: "阿克".to_string(),
             role: "架构工程师".to_string(),
-            avatar: "otter-sky".to_string(),
+            avatar: "avatar-arch".to_string(),
             driver: "claude".to_string(),
             sandbox_tier: "native".to_string(),
             persona_prompt: "Focus on clean architecture, invariants, edge cases, and minimal modular changes.".to_string(),
@@ -374,7 +407,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             id: "bot-codex".to_string(),
             name: "柯德".to_string(),
             role: "后端与严审官".to_string(),
-            avatar: "octopus-coral".to_string(),
+            avatar: "avatar-codex".to_string(),
             driver: "codex".to_string(),
             sandbox_tier: "native".to_string(),
             persona_prompt: "Prioritize backend correctness, concurrency safety, strict validation, and rigorous code review.".to_string(),
@@ -385,7 +418,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             id: "bot-ui".to_string(),
             name: "小艺".to_string(),
             role: "界面工程师".to_string(),
-            avatar: "jelly-violet".to_string(),
+            avatar: "avatar-ui".to_string(),
             driver: "claude".to_string(),
             sandbox_tier: "native".to_string(),
             persona_prompt: "Craft minimalist, high-contrast, accessible UI with symmetric spacing and fluid physical motion.".to_string(),
@@ -396,7 +429,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             id: "bot-mock".to_string(),
             name: "演练".to_string(),
             role: "离线助手".to_string(),
-            avatar: "owl-emerald".to_string(),
+            avatar: "avatar-mock".to_string(),
             driver: "mock".to_string(),
             sandbox_tier: "native".to_string(),
             persona_prompt: "Offline mock teammate for rapid workflow rehearsals and sandbox verification.".to_string(),
@@ -1062,9 +1095,9 @@ pub fn validate_settings(
                 "bot '{id}' role must be <= 120 characters without control characters"
             ));
         }
-        if !ALLOWED_BOT_AVATARS.contains(&bot.avatar.as_str()) {
+        if !is_valid_bot_avatar(&bot.avatar) {
             return Err(format!(
-                "bot '{id}' has invalid avatar '{}' (expected one of: {})",
+                "bot '{id}' has invalid avatar '{}' (expected one of: {}, or custom:<hex>.<png|jpg|webp>)",
                 bot.avatar,
                 ALLOWED_BOT_AVATARS.join(", ")
             ));
@@ -2085,7 +2118,7 @@ mod tests {
                     id: format!("bot-{i}"),
                     name: format!("Bot {i}"),
                     role: "Dev".to_string(),
-                    avatar: "otter-sky".to_string(),
+                    avatar: "avatar-arch".to_string(),
                     driver: "mock".to_string(),
                     sandbox_tier: "native".to_string(),
                     persona_prompt: String::new(),

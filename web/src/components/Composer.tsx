@@ -1,9 +1,12 @@
+import { ConversationEmptyState } from "./ai/conversation";
+import { TomoLogo } from "./TomoLogo";
+import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
-  ArrowRight,
+  ArrowUp,
+  Plus,
   CaretDown,
-  CaretRight,
   FlowArrow,
   GitBranch,
   Lock,
@@ -22,13 +25,7 @@ import { useI18n } from "@/lib/i18n";
 import { getEnabledBots } from "@/lib/bots";
 import { getAllWorkItemsList } from "@/lib/selectors";
 import { COLLAPSE_TRANSITION } from "@/lib/motion";
-import {
-  cn,
-  deriveTitle,
-  formatArgs,
-  parseArgs,
-  shortRef,
-} from "@/lib/utils";
+import { cn, deriveTitle, formatArgs, parseArgs, shortRef } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -41,10 +38,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import {
-  Collapsible,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
+import { Collapsible, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Tip } from "@/components/ui/tooltip";
 import {
   Plan,
@@ -98,9 +92,7 @@ export function Composer({
   const [sandbox, setSandbox] = useState<SandboxChoice>(
     settings?.default_sandbox_tier ?? "native",
   );
-  const [advancedOpen, setAdvancedOpen] = useState(
-    initialDependsOn.length > 0,
-  );
+  const [advancedOpen, setAdvancedOpen] = useState(initialDependsOn.length > 0);
   const [verifyProgram, setVerifyProgram] = useState(
     settings?.default_verify_program ?? "",
   );
@@ -114,18 +106,11 @@ export function Composer({
   const [stage2BotId, setStage2BotId] = useState<string | null>(null);
   const appliedSettingsRef = useRef<string | null>(null);
 
-  const enabledBots = useMemo(
-    () => getEnabledBots(settings),
-    [settings],
-  );
+  const enabledBots = useMemo(() => getEnabledBots(settings), [settings]);
 
-  const pickBotForDriver = (
-    targetDriver: string,
-    excludeId?: string,
-  ) =>
-    enabledBots.find(
-      (b) => b.driver === targetDriver && b.id !== excludeId,
-    ) ?? null;
+  const pickBotForDriver = (targetDriver: string, excludeId?: string) =>
+    enabledBots.find((b) => b.driver === targetDriver && b.id !== excludeId) ??
+    null;
 
   const isCompareDriver = driver === "compare";
   const primaryBot = useMemo(() => {
@@ -142,7 +127,7 @@ export function Composer({
   const secondBot = useMemo(() => {
     const explicitId = compareBotId ?? stage2BotId;
     const explicit = explicitId
-      ? enabledBots.find((b) => b.id === explicitId) ?? null
+      ? (enabledBots.find((b) => b.id === explicitId) ?? null)
       : null;
     if (explicit && explicit.id !== primaryBot?.id) {
       return explicit;
@@ -260,7 +245,8 @@ export function Composer({
     if (preset.mode === "fullstack_dag" && !stage2Title.trim()) {
       const nextStage2 =
         preset.builtin &&
-        preset.second_stage_title.trim().toLowerCase() === "frontend integration"
+        preset.second_stage_title.trim().toLowerCase() ===
+          "frontend integration"
           ? t("composer.stage2DefaultTitle")
           : preset.second_stage_title || "";
       setStage2Title(nextStage2);
@@ -353,9 +339,7 @@ export function Composer({
       const stage2Body: CreateTaskBody = {
         title: s2Title,
         prompt: s2Prompt,
-        driver: stage1Compare
-          ? undefined
-          : secondBot?.driver ?? stageDriver,
+        driver: stage1Compare ? undefined : (secondBot?.driver ?? stageDriver),
         drivers: stage1Compare?.drivers,
         bot_ids: stage1Compare
           ? stage1Compare.bot_ids
@@ -437,447 +421,500 @@ export function Composer({
 
   return (
     <div className="flex h-full w-full min-w-0 flex-col overflow-y-auto p-4 sm:p-6 thin-scroll">
-      <div className="my-auto mx-auto flex w-full max-w-2xl min-w-0 flex-col gap-5">
-        <div className="flex flex-col gap-1.5">
-          <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-fg-muted">
-            <GitBranch className="h-3.5 w-3.5 shrink-0" />
-            <span className="font-mono">{targetRef}</span>
-            <span className="text-fg-subtle">/</span>
-            <span>{t("composer.eyebrow")}</span>
-          </div>
-          <h1 className="text-xl font-semibold tracking-tight text-fg">
-            {t("composer.title")}
-          </h1>
-          <p className="text-xs text-fg-muted leading-relaxed">
-            {t("composer.subtitle")}
-          </p>
+      <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-4">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <GitBranch size={14} />
+          <span className="font-mono">{targetRef}</span> ·{" "}
+          {t("composer.eyebrow")}
         </div>
-
-        {/* Bot teammate assignment row */}
-        {enabledBots.length > 0 && (
-          <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5">
-            <span className="mr-0.5 shrink-0 whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-              {isDagMode
-                ? t("bot.dagHandoff")
-                : effectiveCompare
-                  ? t("bot.compareBots")
-                  : t("bot.pickBot")}
-            </span>
-            {enabledBots.map((bot) => {
-              const isPrimary = primaryBot?.id === bot.id;
-              const isSecond =
-                (effectiveCompare || isDagMode) &&
-                secondBot?.id === bot.id &&
-                bot.id !== primaryBot?.id;
-              return (
-                <button
-                  key={bot.id}
-                  type="button"
-                  onClick={() => {
-                    if (isDagMode) {
-                      if (!isPrimary) {
-                        setStage2BotId(bot.id);
-                      }
-                      return;
-                    }
-                    if (effectiveCompare && !isPrimary) {
-                      setCompareBotId(bot.id);
-                      return;
-                    }
-                    setSelectedBotId(bot.id);
-                    if (driver !== "compare") {
-                      setDriver(bot.driver);
-                    }
-                    setSandbox(bot.sandbox_tier);
-                  }}
-                  className={cn(
-                    "press-scale inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border pl-1 pr-2.5 text-[11px] font-medium whitespace-nowrap",
-                    isPrimary
-                      ? "border-accent/55 bg-accent-soft text-fg"
-                      : isSecond
-                        ? "border-border-strong bg-bg-elevated text-fg"
-                        : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
-                  )}
-                >
-                  <BotAvatar variant={bot.avatar} size={18} />
-                  <span>{bot.name}</span>
-                  <span className="text-[10px] text-fg-subtle">{bot.role}</span>
-                </button>
-              );
-            })}
-            {(effectiveCompare || isDagMode) && primaryBot && secondBot && (
-              <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-border bg-bg-base px-2 py-0.5 text-[10px] text-fg-muted">
-                <span>{primaryBot.name}</span>
-                <span>{isDagMode ? "→" : "+"}</span>
-                <span>{secondBot.name}</span>
-              </span>
-            )}
-          </div>
-        )}
-
-        {/* Optional workflow preset bar (hidden completely if all disabled) */}
-        {enabledWorkflows.length > 0 && (
-          <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5">
-            <span className="mr-0.5 shrink-0 whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-              {t("composer.presetsLabel")}
-            </span>
-            <button
-              type="button"
-              onClick={() => applyPreset(null)}
-              className={cn(
-                "inline-flex h-7 shrink-0 items-center rounded-full border px-2.5 text-[11px] font-medium whitespace-nowrap transition-colors",
-                activePreset === null
-                  ? "border-border-strong bg-bg-elevated text-fg"
-                  : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
-              )}
-            >
-              {t("common.none")}
-            </button>
-            {enabledWorkflows.map((wf) => {
-              const selected = activePreset?.id === wf.id;
-              return (
-                <button
-                  key={wf.id}
-                  type="button"
-                  onClick={() => applyPreset(wf)}
-                  title={wf.description || wf.name}
-                  className={cn(
-                    "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium whitespace-nowrap transition-colors",
-                    selected
-                      ? "border-accent/55 bg-accent-soft text-accent"
-                      : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
-                  )}
-                >
-                  {wf.mode === "fullstack_dag" && (
-                    <FlowArrow className="h-3 w-3 shrink-0" />
-                  )}
-                  <span>{wf.name}</span>
-                  {wf.auto_review && (
-                    <span className="rounded bg-bg-base/70 px-1 py-px text-[9px] uppercase tracking-wide text-fg-muted">
-                      {t("composer.autoReviewBadge")}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        <div className="overflow-hidden rounded-xl border border-border-strong bg-bg-surface shadow-panel">
+        <ConversationEmptyState
+          className="flex-1"
+          icon={
+            <TomoLogo
+              size={40}
+              className="rounded-xl ring-0 dark:bg-secondary"
+            />
+          }
+          title={t("composer.title")}
+          description={t("composer.subtitle")}
+        />
+        <div className="rounded-3xl border border-border bg-card px-4 pt-3 pb-2.5 shadow-sm focus-within:border-border-strong">
           <AnimatePresence mode="wait" initial={false}>
-          {isDagMode ? (
-            <motion.div
-              key="dag-mode"
-              initial={{ opacity: 0, height: 0 }}
-              animate={{ opacity: 1, height: "auto" }}
-              exit={{ opacity: 0, height: 0 }}
-              transition={COLLAPSE_TRANSITION}
-              className="flex flex-col divide-y divide-border overflow-hidden"
-            >
-              {/* Stage 1: Backend */}
-              <div className="flex flex-col gap-2 px-4 py-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-fg">
-                    {t("composer.stage1Label")}
-                  </span>
-                  {activePreset?.auto_review && (
-                    <Badge variant="accent">
-                      {t("composer.autoReviewBadge")}
-                    </Badge>
-                  )}
-                </div>
-                <Input
-                  value={title}
-                  onChange={(e) => setTitle(e.target.value)}
-                  placeholder={t("composer.stage1TitlePlaceholder")}
-                  className="border-border bg-bg-base/50 text-xs font-medium"
-                  aria-label={t("composer.stage1Label")}
-                />
-                <Textarea
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  placeholder={t("composer.stage1PromptPlaceholder")}
-                  className="min-h-[84px] border-border bg-bg-base/50 text-[13px] leading-relaxed"
-                  aria-label={t("composer.stage1PromptPlaceholder")}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                      e.preventDefault();
-                      void handleSubmit();
-                    }
-                  }}
-                />
-              </div>
-
-              {/* Stage 2: Frontend */}
-              <div className="flex flex-col gap-2 px-4 py-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold text-fg">
-                    {t("composer.stage2Label")}
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-[10px] text-fg-subtle">
-                    <FlowArrow className="h-3 w-3" />
-                    {t("composer.stage2Hint")}
-                  </span>
-                </div>
-                <Input
-                  value={stage2Title}
-                  onChange={(e) => setStage2Title(e.target.value)}
-                  placeholder={t("composer.stage2TitlePlaceholder")}
-                  className="border-border bg-bg-base/50 text-xs font-medium"
-                  aria-label={t("composer.stage2Label")}
-                />
-                <Textarea
-                  value={stage2Prompt}
-                  onChange={(e) => setStage2Prompt(e.target.value)}
-                  placeholder={t("composer.stage2PromptPlaceholder")}
-                  className="min-h-[84px] border-border bg-bg-base/50 text-[13px] leading-relaxed"
-                  aria-label={t("composer.stage2PromptPlaceholder")}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                      e.preventDefault();
-                      void handleSubmit();
-                    }
-                  }}
-                />
-              </div>
-            </motion.div>
-          ) : (
-            <motion.div
-              key="single-mode"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={COLLAPSE_TRANSITION}
-            >
-              <div className="border-b border-border px-4 py-2.5">
-                <div className="flex items-center gap-2">
+            {isDagMode ? (
+              <motion.div
+                key="dag-mode"
+                initial={{ opacity: 0, height: 0 }}
+                animate={{ opacity: 1, height: "auto" }}
+                exit={{ opacity: 0, height: 0 }}
+                transition={COLLAPSE_TRANSITION}
+                className="flex flex-col divide-y divide-border overflow-hidden"
+              >
+                {/* Stage 1: Backend */}
+                <div className="flex flex-col gap-2 px-4 py-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-fg">
+                      {t("composer.stage1Label")}
+                    </span>
+                    {activePreset?.auto_review && (
+                      <Badge variant="accent">
+                        {t("composer.autoReviewBadge")}
+                      </Badge>
+                    )}
+                  </div>
                   <Input
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
-                    placeholder={t("composer.titlePlaceholder")}
-                    className="flex-1 border-transparent bg-transparent px-0 text-xs font-medium focus-visible:border-transparent focus-visible:ring-0"
-                    aria-label={t("composer.titleAria")}
+                    placeholder={t("composer.stage1TitlePlaceholder")}
+                    className="border-border bg-bg-base/50 text-xs font-medium"
+                    aria-label={t("composer.stage1Label")}
                   />
-                  {activePreset?.auto_review && (
-                    <Badge variant="accent">
-                      {t("composer.autoReviewBadge")}
-                    </Badge>
-                  )}
+                  <Textarea
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder={t("composer.stage1PromptPlaceholder")}
+                    className="min-h-[84px] border-border bg-bg-base/50 text-[13px] leading-relaxed"
+                    aria-label={t("composer.stage1PromptPlaceholder")}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        void handleSubmit();
+                      }
+                    }}
+                  />
                 </div>
-              </div>
 
-              <div className="px-4 py-3">
-                <Textarea
-                  value={prompt}
-                  onChange={(e) => setPrompt(e.target.value)}
-                  placeholder={t("composer.promptPlaceholder")}
-                  className="min-h-[132px] border-transparent bg-transparent px-0 py-0 text-[13px] leading-relaxed focus-visible:border-transparent focus-visible:ring-0"
-                  aria-label={t("composer.promptAria")}
-                  onKeyDown={(e) => {
-                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-                      e.preventDefault();
-                      void handleSubmit();
-                    }
-                  }}
-                />
-              </div>
-            </motion.div>
-          )}
+                {/* Stage 2: Frontend */}
+                <div className="flex flex-col gap-2 px-4 py-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-fg">
+                      {t("composer.stage2Label")}
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-[10px] text-fg-subtle">
+                      <FlowArrow className="h-3 w-3" />
+                      {t("composer.stage2Hint")}
+                    </span>
+                  </div>
+                  <Input
+                    value={stage2Title}
+                    onChange={(e) => setStage2Title(e.target.value)}
+                    placeholder={t("composer.stage2TitlePlaceholder")}
+                    className="border-border bg-bg-base/50 text-xs font-medium"
+                    aria-label={t("composer.stage2Label")}
+                  />
+                  <Textarea
+                    value={stage2Prompt}
+                    onChange={(e) => setStage2Prompt(e.target.value)}
+                    placeholder={t("composer.stage2PromptPlaceholder")}
+                    className="min-h-[84px] border-border bg-bg-base/50 text-[13px] leading-relaxed"
+                    aria-label={t("composer.stage2PromptPlaceholder")}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        void handleSubmit();
+                      }
+                    }}
+                  />
+                </div>
+              </motion.div>
+            ) : (
+              <motion.div
+                key="single-mode"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={COLLAPSE_TRANSITION}
+              >
+                <div className="pb-1">
+                  <div className="flex items-center gap-2">
+                    <Input
+                      value={title}
+                      onChange={(e) => setTitle(e.target.value)}
+                      placeholder={t("composer.titlePlaceholder")}
+                      className="flex-1 border-transparent bg-transparent px-0 text-xs font-medium focus-visible:border-transparent focus-visible:ring-0"
+                      aria-label={t("composer.titleAria")}
+                    />
+                    {activePreset?.auto_review && (
+                      <Badge variant="accent">
+                        {t("composer.autoReviewBadge")}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+
+                <div className="py-1">
+                  <Textarea
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    placeholder={t("composer.promptPlaceholder")}
+                    className="min-h-[60px] border-transparent bg-transparent px-0 py-0 text-[13px] leading-relaxed focus-visible:border-transparent focus-visible:ring-0"
+                    aria-label={t("composer.promptAria")}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        void handleSubmit();
+                      }
+                    }}
+                  />
+                </div>
+              </motion.div>
+            )}
           </AnimatePresence>
 
-          {/* Inline control row */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-bg-base/50 px-4 py-2.5">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <div className="w-[170px] sm:w-[190px]">
-                <Select
-                  value={driver}
-                  onValueChange={(v) => handleDriverChange(v as DriverChoice)}
-                >
-                  <SelectTrigger aria-label={t("composer.driverAria")}>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="claude">
-                      {t("composer.driverClaude")}
-                    </SelectItem>
-                    <SelectItem value="codex">
-                      {t("composer.driverCodex")}
-                    </SelectItem>
-                    <SelectItem value="compare">
-                      {t("composer.driverCompare")}
-                    </SelectItem>
-                    <SelectItem value="mock">
-                      {t("composer.driverMock")}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="w-[112px] sm:w-[120px]">
-                <Select
-                  value={sandbox}
-                  onValueChange={(v) => setSandbox(v as SandboxChoice)}
-                >
-                  <SelectTrigger aria-label={t("composer.sandboxAria")}>
-                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="native">
-                      {t("composer.sandboxNative")}
-                    </SelectItem>
-                    <SelectItem value="local">
-                      {t("composer.sandboxLocal")}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <span className="hidden font-mono text-[10px] text-fg-subtle sm:inline">
-                {t("composer.runShortcut")}
-              </span>
-              <Tip label={!hasToken ? t("common.readonlyTooltip") : undefined}>
-                <span>
-                  <Button
-                    variant="default"
-                    disabled={!hasToken || !canSubmit || busy}
-                    onClick={() => void handleSubmit()}
-                  >
-                    {!hasToken ? (
-                      <Lock className="h-3.5 w-3.5" />
-                    ) : (
-                      <ArrowRight className="h-3.5 w-3.5" weight="bold" />
-                    )}
-                    {busy
-                      ? t("composer.launching")
-                      : isDagMode
-                        ? t("composer.launchDag")
-                        : effectiveCompare
-                          ? t("composer.compareRun")
-                          : t("composer.startTask")}
-                  </Button>
-                </span>
-              </Tip>
-            </div>
-          </div>
-
-          {/* Collapsible Advanced */}
           <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-            <div className="border-t border-border px-4 py-2">
-              <CollapsibleTrigger asChild>
-                <button
-                  type="button"
-                  className="flex w-full items-center justify-between text-[11px] font-medium text-fg-muted hover:text-fg"
-                >
-                  <span className="flex items-center gap-1.5">
-                    {advancedOpen ? (
-                      <CaretDown className="h-3.5 w-3.5" />
-                    ) : (
-                      <CaretRight className="h-3.5 w-3.5" />
-                    )}
-                    {t("composer.advancedOptions")}
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    {verifyProgram.trim() && (
-                      <Badge variant="info">
-                        {t("composer.verifyRecipeBadge")}
-                      </Badge>
-                    )}
-                    {dependsOn.length > 0 && (
-                      <Badge variant="accent">
-                        {dependsOn.length === 1
-                          ? t("composer.depsBadge", { count: dependsOn.length })
-                          : t("composer.depsBadgePlural", {
-                              count: dependsOn.length,
-                            })}
-                      </Badge>
-                    )}
-                  </span>
-                </button>
-              </CollapsibleTrigger>
-
-              <AnimatePresence initial={false}>
-              {advancedOpen && (
-              <motion.div
-                key="advanced-body"
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: "auto", opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={COLLAPSE_TRANSITION}
-                className="overflow-hidden"
-              >
-              <div className="flex flex-col gap-3 pb-1 pt-3">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div className="flex flex-col gap-1">
-                    <label
-                      htmlFor="verify-program"
-                      className="flex items-center gap-1.5 text-[11px] font-medium text-fg-muted"
-                    >
-                      <TerminalWindow className="h-3.5 w-3.5" />
-                      {t("composer.verifyExecutable")}
-                    </label>
-                    <Input
-                      id="verify-program"
-                      value={verifyProgram}
-                      onChange={(e) => setVerifyProgram(e.target.value)}
-                      placeholder="cargo"
-                      className="font-mono"
+            <div className="flex items-end gap-2 pt-2">
+              <Tip label={t("composer.advancedOptions")}>
+                <CollapsibleTrigger asChild>
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    aria-label={t("composer.advancedOptions")}
+                    className="rounded-full border-border-strong data-[state=open]:bg-secondary"
+                  >
+                    <Plus
+                      size={16}
+                      className={cn(
+                        "transition-transform",
+                        advancedOpen && "rotate-45",
+                      )}
                     />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label
-                      htmlFor="verify-args"
-                      className="text-[11px] font-medium text-fg-muted"
+                  </Button>
+                </CollapsibleTrigger>
+              </Tip>
+              <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
+                {enabledBots.length > 0 && (
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <Button
+                        variant="outline"
+                        className="max-w-full rounded-full border-border-strong text-muted-foreground"
+                        aria-label={t("bot.pickBot")}
+                      >
+                        {primaryBot && (
+                          <BotAvatar avatar={primaryBot.avatar} size={18} />
+                        )}
+                        <span className="truncate">
+                          {primaryBot?.name ?? t("bot.pickBot")}
+                          {(effectiveCompare || isDagMode) &&
+                            secondBot &&
+                            " + " + secondBot.name}
+                        </span>
+                        <CaretDown size={13} />
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent
+                      side="top"
+                      className="max-h-[50vh] w-72 overflow-auto rounded-xl p-3"
                     >
-                      {t("composer.verifyArguments")}
-                    </label>
-                    <Input
-                      id="verify-args"
-                      value={verifyArgs}
-                      onChange={(e) => setVerifyArgs(e.target.value)}
-                      placeholder="test --workspace"
-                      className="font-mono"
-                    />
-                  </div>
-                </div>
-
-                {workItems.length > 0 && (
-                  <div className="flex flex-col gap-1.5">
-                    <div className="text-[11px] font-medium text-fg-muted">
-                      {t("composer.dependsOn")}
-                    </div>
-                    <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto thin-scroll">
-                      {workItems.map((wi) => {
-                        const selected = dependsOn.includes(wi.id);
-                        return (
-                          <button
-                            key={wi.id}
-                            type="button"
-                            onClick={() => toggleDep(wi.id)}
-                            className={cn(
-                              "press-scale inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px]",
-                              selected
-                                ? "border-accent bg-accent-soft text-accent"
-                                : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
-                            )}
-                          >
-                            <span className="font-mono">#{wi.id}</span>
-                            <span className="max-w-[160px] truncate">
-                              {wi.title}
+                      {/* Bot teammate assignment row */}
+                      <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="mr-0.5 shrink-0 whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                          {isDagMode
+                            ? t("bot.dagHandoff")
+                            : effectiveCompare
+                              ? t("bot.compareBots")
+                              : t("bot.pickBot")}
+                        </span>
+                        {enabledBots.map((bot) => {
+                          const isPrimary = primaryBot?.id === bot.id;
+                          const isSecond =
+                            (effectiveCompare || isDagMode) &&
+                            secondBot?.id === bot.id &&
+                            bot.id !== primaryBot?.id;
+                          return (
+                            <Button
+                              variant="ghost"
+                              key={bot.id}
+                              type="button"
+                              onClick={() => {
+                                if (isDagMode) {
+                                  if (!isPrimary) {
+                                    setStage2BotId(bot.id);
+                                  }
+                                  return;
+                                }
+                                if (effectiveCompare && !isPrimary) {
+                                  setCompareBotId(bot.id);
+                                  return;
+                                }
+                                setSelectedBotId(bot.id);
+                                if (driver !== "compare") {
+                                  setDriver(bot.driver);
+                                }
+                                setSandbox(bot.sandbox_tier);
+                              }}
+                              className={cn(
+                                "h-auto justify-start whitespace-normal p-0 press-scale inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border pl-1 pr-2.5 text-[11px] font-medium whitespace-nowrap",
+                                isPrimary
+                                  ? "border-accent/55 bg-accent-soft text-fg"
+                                  : isSecond
+                                    ? "border-border-strong bg-bg-elevated text-fg"
+                                    : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
+                              )}
+                            >
+                              <BotAvatar avatar={bot.avatar} size={18} />
+                              <span>{bot.name}</span>
+                              <span className="text-[10px] text-fg-subtle">
+                                {bot.role}
+                              </span>
+                            </Button>
+                          );
+                        })}
+                        {(effectiveCompare || isDagMode) &&
+                          primaryBot &&
+                          secondBot && (
+                            <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-border bg-bg-base px-2 py-0.5 text-[10px] text-fg-muted">
+                              <span>{primaryBot.name}</span>
+                              <span>{isDagMode ? "→" : "+"}</span>
+                              <span>{secondBot.name}</span>
                             </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                          )}
+                      </div>
+                    </PopoverContent>
+                  </Popover>
                 )}
+                <div className="min-w-0 max-w-full">
+                  <Select
+                    value={driver}
+                    onValueChange={(v) => handleDriverChange(v as DriverChoice)}
+                  >
+                    <SelectTrigger
+                      className="max-w-[min(170px,100%)] rounded-full border-border-strong bg-transparent text-muted-foreground"
+                      aria-label={t("composer.driverAria")}
+                    >
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="claude">
+                        {t("composer.driverClaude")}
+                      </SelectItem>
+                      <SelectItem value="codex">
+                        {t("composer.driverCodex")}
+                      </SelectItem>
+                      <SelectItem value="compare">
+                        {t("composer.driverCompare")}
+                      </SelectItem>
+                      <SelectItem value="mock">
+                        {t("composer.driverMock")}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
-              </motion.div>
-              )}
-              </AnimatePresence>
+              <div className="flex items-center gap-2 shrink-0">
+                <Tip
+                  label={
+                    !hasToken
+                      ? t("common.readonlyTooltip")
+                      : t("composer.runShortcut")
+                  }
+                >
+                  <span>
+                    <Button
+                      variant="default"
+                      size="icon"
+                      className="rounded-full"
+                      disabled={!hasToken || !canSubmit || busy}
+                      onClick={() => void handleSubmit()}
+                    >
+                      {!hasToken ? (
+                        <Lock className="h-3.5 w-3.5" />
+                      ) : (
+                        <ArrowUp className="h-3.5 w-3.5" weight="bold" />
+                      )}
+                      <span className="sr-only">
+                        {busy
+                          ? t("composer.launching")
+                          : isDagMode
+                            ? t("composer.launchDag")
+                            : effectiveCompare
+                              ? t("composer.compareRun")
+                              : t("composer.startTask")}
+                      </span>
+                    </Button>
+                  </span>
+                </Tip>
+              </div>
             </div>
+
+            <div className="flex flex-wrap gap-2">
+              {verifyProgram.trim() && (
+                <Badge variant="info">{t("composer.verifyRecipeBadge")}</Badge>
+              )}
+              {dependsOn.length > 0 && (
+                <Badge variant="accent">
+                  {dependsOn.length === 1
+                    ? t("composer.depsBadge", { count: dependsOn.length })
+                    : t("composer.depsBadgePlural", {
+                        count: dependsOn.length,
+                      })}
+                </Badge>
+              )}
+            </div>
+            <AnimatePresence initial={false}>
+              {advancedOpen && (
+                <motion.div
+                  key="advanced-body"
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: "auto", opacity: 1 }}
+                  exit={{ height: 0, opacity: 0 }}
+                  transition={COLLAPSE_TRANSITION}
+                  className="overflow-hidden"
+                >
+                  <div className="flex flex-col gap-3 pb-1 pt-3">
+                    {/* Optional workflow preset bar (hidden completely if all disabled) */}
+                    {enabledWorkflows.length > 0 && (
+                      <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="mr-0.5 shrink-0 whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                          {t("composer.presetsLabel")}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          type="button"
+                          onClick={() => applyPreset(null)}
+                          className={cn(
+                            "h-auto justify-start whitespace-normal p-0 inline-flex h-7 shrink-0 items-center rounded-full border px-2.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+                            activePreset === null
+                              ? "border-border-strong bg-bg-elevated text-fg"
+                              : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
+                          )}
+                        >
+                          {t("common.none")}
+                        </Button>
+                        {enabledWorkflows.map((wf) => {
+                          const selected = activePreset?.id === wf.id;
+                          return (
+                            <Button
+                              variant="ghost"
+                              key={wf.id}
+                              type="button"
+                              onClick={() => applyPreset(wf)}
+                              title={wf.description || wf.name}
+                              className={cn(
+                                "h-auto justify-start whitespace-normal p-0 inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[11px] font-medium whitespace-nowrap transition-colors",
+                                selected
+                                  ? "border-accent/55 bg-accent-soft text-accent"
+                                  : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
+                              )}
+                            >
+                              {wf.mode === "fullstack_dag" && (
+                                <FlowArrow className="h-3 w-3 shrink-0" />
+                              )}
+                              <span>{wf.name}</span>
+                              {wf.auto_review && (
+                                <span className="rounded bg-bg-base/70 px-1 py-px text-[9px] uppercase tracking-wide text-fg-muted">
+                                  {t("composer.autoReviewBadge")}
+                                </span>
+                              )}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {!prompt.trim() && !isDagMode && (
+                      <Suggestions className="flex-wrap">
+                        {[
+                          t("ai.suggestComposer1"),
+                          t("ai.suggestComposer2"),
+                          t("ai.suggestComposer3"),
+                        ].map((s) => (
+                          <Suggestion
+                            key={s}
+                            suggestion={s}
+                            onClick={(val) => setPrompt(val)}
+                          />
+                        ))}
+                      </Suggestions>
+                    )}
+                    <div className="w-[112px] sm:w-[120px]">
+                      <Select
+                        value={sandbox}
+                        onValueChange={(v) => setSandbox(v as SandboxChoice)}
+                      >
+                        <SelectTrigger aria-label={t("composer.sandboxAria")}>
+                          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="native">
+                            {t("composer.sandboxNative")}
+                          </SelectItem>
+                          <SelectItem value="local">
+                            {t("composer.sandboxLocal")}
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1">
+                        <label
+                          htmlFor="verify-program"
+                          className="flex items-center gap-1.5 text-[11px] font-medium text-fg-muted"
+                        >
+                          <TerminalWindow className="h-3.5 w-3.5" />
+                          {t("composer.verifyExecutable")}
+                        </label>
+                        <Input
+                          id="verify-program"
+                          value={verifyProgram}
+                          onChange={(e) => setVerifyProgram(e.target.value)}
+                          placeholder="cargo"
+                          className="font-mono"
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        <label
+                          htmlFor="verify-args"
+                          className="text-[11px] font-medium text-fg-muted"
+                        >
+                          {t("composer.verifyArguments")}
+                        </label>
+                        <Input
+                          id="verify-args"
+                          value={verifyArgs}
+                          onChange={(e) => setVerifyArgs(e.target.value)}
+                          placeholder="test --workspace"
+                          className="font-mono"
+                        />
+                      </div>
+                    </div>
+
+                    {workItems.length > 0 && (
+                      <div className="flex flex-col gap-1.5">
+                        <div className="text-[11px] font-medium text-fg-muted">
+                          {t("composer.dependsOn")}
+                        </div>
+                        <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto thin-scroll">
+                          {workItems.map((wi) => {
+                            const selected = dependsOn.includes(wi.id);
+                            return (
+                              <Button
+                                variant="ghost"
+                                key={wi.id}
+                                type="button"
+                                onClick={() => toggleDep(wi.id)}
+                                className={cn(
+                                  "h-auto justify-start whitespace-normal p-0 press-scale inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px]",
+                                  selected
+                                    ? "border-accent bg-accent-soft text-accent"
+                                    : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
+                                )}
+                              >
+                                <span className="font-mono">#{wi.id}</span>
+                                <span className="max-w-[160px] truncate">
+                                  {wi.title}
+                                </span>
+                              </Button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </motion.div>
+              )}
+            </AnimatePresence>
           </Collapsible>
         </div>
 
@@ -893,7 +930,9 @@ export function Composer({
             </PlanHeader>
             <PlanContent className="flex flex-col gap-2">
               <div className="flex items-center gap-2 text-xs text-fg">
-                {primaryBot && <BotAvatar variant={primaryBot.avatar} size={18} />}
+                {primaryBot && (
+                  <BotAvatar avatar={primaryBot.avatar} size={18} />
+                )}
                 <span className="font-medium">
                   1. {title.trim() || t("composer.stage1Label")}
                 </span>
@@ -904,7 +943,7 @@ export function Composer({
                 )}
               </div>
               <div className="flex items-center gap-2 text-xs text-fg">
-                {secondBot && <BotAvatar variant={secondBot.avatar} size={18} />}
+                {secondBot && <BotAvatar avatar={secondBot.avatar} size={18} />}
                 <span className="font-medium">
                   2. {stage2Title.trim() || t("composer.stage2DefaultTitle")}
                 </span>
@@ -916,20 +955,6 @@ export function Composer({
               </div>
             </PlanContent>
           </Plan>
-        ) : !prompt.trim() ? (
-          <Suggestions className="justify-center">
-            {[
-              t("ai.suggestComposer1"),
-              t("ai.suggestComposer2"),
-              t("ai.suggestComposer3"),
-            ].map((s) => (
-              <Suggestion
-                key={s}
-                suggestion={s}
-                onClick={(val) => setPrompt(val)}
-              />
-            ))}
-          </Suggestions>
         ) : null}
       </div>
     </div>
