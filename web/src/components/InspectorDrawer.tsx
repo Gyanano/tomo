@@ -8,6 +8,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import type { LiveDiffResponse, ViewsSnapshot } from "@/lib/types";
+import { translateDriver, translateState, useI18n } from "@/lib/i18n";
 import {
   getAttemptDiff,
   getAttemptDriver,
@@ -17,7 +18,6 @@ import {
 } from "@/lib/selectors";
 import {
   copyText,
-  driverLabel,
   formatElapsed,
   stateTone,
 } from "@/lib/utils";
@@ -42,6 +42,7 @@ export function InspectorDrawer({
   liveDiffLoading,
   onClose,
 }: InspectorDrawerProps) {
+  const { t } = useI18n();
   const [tab, setTab] = useState("diff");
   const [copiedPath, setCopiedPath] = useState(false);
 
@@ -77,9 +78,9 @@ export function InspectorDrawer({
       : liveDiff?.diff ?? "";
 
   const diffSource = hasLiveDirtyDiff
-    ? "Uncommitted live diff"
+    ? t("inspector.liveDiffSource")
     : hasSnapshotDiff
-      ? "Committed turn diff"
+      ? t("inspector.snapshotDiffSource")
       : undefined;
 
   const protectedPaths = Array.from(
@@ -98,12 +99,12 @@ export function InspectorDrawer({
   };
 
   return (
-    <aside className="flex h-full w-full min-w-0 lg:w-[380px] shrink-0 flex-col border-l border-border bg-bg-surface shadow-xl lg:shadow-none">
+    <aside className="flex h-full w-full min-w-0 shrink-0 flex-col border-l border-border bg-bg-surface shadow-xl lg:w-[380px] lg:shadow-none">
       <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex min-w-0 items-center gap-2">
           <GitDiff className="h-4 w-4 shrink-0 text-fg-muted" />
           <span className="truncate text-xs font-semibold text-fg">
-            Inspector
+            {t("inspector.title")}
             {attemptId !== null ? ` #${attemptId}` : ""}
           </span>
         </div>
@@ -111,7 +112,7 @@ export function InspectorDrawer({
           variant="ghost"
           size="icon-sm"
           onClick={onClose}
-          aria-label="Close inspector drawer"
+          aria-label={t("inspector.closeAria")}
         >
           <X className="h-4 w-4" />
         </Button>
@@ -119,28 +120,31 @@ export function InspectorDrawer({
 
       {attemptId === null ? (
         <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-fg-subtle">
-          Select a thread or attempt to inspect diffs, manifest, and runtime
-          details.
+          {t("inspector.empty")}
         </div>
       ) : (
         <Tabs
           value={tab}
           onValueChange={setTab}
-          className="flex flex-1 min-h-0 flex-col"
+          className="flex min-h-0 flex-1 flex-col"
         >
           <div className="border-b border-border px-3 py-2">
-            <TabsList className="w-full grid grid-cols-3">
-              <TabsTrigger value="diff">Diff</TabsTrigger>
-              <TabsTrigger value="manifest">Manifest</TabsTrigger>
-              <TabsTrigger value="details">Details</TabsTrigger>
+            <TabsList className="grid w-full grid-cols-3">
+              <TabsTrigger value="diff">{t("inspector.tabDiff")}</TabsTrigger>
+              <TabsTrigger value="manifest">
+                {t("inspector.tabManifest")}
+              </TabsTrigger>
+              <TabsTrigger value="details">
+                {t("inspector.tabDetails")}
+              </TabsTrigger>
             </TabsList>
           </div>
 
           <ScrollArea
-            className="flex-1 min-w-0"
+            className="min-w-0 flex-1"
             viewportClassName="[&>div]:!block [&>div]:min-w-0 [&>div]:w-full"
           >
-            <div className="p-3 min-w-0">
+            <div className="min-w-0 p-3">
               <TabsContent value="diff" className="min-w-0">
                 <DiffViewer
                   key={attemptId}
@@ -156,18 +160,18 @@ export function InspectorDrawer({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center gap-1.5 text-[11px] font-medium text-fg-muted">
                     <ShieldWarning className="h-3.5 w-3.5" />
-                    Protected paths
+                    {t("inspector.protectedPaths")}
                   </div>
                   {protectedPaths.length === 0 ? (
                     <div className="rounded-md border border-border bg-bg-base p-3 text-xs text-fg-subtle">
-                      No protected paths touched.
+                      {t("inspector.noProtectedPaths")}
                     </div>
                   ) : (
                     <div className="flex flex-col gap-1 rounded-md border border-status-warn/30 bg-status-warn-soft p-2.5">
                       {protectedPaths.map((p) => (
                         <div
                           key={p}
-                          className="font-mono text-[11px] text-status-warn break-all"
+                          className="break-all font-mono text-[11px] text-status-warn"
                         >
                           {p}
                         </div>
@@ -178,27 +182,27 @@ export function InspectorDrawer({
 
                 <div className="flex flex-col gap-1.5">
                   <div className="text-[11px] font-medium text-fg-muted">
-                    Frozen ActionManifest
+                    {t("inspector.frozenManifest")}
                   </div>
                   {diff?.pending_manifest ? (
-                    <pre className="overflow-x-auto thin-scroll rounded-md border border-border bg-bg-base p-3 font-mono text-[11px] leading-relaxed text-fg">
+                    <pre className="overflow-x-auto rounded-md border border-border bg-bg-base p-3 font-mono text-[11px] leading-relaxed text-fg thin-scroll">
                       {JSON.stringify(diff.pending_manifest, null, 2)}
                     </pre>
                   ) : (
                     <div className="rounded-md border border-border bg-bg-base p-3 text-xs text-fg-subtle">
-                      No pending ActionManifest for this attempt.
+                      {t("inspector.noManifest")}
                     </div>
                   )}
                 </div>
               </TabsContent>
 
               <TabsContent value="details" className="flex flex-col gap-3">
-                <div className="rounded-md border border-border bg-bg-base divide-y divide-border">
+                <div className="divide-y divide-border rounded-md border border-border bg-bg-base">
                   <DetailRow
-                    label="Driver"
+                    label={t("inspector.driver")}
                     value={
                       <span className="flex items-center gap-1.5">
-                        <span>{driverLabel(driver)}</span>
+                        <span>{translateDriver(t, driver)}</span>
                         <Badge
                           variant={
                             driverState === "Running"
@@ -208,71 +212,77 @@ export function InspectorDrawer({
                                 : "warn"
                           }
                         >
-                          {driverState}
+                          {translateState(t, driverState)}
                         </Badge>
                       </span>
                     }
                   />
                   <DetailRow
-                    label="Attempt State"
+                    label={t("inspector.attemptState")}
                     value={
                       diff ? (
                         <Badge variant={stateTone(diff.state)}>
-                          {diff.state}
+                          {translateState(t, diff.state)}
                         </Badge>
                       ) : (
-                        "Unknown"
+                        t("common.unknown")
                       )
                     }
                   />
                   <DetailRow
-                    label="Verify Outcome"
+                    label={t("inspector.verifyOutcome")}
                     value={
                       diff ? (
                         <Badge variant={stateTone(diff.verify_outcome)}>
-                          {diff.verify_outcome}
+                          {translateState(t, diff.verify_outcome)}
                         </Badge>
                       ) : (
-                        "None"
+                        t("common.none")
                       )
                     }
                   />
                   <DetailRow
-                    label="Sandbox"
+                    label={t("inspector.sandbox")}
                     value={meta?.sandbox_tier || "native"}
                     mono
                   />
                   <DetailRow
-                    label="Workspace ID"
-                    value={workspaceId !== null ? `#${workspaceId}` : "None"}
+                    label={t("inspector.workspaceId")}
+                    value={
+                      workspaceId !== null ? `#${workspaceId}` : t("common.none")
+                    }
                     mono
                   />
                   <DetailRow
-                    label="Turns"
+                    label={t("inspector.turns")}
                     value={meta ? String(meta.turns_used) : "0"}
                     mono
                   />
                   <DetailRow
-                    label="Elapsed"
+                    label={t("inspector.elapsed")}
                     value={meta ? formatElapsed(meta.elapsed_ms) : "0s"}
                     mono
                   />
                   <DetailRow
-                    label="SessionRef"
-                    value={meta?.session_id || "None"}
+                    label={t("inspector.sessionRef")}
+                    value={meta?.session_id || t("common.none")}
                     mono
                   />
                   <DetailRow
-                    label="Base OID"
-                    value={diff?.base_oid ? diff.base_oid.slice(0, 12) : "None"}
+                    label={t("inspector.baseOid")}
+                    value={
+                      diff?.base_oid
+                        ? diff.base_oid.slice(0, 12)
+                        : t("common.none")
+                    }
                     mono
                   />
                   <DetailRow
-                    label="Candidate OID"
+                    label={t("inspector.candidateOid")}
                     value={
                       diff?.candidate_oid
                         ? diff.candidate_oid.slice(0, 12)
-                        : "None"
+                        : t("common.none")
                     }
                     mono
                   />
@@ -281,7 +291,7 @@ export function InspectorDrawer({
                 {meta?.workspace_path && (
                   <div className="flex flex-col gap-1.5">
                     <div className="text-[11px] font-medium text-fg-muted">
-                      Workspace path
+                      {t("inspector.workspacePath")}
                     </div>
                     <div className="flex items-center gap-1.5 rounded-md border border-border bg-bg-base p-2">
                       <code className="min-w-0 flex-1 break-all font-mono text-[11px] text-fg">
@@ -291,7 +301,7 @@ export function InspectorDrawer({
                         variant="ghost"
                         size="icon-sm"
                         onClick={() => void handleCopyPath(meta.workspace_path!)}
-                        aria-label="Copy workspace path"
+                        aria-label={t("inspector.copyWorkspacePath")}
                       >
                         {copiedPath ? (
                           <Check className="h-3.5 w-3.5 text-status-ok" />
@@ -306,15 +316,15 @@ export function InspectorDrawer({
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center gap-1.5 text-[11px] font-medium text-fg-muted">
                     <Info className="h-3.5 w-3.5" />
-                    Frozen Verify Recipe
+                    {t("inspector.frozenVerifyRecipe")}
                   </div>
                   {meta?.verify_program ? (
-                    <div className="rounded-md border border-border bg-bg-base p-2.5 font-mono text-[11px] text-fg break-all">
+                    <div className="break-all rounded-md border border-border bg-bg-base p-2.5 font-mono text-[11px] text-fg">
                       {[meta.verify_program, ...meta.verify_args].join(" ")}
                     </div>
                   ) : (
                     <div className="rounded-md border border-border bg-bg-base p-2.5 text-xs text-fg-subtle">
-                      No verify recipe configured.
+                      {t("inspector.noVerifyRecipe")}
                     </div>
                   )}
                 </div>
@@ -338,12 +348,12 @@ function DetailRow({
 }) {
   return (
     <div className="flex items-center justify-between gap-3 px-3 py-2 text-[11px]">
-      <span className="text-fg-muted shrink-0">{label}</span>
+      <span className="shrink-0 text-fg-muted">{label}</span>
       <span
         className={
           mono
-            ? "font-mono text-fg text-right break-all"
-            : "text-fg text-right break-all"
+            ? "break-all text-right font-mono text-fg"
+            : "break-all text-right text-fg"
         }
       >
         {value}

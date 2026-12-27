@@ -18,4 +18,7 @@ pub use sandbox::{
     ContainerOrRemoteProvider, HarnessError, LinuxLightweightProvider, LocalTrustedSandbox,
     PreparedCommand, SandboxProvider, WindowsLightweightProvider,
 };
-pub use supervisor::{launch_external_editor, ProcessIdentity, SupervisedProcess};
+pub use supervisor::{
+    detect_installed_editors, launch_external_editor, parse_editor_spec, DetectedEditor,
+    ParsedEditor, ProcessIdentity, SupervisedProcess,
+};

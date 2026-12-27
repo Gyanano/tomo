@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useI18n } from "@/lib/i18n";
 import {
   Dialog,
   DialogContent,
@@ -28,6 +29,7 @@ export function RejectDialog({
   onOpenChange: (open: boolean) => void;
   onSubmit: (target: RejectTarget, comment: string) => void;
 }) {
+  const { t } = useI18n();
   const [comment, setComment] = useState("");
 
   useEffect(() => {
@@ -36,16 +38,16 @@ export function RejectDialog({
 
   const handleConfirm = () => {
     if (!target) return;
-    onSubmit(target, comment.trim() || "Rejected by arbiter");
+    onSubmit(target, comment.trim() || t("reject.defaultComment"));
   };
 
   return (
     <Dialog open={Boolean(target)} onOpenChange={onOpenChange}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Reject with Comment</DialogTitle>
+          <DialogTitle>{t("reject.title")}</DialogTitle>
           <DialogDescription>
-            {target?.summary || "Provide guidance for the agent before rejecting."}
+            {target?.summary || t("reject.defaultDescription")}
           </DialogDescription>
         </DialogHeader>
         <div className="p-4">
@@ -53,15 +55,17 @@ export function RejectDialog({
             htmlFor="reject-comment"
             className="mb-1.5 block text-[11px] font-medium text-fg-muted"
           >
-            Feedback for attempt
-            {typeof target?.attemptId === "number" ? ` #${target.attemptId}` : ""}
+            {t("reject.feedbackLabel")}
+            {typeof target?.attemptId === "number"
+              ? ` #${target.attemptId}`
+              : ""}
           </label>
           <Textarea
             id="reject-comment"
             autoFocus
             value={comment}
             onChange={(e) => setComment(e.target.value)}
-            placeholder="Explain what should be changed or why this action is rejected..."
+            placeholder={t("reject.placeholder")}
             rows={4}
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -77,10 +81,10 @@ export function RejectDialog({
             onClick={() => onOpenChange(false)}
             disabled={busy}
           >
-            Cancel
+            {t("common.cancel")}
           </Button>
           <Button variant="danger" onClick={handleConfirm} disabled={busy}>
-            {busy ? "Rejecting..." : "Reject"}
+            {busy ? t("reject.confirming") : t("reject.confirm")}
           </Button>
         </DialogFooter>
       </DialogContent>

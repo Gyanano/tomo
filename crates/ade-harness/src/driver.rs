@@ -42,6 +42,10 @@ pub struct TurnStartSpec {
     pub kernel_port: Option<u16>,
     pub denied_read_paths: Vec<PathBuf>,
     pub extra_writable_paths: Vec<PathBuf>,
+    pub binary_override: Option<String>,
+    pub keep_user_mcp: Option<bool>,
+    pub auto_system_proxy: Option<bool>,
+    pub proxy_env_overrides: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +82,7 @@ pub trait HarnessDriver: Send + Sync {
     ) -> Result<Box<dyn ActorHandler>, HarnessError>;
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -96,18 +100,35 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn cli_search_dirs() -> Vec<PathBuf> {
+fn cli_search_dirs_from(
+    path_os: Option<&std::ffi::OsStr>,
+    home_os: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(path_os) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path_os));
+    if let Some(path_val) = path_os {
+        for dir in std::env::split_paths(path_val) {
+            if !dir.as_os_str().is_empty() && dir.is_absolute() && !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let local_bin = PathBuf::from(home).join(".local").join("bin");
-        if !dirs.contains(&local_bin) {
-            dirs.push(local_bin);
+    if let Some(home_val) = home_os {
+        let home_path = PathBuf::from(home_val);
+        if home_path.is_absolute() {
+            let local_bin = home_path.join(".local").join("bin");
+            if !dirs.contains(&local_bin) {
+                dirs.push(local_bin);
+            }
         }
     }
     dirs
+}
+
+fn cli_search_dirs() -> Vec<PathBuf> {
+    cli_search_dirs_from(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 fn find_binary_in_search_paths(name: &str) -> Option<PathBuf> {
@@ -117,34 +138,104 @@ fn find_binary_in_search_paths(name: &str) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate))
 }
 
-fn resolve_driver_binary(env_override: &str, default_name: &str) -> Result<String, HarnessError> {
-    if let Ok(val) = std::env::var(env_override) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            let p = Path::new(trimmed);
-            if p.components().count() > 1 {
-                if is_executable_file(p) {
-                    return Ok(trimmed.to_string());
-                }
-                return Err(HarnessError::Driver(format!(
-                    "{env_override} binary is not executable or missing: {trimmed}"
-                )));
-            }
-            if let Some(found) = find_binary_in_search_paths(trimmed) {
-                return Ok(found.to_string_lossy().to_string());
-            }
-            return Err(HarnessError::Driver(format!(
-                "{env_override} binary '{trimmed}' not found in PATH or ~/.local/bin"
-            )));
+fn canonical_executable_path(source_label: &str, path: &Path) -> Result<String, HarnessError> {
+    if !is_executable_file(path) {
+        return Err(HarnessError::Driver(format!(
+            "{source_label} binary is not executable or missing: {}",
+            path.display()
+        )));
+    }
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        HarnessError::Driver(format!(
+            "{source_label} binary failed to canonicalize '{}': {e}",
+            path.display()
+        ))
+    })?;
+    if !canonical.is_absolute() || !is_executable_file(&canonical) {
+        return Err(HarnessError::Driver(format!(
+            "{source_label} binary is not a valid executable absolute path: {}",
+            canonical.display()
+        )));
+    }
+    let utf8 = canonical.to_str().ok_or_else(|| {
+        HarnessError::Driver(format!(
+            "{source_label} driver path is not valid UTF-8"
+        ))
+    })?;
+    Ok(utf8.to_string())
+}
+
+fn is_bare_command_name(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.contains('/') || candidate.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(candidate).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+fn resolve_binary_candidate(source_label: &str, candidate: &str) -> Result<String, HarnessError> {
+    if candidate.contains('\0') || candidate.chars().any(|c| c.is_control()) {
+        return Err(HarnessError::Driver(format!(
+            "{source_label} binary contains invalid control characters"
+        )));
+    }
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || trimmed != candidate {
+        return Err(HarnessError::Driver(format!(
+            "{source_label} binary must not have leading or trailing whitespace"
+        )));
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return canonical_executable_path(source_label, p);
+    }
+    if is_bare_command_name(trimmed) {
+        if let Some(found) = find_binary_in_search_paths(trimmed) {
+            return canonical_executable_path(source_label, &found);
+        }
+        return Err(HarnessError::Driver(format!(
+            "{source_label} binary '{trimmed}' not found in absolute PATH dirs or ~/.local/bin"
+        )));
+    }
+    Err(HarnessError::Driver(format!(
+        "{source_label} binary must be an absolute path or bare command name (relative paths rejected): {trimmed}"
+    )))
+}
+
+fn resolve_driver_binary_with_override(
+    binary_override: Option<&str>,
+    env_override: &str,
+    default_name: &str,
+) -> Result<String, HarnessError> {
+    if let Some(val) = binary_override {
+        if val.contains('\0') || val.chars().any(|c| c.is_control()) {
+            return Err(HarnessError::Driver(
+                "binary_override binary contains invalid control characters".to_string(),
+            ));
+        }
+        if !val.trim().is_empty() {
+            return resolve_binary_candidate("binary_override", val);
         }
     }
-    find_binary_in_search_paths(default_name)
-        .map(|p| p.to_string_lossy().to_string())
-        .ok_or_else(|| {
-            HarnessError::Driver(format!(
-                "{default_name} CLI not found in PATH or ~/.local/bin"
-            ))
-        })
+    if let Ok(val) = std::env::var(env_override) {
+        if val.contains('\0') || val.chars().any(|c| c.is_control()) {
+            return Err(HarnessError::Driver(format!(
+                "{env_override} binary contains invalid control characters"
+            )));
+        }
+        if !val.trim().is_empty() {
+            return resolve_binary_candidate(env_override, &val);
+        }
+    }
+    let found = find_binary_in_search_paths(default_name).ok_or_else(|| {
+        HarnessError::Driver(format!(
+            "{default_name} CLI not found in absolute PATH dirs or ~/.local/bin"
+        ))
+    })?;
+    canonical_executable_path(default_name, &found)
 }
 
 /// Detects which supported coding agent CLIs (`claude`, `codex`) are installed in `PATH` or `~/.local/bin`.
@@ -719,7 +810,9 @@ fn build_claude_args_inner(
 /// Builds CLI arguments for `claude` in headless stream-json mode, accounting for the active
 /// outer sandbox tier.
 pub fn build_claude_args_with_tier(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<String> {
-    let keep_user_mcp = std::env::var("ADE_CLAUDE_KEEP_USER_MCP").ok().as_deref() == Some("1");
+    let keep_user_mcp = spec.keep_user_mcp.unwrap_or_else(|| {
+        std::env::var("ADE_CLAUDE_KEEP_USER_MCP").ok().as_deref() == Some("1")
+    });
     build_claude_args_inner(spec, outer_tier, keep_user_mcp)
 }
 
@@ -792,8 +885,9 @@ fn build_codex_args_inner(
 
 /// Builds CLI arguments for `codex exec` / `codex exec resume` with §6.2 sandbox nesting negotiation.
 pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<String> {
-    let keep_user_config =
-        std::env::var("ADE_CODEX_KEEP_USER_CONFIG").ok().as_deref() == Some("1");
+    let keep_user_config = spec.keep_user_mcp.unwrap_or_else(|| {
+        std::env::var("ADE_CODEX_KEEP_USER_CONFIG").ok().as_deref() == Some("1")
+    });
     build_codex_args_inner(spec, outer_tier, keep_user_config)
 }
 
@@ -887,6 +981,8 @@ fn build_turn_command_spec(
         denied_read_paths: spec.denied_read_paths.clone(),
         kernel_port: spec.kernel_port,
         read_only_cwd: spec.role == DriverRole::ReviewerReadOnly,
+        auto_system_proxy: spec.auto_system_proxy.unwrap_or(true),
+        proxy_env_overrides: spec.proxy_env_overrides.clone(),
     }
 }
 
@@ -1196,7 +1292,11 @@ impl ClaudeCodeDriver {
         if sandbox.tier() < spec.sandbox_tier {
             return Err(HarnessError::SandboxUnavailable(spec.sandbox_tier));
         }
-        let bin = resolve_driver_binary("ADE_CLAUDE_BIN", "claude")?;
+        let bin = resolve_driver_binary_with_override(
+            spec.binary_override.as_deref(),
+            "ADE_CLAUDE_BIN",
+            "claude",
+        )?;
         let args = build_claude_args_with_tier(spec, sandbox.tier());
         spawn_live_turn(
             "claude-code",
@@ -1250,6 +1350,10 @@ impl HarnessDriver for ClaudeCodeDriver {
             kernel_port: None,
             denied_read_paths: Vec::new(),
             extra_writable_paths: Vec::new(),
+            binary_override: None,
+            keep_user_mcp: None,
+            auto_system_proxy: None,
+            proxy_env_overrides: BTreeMap::new(),
         };
         self.start_live_turn(&spec)
     }
@@ -1275,7 +1379,11 @@ impl CodexDriver {
         if sandbox.tier() < spec.sandbox_tier {
             return Err(HarnessError::SandboxUnavailable(spec.sandbox_tier));
         }
-        let bin = resolve_driver_binary("ADE_CODEX_BIN", "codex")?;
+        let bin = resolve_driver_binary_with_override(
+            spec.binary_override.as_deref(),
+            "ADE_CODEX_BIN",
+            "codex",
+        )?;
         let args = build_codex_args(spec, sandbox.tier());
         spawn_live_turn(
             "codex",
@@ -1329,6 +1437,10 @@ impl HarnessDriver for CodexDriver {
             kernel_port: None,
             denied_read_paths: Vec::new(),
             extra_writable_paths: Vec::new(),
+            binary_override: None,
+            keep_user_mcp: None,
+            auto_system_proxy: None,
+            proxy_env_overrides: BTreeMap::new(),
         };
         self.start_live_turn(&spec)
     }
@@ -1454,6 +1566,10 @@ mod tests {
             kernel_port: None,
             denied_read_paths: vec![],
             extra_writable_paths: vec![],
+            binary_override: None,
+            keep_user_mcp: None,
+            auto_system_proxy: None,
+            proxy_env_overrides: BTreeMap::new(),
         }
     }
 
@@ -1524,10 +1640,178 @@ mod tests {
         let cmd = build_turn_command_spec("codex".to_string(), vec![], ".codex", &reviewer);
         assert!(cmd.read_only_cwd);
         assert!(!cmd.writable_paths.contains(&reviewer.work_dir));
+        assert!(cmd.auto_system_proxy, "default auto_system_proxy should be true");
+        assert!(cmd.proxy_env_overrides.is_empty());
 
-        let coder = sample_spec(DriverRole::Coder, None);
+        let mut coder = sample_spec(DriverRole::Coder, None);
+        coder.auto_system_proxy = Some(false);
+        coder
+            .proxy_env_overrides
+            .insert("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
         let cmd_coder = build_turn_command_spec("codex".to_string(), vec![], ".codex", &coder);
         assert!(!cmd_coder.read_only_cwd);
         assert!(cmd_coder.writable_paths.contains(&coder.work_dir));
+        assert!(!cmd_coder.auto_system_proxy);
+        assert_eq!(
+            cmd_coder.proxy_env_overrides.get("HTTP_PROXY").map(String::as_str),
+            Some("http://127.0.0.1:7890")
+        );
+    }
+
+    #[test]
+    fn keep_user_mcp_per_turn_override_controls_claude_and_codex_args() {
+        let mut keep_true = sample_spec(DriverRole::Coder, None);
+        keep_true.keep_user_mcp = Some(true);
+        let claude_keep = build_claude_args_with_tier(&keep_true, SandboxTier::NativeLightweight);
+        assert!(!claude_keep.contains(&"--strict-mcp-config".to_string()));
+        let codex_keep = build_codex_args(&keep_true, SandboxTier::NativeLightweight);
+        assert!(!codex_keep.contains(&"--ignore-user-config".to_string()));
+
+        let mut keep_false = sample_spec(DriverRole::Coder, None);
+        keep_false.keep_user_mcp = Some(false);
+        let claude_strict = build_claude_args_with_tier(&keep_false, SandboxTier::NativeLightweight);
+        assert!(claude_strict.contains(&"--strict-mcp-config".to_string()));
+        let codex_strict = build_codex_args(&keep_false, SandboxTier::NativeLightweight);
+        assert!(codex_strict.contains(&"--ignore-user-config".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_driver_binary_respects_binary_override_and_rejects_relative_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ok_bin = tmp.path().join("custom-cli");
+        std::fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&ok_bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ok_bin, perms).unwrap();
+
+        let non_exec = tmp.path().join("not-exec");
+        std::fs::write(&non_exec, "plain text").unwrap();
+
+        let ok_str = ok_bin.to_string_lossy().to_string();
+        let expected_canon = std::fs::canonicalize(&ok_bin)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let resolved = resolve_driver_binary_with_override(
+            Some(&ok_str),
+            "ADE_NONEXISTENT_TEST_ENV",
+            "nonexistent-cli",
+        )
+        .expect("valid executable binary_override must succeed");
+        assert_eq!(resolved, expected_canon);
+        assert!(Path::new(&resolved).is_absolute());
+
+        // Bare command name resolves to a canonical absolute path (e.g. `sh` in /bin)
+        let resolved_sh = resolve_driver_binary_with_override(
+            Some("sh"),
+            "ADE_NONEXISTENT_TEST_ENV",
+            "nonexistent-cli",
+        )
+        .expect("bare command name `sh` should resolve via absolute PATH");
+        assert!(Path::new(&resolved_sh).is_absolute());
+
+        // Relative paths MUST be rejected (F-03)
+        for rel in [
+            "./bin/claude",
+            "scripts/codex",
+            "../claude",
+            ".",
+            "..",
+            "sh/",
+            " sh",
+            "sh ",
+            "sh\n",
+        ] {
+            assert!(
+                resolve_driver_binary_with_override(
+                    Some(rel),
+                    "ADE_NONEXISTENT_TEST_ENV",
+                    "nonexistent-cli"
+                )
+                .is_err(),
+                "expected relative/malformed binary_override {rel:?} to be rejected"
+            );
+        }
+
+        // Empty and relative PATH/HOME entries must be ignored deterministically (F-03)
+        let filtered = cli_search_dirs_from(
+            Some(std::ffi::OsStr::new(":.:./bin:rel/path:/usr/bin::/bin")),
+            Some(std::ffi::OsStr::new("relative/home")),
+        );
+        assert_eq!(filtered, vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+
+        let filtered_with_home = cli_search_dirs_from(
+            Some(std::ffi::OsStr::new(".:/usr/bin")),
+            Some(std::ffi::OsStr::new("/Users/tester")),
+        );
+        assert_eq!(
+            filtered_with_home,
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/Users/tester/.local/bin"),
+            ]
+        );
+
+        let non_exec_str = non_exec.to_string_lossy().to_string();
+        assert!(
+            resolve_driver_binary_with_override(
+                Some(&non_exec_str),
+                "ADE_NONEXISTENT_TEST_ENV",
+                "nonexistent-cli"
+            )
+            .is_err(),
+            "non-executable binary_override must fail"
+        );
+        assert!(
+            resolve_driver_binary_with_override(
+                Some("/definitely/missing/binary"),
+                "ADE_NONEXISTENT_TEST_ENV",
+                "nonexistent-cli"
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_driver_binary_with_override(
+                Some("bad\0bin"),
+                "ADE_NONEXISTENT_TEST_ENV",
+                "nonexistent-cli"
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonical_executable_path_rejects_non_utf8_symlink_target() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let non_utf8_name = OsStr::from_bytes(b"cli-\xff-bin");
+        let target = tmp.path().join(non_utf8_name);
+        // Some filesystems (e.g. macOS APFS) reject non-UTF-8 filenames at creation;
+        // if creation fails, skip cleanly while still testing on UTF-8-permissive Unix FS.
+        if std::fs::write(&target, "#!/bin/sh\nexit 0\n").is_err() {
+            return;
+        }
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&target, perms).unwrap();
+
+        let link = tmp.path().join("utf8-link");
+        symlink(&target, &link).unwrap();
+        let link_str = link.to_str().unwrap();
+        assert!(
+            resolve_driver_binary_with_override(
+                Some(link_str),
+                "ADE_NONEXISTENT_TEST_ENV",
+                "nonexistent-cli"
+            )
+            .is_err(),
+            "symlink resolving to non-UTF-8 executable path must fail instead of lossy conversion"
+        );
     }
 }

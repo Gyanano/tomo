@@ -403,6 +403,17 @@ async fn execute_recipe_on_tree(
         });
     }
 
+    // F-02: Always include global settings.json literal(s) in denied_read_paths for both
+    // verification and baseline rerun sandboxes (never denying ~/.tomo as a whole).
+    let mut denied_read_paths = recipe.denied_read_paths.clone();
+    for p in crate::settings::canonical_settings_deny_paths(
+        &crate::settings::default_settings_path(),
+    ) {
+        if !denied_read_paths.contains(&p) {
+            denied_read_paths.push(p);
+        }
+    }
+
     let spec = CommandSpec {
         program: recipe.program.clone(),
         args: recipe.args.clone(),
@@ -410,9 +421,11 @@ async fn execute_recipe_on_tree(
         env_allowlist: BTreeMap::new(), // Zero credentials, zero Bot caches
         network_allowed: false,
         writable_paths: vec![],
-        denied_read_paths: recipe.denied_read_paths.clone(),
+        denied_read_paths,
         kernel_port: None,
         read_only_cwd: false,
+        auto_system_proxy: false,
+        proxy_env_overrides: BTreeMap::new(),
     };
     let prepared = match sandbox.prepare(&spec) {
         Ok(p) => p,
@@ -578,6 +591,29 @@ pub(crate) async fn execute_sandboxed_verification_without_permit(
         .detail
         .map(|d| format!(", detail={d}"))
         .unwrap_or_default();
+    let failure_snippet = if outcome != TerminalVerifyOutcome::Passed {
+        let raw = if !exec.stderr.trim().is_empty() {
+            exec.stderr.trim()
+        } else {
+            exec.stdout.trim()
+        };
+        if raw.is_empty() {
+            String::new()
+        } else {
+            let compact: String = raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" | ")
+                .chars()
+                .take(280)
+                .collect();
+            format!(", output={compact}")
+        }
+    } else {
+        String::new()
+    };
     let count_part = observed_tests
         .map(|n| format!(", tests_passed={n}"))
         .unwrap_or_default();
@@ -586,7 +622,7 @@ pub(crate) async fn execute_sandboxed_verification_without_permit(
         verification_id,
         outcome,
         evidence_summary: format!(
-            "outcome={outcome:?}, env={env_id}{count_part}{baseline_note}{detail_part}"
+            "outcome={outcome:?}, env={env_id}{count_part}{baseline_note}{detail_part}{failure_snippet}"
         ),
         verified,
         anti_tamper_reasons,

@@ -17,6 +17,7 @@ import {
   XCircle,
 } from "@phosphor-icons/react";
 import type { AttemptEvent, InboxItem, ViewsSnapshot } from "@/lib/types";
+import { translateDriver, translateState, useI18n } from "@/lib/i18n";
 import {
   getAttemptDiff,
   getAttemptDriver,
@@ -31,10 +32,8 @@ import {
 } from "@/lib/selectors";
 import {
   cn,
-  driverLabel,
   formatClock,
   formatElapsed,
-  READONLY_TOOLTIP,
   stateTone,
 } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -95,14 +94,18 @@ export function ThreadView({
   onApprove,
   onOpenReject,
 }: ThreadViewProps) {
+  const { t } = useI18n();
   const [followUp, setFollowUp] = useState("");
   const endRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef<HTMLDivElement | null>(null);
 
   const wiDiff = views?.diffs.work_items[String(workItemId)];
   const dagNode = views?.dag.nodes[String(workItemId)];
-  const title = wiDiff?.title || dagNode?.title || `Work item #${workItemId}`;
-  const wiState = wiDiff?.state || dagNode?.state || "Unknown";
+  const title =
+    wiDiff?.title ||
+    dagNode?.title ||
+    t("thread.workItemFallback", { id: workItemId });
+  const wiState = wiDiff?.state || dagNode?.state || t("common.unknown");
 
   const attemptIds = getAttemptIdsForWorkItem(views, workItemId);
   const activeAttemptId =
@@ -168,29 +171,31 @@ export function ThreadView({
     await onFollowUp(activeAttemptId, text);
   };
 
-  const disabledReason = !hasToken ? READONLY_TOOLTIP : undefined;
+  const disabledReason = !hasToken ? t("common.readonlyTooltip") : undefined;
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-bg-base">
       {/* Header */}
       <header className="flex flex-col gap-2 border-b border-border bg-bg-surface px-4 py-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span className="font-mono text-[11px] text-fg-subtle shrink-0">
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="shrink-0 font-mono text-[11px] text-fg-subtle">
               #{workItemId}
             </span>
             <h1 className="truncate text-sm font-semibold text-fg">{title}</h1>
-            <Badge variant={stateTone(wiState)}>{wiState}</Badge>
+            <Badge variant={stateTone(wiState)}>
+              {translateState(t, wiState)}
+            </Badge>
             {isRunning && (
               <Badge variant="info">
                 <SpinnerGap className="h-3 w-3 animate-spin" />
-                Running
+                {t("thread.running")}
               </Badge>
             )}
             {isReviewing && (
               <Badge variant="accent">
                 <SpinnerGap className="h-3 w-3 animate-spin" />
-                Reviewing
+                {t("thread.reviewing")}
               </Badge>
             )}
           </div>
@@ -201,11 +206,10 @@ export function ThreadView({
                 <DropdownMenu>
                   <Tip
                     label={
-                      !hasToken
-                        ? READONLY_TOOLTIP
-                        : workspaceId === null
-                          ? "No workspace assigned to this attempt"
-                          : "Open or hand over worktree"
+                      disabledReason ??
+                      (workspaceId === null
+                        ? t("thread.noWorkspaceTooltip")
+                        : t("thread.editorTooltip"))
                     }
                   >
                     <span>
@@ -216,7 +220,7 @@ export function ThreadView({
                           disabled={!hasToken || workspaceId === null}
                         >
                           <Code className="h-3.5 w-3.5" />
-                          Editor
+                          {t("thread.editor")}
                           <CaretDown className="h-3 w-3 text-fg-muted" />
                         </Button>
                       </DropdownMenuTrigger>
@@ -224,7 +228,9 @@ export function ThreadView({
                   </Tip>
                   <DropdownMenuContent align="end">
                     <DropdownMenuLabel>
-                      Workspace {workspaceId !== null ? `#${workspaceId}` : ""}
+                      {t("thread.workspaceLabel", {
+                        id: workspaceId !== null ? `#${workspaceId}` : "",
+                      })}
                     </DropdownMenuLabel>
                     <DropdownMenuItem
                       onSelect={() =>
@@ -232,7 +238,7 @@ export function ThreadView({
                         onEditorAction(workspaceId, "read_only")
                       }
                     >
-                      Open Read-Only
+                      {t("thread.openReadOnly")}
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onSelect={() =>
@@ -240,7 +246,7 @@ export function ThreadView({
                         onEditorAction(workspaceId, "take_over")
                       }
                     >
-                      Take Over
+                      {t("thread.takeOver")}
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
@@ -249,7 +255,7 @@ export function ThreadView({
                         onEditorAction(workspaceId, "return")
                       }
                     >
-                      Return to Bot
+                      {t("thread.returnToBot")}
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -259,10 +265,10 @@ export function ThreadView({
                     label={
                       disabledReason ??
                       (isReviewing
-                        ? "Cross-review already running for this attempt"
+                        ? t("thread.reviewAlreadyRunning")
                         : isRunning
-                          ? "Wait for the running driver to finish before reviewing"
-                          : "Run independent cross-review")
+                          ? t("thread.waitBeforeReview")
+                          : t("thread.runCrossReview"))
                     }
                   >
                     <span>
@@ -277,7 +283,9 @@ export function ThreadView({
                           ) : (
                             <CheckCircle className="h-3.5 w-3.5" />
                           )}
-                          {isReviewing ? "Reviewing..." : "Cross-Review"}
+                          {isReviewing
+                            ? t("thread.reviewingEllipsis")
+                            : t("thread.crossReview")}
                           <CaretDown className="h-3 w-3 text-fg-muted" />
                         </Button>
                       </DropdownMenuTrigger>
@@ -287,25 +295,24 @@ export function ThreadView({
                     <DropdownMenuItem
                       onSelect={() => onReview(activeAttemptId, "claude")}
                     >
-                      Review with Claude
+                      {t("thread.reviewWithClaude")}
                     </DropdownMenuItem>
                     <DropdownMenuItem
                       onSelect={() => onReview(activeAttemptId, "codex")}
                     >
-                      Review with Codex
+                      {t("thread.reviewWithCodex")}
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
 
                 <Tip
                   label={
-                    !hasToken
-                      ? READONLY_TOOLTIP
-                      : isReviewing
-                        ? "Wait for cross-review to finish before merging"
-                        : isRunning
-                          ? "Wait for the running driver to finish before merging"
-                          : "Run frozen verify recipe and merge candidate"
+                    disabledReason ??
+                    (isReviewing
+                      ? t("thread.waitReviewBeforeMerge")
+                      : isRunning
+                        ? t("thread.waitDriverBeforeMerge")
+                        : t("thread.verifyMergeTooltip"))
                   }
                 >
                   <span>
@@ -317,13 +324,13 @@ export function ThreadView({
                     >
                       <GitMerge className="h-3.5 w-3.5" />
                       {busyAction === `verify-${activeAttemptId}`
-                        ? "Verifying..."
-                        : "Verify & Merge"}
+                        ? t("thread.verifying")
+                        : t("thread.verifyAndMerge")}
                     </Button>
                   </span>
                 </Tip>
 
-                <Tip label={disabledReason ?? "Abort this attempt"}>
+                <Tip label={disabledReason ?? t("thread.abortTooltip")}>
                   <span>
                     <Button
                       variant="danger"
@@ -332,7 +339,7 @@ export function ThreadView({
                       onClick={() => onAbort(activeAttemptId)}
                     >
                       <StopCircle className="h-3.5 w-3.5" />
-                      Abort
+                      {t("thread.abort")}
                     </Button>
                   </span>
                 </Tip>
@@ -340,14 +347,20 @@ export function ThreadView({
             )}
 
             <Tip
-              label={inspectorOpen ? "Hide Diff Drawer" : "Show Diff Drawer"}
+              label={
+                inspectorOpen
+                  ? t("thread.hideDiffDrawer")
+                  : t("thread.showDiffDrawer")
+              }
             >
               <Button
                 variant={inspectorOpen ? "secondary" : "outline"}
                 size="icon-sm"
                 onClick={onToggleInspector}
                 aria-label={
-                  inspectorOpen ? "Hide Diff Drawer" : "Show Diff Drawer"
+                  inspectorOpen
+                    ? t("thread.hideDiffDrawer")
+                    : t("thread.showDiffDrawer")
                 }
               >
                 <GitDiff className="h-4 w-4" />
@@ -372,26 +385,32 @@ export function ThreadView({
                     type="button"
                     onClick={() => onSelectAttempt(aid)}
                     className={cn(
-                      "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors",
+                      "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors",
                       aSelected
                         ? "border-accent/50 bg-accent-soft text-fg"
-                        : "border-border bg-bg-elevated text-fg-muted hover:text-fg hover:border-border-strong",
+                        : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
                     )}
                   >
                     {(aRun || aReview) && (
                       <SpinnerGap className="h-3 w-3 animate-spin text-accent" />
                     )}
-                    <span className="font-mono">Attempt #{aid}</span>
+                    <span className="font-mono">
+                      {t("thread.attemptTab", { id: aid })}
+                    </span>
                     <span className="text-fg-subtle">({aDriver})</span>
-                    {aReview && <Badge variant="accent">reviewing</Badge>}
-                    {isWinner && <Badge variant="ok">winner</Badge>}
+                    {aReview && (
+                      <Badge variant="accent">{t("thread.reviewingTag")}</Badge>
+                    )}
+                    {isWinner && (
+                      <Badge variant="ok">{t("thread.winnerTag")}</Badge>
+                    )}
                   </button>
                 );
               })}
             </div>
             {meta && (
-              <div className="hidden md:flex items-center gap-3 text-[11px] text-fg-subtle font-mono shrink-0">
-                <span>turns:{meta.turns_used}</span>
+              <div className="hidden shrink-0 items-center gap-3 font-mono text-[11px] text-fg-subtle md:flex">
+                <span>{t("thread.turns", { count: meta.turns_used })}</span>
                 <span>{formatElapsed(meta.elapsed_ms)}</span>
                 <span>{meta.sandbox_tier}</span>
               </div>
@@ -401,11 +420,11 @@ export function ThreadView({
       </header>
 
       {/* Event stream */}
-      <ScrollArea viewportRef={viewportRef} className="flex-1 min-h-0">
+      <ScrollArea viewportRef={viewportRef} className="min-h-0 flex-1">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 py-5">
           {activeAttemptId === null ? (
             <div className="rounded-lg border border-border bg-bg-surface p-6 text-center text-xs text-fg-subtle">
-              No attempts have started for this WorkItem yet.
+              {t("thread.noAttempts")}
             </div>
           ) : (
             <>
@@ -413,9 +432,9 @@ export function ThreadView({
               {meta?.prompt && (
                 <div className="rounded-lg border border-border-strong bg-bg-surface p-4">
                   <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                    <span>Prompt</span>
-                    <span className="font-mono normal-case font-normal">
-                      {driverLabel(driver)} / {meta.sandbox_tier}
+                    <span>{t("thread.prompt")}</span>
+                    <span className="font-mono font-normal normal-case">
+                      {translateDriver(t, driver)} / {meta.sandbox_tier}
                     </span>
                   </div>
                   <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg">
@@ -424,7 +443,7 @@ export function ThreadView({
                 </div>
               )}
 
-              {/* Verify outcome banner when present */}
+              {/* Verify outcome banner */}
               {diff &&
                 diff.verify_outcome &&
                 diff.verify_outcome.toLowerCase() !== "none" &&
@@ -445,10 +464,14 @@ export function ThreadView({
                   >
                     <span className="flex items-center gap-2 font-medium">
                       <ShieldCheck className="h-4 w-4 shrink-0" />
-                      Verification: {diff.verify_outcome}
+                      {t("thread.verificationLabel", {
+                        outcome: translateState(t, diff.verify_outcome),
+                      })}
                     </span>
                     <span className="font-mono text-[11px] opacity-80">
-                      {diff.changed_paths.length} changed
+                      {t("thread.changedCount", {
+                        count: diff.changed_paths.length,
+                      })}
                     </span>
                   </div>
                 )}
@@ -459,14 +482,12 @@ export function ThreadView({
                   <EventCard key={`${ev.seq}-${ev.ts_ms}`} event={ev} />
                 ))
               ) : rawLogs.length > 0 ? (
-                rawLogs.map((line, i) => (
-                  <LogLineCard key={i} line={line} />
-                ))
+                rawLogs.map((line, i) => <LogLineCard key={i} line={line} />)
               ) : (
                 <div className="rounded-lg border border-border bg-bg-surface p-6 text-center text-xs text-fg-subtle">
                   {isRunning
-                    ? "Waiting for agent output..."
-                    : "No events recorded for this attempt yet."}
+                    ? t("thread.waitingForOutput")
+                    : t("thread.noEvents")}
                 </div>
               )}
 
@@ -517,15 +538,17 @@ export function ThreadView({
                 disabled={!hasToken || isBusy || busyAction !== null}
                 placeholder={
                   !hasToken
-                    ? READONLY_TOOLTIP
+                    ? t("common.readonlyTooltip")
                     : isReviewing
-                      ? "Cross-review is running..."
+                      ? t("thread.followUpReviewing")
                       : isRunning
-                        ? "Agent is running..."
-                        : `Send a follow-up to Attempt #${activeAttemptId}...`
+                        ? t("thread.followUpRunning")
+                        : t("thread.followUpPlaceholder", {
+                            id: activeAttemptId,
+                          })
                 }
                 rows={1}
-                className="min-h-[36px] max-h-36 flex-1 border-transparent bg-transparent px-1.5 py-1.5 text-[13px] focus-visible:ring-0 focus-visible:border-transparent"
+                className="max-h-36 min-h-[36px] flex-1 border-transparent bg-transparent px-1.5 py-1.5 text-[13px] focus-visible:border-transparent focus-visible:ring-0"
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
                     e.preventDefault();
@@ -536,12 +559,12 @@ export function ThreadView({
               <Tip
                 label={
                   !hasToken
-                    ? READONLY_TOOLTIP
+                    ? t("common.readonlyTooltip")
                     : isReviewing
-                      ? "Cross-review is running..."
+                      ? t("thread.followUpReviewing")
                       : isRunning
-                        ? "Agent is running..."
-                        : "Send follow-up (Enter)"
+                        ? t("thread.followUpRunning")
+                        : t("thread.followUpSendTooltip")
                 }
               >
                 <span>
@@ -555,7 +578,7 @@ export function ThreadView({
                       busyAction !== null
                     }
                     onClick={() => void handleSendFollowUp()}
-                    aria-label="Send follow-up"
+                    aria-label={t("thread.followUpAria")}
                   >
                     {isBusy ? (
                       <SpinnerGap className="h-4 w-4 animate-spin" />
@@ -571,14 +594,17 @@ export function ThreadView({
             <div className="mt-1.5 flex items-center justify-between px-1 text-[10px] text-fg-subtle">
               <span>
                 {isReviewing
-                  ? "Cross-review is running... follow-up unlocks when review completes."
+                  ? t("thread.followUpHintReviewing")
                   : isRunning
-                    ? "Agent is running... follow-up unlocks when turn completes."
-                    : "Enter to send, Shift+Enter for newline."}
+                    ? t("thread.followUpHintRunning")
+                    : t("thread.followUpHintIdle")}
               </span>
               {diff && (
                 <span className="font-mono">
-                  {diff.state} / {diff.changed_paths.length} files
+                  {t("thread.filesMeta", {
+                    state: translateState(t, diff.state),
+                    count: diff.changed_paths.length,
+                  })}
                 </span>
               )}
             </div>
@@ -590,6 +616,7 @@ export function ThreadView({
 }
 
 function EventCard({ event }: { event: AttemptEvent }) {
+  const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const k = event.kind.toLowerCase();
   const titleLower = event.title.toLowerCase();
@@ -611,7 +638,7 @@ function EventCard({ event }: { event: AttemptEvent }) {
         <div className="mb-1 flex items-center justify-between gap-2">
           <span className="flex items-center gap-1.5 text-[11px] font-semibold text-accent">
             <CheckCircle className="h-3.5 w-3.5" />
-            {event.title || "Cross-Review"}
+            {event.title || t("thread.defaultReviewTitle")}
           </span>
           <span className="font-mono text-[10px] text-fg-subtle">
             {formatClock(event.ts_ms)}
@@ -649,7 +676,7 @@ function EventCard({ event }: { event: AttemptEvent }) {
             ) : (
               <ShieldCheck className="h-3.5 w-3.5" />
             )}
-            {event.title || "Verification"}
+            {event.title || t("thread.defaultVerifyTitle")}
           </span>
           <span className="font-mono text-[10px] text-fg-subtle">
             {formatClock(event.ts_ms)}
@@ -665,13 +692,13 @@ function EventCard({ event }: { event: AttemptEvent }) {
   if (isTool) {
     return (
       <Collapsible open={open} onOpenChange={setOpen}>
-        <div className="rounded-md border border-border bg-bg-surface overflow-hidden">
+        <div className="overflow-hidden rounded-md border border-border bg-bg-surface">
           <CollapsibleTrigger asChild>
             <button
               type="button"
-              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] hover:bg-bg-hover transition-colors"
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] transition-colors hover:bg-bg-hover"
             >
-              <span className="flex items-center gap-2 min-w-0">
+              <span className="flex min-w-0 items-center gap-2">
                 {open ? (
                   <CaretDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
                 ) : (
@@ -682,14 +709,14 @@ function EventCard({ event }: { event: AttemptEvent }) {
                   {event.title || event.kind}
                 </span>
               </span>
-              <span className="font-mono text-[10px] text-fg-subtle shrink-0">
+              <span className="shrink-0 font-mono text-[10px] text-fg-subtle">
                 {formatClock(event.ts_ms)}
               </span>
             </button>
           </CollapsibleTrigger>
           <CollapsibleContent>
             {event.detail && (
-              <pre className="border-t border-border bg-bg-base p-3 font-mono text-[11px] leading-relaxed text-fg-muted whitespace-pre-wrap break-words max-h-72 overflow-y-auto thin-scroll">
+              <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words border-t border-border bg-bg-base p-3 font-mono text-[11px] leading-relaxed text-fg-muted thin-scroll">
                 {event.detail}
               </pre>
             )}
@@ -710,7 +737,9 @@ function EventCard({ event }: { event: AttemptEvent }) {
     >
       <div className="mb-1 flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-fg-subtle">
         <span className="font-semibold">{event.title || event.kind}</span>
-        <span className="font-mono normal-case">{formatClock(event.ts_ms)}</span>
+        <span className="font-mono normal-case">
+          {formatClock(event.ts_ms)}
+        </span>
       </div>
       <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg">
         {event.detail}
@@ -725,20 +754,20 @@ function LogLineCard({ line }: { line: string }) {
 
   if (isReview) {
     return (
-      <div className="rounded-lg border border-accent/35 bg-accent-soft px-3.5 py-2.5 text-xs text-fg whitespace-pre-wrap break-words">
+      <div className="whitespace-pre-wrap break-words rounded-lg border border-accent/35 bg-accent-soft px-3.5 py-2.5 text-xs text-fg">
         {line}
       </div>
     );
   }
   if (isVerify) {
     return (
-      <div className="rounded-lg border border-status-ok/35 bg-status-ok-soft px-3.5 py-2.5 font-mono text-[11px] text-fg whitespace-pre-wrap break-words">
+      <div className="whitespace-pre-wrap break-words rounded-lg border border-status-ok/35 bg-status-ok-soft px-3.5 py-2.5 font-mono text-[11px] text-fg">
         {line}
       </div>
     );
   }
   return (
-    <div className="rounded-md border border-border bg-bg-surface px-3 py-2 font-mono text-[11px] leading-relaxed text-fg-muted whitespace-pre-wrap break-words">
+    <div className="whitespace-pre-wrap break-words rounded-md border border-border bg-bg-surface px-3 py-2 font-mono text-[11px] leading-relaxed text-fg-muted">
       {line}
     </div>
   );
@@ -759,22 +788,26 @@ function AttentionCard({
   onReject: () => void;
   onVerifyMerge: () => void;
 }) {
+  const { t } = useI18n();
   const att = item.attention;
   const hasApprovalDigest = Boolean(att.manifest_digest_hex || att.request_id);
+  const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
 
   return (
     <div className="rounded-lg border border-status-warn/45 bg-status-warn-soft p-4">
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex items-start gap-2 min-w-0">
-          <WarningCircle className="h-4 w-4 shrink-0 text-status-warn mt-0.5" />
+        <div className="flex min-w-0 items-start gap-2">
+          <WarningCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-warn" />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-1.5">
               <span className="text-xs font-semibold text-fg">
-                Attention Required: {att.reason}
+                {t("thread.attentionTitle", { reason: att.reason })}
               </span>
-              {att.blocking && <Badge variant="warn">blocking</Badge>}
+              {att.blocking && (
+                <Badge variant="warn">{t("thread.blocking")}</Badge>
+              )}
             </div>
-            <p className="mt-1 text-xs text-fg-muted break-words">
+            <p className="mt-1 break-words text-xs text-fg-muted">
               {att.summary}
             </p>
           </div>
@@ -785,10 +818,10 @@ function AttentionCard({
         <div className="mt-3 flex flex-col gap-1 rounded-md border border-status-warn/25 bg-bg-base/70 p-2.5">
           <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-status-warn">
             <ShieldWarning className="h-3.5 w-3.5" />
-            Protected paths
+            {t("thread.protectedPaths")}
           </div>
           {att.protected_paths.map((p) => (
-            <div key={p} className="font-mono text-[11px] text-fg break-all">
+            <div key={p} className="break-all font-mono text-[11px] text-fg">
               {p}
             </div>
           ))}
@@ -797,7 +830,7 @@ function AttentionCard({
 
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {hasApprovalDigest && (
-          <Tip label={!hasToken ? READONLY_TOOLTIP : undefined}>
+          <Tip label={readonlyTip}>
             <span>
               <Button
                 variant="success"
@@ -806,12 +839,12 @@ function AttentionCard({
                 onClick={onApprove}
               >
                 <CheckCircle className="h-3.5 w-3.5" />
-                Approve
+                {t("thread.approve")}
               </Button>
             </span>
           </Tip>
         )}
-        <Tip label={!hasToken ? READONLY_TOOLTIP : undefined}>
+        <Tip label={readonlyTip}>
           <span>
             <Button
               variant="danger"
@@ -820,12 +853,12 @@ function AttentionCard({
               onClick={onReject}
             >
               <XCircle className="h-3.5 w-3.5" />
-              Reject
+              {t("thread.reject")}
             </Button>
           </span>
         </Tip>
         {typeof att.attempt_id === "number" && (
-          <Tip label={!hasToken ? READONLY_TOOLTIP : undefined}>
+          <Tip label={readonlyTip}>
             <span>
               <Button
                 variant="outline"
@@ -834,7 +867,7 @@ function AttentionCard({
                 onClick={onVerifyMerge}
               >
                 <GitMerge className="h-3.5 w-3.5" />
-                Verify & Merge
+                {t("thread.verifyAndMerge")}
               </Button>
             </span>
           </Tip>

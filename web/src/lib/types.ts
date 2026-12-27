@@ -144,6 +144,7 @@ export interface CreateTaskBody {
   sandbox_tier: string;
   depends_on?: number[];
   verify_recipe?: VerifyRecipeBody | null;
+  auto_review?: boolean;
 }
 
 export interface CreateTaskResponse {
@@ -205,6 +206,90 @@ export type ArbiterCommandBody =
 
 export type AppView = "threads" | "inbox" | "board" | "dag" | "timeline";
 export type WsStatus = "connected" | "reconnecting" | "offline";
-export type ThemeMode = "dark" | "light";
+export type ThemeMode = "dark" | "light" | "system";
+export type ResolvedTheme = "dark" | "light";
 export type DriverChoice = "claude" | "codex" | "compare" | "mock";
+export type ReviewDriverChoice = "auto" | "claude" | "codex" | "mock";
 export type SandboxChoice = "native" | "local";
+export type LocaleCode =
+  | "en"
+  | "zh-CN"
+  | "zh-TW"
+  | "ja"
+  | "ko"
+  | "es"
+  | "fr"
+  | "de";
+export type LanguageSetting = "auto" | LocaleCode;
+export type WorkflowMode = "single" | "compare" | "fullstack_dag";
+
+export interface WorkflowPreset {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  builtin: boolean;
+  mode: WorkflowMode;
+  driver: DriverChoice;
+  auto_review: boolean;
+  prompt_prefix: string;
+  second_stage_title: string;
+  second_stage_prompt_prefix: string;
+  verify_program: string;
+  verify_args: string[];
+}
+
+export interface DetectedEditor {
+  id: string;
+  label: string;
+  command: string;
+  available: boolean;
+}
+
+export interface KernelLocks {
+  untrusted_min_sandbox: string;
+  zero_verify_merge_forbidden: boolean;
+  offline_verify_no_proxy: boolean;
+}
+
+export interface UserSettings {
+  language: LanguageSetting;
+  theme: ThemeMode;
+  editor: string;
+  auto_open_diff: boolean;
+  default_driver: DriverChoice;
+  default_review_driver: ReviewDriverChoice;
+  default_sandbox_tier: SandboxChoice;
+  max_concurrency: number;
+  claude_bin: string;
+  codex_bin: string;
+  claude_keep_user_mcp: boolean;
+  codex_keep_user_mcp: boolean;
+  auto_system_proxy: boolean;
+  http_proxy: string;
+  https_proxy: string;
+  all_proxy: string;
+  no_proxy: string;
+  default_verify_program: string;
+  default_verify_args: string[];
+  workflows: WorkflowPreset[];
+}
+
+export interface SettingsResponse {
+  settings: UserSettings;
+  settings_path: string;
+  installed_clis: string[];
+  detected_editors: DetectedEditor[];
+  kernel_locks: KernelLocks;
+}
+
+export interface SaveSettingsResponse {
+  ok: boolean;
+  settings: UserSettings;
+}
+
+export interface RedetectResponse {
+  ok: boolean;
+  installed_clis: string[];
+  detected_editors: DetectedEditor[];
+}

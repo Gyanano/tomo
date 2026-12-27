@@ -94,6 +94,18 @@ export function parseArgs(raw: string): string[] {
   return out;
 }
 
+export function formatArgs(args: string[]): string {
+  return args
+    .map((arg) => {
+      if (!arg) return '""';
+      if (/[\s"'\\]/.test(arg)) {
+        return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+      }
+      return arg;
+    })
+    .join(" ");
+}
+
 export function stateTone(
   state: string,
 ): "ok" | "warn" | "danger" | "info" | "neutral" {

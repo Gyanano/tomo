@@ -1489,3 +1489,578 @@ async fn live_diff_followup_and_readonly_review() {
         Some(ade_kernel::server::AttemptOpState::UnknownQuarantined)
     );
 }
+
+#[tokio::test]
+async fn settings_api_persistence_validation_redetect_and_auto_review() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4).unwrap();
+    let settings_path = tomo_home.join("config").join("settings.json");
+    let initial_settings = ade_kernel::settings::load_settings(&settings_path);
+
+    let port = 49215u16;
+    let token = generate_session_token();
+    let state = AppState::new_with_settings(
+        kernel,
+        token.clone(),
+        port,
+        "echo".into(),
+        "alice".into(),
+        initial_settings,
+        settings_path.clone(),
+    );
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+
+    // 1. GET /api/v1/query/settings returns defaults, path, detected lists, and kernel locks
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/query/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(get_resp.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    assert_eq!(get_json["settings"]["language"], "auto");
+    assert_eq!(get_json["settings"]["theme"], "dark");
+    assert_eq!(get_json["settings"]["workflows"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        get_json["settings_path"].as_str().unwrap(),
+        settings_path.to_string_lossy()
+    );
+    assert!(get_json["installed_clis"].is_array());
+    assert!(get_json["detected_editors"].is_array());
+    assert_eq!(get_json["kernel_locks"]["untrusted_min_sandbox"], "native");
+    assert_eq!(get_json["kernel_locks"]["zero_verify_merge_forbidden"], true);
+    assert_eq!(get_json["kernel_locks"]["offline_verify_no_proxy"], true);
+
+    // 2. PUT /api/v1/arbiter/settings without token -> 401
+    let mut payload = get_json["settings"].clone();
+    let unauth_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_put.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. PUT /api/v1/arbiter/settings with forbidden `sh` verify program -> 400
+    let mut bad_payload = payload.clone();
+    bad_payload["default_verify_program"] = serde_json::json!("sh");
+    let bad_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_put.status(), StatusCode::BAD_REQUEST);
+
+    // 4. PUT /api/v1/arbiter/settings with valid payload -> persists atomically & reloads from disk
+    payload["language"] = serde_json::json!("zh-CN");
+    payload["theme"] = serde_json::json!("light");
+    payload["max_concurrency"] = serde_json::json!(6);
+    payload["http_proxy"] = serde_json::json!("http://127.0.0.1:7890");
+    payload["default_verify_program"] = serde_json::json!("test");
+    payload["default_verify_args"] = serde_json::json!(["-f", "app.txt"]);
+
+    let ok_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_put.status(), StatusCode::OK);
+    let ok_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(ok_put.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    assert_eq!(ok_json["ok"], true);
+    assert_eq!(ok_json["settings"]["language"], "zh-CN");
+    assert_eq!(ok_json["settings"]["max_concurrency"], 6);
+
+    assert!(settings_path.exists(), "settings.json must be written to disk");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "settings.json must have 0600 permissions");
+    }
+    let reloaded = ade_kernel::settings::load_settings(&settings_path);
+    assert_eq!(reloaded.language, "zh-CN");
+    assert_eq!(reloaded.theme, "light");
+    assert_eq!(reloaded.max_concurrency, 6);
+    assert_eq!(reloaded.http_proxy, "http://127.0.0.1:7890");
+    assert_eq!(reloaded.default_verify_program, "test");
+    assert_eq!(reloaded.default_verify_args, vec!["-f", "app.txt"]);
+
+    // 5. POST /api/v1/arbiter/settings/redetect enforces auth & refreshes CLI/editor lists
+    let unauth_redetect = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/settings/redetect")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_redetect.status(), StatusCode::UNAUTHORIZED);
+
+    let ok_redetect = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/settings/redetect")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_redetect.status(), StatusCode::OK);
+    let rd_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(ok_redetect.into_body(), 256 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(rd_json["ok"], true);
+    assert!(rd_json["installed_clis"].is_array());
+    assert!(rd_json["detected_editors"].is_array());
+
+    // 6. auto_review: true on mock task automatically emits [review] events cleanly after turn completion
+    let task_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Auto-review mock task",
+                        "prompt": "Generate summary and auto-review",
+                        "driver": "mock",
+                        "sandbox_tier": test_sandbox_tier(),
+                        "auto_review": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(task_resp.status(), StatusCode::OK);
+    let task_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(task_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let aid = task_json["attempt_ids"][0].as_u64().unwrap();
+
+    let mut saw_auto_review = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        if let Some(evts) = vj["attempt_events"][aid.to_string()].as_array() {
+            let has_assistant = evts.iter().any(|e| e["kind"] == "assistant");
+            let has_review_verdict = evts.iter().any(|e| {
+                e["kind"] == "review" && e["detail"].as_str().unwrap_or("").contains("Verdict")
+            });
+            let active_empty = vj["active_reviews"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false);
+            if has_assistant && has_review_verdict && active_empty {
+                saw_auto_review = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_auto_review,
+        "auto_review: true MUST automatically run read-only mock review and emit [review] verdict"
+    );
+    assert_eq!(
+        state.kernel.lock().await.attempts[&ade_proto::AttemptId(aid)].state,
+        ade_proto::AttemptState::WaitingHuman
+    );
+
+    // 6b. F-04(A): Pre-set `review_cancel_requested` (simulating Abort racing before reviewer
+    // handle registration) -> POST /review MUST reject with 409, NOT spawn, clear the flag,
+    // and return attempt_ops cleanly to Idle!
+    state
+        .review_cancel_requested
+        .lock()
+        .unwrap()
+        .insert(ade_proto::AttemptId(aid));
+    let cancel_race_rev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/review"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "reviewer_driver": "mock" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancel_race_rev.status(), StatusCode::CONFLICT);
+    assert!(!state
+        .review_cancel_requested
+        .lock()
+        .unwrap()
+        .contains(&ade_proto::AttemptId(aid)));
+    assert_eq!(
+        state
+            .attempt_ops
+            .lock()
+            .unwrap()
+            .get(&ade_proto::AttemptId(aid))
+            .copied(),
+        Some(ade_kernel::server::AttemptOpState::Idle)
+    );
+
+    // 7. F-01: Public GET /api/v1/query/settings MUST redact proxy credentials, while
+    // authenticated GET /api/v1/arbiter/settings returns full unredacted credentials (and rejects unauth -> 401).
+    let mut cred_payload = ok_json["settings"].clone();
+    cred_payload["http_proxy"] = serde_json::json!("http://alice:supersecret@127.0.0.1:7890");
+    cred_payload["https_proxy"] = serde_json::json!("https://bob:topsecret@127.0.0.1:7891");
+    let put_cred = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cred_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_cred.status(), StatusCode::OK);
+
+    let pub_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/query/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_get.status(), StatusCode::OK);
+    let pub_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(pub_get.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    assert_eq!(pub_json["settings"]["http_proxy"], "http://***@127.0.0.1:7890");
+    assert_eq!(pub_json["settings"]["https_proxy"], "https://***@127.0.0.1:7891");
+    assert!(!pub_json.to_string().contains("supersecret"));
+    assert!(!pub_json.to_string().contains("topsecret"));
+
+    let unauth_arbiter_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_arbiter_get.status(), StatusCode::UNAUTHORIZED);
+
+    let auth_arbiter_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auth_arbiter_get.status(), StatusCode::OK);
+    let auth_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(auth_arbiter_get.into_body(), 256 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        auth_json["settings"]["http_proxy"],
+        "http://alice:supersecret@127.0.0.1:7890"
+    );
+
+    // 8. F-05: Forbidden verify programs (`echo`, `python3`) rejected on PUT /api/v1/arbiter/settings
+    for bad_prog in ["echo", "python3"] {
+        let mut p = cred_payload.clone();
+        p["default_verify_program"] = serde_json::json!(bad_prog);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/arbiter/settings")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                    .header("x-ade-arbiter-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(p.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected {bad_prog} rejected");
+    }
+
+    // 9. F-04: Review MUST be rejected (409) when attempt is Cancelled OR workspace is not Leased!
+    let ws_id = {
+        let k = state.kernel.lock().await;
+        k.attempts[&ade_proto::AttemptId(aid)].workspace_id.unwrap()
+    };
+    {
+        let decision = ade_policy::arbiter::AuthenticatedHumanDecision::from_verified_channel(
+            "alice".to_string(),
+            ade_policy::arbiter::AuthMethod::IpcSessionSecret,
+        )
+        .unwrap();
+        let mut k = state.kernel.lock().await;
+        k.abort_attempt_with_stop_confirmation(&decision, ade_proto::AttemptId(aid), true, 9999)
+            .unwrap();
+    }
+    let rev_cancelled = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/review"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "reviewer_driver": "mock" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_cancelled.status(), StatusCode::CONFLICT);
+
+    // Even if AttemptState were WaitingHuman, a Retained workspace MUST still be rejected with 409!
+    {
+        let mut k = state.kernel.lock().await;
+        k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().state =
+            ade_proto::AttemptState::WaitingHuman;
+        assert_eq!(
+            k.workspaces.state(ws_id),
+            Some(ade_proto::WorkspaceState::Retained)
+        );
+    }
+    let rev_retained = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/review"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "reviewer_driver": "mock" }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rev_retained.status(),
+        StatusCode::CONFLICT,
+        "review MUST reject workspace in Retained state"
+    );
+
+    // 10. F-10: Invalid editor spec MUST fail with 400 BEFORE human_takeover is invoked,
+    // AND a failing launch after human_takeover MUST roll back the takeover lease to Retained!
+    {
+        state.settings.write().await.editor = "app:-n".to_string();
+    }
+    let bad_ed_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/open-editor")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "workspace_id": ws_id.0, "mode": "take_over" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ed_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        state.kernel.lock().await.workspaces.state(ws_id),
+        Some(ade_proto::WorkspaceState::Retained),
+        "invalid editor spec MUST reject BEFORE calling human_takeover"
+    );
+
+    // Nonexistent editor binary passes parse_editor_spec, takes over workspace, fails spawn -> 500,
+    // and MUST roll back human_takeover via human_return back to Retained!
+    {
+        state.settings.write().await.editor = "/nonexistent/tomo-missing-editor-bin".to_string();
+    }
+    let fail_launch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/open-editor")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "workspace_id": ws_id.0, "mode": "take_over" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_launch_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        state.kernel.lock().await.workspaces.state(ws_id),
+        Some(ade_proto::WorkspaceState::Retained),
+        "failed editor launch MUST roll back human_takeover lease to Retained"
+    );
+
+    // Because takeover was rolled back on spawn failure, a subsequent valid takeover (`echo`) succeeds!
+    {
+        state.settings.write().await.editor = "echo".to_string();
+    }
+    let ok_takeover_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/open-editor")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "workspace_id": ws_id.0, "mode": "take_over" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_takeover_resp.status(),
+        StatusCode::OK,
+        "takeover lease MUST have been rolled back when prior editor spawn failed"
+    );
+    assert_eq!(
+        state.kernel.lock().await.workspaces.state(ws_id),
+        Some(ade_proto::WorkspaceState::Leased)
+    );
+
+    // 11. F-06 & F-09: Symlinked & oversized settings.json rejected cleanly on load/save
+    let sym_dir = tmp.path().join("sym-test");
+    fs::create_dir_all(&sym_dir).unwrap();
+    let oversized_path = sym_dir.join("oversized.json");
+    fs::write(
+        &oversized_path,
+        format!(
+            "{{\"language\":\"zh-CN\",\"http_proxy\":\"{}\"}}",
+            "x".repeat((ade_kernel::MAX_SETTINGS_BYTES as usize) + 128)
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        ade_kernel::settings::load_settings(&oversized_path).language,
+        "auto",
+        "oversized settings file MUST fall back to defaults"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_settings = sym_dir.join("sym-settings.json");
+        symlink(&settings_path, &sym_settings).unwrap();
+        assert_eq!(
+            ade_kernel::settings::load_settings(&sym_settings).language,
+            "auto",
+            "symlinked settings.json MUST be refused via O_NOFOLLOW"
+        );
+        assert!(
+            ade_kernel::settings::save_settings_atomic(
+                &sym_settings,
+                &ade_kernel::UserSettings::default()
+            )
+            .is_err(),
+            "save_settings_atomic MUST refuse symlink target"
+        );
+    }
+}

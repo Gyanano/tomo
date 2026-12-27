@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { FileCode, ShieldWarning } from "@phosphor-icons/react";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 
@@ -123,6 +124,7 @@ export function DiffViewer({
   sourceLabel?: string;
   loading?: boolean;
 }) {
+  const { t } = useI18n();
   const [selectedFile, setSelectedFile] = useState<string>("__all__");
   const parsed = useMemo(() => parseUnifiedDiff(diffText), [diffText]);
   const protectedSet = useMemo(() => new Set(protectedPaths), [protectedPaths]);
@@ -153,12 +155,16 @@ export function DiffViewer({
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="text-[11px] font-medium text-fg-muted">
-            {allFiles.length} {allFiles.length === 1 ? "file" : "files"} changed
+            {allFiles.length === 1
+              ? t("diff.fileChanged", { count: allFiles.length })
+              : t("diff.filesChanged", { count: allFiles.length })}
           </span>
           {sourceLabel && <Badge variant="neutral">{sourceLabel}</Badge>}
         </div>
         {loading && (
-          <span className="text-[11px] text-fg-subtle">Refreshing...</span>
+          <span className="text-[11px] text-fg-subtle">
+            {t("diff.refreshing")}
+          </span>
         )}
       </div>
 
@@ -174,7 +180,7 @@ export function DiffViewer({
                 : "text-fg-muted hover:bg-bg-hover hover:text-fg",
             )}
           >
-            <span>All changed files</span>
+            <span>{t("diff.allFiles")}</span>
             <span className="font-mono text-[10px] text-fg-subtle">
               {allFiles.length}
             </span>
@@ -218,9 +224,7 @@ export function DiffViewer({
 
       {visibleSections.length === 0 ? (
         <div className="rounded-md border border-border bg-bg-base p-4 text-center text-xs text-fg-subtle">
-          {diffText.trim()
-            ? "No diff hunks match the selected file."
-            : "No diff available yet."}
+          {diffText.trim() ? t("diff.noMatch") : t("diff.noneYet")}
         </div>
       ) : (
         <div className="flex flex-col gap-3">
@@ -235,7 +239,7 @@ export function DiffViewer({
                 </span>
                 <span className="flex items-center gap-1.5 font-mono text-[10px] shrink-0 whitespace-nowrap">
                   {protectedSet.has(section.path) && (
-                    <Badge variant="warn">protected</Badge>
+                    <Badge variant="warn">{t("diff.protectedBadge")}</Badge>
                   )}
                   <span className="text-status-ok">+{section.additions}</span>
                   <span className="text-status-danger">-{section.deletions}</span>

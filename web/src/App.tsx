@@ -1,32 +1,42 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Command,
+  GearSix,
   GitDiff,
+  Plus,
   SidebarSimple,
   SpinnerGap,
-  Command,
-  Plus,
 } from "@phosphor-icons/react";
 import type {
   AppView,
   CreateTaskBody,
+  DetectedEditor,
   InboxItem,
+  KernelLocks,
+  LanguageSetting,
   LiveDiffResponse,
+  ResolvedTheme,
   ThemeMode,
+  UserSettings,
   ViewsSnapshot,
   WsStatus,
 } from "@/lib/types";
 import {
   createTask,
   fetchLiveDiff,
+  fetchSettings,
   fetchViews,
   openEditor,
   readArbiterToken,
+  redetectSettings,
   requestReview,
+  saveSettings,
   sendCommand,
   sendFollowUp,
   verifyAndMerge,
   wsReadonlyUrl,
 } from "@/lib/api";
+import { LANG_STORAGE_KEY, isLanguageSetting, useI18n } from "@/lib/i18n";
 import {
   buildThreadSummaries,
   getAttemptDiff,
@@ -48,6 +58,7 @@ import { BoardView } from "@/components/BoardView";
 import { DagView } from "@/components/DagView";
 import { TimelineView } from "@/components/TimelineView";
 import { CommandPalette } from "@/components/CommandPalette";
+import { SettingsDialog } from "@/components/SettingsDialog";
 import { RejectDialog, type RejectTarget } from "@/components/RejectDialog";
 import { Toasts, type ToastMessage } from "@/components/Toasts";
 
@@ -57,19 +68,45 @@ const BACKOFF_MS = [1000, 2000, 5000];
 function readInitialTheme(): ThemeMode {
   try {
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === "light" || saved === "dark") return saved;
+    if (saved === "light" || saved === "dark" || saved === "system") {
+      return saved;
+    }
   } catch {
     // Ignore storage errors.
   }
   return "dark";
 }
 
+function getSystemTheme(): ResolvedTheme {
+  if (typeof window === "undefined" || !window.matchMedia) return "dark";
+  return window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+
 export function App() {
+  const { t, languageSetting, setLanguageSetting } = useI18n();
+
   const [token, setToken] = useState<string | null>(() => readArbiterToken());
-  const [theme, setTheme] = useState<ThemeMode>(() => readInitialTheme());
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() =>
+    readInitialTheme(),
+  );
+  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() =>
+    getSystemTheme(),
+  );
   const [views, setViews] = useState<ViewsSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [wsStatus, setWsStatus] = useState<WsStatus>("reconnecting");
+
+  // Settings state from backend
+  const [settings, setSettings] = useState<UserSettings | null>(null);
+  const [settingsPath, setSettingsPath] = useState("~/.tomo/settings.json");
+  const [settingsClis, setSettingsClis] = useState<string[] | null>(null);
+  const [detectedEditors, setDetectedEditors] = useState<DetectedEditor[]>([]);
+  const [kernelLocks, setKernelLocks] = useState<KernelLocks | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [redetecting, setRedetecting] = useState(false);
 
   const [activeView, setActiveView] = useState<AppView>("threads");
   const [selectedWorkItemId, setSelectedWorkItemId] = useState<number | null>(
@@ -98,6 +135,15 @@ export function App() {
   const refreshTimerRef = useRef<number | null>(null);
   const lastCursorRef = useRef<number>(-1);
   const hasAutoSelectedRef = useRef(false);
+  const hasAppliedServerPrefsRef = useRef(false);
+
+  const resolvedTheme: ResolvedTheme =
+    themeMode === "system" ? systemTheme : themeMode;
+
+  const installedClis = useMemo(
+    () => settingsClis ?? views?.installed_clis ?? [],
+    [settingsClis, views?.installed_clis],
+  );
 
   const pushToast = useCallback(
     (kind: ToastMessage["kind"], title: string, detail?: string) => {
@@ -105,7 +151,7 @@ export function App() {
       setToasts((prev) => [...prev.slice(-4), { id, kind, title, detail }]);
       if (kind !== "error") {
         window.setTimeout(() => {
-          setToasts((prev) => prev.filter((t) => t.id !== id));
+          setToasts((prev) => prev.filter((item) => item.id !== id));
         }, 4200);
       }
     },
@@ -113,22 +159,34 @@ export function App() {
   );
 
   const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+    setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
 
-  // Theme class + localStorage
+  // Track prefers-color-scheme changes for "system" theme mode.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (ev: MediaQueryListEvent) => {
+      setSystemTheme(ev.matches ? "dark" : "light");
+    };
+    setSystemTheme(mq.matches ? "dark" : "light");
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // Apply resolved theme class + persist mode in localStorage.
   useEffect(() => {
     const root = document.documentElement;
     root.classList.remove("dark", "light");
-    root.classList.add(theme);
+    root.classList.add(resolvedTheme);
     try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+      window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
     } catch {
       // Ignore storage errors.
     }
-  }, [theme]);
+  }, [resolvedTheme, themeMode]);
 
-  // Listen for hash token changes
+  // Listen for hash token changes.
   useEffect(() => {
     const onHash = () => setToken(readArbiterToken());
     window.addEventListener("hashchange", onHash);
@@ -149,19 +207,76 @@ export function App() {
     return () => window.removeEventListener("resize", onResize);
   }, []);
 
-  // Global Cmd+K / Ctrl+K shortcut
+  const handleNewThread = useCallback((deps: number[] = []) => {
+    setComposerDeps(deps);
+    setActiveView("threads");
+    setComposing(true);
+    if (window.innerWidth < 1024) setSidebarOpen(false);
+  }, []);
+
+  // Global Alma-style shortcuts: Cmd+K, Cmd+N, Cmd+B, Cmd+,
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
         e.preventDefault();
+        setSettingsOpen(false);
         setPaletteOpen((prev) => !prev);
+      } else if (key === ",") {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setSettingsOpen((prev) => !prev);
+      } else if (key === "n") {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setSettingsOpen(false);
+        handleNewThread([]);
+      } else if (key === "b") {
+        e.preventDefault();
+        setSidebarOpen((prev) => !prev);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [handleNewThread]);
 
-  // Fetch views snapshot
+  // Fetch settings from backend (authenticated when token present, redacted fallback otherwise).
+  const refreshSettings = useCallback(async () => {
+    try {
+      const data = await fetchSettings(token);
+      setSettings(data.settings);
+      setSettingsPath(data.settings_path);
+      setSettingsClis(data.installed_clis);
+      setDetectedEditors(data.detected_editors);
+      setKernelLocks(data.kernel_locks);
+
+      if (!hasAppliedServerPrefsRef.current) {
+        hasAppliedServerPrefsRef.current = true;
+        try {
+          const savedLang = window.localStorage.getItem(LANG_STORAGE_KEY);
+          if (!savedLang && isLanguageSetting(data.settings.language)) {
+            setLanguageSetting(data.settings.language);
+          }
+          const savedTheme = window.localStorage.getItem(THEME_STORAGE_KEY);
+          if (
+            !savedTheme &&
+            (data.settings.theme === "dark" ||
+              data.settings.theme === "light" ||
+              data.settings.theme === "system")
+          ) {
+            setThemeMode(data.settings.theme);
+          }
+        } catch {
+          // Ignore storage errors.
+        }
+      }
+    } catch {
+      // Non-fatal: UI still operates with local defaults.
+    }
+  }, [token, setLanguageSetting]);
+
+  // Fetch views snapshot.
   const refreshViews = useCallback(async () => {
     try {
       const data = await fetchViews();
@@ -169,7 +284,6 @@ export function App() {
       setViews(data);
       setLoadError(null);
 
-      // Select latest thread only on initial load if tasks already exist.
       if (!hasAutoSelectedRef.current) {
         hasAutoSelectedRef.current = true;
         const summaries = buildThreadSummaries(data);
@@ -203,7 +317,11 @@ export function App() {
     };
   }, [refreshViews]);
 
-  // WebSocket /ws/readonly with exponential backoff (1s -> 2s -> 5s)
+  useEffect(() => {
+    void refreshSettings();
+  }, [refreshSettings]);
+
+  // WebSocket /ws/readonly with exponential backoff (1s -> 2s -> 5s).
   useEffect(() => {
     let cancelled = false;
     let ws: WebSocket | null = null;
@@ -367,26 +485,62 @@ export function App() {
   const hasToken = Boolean(token);
 
   const handleToggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
-  }, []);
+    setThemeMode(resolvedTheme === "dark" ? "light" : "dark");
+  }, [resolvedTheme]);
 
-  const handleSelectView = useCallback((v: AppView) => {
-    setActiveView(v);
-    if (v === "board") {
-      setInspectorOpen(false);
-    }
-    if (v === "threads" && selectedWorkItemId === null) {
-      setComposing(true);
-    }
-    if (window.innerWidth < 1024) setSidebarOpen(false);
-  }, [selectedWorkItemId]);
+  const handleSaveSettings = useCallback(
+    async (next: UserSettings) => {
+      setSavingSettings(true);
+      try {
+        const res = await saveSettings(token, next);
+        setSettings(res.settings);
+        setLanguageSetting(res.settings.language);
+        setThemeMode(res.settings.theme);
+        pushToast("success", t("settings.settingsSaved"));
+      } catch (err) {
+        pushToast(
+          "error",
+          t("settings.settingsSaveFailed"),
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        setSavingSettings(false);
+      }
+    },
+    [token, setLanguageSetting, pushToast, t],
+  );
 
-  const handleNewThread = useCallback((deps: number[] = []) => {
-    setComposerDeps(deps);
-    setActiveView("threads");
-    setComposing(true);
-    if (window.innerWidth < 1024) setSidebarOpen(false);
-  }, []);
+  const handleRedetect = useCallback(async () => {
+    setRedetecting(true);
+    try {
+      const res = await redetectSettings(token);
+      setSettingsClis(res.installed_clis);
+      setDetectedEditors(res.detected_editors);
+      pushToast("success", t("settings.redetectDone"));
+    } catch (err) {
+      pushToast(
+        "error",
+        t("settings.redetectFailed"),
+        err instanceof Error ? err.message : String(err),
+      );
+    } finally {
+      setRedetecting(false);
+    }
+  }, [token, pushToast, t]);
+
+  const handleSelectView = useCallback(
+    (v: AppView) => {
+      setActiveView(v);
+      if (v === "board") {
+        setInspectorOpen(false);
+      }
+      if (v === "threads" && selectedWorkItemId === null) {
+        setComposing(true);
+      }
+      if (window.innerWidth < 1024) setSidebarOpen(false);
+    },
+    [selectedWorkItemId],
+  );
 
   const handleSelectThread = useCallback(
     (workItemId: number) => {
@@ -394,9 +548,12 @@ export function App() {
       setSelectedAttemptId(getPrimaryAttemptId(views, workItemId));
       setComposing(false);
       setActiveView("threads");
+      if (settings?.auto_open_diff && window.innerWidth >= 1100) {
+        setInspectorOpen(true);
+      }
       if (window.innerWidth < 1024) setSidebarOpen(false);
     },
-    [views],
+    [views, settings?.auto_open_diff],
   );
 
   const handleOpenAttempt = useCallback(
@@ -405,9 +562,12 @@ export function App() {
       setSelectedAttemptId(attemptId);
       setComposing(false);
       setActiveView("threads");
+      if (settings?.auto_open_diff && window.innerWidth >= 1100) {
+        setInspectorOpen(true);
+      }
       if (window.innerWidth < 1024) setSidebarOpen(false);
     },
-    [],
+    [settings?.auto_open_diff],
   );
 
   const handleCreateTask = useCallback(
@@ -418,10 +578,12 @@ export function App() {
         pushToast(
           "success",
           res.status === "blocked"
-            ? `Task #${res.work_item_id} queued (blocked on dependencies)`
-            : `Task #${res.work_item_id} started`,
+            ? t("toast.taskBlocked", { id: res.work_item_id })
+            : t("toast.taskStarted", { id: res.work_item_id }),
           res.attempt_ids.length > 0
-            ? `Attempts: ${res.attempt_ids.map((id) => `#${id}`).join(", ")}`
+            ? t("toast.attemptsList", {
+                list: res.attempt_ids.map((id) => `#${id}`).join(", "),
+              })
             : undefined,
         );
         setSelectedWorkItemId(res.work_item_id);
@@ -429,11 +591,14 @@ export function App() {
         setComposing(false);
         setComposerDeps([]);
         setActiveView("threads");
+        if (settings?.auto_open_diff && window.innerWidth >= 1100) {
+          setInspectorOpen(true);
+        }
         await refreshViews();
       } catch (err) {
         pushToast(
           "error",
-          "Failed to start task",
+          t("toast.taskFailed"),
           err instanceof Error ? err.message : String(err),
         );
         throw err;
@@ -441,7 +606,47 @@ export function App() {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews],
+    [token, pushToast, refreshViews, settings?.auto_open_diff, t],
+  );
+
+  const handleCreateFullstackDag = useCallback(
+    async (stage1: CreateTaskBody, stage2: CreateTaskBody) => {
+      setBusyAction("create-task");
+      try {
+        const first = await createTask(token, stage1);
+        const second = await createTask(token, {
+          ...stage2,
+          depends_on: [first.work_item_id],
+        });
+        pushToast(
+          "success",
+          t("toast.dagStarted", {
+            first: first.work_item_id,
+            second: second.work_item_id,
+          }),
+          t("toast.dagDetail"),
+        );
+        setSelectedWorkItemId(first.work_item_id);
+        setSelectedAttemptId(first.attempt_ids[0] ?? null);
+        setComposing(false);
+        setComposerDeps([]);
+        setActiveView("threads");
+        if (settings?.auto_open_diff && window.innerWidth >= 1100) {
+          setInspectorOpen(true);
+        }
+        await refreshViews();
+      } catch (err) {
+        pushToast(
+          "error",
+          t("toast.taskFailed"),
+          err instanceof Error ? err.message : String(err),
+        );
+        throw err;
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [token, pushToast, refreshViews, settings?.auto_open_diff, t],
   );
 
   const handleFollowUp = useCallback(
@@ -453,14 +658,14 @@ export function App() {
       } catch (err) {
         pushToast(
           "error",
-          `Follow-up failed for Attempt #${attemptId}`,
+          t("toast.followUpFailed", { id: attemptId }),
           err instanceof Error ? err.message : String(err),
         );
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews],
+    [token, pushToast, refreshViews, t],
   );
 
   const handleReview = useCallback(
@@ -470,21 +675,21 @@ export function App() {
         const res = await requestReview(token, attemptId, reviewerDriver);
         pushToast(
           "success",
-          `Cross-review started for Attempt #${attemptId}`,
-          `Reviewer: ${res.reviewer_driver}`,
+          t("toast.reviewStarted", { id: attemptId }),
+          t("toast.reviewerDetail", { driver: res.reviewer_driver }),
         );
         await refreshViews();
       } catch (err) {
         pushToast(
           "error",
-          `Cross-review failed for Attempt #${attemptId}`,
+          t("toast.reviewFailed", { id: attemptId }),
           err instanceof Error ? err.message : String(err),
         );
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews],
+    [token, pushToast, refreshViews, t],
   );
 
   const handleVerifyMerge = useCallback(
@@ -494,21 +699,23 @@ export function App() {
         const res = await verifyAndMerge(token, attemptId);
         pushToast(
           "success",
-          `Verify & Merge: ${res.outcome}`,
-          res.backup_ref ? `Backup ref: ${res.backup_ref}` : undefined,
+          t("toast.verifyResult", { outcome: res.outcome }),
+          res.backup_ref
+            ? t("toast.backupRef", { ref: res.backup_ref })
+            : undefined,
         );
         await refreshViews();
       } catch (err) {
         pushToast(
           "error",
-          `Verify & Merge failed for Attempt #${attemptId}`,
+          t("toast.verifyFailed", { id: attemptId }),
           err instanceof Error ? err.message : String(err),
         );
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews],
+    [token, pushToast, refreshViews, t],
   );
 
   const handleAbort = useCallback(
@@ -516,19 +723,19 @@ export function App() {
       setBusyAction(`abort-${attemptId}`);
       try {
         await sendCommand(token, { kind: "Abort", attempt_id: attemptId });
-        pushToast("info", `Abort sent for Attempt #${attemptId}`);
+        pushToast("info", t("toast.abortSent", { id: attemptId }));
         await refreshViews();
       } catch (err) {
         pushToast(
           "error",
-          `Abort failed for Attempt #${attemptId}`,
+          t("toast.abortFailed", { id: attemptId }),
           err instanceof Error ? err.message : String(err),
         );
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews],
+    [token, pushToast, refreshViews, t],
   );
 
   const handleApprove = useCallback(
@@ -543,19 +750,19 @@ export function App() {
           manifest_digest_hex: att.manifest_digest_hex,
           dedupe_key: att.dedupe_key,
         });
-        pushToast("success", "Approved pending action");
+        pushToast("success", t("toast.approved"));
         await refreshViews();
       } catch (err) {
         pushToast(
           "error",
-          "Approval failed",
+          t("toast.approveFailed"),
           err instanceof Error ? err.message : String(err),
         );
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews],
+    [token, pushToast, refreshViews, t],
   );
 
   const handleRejectSubmit = useCallback(
@@ -569,20 +776,20 @@ export function App() {
           comment,
           dedupe_key: target.dedupeKey,
         });
-        pushToast("info", "Action rejected with comment");
+        pushToast("info", t("toast.rejected"));
         setRejectTarget(null);
         await refreshViews();
       } catch (err) {
         pushToast(
           "error",
-          "Reject failed",
+          t("toast.rejectFailed"),
           err instanceof Error ? err.message : String(err),
         );
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews],
+    [token, pushToast, refreshViews, t],
   );
 
   const handleEditorAction = useCallback(
@@ -597,28 +804,35 @@ export function App() {
             kind: "ReturnWorkspace",
             workspace_id: workspaceId,
           });
-          pushToast("info", `Workspace #${workspaceId} returned to bot`);
+          pushToast("info", t("toast.workspaceReturned", { id: workspaceId }));
         } else {
           await openEditor(token, workspaceId, action);
           pushToast(
             "success",
             action === "take_over"
-              ? `Took over Workspace #${workspaceId}`
-              : `Opened Workspace #${workspaceId} read-only`,
+              ? t("toast.workspaceTakenOver", { id: workspaceId })
+              : t("toast.workspaceOpenedReadOnly", { id: workspaceId }),
           );
         }
         await refreshViews();
       } catch (err) {
         pushToast(
           "error",
-          `Editor action failed for Workspace #${workspaceId}`,
+          t("toast.editorFailed", { id: workspaceId }),
           err instanceof Error ? err.message : String(err),
         );
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews],
+    [token, pushToast, refreshViews, t],
+  );
+
+  const handleLiveLanguageChange = useCallback(
+    (lang: LanguageSetting) => {
+      setLanguageSetting(lang);
+    },
+    [setLanguageSetting],
   );
 
   const showMobileChrome = !sidebarOpen;
@@ -634,12 +848,13 @@ export function App() {
               onClick={() => setSidebarOpen(false)}
               aria-hidden="true"
             />
-            <div className="fixed inset-y-0 left-0 z-40 shadow-xl lg:static lg:z-auto lg:shadow-none flex h-full">
+            <div className="fixed inset-y-0 left-0 z-40 flex h-full shadow-xl lg:static lg:z-auto lg:shadow-none">
               <Sidebar
                 views={views}
+                installedClis={installedClis}
                 wsStatus={wsStatus}
                 hasToken={hasToken}
-                theme={theme}
+                resolvedTheme={resolvedTheme}
                 activeView={activeView}
                 selectedWorkItemId={selectedWorkItemId}
                 composing={composing}
@@ -650,6 +865,7 @@ export function App() {
                 onSelectThread={handleSelectThread}
                 onToggleTheme={handleToggleTheme}
                 onOpenPalette={() => setPaletteOpen(true)}
+                onOpenSettings={() => setSettingsOpen(true)}
                 onCollapse={() => setSidebarOpen(false)}
               />
             </div>
@@ -662,43 +878,55 @@ export function App() {
           {showMobileChrome && (
             <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg-surface px-3">
               <div className="flex items-center gap-1.5">
-                <Tip label="Expand sidebar">
+                <Tip label={t("sidebar.expand")}>
                   <Button
                     variant="ghost"
                     size="icon-sm"
                     onClick={() => setSidebarOpen(true)}
-                    aria-label="Expand sidebar"
+                    aria-label={t("sidebar.expand")}
                   >
                     <SidebarSimple className="h-4 w-4" />
                   </Button>
                 </Tip>
-                <span className="text-xs font-semibold text-fg">TOMO</span>
+                <span className="text-xs font-semibold text-fg">
+                  {t("sidebar.brand")}
+                </span>
                 <Button
                   variant="ghost"
                   size="sm"
                   onClick={() => handleNewThread([])}
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  New
+                  {t("common.new")}
                 </Button>
               </div>
               <div className="flex items-center gap-1">
-                <Tip label="Command palette (Cmd+K)">
+                <Tip label={`${t("sidebar.settings")} (⌘,)`}>
+                  <Button
+                    variant="ghost"
+                    size="icon-sm"
+                    onClick={() => setSettingsOpen(true)}
+                    aria-label={t("sidebar.settings")}
+                  >
+                    <GearSix className="h-4 w-4" />
+                  </Button>
+                </Tip>
+                <Tip label={t("sidebar.paletteShortcut")}>
                   <Button
                     variant="ghost"
                     size="icon-sm"
                     onClick={() => setPaletteOpen(true)}
-                    aria-label="Open command palette"
+                    aria-label={t("sidebar.openPalette")}
                   >
                     <Command className="h-4 w-4" />
                   </Button>
                 </Tip>
-                <Tip label="Toggle Diff Drawer">
+                <Tip label={t("sidebar.toggleDiffDrawer")}>
                   <Button
                     variant={inspectorOpen ? "secondary" : "ghost"}
                     size="icon-sm"
                     onClick={() => setInspectorOpen((p) => !p)}
-                    aria-label="Toggle Diff Drawer"
+                    aria-label={t("sidebar.toggleDiffDrawer")}
                   >
                     <GitDiff className="h-4 w-4" />
                   </Button>
@@ -709,14 +937,14 @@ export function App() {
 
           {/* Error banner if initial/refresh fetch fails */}
           {loadError && (
-            <div className="flex items-center justify-between gap-3 border-b border-status-danger/35 bg-status-danger-soft px-4 py-2 text-xs text-status-danger shrink-0">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-status-danger/35 bg-status-danger-soft px-4 py-2 text-xs text-status-danger">
               <span className="truncate font-mono">{loadError}</span>
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => void refreshViews()}
               >
-                Retry
+                {t("common.retry")}
               </Button>
             </div>
           )}
@@ -725,16 +953,18 @@ export function App() {
           {!views && !loadError ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-xs text-fg-muted">
               <SpinnerGap className="h-4 w-4 animate-spin text-accent" />
-              Connecting to TOMO kernel...
+              {t("common.connecting")}
             </div>
           ) : activeView === "threads" ? (
             composing || selectedWorkItemId === null ? (
               <Composer
                 views={views}
+                settings={settings}
                 hasToken={hasToken}
                 busy={busyAction === "create-task"}
                 initialDependsOn={composerDeps}
                 onSubmit={handleCreateTask}
+                onSubmitFullstackDag={handleCreateFullstackDag}
               />
             ) : (
               <ThreadView
@@ -792,7 +1022,7 @@ export function App() {
             />
             <div
               className={cn(
-                "fixed inset-y-0 right-0 z-40 w-[min(380px,100vw)] max-w-full lg:static lg:z-auto lg:w-[380px] flex h-full",
+                "fixed inset-y-0 right-0 z-40 flex h-full w-[min(380px,100vw)] max-w-full lg:static lg:z-auto lg:w-[380px]",
               )}
             >
               <InspectorDrawer
@@ -812,15 +1042,35 @@ export function App() {
           threads={threads}
           selectedAttemptId={effectiveAttemptId}
           hasToken={hasToken}
-          theme={theme}
+          resolvedTheme={resolvedTheme}
           onSelectView={handleSelectView}
           onSelectThread={handleSelectThread}
           onNewThread={() => handleNewThread([])}
           onToggleInspector={() => setInspectorOpen((p) => !p)}
+          onOpenSettings={() => setSettingsOpen(true)}
           onToggleTheme={handleToggleTheme}
           onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
           onReview={(aid) => void handleReview(aid)}
           onAbort={(aid) => void handleAbort(aid)}
+        />
+
+        <SettingsDialog
+          open={settingsOpen}
+          onOpenChange={setSettingsOpen}
+          hasToken={hasToken}
+          settings={settings}
+          settingsPath={settingsPath}
+          installedClis={installedClis}
+          detectedEditors={detectedEditors}
+          kernelLocks={kernelLocks}
+          saving={savingSettings}
+          redetecting={redetecting}
+          currentLanguage={languageSetting}
+          currentTheme={themeMode}
+          onLiveLanguageChange={handleLiveLanguageChange}
+          onLiveThemeChange={setThemeMode}
+          onSave={handleSaveSettings}
+          onRedetect={handleRedetect}
         />
 
         <RejectDialog

@@ -1,4 +1,5 @@
 import type { ViewsSnapshot } from "@/lib/types";
+import { translateState, useI18n } from "@/lib/i18n";
 import { stateTone } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -19,6 +20,7 @@ export function BoardView({
   views: ViewsSnapshot | null;
   onSelectThread: (workItemId: number) => void;
 }) {
+  const { t } = useI18n();
   const columns = views?.kanban.columns ?? {};
   const extraKeys = Object.keys(columns).filter(
     (k) => !COLUMN_ORDER.some((o) => o.toLowerCase() === k.toLowerCase()),
@@ -34,35 +36,34 @@ export function BoardView({
     return matchKey ? columns[matchKey] : [];
   };
 
-  const visibleColumns = allColumns.filter((col) => resolveCards(col).length > 0);
+  const visibleColumns = allColumns.filter(
+    (col) => resolveCards(col).length > 0,
+  );
 
   return (
-    <div className="flex h-full flex-col bg-bg-base p-4 sm:p-6 min-h-0">
-      <div className="mb-4 flex flex-col gap-1 shrink-0">
-        <h1 className="text-base font-semibold text-fg">Board</h1>
-        <p className="text-xs text-fg-muted">
-          WorkItems grouped by lifecycle state. Click any card to open its
-          thread.
-        </p>
+    <div className="flex h-full min-h-0 flex-col bg-bg-base p-4 sm:p-6">
+      <div className="mb-4 flex shrink-0 flex-col gap-1">
+        <h1 className="text-base font-semibold text-fg">{t("board.title")}</h1>
+        <p className="text-xs text-fg-muted">{t("board.subtitle")}</p>
       </div>
 
       {visibleColumns.length === 0 ? (
         <div className="rounded-lg border border-dashed border-border bg-bg-surface p-8 text-center text-xs text-fg-subtle">
-          No WorkItems on the board yet.
+          {t("board.empty")}
         </div>
       ) : (
-        <ScrollArea horizontal className="flex-1 min-h-0">
-          <div className="flex gap-3 pb-4 min-h-full items-start">
+        <ScrollArea horizontal className="min-h-0 flex-1">
+          <div className="flex min-h-full items-start gap-3 pb-4">
             {visibleColumns.map((col) => {
               const cards = resolveCards(col);
               return (
                 <div
                   key={col}
-                  className="flex min-w-[190px] w-[220px] shrink-0 flex-col rounded-lg border border-border bg-bg-surface"
+                  className="flex w-[220px] min-w-[190px] shrink-0 flex-col rounded-lg border border-border bg-bg-surface"
                 >
                   <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
-                    <span className="text-xs font-semibold text-fg truncate">
-                      {col}
+                    <span className="truncate text-xs font-semibold text-fg">
+                      {translateState(t, col)}
                     </span>
                     <Badge variant={stateTone(col)}>{cards.length}</Badge>
                   </div>
@@ -80,12 +81,12 @@ export function BoardView({
                           </span>
                           <Badge variant="neutral">{card.trust}</Badge>
                         </div>
-                        <div className="text-xs font-medium text-fg leading-snug break-words">
+                        <div className="break-words text-xs font-medium leading-snug text-fg">
                           {card.title}
                         </div>
                         {typeof card.winner_attempt_id === "number" && (
                           <div className="font-mono text-[10px] text-status-ok">
-                            winner: #{card.winner_attempt_id}
+                            {t("board.winner", { id: card.winner_attempt_id })}
                           </div>
                         )}
                       </button>

@@ -6,6 +6,7 @@ pub mod orchestrator;
 pub mod recovery;
 #[cfg(feature = "server")]
 pub mod server;
+pub mod settings;
 pub mod trace_emitter;
 pub mod verify;
 pub mod wal;
@@ -22,6 +23,12 @@ pub use orchestrator::{
     PreparedVerification, ResumeStrategy, WorkItemRecord,
 };
 pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, RevalidatedRuntimeState};
+pub use settings::{
+    canonical_settings_deny_paths, default_settings_path, default_workflows, load_settings,
+    redact_proxy_url, save_settings_atomic, save_settings_atomic_detailed,
+    settings_path_overlaps_repo, validate_settings, validate_verify_program, SaveSettingsOutcome,
+    UserSettings, WorkflowPreset, MAX_SETTINGS_BYTES,
+};
 pub use trace_emitter::export_wal_events_to_jsonl;
 pub use verify::{
     inspect_anti_tampering, parse_observed_test_count, run_sandboxed_verification,

@@ -34,6 +34,13 @@ pub struct CommandSpec {
     /// When `true`, the sandbox physically denies all writes inside `cwd`
     /// (even if `cwd` lies under a writable parent such as `TMPDIR` or `/private/tmp`).
     pub read_only_cwd: bool,
+    /// When `true` (and `network_allowed == true`), bridges macOS system proxy via `scutil --proxy`
+    /// unless proxy vars are already present or `ADE_DISABLE_SYSTEM_PROXY=1`.
+    pub auto_system_proxy: bool,
+    /// Per-command allowlisted proxy environment overrides (`HTTP_PROXY`, `HTTPS_PROXY`,
+    /// `ALL_PROXY`, `NO_PROXY`, and lowercase equivalents). Strictly ignored when
+    /// `network_allowed == false`.
+    pub proxy_env_overrides: BTreeMap<String, String>,
 }
 
 /// Prepared command keeping any temporary sandbox profile file alive until execution ends.
@@ -95,6 +102,31 @@ const PROXY_ENV_KEYS: &[&str] = &[
     "https_proxy",
     "all_proxy",
 ];
+
+const ALLOWED_PROXY_OVERRIDE_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+fn proxy_case_counterpart(key: &str) -> Option<&'static str> {
+    match key {
+        "HTTP_PROXY" => Some("http_proxy"),
+        "http_proxy" => Some("HTTP_PROXY"),
+        "HTTPS_PROXY" => Some("https_proxy"),
+        "https_proxy" => Some("HTTPS_PROXY"),
+        "ALL_PROXY" => Some("all_proxy"),
+        "all_proxy" => Some("ALL_PROXY"),
+        "NO_PROXY" => Some("no_proxy"),
+        "no_proxy" => Some("NO_PROXY"),
+        _ => None,
+    }
+}
 
 fn format_proxy_authority(host: &str, port: &str) -> String {
     if host.contains(':') && !host.starts_with('[') {
@@ -217,6 +249,8 @@ fn detect_macos_system_proxy() -> &'static BTreeMap<String, String> {
 fn build_sanitized_env_inner(
     allowlist: &BTreeMap<String, String>,
     network_allowed: bool,
+    auto_system_proxy: bool,
+    proxy_env_overrides: &BTreeMap<String, String>,
     system_proxy_disabled: bool,
     host_env: impl Fn(&str) -> Option<String>,
     system_proxy: impl FnOnce() -> BTreeMap<String, String>,
@@ -234,7 +268,8 @@ fn build_sanitized_env_inner(
             }
         }
     }
-    // Copy explicit non-secret allowlist entries; block known credential env vars defensively.
+    // Copy explicit non-secret allowlist entries; block known credential env vars defensively,
+    // and strip any proxy keys whenever network_allowed == false (F-14).
     for (k, v) in allowlist {
         let up = k.to_ascii_uppercase();
         if up.contains("TOKEN")
@@ -247,16 +282,49 @@ fn build_sanitized_env_inner(
         {
             continue;
         }
+        if !network_allowed
+            && matches!(
+                up.as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            )
+        {
+            continue;
+        }
         env.insert(k.clone(), v.clone());
     }
-    // macOS system proxy auto-bridge: NEVER inject when network_allowed == false.
-    if network_allowed && !system_proxy_disabled {
-        let has_proxy = PROXY_ENV_KEYS
-            .iter()
-            .any(|k| env.get(*k).is_some_and(|v| !v.trim().is_empty()));
-        if !has_proxy {
-            for (k, v) in system_proxy() {
-                env.entry(k).or_insert(v);
+    // Per-turn proxy overrides and macOS system proxy auto-bridge:
+    // STRICTLY ignored whenever network_allowed == false.
+    if network_allowed {
+        let mut valid_overrides: BTreeMap<String, String> = BTreeMap::new();
+        for (k, v) in proxy_env_overrides {
+            if !ALLOWED_PROXY_OVERRIDE_KEYS.contains(&k.as_str()) {
+                continue;
+            }
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+                continue;
+            }
+            valid_overrides.insert(k.clone(), trimmed.to_string());
+        }
+        for (k, v) in &valid_overrides {
+            env.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &valid_overrides {
+            if let Some(counterpart) = proxy_case_counterpart(k) {
+                if !valid_overrides.contains_key(counterpart) {
+                    env.insert(counterpart.to_string(), v.clone());
+                }
+            }
+        }
+
+        if auto_system_proxy && !system_proxy_disabled {
+            let has_proxy = PROXY_ENV_KEYS
+                .iter()
+                .any(|k| env.get(*k).is_some_and(|v| !v.trim().is_empty()));
+            if !has_proxy {
+                for (k, v) in system_proxy() {
+                    env.entry(k).or_insert(v);
+                }
             }
         }
     }
@@ -266,6 +334,8 @@ fn build_sanitized_env_inner(
 fn build_sanitized_env(
     allowlist: &BTreeMap<String, String>,
     network_allowed: bool,
+    auto_system_proxy: bool,
+    proxy_env_overrides: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let host_env = |key: &str| std::env::var(key).ok();
     #[cfg(target_os = "macos")]
@@ -274,6 +344,8 @@ fn build_sanitized_env(
         build_sanitized_env_inner(
             allowlist,
             network_allowed,
+            auto_system_proxy,
+            proxy_env_overrides,
             disabled,
             host_env,
             || detect_macos_system_proxy().clone(),
@@ -281,7 +353,15 @@ fn build_sanitized_env(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        build_sanitized_env_inner(allowlist, network_allowed, true, host_env, BTreeMap::new)
+        build_sanitized_env_inner(
+            allowlist,
+            network_allowed,
+            auto_system_proxy,
+            proxy_env_overrides,
+            true,
+            host_env,
+            BTreeMap::new,
+        )
     }
 }
 
@@ -310,7 +390,12 @@ impl SandboxProvider for LocalTrustedSandbox {
             program: spec.program.clone(),
             args: spec.args.clone(),
             cwd: spec.cwd.clone(),
-            env: build_sanitized_env(&spec.env_allowlist, spec.network_allowed),
+            env: build_sanitized_env(
+                &spec.env_allowlist,
+                spec.network_allowed,
+                spec.auto_system_proxy,
+                &spec.proxy_env_overrides,
+            ),
             _profile_guard: None,
         })
     }
@@ -432,6 +517,46 @@ impl MacOsSeatbeltSandbox {
 }
 
 #[cfg(target_os = "macos")]
+fn tmpdir_is_writable_in_seatbelt(tmpdir: &str, spec: &CommandSpec) -> bool {
+    let trimmed = tmpdir.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(tmpdir_real) = canonicalize_existing_or_parent(Path::new(trimmed)) else {
+        return false;
+    };
+    let Ok(cwd_real) = canonicalize_existing_or_parent(&spec.cwd) else {
+        return false;
+    };
+    if spec.read_only_cwd && tmpdir_real.starts_with(&cwd_real) {
+        return false;
+    }
+    for dp in &spec.denied_read_paths {
+        if let Ok(dp_real) = canonicalize_existing_or_parent(dp) {
+            if tmpdir_real.starts_with(&dp_real) {
+                return false;
+            }
+        }
+    }
+    if tmpdir_real.starts_with(Path::new("/private/tmp")) {
+        return true;
+    }
+    if !spec.read_only_cwd && tmpdir_real.starts_with(&cwd_real) {
+        return true;
+    }
+    for wp in &spec.writable_paths {
+        if let Ok(wp_real) = canonicalize_existing_or_parent(wp) {
+            let is_file_like =
+                wp_real.is_file() || wp_real.to_string_lossy().ends_with(".json");
+            if !is_file_like && tmpdir_real.starts_with(&wp_real) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
 impl SandboxProvider for MacOsSeatbeltSandbox {
     fn tier(&self) -> SandboxTier {
         SandboxTier::NativeLightweight
@@ -467,6 +592,19 @@ impl SandboxProvider for MacOsSeatbeltSandbox {
         tmp.flush()?;
         let temp_path = tmp.into_temp_path();
 
+        let mut env = build_sanitized_env(
+            &spec.env_allowlist,
+            spec.network_allowed,
+            spec.auto_system_proxy,
+            &spec.proxy_env_overrides,
+        );
+        let tmpdir_ok = env
+            .get("TMPDIR")
+            .is_some_and(|td| tmpdir_is_writable_in_seatbelt(td, spec));
+        if !tmpdir_ok {
+            env.insert("TMPDIR".to_string(), "/private/tmp".to_string());
+        }
+
         let mut args = vec![
             "-f".to_string(),
             temp_path.to_string_lossy().to_string(),
@@ -477,7 +615,7 @@ impl SandboxProvider for MacOsSeatbeltSandbox {
             program: "/usr/bin/sandbox-exec".to_string(),
             args,
             cwd: spec.cwd.clone(),
-            env: build_sanitized_env(&spec.env_allowlist, spec.network_allowed),
+            env,
             _profile_guard: Some(temp_path),
         })
     }
@@ -711,22 +849,32 @@ mod tests {
 
     #[test]
     fn build_sanitized_env_never_injects_proxy_when_network_disallowed() {
-        let env = build_sanitized_env(&BTreeMap::new(), false);
-        for key in [
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "ALL_PROXY",
-            "NO_PROXY",
-            "http_proxy",
-            "https_proxy",
-            "all_proxy",
-            "no_proxy",
-        ] {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
+        overrides.insert("HTTPS_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
+        overrides.insert("ALL_PROXY".to_string(), "socks5://127.0.0.1:7891".to_string());
+        overrides.insert("NO_PROXY".to_string(), "localhost".to_string());
+
+        let mut allowlist_with_proxy = BTreeMap::new();
+        allowlist_with_proxy.insert("HTTP_PROXY".to_string(), "http://10.9.9.9:8080".to_string());
+        allowlist_with_proxy.insert("https_proxy".to_string(), "http://10.9.9.9:8443".to_string());
+        allowlist_with_proxy.insert("all_proxy".to_string(), "socks5://10.9.9.9:1080".to_string());
+        allowlist_with_proxy.insert("NO_PROXY".to_string(), "localhost".to_string());
+        allowlist_with_proxy.insert("Http_Proxy".to_string(), "http://10.9.9.9:8081".to_string());
+        allowlist_with_proxy.insert("SAFE_VAR".to_string(), "ok".to_string());
+
+        let env = build_sanitized_env(&allowlist_with_proxy, false, true, &overrides);
+        for key in ALLOWED_PROXY_OVERRIDE_KEYS {
             assert!(
-                !env.contains_key(key),
+                !env.contains_key(*key),
                 "network_allowed=false leaked proxy env var {key}"
             );
         }
+        assert!(
+            !env.contains_key("Http_Proxy"),
+            "network_allowed=false leaked mixed-case proxy env var from allowlist"
+        );
+        assert_eq!(env.get("SAFE_VAR").map(String::as_str), Some("ok"));
 
         let mut called = false;
         let host_with_proxy = |k: &str| {
@@ -739,6 +887,8 @@ mod tests {
         let env2 = build_sanitized_env_inner(
             &BTreeMap::new(),
             false,
+            true,
+            &overrides,
             false,
             host_with_proxy,
             || {
@@ -749,11 +899,14 @@ mod tests {
             },
         );
         assert!(!called, "system_proxy callback must not run when network_allowed=false");
-        assert!(!env2.contains_key("HTTP_PROXY"));
+        for key in ALLOWED_PROXY_OVERRIDE_KEYS {
+            assert!(!env2.contains_key(*key));
+        }
     }
 
     #[test]
     fn build_sanitized_env_respects_disable_flag_and_existing_proxy() {
+        let empty = BTreeMap::new();
         let empty_host = |_: &str| None;
         let mock_proxy = || {
             parse_scutil_proxy_output(
@@ -762,16 +915,48 @@ mod tests {
         };
 
         // Disabled via ADE_DISABLE_SYSTEM_PROXY=1 -> no injection
-        let disabled_env =
-            build_sanitized_env_inner(&BTreeMap::new(), true, true, empty_host, mock_proxy);
+        let disabled_env = build_sanitized_env_inner(
+            &empty,
+            true,
+            true,
+            &empty,
+            true,
+            empty_host,
+            mock_proxy,
+        );
         assert!(!disabled_env.contains_key("HTTP_PROXY"));
         assert!(!disabled_env.contains_key("NO_PROXY"));
+
+        // Disabled via CommandSpec::auto_system_proxy = false -> no scutil bridge
+        let mut scutil_called = false;
+        let auto_off_env = build_sanitized_env_inner(
+            &empty,
+            true,
+            false,
+            &empty,
+            false,
+            empty_host,
+            || {
+                scutil_called = true;
+                mock_proxy()
+            },
+        );
+        assert!(!scutil_called, "auto_system_proxy=false must suppress scutil bridge");
+        assert!(!auto_off_env.contains_key("HTTP_PROXY"));
+        assert!(!auto_off_env.contains_key("NO_PROXY"));
 
         // Explicit proxy in allowlist -> system proxy does not override or inject
         let mut allowlist = BTreeMap::new();
         allowlist.insert("HTTP_PROXY".to_string(), "http://10.0.0.1:8080".to_string());
-        let explicit_env =
-            build_sanitized_env_inner(&allowlist, true, false, empty_host, mock_proxy);
+        let explicit_env = build_sanitized_env_inner(
+            &allowlist,
+            true,
+            true,
+            &empty,
+            false,
+            empty_host,
+            mock_proxy,
+        );
         assert_eq!(
             explicit_env.get("HTTP_PROXY").map(String::as_str),
             Some("http://10.0.0.1:8080")
@@ -786,8 +971,15 @@ mod tests {
                 None
             }
         };
-        let host_env_res =
-            build_sanitized_env_inner(&BTreeMap::new(), true, false, host_proxy, mock_proxy);
+        let host_env_res = build_sanitized_env_inner(
+            &empty,
+            true,
+            true,
+            &empty,
+            false,
+            host_proxy,
+            mock_proxy,
+        );
         assert_eq!(
             host_env_res.get("HTTPS_PROXY").map(String::as_str),
             Some("http://10.0.0.2:9090")
@@ -795,8 +987,15 @@ mod tests {
         assert!(!host_env_res.contains_key("HTTP_PROXY"));
 
         // Deterministic bridge test: clean host env + network_allowed -> injects system proxy
-        let bridged =
-            build_sanitized_env_inner(&BTreeMap::new(), true, false, empty_host, mock_proxy);
+        let bridged = build_sanitized_env_inner(
+            &empty,
+            true,
+            true,
+            &empty,
+            false,
+            empty_host,
+            mock_proxy,
+        );
         assert_eq!(
             bridged.get("HTTP_PROXY").map(String::as_str),
             Some("http://127.0.0.1:6152")
@@ -809,5 +1008,52 @@ mod tests {
             bridged.get("NO_PROXY").map(String::as_str),
             Some("localhost,127.0.0.1")
         );
+    }
+
+    #[test]
+    fn build_sanitized_env_filters_proxy_overrides_and_mirrors_case() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("HTTP_PROXY".to_string(), "  http://127.0.0.1:7890  ".to_string());
+        overrides.insert("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string());
+        // Non-proxy keys and malformed values must be rejected defensively
+        overrides.insert("PATH".to_string(), "/evil/bin".to_string());
+        overrides.insert("LD_PRELOAD".to_string(), "/tmp/evil.so".to_string());
+        overrides.insert("OPENAI_API_KEY".to_string(), "sk-secret".to_string());
+        overrides.insert("FOO_BAR".to_string(), "baz".to_string());
+        overrides.insert("HTTPS_PROXY".to_string(), "   ".to_string());
+        overrides.insert("ALL_PROXY".to_string(), "http://bad\nvalue".to_string());
+
+        let host = |k: &str| match k {
+            "PATH" => Some("/usr/bin".to_string()),
+            "http_proxy" => Some("http://stale-host:1111".to_string()),
+            _ => None,
+        };
+        let mut scutil_called = false;
+        let env = build_sanitized_env_inner(
+            &BTreeMap::new(),
+            true,
+            true,
+            &overrides,
+            false,
+            host,
+            || {
+                scutil_called = true;
+                parse_scutil_proxy_output(
+                    "HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 6152\n",
+                )
+            },
+        );
+
+        assert!(!scutil_called, "explicit proxy_env_overrides must suppress scutil bridge");
+        assert_eq!(env.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:7890"));
+        assert_eq!(env.get("http_proxy").map(String::as_str), Some("http://127.0.0.1:7890"));
+        assert_eq!(env.get("NO_PROXY").map(String::as_str), Some("localhost,127.0.0.1"));
+        assert_eq!(env.get("no_proxy").map(String::as_str), Some("localhost,127.0.0.1"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert!(!env.contains_key("LD_PRELOAD"));
+        assert!(!env.contains_key("OPENAI_API_KEY"));
+        assert!(!env.contains_key("FOO_BAR"));
+        assert!(!env.contains_key("HTTPS_PROXY"));
+        assert!(!env.contains_key("ALL_PROXY"));
     }
 }

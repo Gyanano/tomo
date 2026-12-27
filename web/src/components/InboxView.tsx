@@ -9,12 +9,13 @@ import {
   XCircle,
 } from "@phosphor-icons/react";
 import type { InboxItem, ViewsSnapshot } from "@/lib/types";
+import { translateDriver, translateState, useI18n } from "@/lib/i18n";
 import {
   getAttemptDriver,
   getAttemptDriverState,
   getPendingAttentionItems,
 } from "@/lib/selectors";
-import { driverLabel, READONLY_TOOLTIP, stateTone } from "@/lib/utils";
+import { stateTone } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -43,6 +44,7 @@ export function InboxView({
   onVerifyMerge,
   onAbort,
 }: InboxViewProps) {
+  const { t } = useI18n();
   const pending = getPendingAttentionItems(views);
   const attempts = views
     ? Object.values(views.diffs.attempts).sort(
@@ -62,21 +64,21 @@ export function InboxView({
     );
   });
 
+  const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
+
   return (
     <ScrollArea className="flex-1 bg-bg-base">
       <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 p-6">
         <div className="flex flex-col gap-1">
-          <h1 className="text-base font-semibold text-fg">Inbox</h1>
-          <p className="text-xs text-fg-muted">
-            Active attempts and items awaiting arbiter decision.
-          </p>
+          <h1 className="text-base font-semibold text-fg">{t("inbox.title")}</h1>
+          <p className="text-xs text-fg-muted">{t("inbox.subtitle")}</p>
         </div>
 
         {/* Pending attention */}
         <section className="flex flex-col gap-3">
           <div className="flex items-center justify-between">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
-              Pending Attention
+              {t("inbox.pendingAttention")}
             </h2>
             <Badge variant={pending.length > 0 ? "warn" : "neutral"}>
               {pending.length}
@@ -86,7 +88,7 @@ export function InboxView({
           {pending.length === 0 ? (
             <Card>
               <CardContent className="p-6 text-center text-xs text-fg-subtle">
-                All clear. No items currently require your decision.
+                {t("inbox.allClear")}
               </CardContent>
             </Card>
           ) : (
@@ -98,30 +100,34 @@ export function InboxView({
                     key={att.dedupe_key}
                     className="border-status-warn/35"
                   >
-                    <CardContent className="p-4 flex flex-col gap-3">
+                    <CardContent className="flex flex-col gap-3 p-4">
                       <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="flex items-start gap-2 min-w-0">
-                          <WarningCircle className="h-4 w-4 shrink-0 text-status-warn mt-0.5" />
+                        <div className="flex min-w-0 items-start gap-2">
+                          <WarningCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-warn" />
                           <div className="min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="text-xs font-semibold text-fg">
                                 {att.reason}
                               </span>
                               {att.blocking && (
-                                <Badge variant="warn">blocking</Badge>
+                                <Badge variant="warn">
+                                  {t("thread.blocking")}
+                                </Badge>
                               )}
                               {typeof att.work_item_id === "number" && (
                                 <Badge variant="neutral" className="font-mono">
-                                  WI #{att.work_item_id}
+                                  {t("inbox.wiBadge", { id: att.work_item_id })}
                                 </Badge>
                               )}
                               {typeof att.attempt_id === "number" && (
                                 <Badge variant="neutral" className="font-mono">
-                                  Attempt #{att.attempt_id}
+                                  {t("inbox.attemptBadge", {
+                                    id: att.attempt_id,
+                                  })}
                                 </Badge>
                               )}
                             </div>
-                            <p className="mt-1 text-xs text-fg-muted break-words">
+                            <p className="mt-1 break-words text-xs text-fg-muted">
                               {att.summary}
                             </p>
                           </div>
@@ -139,7 +145,7 @@ export function InboxView({
                                 )
                               }
                             >
-                              Open
+                              {t("common.open")}
                               <ArrowRight className="h-3.5 w-3.5" />
                             </Button>
                           )}
@@ -147,7 +153,7 @@ export function InboxView({
 
                       {att.protected_paths.length > 0 && (
                         <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                          <ShieldWarning className="h-3.5 w-3.5 text-status-warn shrink-0" />
+                          <ShieldWarning className="h-3.5 w-3.5 shrink-0 text-status-warn" />
                           {att.protected_paths.map((p) => (
                             <code
                               key={p}
@@ -160,7 +166,7 @@ export function InboxView({
                       )}
 
                       <div className="flex flex-wrap items-center gap-2">
-                        <Tip label={!hasToken ? READONLY_TOOLTIP : undefined}>
+                        <Tip label={readonlyTip}>
                           <span>
                             <Button
                               variant="success"
@@ -169,11 +175,11 @@ export function InboxView({
                               onClick={() => onApprove(item)}
                             >
                               <CheckCircle className="h-3.5 w-3.5" />
-                              Approve
+                              {t("thread.approve")}
                             </Button>
                           </span>
                         </Tip>
-                        <Tip label={!hasToken ? READONLY_TOOLTIP : undefined}>
+                        <Tip label={readonlyTip}>
                           <span>
                             <Button
                               variant="danger"
@@ -189,15 +195,13 @@ export function InboxView({
                               }
                             >
                               <XCircle className="h-3.5 w-3.5" />
-                              Reject
+                              {t("thread.reject")}
                             </Button>
                           </span>
                         </Tip>
                         {typeof att.attempt_id === "number" && (
                           <>
-                            <Tip
-                              label={!hasToken ? READONLY_TOOLTIP : undefined}
-                            >
+                            <Tip label={readonlyTip}>
                               <span>
                                 <Button
                                   variant="outline"
@@ -206,13 +210,11 @@ export function InboxView({
                                   onClick={() => onVerifyMerge(att.attempt_id!)}
                                 >
                                   <GitMerge className="h-3.5 w-3.5" />
-                                  Verify & Merge
+                                  {t("thread.verifyAndMerge")}
                                 </Button>
                               </span>
                             </Tip>
-                            <Tip
-                              label={!hasToken ? READONLY_TOOLTIP : undefined}
-                            >
+                            <Tip label={readonlyTip}>
                               <span>
                                 <Button
                                   variant="ghost"
@@ -221,7 +223,7 @@ export function InboxView({
                                   onClick={() => onAbort(att.attempt_id!)}
                                 >
                                   <StopCircle className="h-3.5 w-3.5 text-status-danger" />
-                                  Abort
+                                  {t("thread.abort")}
                                 </Button>
                               </span>
                             </Tip>
@@ -240,7 +242,7 @@ export function InboxView({
         <section className="flex flex-col gap-3">
           <div className="flex items-center justify-between">
             <h2 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
-              Active Attempts
+              {t("inbox.activeAttempts")}
             </h2>
             <Badge variant="neutral">{activeAttempts.length}</Badge>
           </div>
@@ -248,45 +250,51 @@ export function InboxView({
           {activeAttempts.length === 0 ? (
             <Card>
               <CardContent className="p-6 text-center text-xs text-fg-subtle">
-                No active attempts right now.
+                {t("inbox.noActive")}
               </CardContent>
             </Card>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               {activeAttempts.map((att) => {
                 const ds = getAttemptDriverState(views, att.attempt_id);
                 const driver = getAttemptDriver(views, att.attempt_id);
                 const wiTitle =
                   att.work_item_id !== undefined
                     ? views?.diffs.work_items[String(att.work_item_id)]?.title ||
-                      `Work item #${att.work_item_id}`
-                    : `Attempt #${att.attempt_id}`;
+                      t("thread.workItemFallback", { id: att.work_item_id })
+                    : t("inbox.attemptBadge", { id: att.attempt_id });
                 return (
                   <Card key={att.attempt_id}>
-                    <CardContent className="p-4 flex flex-col gap-3">
+                    <CardContent className="flex flex-col gap-3 p-4">
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
                           <div className="flex items-center gap-1.5">
                             {ds === "Running" && (
-                              <SpinnerGap className="h-3.5 w-3.5 animate-spin text-accent shrink-0" />
+                              <SpinnerGap className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
                             )}
                             <span className="font-mono text-[11px] text-fg-subtle">
                               #{att.attempt_id}
                             </span>
                             <Badge variant={stateTone(att.state)}>
-                              {att.state}
+                              {translateState(t, att.state)}
                             </Badge>
                           </div>
                           <div className="mt-1 truncate text-xs font-semibold text-fg">
                             {wiTitle}
                           </div>
                         </div>
-                        <Badge variant="neutral">{driverLabel(driver)}</Badge>
+                        <Badge variant="neutral">
+                          {translateDriver(t, driver)}
+                        </Badge>
                       </div>
 
-                      <div className="flex items-center justify-between text-[11px] text-fg-subtle font-mono">
-                        <span>{att.changed_paths.length} files changed</span>
-                        <span>{ds}</span>
+                      <div className="flex items-center justify-between font-mono text-[11px] text-fg-subtle">
+                        <span>
+                          {t("inbox.filesChanged", {
+                            count: att.changed_paths.length,
+                          })}
+                        </span>
+                        <span>{translateState(t, ds)}</span>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -298,16 +306,15 @@ export function InboxView({
                               onOpenAttempt(att.work_item_id!, att.attempt_id)
                             }
                           >
-                            Open Thread
+                            {t("inbox.openThread")}
                           </Button>
                         )}
                         <Tip
                           label={
-                            !hasToken
-                              ? READONLY_TOOLTIP
-                              : ds === "Running"
-                                ? "Wait for running driver to finish"
-                                : undefined
+                            readonlyTip ??
+                            (ds === "Running"
+                              ? t("inbox.waitDriver")
+                              : undefined)
                           }
                         >
                           <span>
@@ -322,11 +329,11 @@ export function InboxView({
                               onClick={() => onVerifyMerge(att.attempt_id)}
                             >
                               <GitMerge className="h-3.5 w-3.5" />
-                              Verify
+                              {t("inbox.verify")}
                             </Button>
                           </span>
                         </Tip>
-                        <Tip label={!hasToken ? READONLY_TOOLTIP : undefined}>
+                        <Tip label={readonlyTip}>
                           <span>
                             <Button
                               variant="danger"
@@ -334,7 +341,7 @@ export function InboxView({
                               disabled={!hasToken || busyAction !== null}
                               onClick={() => onAbort(att.attempt_id)}
                             >
-                              Abort
+                              {t("thread.abort")}
                             </Button>
                           </span>
                         </Tip>

@@ -3,8 +3,9 @@ import {
   ChatText,
   CheckCircle,
   ClockCounterClockwise,
-  GitDiff,
   FlowArrow,
+  GearSix,
+  GitDiff,
   GitMerge,
   Kanban,
   Moon,
@@ -13,8 +14,9 @@ import {
   Sun,
   Tray,
 } from "@phosphor-icons/react";
-import type { AppView, ThemeMode } from "@/lib/types";
+import type { AppView, ResolvedTheme } from "@/lib/types";
 import type { ThreadSummary } from "@/lib/selectors";
+import { useI18n } from "@/lib/i18n";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 
 interface CommandPaletteProps {
@@ -23,11 +25,12 @@ interface CommandPaletteProps {
   threads: ThreadSummary[];
   selectedAttemptId: number | null;
   hasToken: boolean;
-  theme: ThemeMode;
+  resolvedTheme: ResolvedTheme;
   onSelectView: (view: AppView) => void;
   onSelectThread: (workItemId: number) => void;
   onNewThread: () => void;
   onToggleInspector: () => void;
+  onOpenSettings: () => void;
   onToggleTheme: () => void;
   onVerifyMerge: (attemptId: number) => void;
   onReview: (attemptId: number) => void;
@@ -40,16 +43,19 @@ export function CommandPalette({
   threads,
   selectedAttemptId,
   hasToken,
-  theme,
+  resolvedTheme,
   onSelectView,
   onSelectThread,
   onNewThread,
   onToggleInspector,
+  onOpenSettings,
   onToggleTheme,
   onVerifyMerge,
   onReview,
   onAbort,
 }: CommandPaletteProps) {
+  const { t } = useI18n();
+
   const run = (fn: () => void) => {
     onOpenChange(false);
     fn();
@@ -59,101 +65,114 @@ export function CommandPalette({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         hideClose
-        className="max-w-lg p-0 overflow-hidden"
+        className="max-w-lg overflow-hidden p-0"
         aria-describedby={undefined}
       >
-        <DialogTitle className="sr-only">Command palette</DialogTitle>
-        <Command label="Command palette" className="w-full bg-bg-surface text-fg">
+        <DialogTitle className="sr-only">{t("palette.title")}</DialogTitle>
+        <Command
+          label={t("palette.title")}
+          className="w-full bg-bg-surface text-fg"
+        >
           <div className="border-b border-border px-3">
             <Command.Input
               autoFocus
-              placeholder="Type a command or jump to a thread..."
+              placeholder={t("palette.placeholder")}
               className="h-11 w-full bg-transparent text-sm text-fg placeholder:text-fg-subtle focus:outline-none"
             />
           </div>
-          <Command.List className="max-h-80 overflow-y-auto thin-scroll p-1.5">
+          <Command.List className="max-h-80 overflow-y-auto p-1.5 thin-scroll">
             <Command.Empty className="py-6 text-center text-xs text-fg-subtle">
-              No matching commands.
+              {t("palette.empty")}
             </Command.Empty>
 
-            <Command.Group heading="Actions">
+            <Command.Group heading={t("palette.groupActions")}>
               <PaletteItem onSelect={() => run(onNewThread)}>
                 <Plus className="h-3.5 w-3.5" />
-                New Thread
+                <span className="flex-1">{t("palette.newThread")}</span>
+                <kbd className="font-mono text-[10px] text-fg-subtle">⌘N</kbd>
+              </PaletteItem>
+              <PaletteItem onSelect={() => run(onOpenSettings)}>
+                <GearSix className="h-3.5 w-3.5" />
+                <span className="flex-1">{t("palette.openSettings")}</span>
+                <kbd className="font-mono text-[10px] text-fg-subtle">⌘,</kbd>
               </PaletteItem>
               <PaletteItem onSelect={() => run(onToggleInspector)}>
                 <GitDiff className="h-3.5 w-3.5" />
-                Toggle Diff Drawer
+                {t("palette.toggleDiffDrawer")}
               </PaletteItem>
               <PaletteItem onSelect={() => run(onToggleTheme)}>
-                {theme === "dark" ? (
+                {resolvedTheme === "dark" ? (
                   <Sun className="h-3.5 w-3.5" />
                 ) : (
                   <Moon className="h-3.5 w-3.5" />
                 )}
-                Switch to {theme === "dark" ? "Light" : "Dark"} Theme
+                {resolvedTheme === "dark"
+                  ? t("palette.switchToLight")
+                  : t("palette.switchToDark")}
               </PaletteItem>
             </Command.Group>
 
             {selectedAttemptId !== null && hasToken && (
-              <Command.Group heading={`Attempt #${selectedAttemptId}`}>
+              <Command.Group
+                heading={t("palette.groupAttempt", { id: selectedAttemptId })}
+              >
                 <PaletteItem
                   onSelect={() => run(() => onVerifyMerge(selectedAttemptId))}
                 >
                   <GitMerge className="h-3.5 w-3.5 text-status-ok" />
-                  Verify & Merge Attempt #{selectedAttemptId}
+                  {t("palette.verifyMerge", { id: selectedAttemptId })}
                 </PaletteItem>
                 <PaletteItem
                   onSelect={() => run(() => onReview(selectedAttemptId))}
                 >
                   <CheckCircle className="h-3.5 w-3.5 text-accent" />
-                  Cross-Review Attempt #{selectedAttemptId}
+                  {t("palette.crossReview", { id: selectedAttemptId })}
                 </PaletteItem>
                 <PaletteItem
                   onSelect={() => run(() => onAbort(selectedAttemptId))}
                 >
                   <StopCircle className="h-3.5 w-3.5 text-status-danger" />
-                  Abort Attempt #{selectedAttemptId}
+                  {t("palette.abort", { id: selectedAttemptId })}
                 </PaletteItem>
               </Command.Group>
             )}
 
-            <Command.Group heading="Views">
+            <Command.Group heading={t("palette.groupViews")}>
               <PaletteItem onSelect={() => run(() => onSelectView("threads"))}>
                 <ChatText className="h-3.5 w-3.5" />
-                Go to Threads
+                {t("palette.goThreads")}
               </PaletteItem>
               <PaletteItem onSelect={() => run(() => onSelectView("inbox"))}>
                 <Tray className="h-3.5 w-3.5" />
-                Go to Inbox
+                {t("palette.goInbox")}
               </PaletteItem>
               <PaletteItem onSelect={() => run(() => onSelectView("board"))}>
                 <Kanban className="h-3.5 w-3.5" />
-                Go to Board
+                {t("palette.goBoard")}
               </PaletteItem>
               <PaletteItem onSelect={() => run(() => onSelectView("dag"))}>
                 <FlowArrow className="h-3.5 w-3.5" />
-                Go to DAG
+                {t("palette.goDag")}
               </PaletteItem>
               <PaletteItem onSelect={() => run(() => onSelectView("timeline"))}>
                 <ClockCounterClockwise className="h-3.5 w-3.5" />
-                Go to Timeline
+                {t("palette.goTimeline")}
               </PaletteItem>
             </Command.Group>
 
             {threads.length > 0 && (
-              <Command.Group heading="Threads">
-                {threads.map((t) => (
+              <Command.Group heading={t("palette.groupThreads")}>
+                {threads.map((th) => (
                   <PaletteItem
-                    key={t.workItemId}
-                    value={`${t.title} #${t.workItemId} ${t.state}`}
-                    onSelect={() => run(() => onSelectThread(t.workItemId))}
+                    key={th.workItemId}
+                    value={`${th.title} #${th.workItemId} ${th.state}`}
+                    onSelect={() => run(() => onSelectThread(th.workItemId))}
                   >
                     <ChatText className="h-3.5 w-3.5 text-fg-subtle" />
                     <span className="font-mono text-[11px] text-fg-subtle">
-                      #{t.workItemId}
+                      #{th.workItemId}
                     </span>
-                    <span className="truncate flex-1">{t.title}</span>
+                    <span className="flex-1 truncate">{th.title}</span>
                   </PaletteItem>
                 ))}
               </Command.Group>

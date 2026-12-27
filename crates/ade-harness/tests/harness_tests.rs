@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use ade_harness::{
     auto_select_sandbox, build_claude_args, build_claude_args_with_tier, build_codex_args,
-    detect_installed_clis, parse_claude_stream_json_events, parse_claude_stream_json_line,
-    parse_claude_stream_json_line_with_session, parse_codex_json_line, parse_scutil_proxy_output,
-    select_sandbox_strict, ActorHandler, ClaudeCodeDriver, CodexDriver, CommandSpec, DriverRole,
-    EnvelopeFilter, EnvelopeRejectReason, LocalTrustedSandbox, SupervisedProcess, TurnStartSpec,
+    detect_installed_clis, detect_installed_editors, launch_external_editor,
+    parse_claude_stream_json_events, parse_claude_stream_json_line,
+    parse_claude_stream_json_line_with_session, parse_codex_json_line, parse_editor_spec,
+    parse_scutil_proxy_output, select_sandbox_strict, ActorHandler, ClaudeCodeDriver, CodexDriver,
+    CommandSpec, DetectedEditor, DriverRole, EnvelopeFilter, EnvelopeRejectReason,
+    LocalTrustedSandbox, ParsedEditor, SupervisedProcess, TurnStartSpec,
 };
 use ade_proto::{
     ActorEvent, ActorEventEnvelope, AttemptEpoch, AttemptId, IsolationCapabilities, ProcessState,
@@ -79,6 +81,8 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
         denied_read_paths: vec![secret.clone()],
         kernel_port: None,
         read_only_cwd: false,
+        auto_system_proxy: false,
+        proxy_env_overrides: BTreeMap::new(),
     };
     let mut p_ok = SupervisedProcess::spawn(&sb.prepare(&spec_no_net).unwrap()).unwrap();
     assert_eq!(p_ok.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(), Some(0));
@@ -108,6 +112,37 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
     let mut p_net = SupervisedProcess::spawn(&sb.prepare(&spec_egress).unwrap()).unwrap();
     assert_ne!(p_net.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(), Some(0));
 
+    // 4b: Host macOS TMPDIR (/var/folders/.../T/) is not in writable_paths for offline verify;
+    // MacOsSeatbeltSandbox::prepare must pin TMPDIR to /private/tmp so mktemp / os.tmpdir() succeeds.
+    {
+        let mut allowlist_host_tmp = BTreeMap::new();
+        allowlist_host_tmp.insert(
+            "TMPDIR".to_string(),
+            "/var/folders/xx/unwritable_host_tmp/T/".to_string(),
+        );
+        let spec_tmpdir = CommandSpec {
+            program: "/bin/sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"f=$(mktemp "$TMPDIR/ade_seatbelt_tmp.XXXXXX") && echo ok > "$f" && rm -f "$f""#.to_string(),
+            ],
+            env_allowlist: allowlist_host_tmp,
+            ..spec_no_net.clone()
+        };
+        let prepared_tmp = sb.prepare(&spec_tmpdir).unwrap();
+        assert_eq!(
+            prepared_tmp.env.get("TMPDIR").map(String::as_str),
+            Some("/private/tmp"),
+            "Seatbelt must override unwritable host TMPDIR to /private/tmp"
+        );
+        let mut p_tmp = SupervisedProcess::spawn(&prepared_tmp).unwrap();
+        assert_eq!(
+            p_tmp.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(),
+            Some(0),
+            "writing inside $TMPDIR under Seatbelt failed"
+        );
+    }
+
     // 5: kernel_port loopback connection MUST be denied even when network_allowed = true,
     // WITH MANDATORY positive controls verifying valid SBPL syntax (never exit code 65!)
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -125,6 +160,8 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
         denied_read_paths: vec![],
         kernel_port: Some(kernel_port),
         read_only_cwd: false,
+        auto_system_proxy: true,
+        proxy_env_overrides: BTreeMap::new(),
     };
 
     // Positive control A: `/bin/echo HELLO_OK` exits 0 with zero sandbox-exec error
@@ -196,6 +233,8 @@ async fn supervised_process_tree_kills_child_and_grandchild() {
         denied_read_paths: vec![],
         kernel_port: None,
         read_only_cwd: false,
+        auto_system_proxy: false,
+        proxy_env_overrides: BTreeMap::new(),
     };
     let mut proc = SupervisedProcess::spawn(&sb.prepare(&spec).unwrap()).unwrap();
     // Wait briefly until grandchild writes its PID
@@ -315,6 +354,8 @@ async fn state_dir_denied_read_and_write_in_seatbelt() {
         denied_read_paths: vec![state_dir.clone()],
         kernel_port: None,
         read_only_cwd: false,
+        auto_system_proxy: true,
+        proxy_env_overrides: BTreeMap::new(),
     };
 
     // Reading tomo-kernel.db must fail.
@@ -411,6 +452,8 @@ async fn macos_seatbelt_read_only_cwd_physically_blocks_writes() {
         denied_read_paths: vec![],
         kernel_port: None,
         read_only_cwd: true,
+        auto_system_proxy: true,
+        proxy_env_overrides: BTreeMap::new(),
     };
 
     let write_cwd = CommandSpec {
@@ -522,6 +565,10 @@ fi
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        binary_override: None,
+        keep_user_mcp: None,
+        auto_system_proxy: None,
+        proxy_env_overrides: BTreeMap::new(),
     };
 
     // Verify F-15: passing a Tier 0 sandbox for a NativeLightweight spec is rejected.
@@ -617,6 +664,10 @@ fi
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        binary_override: None,
+        keep_user_mcp: None,
+        auto_system_proxy: None,
+        proxy_env_overrides: BTreeMap::new(),
     };
     let mut h2 = driver.start_live_turn(&turn2_spec).unwrap();
     let id2 = h2.driver_instance_id();
@@ -668,6 +719,10 @@ fi
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        binary_override: None,
+        keep_user_mcp: None,
+        auto_system_proxy: None,
+        proxy_env_overrides: BTreeMap::new(),
     };
     let mut h3 = driver.start_live_turn(&turn3_spec).unwrap();
     let id3 = h3.driver_instance_id();
@@ -730,6 +785,10 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        binary_override: None,
+        keep_user_mcp: None,
+        auto_system_proxy: None,
+        proxy_env_overrides: BTreeMap::new(),
     };
     let mut h1 = driver.start_live_turn(&spec_native).unwrap();
     let id1 = h1.driver_instance_id();
@@ -768,6 +827,10 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        binary_override: None,
+        keep_user_mcp: None,
+        auto_system_proxy: None,
+        proxy_env_overrides: BTreeMap::new(),
     };
     let mut h2 = driver.start_live_turn(&spec_local).unwrap();
     let id2 = h2.driver_instance_id();
@@ -837,6 +900,10 @@ fn codex_args_and_rich_event_parser() {
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        binary_override: None,
+        keep_user_mcp: None,
+        auto_system_proxy: None,
+        proxy_env_overrides: BTreeMap::new(),
     };
 
     // Fresh Tier 0 Coder -> --sandbox workspace-write + isolation flags
@@ -954,6 +1021,10 @@ fn claude_args_tiers_and_multi_block_stream_parser() {
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        binary_override: None,
+        keep_user_mcp: None,
+        auto_system_proxy: None,
+        proxy_env_overrides: BTreeMap::new(),
     };
 
     let t0 = build_claude_args_with_tier(&base_spec, SandboxTier::LocalTrusted);
@@ -1023,4 +1094,91 @@ fn claude_args_tiers_and_multi_block_stream_parser() {
     // Public re-export smoke check for parse_scutil_proxy_output
     let parsed = parse_scutil_proxy_output("HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 6152\n");
     assert_eq!(parsed.get("HTTP_PROXY").map(String::as_str), Some("http://127.0.0.1:6152"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn live_turn_per_turn_binary_mcp_and_proxy_overrides_without_global_env() {
+    let tmp = TempDir::new().unwrap();
+    let work_dir = tmp.path().join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let args_log = tmp.path().join("args.log");
+    let env_log = tmp.path().join("env.log");
+    let shim = tmp.path().join("custom-claude.sh");
+
+    write_executable_shim(
+        &shim,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "{}"
+printf 'HTTP_PROXY=%s\nhttp_proxy=%s\nNO_PROXY=%s\nFOO_BAD=%s\n' "${{HTTP_PROXY:-}}" "${{http_proxy:-}}" "${{NO_PROXY:-}}" "${{FOO_BAD:-}}" > "{}"
+echo '{{"type":"result","subtype":"success","is_error":false,"result":"override ok","session_id":"s-ovr"}}'
+"#,
+            args_log.display(),
+            env_log.display()
+        ),
+    );
+
+    // Ensure process-global env does NOT point to our shim or enable user MCP.
+    let _env_guard = EnvGuard::new(&[
+        ("ADE_CLAUDE_BIN", None),
+        ("ADE_CLAUDE_KEEP_USER_MCP", None),
+    ]);
+
+    let mut proxy_overrides = BTreeMap::new();
+    proxy_overrides.insert("HTTP_PROXY".to_string(), "http://127.0.0.1:7890".to_string());
+    proxy_overrides.insert("NO_PROXY".to_string(), "localhost,127.0.0.1".to_string());
+    proxy_overrides.insert("FOO_BAD".to_string(), "should-not-leak".to_string());
+
+    let driver = ClaudeCodeDriver::new(IsolationCapabilities::tier0_local("test", "shim"));
+    let spec = TurnStartSpec {
+        attempt_id: AttemptId(40),
+        epoch: AttemptEpoch(1),
+        turn_id: TurnId(1),
+        work_dir: work_dir.clone(),
+        prompt: "verify overrides".to_string(),
+        role: DriverRole::Coder,
+        resume: None,
+        sandbox_tier: SandboxTier::LocalTrusted,
+        kernel_port: None,
+        denied_read_paths: vec![],
+        extra_writable_paths: vec![],
+        binary_override: Some(shim.to_string_lossy().to_string()),
+        keep_user_mcp: Some(true),
+        auto_system_proxy: Some(false),
+        proxy_env_overrides: proxy_overrides,
+    };
+
+    let mut h = driver.start_live_turn(&spec).unwrap();
+    let id = h.driver_instance_id();
+    let mut f = EnvelopeFilter::new(AttemptId(40), AttemptEpoch(1), TurnId(1), id);
+    let evs = collect_until_terminated(&mut h, &mut f).await;
+    assert!(evs
+        .iter()
+        .any(|e| matches!(e, ActorEvent::TurnTerminated { exit_code: Some(0), .. })));
+
+    let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+    assert!(
+        !recorded_args.lines().any(|l| l == "--strict-mcp-config"),
+        "keep_user_mcp=Some(true) must omit --strict-mcp-config"
+    );
+
+    let recorded_env = std::fs::read_to_string(&env_log).unwrap();
+    assert!(recorded_env.contains("HTTP_PROXY=http://127.0.0.1:7890"));
+    assert!(recorded_env.contains("http_proxy=http://127.0.0.1:7890"));
+    assert!(recorded_env.contains("NO_PROXY=localhost,127.0.0.1"));
+    assert!(recorded_env.contains("FOO_BAD=\n"));
+
+    // Public re-export smoke checks for editor detection, parse_editor_spec, and safe launch rejection
+    let editors: Vec<DetectedEditor> = detect_installed_editors();
+    assert!(editors.iter().all(|e| e.available));
+    assert_eq!(
+        parse_editor_spec("code").unwrap(),
+        ParsedEditor::Executable("code".to_string())
+    );
+    assert!(parse_editor_spec(" code").is_err());
+    assert!(parse_editor_spec("app:-n").is_err());
+    assert!(launch_external_editor("app:../Evil", work_dir.as_path()).is_err());
+    assert!(launch_external_editor("code;whoami", work_dir.as_path()).is_err());
 }

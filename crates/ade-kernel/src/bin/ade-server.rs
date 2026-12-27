@@ -1,8 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ade_harness::detect_installed_clis;
-use ade_kernel::server::{build_router, generate_session_token, spawn_projector_pump, AppState};
+use ade_harness::{detect_installed_clis, parse_editor_spec};
+use ade_kernel::server::{
+    build_router, generate_session_token, spawn_projector_pump, AppState, CliOverrides,
+};
+use ade_kernel::settings::{
+    default_settings_path, load_settings, settings_path_overlaps_repo,
+};
 use ade_kernel::Kernel;
 use ade_proto::RepoId;
 use ade_workspace::{CloneStrategy, WorkspaceLayout};
@@ -91,6 +96,22 @@ fn print_usage() {
     );
 }
 
+fn parse_cli_flag_value(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            let val = iter
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            if val.is_empty() || val.starts_with("--") {
+                return Err(format!("missing value for {flag}"));
+            }
+            return Ok(Some(val.clone()));
+        }
+    }
+    Ok(None)
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -117,17 +138,39 @@ async fn main() {
         .find(|w| w[0] == "--port")
         .and_then(|w| w[1].parse::<u16>().ok())
         .unwrap_or(0);
-    let editor_bin = args
-        .windows(2)
-        .find(|w| w[0] == "--editor")
-        .map(|w| w[1].clone())
-        .unwrap_or_else(|| "code".to_string());
-    let max_concurrency: usize = args
-        .windows(2)
-        .find(|w| w[0] == "--max-concurrency")
-        .and_then(|w| w[1].parse::<usize>().ok())
-        .filter(|&n| n >= 1)
-        .unwrap_or(4);
+
+    // F-11: Validate explicit CLI overrides strictly; never silently clamp or fall back!
+    let explicit_editor = match parse_cli_flag_value(&args, "--editor") {
+        Ok(Some(raw)) => {
+            if let Err(e) = parse_editor_spec(&raw) {
+                eprintln!("Error: invalid --editor '{raw}': {e}");
+                std::process::exit(2);
+            }
+            Some(raw)
+        }
+        Ok(None) => None,
+        Err(msg) => {
+            eprintln!("Error: {msg}");
+            std::process::exit(2);
+        }
+    };
+    let explicit_max_concurrency: Option<usize> =
+        match parse_cli_flag_value(&args, "--max-concurrency") {
+            Ok(Some(raw)) => match raw.parse::<usize>() {
+                Ok(n) if (1..=8).contains(&n) => Some(n),
+                _ => {
+                    eprintln!(
+                        "Error: invalid --max-concurrency '{raw}' (must be an integer in 1..=8)"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Ok(None) => None,
+            Err(msg) => {
+                eprintln!("Error: {msg}");
+                std::process::exit(2);
+            }
+        };
 
     if let Err(msg) = ensure_repo_ready(&repo, auto_init) {
         eprintln!("Error: {msg}");
@@ -145,6 +188,24 @@ async fn main() {
             eprintln!("Error: failed to resolve ~/.tomo workspace layout: {e}");
             std::process::exit(2);
         }
+    };
+
+    let mut settings_path = default_settings_path();
+    if settings_path_overlaps_repo(&settings_path, &layout.canonical_repo) {
+        settings_path = layout.state_dir.join("config").join("settings.json");
+    }
+    let settings = load_settings(&settings_path);
+    let max_concurrency = explicit_max_concurrency.unwrap_or(settings.max_concurrency);
+    let editor_bin = explicit_editor.clone().unwrap_or_else(|| {
+        if !settings.editor.trim().is_empty() {
+            settings.editor.clone()
+        } else {
+            "code".to_string()
+        }
+    });
+    let cli_overrides = CliOverrides {
+        editor: explicit_editor,
+        max_concurrency: explicit_max_concurrency,
     };
 
     let kernel = match Kernel::new_with_layout(
@@ -173,13 +234,16 @@ async fn main() {
     let port = listener.local_addr().unwrap().port();
     let token = generate_session_token();
 
-    let state = AppState::new(
+    let state = AppState::new_with_settings(
         kernel,
         token.clone(),
         port,
         editor_bin,
         "local-human".to_string(),
-    );
+        settings,
+        settings_path.clone(),
+    )
+    .with_cli_overrides(cli_overrides);
 
     let _pump = spawn_projector_pump(state.clone());
 
@@ -196,6 +260,7 @@ async fn main() {
     println!("  Default Branch  : {default_target_ref}");
     println!("  State Dir       : {}", layout.state_dir.display());
     println!("  Workspaces Dir  : {}", layout.workspaces_dir.display());
+    println!("  Settings File   : {}", settings_path.display());
     println!("  Installed CLIs  : {cli_display}");
     println!("  Console URL     : http://127.0.0.1:{port}/#token={token}");
     println!("============================================================");

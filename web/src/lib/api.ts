@@ -4,7 +4,11 @@ import type {
   CreateTaskResponse,
   FollowUpResponse,
   LiveDiffResponse,
+  RedetectResponse,
   ReviewResponse,
+  SaveSettingsResponse,
+  SettingsResponse,
+  UserSettings,
   VerifyMergeResponse,
   ViewsSnapshot,
 } from "./types";
@@ -53,10 +57,18 @@ async function parseError(res: Response): Promise<string> {
   return text;
 }
 
-async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
+async function getJson<T>(
+  url: string,
+  signal?: AbortSignal,
+  token?: string | null,
+): Promise<T> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (token) {
+    headers["X-ADE-Arbiter-Token"] = token;
+  }
   const res = await fetch(url, {
     method: "GET",
-    headers: { Accept: "application/json" },
+    headers,
     cache: "no-store",
     signal,
   });
@@ -66,7 +78,8 @@ async function getJson<T>(url: string, signal?: AbortSignal): Promise<T> {
   return (await res.json()) as T;
 }
 
-async function postJson<T>(
+async function sendJson<T>(
+  method: "POST" | "PUT",
   url: string,
   token: string | null,
   body: unknown,
@@ -79,7 +92,7 @@ async function postJson<T>(
     headers["X-ADE-Arbiter-Token"] = token;
   }
   const res = await fetch(url, {
-    method: "POST",
+    method,
     headers,
     body: JSON.stringify(body),
   });
@@ -97,8 +110,67 @@ async function postJson<T>(
   }
 }
 
+function postJson<T>(
+  url: string,
+  token: string | null,
+  body: unknown,
+): Promise<T> {
+  return sendJson<T>("POST", url, token, body);
+}
+
+function putJson<T>(
+  url: string,
+  token: string | null,
+  body: unknown,
+): Promise<T> {
+  return sendJson<T>("PUT", url, token, body);
+}
+
 export function fetchViews(signal?: AbortSignal): Promise<ViewsSnapshot> {
   return getJson<ViewsSnapshot>("/api/v1/query/views", signal);
+}
+
+export async function fetchSettings(
+  token?: string | null,
+  signal?: AbortSignal,
+): Promise<SettingsResponse> {
+  if (token) {
+    try {
+      return await getJson<SettingsResponse>(
+        "/api/v1/arbiter/settings",
+        signal,
+        token,
+      );
+    } catch (err) {
+      // Fall back to redacted public settings if token is rejected or endpoint unavailable.
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403 || err.status === 404)) {
+        return getJson<SettingsResponse>("/api/v1/query/settings", signal);
+      }
+      throw err;
+    }
+  }
+  return getJson<SettingsResponse>("/api/v1/query/settings", signal);
+}
+
+export function saveSettings(
+  token: string | null,
+  settings: UserSettings,
+): Promise<SaveSettingsResponse> {
+  return putJson<SaveSettingsResponse>(
+    "/api/v1/arbiter/settings",
+    token,
+    settings,
+  );
+}
+
+export function redetectSettings(
+  token: string | null,
+): Promise<RedetectResponse> {
+  return postJson<RedetectResponse>(
+    "/api/v1/arbiter/settings/redetect",
+    token,
+    {},
+  );
 }
 
 export function fetchLiveDiff(

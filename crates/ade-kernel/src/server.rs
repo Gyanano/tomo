@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
-    detect_installed_clis, ClaudeCodeDriver, CodexDriver, DriverRole, SandboxProvider,
-    TurnStartSpec,
+    detect_installed_clis, detect_installed_editors, parse_editor_spec, ClaudeCodeDriver,
+    CodexDriver, DetectedEditor, DriverRole, SandboxProvider, TurnStartSpec,
 };
 use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
 use ade_policy::{CapSet, PolicyAmendmentProof};
@@ -18,8 +18,9 @@ use ade_projector::{
     ProjectionError, TimelineSwimlaneProjector, ViewProjector,
 };
 use ade_proto::{
-    ActorEvent, AttemptEpoch, AttemptId, EventEnvelope, KernelCommand, Principal, SandboxTier,
-    SessionRef, TrustLevel, TurnId, VerifyOutcome, WaitReason, WorkItemId, WorkState, WorkspaceId,
+    ActorEvent, AttemptEpoch, AttemptId, AttemptState, EventEnvelope, KernelCommand, Principal,
+    SandboxTier, SessionRef, TrustLevel, TurnId, VerifyOutcome, WaitReason, WorkItemId, WorkState,
+    WorkspaceId, WorkspaceState,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -33,6 +34,11 @@ use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
 use crate::error::KernelError;
 use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
+use crate::settings::{
+    canonical_settings_deny_paths, load_settings, save_settings_atomic_detailed,
+    settings_path_overlaps_repo, validate_settings, validate_verify_program, SaveSettingsOutcome,
+    UserSettings,
+};
 use crate::verify::VerificationRecipe;
 
 const INDEX_HTML: &str = include_str!("../assets/dist/index.html");
@@ -213,6 +219,23 @@ impl LiveProcessOpGuard {
         }
     }
 
+    /// F-04: Atomically hands off `Running -> Reviewing` without ever exposing `Idle`,
+    /// and broadcasts `ConfirmedStopped` on the coder's `stop_tx`.
+    /// Returns `true` only if `attempt_ops` was still in `self.expected` (`Running`).
+    fn transition_running_to_reviewing(&mut self) -> bool {
+        self.finished = true;
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(DriverStopState::ConfirmedStopped);
+        }
+        if let Ok(mut ops) = self.attempt_ops.lock() {
+            if ops.get(&self.attempt_id).copied() == Some(self.expected) {
+                ops.insert(self.attempt_id, AttemptOpState::Reviewing);
+                return true;
+            }
+        }
+        false
+    }
+
     fn finish_quarantined(&mut self) {
         self.finished = true;
         if let Some(tx) = self.stop_tx.take() {
@@ -275,6 +298,15 @@ pub struct PendingDagLaunch {
     pub sandbox_iso: ade_proto::IsolationCapabilities,
     pub verify_program: Option<String>,
     pub verify_args: Vec<String>,
+    pub auto_review: bool,
+}
+
+/// Explicit CLI flag overrides passed to `ade-server` (F-11), kept separate from persisted
+/// `~/.tomo/settings.json` so `PUT /api/v1/arbiter/settings` never clobbers explicit CLI flags.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CliOverrides {
+    pub editor: Option<String>,
+    pub max_concurrency: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -283,6 +315,7 @@ pub struct AppState {
     pub views: Arc<RwLock<ProjectedViews>>,
     pub drivers: Arc<Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>>,
     pub review_drivers: Arc<Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>>,
+    pub review_cancel_requested: Arc<std::sync::Mutex<BTreeSet<AttemptId>>>,
     pub attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
     pub active_turn_started_at: Arc<RwLock<BTreeMap<u64, Instant>>>,
     pub attempt_logs: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
@@ -291,7 +324,12 @@ pub struct AppState {
     pub pending_dag_launches: Arc<Mutex<Vec<PendingDagLaunch>>>,
     pub active_reviews: Arc<Mutex<BTreeSet<u64>>>,
     pub live_diff_sem: Arc<tokio::sync::Semaphore>,
-    pub installed_clis: Arc<Vec<String>>,
+    pub installed_clis: Arc<RwLock<Vec<String>>>,
+    pub detected_editors: Arc<RwLock<Vec<DetectedEditor>>>,
+    pub settings: Arc<RwLock<UserSettings>>,
+    pub settings_write_lock: Arc<Mutex<()>>,
+    pub settings_path: PathBuf,
+    pub cli_overrides: CliOverrides,
     pub next_log_seq: Arc<AtomicU64>,
     pub log_version: Arc<AtomicU64>,
     pub session_token: Arc<String>,
@@ -308,11 +346,37 @@ impl AppState {
         editor_bin: String,
         human_principal: String,
     ) -> Self {
+        let settings_path = kernel.state_dir().join("config").join("settings.json");
+        let mut settings = load_settings(&settings_path);
+        if !editor_bin.trim().is_empty() {
+            settings.editor = editor_bin.clone();
+        }
+        Self::new_with_settings(
+            kernel,
+            session_token,
+            bound_port,
+            editor_bin,
+            human_principal,
+            settings,
+            settings_path,
+        )
+    }
+
+    pub fn new_with_settings(
+        kernel: Kernel,
+        session_token: String,
+        bound_port: u16,
+        editor_bin: String,
+        human_principal: String,
+        settings: UserSettings,
+        settings_path: PathBuf,
+    ) -> Self {
         Self {
             kernel: Arc::new(Mutex::new(kernel)),
             views: Arc::new(RwLock::new(ProjectedViews::new())),
             drivers: Arc::new(Mutex::new(BTreeMap::new())),
             review_drivers: Arc::new(Mutex::new(BTreeMap::new())),
+            review_cancel_requested: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             attempt_ops: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             active_turn_started_at: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_logs: Arc::new(RwLock::new(BTreeMap::new())),
@@ -321,7 +385,12 @@ impl AppState {
             pending_dag_launches: Arc::new(Mutex::new(Vec::new())),
             active_reviews: Arc::new(Mutex::new(BTreeSet::new())),
             live_diff_sem: Arc::new(tokio::sync::Semaphore::new(8)),
-            installed_clis: Arc::new(detect_installed_clis()),
+            installed_clis: Arc::new(RwLock::new(detect_installed_clis())),
+            detected_editors: Arc::new(RwLock::new(detect_installed_editors())),
+            settings: Arc::new(RwLock::new(settings)),
+            settings_write_lock: Arc::new(Mutex::new(())),
+            settings_path,
+            cli_overrides: CliOverrides::default(),
             next_log_seq: Arc::new(AtomicU64::new(1)),
             log_version: Arc::new(AtomicU64::new(0)),
             session_token: Arc::new(session_token),
@@ -329,6 +398,11 @@ impl AppState {
             editor_bin,
             human_principal,
         }
+    }
+
+    pub fn with_cli_overrides(mut self, cli_overrides: CliOverrides) -> Self {
+        self.cli_overrides = cli_overrides;
+        self
     }
 }
 
@@ -545,6 +619,8 @@ pub struct CreateTaskRequest {
     pub verify_recipe: Option<VerifyRecipeInput>,
     #[serde(default)]
     pub trust: Option<TrustLevel>,
+    #[serde(default)]
+    pub auto_review: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -572,6 +648,22 @@ pub struct LiveDiffResponse {
 pub struct VerifyMergeRequest {
     #[serde(default)]
     pub sandbox_tier: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct KernelLocksResponse {
+    pub untrusted_min_sandbox: &'static str,
+    pub zero_verify_merge_forbidden: bool,
+    pub offline_verify_no_proxy: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SettingsQueryResponse {
+    pub settings: UserSettings,
+    pub settings_path: String,
+    pub installed_clis: Vec<String>,
+    pub detected_editors: Vec<DetectedEditor>,
+    pub kernel_locks: KernelLocksResponse,
 }
 
 #[derive(Debug, Serialize)]
@@ -667,60 +759,8 @@ fn validate_driver_name(driver: &str) -> Result<(), (StatusCode, String)> {
 /// - Requires either an absolute host executable path OR a bare command name resolved from host `PATH`
 /// - Rejects shell/trampoline/no-op binaries (`sh`, `bash`, `env`, `true`, `false`, `:`, `xargs`, etc.).
 fn build_validated_recipe(input: &VerifyRecipeInput) -> Result<VerificationRecipe, (StatusCode, String)> {
+    validate_verify_program(&input.program).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let prog = input.program.trim();
-    if prog.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "verify_recipe.program must not be empty".to_string(),
-        ));
-    }
-    let prog_path = FsPath::new(prog);
-    // Forbid relative paths pointing into the untrusted candidate working tree (e.g. `./verify`)
-    if !prog_path.is_absolute() && (prog.contains('/') || prog.contains('\\')) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "verify_recipe.program '{prog}' must be an absolute host path or bare PATH executable (candidate-relative paths forbidden)"
-            ),
-        ));
-    }
-    let base = prog_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(prog)
-        .to_ascii_lowercase();
-    const FORBIDDEN_PROGRAMS: &[&str] = &[
-        "sh",
-        "bash",
-        "zsh",
-        "dash",
-        "fish",
-        "ksh",
-        "csh",
-        "tcsh",
-        "cmd",
-        "cmd.exe",
-        "powershell",
-        "pwsh",
-        "env",
-        "true",
-        "false",
-        ":",
-        "exec",
-        "xargs",
-        "nohup",
-        "nice",
-        "timeout",
-        "stdbuf",
-    ];
-    if FORBIDDEN_PROGRAMS.contains(&base.as_str()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!(
-                "verify_recipe.program '{prog}' is forbidden (no shells, trampolines like env, or no-op true)"
-            ),
-        ));
-    }
     let mut recipe = VerificationRecipe::new(
         prog.to_string(),
         input.args.clone(),
@@ -731,6 +771,55 @@ fn build_validated_recipe(input: &VerifyRecipeInput) -> Result<VerificationRecip
         recipe = recipe.with_baseline_rerun(true);
     }
     Ok(recipe)
+}
+
+fn non_empty_trimmed(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn driver_overrides_from_settings(
+    settings: &UserSettings,
+    driver_kind: &str,
+) -> (Option<String>, Option<bool>, Option<bool>, BTreeMap<String, String>) {
+    let binary_override = match driver_kind {
+        "claude" => non_empty_trimmed(&settings.claude_bin),
+        "codex" => non_empty_trimmed(&settings.codex_bin),
+        _ => None,
+    };
+    let keep_user_mcp = match driver_kind {
+        "claude" => Some(settings.claude_keep_user_mcp),
+        "codex" => Some(settings.codex_keep_user_mcp),
+        _ => None,
+    };
+    let auto_system_proxy = Some(settings.auto_system_proxy);
+    let proxy_env_overrides = settings.proxy_env_overrides();
+    (
+        binary_override,
+        keep_user_mcp,
+        auto_system_proxy,
+        proxy_env_overrides,
+    )
+}
+
+fn resolve_auto_review_driver(coder_driver: &str, settings: &UserSettings) -> String {
+    if coder_driver == "mock" {
+        return "mock".to_string();
+    }
+    match settings.default_review_driver.as_str() {
+        "claude" => "claude".to_string(),
+        "codex" => "codex".to_string(),
+        "mock" => "mock".to_string(),
+        _ => match coder_driver {
+            "claude" => "codex".to_string(),
+            "codex" => "claude".to_string(),
+            _ => "claude".to_string(),
+        },
+    }
 }
 
 fn select_admitted_sandbox(
@@ -926,13 +1015,15 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
     let (_, dag) = views.dag.snapshot();
     let (_, timeline) = views.timeline.snapshot();
 
+    let installed_clis = state.installed_clis.read().await.clone();
+
     Json(ViewsResponse {
         cursor,
         repo_path,
         default_target_ref,
         state_dir,
         workspaces_dir,
-        installed_clis: (*state.installed_clis).clone(),
+        installed_clis,
         active_reviews,
         attempt_workspaces,
         attempt_drivers,
@@ -945,6 +1036,132 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         dag,
         timeline,
     })
+}
+
+async fn build_settings_response(state: &AppState, redact: bool) -> SettingsQueryResponse {
+    let settings = {
+        let s = state.settings.read().await;
+        if redact {
+            s.redacted_for_public()
+        } else {
+            s.clone()
+        }
+    };
+    let installed_clis = state.installed_clis.read().await.clone();
+    let detected_editors = state.detected_editors.read().await.clone();
+    SettingsQueryResponse {
+        settings,
+        settings_path: state.settings_path.to_string_lossy().to_string(),
+        installed_clis,
+        detected_editors,
+        kernel_locks: KernelLocksResponse {
+            untrusted_min_sandbox: "native",
+            zero_verify_merge_forbidden: true,
+            offline_verify_no_proxy: true,
+        },
+    }
+}
+
+/// Public read-only settings endpoint (F-01): masks proxy URL userinfo credentials.
+async fn query_settings(State(state): State<AppState>) -> Json<SettingsQueryResponse> {
+    Json(build_settings_response(&state, true).await)
+}
+
+/// Authenticated Arbiter settings read endpoint (F-01): returns full unredacted settings.
+async fn arbiter_get_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<SettingsQueryResponse>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    Ok(Json(build_settings_response(&state, false).await))
+}
+
+/// F-07: Serializes `validate -> save_settings_atomic -> publish in-memory` inside a single
+/// detached non-cancellable task guarded by `settings_write_lock` so concurrent PUTs or client
+/// disconnects can never split disk vs memory state.
+async fn update_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UserSettings>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+
+    tokio::spawn(async move {
+        let _write_guard = state.settings_write_lock.lock().await;
+
+        validate_settings(&req, validate_verify_program)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+        let canonical_repo = state.kernel.lock().await.authoritative_repo.clone();
+        if settings_path_overlaps_repo(&state.settings_path, &canonical_repo) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_path overlaps target repository; refusing write".to_string(),
+            ));
+        }
+
+        let path = state.settings_path.clone();
+        let to_save = req.clone();
+        let save_outcome = tokio::task::spawn_blocking(move || {
+            save_settings_atomic_detailed(&path, &to_save)
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("settings save task failed: {e}"),
+            )
+        })?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+        // F-17: If persist() already replaced the file on disk, ALWAYS publish in-memory
+        // settings even if post-rename parent-dir sync_all() warned, so disk & memory never split!
+        if let SaveSettingsOutcome::SavedWithoutDirSync(sync_err) = save_outcome {
+            tracing::warn!(error = %sync_err, "settings persisted on disk but parent dir sync_all failed");
+        }
+        *state.settings.write().await = req.clone();
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "settings": req,
+        })))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("settings update task failed: {e}"),
+        )
+    })?
+}
+
+async fn redetect_settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+
+    let (clis, editors) = tokio::task::spawn_blocking(|| {
+        (detect_installed_clis(), detect_installed_editors())
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("redetect task failed: {e}"),
+        )
+    })?;
+
+    *state.installed_clis.write().await = clis.clone();
+    *state.detected_editors.write().await = editors.clone();
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "installed_clis": clis,
+        "detected_editors": editors,
+    })))
 }
 
 async fn query_inbox(State(state): State<AppState>) -> Json<ade_projector::ArbiterInboxSnapshot> {
@@ -1167,6 +1384,24 @@ async fn cancel_and_wait_driver_stop(state: &AppState, attempt_id: AttemptId) ->
     }
 
     let coder_res = cancel_and_wait_handle(&state.drivers, attempt_id).await;
+
+    // F-04(A): Synchronize on `review_drivers` before checking for a registered handle:
+    // if `attempt_ops` is `Reviewing` and no handle is registered yet, record cancel intent
+    // in `review_cancel_requested` so late registration sees it and aborts before spawning!
+    {
+        let rev_map = state.review_drivers.lock().await;
+        let is_reviewing = state
+            .attempt_ops
+            .lock()
+            .map(|ops| ops.get(&attempt_id).copied() == Some(AttemptOpState::Reviewing))
+            .unwrap_or(false);
+        if is_reviewing && !rev_map.contains_key(&attempt_id) {
+            if let Ok(mut pending_cancels) = state.review_cancel_requested.lock() {
+                pending_cancels.insert(attempt_id);
+            }
+        }
+    }
+
     let reviewer_res = cancel_and_wait_handle(&state.review_drivers, attempt_id).await;
 
     if coder_res == Some(false) || reviewer_res == Some(false) {
@@ -1211,6 +1446,7 @@ struct DriverTurnLaunch {
     sandbox_tier: SandboxTier,
     sandbox_iso: ade_proto::IsolationCapabilities,
     sandbox: Option<Box<dyn SandboxProvider>>,
+    auto_review: bool,
 }
 
 async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
@@ -1224,6 +1460,9 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
         match ops.get(&attempt_id).copied() {
             Some(AttemptOpState::Starting) => {
                 ops.insert(attempt_id, AttemptOpState::Running);
+                if let Ok(mut pending_cancels) = state.review_cancel_requested.lock() {
+                    pending_cancels.remove(&attempt_id);
+                }
                 true
             }
             _ => false,
@@ -1298,7 +1537,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
             state.active_turn_started_at.write().await.remove(&attempt_id.0);
 
-            let (log_msg, total_elapsed_ms) = {
+            let (log_msg, total_elapsed_ms, clean_snapshot_recorded) = {
                 let mut k = state.kernel.lock().await;
                 let total = if let Some(a) = k.attempts.get_mut(&attempt_id) {
                     a.active_wall_ms = a.active_wall_ms.saturating_add(elapsed_ms);
@@ -1306,7 +1545,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 } else {
                     elapsed_ms
                 };
-                let msg = match write_res {
+                let (msg, recorded) = match write_res {
                     Ok(()) => {
                         if let Err(err) = k.commit_working_tree_if_dirty(
                             &launch.ws_path,
@@ -1320,7 +1559,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                                 msg.clone(),
                                 now_ms(),
                             );
-                            msg
+                            (msg, false)
                         } else {
                             let summary = format!(
                                 "mock driver completed turn #{turn_num} for '{}'",
@@ -1333,7 +1572,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                                 launch.sandbox_tier,
                                 now_ms(),
                             ) {
-                                Ok(_) => format!("[assistant] {summary}"),
+                                Ok(_) => (format!("[assistant] {summary}"), true),
                                 Err(err) => {
                                     let msg = format!(
                                         "[error] Failed to record mock candidate diff/attention: {err}"
@@ -1345,7 +1584,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                                         msg.clone(),
                                         now_ms(),
                                     );
-                                    msg
+                                    (msg, false)
                                 }
                             }
                         }
@@ -1359,10 +1598,10 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                             msg.clone(),
                             now_ms(),
                         );
-                        msg
+                        (msg, false)
                     }
                 };
-                (msg, total)
+                (msg, total, recorded)
             };
             {
                 let mut meta = state.attempt_meta.write().await;
@@ -1371,7 +1610,36 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 }
             }
             append_attempt_log(&state, attempt_id.0, log_msg).await;
-            op_guard.finish_confirmed_stopped();
+            if launch.auto_review && clean_snapshot_recorded {
+                // F-04: Atomic Running -> Reviewing handoff without ever flashing through Idle!
+                if op_guard.transition_running_to_reviewing() {
+                    let pre_reserved = OpReserveGuard::new(
+                        state.attempt_ops.clone(),
+                        attempt_id,
+                        AttemptOpState::Reviewing,
+                    );
+                    let settings_snap = state.settings.read().await.clone();
+                    let reviewer_driver =
+                        resolve_auto_review_driver(&launch.driver_kind, &settings_snap);
+                    if let Err((_, err)) = start_readonly_review_for_attempt_inner(
+                        state.clone(),
+                        attempt_id.0,
+                        Some(reviewer_driver),
+                        Some(pre_reserved),
+                    )
+                    .await
+                    {
+                        append_attempt_log(
+                            &state,
+                            attempt_id.0,
+                            format!("[review] Auto-review skipped: {err}"),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                op_guard.finish_confirmed_stopped();
+            }
             return;
         }
 
@@ -1409,6 +1677,16 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             )
             .await;
 
+            let settings_snap = state.settings.read().await.clone();
+            let (binary_override, keep_user_mcp, auto_system_proxy, proxy_env_overrides) =
+                driver_overrides_from_settings(&settings_snap, &launch.driver_kind);
+            // F-02: Include exact settings_path (literal + canonical) in sandbox deny-read set.
+            let mut denied_read_paths = vec![launch.state_dir.clone(), launch.auth_repo.clone()];
+            for p in canonical_settings_deny_paths(&state.settings_path) {
+                if !denied_read_paths.contains(&p) {
+                    denied_read_paths.push(p);
+                }
+            }
             let spec = TurnStartSpec {
                 attempt_id,
                 epoch: AttemptEpoch(1),
@@ -1419,8 +1697,12 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 resume: current_resume.clone(),
                 sandbox_tier: launch.sandbox_tier,
                 kernel_port: Some(state.bound_port),
-                denied_read_paths: vec![launch.state_dir.clone(), launch.auth_repo.clone()],
+                denied_read_paths,
                 extra_writable_paths: Vec::new(),
+                binary_override,
+                keep_user_mcp,
+                auto_system_proxy,
+                proxy_env_overrides,
             };
 
             let pass_sandbox = match admitted_sandbox_opt.take() {
@@ -1654,6 +1936,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             }
         }
 
+        let mut clean_snapshot_recorded = false;
         // F-03(B): Keep `attempt_ops == Running` until ALL post-turn git snapshots and
         // WAL commits (`record_candidate_diff_and_attention` / `escalate_attempt_to_human`) finish!
         if !start_failed {
@@ -1753,6 +2036,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 };
                 match commit_and_record {
                     Ok(committed) => {
+                        clean_snapshot_recorded = true;
                         let snap_note = if committed {
                             "snapshot committed"
                         } else {
@@ -1777,7 +2061,36 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
 
         // F-03(B) & F-04(2): Release op state ONLY at the very end after WAL commits complete!
         if confirmed_stopped {
-            op_guard.finish_confirmed_stopped();
+            if launch.auto_review && clean_snapshot_recorded {
+                // F-04: Atomic Running -> Reviewing handoff without ever flashing through Idle!
+                if op_guard.transition_running_to_reviewing() {
+                    let pre_reserved = OpReserveGuard::new(
+                        state.attempt_ops.clone(),
+                        attempt_id,
+                        AttemptOpState::Reviewing,
+                    );
+                    let settings_snap = state.settings.read().await.clone();
+                    let reviewer_driver =
+                        resolve_auto_review_driver(&launch.driver_kind, &settings_snap);
+                    if let Err((_, err)) = start_readonly_review_for_attempt_inner(
+                        state.clone(),
+                        attempt_id.0,
+                        Some(reviewer_driver),
+                        Some(pre_reserved),
+                    )
+                    .await
+                    {
+                        append_attempt_log(
+                            &state,
+                            attempt_id.0,
+                            format!("[review] Auto-review skipped: {err}"),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                op_guard.finish_confirmed_stopped();
+            }
         } else {
             op_guard.finish_quarantined();
         }
@@ -1796,6 +2109,7 @@ async fn launch_work_item_attempts(
     admitted_iso: &ade_proto::IsolationCapabilities,
     verify_program: Option<String>,
     verify_args: Vec<String>,
+    auto_review: bool,
     ts: u64,
 ) -> Result<Vec<u64>, (StatusCode, String)> {
     // F-15: Admit one concrete sandbox provider per attempt BEFORE mutating kernel state.
@@ -1871,6 +2185,7 @@ async fn launch_work_item_attempts(
                 sandbox_tier: admitted_tier,
                 sandbox_iso: admitted_iso.clone(),
                 sandbox: Some(sb),
+                auto_review,
             },
         )
         .await;
@@ -1918,6 +2233,7 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
             &launch.sandbox_iso,
             launch.verify_program,
             launch.verify_args,
+            launch.auto_review,
             ts,
         )
         .await
@@ -2043,6 +2359,7 @@ async fn create_task(
                 sandbox_iso: admitted_iso.clone(),
                 verify_program: verify_program.clone(),
                 verify_args: verify_args.clone(),
+                auto_review: req.auto_review,
             });
             (wid, target_ref, true)
         } else {
@@ -2076,6 +2393,7 @@ async fn create_task(
         &admitted_iso,
         verify_program,
         verify_args,
+        req.auto_review,
         ts,
     )
     .await?;
@@ -2299,6 +2617,7 @@ async fn followup_attempt(
                 sandbox_tier: admitted_tier,
                 sandbox_iso: admitted_iso,
                 sandbox: Some(admitted_sandbox),
+                auto_review: false,
             },
         )
         .await;
@@ -2319,6 +2638,476 @@ async fn followup_attempt(
     })?
 }
 
+async fn start_readonly_review_for_attempt(
+    state: AppState,
+    attempt_id: u64,
+    requested_reviewer_driver: Option<String>,
+) -> Result<String, (StatusCode, String)> {
+    start_readonly_review_for_attempt_inner(state, attempt_id, requested_reviewer_driver, None).await
+}
+
+async fn start_readonly_review_for_attempt_inner(
+    state: AppState,
+    attempt_id: u64,
+    requested_reviewer_driver: Option<String>,
+    pre_reserved_guard: Option<OpReserveGuard>,
+) -> Result<String, (StatusCode, String)> {
+    let aid = AttemptId(attempt_id);
+
+    // F-03 & F-04: Either take ownership of an atomically handed-off Reviewing guard
+    // (`Running -> Reviewing` from auto_review) or atomically reserve `Idle -> Reviewing`.
+    let mut op_guard = match pre_reserved_guard {
+        Some(g) => g,
+        None => reserve_attempt_op(&state, aid, AttemptOpState::Reviewing)?,
+    };
+
+    let existing_meta = state.attempt_meta.read().await.get(&attempt_id).cloned();
+    let reviewer_driver = match requested_reviewer_driver {
+        Some(d) => {
+            validate_driver_name(&d)?;
+            d
+        }
+        None => {
+            let settings_snap = state.settings.read().await.clone();
+            let coder_driver = existing_meta
+                .as_ref()
+                .map(|m| m.driver.as_str())
+                .unwrap_or("codex");
+            match settings_snap.default_review_driver.as_str() {
+                "claude" => "claude".to_string(),
+                "codex" => "codex".to_string(),
+                "mock" => "mock".to_string(),
+                _ => match coder_driver {
+                    "claude" => "codex".to_string(),
+                    _ => "claude".to_string(),
+                },
+            }
+        }
+    };
+
+    let driver_stop_state = {
+        let drivers = state.drivers.lock().await;
+        drivers.get(&aid).map(|h| *h.stop_rx.borrow())
+    };
+    match driver_stop_state {
+        Some(DriverStopState::Running) => {
+            return Err((
+                StatusCode::CONFLICT,
+                "cannot start review while attempt driver is still running".to_string(),
+            ));
+        }
+        Some(DriverStopState::Unknown) => {
+            op_guard.disarm();
+            state
+                .attempt_ops
+                .lock()
+                .unwrap()
+                .insert(aid, AttemptOpState::UnknownQuarantined);
+            return Err((
+                StatusCode::CONFLICT,
+                "cannot start review while prior driver stop state is Unknown (quarantined)"
+                    .to_string(),
+            ));
+        }
+        Some(DriverStopState::ConfirmedStopped) | None => {}
+    }
+
+    let (
+        ws_path,
+        expected_dev_ino,
+        state_dir,
+        auth_repo,
+        trust,
+        work_title,
+        last_diff_summary,
+        expected_candidate_oid,
+    ) = {
+        let k = state.kernel.lock().await;
+        let a = k
+            .attempts
+            .get(&aid)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, format!("attempt {attempt_id} not found")))?;
+        // F-04: Reject reviewing terminal/cancelled/failed attempts.
+        if matches!(
+            a.state,
+            AttemptState::Cancelled
+                | AttemptState::Cancelling
+                | AttemptState::Integrated
+                | AttemptState::Failed
+        ) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("cannot review attempt {attempt_id} in state {:?}", a.state),
+            ));
+        }
+        let ws_id = a.workspace_id.ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("attempt {attempt_id} has no workspace"),
+            )
+        })?;
+        // F-04: Workspace MUST still be actively Leased (never Retained or Quarantined).
+        match k.workspaces.state(ws_id) {
+            Some(WorkspaceState::Leased) => {}
+            other => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("cannot review workspace in state {other:?} (must be Leased)"),
+                ));
+            }
+        }
+        // F-02: Verify physical directory identity & extract expected (dev, ino) before starting review.
+        let ws_path = k
+            .workspaces
+            .verify_workspace_identity(ws_id)
+            .map_err(|e| match e {
+                ade_workspace::WorkspaceError::NotFound(_) => {
+                    (StatusCode::NOT_FOUND, e.to_string())
+                }
+                other => (StatusCode::CONFLICT, other.to_string()),
+            })?;
+        let expected_dev_ino = k
+            .workspaces
+            .expected_physical_dev_ino(ws_id)
+            .map_err(|e| match e {
+                ade_workspace::WorkspaceError::NotFound(_) => {
+                    (StatusCode::NOT_FOUND, e.to_string())
+                }
+                other => (StatusCode::CONFLICT, other.to_string()),
+            })?;
+        let w = k
+            .work_items
+            .get(&a.work_item_id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
+        (
+            ws_path,
+            expected_dev_ino,
+            k.state_dir().to_path_buf(),
+            k.authoritative_repo.clone(),
+            w.trust,
+            w.title.clone(),
+            a.last_diff_summary.clone(),
+            a.candidate_oid.clone(),
+        )
+    };
+
+    let requested_tier = existing_meta
+        .as_ref()
+        .and_then(|m| parse_sandbox_tier(&m.sandbox_tier).ok())
+        .unwrap_or(SandboxTier::NativeLightweight);
+    let admitted_sandbox = select_admitted_sandbox(requested_tier, trust)?;
+    let admitted_tier = admitted_sandbox.tier();
+    let admitted_iso = admitted_sandbox.capabilities();
+
+    {
+        let mut reviews = state.active_reviews.lock().await;
+        if !reviews.insert(attempt_id) {
+            return Err((
+                StatusCode::CONFLICT,
+                "a review is already running for this attempt".to_string(),
+            ));
+        }
+    }
+
+    // F-04(A) & F-04(3): Under `review_drivers` lock, re-verify we STILL own `Reviewing` AND
+    // check/clear any `review_cancel_requested` recorded by an Abort racing before handle registration!
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let (stop_tx, stop_rx) = watch::channel(DriverStopState::Running);
+    {
+        let mut review_drivers = state.review_drivers.lock().await;
+        let still_reviewing = state
+            .attempt_ops
+            .lock()
+            .map(|ops| ops.get(&aid).copied() == Some(AttemptOpState::Reviewing))
+            .unwrap_or(false);
+        let cancel_requested = state
+            .review_cancel_requested
+            .lock()
+            .map(|mut set| set.remove(&aid))
+            .unwrap_or(false);
+        if !still_reviewing || cancel_requested {
+            drop(review_drivers);
+            state.active_reviews.lock().await.remove(&attempt_id);
+            if still_reviewing && cancel_requested {
+                op_guard.complete_idle();
+            } else {
+                op_guard.disarm();
+            }
+            return Err((
+                StatusCode::CONFLICT,
+                "review cancelled or attempt quarantined before reviewer launch".to_string(),
+            ));
+        }
+        review_drivers.insert(
+            aid,
+            DriverSupervisorHandle {
+                cancel_tx: Some(cancel_tx),
+                stop_rx,
+            },
+        );
+    }
+
+    op_guard.disarm();
+    let state_clone = state.clone();
+    let reviewer_clone = reviewer_driver.clone();
+    tokio::spawn(async move {
+        let mut review_op_guard = LiveProcessOpGuard::new(
+            state_clone.attempt_ops.clone(),
+            aid,
+            AttemptOpState::Reviewing,
+            stop_tx,
+        );
+        append_attempt_log(
+            &state_clone,
+            attempt_id,
+            format!(
+                "[review] Starting read-only cross-review with '{reviewer_clone}' for '{work_title}'"
+            ),
+        )
+        .await;
+
+        if reviewer_clone == "mock" {
+            let ws_for_diff = ws_path.clone();
+            // F-08 & F-02: Acquire live_diff_sem owned permit & run checked diff inside spawn_blocking.
+            let diff_res = match state_clone.live_diff_sem.clone().acquire_owned().await {
+                Ok(permit) => tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    collect_live_diff_blocking(attempt_id, ws_for_diff, expected_dev_ino)
+                })
+                .await
+                .map_err(|e| format!("mock review diff task failed: {e}"))
+                .and_then(|r| r),
+                Err(_) => Err("live-diff limiter closed".to_string()),
+            };
+            let diff_note = match diff_res {
+                Ok(ld) if ld.dirty => format!(
+                    "working tree has {} dirty file(s): {}",
+                    ld.files.len(),
+                    ld.files.join(", ")
+                ),
+                Ok(_) => match last_diff_summary {
+                    Some(ref d) if !d.trim().is_empty() => {
+                        format!("committed diff snapshot ({} chars) inspected", d.len())
+                    }
+                    _ => "workspace clean; no uncommitted changes".to_string(),
+                },
+                Err(e) => format!("read-only inspection note: {e}"),
+            };
+            // F-04(B): Verify candidate_oid has not changed before publishing final verdict.
+            let current_candidate_oid = state_clone
+                .kernel
+                .lock()
+                .await
+                .attempts
+                .get(&aid)
+                .and_then(|a| a.candidate_oid.clone());
+            if current_candidate_oid != expected_candidate_oid {
+                append_attempt_log(
+                    &state_clone,
+                    attempt_id,
+                    "[review] Discarded stale review (candidate_oid changed)".to_string(),
+                )
+                .await;
+            } else {
+                append_attempt_log(
+                    &state_clone,
+                    attempt_id,
+                    format!("[review] Verdict (mock, read-only): LGTM — {diff_note}"),
+                )
+                .await;
+            }
+            state_clone.active_reviews.lock().await.remove(&attempt_id);
+            review_op_guard.finish_confirmed_stopped();
+            return;
+        }
+
+        let review_prompt = format!(
+            "Perform a concise, strictly read-only code review of the changes in this workspace for task '{work_title}'. \
+             Inspect `git status`, `git log -n 3`, and `git diff HEAD~1..HEAD` (plus `git diff HEAD` if dirty). \
+             Do NOT edit files, commit, or run destructive commands. Report concrete bugs, edge cases, security issues, and a brief verdict."
+        );
+        let settings_snap = state_clone.settings.read().await.clone();
+        let (binary_override, keep_user_mcp, auto_system_proxy, proxy_env_overrides) =
+            driver_overrides_from_settings(&settings_snap, &reviewer_clone);
+        // F-02: Include exact settings_path (literal + canonical) in reviewer sandbox deny-read set.
+        let mut denied_read_paths = vec![state_dir, auth_repo];
+        for p in canonical_settings_deny_paths(&state_clone.settings_path) {
+            if !denied_read_paths.contains(&p) {
+                denied_read_paths.push(p);
+            }
+        }
+        let spec = TurnStartSpec {
+            attempt_id: aid,
+            epoch: AttemptEpoch(1),
+            turn_id: TurnId(1),
+            work_dir: ws_path,
+            prompt: review_prompt,
+            role: DriverRole::ReviewerReadOnly,
+            resume: None,
+            sandbox_tier: admitted_tier,
+            kernel_port: Some(state_clone.bound_port),
+            denied_read_paths,
+            extra_writable_paths: Vec::new(),
+            binary_override,
+            keep_user_mcp,
+            auto_system_proxy,
+            proxy_env_overrides,
+        };
+
+        let handler_res = match reviewer_clone.as_str() {
+            "claude" => ClaudeCodeDriver::new(admitted_iso)
+                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+            "codex" => CodexDriver::new(admitted_iso)
+                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+            _ => {
+                append_attempt_log(
+                    &state_clone,
+                    attempt_id,
+                    format!("[review] Unsupported reviewer driver '{reviewer_clone}'"),
+                )
+                .await;
+                state_clone.active_reviews.lock().await.remove(&attempt_id);
+                review_op_guard.finish_confirmed_stopped();
+                return;
+            }
+        };
+
+        let mut handler = match handler_res {
+            Ok(h) => h,
+            Err(err) => {
+                append_attempt_log(
+                    &state_clone,
+                    attempt_id,
+                    format!("[review] Reviewer '{reviewer_clone}' failed to start: {err}"),
+                )
+                .await;
+                state_clone.active_reviews.lock().await.remove(&attempt_id);
+                review_op_guard.finish_confirmed_stopped();
+                return;
+            }
+        };
+
+        // F-04(3): Enforce an internal wall-clock deadline (including inside the drain loop)
+        // and honor cancel_rx so a hung/chatty reviewer always terminates cleanly.
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut saw_terminated = false;
+        let mut was_cancelled = false;
+        let mut timed_out = false;
+
+        while Instant::now() < deadline {
+            if cancel_rx.try_recv().is_ok() {
+                was_cancelled = true;
+                let _ = handler.cancel_turn();
+                break;
+            }
+            while let Some(ev) = handler.poll_domain_event() {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                if cancel_rx.try_recv().is_ok() {
+                    was_cancelled = true;
+                    break;
+                }
+                match ev.payload {
+                    ActorEvent::PlanProposed { ref summary, .. }
+                    | ActorEvent::ProgressUpdated { ref summary, .. } => {
+                        append_attempt_log(
+                            &state_clone,
+                            attempt_id,
+                            format!("[review] {summary}"),
+                        )
+                        .await;
+                    }
+                    ActorEvent::RateLimitedOrOffline { reason, .. } => {
+                        append_attempt_log(
+                            &state_clone,
+                            attempt_id,
+                            format!("[review] Rate limited / offline: {reason}"),
+                        )
+                        .await;
+                    }
+                    ActorEvent::TurnTerminated {
+                        exit_code, summary, ..
+                    } => {
+                        // F-04(B): Verify candidate_oid has not changed before publishing final verdict.
+                        let current_candidate_oid = state_clone
+                            .kernel
+                            .lock()
+                            .await
+                            .attempts
+                            .get(&aid)
+                            .and_then(|a| a.candidate_oid.clone());
+                        if current_candidate_oid != expected_candidate_oid {
+                            append_attempt_log(
+                                &state_clone,
+                                attempt_id,
+                                "[review] Discarded stale review (candidate_oid changed)"
+                                    .to_string(),
+                            )
+                            .await;
+                        } else {
+                            append_attempt_log(
+                                &state_clone,
+                                attempt_id,
+                                format!(
+                                    "[review] Review finished (exit={exit_code:?}): {summary}"
+                                ),
+                            )
+                            .await;
+                        }
+                        saw_terminated = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if saw_terminated || was_cancelled || timed_out {
+                break;
+            }
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    was_cancelled = true;
+                    let _ = handler.cancel_turn();
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+        }
+        if !saw_terminated {
+            let _ = handler.cancel_turn();
+            let msg = if was_cancelled {
+                format!("[review] Reviewer '{reviewer_clone}' cancelled")
+            } else {
+                format!("[review] Reviewer '{reviewer_clone}' timed out")
+            };
+            append_attempt_log(&state_clone, attempt_id, msg).await;
+        }
+        for _ in 0..40 {
+            if handler.is_process_stopped() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // F-04(3): Only clear active_reviews & op lock once OS process stop is CONFIRMED!
+        if handler.is_process_stopped() {
+            state_clone.active_reviews.lock().await.remove(&attempt_id);
+            review_op_guard.finish_confirmed_stopped();
+        } else {
+            append_attempt_log(
+                &state_clone,
+                attempt_id,
+                "[review] [error] Reviewer process stop could not be confirmed; attempt quarantined"
+                    .to_string(),
+            )
+            .await;
+            review_op_guard.finish_quarantined();
+        }
+    });
+
+    Ok(reviewer_driver)
+}
+
 async fn review_attempt(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -2337,334 +3126,8 @@ async fn review_attempt(
 
     // F-03(D): Run reservation + reviewer spawn in a detached task immune to HTTP cancellation.
     tokio::spawn(async move {
-        let existing_meta = state.attempt_meta.read().await.get(&attempt_id).cloned();
-        let reviewer_driver = match req.reviewer_driver {
-            Some(d) => {
-                validate_driver_name(&d)?;
-                d
-            }
-            None => match existing_meta.as_ref().map(|m| m.driver.as_str()) {
-                Some("claude") => "codex".to_string(),
-                _ => "claude".to_string(),
-            },
-        };
-
-        let aid = AttemptId(attempt_id);
-
-        // F-03 & F-04: Atomically reserve Reviewing; reject any active op or Unknown driver stop!
-        let mut op_guard = reserve_attempt_op(&state, aid, AttemptOpState::Reviewing)?;
-
-        let driver_stop_state = {
-            let drivers = state.drivers.lock().await;
-            drivers.get(&aid).map(|h| *h.stop_rx.borrow())
-        };
-        match driver_stop_state {
-            Some(DriverStopState::Running) => {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "cannot start review while attempt driver is still running".to_string(),
-                ));
-            }
-            Some(DriverStopState::Unknown) => {
-                op_guard.disarm();
-                state
-                    .attempt_ops
-                    .lock()
-                    .unwrap()
-                    .insert(aid, AttemptOpState::UnknownQuarantined);
-                return Err((
-                    StatusCode::CONFLICT,
-                    "cannot start review while prior driver stop state is Unknown (quarantined)"
-                        .to_string(),
-                ));
-            }
-            Some(DriverStopState::ConfirmedStopped) | None => {}
-        }
-
-        let (ws_path, expected_dev_ino, state_dir, auth_repo, trust, work_title, last_diff_summary) = {
-            let k = state.kernel.lock().await;
-            let a = k
-                .attempts
-                .get(&aid)
-                .ok_or_else(|| (StatusCode::NOT_FOUND, format!("attempt {attempt_id} not found")))?;
-            let ws_id = a.workspace_id.ok_or_else(|| {
-                (
-                    StatusCode::NOT_FOUND,
-                    format!("attempt {attempt_id} has no workspace"),
-                )
-            })?;
-            // F-02: Verify physical directory identity & extract expected (dev, ino) before starting review.
-            let ws_path = k
-                .workspaces
-                .verify_workspace_identity(ws_id)
-                .map_err(|e| match e {
-                    ade_workspace::WorkspaceError::NotFound(_) => {
-                        (StatusCode::NOT_FOUND, e.to_string())
-                    }
-                    other => (StatusCode::CONFLICT, other.to_string()),
-                })?;
-            let expected_dev_ino = k
-                .workspaces
-                .expected_physical_dev_ino(ws_id)
-                .map_err(|e| match e {
-                    ade_workspace::WorkspaceError::NotFound(_) => {
-                        (StatusCode::NOT_FOUND, e.to_string())
-                    }
-                    other => (StatusCode::CONFLICT, other.to_string()),
-                })?;
-            let w = k
-                .work_items
-                .get(&a.work_item_id)
-                .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
-            (
-                ws_path,
-                expected_dev_ino,
-                k.state_dir().to_path_buf(),
-                k.authoritative_repo.clone(),
-                w.trust,
-                w.title.clone(),
-                a.last_diff_summary.clone(),
-            )
-        };
-
-        let requested_tier = existing_meta
-            .as_ref()
-            .and_then(|m| parse_sandbox_tier(&m.sandbox_tier).ok())
-            .unwrap_or(SandboxTier::NativeLightweight);
-        let admitted_sandbox = select_admitted_sandbox(requested_tier, trust)?;
-        let admitted_tier = admitted_sandbox.tier();
-        let admitted_iso = admitted_sandbox.capabilities();
-
-        {
-            let mut reviews = state.active_reviews.lock().await;
-            if !reviews.insert(attempt_id) {
-                return Err((
-                    StatusCode::CONFLICT,
-                    "a review is already running for this attempt".to_string(),
-                ));
-            }
-        }
-
-        // F-04(3): Register an independent reviewer supervisor handle BEFORE spawning!
-        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
-        let (stop_tx, stop_rx) = watch::channel(DriverStopState::Running);
-        state.review_drivers.lock().await.insert(
-            aid,
-            DriverSupervisorHandle {
-                cancel_tx: Some(cancel_tx),
-                stop_rx,
-            },
-        );
-
-        op_guard.disarm();
-        let state_clone = state.clone();
-        let reviewer_clone = reviewer_driver.clone();
-        tokio::spawn(async move {
-            let mut review_op_guard = LiveProcessOpGuard::new(
-                state_clone.attempt_ops.clone(),
-                aid,
-                AttemptOpState::Reviewing,
-                stop_tx,
-            );
-            append_attempt_log(
-                &state_clone,
-                attempt_id,
-                format!(
-                    "[review] Starting read-only cross-review with '{reviewer_clone}' for '{work_title}'"
-                ),
-            )
-            .await;
-
-            if reviewer_clone == "mock" {
-                let ws_for_diff = ws_path.clone();
-                // F-08 & F-02: Acquire live_diff_sem owned permit & run checked diff inside spawn_blocking.
-                let diff_res = match state_clone.live_diff_sem.clone().acquire_owned().await {
-                    Ok(permit) => tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        collect_live_diff_blocking(attempt_id, ws_for_diff, expected_dev_ino)
-                    })
-                    .await
-                    .map_err(|e| format!("mock review diff task failed: {e}"))
-                    .and_then(|r| r),
-                    Err(_) => Err("live-diff limiter closed".to_string()),
-                };
-                let diff_note = match diff_res {
-                    Ok(ld) if ld.dirty => format!(
-                        "working tree has {} dirty file(s): {}",
-                        ld.files.len(),
-                        ld.files.join(", ")
-                    ),
-                    Ok(_) => match last_diff_summary {
-                        Some(ref d) if !d.trim().is_empty() => {
-                            format!("committed diff snapshot ({} chars) inspected", d.len())
-                        }
-                        _ => "workspace clean; no uncommitted changes".to_string(),
-                    },
-                    Err(e) => format!("read-only inspection note: {e}"),
-                };
-                append_attempt_log(
-                    &state_clone,
-                    attempt_id,
-                    format!("[review] Verdict (mock, read-only): LGTM — {diff_note}"),
-                )
-                .await;
-                state_clone.active_reviews.lock().await.remove(&attempt_id);
-                review_op_guard.finish_confirmed_stopped();
-                return;
-            }
-
-            let review_prompt = format!(
-                "Perform a concise, strictly read-only code review of the changes in this workspace for task '{work_title}'. \
-                 Inspect `git status`, `git log -n 3`, and `git diff HEAD~1..HEAD` (plus `git diff HEAD` if dirty). \
-                 Do NOT edit files, commit, or run destructive commands. Report concrete bugs, edge cases, security issues, and a brief verdict."
-            );
-            let spec = TurnStartSpec {
-                attempt_id: aid,
-                epoch: AttemptEpoch(1),
-                turn_id: TurnId(1),
-                work_dir: ws_path,
-                prompt: review_prompt,
-                role: DriverRole::ReviewerReadOnly,
-                resume: None,
-                sandbox_tier: admitted_tier,
-                kernel_port: Some(state_clone.bound_port),
-                denied_read_paths: vec![state_dir, auth_repo],
-                extra_writable_paths: Vec::new(),
-            };
-
-            let handler_res = match reviewer_clone.as_str() {
-                "claude" => ClaudeCodeDriver::new(admitted_iso)
-                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                "codex" => CodexDriver::new(admitted_iso)
-                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                _ => {
-                    append_attempt_log(
-                        &state_clone,
-                        attempt_id,
-                        format!("[review] Unsupported reviewer driver '{reviewer_clone}'"),
-                    )
-                    .await;
-                    state_clone.active_reviews.lock().await.remove(&attempt_id);
-                    review_op_guard.finish_confirmed_stopped();
-                    return;
-                }
-            };
-
-            let mut handler = match handler_res {
-                Ok(h) => h,
-                Err(err) => {
-                    append_attempt_log(
-                        &state_clone,
-                        attempt_id,
-                        format!("[review] Reviewer '{reviewer_clone}' failed to start: {err}"),
-                    )
-                    .await;
-                    state_clone.active_reviews.lock().await.remove(&attempt_id);
-                    review_op_guard.finish_confirmed_stopped();
-                    return;
-                }
-            };
-
-            // F-04(3): Enforce an internal wall-clock deadline (including inside the drain loop)
-            // and honor cancel_rx so a hung/chatty reviewer always terminates cleanly.
-            let deadline = Instant::now() + Duration::from_secs(180);
-            let mut saw_terminated = false;
-            let mut was_cancelled = false;
-            let mut timed_out = false;
-
-            while Instant::now() < deadline {
-                if cancel_rx.try_recv().is_ok() {
-                    was_cancelled = true;
-                    let _ = handler.cancel_turn();
-                    break;
-                }
-                while let Some(ev) = handler.poll_domain_event() {
-                    if Instant::now() >= deadline {
-                        timed_out = true;
-                        break;
-                    }
-                    if cancel_rx.try_recv().is_ok() {
-                        was_cancelled = true;
-                        break;
-                    }
-                    match ev.payload {
-                        ActorEvent::PlanProposed { ref summary, .. }
-                        | ActorEvent::ProgressUpdated { ref summary, .. } => {
-                            append_attempt_log(
-                                &state_clone,
-                                attempt_id,
-                                format!("[review] {summary}"),
-                            )
-                            .await;
-                        }
-                        ActorEvent::RateLimitedOrOffline { reason, .. } => {
-                            append_attempt_log(
-                                &state_clone,
-                                attempt_id,
-                                format!("[review] Rate limited / offline: {reason}"),
-                            )
-                            .await;
-                        }
-                        ActorEvent::TurnTerminated {
-                            exit_code, summary, ..
-                        } => {
-                            append_attempt_log(
-                                &state_clone,
-                                attempt_id,
-                                format!(
-                                    "[review] Review finished (exit={exit_code:?}): {summary}"
-                                ),
-                            )
-                            .await;
-                            saw_terminated = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                if saw_terminated || was_cancelled || timed_out {
-                    break;
-                }
-                tokio::select! {
-                    _ = &mut cancel_rx => {
-                        was_cancelled = true;
-                        let _ = handler.cancel_turn();
-                        break;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-                }
-            }
-            if !saw_terminated {
-                let _ = handler.cancel_turn();
-                let msg = if was_cancelled {
-                    format!("[review] Reviewer '{reviewer_clone}' cancelled")
-                } else {
-                    format!("[review] Reviewer '{reviewer_clone}' timed out")
-                };
-                append_attempt_log(&state_clone, attempt_id, msg).await;
-            }
-            for _ in 0..40 {
-                if handler.is_process_stopped() {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            // F-04(3): Only clear active_reviews & op lock once OS process stop is CONFIRMED!
-            if handler.is_process_stopped() {
-                state_clone.active_reviews.lock().await.remove(&attempt_id);
-                review_op_guard.finish_confirmed_stopped();
-            } else {
-                append_attempt_log(
-                    &state_clone,
-                    attempt_id,
-                    "[review] [error] Reviewer process stop could not be confirmed; attempt quarantined"
-                        .to_string(),
-                )
-                .await;
-                review_op_guard.finish_quarantined();
-            }
-        });
-
+        let reviewer_driver =
+            start_readonly_review_for_attempt(state, attempt_id, req.reviewer_driver).await?;
         Ok(Json(serde_json::json!({
             "ok": true,
             "attempt_id": attempt_id,
@@ -2762,7 +3225,7 @@ async fn verify_and_merge_attempt(
             };
 
             // F-01: Frozen recipe bound at WorkItem creation is mandatory; NO ad-hoc override or default `true`!
-            let recipe = match frozen_recipe {
+            let mut recipe = match frozen_recipe {
                 Some(r) => r,
                 None => {
                     return Err((
@@ -2772,6 +3235,12 @@ async fn verify_and_merge_attempt(
                     ));
                 }
             };
+            // F-02: Include exact settings_path (literal + canonical) in verification sandbox deny-read set.
+            for p in canonical_settings_deny_paths(&state.settings_path) {
+                if !recipe.denied_read_paths.contains(&p) {
+                    recipe.denied_read_paths.push(p);
+                }
+            }
 
             let requested_tier = match req.sandbox_tier.as_deref() {
                 Some(raw) => parse_sandbox_tier(raw)?,
@@ -2806,18 +3275,19 @@ async fn verify_and_merge_attempt(
 
         // F-18 & F-21: Execute sandboxed verification OUTSIDE global `Mutex<Kernel>`,
         // moving `prepared` by value so one heavy permit cannot spawn concurrent runs.
-        let outcome = loop {
+        let (outcome, last_evidence) = loop {
             let (prepared_back, vres) =
                 Kernel::execute_prepared_verification(prepared, sandbox.as_ref())
                     .await
                     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let evidence = vres.evidence_summary.clone();
             let step = {
                 let mut k = state.kernel.lock().await;
                 k.finalize_prepared_verification(prepared_back, vres, sandbox.tier(), now_ms())
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
             };
             match step {
-                FinalizeVerifyStep::Completed(out) => break out,
+                FinalizeVerifyStep::Completed(out) => break (out, Some(evidence)),
                 FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,
             }
         };
@@ -2862,12 +3332,15 @@ async fn verify_and_merge_attempt(
             dispatch_unblocked_dag_launches(&state).await;
         }
 
-        append_attempt_log(
-            &state,
-            attempt_id,
-            format!("[verify] Verify & Merge outcome: {outcome:?}"),
-        )
-        .await;
+        let verify_log = if outcome != VerifyOutcome::Passed {
+            match last_evidence.as_deref().filter(|s| !s.is_empty()) {
+                Some(detail) => format!("[verify] Verify & Merge outcome: {outcome:?} ({detail})"),
+                None => format!("[verify] Verify & Merge outcome: {outcome:?}"),
+            }
+        } else {
+            format!("[verify] Verify & Merge outcome: {outcome:?}")
+        };
+        append_attempt_log(&state, attempt_id, verify_log).await;
 
         op_guard.complete_idle();
         Ok(Json(serde_json::json!({
@@ -2875,6 +3348,7 @@ async fn verify_and_merge_attempt(
             "attempt_id": attempt_id,
             "outcome": outcome,
             "backup_ref": backup_ref,
+            "detail": if outcome != VerifyOutcome::Passed { last_evidence } else { None },
         })))
     })
     .await
@@ -3056,21 +3530,62 @@ async fn open_editor(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
-    let mut k = state.kernel.lock().await;
-    let path = k
-        .workspaces
-        .path(req.workspace_id)
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "workspace not found".to_string()))?
-        .to_path_buf();
-    if matches!(req.mode, EditorMode::TakeOver) {
-        k.workspaces
-            .human_takeover(req.workspace_id, &state.human_principal)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    // F-11: Explicit CLI `--editor` override takes precedence over persisted settings.
+    let editor_cmd = if let Some(ref cli_ed) = state.cli_overrides.editor {
+        cli_ed.clone()
+    } else {
+        let s = state.settings.read().await;
+        if !s.editor.is_empty() {
+            s.editor.clone()
+        } else {
+            state.editor_bin.clone()
+        }
+    };
+
+    // F-10: Validate editor spec strictly BEFORE calling human_takeover!
+    parse_editor_spec(&editor_cmd)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid editor spec: {e}")))?;
+
+    let is_takeover = matches!(req.mode, EditorMode::TakeOver);
+    let path = {
+        let mut k = state.kernel.lock().await;
+        let path = k
+            .workspaces
+            .path(req.workspace_id)
+            .ok_or_else(|| (StatusCode::NOT_FOUND, "workspace not found".to_string()))?
+            .to_path_buf();
+        if is_takeover {
+            k.workspaces
+                .human_takeover(req.workspace_id, &state.human_principal)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        }
+        path
+    };
+
+    let launch_cmd = editor_cmd.clone();
+    let launch_path = path.clone();
+    let launch_res = tokio::task::spawn_blocking(move || {
+        ade_harness::launch_external_editor(&launch_cmd, &launch_path)
+    })
+    .await
+    .map_err(|e| format!("editor launch task failed: {e}"))
+    .and_then(|r| r.map_err(|e| e.to_string()));
+
+    match launch_res {
+        Ok(pid) => {
+            let _ = Principal::Kernel;
+            Ok(Json(serde_json::json!({ "ok": true, "editor_pid": pid })))
+        }
+        Err(err) => {
+            // F-10: Roll back human_takeover lease if editor launch failed!
+            if is_takeover {
+                let mut k = state.kernel.lock().await;
+                let _ = k.workspaces.human_return(req.workspace_id);
+            }
+            Err((StatusCode::INTERNAL_SERVER_ERROR, err))
+        }
     }
-    let pid = ade_harness::launch_external_editor(&state.editor_bin, &path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let _ = Principal::Kernel;
-    Ok(Json(serde_json::json!({ "ok": true, "editor_pid": pid })))
 }
 
 pub fn build_router(state: AppState) -> Router {
@@ -3081,6 +3596,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/assets/app.css", get(serve_app_css))
         .route("/api/v1/query/snapshot", get(query_snapshot))
         .route("/api/v1/query/views", get(query_views))
+        .route("/api/v1/query/settings", get(query_settings))
         .route("/api/v1/query/inbox", get(query_inbox))
         .route("/api/v1/query/diffs/{attempt_id}", get(query_diff))
         .route(
@@ -3089,6 +3605,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/ws/readonly", get(ws_readonly))
         // Authenticated Arbiter Channel
+        .route(
+            "/api/v1/arbiter/settings",
+            get(arbiter_get_settings).put(update_settings),
+        )
+        .route("/api/v1/arbiter/settings/redetect", post(redetect_settings))
         .route("/api/v1/arbiter/tasks", post(create_task))
         .route(
             "/api/v1/arbiter/attempts/{attempt_id}/verify-merge",
