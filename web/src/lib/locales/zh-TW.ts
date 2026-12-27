@@ -174,6 +174,16 @@ export const zhTW: Messages = {
 
   // InspectorDrawer
   "inspector.title": "檢查器",
+  "rightSidebar.toggle": "切換右側邊欄",
+  "rightSidebar.overview": "概覽",
+  "rightSidebar.workspace": "工作區",
+  "rightSidebar.skills": "技能",
+  "rightSidebar.diff": "變更",
+  "rightSidebar.editBot": "編輯成員設定",
+  "rightSidebar.manageSkills": "管理技能與工作流",
+  "rightSidebar.activeTasks": "相關任務",
+  "rightSidebar.noActiveTasks": "暫無相關任務",
+  "rightSidebar.noSkills": "暫未設定自訂工作流或技能",
   "inspector.closeAria": "關閉檢查器抽屜",
   "inspector.empty": "選擇工作階段或嘗試以檢視 Diff、清單與執行詳情。",
   "inspector.tabDiff": "差異",

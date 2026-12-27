@@ -187,6 +187,16 @@ export const de: Messages = {
 
   // InspectorDrawer
   "inspector.title": "Inspektor",
+  "rightSidebar.toggle": "Rechte Seitenleiste umschalten",
+  "rightSidebar.overview": "Übersicht",
+  "rightSidebar.workspace": "Arbeitsbereich",
+  "rightSidebar.skills": "Skills",
+  "rightSidebar.diff": "Änderungen",
+  "rightSidebar.editBot": "Mitglied bearbeiten",
+  "rightSidebar.manageSkills": "Workflows & Skills verwalten",
+  "rightSidebar.activeTasks": "Aktive Aufgaben",
+  "rightSidebar.noActiveTasks": "Keine aktiven Aufgaben",
+  "rightSidebar.noSkills": "Noch keine eigenen Workflows",
   "inspector.closeAria": "Inspektor schließen",
   "inspector.empty":
     "Thread oder Versuch auswählen, um Diffs, Manifest und Details anzuzeigen.",

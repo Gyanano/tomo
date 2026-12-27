@@ -187,6 +187,16 @@ export const fr: Messages = {
 
   // InspectorDrawer
   "inspector.title": "Inspecteur",
+  "rightSidebar.toggle": "Basculer la barre latérale droite",
+  "rightSidebar.overview": "Aperçu",
+  "rightSidebar.workspace": "Espace",
+  "rightSidebar.skills": "Compétences",
+  "rightSidebar.diff": "Changements",
+  "rightSidebar.editBot": "Modifier le membre",
+  "rightSidebar.manageSkills": "Gérer workflows et compétences",
+  "rightSidebar.activeTasks": "Tâches actives",
+  "rightSidebar.noActiveTasks": "Aucune tâche active",
+  "rightSidebar.noSkills": "Aucun workflow personnalisé",
   "inspector.closeAria": "Fermer l'inspecteur",
   "inspector.empty":
     "Sélectionnez un fil ou une tentative pour inspecter diffs, manifeste et détails.",

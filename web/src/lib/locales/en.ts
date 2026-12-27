@@ -182,6 +182,16 @@ export const en = {
 
   // InspectorDrawer
   "inspector.title": "Inspector",
+  "rightSidebar.toggle": "Toggle right sidebar",
+  "rightSidebar.overview": "Overview",
+  "rightSidebar.workspace": "Workspace",
+  "rightSidebar.skills": "Skills",
+  "rightSidebar.diff": "Changes",
+  "rightSidebar.editBot": "Edit bot settings",
+  "rightSidebar.manageSkills": "Manage workflows & skills",
+  "rightSidebar.activeTasks": "Active tasks",
+  "rightSidebar.noActiveTasks": "No active tasks yet",
+  "rightSidebar.noSkills": "No custom workflows configured yet",
   "inspector.closeAria": "Close inspector drawer",
   "inspector.empty":
     "Select a thread or attempt to inspect diffs, manifest, and runtime details.",

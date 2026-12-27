@@ -353,6 +353,7 @@ export interface UpdateChatOrganizationBody {
   chat_categories?: ChatCategory[];
   chat_groups?: ChatGroup[];
   bot_category_map?: Record<string, string>;
+  bot_order?: string[];
   pinned_channel_ids?: string[];
   superagent_router_mode?: SuperAgentRouterMode;
   superagent_auto_dispatch?: boolean;

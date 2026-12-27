@@ -174,6 +174,16 @@ export const ja: Messages = {
 
   // InspectorDrawer
   "inspector.title": "インスペクター",
+  "rightSidebar.toggle": "右サイドバーを切替",
+  "rightSidebar.overview": "概要",
+  "rightSidebar.workspace": "ワークスペース",
+  "rightSidebar.skills": "スキル",
+  "rightSidebar.diff": "変更",
+  "rightSidebar.editBot": "メンバー設定を編集",
+  "rightSidebar.manageSkills": "スキル・ワークフロー管理",
+  "rightSidebar.activeTasks": "関連タスク",
+  "rightSidebar.noActiveTasks": "関連タスクはありません",
+  "rightSidebar.noSkills": "カスタムワークフローはまだありません",
   "inspector.closeAria": "インスペクターを閉じる",
   "inspector.empty": "スレッドまたは試行を選択すると、Diff・マニフェスト・詳細を表示できます。",
   "inspector.tabDiff": "差分",

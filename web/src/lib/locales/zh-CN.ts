@@ -174,6 +174,16 @@ export const zhCN: Messages = {
 
   // InspectorDrawer
   "inspector.title": "检查器",
+  "rightSidebar.toggle": "切换右边栏",
+  "rightSidebar.overview": "概览",
+  "rightSidebar.workspace": "工作区",
+  "rightSidebar.skills": "技能",
+  "rightSidebar.diff": "变更",
+  "rightSidebar.editBot": "编辑成员设置",
+  "rightSidebar.manageSkills": "管理技能与工作流",
+  "rightSidebar.activeTasks": "相关任务",
+  "rightSidebar.noActiveTasks": "暂无相关任务",
+  "rightSidebar.noSkills": "暂未配置自定义工作流或技能",
   "inspector.closeAria": "关闭检查器抽屉",
   "inspector.empty": "选择一个会话或尝试以查看 Diff、清单与运行详情。",
   "inspector.tabDiff": "差异",

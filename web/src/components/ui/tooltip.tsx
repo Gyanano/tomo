@@ -14,6 +14,7 @@ export const TooltipContent = React.forwardRef<
     <TooltipPrimitive.Content
       ref={ref}
       sideOffset={sideOffset}
+      collisionPadding={{ top: 44, right: 8, bottom: 8, left: 8 }}
       style={{
         transformOrigin: "var(--radix-tooltip-content-transform-origin)",
         ...style,

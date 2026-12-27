@@ -1,4 +1,5 @@
 import {
+  forwardRef,
   useEffect,
   useRef,
   type FormEvent,
@@ -45,25 +46,26 @@ export function PromptInput({
   );
 }
 
-export function PromptInputTextarea({
-  className,
-  onSubmitShortcut,
-  value,
-  ...props
-}: TextareaHTMLAttributes<HTMLTextAreaElement> & {
-  onSubmitShortcut?: () => void;
-}) {
-  const ref = useRef<HTMLTextAreaElement | null>(null);
+export const PromptInputTextarea = forwardRef<
+  HTMLTextAreaElement,
+  TextareaHTMLAttributes<HTMLTextAreaElement> & {
+    onSubmitShortcut?: () => void;
+  }
+>(function PromptInputTextarea(
+  { className, onSubmitShortcut, value, onKeyDown, ...props },
+  forwardedRef,
+) {
+  const innerRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
-    const el = ref.current;
+    const el = innerRef.current;
     if (!el) return;
     el.style.height = "auto";
     el.style.height = `${Math.min(168, Math.max(36, el.scrollHeight))}px`;
   }, [value]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    props.onKeyDown?.(e);
+    onKeyDown?.(e);
     if (e.defaultPrevented || e.nativeEvent.isComposing) return;
     if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
       e.preventDefault();
@@ -73,7 +75,14 @@ export function PromptInputTextarea({
 
   return (
     <textarea
-      ref={ref}
+      ref={(node) => {
+        innerRef.current = node;
+        if (typeof forwardedRef === "function") {
+          forwardedRef(node);
+        } else if (forwardedRef) {
+          forwardedRef.current = node;
+        }
+      }}
       value={value}
       rows={1}
       onKeyDown={handleKeyDown}
@@ -84,7 +93,7 @@ export function PromptInputTextarea({
       {...props}
     />
   );
-}
+});
 
 export function PromptInputToolbar({
   className,

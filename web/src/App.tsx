@@ -98,13 +98,12 @@ import {
 } from "@/components/ui/sheet";
 import { Toaster, toast } from "@/components/ui/sonner";
 import { Sidebar } from "@/components/Sidebar";
-import { TomoLogo } from "@/components/TomoLogo";
 import { WelcomeView } from "@/components/WelcomeView";
 import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
 import { Composer } from "@/components/Composer";
 import { ThreadView } from "@/components/ThreadView";
-import { InspectorDrawer } from "@/components/InspectorDrawer";
+import { RightSidebar, type RightSidebarTab } from "@/components/RightSidebar";
 import {
   IconRail,
   taskTabs,
@@ -120,7 +119,7 @@ import { BoardView } from "@/components/BoardView";
 import { DagView } from "@/components/DagView";
 import { TimelineView } from "@/components/TimelineView";
 import { CommandPalette } from "@/components/CommandPalette";
-import { SettingsDialog } from "@/components/SettingsDialog";
+import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
 import { RejectDialog, type RejectTarget } from "@/components/RejectDialog";
 
 const THEME_STORAGE_KEY = "tomo.theme";
@@ -184,10 +183,11 @@ export function App() {
   const [detectedEditors, setDetectedEditors] = useState<DetectedEditor[]>([]);
   const [kernelLocks, setKernelLocks] = useState<KernelLocks | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<
-    "general" | "team"
-  >("general");
-  const openSettings = useCallback((tab: "general" | "team" = "general") => {
+  const [settingsInitialTab, setSettingsInitialTab] =
+    useState<SettingsTab>("general");
+  const [rightSidebarTab, setRightSidebarTab] =
+    useState<RightSidebarTab>("overview");
+  const openSettings = useCallback((tab: SettingsTab = "general") => {
     setSettingsInitialTab(tab);
     setSettingsOpen(true);
   }, []);
@@ -1235,6 +1235,7 @@ export function App() {
       setSelectedAttemptId(attemptId ?? getPrimaryAttemptId(views, workItemId));
       setComposing(false);
       setActiveView("threads");
+      setRightSidebarTab("diff");
       if (window.innerWidth >= 1100) {
         setInspectorOpen(true);
       }
@@ -1392,8 +1393,14 @@ export function App() {
     [handleUpdateChatOrg],
   );
 
-  const handleMoveChannelToCategory = useCallback(
-    (channelId: string, categoryId: string | null, unpin = false) => {
+  const handleMoveAndReorderChannel = useCallback(
+    (
+      channelId: string,
+      categoryId: string | null,
+      targetChannelId: string | null,
+      position: "before" | "after" | null,
+      unpin = false,
+    ) => {
       void handleUpdateChatOrg((latest) => {
         if (!latest) return null;
         const nextPins = unpin
@@ -1401,16 +1408,32 @@ export function App() {
           : latest.pinned_channel_ids;
         if (channelId.startsWith("group:")) {
           const gid = channelId.slice(6);
+          const updated = latest.chat_groups.map((g) =>
+            g.id === gid
+              ? {
+                  ...g,
+                  category_id: categoryId,
+                  ...(unpin ? { pinned: false } : {}),
+                }
+              : g,
+          );
+          let nextGroups = updated;
+          if (targetChannelId?.startsWith("group:") && position) {
+            const targetGid = targetChannelId.slice(6);
+            if (targetGid !== gid) {
+              const moving = updated.find((g) => g.id === gid);
+              if (moving) {
+                const rest = updated.filter((g) => g.id !== gid);
+                const tIdx = rest.findIndex((g) => g.id === targetGid);
+                if (tIdx >= 0) {
+                  rest.splice(position === "after" ? tIdx + 1 : tIdx, 0, moving);
+                  nextGroups = rest;
+                }
+              }
+            }
+          }
           return {
-            chat_groups: latest.chat_groups.map((g) =>
-              g.id === gid
-                ? {
-                    ...g,
-                    category_id: categoryId,
-                    ...(unpin ? { pinned: false } : {}),
-                  }
-                : g,
-            ),
+            chat_groups: nextGroups,
             ...(unpin ? { pinned_channel_ids: nextPins } : {}),
           };
         }
@@ -1422,15 +1445,52 @@ export function App() {
           } else {
             delete nextBotMap[bid];
           }
+          let botOrder: string[] | undefined;
+          if (targetChannelId?.startsWith("bot:") && position && settings) {
+            const targetBid = targetChannelId.slice(4);
+            if (targetBid !== bid) {
+              const currentIds = getAvailableBots(settings).map((b) => b.id);
+              const without = currentIds.filter((id) => id !== bid);
+              const tIdx = without.indexOf(targetBid);
+              if (tIdx >= 0) {
+                without.splice(position === "after" ? tIdx + 1 : tIdx, 0, bid);
+                botOrder = without;
+                // Optimistically update local settings.bots order so zero visual flicker
+                setSettings((prev) => {
+                  if (!prev) return prev;
+                  const existing = prev.bots ?? [];
+                  const byId = new Map(existing.map((b) => [b.id, b]));
+                  const nextBots: typeof existing = [];
+                  for (const id of without) {
+                    const b = byId.get(id);
+                    if (b) {
+                      nextBots.push(b);
+                      byId.delete(id);
+                    }
+                  }
+                  for (const rest of byId.values()) nextBots.push(rest);
+                  return { ...prev, bots: nextBots };
+                });
+              }
+            }
+          }
           return {
             bot_category_map: nextBotMap,
+            ...(botOrder ? { bot_order: botOrder } : {}),
             ...(unpin ? { pinned_channel_ids: nextPins } : {}),
           };
         }
         return null;
       });
     },
-    [handleUpdateChatOrg],
+    [handleUpdateChatOrg, settings],
+  );
+
+  const handleMoveChannelToCategory = useCallback(
+    (channelId: string, categoryId: string | null, unpin = false) => {
+      handleMoveAndReorderChannel(channelId, categoryId, null, null, unpin);
+    },
+    [handleMoveAndReorderChannel],
   );
 
   const openDraft = (brief: string, forUi = false) => {
@@ -1492,6 +1552,7 @@ export function App() {
       onReorderCategories={handleReorderCategories}
       onTogglePinChannel={handleTogglePinChannel}
       onMoveChannelToCategory={handleMoveChannelToCategory}
+      onMoveAndReorderChannel={handleMoveAndReorderChannel}
       chatOrgBusy={chatOrgBusy}
       onSelectThread={handleSelectThread}
       onCollapse={() => setSidebarOpen(false)}
@@ -1499,13 +1560,26 @@ export function App() {
   );
 
   const inspectorElement = (
-    <InspectorDrawer
+    <RightSidebar
+      activeTab={rightSidebarTab}
+      onTabChange={setRightSidebarTab}
+      channelId={activeChannelId}
+      chatState={chatState}
       views={views}
+      settings={settings}
+      installedClis={installedClis}
+      threads={threads}
       attemptId={effectiveAttemptId}
       liveDiff={liveDiff}
       liveDiffLoading={liveDiffLoading}
-      isTauri={isTauri}
       onClose={() => setInspectorOpen(false)}
+      onSelectChannel={handleSelectChannel}
+      onOpenWorkItem={handleOpenWorkItemFromChat}
+      onEditGroup={(group) => {
+        setEditingGroup(group);
+        setGroupDialogOpen(true);
+      }}
+      onOpenSettingsTab={(tab) => openSettings(tab)}
     />
   );
 
@@ -1528,11 +1602,11 @@ export function App() {
       }}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg-base"
     >
-      {/* Compact top utility bar when sidebar is collapsed */}
-      {!sidebarOpen && (
+      {/* Compact top utility bar when sidebar is collapsed (browser/mobile only; macOS owns titlebar) */}
+      {!sidebarOpen && !isTauri && (
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg-surface px-3">
           <div className="flex items-center gap-1.5" data-no-drag>
-            <Tip label={t("sidebar.expand")}>
+            <Tip label={t("sidebar.expand")} side="bottom">
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -1552,7 +1626,7 @@ export function App() {
             </Button>
           </div>
           <div className="flex items-center gap-1" data-no-drag>
-            <Tip label={t("sidebar.paletteShortcut")}>
+            <Tip label={t("sidebar.paletteShortcut")} side="bottom">
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -1562,7 +1636,7 @@ export function App() {
                 <Command className="h-4 w-4" />
               </Button>
             </Tip>
-            <Tip label={t("sidebar.toggleDiffDrawer")}>
+            <Tip label={t("sidebar.toggleDiffDrawer")} side="bottom">
               <Button
                 variant={inspectorOpen ? "secondary" : "ghost"}
                 size="icon-sm"
@@ -1649,7 +1723,6 @@ export function App() {
               channelId={activeChannelId}
               drafts={drafts}
               setDrafts={setDrafts}
-              onSelectChannel={handleSelectChannel}
               chatState={chatState}
               views={views}
               settings={settings}
@@ -1673,6 +1746,10 @@ export function App() {
               onOpenWorkItem={handleOpenWorkItemFromChat}
               onApprove={(item) => void handleApprove(item)}
               onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+              rightSidebarOpen={inspectorOpen}
+              onToggleRightSidebar={
+                !isTauri ? () => setInspectorOpen((prev) => !prev) : undefined
+              }
             />
           ) : activeView === "threads" ? (
             composing || selectedWorkItemId === null ? (
@@ -1819,13 +1896,56 @@ export function App() {
               <header
                 data-tauri-drag-region
                 data-testid="macos-titlebar"
-                className="flex h-9 w-full shrink-0 select-none items-center justify-between border-b border-border/60 bg-bg-surface/95 pl-[78px] pr-3"
+                className="flex h-[38px] w-full shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-bg-surface/95 pl-[78px] pr-3"
               >
-                <div className="flex items-center gap-2 pointer-events-none">
-                  <TomoLogo size={16} />
-                  <span className="text-xs font-medium tracking-tight text-fg/85">
+                <div className="flex items-center gap-1.5" data-no-drag>
+                  <Tip
+                    label={
+                      sidebarOpen ? t("sidebar.collapse") : t("sidebar.expand")
+                    }
+                    side="bottom"
+                  >
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="h-7 w-7 text-fg-muted hover:text-fg"
+                      onClick={() => setSidebarOpen((open) => !open)}
+                      aria-label={
+                        sidebarOpen
+                          ? t("sidebar.collapse")
+                          : t("sidebar.expand")
+                      }
+                    >
+                      <SidebarSimple className="h-4 w-4" />
+                    </Button>
+                  </Tip>
+                  <span className="pointer-events-none select-none text-xs font-medium tracking-tight text-fg-muted">
                     TOMO
                   </span>
+                </div>
+                <div className="flex items-center gap-1" data-no-drag>
+                  <Tip label={t("sidebar.paletteShortcut")} side="bottom">
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="h-7 w-7 text-fg-muted hover:text-fg"
+                      onClick={() => setPaletteOpen(true)}
+                      aria-label={t("sidebar.openPalette")}
+                    >
+                      <Command className="h-4 w-4" />
+                    </Button>
+                  </Tip>
+                  <Tip label={t("rightSidebar.toggle")} side="bottom">
+                    <Button
+                      variant={inspectorOpen ? "secondary" : "ghost"}
+                      size="icon-sm"
+                      className="h-7 w-7"
+                      onClick={() => setInspectorOpen((prev) => !prev)}
+                      aria-label={t("rightSidebar.toggle")}
+                    >
+                      <SidebarSimple className="h-4 w-4 -scale-x-100" />
+                    </Button>
+                  </Tip>
                 </div>
               </header>
             )}
@@ -1847,10 +1967,6 @@ export function App() {
               theme={resolvedTheme}
               onTheme={handleToggleTheme}
               onSettings={() => openSettings("general")}
-              desktop={isTauri}
-              repos={recentRepos}
-              onOpen={() => void handlePickRepositoryFolder()}
-              onSwitch={(path) => void handleOpenRepository(path, false)}
             />
             {/* Keep locally imported comparisons in memory until the repository changes. */}
             <Activity

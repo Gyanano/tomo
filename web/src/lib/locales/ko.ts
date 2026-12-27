@@ -174,6 +174,16 @@ export const ko: Messages = {
 
   // InspectorDrawer
   "inspector.title": "인스펙터",
+  "rightSidebar.toggle": "오른쪽 사이드바 전환",
+  "rightSidebar.overview": "개요",
+  "rightSidebar.workspace": "워크스페이스",
+  "rightSidebar.skills": "스킬",
+  "rightSidebar.diff": "변경",
+  "rightSidebar.editBot": "멤버 설정 편집",
+  "rightSidebar.manageSkills": "스킬 및 워크플로 관리",
+  "rightSidebar.activeTasks": "관련 작업",
+  "rightSidebar.noActiveTasks": "관련 작업 없음",
+  "rightSidebar.noSkills": "사용자 정의 워크플로 없음",
   "inspector.closeAria": "인스펙터 패널 닫기",
   "inspector.empty": "스레드나 시도를 선택해 Diff, 매니페스트, 상세 정보를 확인하세요.",
   "inspector.tabDiff": "차이",

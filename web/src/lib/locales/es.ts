@@ -187,6 +187,16 @@ export const es: Messages = {
 
   // InspectorDrawer
   "inspector.title": "Inspector",
+  "rightSidebar.toggle": "Alternar barra lateral derecha",
+  "rightSidebar.overview": "Resumen",
+  "rightSidebar.workspace": "Espacio",
+  "rightSidebar.skills": "Habilidades",
+  "rightSidebar.diff": "Cambios",
+  "rightSidebar.editBot": "Editar miembro",
+  "rightSidebar.manageSkills": "Gestionar flujos y skills",
+  "rightSidebar.activeTasks": "Tareas activas",
+  "rightSidebar.noActiveTasks": "Sin tareas activas",
+  "rightSidebar.noSkills": "Sin flujos personalizados",
   "inspector.closeAria": "Cerrar panel inspector",
   "inspector.empty":
     "Selecciona un hilo o intento para inspeccionar diffs, manifiesto y detalles.",

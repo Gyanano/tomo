@@ -4646,6 +4646,8 @@ pub struct UpdateChatOrganizationRequest {
     #[serde(default)]
     pub bot_category_map: Option<BTreeMap<String, String>>,
     #[serde(default)]
+    pub bot_order: Option<Vec<String>>,
+    #[serde(default)]
     pub pinned_channel_ids: Option<Vec<String>>,
     #[serde(default)]
     pub superagent_router_mode: Option<SuperAgentRouterMode>,
@@ -5462,6 +5464,18 @@ async fn chat_update_organization(
         }
         if let Some(map) = req.bot_category_map {
             next.bot_category_map = map;
+        }
+        if let Some(order) = req.bot_order {
+            let mut remaining: Vec<BotProfile> = std::mem::take(&mut next.bots);
+            let mut reordered: Vec<BotProfile> = Vec::with_capacity(remaining.len());
+            for id in order {
+                let target_id = id.trim();
+                if let Some(pos) = remaining.iter().position(|b| b.id == target_id) {
+                    reordered.push(remaining.remove(pos));
+                }
+            }
+            reordered.extend(remaining);
+            next.bots = reordered;
         }
         if let Some(pins) = req.pinned_channel_ids {
             next.pinned_channel_ids = pins;

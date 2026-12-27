@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
   ArrowRight,
@@ -8,6 +8,7 @@ import {
   FlowArrow,
   GitMerge,
   PencilSimple,
+  SidebarSimple,
   SpinnerGap,
   WarningCircle,
 } from "@phosphor-icons/react";
@@ -49,6 +50,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Collapsible,
   CollapsibleTrigger,
@@ -57,7 +59,6 @@ import {
 import {
   Select,
   SelectTrigger,
-  SelectValue,
   SelectItem,
   SelectContent,
 } from "./ui/select";
@@ -96,10 +97,30 @@ import {
   ConfirmationActions,
 } from "@/components/ai/confirmation";
 
+interface MentionTriggerState {
+  start: number;
+  end: number;
+  query: string;
+}
+
+function detectMentionTrigger(
+  text: string,
+  caret: number,
+): MentionTriggerState | null {
+  const before = text.slice(0, caret);
+  const match = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[2] ?? "";
+  return {
+    start: caret - query.length - 1,
+    end: caret,
+    query,
+  };
+}
+
 interface ChatViewProps {
   drafts: Record<string, string>;
   setDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
-  onSelectChannel: (id: string) => void;
   channelId: string;
   chatState: ChatStateResponse | null;
   views: ViewsSnapshot | null;
@@ -117,12 +138,13 @@ interface ChatViewProps {
   onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
   onApprove: (item: InboxItem) => void;
   onVerifyMerge: (attemptId: number) => void;
+  rightSidebarOpen?: boolean;
+  onToggleRightSidebar?: () => void;
 }
 
 export function ChatView({
   drafts,
   setDrafts,
-  onSelectChannel,
   channelId,
   chatState,
   views,
@@ -140,11 +162,17 @@ export function ChatView({
   onOpenWorkItem,
   onApprove,
   onVerifyMerge,
+  rightSidebarOpen = false,
+  onToggleRightSidebar,
 }: ChatViewProps) {
   const { t } = useI18n();
   // Per-channel draft state (F-20) so switching channels never leaks drafts.
 
   const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionTrigger, setMentionTrigger] =
+    useState<MentionTriggerState | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const draft = drafts[channelId] ?? "";
   const sending = Boolean(sendingChannels[channelId]);
@@ -209,9 +237,57 @@ export function ChatView({
     const text = (drafts[cid] ?? "").trim();
     if (!text || !hasToken || sendingChannels[cid]) return;
     setMentionOpen(false);
+    setMentionTrigger(null);
     if (await onSendMessage(cid, text)) {
       setDraftForChannel(cid, (current) => (current === draft ? "" : current));
     }
+  };
+
+  const mentionCandidates =
+    isGroup && groupMembers.length > 0 ? groupMembers : enabledBots;
+
+  const filteredMentions = useMemo(() => {
+    if (!mentionTrigger) return [];
+    const q = mentionTrigger.query.trim().toLowerCase();
+    if (!q) return mentionCandidates;
+    return mentionCandidates.filter(
+      (b) =>
+        b.name.toLowerCase().includes(q) ||
+        b.role.toLowerCase().includes(q) ||
+        b.id.toLowerCase().includes(q),
+    );
+  }, [mentionCandidates, mentionTrigger]);
+
+  const syncMentionTrigger = (text: string, caret: number | null) => {
+    if (caret === null) {
+      setMentionTrigger(null);
+      return;
+    }
+    const next = detectMentionTrigger(text, caret);
+    setMentionTrigger(next);
+    if (next) setMentionIndex(0);
+  };
+
+  const insertMentionFromTrigger = (bot: BotProfile) => {
+    const trig = mentionTrigger;
+    const token = `@${bot.name} `;
+    if (!trig) {
+      insertMention(bot);
+      return;
+    }
+    const nextCaret = trig.start + token.length;
+    setDraftForChannel(channelId, (prev) => {
+      return `${prev.slice(0, trig.start)}${token}${prev.slice(trig.end)}`;
+    });
+    setMentionTrigger(null);
+    setMentionOpen(false);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (el) {
+        el.focus();
+        el.setSelectionRange(nextCaret, nextCaret);
+      }
+    });
   };
 
   const insertMention = (bot: BotProfile) => {
@@ -220,10 +296,9 @@ export function ChatView({
       return `${prev}${spacer}@${bot.name} `;
     });
     setMentionOpen(false);
+    setMentionTrigger(null);
+    requestAnimationFrame(() => textareaRef.current?.focus());
   };
-
-  const mentionCandidates =
-    isGroup && groupMembers.length > 0 ? groupMembers : enabledBots;
 
   const placeholder = isSuperAgent
     ? t("chat.composerPlaceholderSuper")
@@ -306,6 +381,18 @@ export function ChatView({
             </>
           )}
         </div>
+        {onToggleRightSidebar && (
+          <Button
+            variant={rightSidebarOpen ? "secondary" : "ghost"}
+            size="icon-sm"
+            className="h-7 w-7 shrink-0"
+            onClick={onToggleRightSidebar}
+            aria-label={t("rightSidebar.toggle")}
+            title={t("rightSidebar.toggle")}
+          >
+            <SidebarSimple className="h-4 w-4 -scale-x-100" />
+          </Button>
+        )}
       </header>
 
       {/* Stream */}
@@ -382,11 +469,114 @@ export function ChatView({
 
       {/* Omni-Composer */}
       <div className="shrink-0 px-3 pb-5 pt-2 sm:px-6">
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
+        <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-2">
+          {mentionTrigger !== null && (
+            <div
+              data-testid="mention-picker"
+              className="absolute bottom-full left-0 z-40 mb-2 w-72 overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-lg"
+            >
+              <ScrollArea className="max-h-56" viewportClassName="[&>div]:!block">
+                {filteredMentions.length === 0 ? (
+                  <div className="px-2.5 py-2 text-[11px] text-fg-subtle">
+                    {t("common.none")}
+                  </div>
+                ) : (
+                  filteredMentions.map((bot, idx) => (
+                    <Button
+                      key={bot.id}
+                      variant="ghost"
+                      type="button"
+                      data-testid={`mention-option-${bot.id}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => insertMentionFromTrigger(bot)}
+                      className={cn(
+                        "h-auto flex w-full items-center justify-start gap-2 whitespace-normal rounded-md px-2 py-1.5 text-left text-xs",
+                        idx === mentionIndex
+                          ? "bg-sidebar-accent text-fg"
+                          : "text-fg hover:bg-bg-hover",
+                      )}
+                    >
+                      <BotAvatar avatar={bot.avatar} size={20} label={bot.name} />
+                      <span className="font-medium">@{bot.name}</span>
+                      <span className="ml-auto truncate text-[10px] text-fg-subtle">
+                        {bot.role}
+                      </span>
+                    </Button>
+                  ))
+                )}
+              </ScrollArea>
+            </div>
+          )}
+
           <PromptInput onSubmit={() => void handleSubmit()}>
             <PromptInputTextarea
+              ref={textareaRef}
               value={draft}
-              onChange={(e) => setDraftForChannel(channelId, e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setDraftForChannel(channelId, val);
+                syncMentionTrigger(val, e.target.selectionStart);
+              }}
+              onClick={(e) => {
+                syncMentionTrigger(
+                  e.currentTarget.value,
+                  e.currentTarget.selectionStart,
+                );
+              }}
+              onKeyUp={(e) => {
+                if (
+                  e.key === "ArrowDown" ||
+                  e.key === "ArrowUp" ||
+                  e.key === "Enter" ||
+                  e.key === "Tab" ||
+                  e.key === "Escape"
+                ) {
+                  return;
+                }
+                syncMentionTrigger(
+                  e.currentTarget.value,
+                  e.currentTarget.selectionStart,
+                );
+              }}
+              onKeyDown={(e) => {
+                if (mentionTrigger !== null && !e.nativeEvent.isComposing) {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setMentionTrigger(null);
+                    return;
+                  }
+                  if (filteredMentions.length > 0) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setMentionIndex(
+                        (prev) => (prev + 1) % filteredMentions.length,
+                      );
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setMentionIndex(
+                        (prev) =>
+                          (prev - 1 + filteredMentions.length) %
+                          filteredMentions.length,
+                      );
+                      return;
+                    }
+                    if (e.key === "Enter" || e.key === "Tab") {
+                      e.preventDefault();
+                      const picked =
+                        filteredMentions[
+                          Math.min(mentionIndex, filteredMentions.length - 1)
+                        ];
+                      if (picked) insertMentionFromTrigger(picked);
+                      return;
+                    }
+                  }
+                }
+              }}
+              onBlur={() => {
+                setMentionTrigger(null);
+              }}
               onSubmitShortcut={() => void handleSubmit()}
               disabled={!hasToken || sending}
               placeholder={
@@ -449,71 +639,52 @@ export function ChatView({
               </PromptInputTools>
 
               <PromptInputTools className="ml-auto justify-end">
-                <Select
-                  value={routerMode}
-                  disabled={!hasToken || chatOrgBusy}
-                  onValueChange={(value) =>
-                    onChangeRouterMode(value as SuperAgentRouterMode)
-                  }
-                >
-                  <SelectTrigger
-                    aria-label={t("chat.router")}
-                    title={t(
-                      routerMode === "auto"
-                        ? "chat.routerHybrid"
-                        : "chat.routerRule",
-                    )}
-                    className="w-auto max-w-[128px] rounded-full border-border-strong bg-transparent text-muted-foreground"
-                  >
-                    <span>
-                      {t(
-                        routerMode === "auto"
-                          ? "chat.router"
-                          : "chat.routerRule",
-                      )}
-                    </span>
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="auto">
-                      {t("chat.routerHybrid")}
-                    </SelectItem>
-                    <SelectItem value="rule_only">
-                      {t("chat.routerRule")}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-                <div className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-border-strong px-2.5 text-xs text-muted-foreground">
-                  <span className="truncate">{t("chat.autoDispatch")}</span>
-                  <Switch
-                    checked={autoDispatch}
-                    disabled={!hasToken || chatOrgBusy}
-                    onCheckedChange={onToggleAutoDispatch}
-                    aria-label={t("chat.autoDispatch")}
-                  />
-                </div>
-                <Select value={channelId} onValueChange={onSelectChannel}>
-                  <SelectTrigger
-                    className="w-auto min-w-0 max-w-[145px] rounded-full border-border-strong bg-transparent text-muted-foreground"
-                    aria-label={t("bot.pickBot")}
-                  >
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="superagent">
-                      {t("chat.superagentTitle")}
-                    </SelectItem>
-                    {chatState?.chat_groups.map((group) => (
-                      <SelectItem key={group.id} value={"group:" + group.id}>
-                        {group.name}
-                      </SelectItem>
-                    ))}
-                    {enabledBots.map((bot) => (
-                      <SelectItem key={bot.id} value={"bot:" + bot.id}>
-                        {bot.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                {!isBotDm && (
+                  <>
+                    <Select
+                      value={routerMode}
+                      disabled={!hasToken || chatOrgBusy}
+                      onValueChange={(value) =>
+                        onChangeRouterMode(value as SuperAgentRouterMode)
+                      }
+                    >
+                      <SelectTrigger
+                        aria-label={t("chat.router")}
+                        title={t(
+                          routerMode === "auto"
+                            ? "chat.routerHybrid"
+                            : "chat.routerRule",
+                        )}
+                        className="w-auto max-w-[128px] rounded-full border-border-strong bg-transparent text-muted-foreground"
+                      >
+                        <span>
+                          {t(
+                            routerMode === "auto"
+                              ? "chat.router"
+                              : "chat.routerRule",
+                          )}
+                        </span>
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="auto">
+                          {t("chat.routerHybrid")}
+                        </SelectItem>
+                        <SelectItem value="rule_only">
+                          {t("chat.routerRule")}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <div className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full border border-border-strong px-2.5 text-xs text-muted-foreground">
+                      <span className="truncate">{t("chat.autoDispatch")}</span>
+                      <Switch
+                        checked={autoDispatch}
+                        disabled={!hasToken || chatOrgBusy}
+                        onCheckedChange={onToggleAutoDispatch}
+                        aria-label={t("chat.autoDispatch")}
+                      />
+                    </div>
+                  </>
+                )}
               </PromptInputTools>
               <PromptInputSubmit
                 status={sending ? "submitted" : "ready"}

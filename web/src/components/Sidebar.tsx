@@ -1,11 +1,10 @@
-import { useMemo, useState, type DragEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { WorkspaceView } from "./IconRail";
 import {
   ArrowDown,
   ArrowUp,
   CaretDown,
   Check,
-  DotsSixVertical,
   DotsThree,
   FolderOpen,
   FolderPlus,
@@ -62,12 +61,28 @@ import {
   QueueSectionTrigger,
 } from "@/components/ai/queue";
 
-type DragPayload =
-  | { kind: "category"; id: string }
-  | { kind: "channel"; id: string; pinned: boolean };
+interface PendingDrag {
+  kind: "category" | "channel";
+  id: string;
+  label: string;
+  pinned: boolean;
+  startX: number;
+  startY: number;
+}
+
+interface ActiveDrag extends PendingDrag {
+  x: number;
+  y: number;
+}
 
 type DropTarget =
   | { kind: "category-reorder"; id: string; position: "before" | "after" }
+  | {
+      kind: "item-reorder";
+      targetId: string;
+      categoryId: string | null;
+      position: "before" | "after";
+    }
   | { kind: "category-drop"; id: string | null }
   | { kind: "pinned" };
 
@@ -103,10 +118,19 @@ interface SidebarProps {
     categoryId: string | null,
     unpin?: boolean,
   ) => void;
+  onMoveAndReorderChannel?: (
+    channelId: string,
+    categoryId: string | null,
+    targetChannelId: string | null,
+    position: "before" | "after" | null,
+    unpin?: boolean,
+  ) => void;
   chatOrgBusy?: boolean;
   onSelectThread: (workItemId: number) => void;
   onCollapse: () => void;
 }
+
+const DRAG_THRESHOLD_PX = 5;
 
 export function Sidebar({
   views,
@@ -136,18 +160,25 @@ export function Sidebar({
   onReorderCategories,
   onTogglePinChannel,
   onMoveChannelToCategory,
+  onMoveAndReorderChannel,
   chatOrgBusy = false,
   onSelectThread,
   onCollapse,
 }: SidebarProps) {
   const { t } = useI18n();
+  const sidebarRef = useRef<HTMLElement | null>(null);
+  const pendingDragRef = useRef<PendingDrag | null>(null);
+  const activeDragRef = useRef<ActiveDrag | null>(null);
+  const dropTargetRef = useRef<DropTarget | null>(null);
+  const suppressClickRef = useRef(false);
+
   const [membersPaneOpen, setMembersPaneOpen] = useState(true);
   const [projectsPaneOpen, setProjectsPaneOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [channelQuery, setChannelQuery] = useState("");
   const [groupsCollapsed, setGroupsCollapsed] = useState(false);
   const [botsCollapsed, setBotsCollapsed] = useState(false);
-  const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
+  const [activeDrag, setActiveDrag] = useState<ActiveDrag | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
 
   const canOrganize = hasToken && !chatOrgBusy && Boolean(chatState);
@@ -174,7 +205,6 @@ export function Sidebar({
     [allBots],
   );
 
-  // Per-bot attention / active thread counts (inspired by Orca's numeric badge on Bot rows)
   const botCounts = useMemo(() => {
     const counts = new Map<string, { attention: number; active: number }>();
     for (const th of threads) {
@@ -217,6 +247,252 @@ export function Sidebar({
     [chatState?.pinned_channel_ids],
   );
 
+  const sortedCategoriesRef = useRef(sortedCategories);
+  sortedCategoriesRef.current = sortedCategories;
+  const callbacksRef = useRef({
+    onReorderCategories,
+    onTogglePinChannel,
+    onMoveAndReorderChannel,
+    onMoveChannelToCategory,
+  });
+  callbacksRef.current = {
+    onReorderCategories,
+    onTogglePinChannel,
+    onMoveAndReorderChannel,
+    onMoveChannelToCategory,
+  };
+
+  const updateDropTarget = (next: DropTarget | null) => {
+    dropTargetRef.current = next;
+    setDropTarget(next);
+  };
+
+  useEffect(() => {
+    const computeTarget = (
+      drag: ActiveDrag,
+      clientX: number,
+      clientY: number,
+    ): DropTarget | null => {
+      const root = sidebarRef.current;
+      if (!root) return null;
+      const rootRect = root.getBoundingClientRect();
+      if (
+        clientX < rootRect.left - 16 ||
+        clientX > rootRect.right + 16 ||
+        clientY < rootRect.top - 16 ||
+        clientY > rootRect.bottom + 16
+      ) {
+        return null;
+      }
+
+      if (drag.kind === "category") {
+        const catEls = Array.from(
+          root.querySelectorAll<HTMLElement>("[data-dnd-cat]"),
+        );
+        if (catEls.length === 0) return null;
+        let hit: { id: string; position: "before" | "after" } | null = null;
+        let nearestDist = Infinity;
+        for (const el of catEls) {
+          const cid = el.dataset.dndCat;
+          if (!cid) continue;
+          const rect = el.getBoundingClientRect();
+          const mid = rect.top + rect.height / 2;
+          if (clientY >= rect.top && clientY <= rect.bottom) {
+            if (cid === drag.id) return null;
+            hit = { id: cid, position: clientY < mid ? "before" : "after" };
+            break;
+          }
+          const dist = Math.min(
+            Math.abs(clientY - rect.top),
+            Math.abs(clientY - rect.bottom),
+          );
+          if (dist < nearestDist && cid !== drag.id) {
+            nearestDist = dist;
+            hit = { id: cid, position: clientY < mid ? "before" : "after" };
+          }
+        }
+        return hit
+          ? { kind: "category-reorder", id: hit.id, position: hit.position }
+          : null;
+      }
+
+      // Channel (bot or group) drag hit testing
+      const pinnedEl = root.querySelector<HTMLElement>("[data-dnd-pinned='true']");
+      if (pinnedEl) {
+        const pr = pinnedEl.getBoundingClientRect();
+        if (
+          clientY >= pr.top &&
+          clientY <= pr.bottom &&
+          clientX >= pr.left &&
+          clientX <= pr.right
+        ) {
+          return { kind: "pinned" };
+        }
+      }
+
+      const itemEls = Array.from(
+        root.querySelectorAll<HTMLElement>("[data-dnd-item]"),
+      );
+      const dragKindPrefix = drag.id.split(":")[0];
+      for (const el of itemEls) {
+        const itemId = el.dataset.dndItem;
+        if (!itemId || itemId === drag.id) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientY >= rect.top && clientY <= rect.bottom) {
+          const itemCatRaw = el.dataset.dndItemCat ?? "__uncat__";
+          const catId = itemCatRaw === "__uncat__" ? null : itemCatRaw;
+          // Only show sibling reorder preview line if same entity kind or inside same category
+          const sameKind = itemId.split(":")[0] === dragKindPrefix;
+          if (sameKind) {
+            const position =
+              clientY < rect.top + rect.height / 2 ? "before" : "after";
+            return {
+              kind: "item-reorder",
+              targetId: itemId,
+              categoryId: catId,
+              position,
+            };
+          }
+          if (catId !== null) {
+            return { kind: "category-drop", id: catId };
+          }
+        }
+      }
+
+      const catEls = Array.from(
+        root.querySelectorAll<HTMLElement>("[data-dnd-cat]"),
+      );
+      for (const el of catEls) {
+        const cid = el.dataset.dndCat;
+        if (!cid) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientY >= rect.top && clientY <= rect.bottom) {
+          return { kind: "category-drop", id: cid };
+        }
+      }
+
+      const uncatEls = Array.from(
+        root.querySelectorAll<HTMLElement>("[data-dnd-uncat]"),
+      );
+      for (const el of uncatEls) {
+        const rect = el.getBoundingClientRect();
+        if (clientY >= rect.top && clientY <= rect.bottom) {
+          return { kind: "category-drop", id: null };
+        }
+      }
+
+      return null;
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const pending = pendingDragRef.current;
+      if (!pending && !activeDragRef.current) return;
+
+      let drag = activeDragRef.current;
+      if (!drag && pending) {
+        const dist = Math.hypot(
+          e.clientX - pending.startX,
+          e.clientY - pending.startY,
+        );
+        if (dist < DRAG_THRESHOLD_PX) return;
+        drag = { ...pending, x: e.clientX, y: e.clientY };
+        activeDragRef.current = drag;
+        pendingDragRef.current = null;
+        suppressClickRef.current = true;
+      } else if (drag) {
+        drag = { ...drag, x: e.clientX, y: e.clientY };
+        activeDragRef.current = drag;
+      }
+
+      if (drag) {
+        setActiveDrag(drag);
+        updateDropTarget(computeTarget(drag, e.clientX, e.clientY));
+      }
+    };
+
+    const onPointerUp = () => {
+      const drag = activeDragRef.current;
+      const target = dropTargetRef.current;
+      pendingDragRef.current = null;
+      activeDragRef.current = null;
+      setActiveDrag(null);
+      updateDropTarget(null);
+
+      if (drag && target) {
+        const cbs = callbacksRef.current;
+        if (drag.kind === "category" && target.kind === "category-reorder") {
+          const ids = sortedCategoriesRef.current
+            .map((c) => c.id)
+            .filter((id) => id !== drag.id);
+          const idx = ids.indexOf(target.id);
+          if (idx >= 0) {
+            ids.splice(target.position === "after" ? idx + 1 : idx, 0, drag.id);
+            cbs.onReorderCategories?.(ids);
+          }
+        } else if (drag.kind === "channel") {
+          if (target.kind === "pinned") {
+            if (!drag.pinned) cbs.onTogglePinChannel?.(drag.id);
+          } else if (target.kind === "item-reorder") {
+            if (cbs.onMoveAndReorderChannel) {
+              cbs.onMoveAndReorderChannel(
+                drag.id,
+                target.categoryId,
+                target.targetId,
+                target.position,
+                drag.pinned,
+              );
+            } else {
+              cbs.onMoveChannelToCategory?.(
+                drag.id,
+                target.categoryId,
+                drag.pinned,
+              );
+            }
+          } else if (target.kind === "category-drop") {
+            cbs.onMoveAndReorderChannel?.(
+              drag.id,
+              target.id,
+              null,
+              null,
+              drag.pinned,
+            );
+          }
+        }
+      }
+
+      if (suppressClickRef.current) {
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 60);
+      }
+    };
+
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerUp);
+    return () => {
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+    };
+  }, []);
+
+  const startPointerDrag = (
+    e: ReactPointerEvent<HTMLElement>,
+    payload: Omit<PendingDrag, "startX" | "startY">,
+  ) => {
+    if (!canOrganize || e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("[data-no-dnd]") || target?.closest('[role="menu"]')) {
+      return;
+    }
+    pendingDragRef.current = {
+      ...payload,
+      startX: e.clientX,
+      startY: e.clientY,
+    };
+  };
+
   const q = channelQuery.trim().toLowerCase();
 
   const lastMessageFor = (cid: string) => {
@@ -258,40 +534,6 @@ export function Sidebar({
       !sortedCategories.some((c) => c.id === botCatMap[b.id]),
   );
 
-  const clearDrag = () => {
-    setDragPayload(null);
-    setDropTarget(null);
-  };
-
-  const handleChannelDragStart = (
-    e: DragEvent<HTMLElement>,
-    channelId: string,
-    pinned: boolean,
-  ) => {
-    if (!canOrganize) {
-      e.preventDefault();
-      return;
-    }
-    e.stopPropagation();
-    setDragPayload({ kind: "channel", id: channelId, pinned });
-    e.dataTransfer.setData("text/plain", channelId);
-    e.dataTransfer.effectAllowed = "move";
-  };
-
-  const handleCategoryDragStart = (
-    e: DragEvent<HTMLElement>,
-    categoryId: string,
-  ) => {
-    if (!canOrganize) {
-      e.preventDefault();
-      return;
-    }
-    e.stopPropagation();
-    setDragPayload({ kind: "category", id: categoryId });
-    e.dataTransfer.setData("text/plain", `category:${categoryId}`);
-    e.dataTransfer.effectAllowed = "move";
-  };
-
   const moveCategoryByOffset = (categoryId: string, delta: -1 | 1) => {
     const idx = sortedCategories.findIndex((c) => c.id === categoryId);
     const nextIdx = idx + delta;
@@ -302,88 +544,18 @@ export function Sidebar({
     onReorderCategories?.(ids);
   };
 
-  const handleCategoryDragOver = (
-    e: DragEvent<HTMLElement>,
-    categoryId: string,
+  const renderDropLine = () => (
+    <div
+      data-testid="dnd-preview-line"
+      className="pointer-events-none h-0.5 w-full rounded-full bg-primary"
+    />
+  );
+
+  const renderGroupRow = (
+    group: ChatGroup,
+    pinnedCard = false,
+    categoryId: string | null = null,
   ) => {
-    if (!dragPayload || !canOrganize) return;
-    if (dragPayload.kind === "category" && dragPayload.id === categoryId) {
-      return;
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    e.dataTransfer.dropEffect = "move";
-    if (dragPayload.kind === "category") {
-      const rect = e.currentTarget.getBoundingClientRect();
-      const position =
-        e.clientY < rect.top + rect.height / 2 ? "before" : "after";
-      setDropTarget({ kind: "category-reorder", id: categoryId, position });
-    } else {
-      setDropTarget({ kind: "category-drop", id: categoryId });
-    }
-  };
-
-  const handleCategoryDrop = (
-    e: DragEvent<HTMLElement>,
-    categoryId: string,
-  ) => {
-    if (!dragPayload || !canOrganize) return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (dragPayload.kind === "category") {
-      if (dragPayload.id !== categoryId) {
-        const rect = e.currentTarget.getBoundingClientRect();
-        const insertAfter = e.clientY >= rect.top + rect.height / 2;
-        const ids = sortedCategories
-          .map((c) => c.id)
-          .filter((id) => id !== dragPayload.id);
-        const targetIdx = ids.indexOf(categoryId);
-        if (targetIdx >= 0) {
-          ids.splice(insertAfter ? targetIdx + 1 : targetIdx, 0, dragPayload.id);
-          onReorderCategories?.(ids);
-        }
-      }
-    } else {
-      onMoveChannelToCategory?.(dragPayload.id, categoryId, dragPayload.pinned);
-    }
-    clearDrag();
-  };
-
-  const handlePinnedZoneDragOver = (e: DragEvent<HTMLElement>) => {
-    if (!dragPayload || dragPayload.kind !== "channel" || !canOrganize) return;
-    e.preventDefault();
-    e.stopPropagation();
-    e.dataTransfer.dropEffect = "move";
-    setDropTarget({ kind: "pinned" });
-  };
-
-  const handlePinnedZoneDrop = (e: DragEvent<HTMLElement>) => {
-    if (!dragPayload || dragPayload.kind !== "channel" || !canOrganize) return;
-    e.preventDefault();
-    e.stopPropagation();
-    if (!dragPayload.pinned) {
-      onTogglePinChannel?.(dragPayload.id);
-    }
-    clearDrag();
-  };
-
-  const handleUncatDragOver = (e: DragEvent<HTMLElement>) => {
-    if (!dragPayload || dragPayload.kind !== "channel" || !canOrganize) return;
-    e.preventDefault();
-    e.stopPropagation();
-    e.dataTransfer.dropEffect = "move";
-    setDropTarget({ kind: "category-drop", id: null });
-  };
-
-  const handleUncatDrop = (e: DragEvent<HTMLElement>) => {
-    if (!dragPayload || dragPayload.kind !== "channel" || !canOrganize) return;
-    e.preventDefault();
-    e.stopPropagation();
-    onMoveChannelToCategory?.(dragPayload.id, null, dragPayload.pinned);
-    clearDrag();
-  };
-
-  const renderGroupRow = (group: ChatGroup, pinnedCard = false) => {
     const cid = `group:${group.id}`;
     const selected = activeView === "chat" && activeChannelId === cid;
     const members = (group.member_bot_ids ?? [])
@@ -391,125 +563,158 @@ export function Sidebar({
       .filter((b): b is BotProfile => Boolean(b));
     const last = lastMessageFor(cid);
     const isPinned = group.pinned || pinnedSet.has(cid);
-    const isDragging = dragPayload?.kind === "channel" && dragPayload.id === cid;
+    const isDragging = activeDrag?.kind === "channel" && activeDrag.id === cid;
+    const lineBefore =
+      !pinnedCard &&
+      dropTarget?.kind === "item-reorder" &&
+      dropTarget.targetId === cid &&
+      dropTarget.position === "before";
+    const lineAfter =
+      !pinnedCard &&
+      dropTarget?.kind === "item-reorder" &&
+      dropTarget.targetId === cid &&
+      dropTarget.position === "after";
 
     return (
-      <div
-        key={group.id}
-        data-testid={pinnedCard ? `pinned-group-${group.id}` : `group-${group.id}`}
-        draggable={canOrganize}
-        onDragStart={(e) => handleChannelDragStart(e, cid, isPinned)}
-        onDragEnd={clearDrag}
-        className={cn(
-          "group/ch relative flex items-center gap-2 border transition-colors",
-          pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
-          canOrganize && "cursor-grab active:cursor-grabbing",
-          isDragging && "opacity-50",
-          selected
-            ? "border-transparent bg-sidebar-accent text-fg"
-            : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
-        )}
-      >
-        <Button
-          variant="ghost"
-          type="button"
-          onClick={() => onSelectChannel?.(cid)}
+      <div key={group.id} className="flex flex-col gap-0.5">
+        {lineBefore && renderDropLine()}
+        <div
+          data-testid={
+            pinnedCard ? `pinned-group-${group.id}` : `group-${group.id}`
+          }
+          data-dnd-item={pinnedCard ? undefined : cid}
+          data-dnd-item-cat={
+            pinnedCard ? undefined : (categoryId ?? "__uncat__")
+          }
+          onPointerDown={(e) =>
+            startPointerDrag(e, {
+              kind: "channel",
+              id: cid,
+              label: group.name,
+              pinned: isPinned,
+            })
+          }
           className={cn(
-            "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex",
-            pinnedCard ? "gap-2.5" : "gap-2",
+            "group/ch relative flex select-none items-center gap-2 border transition-colors",
+            pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
+            isDragging && "opacity-45",
+            selected
+              ? "border-transparent bg-sidebar-accent text-fg"
+              : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
           )}
         >
-          <GroupAvatarMosaic bots={members} size={pinnedCard ? 26 : 24} />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-1.5">
-              <span
-                className={cn(
-                  "truncate text-xs text-fg",
-                  pinnedCard ? "font-semibold" : "font-medium",
-                )}
-              >
-                {group.name}
-              </span>
-              {pinnedCard ? (
-                <PushPin
-                  weight="fill"
-                  className="h-3 w-3 shrink-0 text-fg-subtle/70"
-                />
-              ) : last ? (
-                <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle">
-                  {formatRelativeTime(last.created_at_ms, t)}
-                </span>
-              ) : null}
-            </div>
-            <div className="flex items-center gap-1.5 text-[10px] text-fg-subtle">
-              <span className="truncate">
-                {last
-                  ? last.content
-                  : `${members.length} ${t("chat.groupsSection")}`}
-              </span>
-            </div>
-          </div>
-        </Button>
-
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              disabled={chatOrgBusy}
-              className="h-6 w-6 opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100"
-              aria-label={group.name}
-            >
-              <DotsThree className="h-4 w-4" weight="bold" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-44">
-            <DropdownMenuItem onSelect={() => onTogglePinChannel?.(cid)}>
-              <PushPin className="h-3.5 w-3.5" />
-              {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => onEditGroup?.(group)}>
-              <UsersThree className="h-3.5 w-3.5" />
-              {t("chat.editGroup")}
-            </DropdownMenuItem>
-            {sortedCategories.length > 0 && (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuLabel>
-                  {t("chat.moveToCategory")}
-                </DropdownMenuLabel>
-                <DropdownMenuItem
-                  onSelect={() => onMoveChannelToCategory?.(cid, null, isPinned)}
+          <Button
+            variant="ghost"
+            type="button"
+            onClick={() => {
+              if (suppressClickRef.current) return;
+              onSelectChannel?.(cid);
+            }}
+            className={cn(
+              "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-5",
+              pinnedCard ? "gap-2.5" : "gap-2",
+            )}
+          >
+            <GroupAvatarMosaic bots={members} size={pinnedCard ? 26 : 24} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <span
+                  className={cn(
+                    "truncate text-xs text-fg",
+                    pinnedCard ? "font-semibold" : "font-medium",
+                  )}
                 >
-                  {t("chat.noCategory")}
-                </DropdownMenuItem>
-                {sortedCategories.map((cat) => (
+                  {group.name}
+                </span>
+                {pinnedCard ? (
+                  <PushPin
+                    weight="fill"
+                    className="h-3 w-3 shrink-0 text-fg-subtle/70"
+                  />
+                ) : last ? (
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle">
+                    {formatRelativeTime(last.created_at_ms, t)}
+                  </span>
+                ) : null}
+              </div>
+              <div className="flex items-center gap-1.5 text-[10px] text-fg-subtle">
+                <span className="truncate">
+                  {last
+                    ? last.content
+                    : `${members.length} ${t("chat.groupsSection")}`}
+                </span>
+              </div>
+            </div>
+          </Button>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                data-no-dnd
+                variant="ghost"
+                size="icon-sm"
+                disabled={chatOrgBusy}
+                className="absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2 opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100"
+                aria-label={group.name}
+              >
+                <DotsThree className="h-4 w-4" weight="bold" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-44">
+              <DropdownMenuItem onSelect={() => onTogglePinChannel?.(cid)}>
+                <PushPin className="h-3.5 w-3.5" />
+                {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => onEditGroup?.(group)}>
+                <UsersThree className="h-3.5 w-3.5" />
+                {t("chat.editGroup")}
+              </DropdownMenuItem>
+              {sortedCategories.length > 0 && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>
+                    {t("chat.moveToCategory")}
+                  </DropdownMenuLabel>
                   <DropdownMenuItem
-                    key={cat.id}
                     onSelect={() =>
-                      onMoveChannelToCategory?.(cid, cat.id, isPinned)
+                      onMoveChannelToCategory?.(cid, null, isPinned)
                     }
                   >
-                    {cat.name}
+                    {t("chat.noCategory")}
                   </DropdownMenuItem>
-                ))}
-              </>
-            )}
-            <DropdownMenuSeparator />
-            <DropdownMenuItem
-              onSelect={() => onDeleteGroup?.(group.id)}
-              className="text-status-danger focus:text-status-danger"
-            >
-              <Trash className="h-3.5 w-3.5" />
-              {t("chat.deleteGroup")}
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
+                  {sortedCategories.map((cat) => (
+                    <DropdownMenuItem
+                      key={cat.id}
+                      onSelect={() =>
+                        onMoveChannelToCategory?.(cid, cat.id, isPinned)
+                      }
+                    >
+                      {cat.name}
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+              <DropdownMenuSeparator />
+              <DropdownMenuItem
+                onSelect={() => onDeleteGroup?.(group.id)}
+                className="text-status-danger focus:text-status-danger"
+              >
+                <Trash className="h-3.5 w-3.5" />
+                {t("chat.deleteGroup")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+        {lineAfter && renderDropLine()}
       </div>
     );
   };
 
-  const renderBotRow = (bot: BotProfile, pinnedCard = false) => {
+  const renderBotRow = (
+    bot: BotProfile,
+    pinnedCard = false,
+    categoryId: string | null = null,
+  ) => {
     const cid = `bot:${bot.id}`;
     const selected = activeView === "chat" && activeChannelId === cid;
     const last = lastMessageFor(cid);
@@ -517,118 +722,147 @@ export function Sidebar({
     const countInfo = botCounts.get(bot.id);
     const attentionCount = countInfo?.attention ?? 0;
     const activeCount = countInfo?.active ?? 0;
-    const isDragging = dragPayload?.kind === "channel" && dragPayload.id === cid;
+    const badgeCount = attentionCount > 0 ? attentionCount : activeCount;
+    const isDragging = activeDrag?.kind === "channel" && activeDrag.id === cid;
+    const lineBefore =
+      !pinnedCard &&
+      dropTarget?.kind === "item-reorder" &&
+      dropTarget.targetId === cid &&
+      dropTarget.position === "before";
+    const lineAfter =
+      !pinnedCard &&
+      dropTarget?.kind === "item-reorder" &&
+      dropTarget.targetId === cid &&
+      dropTarget.position === "after";
 
     return (
-      <div
-        key={bot.id}
-        data-testid={pinnedCard ? `pinned-bot-${bot.id}` : `bot-${bot.id}`}
-        draggable={canOrganize}
-        onDragStart={(e) => handleChannelDragStart(e, cid, isPinned)}
-        onDragEnd={clearDrag}
-        className={cn(
-          "group/ch relative flex items-center gap-2 border transition-colors",
-          pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
-          canOrganize && "cursor-grab active:cursor-grabbing",
-          isDragging && "opacity-50",
-          selected
-            ? "border-transparent bg-sidebar-accent text-fg"
-            : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
-        )}
-      >
-        <Button
-          variant="ghost"
-          type="button"
-          onClick={() => onSelectChannel?.(cid)}
+      <div key={bot.id} className="flex flex-col gap-0.5">
+        {lineBefore && renderDropLine()}
+        <div
+          data-testid={pinnedCard ? `pinned-bot-${bot.id}` : `bot-${bot.id}`}
+          data-dnd-item={pinnedCard ? undefined : cid}
+          data-dnd-item-cat={
+            pinnedCard ? undefined : (categoryId ?? "__uncat__")
+          }
+          onPointerDown={(e) =>
+            startPointerDrag(e, {
+              kind: "channel",
+              id: cid,
+              label: bot.name,
+              pinned: isPinned,
+            })
+          }
           className={cn(
-            "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex",
-            pinnedCard ? "gap-2.5" : "gap-2",
+            "group/ch relative flex select-none items-center gap-2 border transition-colors",
+            pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
+            isDragging && "opacity-45",
+            selected
+              ? "border-transparent bg-sidebar-accent text-fg"
+              : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
           )}
         >
-          <BotAvatar avatar={bot.avatar} size={pinnedCard ? 26 : 24} />
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center justify-between gap-1.5">
-              <span
-                className={cn(
-                  "truncate text-xs text-fg",
-                  pinnedCard ? "font-semibold" : "font-medium",
-                )}
-              >
-                {bot.name}
-              </span>
-              {attentionCount > 0 ? (
-                <Badge
-                  variant="warn"
-                  className="h-4 min-w-4 justify-center px-1 py-0 font-mono text-[10px] tabular-nums"
+          <Button
+            variant="ghost"
+            type="button"
+            onClick={() => {
+              if (suppressClickRef.current) return;
+              onSelectChannel?.(cid);
+            }}
+            className={cn(
+              "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-5",
+              pinnedCard ? "gap-2.5" : "gap-2",
+            )}
+          >
+            <div className="relative shrink-0">
+              <BotAvatar avatar={bot.avatar} size={pinnedCard ? 26 : 24} />
+              {badgeCount > 0 && (
+                <span
+                  data-testid={`bot-badge-${bot.id}`}
+                  className={cn(
+                    "absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[9px] font-semibold leading-none ring-2 ring-bg-surface tabular-nums",
+                    attentionCount > 0
+                      ? "bg-status-warn text-black"
+                      : "bg-muted-foreground text-background",
+                  )}
                 >
-                  {attentionCount}
-                </Badge>
-              ) : activeCount > 0 ? (
-                <Badge
-                  variant="neutral"
-                  className="h-4 min-w-4 justify-center px-1 py-0 font-mono text-[10px] tabular-nums"
-                >
-                  {activeCount}
-                </Badge>
-              ) : pinnedCard ? (
-                <PushPin
-                  weight="fill"
-                  className="h-3 w-3 shrink-0 text-fg-subtle/70"
-                />
-              ) : last ? (
-                <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle">
-                  {formatRelativeTime(last.created_at_ms, t)}
+                  {badgeCount > 99 ? "99+" : badgeCount}
                 </span>
-              ) : null}
+              )}
             </div>
-            <div className="truncate text-[10px] text-fg-subtle">
-              {last ? last.content : bot.role}
-            </div>
-          </div>
-        </Button>
-
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              disabled={chatOrgBusy}
-              className="h-6 w-6 opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100"
-              aria-label={bot.name}
-            >
-              <DotsThree className="h-4 w-4" weight="bold" />
-            </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-44">
-            <DropdownMenuItem onSelect={() => onTogglePinChannel?.(cid)}>
-              <PushPin className="h-3.5 w-3.5" />
-              {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-            </DropdownMenuItem>
-            {sortedCategories.length > 0 && (
-              <>
-                <DropdownMenuSeparator />
-                <DropdownMenuLabel>
-                  {t("chat.moveToCategory")}
-                </DropdownMenuLabel>
-                <DropdownMenuItem
-                  onSelect={() => onMoveChannelToCategory?.(cid, null, isPinned)}
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-1.5">
+                <span
+                  className={cn(
+                    "truncate text-xs text-fg",
+                    pinnedCard ? "font-semibold" : "font-medium",
+                  )}
                 >
-                  {t("chat.noCategory")}
-                </DropdownMenuItem>
-                {sortedCategories.map((cat) => (
+                  {bot.name}
+                </span>
+                {pinnedCard ? (
+                  <PushPin
+                    weight="fill"
+                    className="h-3 w-3 shrink-0 text-fg-subtle/70"
+                  />
+                ) : last ? (
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle">
+                    {formatRelativeTime(last.created_at_ms, t)}
+                  </span>
+                ) : null}
+              </div>
+              <div className="truncate text-[10px] text-fg-subtle">
+                {last ? last.content : bot.role}
+              </div>
+            </div>
+          </Button>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                data-no-dnd
+                variant="ghost"
+                size="icon-sm"
+                disabled={chatOrgBusy}
+                className="absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2 opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100"
+                aria-label={bot.name}
+              >
+                <DotsThree className="h-4 w-4" weight="bold" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-44">
+              <DropdownMenuItem onSelect={() => onTogglePinChannel?.(cid)}>
+                <PushPin className="h-3.5 w-3.5" />
+                {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+              </DropdownMenuItem>
+              {sortedCategories.length > 0 && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuLabel>
+                    {t("chat.moveToCategory")}
+                  </DropdownMenuLabel>
                   <DropdownMenuItem
-                    key={cat.id}
                     onSelect={() =>
-                      onMoveChannelToCategory?.(cid, cat.id, isPinned)
+                      onMoveChannelToCategory?.(cid, null, isPinned)
                     }
                   >
-                    {cat.name}
+                    {t("chat.noCategory")}
                   </DropdownMenuItem>
-                ))}
-              </>
-            )}
-          </DropdownMenuContent>
-        </DropdownMenu>
+                  {sortedCategories.map((cat) => (
+                    <DropdownMenuItem
+                      key={cat.id}
+                      onSelect={() =>
+                        onMoveChannelToCategory?.(cid, cat.id, isPinned)
+                      }
+                    >
+                      {cat.name}
+                    </DropdownMenuItem>
+                  ))}
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+        {lineAfter && renderDropLine()}
       </div>
     );
   };
@@ -641,27 +875,26 @@ export function Sidebar({
     const canMoveDown = index < sortedCategories.length - 1;
     return (
       <div
-        draggable={canOrganize}
-        onDragStart={(e) => handleCategoryDragStart(e, cat.id)}
-        onDragEnd={clearDrag}
-        className={cn(
-          "group/cat flex items-center justify-between gap-1 px-1",
-          canOrganize && "cursor-grab active:cursor-grabbing",
-        )}
+        onPointerDown={(e) =>
+          startPointerDrag(e, {
+            kind: "category",
+            id: cat.id,
+            label: cat.name,
+            pinned: false,
+          })
+        }
+        className="group/cat flex select-none items-center justify-between gap-1 px-1.5"
       >
         <Button
           variant="ghost"
           type="button"
           aria-expanded={!collapsed}
-          onClick={() => onToggleCategoryCollapse?.(cat.id)}
+          onClick={() => {
+            if (suppressClickRef.current) return;
+            onToggleCategoryCollapse?.(cat.id);
+          }}
           className="h-auto justify-start whitespace-normal p-0 flex min-w-0 flex-1 items-center gap-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:text-fg-muted"
         >
-          {canOrganize && (
-            <DotsSixVertical
-              className="h-3 w-3 shrink-0 text-fg-subtle/40 opacity-0 transition-opacity group-hover/cat:opacity-100"
-              weight="bold"
-            />
-          )}
           <CaretDown
             className={cn(
               "h-3 w-3 shrink-0 transition-transform duration-150",
@@ -676,6 +909,7 @@ export function Sidebar({
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button
+              data-no-dnd
               variant="ghost"
               size="icon-sm"
               className="h-5 w-5 opacity-0 group-hover/cat:opacity-100 focus-visible:opacity-100"
@@ -753,16 +987,18 @@ export function Sidebar({
           <span className="truncate text-xs font-semibold tracking-tight text-fg">
             {t("rail.tasks")}
           </span>
-          <Tip label={t("sidebar.collapse")} side="bottom">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={onCollapse}
-              aria-label={t("sidebar.collapse")}
-            >
-              <SidebarSimple className="h-4 w-4" />
-            </Button>
-          </Tip>
+          {!isTauri && (
+            <Tip label={t("sidebar.collapse")} side="bottom">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={onCollapse}
+                aria-label={t("sidebar.collapse")}
+              >
+                <SidebarSimple className="h-4 w-4" />
+              </Button>
+            </Tip>
+          )}
         </div>
         <ScrollArea
           className="min-h-0 flex-1 px-2 pt-2.5"
@@ -830,8 +1066,11 @@ export function Sidebar({
   }
 
   return (
-    <aside className="flex h-full w-full min-w-0 flex-col bg-bg-surface">
-      {/* Pane 1 Header: Members + Search + Create Menu + Collapse */}
+    <aside
+      ref={sidebarRef}
+      className="flex h-full w-full min-w-0 flex-col bg-bg-surface"
+    >
+      {/* Pane 1 Header: Members + Search + Create Menu (+ Collapse in browser mode) */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-1 border-b border-border/60 px-2.5">
         <Button
           variant="ghost"
@@ -901,21 +1140,23 @@ export function Sidebar({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          <Tip label={t("sidebar.collapse")} side="bottom">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="h-7 w-7"
-              onClick={onCollapse}
-              aria-label={t("sidebar.collapse")}
-            >
-              <SidebarSimple className="h-4 w-4" />
-            </Button>
-          </Tip>
+          {!isTauri && (
+            <Tip label={t("sidebar.collapse")} side="bottom">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="h-7 w-7"
+                onClick={onCollapse}
+                aria-label={t("sidebar.collapse")}
+              >
+                <SidebarSimple className="h-4 w-4" />
+              </Button>
+            </Tip>
+          )}
         </div>
       </div>
 
-      {/* Pane 1 Body: Members (unified pinned zone + draggable in-place folders) */}
+      {/* Pane 1 Body: Members (unified pinned zone + pointer-draggable in-place folders) */}
       {membersPaneOpen && (
         <div className="flex min-h-0 flex-1 flex-col">
           {!hasToken && (
@@ -969,8 +1210,7 @@ export function Sidebar({
               {/* Unified Pinned Zone above all folders/groups */}
               <div
                 data-testid="pinned-zone"
-                onDragOver={handlePinnedZoneDragOver}
-                onDrop={handlePinnedZoneDrop}
+                data-dnd-pinned="true"
                 className={cn(
                   "flex flex-col gap-1 rounded-lg transition-colors",
                   dropTarget?.kind === "pinned" &&
@@ -1022,13 +1262,15 @@ export function Sidebar({
                   </Button>
                 </div>
 
-                {pinnedGroups.map((g) => renderGroupRow(g, true))}
-                {pinnedBots.map((b) => renderBotRow(b, true))}
+                {pinnedGroups.map((g) => renderGroupRow(g, true, g.category_id))}
+                {pinnedBots.map((b) =>
+                  renderBotRow(b, true, botCatMap[b.id] ?? null),
+                )}
               </div>
 
               <Separator className="my-0.5 opacity-60" />
 
-              {/* Custom Categories (draggable reorder + drop target for channels, strictly in-place) */}
+              {/* Custom Categories (pointer-draggable reorder + drop target, strictly in-place) */}
               {sortedCategories.map((cat, idx) => {
                 const catGroups = unpinnedGroups.filter(
                   (g) => g.category_id === cat.id,
@@ -1037,7 +1279,7 @@ export function Sidebar({
                   (b) => botCatMap[b.id] === cat.id,
                 );
                 const isCatDragging =
-                  dragPayload?.kind === "category" && dragPayload.id === cat.id;
+                  activeDrag?.kind === "category" && activeDrag.id === cat.id;
                 const isDropTarget =
                   dropTarget?.kind === "category-drop" &&
                   dropTarget.id === cat.id;
@@ -1051,35 +1293,35 @@ export function Sidebar({
                   dropTarget.position === "after";
 
                 return (
-                  <div
-                    key={cat.id}
-                    data-testid={`category-${cat.id}`}
-                    onDragOver={(e) => handleCategoryDragOver(e, cat.id)}
-                    onDrop={(e) => handleCategoryDrop(e, cat.id)}
-                    className={cn(
-                      "flex flex-col gap-0.5 rounded-md transition-all",
-                      isCatDragging && "opacity-45",
-                      isDropTarget && "bg-sidebar-accent/35 ring-1 ring-primary/60",
-                      reorderBefore && "border-t-2 border-primary pt-0.5",
-                      reorderAfter && "border-b-2 border-primary pb-0.5",
-                    )}
-                  >
-                    {renderCategoryHeader(cat, idx)}
-                    {!cat.collapsed && (
-                      <>
-                        {catGroups.map((g) => renderGroupRow(g, false))}
-                        {catBots.map((b) => renderBotRow(b, false))}
-                      </>
-                    )}
+                  <div key={cat.id} className="flex flex-col gap-0.5">
+                    {reorderBefore && renderDropLine()}
+                    <div
+                      data-testid={`category-${cat.id}`}
+                      data-dnd-cat={cat.id}
+                      className={cn(
+                        "flex flex-col gap-0.5 rounded-md transition-colors",
+                        isCatDragging && "opacity-45",
+                        isDropTarget &&
+                          "bg-sidebar-accent/35 ring-1 ring-primary/60",
+                      )}
+                    >
+                      {renderCategoryHeader(cat, idx)}
+                      {!cat.collapsed && (
+                        <>
+                          {catGroups.map((g) => renderGroupRow(g, false, cat.id))}
+                          {catBots.map((b) => renderBotRow(b, false, cat.id))}
+                        </>
+                      )}
+                    </div>
+                    {reorderAfter && renderDropLine()}
                   </div>
                 );
               })}
 
-              {/* Uncategorized Groups (strictly in-place sequential order) */}
+              {/* Uncategorized Groups */}
               {uncatGroups.length > 0 && (
                 <div
-                  onDragOver={handleUncatDragOver}
-                  onDrop={handleUncatDrop}
+                  data-dnd-uncat="true"
                   className={cn(
                     "flex flex-col gap-0.5 rounded-md transition-colors",
                     dropTarget?.kind === "category-drop" &&
@@ -1094,15 +1336,14 @@ export function Sidebar({
                     () => setGroupsCollapsed((prev) => !prev),
                   )}
                   {!groupsCollapsed &&
-                    uncatGroups.map((g) => renderGroupRow(g, false))}
+                    uncatGroups.map((g) => renderGroupRow(g, false, null))}
                 </div>
               )}
 
-              {/* Uncategorized Bot DMs (strictly in-place sequential order) */}
+              {/* Uncategorized Bot DMs */}
               {uncatBots.length > 0 && (
                 <div
-                  onDragOver={handleUncatDragOver}
-                  onDrop={handleUncatDrop}
+                  data-dnd-uncat="true"
                   className={cn(
                     "flex flex-col gap-0.5 rounded-md transition-colors",
                     dropTarget?.kind === "category-drop" &&
@@ -1117,7 +1358,7 @@ export function Sidebar({
                     () => setBotsCollapsed((prev) => !prev),
                   )}
                   {!botsCollapsed &&
-                    uncatBots.map((b) => renderBotRow(b, false))}
+                    uncatBots.map((b) => renderBotRow(b, false, null))}
                 </div>
               )}
             </div>
@@ -1128,7 +1369,7 @@ export function Sidebar({
       {/* Keep bottom Projects pane anchored flush when both panes are collapsed */}
       {!membersPaneOpen && !projectsPaneOpen && <div className="flex-1" />}
 
-      {/* Pane 2: Bottom-docked Projects top-level domain pane (Orca Fig. 2 pattern) */}
+      {/* Pane 2: Bottom-docked Projects top-level domain pane */}
       <div
         data-testid="projects-pane"
         className={cn(
@@ -1254,6 +1495,16 @@ export function Sidebar({
           </ScrollArea>
         )}
       </div>
+
+      {/* Floating drag ghost pill */}
+      {activeDrag && (
+        <div
+          style={{ left: activeDrag.x + 12, top: activeDrag.y + 12 }}
+          className="pointer-events-none fixed z-50 rounded-md border border-border-strong bg-bg-elevated/95 px-2.5 py-1 text-xs font-medium text-fg shadow-lg"
+        >
+          {activeDrag.label}
+        </div>
+      )}
     </aside>
   );
 }

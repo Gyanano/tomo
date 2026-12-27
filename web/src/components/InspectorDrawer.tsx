@@ -41,6 +41,7 @@ interface InspectorDrawerProps {
   liveDiff: LiveDiffResponse | null;
   liveDiffLoading: boolean;
   isTauri?: boolean;
+  embedded?: boolean;
   onClose: () => void;
 }
 
@@ -50,6 +51,7 @@ export function InspectorDrawer({
   liveDiff,
   liveDiffLoading,
   isTauri: _isTauri = false,
+  embedded = false,
   onClose,
 }: InspectorDrawerProps) {
   const { t } = useI18n();
@@ -115,27 +117,29 @@ export function InspectorDrawer({
   ] as const;
 
   return (
-    <Artifact>
-      <ArtifactHeader>
-        <div className="flex min-w-0 items-center gap-2">
-          <GitDiff className="h-4 w-4 shrink-0 text-fg-muted" />
-          <div className="flex min-w-0 flex-col">
-            <ArtifactTitle>
-              {t("inspector.title")}
-              {attemptId !== null ? ` #${attemptId}` : ""}
-            </ArtifactTitle>
-            {diffSource && <ArtifactDescription>{diffSource}</ArtifactDescription>}
+    <Artifact className={embedded ? "border-l-0" : undefined}>
+      {!embedded && (
+        <ArtifactHeader>
+          <div className="flex min-w-0 items-center gap-2">
+            <GitDiff className="h-4 w-4 shrink-0 text-fg-muted" />
+            <div className="flex min-w-0 flex-col">
+              <ArtifactTitle>
+                {t("inspector.title")}
+                {attemptId !== null ? ` #${attemptId}` : ""}
+              </ArtifactTitle>
+              {diffSource && <ArtifactDescription>{diffSource}</ArtifactDescription>}
+            </div>
           </div>
-        </div>
-        <ArtifactActions>
-          <ArtifactAction
-            onClick={onClose}
-            aria-label={t("inspector.closeAria")}
-          >
-            <X className="h-4 w-4" />
-          </ArtifactAction>
-        </ArtifactActions>
-      </ArtifactHeader>
+          <ArtifactActions>
+            <ArtifactAction
+              onClick={onClose}
+              aria-label={t("inspector.closeAria")}
+            >
+              <X className="h-4 w-4" />
+            </ArtifactAction>
+          </ArtifactActions>
+        </ArtifactHeader>
+      )}
 
       {attemptId === null ? (
         <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-fg-subtle">

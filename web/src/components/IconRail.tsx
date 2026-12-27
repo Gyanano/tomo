@@ -3,7 +3,6 @@ import {
   CalendarDots,
   ChatCircleDots,
   DotsThree,
-  FolderOpen,
   GearSix,
   ListChecks,
   Moon,
@@ -12,15 +11,12 @@ import {
 } from "@phosphor-icons/react";
 import type { AppView, ResolvedTheme } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
-import { basename } from "@/lib/utils";
-import { TomoLogo } from "./TomoLogo";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import {
   Sidebar,
   SidebarContent,
   SidebarFooter,
-  SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
@@ -29,11 +25,9 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
-import { Separator } from "./ui/separator";
 import { Tip } from "./ui/tooltip";
 
 export type WorkspaceView = AppView | "schedule" | "plugins";
@@ -53,10 +47,6 @@ export function IconRail({
   theme,
   onTheme,
   onSettings,
-  desktop,
-  repos,
-  onOpen,
-  onSwitch,
 }: {
   view: WorkspaceView;
   prefs: RailPreferences;
@@ -66,10 +56,6 @@ export function IconRail({
   theme: ResolvedTheme;
   onTheme: () => void;
   onSettings: () => void;
-  desktop: boolean;
-  repos: string[];
-  onOpen: () => void;
-  onSwitch: (path: string) => void;
 }) {
   const { t } = useI18n();
   const items = [
@@ -89,18 +75,7 @@ export function IconRail({
       aria-label={t("sidebar.primaryViews")}
       className="w-12"
     >
-      <SidebarHeader className="px-0 py-3">
-        <Button
-          variant="ghost"
-          size="icon"
-          onClick={() => onNavigate("chat")}
-          aria-label="TOMO"
-        >
-          <TomoLogo size={26} />
-        </Button>
-      </SidebarHeader>
-      <Separator className="mb-2 w-6" />
-      <SidebarContent className="w-full px-0 py-1">
+      <SidebarContent className="w-full px-0 pb-1 pt-2.5">
         <SidebarMenu className="gap-2">
           {items.map(([id, Icon, label]) => {
             if ((id === "schedule" || id === "plugins") && !prefs[id])
@@ -181,36 +156,6 @@ export function IconRail({
         </SidebarMenu>
       </SidebarContent>
       <SidebarFooter className="px-0 py-3">
-        {desktop && (
-          <DropdownMenu>
-            <Tip label={t("desktop.switchRepository")} side="right">
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  aria-label={t("desktop.switchRepository")}
-                >
-                  <FolderOpen size={19} />
-                </Button>
-              </DropdownMenuTrigger>
-            </Tip>
-            <DropdownMenuContent side="right">
-              {repos.map((path) => (
-                <DropdownMenuItem
-                  key={path}
-                  title={path}
-                  onSelect={() => onSwitch(path)}
-                >
-                  {basename(path)}
-                </DropdownMenuItem>
-              ))}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem onSelect={onOpen}>
-                {t("desktop.openRepository")}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
         <Tip label={themeLabel} side="right">
           <Button
             variant="ghost"
