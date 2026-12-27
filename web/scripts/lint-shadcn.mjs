@@ -74,6 +74,7 @@ const FORBIDDEN_TAG_RE =
   /<(button|input|textarea|select|dialog|progress|details|summary)(?=\s|>|\/|$)/g;
 const DANGEROUS_HTML_RE = /\b(dangerouslySetInnerHTML|innerHTML|outerHTML)\b/;
 const EXTERNAL_URL_RE = /https?:\/\/(?!127\.0\.0\.1|localhost|www\.w3\.org)/i;
+const FORBIDDEN_BLOB_RE = /\bURL\.createObjectURL\b|["'`]blob:/;
 
 const errors = [];
 
@@ -124,6 +125,17 @@ for (const file of files) {
 
     // External URLs forbidden in CSS/JSX/TS (skip plain comments & locale text descriptions)
     const trimmed = line.trim();
+    if (
+      !trimmed.startsWith("//") &&
+      !trimmed.startsWith("*") &&
+      !trimmed.startsWith("/*") &&
+      FORBIDDEN_BLOB_RE.test(line)
+    ) {
+      errors.push(
+        `[csp-blob] ${rel}:${lineNo}: blob: URLs / URL.createObjectURL forbidden under strict CSP (${trimmed})`,
+      );
+    }
+
     if (
       !isLocaleFile &&
       !trimmed.startsWith("//") &&

@@ -234,12 +234,12 @@ export type ArbiterCommandBody =
   | {
       kind: "ReturnWorkspace";
       workspace_id: number;
-      human_id?: string;
+      human_id: string;
     }
   | {
       kind: "TakeOverWorkspace";
       workspace_id: number;
-      human_id?: string;
+      human_id: string;
     };
 
 export type AppView =

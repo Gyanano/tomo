@@ -41,10 +41,12 @@ struct EmbeddedDaemonHandle {
 impl EmbeddedDaemonHandle {
     async fn to_active_backend(&self) -> ActiveBackend {
         let repo_path = self.pool.active_repo_path().await;
+        let is_workbench = is_global_workbench_repo(Path::new(&repo_path));
         ActiveBackend {
             base_url: self.base_url.clone(),
             token: self.token.clone(),
             repo_path,
+            is_workbench,
         }
     }
 
@@ -100,6 +102,7 @@ struct ActiveBackend {
     base_url: String,
     token: String,
     repo_path: String,
+    is_workbench: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -122,6 +125,75 @@ fn recent_repos_path() -> PathBuf {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."))
         .join("recent-repos.json")
+}
+
+fn global_workbench_repo_path() -> PathBuf {
+    let settings_path = default_settings_path();
+    let cfg_dir = settings_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    if is_dedicated_config_dir(&cfg_dir) {
+        if let Some(base) = cfg_dir.parent() {
+            return base.join("workbench");
+        }
+    }
+    cfg_dir.join("tomo-workbench")
+}
+
+fn is_workbench_path_matching(candidate: &Path, workbench: &Path) -> bool {
+    let a = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let b = fs::canonicalize(workbench).unwrap_or_else(|_| workbench.to_path_buf());
+    a == b
+}
+
+fn is_global_workbench_repo(path: &Path) -> bool {
+    is_workbench_path_matching(path, &global_workbench_repo_path())
+}
+
+fn ensure_global_workbench_repo() -> Result<PathBuf, String> {
+    let dir = global_workbench_repo_path();
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create TOMO home directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+        reject_symlinked_dedicated_base(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symlinked global workbench directory '{}'",
+                dir.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "global workbench path '{}' is not a directory",
+                dir.display()
+            ));
+        }
+    } else {
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "failed to create global workbench directory '{}': {e}",
+                dir.display()
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+    if !matches!(check_git_repo_readiness(&dir), Ok(RepoReadiness::Ready)) {
+        ensure_git_repo_ready(&dir, true)
+            .map_err(|e| format!("failed to initialize global workbench repo: {e}"))?;
+    }
+    fs::canonicalize(&dir)
+        .map_err(|e| format!("failed to canonicalize global workbench '{}': {e}", dir.display()))
 }
 
 fn normalize_repo_key(raw: &str) -> String {
@@ -296,7 +368,10 @@ impl Drop for OwnedTempFileGuard<'_> {
     }
 }
 
-fn filter_valid_recent_entries(entries: Vec<String>) -> Vec<String> {
+fn filter_valid_recent_entries_excluding(
+    entries: Vec<String>,
+    excluded_workbench: &Path,
+) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut cleaned = Vec::new();
     for entry in entries {
@@ -309,6 +384,9 @@ fn filter_valid_recent_entries(entries: Vec<String>) -> Vec<String> {
             continue;
         }
         let canonical = normalize_repo_key(&entry);
+        if is_workbench_path_matching(Path::new(&canonical), excluded_workbench) {
+            continue;
+        }
         if seen.insert(canonical.clone()) {
             cleaned.push(canonical);
             if cleaned.len() >= MAX_RECENT_REPOS {
@@ -317,6 +395,10 @@ fn filter_valid_recent_entries(entries: Vec<String>) -> Vec<String> {
         }
     }
     cleaned
+}
+
+fn filter_valid_recent_entries(entries: Vec<String>) -> Vec<String> {
+    filter_valid_recent_entries_excluding(entries, &global_workbench_repo_path())
 }
 
 fn load_recent_repos_from_path(path: &Path) -> Result<Vec<String>, String> {
@@ -788,14 +870,115 @@ fn best_effort_record_recent_repo(lock: &std::sync::Mutex<()>, repo_path: &str) 
     }
 }
 
+async fn ensure_daemon_booted_handles(
+    server_state: &Arc<Mutex<Option<EmbeddedDaemonHandle>>>,
+    boot_lock: &Arc<Mutex<()>>,
+    recent_lock: &Arc<std::sync::Mutex<()>>,
+    is_exiting: &Arc<AtomicBool>,
+) -> Result<ActiveBackend, String> {
+    {
+        let guard = server_state.lock().await;
+        if let Some(daemon) = guard.as_ref() {
+            return Ok(daemon.to_active_backend().await);
+        }
+    }
+
+    let _boot_guard = boot_lock.lock().await;
+    if is_exiting.load(Ordering::SeqCst) {
+        return Err("TOMO is shutting down".to_string());
+    }
+    {
+        let guard = server_state.lock().await;
+        if let Some(daemon) = guard.as_ref() {
+            return Ok(daemon.to_active_backend().await);
+        }
+    }
+
+    let recent = match load_recent_repos(recent_lock) {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!("falling back to global workbench; failed to read recent repos: {err}");
+            Vec::new()
+        }
+    };
+    let mut ready_repos = Vec::new();
+    for entry in recent {
+        let p = PathBuf::from(&entry);
+        let ready = tokio::task::spawn_blocking({
+            let p = p.clone();
+            move || matches!(check_git_repo_readiness(&p), Ok(RepoReadiness::Ready))
+        })
+        .await
+        .unwrap_or(false);
+        if ready {
+            ready_repos.push(p);
+        }
+    }
+
+    let (boot_repo, extra_repos) = if let Some(first) = ready_repos.first().cloned() {
+        (first, ready_repos.into_iter().skip(1).collect::<Vec<_>>())
+    } else {
+        let wb = tokio::task::spawn_blocking(ensure_global_workbench_repo)
+            .await
+            .map_err(|e| format!("global workbench init task failed: {e}"))??;
+        (wb, Vec::new())
+    };
+
+    let new_handle = spawn_embedded_daemon(boot_repo).await?;
+    let (active, pool_for_premount) = {
+        let mut guard = server_state.lock().await;
+        if is_exiting.load(Ordering::SeqCst) || guard.is_some() {
+            let existing = match guard.as_ref() {
+                Some(d) => Some(d.to_active_backend().await),
+                None => None,
+            };
+            drop(guard);
+            new_handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
+            if let Some(active) = existing {
+                return Ok(active);
+            }
+            return Err("TOMO is shutting down".to_string());
+        }
+        let active = new_handle.to_active_backend().await;
+        let pool_clone = new_handle.pool.clone();
+        *guard = Some(new_handle);
+        (active, pool_clone)
+    };
+
+    if !extra_repos.is_empty() {
+        let is_exiting = is_exiting.clone();
+        tauri::async_runtime::spawn(async move {
+            for repo in extra_repos {
+                if is_exiting.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Err((_, msg)) = pool_for_premount.open_or_mount(repo.clone(), false, false).await {
+                    tracing::warn!("background pre-mount skipped for '{}': {msg}", repo.display());
+                }
+            }
+        });
+    }
+
+    Ok(active)
+}
+
 #[tauri::command]
 async fn get_active_backend(
     state: State<'_, DesktopState>,
 ) -> Result<ActiveBackendResponse, String> {
-    let guard = state.server.lock().await;
-    let active = match guard.as_ref() {
-        Some(daemon) => Some(daemon.to_active_backend().await),
-        None => None,
+    let active = match ensure_daemon_booted_handles(
+        &state.server,
+        &state.boot_lock,
+        &state.recent_lock,
+        &state.is_exiting,
+    )
+    .await
+    {
+        Ok(b) => Some(b),
+        Err(err) => {
+            tracing::warn!("failed to boot global workbench daemon: {err}");
+            None
+        }
     };
     let recent_repos = match load_recent_repos(&state.recent_lock) {
         Ok(repos) => repos,
@@ -1093,53 +1276,22 @@ fn main() {
             let recent_lock = recent_lock.clone();
             let is_exiting = is_exiting.clone();
             move |_app| {
-                let recent = match load_recent_repos(&recent_lock) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        tracing::warn!("skipping auto-start; failed to load recent repos: {err}");
-                        Vec::new()
+                let server_state = server_state.clone();
+                let boot_lock = boot_lock.clone();
+                let recent_lock = recent_lock.clone();
+                let is_exiting = is_exiting.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = ensure_daemon_booted_handles(
+                        &server_state,
+                        &boot_lock,
+                        &recent_lock,
+                        &is_exiting,
+                    )
+                    .await
+                    {
+                        tracing::warn!("eager global workbench daemon boot skipped: {err}");
                     }
-                };
-                if let Some(most_recent) = recent.into_iter().next() {
-                    // Hold `boot_lock` (NOT `server_state`) so exit shutdown never blocks (F-04).
-                    if let Ok(_boot_guard) = boot_lock.clone().try_lock_owned() {
-                        let repo = PathBuf::from(most_recent);
-                        let is_exiting = is_exiting.clone();
-                        let server_state = server_state.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let _boot_guard = _boot_guard;
-                            if is_exiting.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            let ready = tokio::task::spawn_blocking({
-                                let repo = repo.clone();
-                                move || matches!(check_git_repo_readiness(&repo), Ok(RepoReadiness::Ready))
-                            })
-                            .await
-                            .unwrap_or(false);
-                            if !ready || is_exiting.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            match spawn_embedded_daemon(repo).await {
-                                Ok(handle) => {
-                                    let mut guard = server_state.lock().await;
-                                    // F-06: Never publish a new server after exit has begun.
-                                    if is_exiting.load(Ordering::SeqCst) || guard.is_some() {
-                                        drop(guard);
-                                        handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
-                                    } else {
-                                        *guard = Some(handle);
-                                    }
-                                }
-                                Err(err) => {
-                                    tracing::warn!(
-                                        "auto-start of most recent repository skipped: {err}"
-                                    );
-                                }
-                            }
-                        });
-                    }
-                }
+                });
                 Ok(())
             }
         })
@@ -1335,5 +1487,22 @@ mod tests {
         assert!(open_verified_dir_fd(&link_base_config).is_err());
         assert!(load_recent_repos_from_path(&link_base_config.join("recent-repos.json")).is_err());
         assert!(save_recent_repos_to_path(&link_base_config.join("recent-repos.json"), &[], None).is_err());
+    }
+
+    #[test]
+    fn filter_recent_repos_excludes_global_workbench() {
+        let tmp = TempDir::new().expect("tempdir");
+        let wb = tmp.path().join(".tomo").join("workbench");
+        let real_repo = tmp.path().join("my-project");
+        fs::create_dir_all(&wb).expect("mkdir wb");
+        fs::create_dir_all(&real_repo).expect("mkdir repo");
+        assert!(is_workbench_path_matching(&wb, &wb));
+        assert!(!is_workbench_path_matching(&real_repo, &wb));
+
+        let wb_str = wb.to_string_lossy().to_string();
+        let repo_str = real_repo.to_string_lossy().to_string();
+        let filtered = filter_valid_recent_entries_excluding(vec![wb_str, repo_str], &wb);
+        assert_eq!(filtered.len(), 1);
+        assert!(!is_workbench_path_matching(Path::new(&filtered[0]), &wb));
     }
 }

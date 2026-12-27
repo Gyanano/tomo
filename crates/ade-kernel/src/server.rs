@@ -5014,6 +5014,9 @@ fn attachment_mime_for_file(file: &str) -> Option<(&'static str, bool)> {
         "png" => Some(("image/png", true)),
         "jpg" => Some(("image/jpeg", true)),
         "webp" => Some(("image/webp", true)),
+        "mp4" => Some(("video/mp4", false)),
+        "mov" => Some(("video/quicktime", false)),
+        "webm" => Some(("video/webm", false)),
         other => lookup_allowed_text_mime(other).map(|m| (m, false)),
     }
 }
@@ -5034,6 +5037,19 @@ fn sanitize_attachment_display_name(raw: &str) -> String {
     } else {
         cleaned
     }
+}
+
+fn sniff_video_format(body: &[u8]) -> Option<(&'static str, &'static str)> {
+    if body.len() >= 12 && &body[4..8] == b"ftyp" {
+        if &body[8..12] == b"qt  " {
+            return Some(("mov", "video/quicktime"));
+        }
+        return Some(("mp4", "video/mp4"));
+    }
+    if body.len() >= 4 && body[0..4] == [0x1a, 0x45, 0xdf, 0xa3] {
+        return Some(("webm", "video/webm"));
+    }
+    None
 }
 
 fn classify_chat_attachment(
@@ -5082,6 +5098,18 @@ fn classify_chat_attachment(
         if ct_base.is_empty() || ct_base == "application/octet-stream" {
             return Ok((real_ext, real_mime, true));
         }
+    }
+
+    let claims_video =
+        ct_base.starts_with("video/") || matches!(ext.as_str(), "mp4" | "mov" | "webm");
+    if claims_video {
+        let Some((real_ext, real_mime)) = sniff_video_format(body) else {
+            return Err(
+                "invalid or spoofed video attachment (only binary MP4, MOV, or WebM matching magic bytes allowed)"
+                    .to_string(),
+            );
+        };
+        return Ok((real_ext, real_mime, false));
     }
 
     let Some(text_mime) = lookup_allowed_text_mime(&ext) else {
@@ -5404,7 +5432,7 @@ fn format_attachments_prompt_block(
             att.bytes,
             canon.display()
         ));
-        if !att.is_image {
+        if !att.is_image && !att.mime_type.starts_with("video/") {
             #[cfg(unix)]
             let read_opt: Option<Vec<u8>> = {
                 use nix::fcntl::{openat, OFlag};

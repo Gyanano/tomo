@@ -113,6 +113,7 @@ interface SidebarProps {
   onRemoveRecentRepo?: (path: string) => void;
   onCreateBot?: () => void;
   onEditBot?: (bot: BotProfile) => void;
+  onOpenSuperagentSettings?: () => void;
   onOpenBotWorkspace?: (botId: string) => void;
   onSelectChannel?: (channelId: string) => void;
   activeSessionWorkItemId?: number | null;
@@ -163,6 +164,7 @@ export function Sidebar({
   onRemoveRecentRepo,
   onCreateBot,
   onEditBot,
+  onOpenSuperagentSettings,
   onOpenBotWorkspace,
   onSelectChannel,
   activeSessionWorkItemId = null,
@@ -385,8 +387,12 @@ export function Sidebar({
         if (clientY >= rect.top && clientY <= rect.bottom) {
           const itemCatRaw = el.dataset.dndItemCat ?? "__uncat__";
           const catId = itemCatRaw === "__uncat__" ? null : itemCatRaw;
-          // Only show sibling reorder preview line if same entity kind or inside same category
-          const sameKind = itemId.split(":")[0] === dragKindPrefix;
+          // Only show sibling reorder preview line if same entity kind or superagent with bots
+          const isBotLike = (id: string) =>
+            id === "superagent" || id.startsWith("bot:");
+          const sameKind =
+            itemId.split(":")[0] === dragKindPrefix ||
+            (isBotLike(itemId) && isBotLike(drag.id));
           if (sameKind) {
             const position =
               clientY < rect.top + rect.height / 2 ? "before" : "after";
@@ -568,6 +574,23 @@ export function Sidebar({
     (b) => !pinnedSet.has(`bot:${b.id}`),
   );
 
+  const isSuperagentPinned = pinnedSet.has("superagent");
+  const superagentCategoryId = botCatMap.superagent ?? null;
+  const superagentInValidCategory =
+    !isSuperagentPinned &&
+    superagentCategoryId !== null &&
+    sortedCategories.some((c) => c.id === superagentCategoryId);
+  const superagentVisible =
+    !q ||
+    `${t("chat.superagentTitle")} superagent tomobot 总控`
+      .toLowerCase()
+      .includes(q);
+  const showSuperagentPinned = isSuperagentPinned && superagentVisible;
+  const showSuperagentInCategory = (catId: string) =>
+    superagentVisible && superagentInValidCategory && superagentCategoryId === catId;
+  const showSuperagentUncat =
+    superagentVisible && !isSuperagentPinned && !superagentInValidCategory;
+
   const uncatGroups = unpinnedGroups.filter(
     (g) =>
       !g.category_id || !sortedCategories.some((c) => c.id === g.category_id),
@@ -688,36 +711,39 @@ export function Sidebar({
                 </div>
               </Button>
 
-              <Tip
-                label={isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-                side="right"
-              >
-                <Button
-                  data-no-dnd
-                  data-testid={`quick-pin-group-${group.id}`}
-                  variant="ghost"
-                  size="icon-sm"
-                  disabled={!canOrganize}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onTogglePinChannel?.(cid);
-                  }}
-                  className={cn(
-                    "absolute right-1.5 top-1/2 h-6 w-6 -translate-y-1/2 text-fg-subtle transition-opacity hover:text-fg",
-                    isPinned
-                      ? "opacity-80 group-hover/ch:opacity-100"
-                      : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
-                  )}
-                  aria-label={
-                    isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")
-                  }
+              <div className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center">
+                <Tip
+                  label={isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+                  side="right"
                 >
-                  <PushPin
-                    weight={isPinned ? "fill" : "regular"}
-                    className="h-3.5 w-3.5"
-                  />
-                </Button>
-              </Tip>
+                  <Button
+                    data-no-dnd
+                    data-no-press-scale
+                    data-testid={`quick-pin-group-${group.id}`}
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={!canOrganize}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTogglePinChannel?.(cid);
+                    }}
+                    className={cn(
+                      "pointer-events-auto h-6 w-6 text-fg-subtle transition-opacity hover:text-fg",
+                      isPinned
+                        ? "opacity-80 group-hover/ch:opacity-100"
+                        : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
+                    )}
+                    aria-label={
+                      isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")
+                    }
+                  >
+                    <PushPin
+                      weight={isPinned ? "fill" : "regular"}
+                      className="h-3.5 w-3.5"
+                    />
+                  </Button>
+                </Tip>
+              </div>
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent className="w-44">
@@ -892,36 +918,39 @@ export function Sidebar({
                 </div>
               </Button>
 
-              <Tip
-                label={isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-                side="right"
-              >
-                <Button
-                  data-no-dnd
-                  data-testid={`quick-pin-bot-${bot.id}`}
-                  variant="ghost"
-                  size="icon-sm"
-                  disabled={!canOrganize}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onTogglePinChannel?.(cid);
-                  }}
-                  className={cn(
-                    "absolute right-1.5 top-1/2 h-6 w-6 -translate-y-1/2 text-fg-subtle transition-opacity hover:text-fg",
-                    isPinned
-                      ? "opacity-80 group-hover/ch:opacity-100"
-                      : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
-                  )}
-                  aria-label={
-                    isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")
-                  }
+              <div className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center">
+                <Tip
+                  label={isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+                  side="right"
                 >
-                  <PushPin
-                    weight={isPinned ? "fill" : "regular"}
-                    className="h-3.5 w-3.5"
-                  />
-                </Button>
-              </Tip>
+                  <Button
+                    data-no-dnd
+                    data-no-press-scale
+                    data-testid={`quick-pin-bot-${bot.id}`}
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={!canOrganize}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTogglePinChannel?.(cid);
+                    }}
+                    className={cn(
+                      "pointer-events-auto h-6 w-6 text-fg-subtle transition-opacity hover:text-fg",
+                      isPinned
+                        ? "opacity-80 group-hover/ch:opacity-100"
+                        : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
+                    )}
+                    aria-label={
+                      isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")
+                    }
+                  >
+                    <PushPin
+                      weight={isPinned ? "fill" : "regular"}
+                      className="h-3.5 w-3.5"
+                    />
+                  </Button>
+                </Tip>
+              </div>
             </div>
           </ContextMenuTrigger>
           <ContextMenuContent className="w-44">
@@ -1039,9 +1068,207 @@ export function Sidebar({
     );
   };
 
+  const renderSuperagentRow = (
+    pinnedCard = false,
+    categoryId: string | null = null,
+  ) => {
+    const cid = "superagent";
+    const selected = activeView === "chat" && activeChannelId === cid;
+    const isDragging = activeDrag?.kind === "channel" && activeDrag.id === cid;
+    const lineBefore =
+      !pinnedCard &&
+      dropTarget?.kind === "item-reorder" &&
+      dropTarget.targetId === cid &&
+      dropTarget.position === "before";
+    const lineAfter =
+      !pinnedCard &&
+      dropTarget?.kind === "item-reorder" &&
+      dropTarget.targetId === cid &&
+      dropTarget.position === "after";
+
+    return (
+      <div key="superagent" className="flex flex-col gap-0.5">
+        {lineBefore && renderDropLine()}
+        <ContextMenu>
+          <ContextMenuTrigger asChild>
+            <div
+              data-testid={pinnedCard ? "pinned-superagent" : "superagent-row"}
+              data-dnd-item={pinnedCard ? undefined : cid}
+              data-dnd-item-cat={
+                pinnedCard ? undefined : (categoryId ?? "__uncat__")
+              }
+              onPointerDown={(e) =>
+                startPointerDrag(e, {
+                  kind: "channel",
+                  id: cid,
+                  label: t("chat.superagentTitle"),
+                  pinned: isSuperagentPinned,
+                })
+              }
+              className={cn(
+                "group/ch relative flex select-none items-center gap-2 border transition-colors",
+                pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
+                isDragging && "opacity-45",
+                selected
+                  ? "border-transparent bg-sidebar-accent text-fg"
+                  : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
+              )}
+            >
+              <Button
+                variant="ghost"
+                type="button"
+                onClick={() => {
+                  if (suppressClickRef.current) return;
+                  onSelectChannel?.(cid);
+                }}
+                className={cn(
+                  "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-7",
+                  pinnedCard ? "gap-2.5" : "gap-2",
+                )}
+              >
+                <TomoLogo size={pinnedCard ? 26 : 24} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span
+                      className={cn(
+                        "truncate text-xs text-fg",
+                        pinnedCard ? "font-semibold" : "font-medium",
+                      )}
+                    >
+                      {t("chat.superagentTitle")}
+                    </span>
+                    {runningWorkers > 0 && (
+                      <Badge
+                        variant="info"
+                        className="shrink-0 gap-1 py-0 text-[9px] font-mono transition-opacity group-hover/ch:opacity-0"
+                      >
+                        <SpinnerGap className="h-2.5 w-2.5 animate-spin" />
+                        {runningWorkers}
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="truncate text-[10px] text-fg-subtle">
+                    {chatState?.superagent_auto_dispatch
+                      ? t("chat.superagentSubtitleAuto")
+                      : t("chat.superagentSubtitleManual")}
+                  </div>
+                </div>
+              </Button>
+
+              <div className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center">
+                <Tip
+                  label={
+                    isSuperagentPinned
+                      ? t("chat.unpinChannel")
+                      : t("chat.pinChannel")
+                  }
+                  side="right"
+                >
+                  <Button
+                    data-no-dnd
+                    data-no-press-scale
+                    data-testid="quick-pin-superagent"
+                    variant="ghost"
+                    size="icon-sm"
+                    disabled={!canOrganize}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTogglePinChannel?.(cid);
+                    }}
+                    className={cn(
+                      "pointer-events-auto h-6 w-6 text-fg-subtle transition-opacity hover:text-fg",
+                      isSuperagentPinned
+                        ? "opacity-80 group-hover/ch:opacity-100"
+                        : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
+                    )}
+                    aria-label={
+                      isSuperagentPinned
+                        ? t("chat.unpinChannel")
+                        : t("chat.pinChannel")
+                    }
+                  >
+                    <PushPin
+                      weight={isSuperagentPinned ? "fill" : "regular"}
+                      className="h-3.5 w-3.5"
+                    />
+                  </Button>
+                </Tip>
+              </div>
+            </div>
+          </ContextMenuTrigger>
+          <ContextMenuContent className="w-44">
+            <ContextMenuItem
+              disabled={!canOrganize}
+              onSelect={() => onTogglePinChannel?.(cid)}
+            >
+              <PushPin
+                weight={isSuperagentPinned ? "fill" : "regular"}
+                className="h-3.5 w-3.5"
+              />
+              {isSuperagentPinned
+                ? t("chat.unpinChannel")
+                : t("chat.pinChannel")}
+            </ContextMenuItem>
+            {sortedCategories.length > 0 && (
+              <ContextMenuSub>
+                <ContextMenuSubTrigger disabled={!canOrganize}>
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  {t("chat.moveToCategory")}
+                </ContextMenuSubTrigger>
+                <ContextMenuSubContent>
+                  <ContextMenuItem
+                    disabled={!canOrganize}
+                    onSelect={() =>
+                      onMoveChannelToCategory?.(cid, null, isSuperagentPinned)
+                    }
+                  >
+                    {t("chat.noCategory")}
+                    {!superagentCategoryId && (
+                      <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
+                    )}
+                  </ContextMenuItem>
+                  {sortedCategories.map((cat) => (
+                    <ContextMenuItem
+                      key={cat.id}
+                      disabled={!canOrganize}
+                      onSelect={() =>
+                        onMoveChannelToCategory?.(
+                          cid,
+                          cat.id,
+                          isSuperagentPinned,
+                        )
+                      }
+                    >
+                      <span className="truncate">{cat.name}</span>
+                      {superagentCategoryId === cat.id && (
+                        <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
+                      )}
+                    </ContextMenuItem>
+                  ))}
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+            )}
+            <ContextMenuSeparator />
+            <ContextMenuItem
+              onSelect={() => {
+                if (onOpenSuperagentSettings) onOpenSuperagentSettings();
+                else onCreateBot?.();
+              }}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              {t("rightSidebar.editBot")}
+            </ContextMenuItem>
+          </ContextMenuContent>
+        </ContextMenu>
+        {lineAfter && renderDropLine()}
+      </div>
+    );
+  };
+
   const renderCategoryHeader = (cat: ChatCategory, index: number) => {
     const catGroups = unpinnedGroups.filter((g) => g.category_id === cat.id);
     const catBots = unpinnedBots.filter((b) => botCatMap[b.id] === cat.id);
+    const extraSuperagent = showSuperagentInCategory(cat.id) ? 1 : 0;
     const collapsed = Boolean(cat.collapsed);
     const canMoveUp = index > 0;
     const canMoveDown = index < sortedCategories.length - 1;
@@ -1077,7 +1304,7 @@ export function Sidebar({
               />
               <span className="truncate">{cat.name}</span>
               <span className="ml-1 font-mono font-normal">
-                {catGroups.length + catBots.length}
+                {catGroups.length + catBots.length + extraSuperagent}
               </span>
             </Button>
           </div>
@@ -1264,6 +1491,12 @@ export function Sidebar({
   return (
     <aside
       ref={sidebarRef}
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (!target?.closest('input,textarea,[contenteditable="true"]')) {
+          e.preventDefault();
+        }
+      }}
       className="flex h-full w-full min-w-0 flex-col bg-bg-surface"
     >
       {/* Pane 1 Header: Members + Search + Create Menu (+ Collapse in browser mode) */}
@@ -1404,67 +1637,36 @@ export function Sidebar({
           >
             <div className="flex flex-col gap-2.5 pb-3">
               {/* Unified Pinned Zone above all folders/groups */}
-              <div
-                data-testid="pinned-zone"
-                data-dnd-pinned="true"
-                className={cn(
-                  "flex flex-col gap-1 rounded-lg transition-colors",
-                  dropTarget?.kind === "pinned" &&
-                    "bg-sidebar-accent/35 ring-1 ring-primary/50",
-                )}
-              >
-                <div
-                  data-testid="pinned-superagent"
-                  className={cn(
-                    "relative flex items-center gap-2 rounded-lg border px-2.5 py-2 transition-colors",
-                    activeChannelId === "superagent"
-                      ? "border-transparent bg-sidebar-accent text-fg"
-                      : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
-                  )}
-                >
-                  <Button
-                    variant="ghost"
-                    type="button"
-                    onClick={() => onSelectChannel?.("superagent")}
-                    className="h-auto min-w-0 flex-1 items-center justify-start gap-2.5 whitespace-normal p-0 text-left flex"
+              {(showSuperagentPinned ||
+                pinnedGroups.length > 0 ||
+                pinnedBots.length > 0 ||
+                activeDrag?.kind === "channel") && (
+                <>
+                  <div
+                    data-testid="pinned-zone"
+                    data-dnd-pinned="true"
+                    className={cn(
+                      "flex flex-col gap-1 rounded-lg transition-colors",
+                      !showSuperagentPinned &&
+                        pinnedGroups.length === 0 &&
+                        pinnedBots.length === 0 &&
+                        "min-h-[36px] border border-dashed border-border-strong/70",
+                      dropTarget?.kind === "pinned" &&
+                        "bg-sidebar-accent/35 ring-1 ring-primary/50",
+                    )}
                   >
-                    <TomoLogo size={26} />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center justify-between gap-1.5">
-                        <span className="truncate text-xs font-semibold text-fg">
-                          {t("chat.superagentTitle")}
-                        </span>
-                        {runningWorkers > 0 ? (
-                          <Badge
-                            variant="info"
-                            className="gap-1 py-0 text-[9px] font-mono"
-                          >
-                            <SpinnerGap className="h-2.5 w-2.5 animate-spin" />
-                            {runningWorkers}
-                          </Badge>
-                        ) : (
-                          <PushPin
-                            weight="fill"
-                            className="h-3 w-3 shrink-0 text-fg-subtle/70"
-                          />
-                        )}
-                      </div>
-                      <div className="truncate text-[10px] text-fg-subtle">
-                        {chatState?.superagent_auto_dispatch
-                          ? t("chat.superagentSubtitleAuto")
-                          : t("chat.superagentSubtitleManual")}
-                      </div>
-                    </div>
-                  </Button>
-                </div>
-
-                {pinnedGroups.map((g) => renderGroupRow(g, true, g.category_id))}
-                {pinnedBots.map((b) =>
-                  renderBotRow(b, true, botCatMap[b.id] ?? null),
-                )}
-              </div>
-
-              <Separator className="my-0.5 opacity-60" />
+                    {showSuperagentPinned &&
+                      renderSuperagentRow(true, superagentCategoryId)}
+                    {pinnedGroups.map((g) =>
+                      renderGroupRow(g, true, g.category_id),
+                    )}
+                    {pinnedBots.map((b) =>
+                      renderBotRow(b, true, botCatMap[b.id] ?? null),
+                    )}
+                  </div>
+                  <Separator className="my-0.5 opacity-60" />
+                </>
+              )}
 
               {/* Custom Categories (pointer-draggable reorder + drop target, strictly in-place) */}
               {sortedCategories.map((cat, idx) => {
@@ -1504,6 +1706,8 @@ export function Sidebar({
                       {renderCategoryHeader(cat, idx)}
                       {!cat.collapsed && (
                         <>
+                          {showSuperagentInCategory(cat.id) &&
+                            renderSuperagentRow(false, cat.id)}
                           {catGroups.map((g) => renderGroupRow(g, false, cat.id))}
                           {catBots.map((b) => renderBotRow(b, false, cat.id))}
                         </>
@@ -1537,7 +1741,7 @@ export function Sidebar({
               )}
 
               {/* Uncategorized Bot DMs */}
-              {uncatBots.length > 0 && (
+              {(uncatBots.length > 0 || showSuperagentUncat) && (
                 <div
                   data-dnd-uncat="true"
                   className={cn(
@@ -1549,12 +1753,16 @@ export function Sidebar({
                 >
                   {renderSectionHeader(
                     t("chat.botsSection"),
-                    uncatBots.length,
+                    uncatBots.length + (showSuperagentUncat ? 1 : 0),
                     botsCollapsed,
                     () => setBotsCollapsed((prev) => !prev),
                   )}
-                  {!botsCollapsed &&
-                    uncatBots.map((b) => renderBotRow(b, false, null))}
+                  {!botsCollapsed && (
+                    <>
+                      {showSuperagentUncat && renderSuperagentRow(false, null)}
+                      {uncatBots.map((b) => renderBotRow(b, false, null))}
+                    </>
+                  )}
                 </div>
               )}
             </div>

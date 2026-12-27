@@ -1,0 +1,286 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+
+const errors = [];
+
+function checkCrateBoundaries() {
+  const cratesDir = path.join(repoRoot, "crates");
+  if (!fs.existsSync(cratesDir)) {
+    errors.push("[arch-crates] missing crates/ directory");
+    return;
+  }
+  const actualCrates = fs
+    .readdirSync(cratesDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+  const expectedCrates = [
+    "ade-harness",
+    "ade-kernel",
+    "ade-policy",
+    "ade-projector",
+    "ade-proto",
+    "ade-workspace",
+  ];
+  if (actualCrates.join(",") !== expectedCrates.join(",")) {
+    errors.push(
+      `[arch-crates] unexpected crates under crates/: [${actualCrates.join(", ")}] (expected strictly [${expectedCrates.join(", ")}])`,
+    );
+  }
+
+  const checkToml = (crateName, forbiddenRe, msg) => {
+    const tomlPath = path.join(cratesDir, crateName, "Cargo.toml");
+    if (!fs.existsSync(tomlPath)) {
+      errors.push(`[arch-dag] missing ${path.relative(repoRoot, tomlPath)}`);
+      return;
+    }
+    const lines = fs
+      .readFileSync(tomlPath, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => !/^\s*name\s*=/.test(l) && !/^\s*#/.test(l));
+    for (const line of lines) {
+      if (forbiddenRe.test(line)) {
+        errors.push(`[arch-dag] crates/${crateName}/Cargo.toml: ${msg} (${line.trim()})`);
+      }
+    }
+  };
+
+  checkToml(
+    "ade-projector",
+    /\bade-(kernel|policy|workspace|harness)\b/,
+    "ade-projector must depend ONLY on ade-proto",
+  );
+  for (const c of ["ade-policy", "ade-workspace", "ade-harness"]) {
+    checkToml(
+      c,
+      /\bade-(kernel|policy|workspace|harness|projector)\b/,
+      `${c} must depend ONLY on ade-proto among workspace crates`,
+    );
+  }
+}
+
+function extractBalancedBlock(text, openBraceIdx) {
+  let depth = 0;
+  for (let i = openBraceIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return { body: text.slice(openBraceIdx + 1, i), endIdx: i };
+    }
+  }
+  return null;
+}
+
+function parseRustKernelCommands(eventsPath) {
+  const src = fs.readFileSync(eventsPath, "utf8");
+  const enumMatch = src.match(/pub\s+enum\s+KernelCommand\s*\{/);
+  if (!enumMatch || enumMatch.index === undefined) {
+    errors.push("[contract-parse] could not locate pub enum KernelCommand in crates/ade-proto/src/events.rs");
+    return null;
+  }
+  const openIdx = enumMatch.index + enumMatch[0].length - 1;
+  const block = extractBalancedBlock(src, openIdx);
+  if (!block) {
+    errors.push("[contract-parse] unbalanced braces in KernelCommand enum");
+    return null;
+  }
+
+  const variants = new Map();
+  let i = 0;
+  const body = block.body;
+  while (i < body.length) {
+    const sub = body.slice(i);
+    const vm = sub.match(/\b([A-Z][A-Za-z0-9_]*)\s*\{/);
+    if (!vm || vm.index === undefined) break;
+    const vName = vm[1];
+    const vOpen = i + vm.index + vm[0].length - 1;
+    const vBlock = extractBalancedBlock(body, vOpen);
+    if (!vBlock) {
+      errors.push(`[contract-parse] unbalanced braces in KernelCommand::${vName}`);
+      return null;
+    }
+    const fields = new Map();
+    let pendingDefault = false;
+    for (const rawLine of vBlock.body.split(/\r?\n/)) {
+      const line = rawLine.replace(/\/\/.*$/, "").trim();
+      if (!line) continue;
+      if (line.startsWith("#[")) {
+        if (/serde\([^)]*\bdefault\b/.test(line)) pendingDefault = true;
+        continue;
+      }
+      const fm = line.match(/^([a-z_][a-z0-9_]*)\s*:\s*([^,]+),?$/);
+      if (fm) {
+        const [, fName, fType] = fm;
+        const isOptional = pendingDefault || /\bOption\s*</.test(fType);
+        fields.set(fName, { optional: isOptional, type: fType.trim() });
+        pendingDefault = false;
+      }
+    }
+    variants.set(vName, fields);
+    i = vBlock.endIdx + 1;
+  }
+  return variants;
+}
+
+function parseTsArbiterCommands(typesPath) {
+  const src = fs.readFileSync(typesPath, "utf8");
+  const typeMatch = src.match(/export\s+type\s+ArbiterCommandBody\s*=/);
+  if (!typeMatch || typeMatch.index === undefined) {
+    errors.push("[contract-parse] could not locate export type ArbiterCommandBody in web/src/lib/types.ts");
+    return null;
+  }
+  const startIdx = typeMatch.index + typeMatch[0].length;
+  let depth = 0;
+  let endIdx = -1;
+  for (let k = startIdx; k < src.length; k += 1) {
+    const ch = src[k];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === ";" && depth === 0) {
+      endIdx = k;
+      break;
+    }
+  }
+  if (endIdx === -1) {
+    errors.push("[contract-parse] could not find terminating semicolon for ArbiterCommandBody");
+    return null;
+  }
+  const unionText = src.slice(startIdx, endIdx);
+  const variants = new Map();
+  let i = 0;
+  while (i < unionText.length) {
+    const braceIdx = unionText.indexOf("{", i);
+    if (braceIdx === -1) break;
+    const block = extractBalancedBlock(unionText, braceIdx);
+    if (!block) {
+      errors.push("[contract-parse] unbalanced braces in ArbiterCommandBody");
+      return null;
+    }
+    const kindMatch = block.body.match(/\bkind\s*:\s*"([A-Za-z0-9_]+)"/);
+    if (kindMatch) {
+      const vName = kindMatch[1];
+      const fields = new Map();
+      for (const rawLine of block.body.split(/\r?\n/)) {
+        const line = rawLine.replace(/\/\/.*$/, "").trim();
+        if (!line) continue;
+        const fm = line.match(/^([a-z_][a-z0-9_]*)(\?)?\s*:\s*([^;]+);?$/);
+        if (fm) {
+          const [, fName, optMark, fType] = fm;
+          if (fName === "kind") continue;
+          fields.set(fName, { optional: Boolean(optMark), type: fType.trim() });
+        }
+      }
+      variants.set(vName, fields);
+    }
+    i = block.endIdx + 1;
+  }
+  return variants;
+}
+
+function checkProtocolContracts() {
+  const eventsPath = path.join(repoRoot, "crates/ade-proto/src/events.rs");
+  const typesPath = path.join(repoRoot, "web/src/lib/types.ts");
+  if (!fs.existsSync(eventsPath) || !fs.existsSync(typesPath)) {
+    errors.push("[contract-files] missing events.rs or types.ts");
+    return 0;
+  }
+  const rustVariants = parseRustKernelCommands(eventsPath);
+  const tsVariants = parseTsArbiterCommands(typesPath);
+  if (!rustVariants || !tsVariants) return 0;
+
+  if (rustVariants.size === 0 || tsVariants.size === 0) {
+    errors.push(
+      `[contract-parse] parsed empty variant set (rust=${rustVariants.size}, ts=${tsVariants.size})`,
+    );
+    return 0;
+  }
+
+  for (const [vName, tsFields] of tsVariants.entries()) {
+    const rustFields = rustVariants.get(vName);
+    if (!rustFields) {
+      errors.push(`[contract-drift] TS ArbiterCommandBody variant "${vName}" does not exist in Rust KernelCommand`);
+      continue;
+    }
+    for (const [fName, rMeta] of rustFields.entries()) {
+      const tMeta = tsFields.get(fName);
+      if (!rMeta.optional && !tMeta) {
+        errors.push(`[contract-drift] KernelCommand::${vName}.${fName} is required in Rust but missing in TS ArbiterCommandBody`);
+      } else if (!rMeta.optional && tMeta && tMeta.optional) {
+        errors.push(`[contract-drift] KernelCommand::${vName}.${fName} is required in Rust but marked optional (?) in TS ArbiterCommandBody`);
+      }
+    }
+    for (const fName of tsFields.keys()) {
+      if (!rustFields.has(fName)) {
+        errors.push(`[contract-drift] ArbiterCommandBody "${vName}.${fName}" does not exist in Rust KernelCommand::${vName}`);
+      }
+    }
+  }
+  return tsVariants.size;
+}
+
+function checkTauriCsp() {
+  const confPath = path.join(repoRoot, "desktop/src-tauri/tauri.conf.json");
+  if (!fs.existsSync(confPath)) {
+    errors.push("[csp] missing desktop/src-tauri/tauri.conf.json");
+    return;
+  }
+  let conf;
+  try {
+    conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
+  } catch (err) {
+    errors.push(`[csp] invalid JSON in desktop/src-tauri/tauri.conf.json: ${err.message}`);
+    return;
+  }
+  const csp = conf?.app?.security?.csp;
+  if (typeof csp !== "string" || csp.trim().length === 0) {
+    errors.push("[csp] app.security.csp is missing or empty in desktop/src-tauri/tauri.conf.json");
+    return;
+  }
+  if (!csp.includes("default-src 'none'")) {
+    errors.push("[csp] app.security.csp must include \"default-src 'none'\"");
+  }
+  if (!csp.includes("frame-ancestors 'none'")) {
+    errors.push("[csp] app.security.csp must include \"frame-ancestors 'none'\"");
+  }
+  if (csp.includes("'unsafe-eval'")) {
+    errors.push("[csp] app.security.csp must NOT include 'unsafe-eval'");
+  }
+  if (/\bblob:/.test(csp)) {
+    errors.push("[csp] app.security.csp must NOT include blob:");
+  }
+  if (/https:\/\//i.test(csp)) {
+    errors.push("[csp] app.security.csp must NOT include https:// origins");
+  }
+}
+
+function checkEmbeddedAssets() {
+  for (const rel of [
+    "crates/ade-kernel/assets/dist/index.html",
+    "desktop/dist/index.html",
+  ]) {
+    const full = path.join(repoRoot, rel);
+    if (!fs.existsSync(full)) {
+      errors.push(`[assets] missing built frontend asset: ${rel}`);
+    }
+  }
+}
+
+checkCrateBoundaries();
+const checkedVariants = checkProtocolContracts();
+checkTauriCsp();
+checkEmbeddedAssets();
+
+if (errors.length > 0) {
+  console.error(`lint:contracts FAILED (${errors.length} violation(s)):`);
+  for (const e of errors) console.error("  " + e);
+  process.exit(1);
+}
+
+console.log(
+  `lint:contracts PASSED (6 crates acyclic, ${checkedVariants} KernelCommand TS variants synced, CSP strict, dist assets present)`,
+);

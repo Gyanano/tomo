@@ -2,6 +2,7 @@ export interface ActiveBackendInfo {
   base_url: string;
   token: string;
   repo_path: string;
+  is_workbench?: boolean;
 }
 
 export interface ActiveBackendResponse {

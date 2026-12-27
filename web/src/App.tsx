@@ -164,6 +164,7 @@ export function App() {
   // Desktop / Tauri state
   const [desktopReady, setDesktopReady] = useState(!isTauri);
   const [activeRepoPath, setActiveRepoPath] = useState<string | null>(null);
+  const [activeRepoIsWorkbench, setActiveRepoIsWorkbench] = useState(false);
   const [recentRepos, setRecentRepos] = useState<string[]>([]);
   const [openingRepoPath, setOpeningRepoPath] = useState<string | null>(null);
   const [gitInitPath, setGitInitPath] = useState<string | null>(null);
@@ -358,11 +359,13 @@ export function App() {
           });
           setToken(res.active.token);
           setActiveRepoPath(res.active.repo_path);
+          setActiveRepoIsWorkbench(Boolean(res.active.is_workbench));
           setBackendEpoch((e) => e + 1);
         } else {
           activeBackendRef.current = { baseUrl: "", token: null };
           setApiRuntimeConfig({ baseUrl: "", token: null, repoPath: null });
           setActiveRepoPath(null);
+          setActiveRepoIsWorkbench(false);
         }
         setDesktopReady(true);
       })
@@ -434,6 +437,7 @@ export function App() {
         setRecentRepos(opts.recent);
       }
       setActiveRepoPath(repoPath);
+      setActiveRepoIsWorkbench(false);
       setGitInitPath(null);
 
       // Invalidate all in-flight reads and clear repo-scoped UI state cleanly.
@@ -1315,6 +1319,7 @@ export function App() {
           await sendCommand(token, {
             kind: "ReturnWorkspace",
             workspace_id: workspaceId,
+            human_id: "arbiter",
           });
           toast.info(t("toast.workspaceReturned", { id: workspaceId }));
         } else {
@@ -1712,6 +1717,18 @@ export function App() {
             ...(unpin ? { pinned_channel_ids: nextPins } : {}),
           };
         }
+        if (channelId === "superagent") {
+          const nextBotMap = { ...(latest?.bot_category_map ?? {}) };
+          if (categoryId) {
+            nextBotMap.superagent = categoryId;
+          } else {
+            delete nextBotMap.superagent;
+          }
+          return {
+            bot_category_map: nextBotMap,
+            ...(unpin ? { pinned_channel_ids: nextPins } : {}),
+          };
+        }
         if (channelId.startsWith("bot:")) {
           const bid = channelId.slice(4);
           const nextBotMap = { ...(latest?.bot_category_map ?? {}) };
@@ -1798,13 +1815,14 @@ export function App() {
       composing={composing}
       threads={threads}
       isTauri={isTauri}
-      activeRepoPath={activeRepoPath}
+      activeRepoPath={activeRepoIsWorkbench ? null : activeRepoPath}
       recentRepos={recentRepos}
       onSwitchRepo={(p) => void handleSwitchRepo(p)}
       onOpenRepoPicker={() => void handlePickRepositoryFolder()}
       onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
       onCreateBot={() => openSettings("team")}
       onEditBot={() => openSettings("team")}
+      onOpenSuperagentSettings={() => openSettings("team")}
       onOpenBotWorkspace={(botId) => {
         handleSelectChannel(`bot:${botId}`);
         setRightSidebarTab("workspace");

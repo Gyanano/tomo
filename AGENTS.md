@@ -67,3 +67,17 @@
    - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
    - **多 Bot 群聊 2×2 拼图头像**：由 4 个官方 `Avatar` (`AvatarImage` + `AvatarFallback`) 组合实现。
 4. **本地严格安全策略**：保持零 `innerHTML` / `dangerouslySetInnerHTML`、零外部 CDN/图片源（CSP `img-src 'self' data:`，仅允许内置头像与经魔数校验的本地上传头像）。
+
+## 五、全局 Lint 与形式化回归门禁
+
+本仓库在前端、跨语言协议、桌面 CSP 与形式化证明五层启用自动化门禁，统一入口为 `scripts/lint-all.sh` 并通过 `.githooks/` 自动触发：
+
+1. **UI 与严格 CSP 门禁（`pnpm --dir web run lint:shadcn`）**：校验 `web/src/components/ui/*` 官方白名单、零裸写原生交互控件、零 `innerHTML`、零外部 URL、零 `blob:` / `URL.createObjectURL`。
+2. **8 语言全局适配门禁（`pnpm --dir web run lint:i18n`）**：强制 `en`、`zh-CN`、`zh-TW`、`ja`、`ko`、`es`、`fr`、`de` 精确 8 文件并在 `SUPPORTED_LOCALES` 注册；校验零重复键、零空翻译、键集合与 `{var}` 插值占位符 100% 对齐、零破折号（`—`），并扫描 `t("...")` 字面量引用。
+3. **架构与前后端契约门禁（`node scripts/lint-contracts.mjs`）**：校验 `crates/` 严格 6 crate 与依赖隔离、`KernelCommand` ↔ `ArbiterCommandBody` 字段必填性一致、`tauri.conf.json` CSP 安全红线及嵌入前端 `dist` 产物存在。
+4. **TypeScript 类型门禁（`pnpm --dir web run typecheck`）**：`tsc --noEmit` 零错误。
+5. **形式化证明条件变更门禁（`node scripts/lint-formal-guard.mjs`）**：静态禁绝 Lean 4 `sorry`/`admit`/`axiom`，保护 `docs/ade-spec.md` 单一事实源；对 `docs/ade-spec.md` + `specs/*` 与内核不变量文件计算 SHA-256 指纹并写入 `.git/tomo-formal-gate.stamp`。一旦条件或内核核心文件变更，推送或执行门禁时强制重跑 `specs/run-all-gates.sh`：
+   - 提交前快速检查（自动）：`bash scripts/lint-all.sh --fast`（`.githooks/pre-commit`）
+   - 推送前严格检查（自动）：`bash scripts/lint-all.sh --strict`（`.githooks/pre-push`）
+   - 变更自动补跑：`bash scripts/lint-all.sh`（指纹过期时自动跑完整五阶段证明并更新印章）
+   - 全量重跑并盖章：`bash scripts/lint-all.sh --full`（包含 Lean 4、Quint、TLC、Kani、全量测试、Clippy 与 Tauri 桌面测试）

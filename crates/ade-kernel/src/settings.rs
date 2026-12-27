@@ -269,6 +269,10 @@ pub fn default_chat_groups() -> Vec<ChatGroup> {
     }]
 }
 
+pub fn default_pinned_channel_ids() -> Vec<String> {
+    vec!["superagent".to_string()]
+}
+
 pub fn default_bot_category_map() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for id in ["bot-arch", "bot-codex", "bot-ui", "bot-mock"] {
@@ -320,7 +324,7 @@ pub struct UserSettings {
     pub chat_groups: Vec<ChatGroup>,
     #[serde(default = "default_bot_category_map")]
     pub bot_category_map: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default = "default_pinned_channel_ids")]
     pub pinned_channel_ids: Vec<String>,
 }
 
@@ -510,7 +514,7 @@ impl Default for UserSettings {
             chat_categories: default_chat_categories(),
             chat_groups: default_chat_groups(),
             bot_category_map: default_bot_category_map(),
-            pinned_channel_ids: Vec::new(),
+            pinned_channel_ids: default_pinned_channel_ids(),
         }
     }
 }
@@ -602,7 +606,7 @@ impl UserSettings {
             let vt = v.trim();
             if !kt.is_empty()
                 && !vt.is_empty()
-                && valid_bot_ids.contains(kt)
+                && (kt == "superagent" || valid_bot_ids.contains(kt))
                 && valid_cat_ids.contains(vt)
             {
                 cleaned_map.insert(kt.to_string(), vt.to_string());
@@ -1367,7 +1371,7 @@ pub fn validate_settings(
         {
             return Err("bot_category_map contains invalid control characters".to_string());
         }
-        if !seen_bot_ids.contains(bid.trim()) {
+        if bid.trim() != "superagent" && !seen_bot_ids.contains(bid.trim()) {
             return Err(format!(
                 "bot_category_map references unknown bot id '{bid}'"
             ));

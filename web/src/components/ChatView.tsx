@@ -9,8 +9,10 @@ import {
   GitMerge,
   Paperclip,
   PencilSimple,
+  Play,
   SidebarSimple,
   SpinnerGap,
+  Trash,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
@@ -52,6 +54,13 @@ import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -85,10 +94,18 @@ import {
 } from "@/components/ai/message";
 import {
   PromptInput,
+  PromptInputRichEditor,
   PromptInputSubmit,
-  PromptInputTextarea,
   PromptInputToolbar,
   PromptInputTools,
+  encodeAttachmentToken,
+  encodeMentionToken,
+  expandComposerTokens,
+  extractAttachmentTokenIds,
+  stripAttachmentTokens,
+  type ComposerTokenKind,
+  type ComposerTokenMeta,
+  type PromptInputRichEditorHandle,
 } from "@/components/ai/prompt-input";
 import {
   ChainOfThought,
@@ -103,25 +120,41 @@ import {
   ConfirmationActions,
 } from "@/components/ai/confirmation";
 
-interface MentionTriggerState {
-  start: number;
-  end: number;
-  query: string;
+interface PendingComposerAttachment {
+  ref: ChatAttachmentRef;
+  kind: "image" | "video" | "file";
+  displayIndex?: number;
+  previewDataUrl?: string | null;
 }
 
-function detectMentionTrigger(
-  text: string,
-  caret: number,
-): MentionTriggerState | null {
-  const before = text.slice(0, caret);
-  const match = /(^|\s)@([^\s@]*)$/.exec(before);
-  if (!match) return null;
-  const query = match[2] ?? "";
-  return {
-    start: caret - query.length - 1,
-    end: caret,
-    query,
-  };
+interface PreviewModalState {
+  label: string;
+  filename: string;
+  bytes: number;
+  kind: "image" | "video";
+  src: string;
+  pendingAttId?: string;
+}
+
+function readFileAsDataUrl(file: File): Promise<string | null> {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string" && reader.result.startsWith("data:")) {
+        resolve(reader.result);
+      } else {
+        resolve(null);
+      }
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 const MAX_ATTACHMENTS = 8;
@@ -191,28 +224,38 @@ export function ChatView({
   onToggleRightSidebar,
 }: ChatViewProps) {
   const { t } = useI18n();
-  // Per-channel draft & mention chip state (F-20) so switching channels never leaks state.
-
+  // Per-channel draft & inline token state (F-20) so switching channels never leaks state.
   const [mentionOpen, setMentionOpen] = useState(false);
-  const [mentionTrigger, setMentionTrigger] =
-    useState<MentionTriggerState | null>(null);
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
-  const [channelMentions, setChannelMentions] = useState<
-    Record<string, string[]>
-  >({});
   const [channelAttachments, setChannelAttachments] = useState<
-    Record<string, ChatAttachmentRef[]>
+    Record<string, PendingComposerAttachment[]>
   >({});
   const [uploadingCounts, setUploadingCounts] = useState<
     Record<string, number>
   >({});
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const [attachmentVersion, setAttachmentVersion] = useState(0);
+  const [previewModal, setPreviewModal] = useState<PreviewModalState | null>(
+    null,
+  );
+  const editorRef = useRef<PromptInputRichEditorHandle | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const mentionJustAcceptedRef = useRef(false);
+  const channelSeqRef = useRef<Record<string, { img: number; vid: number }>>(
+    {},
+  );
+  const activeChannelRef = useRef(channelId);
+  activeChannelRef.current = channelId;
 
   const draft = drafts[channelId] ?? "";
   const sending = Boolean(sendingChannels[channelId]);
   const pendingAttachments = channelAttachments[channelId] ?? [];
+  const previewableAttachments = useMemo(
+    () =>
+      pendingAttachments.filter(
+        (a) => a.kind === "image" || a.kind === "video",
+      ),
+    [pendingAttachments],
+  );
   const uploadingCount = uploadingCounts[channelId] ?? 0;
   const isUploading = uploadingCount > 0;
 
@@ -271,14 +314,15 @@ export function ChatView({
   const routerMode: SuperAgentRouterMode =
     chatState?.superagent_router_mode ?? "auto";
 
-  const activeMentionIds = channelMentions[channelId] ?? [];
-  const activeMentionBots = useMemo(
-    () =>
-      activeMentionIds
-        .map((id) => botById.get(id))
-        .filter((b): b is BotProfile => Boolean(b)),
-    [activeMentionIds, botById],
-  );
+  const attachmentLabel = (att: PendingComposerAttachment): string => {
+    if (att.kind === "image") {
+      return t("chat.inlineImageLabel", { n: att.displayIndex ?? 1 });
+    }
+    if (att.kind === "video") {
+      return t("chat.inlineVideoLabel", { n: att.displayIndex ?? 1 });
+    }
+    return att.ref.filename;
+  };
 
   const botThreads = useMemo(() => {
     if (!isBotDm || !activeBot) return [];
@@ -296,22 +340,66 @@ export function ChatView({
     return [...matching].sort((a, b) => rank(a) - rank(b));
   }, [isBotDm, activeBot, threads, views, settings]);
 
-  const addMentionChip = (bot: BotProfile) => {
-    setChannelMentions((prev) => {
-      const existing = prev[channelId] ?? [];
-      if (existing.includes(bot.id)) return prev;
-      return { ...prev, [channelId]: [...existing, bot.id] };
+  const resolveComposerToken = (
+    kind: ComposerTokenKind,
+    id: string,
+  ): ComposerTokenMeta => {
+    if (kind === "mention") {
+      const bot = botById.get(id);
+      return {
+        label: `@${bot?.name ?? id}`,
+        tone: "mention",
+        removable: true,
+      };
+    }
+    const att = pendingAttachments.find((a) => a.ref.id === id);
+    if (!att) {
+      return { label: id.slice(0, 8), tone: "file", removable: true };
+    }
+    return {
+      label: attachmentLabel(att),
+      tone: att.kind,
+      clickable:
+        (att.kind === "image" || att.kind === "video") &&
+        Boolean(att.previewDataUrl),
+      removable: true,
+    };
+  };
+
+  const openPendingPreview = (att: PendingComposerAttachment) => {
+    if (
+      (att.kind !== "image" && att.kind !== "video") ||
+      !att.previewDataUrl
+    ) {
+      return;
+    }
+    setPreviewModal({
+      label: attachmentLabel(att),
+      filename: att.ref.filename,
+      bytes: att.ref.bytes,
+      kind: att.kind,
+      src: att.previewDataUrl,
+      pendingAttId: att.ref.id,
     });
   };
 
-  const removeMentionChip = (botId: string) => {
-    setChannelMentions((prev) => {
-      const existing = prev[channelId] ?? [];
-      if (!existing.includes(botId)) return prev;
-      return {
-        ...prev,
-        [channelId]: existing.filter((id) => id !== botId),
-      };
+  const handleClickInlineToken = (kind: ComposerTokenKind, id: string) => {
+    if (kind !== "att") return;
+    const att = pendingAttachments.find((a) => a.ref.id === id);
+    if (att) openPendingPreview(att);
+  };
+
+  const handleDraftChange = (nextVal: string) => {
+    setDraftForChannel(channelId, nextVal);
+    const presentIds = extractAttachmentTokenIds(nextVal);
+    setChannelAttachments((prev) => {
+      const list = prev[channelId];
+      if (!list || list.length === 0) return prev;
+      const filtered = list.filter(
+        (a) => a.kind !== "file" || presentIds.has(a.ref.id),
+      );
+      if (filtered.length === list.length) return prev;
+      return { ...prev, [channelId]: filtered };
     });
   };
 
@@ -345,11 +433,46 @@ export function ChatView({
     await Promise.all(
       validFiles.map(async (file) => {
         try {
-          const ref = await uploadChatAttachment(token, file, repoPath);
+          const isPreviewMedia =
+            file.type.startsWith("image/") || file.type.startsWith("video/");
+          const [ref, previewDataUrl] = await Promise.all([
+            uploadChatAttachment(token, file, repoPath),
+            isPreviewMedia ? readFileAsDataUrl(file) : Promise.resolve(null),
+          ]);
+          const kind: "image" | "video" | "file" = ref.is_image
+            ? "image"
+            : ref.mime_type.startsWith("video/")
+              ? "video"
+              : "file";
+          const seq = channelSeqRef.current[cid] ?? { img: 0, vid: 0 };
+          let displayIndex: number | undefined;
+          if (kind === "image") {
+            seq.img += 1;
+            displayIndex = seq.img;
+          } else if (kind === "video") {
+            seq.vid += 1;
+            displayIndex = seq.vid;
+          }
+          channelSeqRef.current[cid] = seq;
+          const entry: PendingComposerAttachment = {
+            ref,
+            kind,
+            displayIndex,
+            previewDataUrl,
+          };
           setChannelAttachments((prev) => ({
             ...prev,
-            [cid]: [...(prev[cid] ?? []), ref],
+            [cid]: [...(prev[cid] ?? []), entry],
           }));
+          setAttachmentVersion((v) => v + 1);
+          const tok = encodeAttachmentToken(ref.id);
+          if (activeChannelRef.current === cid && editorRef.current) {
+            editorRef.current.insertTokenAtCaret(tok);
+          } else {
+            setDraftForChannel(cid, (prev) =>
+              prev ? `${prev} ${tok} ` : `${tok} `,
+            );
+          }
         } catch (err) {
           toast.error(t("chat.attachmentUploadFailed"), {
             description: err instanceof Error ? err.message : String(err),
@@ -368,43 +491,46 @@ export function ChatView({
     const cid = channelId;
     setChannelAttachments((prev) => ({
       ...prev,
-      [cid]: (prev[cid] ?? []).filter((a) => a.id !== attId),
+      [cid]: (prev[cid] ?? []).filter((a) => a.ref.id !== attId),
     }));
+    setDraftForChannel(cid, (prev) => stripAttachmentTokens(prev, attId));
+    setAttachmentVersion((v) => v + 1);
+    setPreviewModal((prev) => (prev?.pendingAttId === attId ? null : prev));
   };
 
   const handleSubmit = async () => {
     const cid = channelId;
-    const rawText = (drafts[cid] ?? "").trim();
+    const rawDraft = drafts[cid] ?? "";
     const attachments = channelAttachments[cid] ?? [];
-    const chipBots = (channelMentions[cid] ?? [])
-      .map((id) => botById.get(id))
-      .filter((b): b is BotProfile => Boolean(b));
+    const expanded = expandComposerTokens(rawDraft, (kind, id) => {
+      if (kind === "mention") {
+        const bot = botById.get(id);
+        return `@${bot?.name ?? id}`;
+      }
+      const att = attachments.find((a) => a.ref.id === id);
+      return att ? `[${attachmentLabel(att)}]` : "";
+    }).trim();
     if (
-      (!rawText && attachments.length === 0) ||
+      (!expanded && attachments.length === 0) ||
       !hasToken ||
       sendingChannels[cid] ||
       (uploadingCounts[cid] ?? 0) > 0
-    )
+    ) {
       return;
-    const prefixTokens = chipBots
-      .map((b) => `@${b.name}`)
-      .filter((tok) => !rawText.includes(tok));
-    const outgoing =
-      prefixTokens.length > 0
-        ? `${prefixTokens.join(" ")}${rawText ? ` ${rawText}` : ""}`
-        : rawText;
+    }
     setMentionOpen(false);
-    setMentionTrigger(null);
+    setMentionQuery(null);
     if (
       await onSendMessage(
         cid,
-        outgoing,
-        attachments.length > 0 ? attachments : undefined,
+        expanded,
+        attachments.length > 0 ? attachments.map((a) => a.ref) : undefined,
       )
     ) {
       setDraftForChannel(cid, (current) => (current === draft ? "" : current));
-      setChannelMentions((prev) => ({ ...prev, [cid]: [] }));
       setChannelAttachments((prev) => ({ ...prev, [cid]: [] }));
+      channelSeqRef.current[cid] = { img: 0, vid: 0 };
+      setAttachmentVersion((v) => v + 1);
     }
   };
 
@@ -412,8 +538,8 @@ export function ChatView({
     isGroup && groupMembers.length > 0 ? groupMembers : enabledBots;
 
   const filteredMentions = useMemo(() => {
-    if (!mentionTrigger) return [];
-    const q = mentionTrigger.query.trim().toLowerCase();
+    if (mentionQuery === null) return [];
+    const q = mentionQuery.trim().toLowerCase();
     if (!q) return mentionCandidates;
     return mentionCandidates.filter(
       (b) =>
@@ -421,48 +547,20 @@ export function ChatView({
         b.role.toLowerCase().includes(q) ||
         b.id.toLowerCase().includes(q),
     );
-  }, [mentionCandidates, mentionTrigger]);
-
-  const syncMentionTrigger = (text: string, caret: number | null) => {
-    if (caret === null) {
-      setMentionTrigger(null);
-      return;
-    }
-    const next = detectMentionTrigger(text, caret);
-    setMentionTrigger(next);
-    if (next) setMentionIndex(0);
-  };
+  }, [mentionCandidates, mentionQuery]);
 
   const insertMentionFromTrigger = (bot: BotProfile) => {
-    const trig = mentionTrigger;
-    addMentionChip(bot);
-    if (trig) {
-      setDraftForChannel(channelId, (prev) => {
-        const before = prev.slice(0, trig.start);
-        const after = prev.slice(trig.end);
-        const needsTrim = /\s$/.test(before) && /^\s/.test(after);
-        return needsTrim ? `${before}${after.slice(1)}` : `${before}${after}`;
-      });
-      requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus();
-          const pos = Math.min(trig.start, el.value.length);
-          el.setSelectionRange(pos, pos);
-        }
-      });
-    } else {
-      requestAnimationFrame(() => textareaRef.current?.focus());
-    }
-    setMentionTrigger(null);
+    editorRef.current?.replaceMentionTriggerWithToken(
+      encodeMentionToken(bot.id),
+    );
+    setMentionQuery(null);
     setMentionOpen(false);
   };
 
   const insertMention = (bot: BotProfile) => {
-    addMentionChip(bot);
+    editorRef.current?.insertTokenAtCaret(encodeMentionToken(bot.id));
     setMentionOpen(false);
-    setMentionTrigger(null);
-    requestAnimationFrame(() => textareaRef.current?.focus());
+    setMentionQuery(null);
   };
 
   const placeholder = isSuperAgent
@@ -720,6 +818,15 @@ export function ChatView({
                       onOpenWorkItem={onOpenWorkItem}
                       onApprove={onApprove}
                       onVerifyMerge={onVerifyMerge}
+                      onPreviewImage={(src, filename, bytes) =>
+                        setPreviewModal({
+                          label: filename,
+                          filename,
+                          bytes,
+                          kind: "image",
+                          src,
+                        })
+                      }
                     />
                   </motion.div>
                 ))
@@ -738,7 +845,7 @@ export function ChatView({
       {/* Omni-Composer */}
       <div className="shrink-0 px-3 pb-5 pt-2 sm:px-6">
         <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-2">
-          {mentionTrigger !== null && (
+          {mentionQuery !== null && (
             <div
               data-testid="mention-picker"
               className="absolute bottom-full left-0 z-40 mb-2 w-72 overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-lg"
@@ -777,33 +884,69 @@ export function ChatView({
           )}
 
           <PromptInput onSubmit={() => void handleSubmit()}>
-            {(pendingAttachments.length > 0 || isUploading) && (
+            {(previewableAttachments.length > 0 || isUploading) && (
               <div
-                data-testid="chat-pending-attachments"
-                className="mb-1.5 flex flex-wrap items-center gap-1.5"
+                data-testid="chat-attachment-previews"
+                className="mb-2 flex flex-wrap items-center gap-2"
               >
-                {pendingAttachments.map((att) => (
-                  <Badge
-                    key={att.id}
-                    variant="neutral"
-                    className="gap-1.5 rounded-full py-0.5 pl-2 pr-1 text-xs font-normal"
-                  >
-                    <Paperclip className="h-3 w-3 shrink-0" />
-                    <span className="max-w-[160px] truncate">
-                      {att.filename}
-                    </span>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      type="button"
-                      aria-label={`${t("chat.removeAttachment")} ${att.filename}`}
-                      onClick={() => removeAttachment(att.id)}
-                      className="h-4 w-4 rounded-full p-0 text-fg-subtle hover:bg-bg-hover hover:text-fg"
+                {previewableAttachments.map((att) => {
+                  const lbl = attachmentLabel(att);
+                  return (
+                    <div
+                      key={att.ref.id}
+                      data-testid={`attachment-preview-${att.ref.id}`}
+                      className="group/prev relative h-14 w-14 shrink-0 overflow-hidden rounded-lg border border-border bg-bg-elevated"
                     >
-                      <X className="h-2.5 w-2.5" weight="bold" />
-                    </Button>
-                  </Badge>
-                ))}
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        aria-label={`${t("chat.previewAttachment")} ${lbl}`}
+                        title={`${lbl} (${att.ref.filename})`}
+                        onClick={() => openPendingPreview(att)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            openPendingPreview(att);
+                          }
+                        }}
+                        className="flex h-full w-full cursor-pointer items-center justify-center"
+                      >
+                        {att.kind === "image" && att.previewDataUrl ? (
+                          <img
+                            src={att.previewDataUrl}
+                            alt={lbl}
+                            className="h-full w-full object-cover transition-transform duration-150 group-hover/prev:scale-105"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full flex-col items-center justify-center gap-0.5 bg-bg-elevated text-fg-muted">
+                            <Play className="h-5 w-5" weight="fill" />
+                            <span className="max-w-[48px] truncate text-[9px]">
+                              {lbl}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      <span className="pointer-events-none absolute bottom-1 left-1 rounded bg-black/70 px-1 py-px font-mono text-[9px] font-medium leading-none text-white">
+                        #{att.displayIndex ?? 1}
+                      </span>
+                      <Button
+                        data-no-press-scale
+                        variant="ghost"
+                        size="icon-sm"
+                        type="button"
+                        data-testid={`remove-attachment-${att.ref.id}`}
+                        aria-label={`${t("chat.removeAttachment")} ${lbl}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeAttachment(att.ref.id);
+                        }}
+                        className="absolute right-0.5 top-0.5 h-5 w-5 rounded-full bg-black/75 p-0 text-white hover:bg-black hover:text-white"
+                      >
+                        <X className="h-3 w-3" weight="bold" />
+                      </Button>
+                    </div>
+                  );
+                })}
                 {isUploading && (
                   <Badge
                     variant="info"
@@ -815,104 +958,26 @@ export function ChatView({
                 )}
               </div>
             )}
-            {activeMentionBots.length > 0 && (
-              <div
-                data-testid="mention-chips"
-                className="mb-1.5 flex flex-wrap items-center gap-1.5"
-              >
-                {activeMentionBots.map((bot) => (
-                  <Badge
-                    key={bot.id}
-                    variant="neutral"
-                    data-testid={`mention-chip-${bot.id}`}
-                    className="gap-1.5 rounded-full py-0.5 pl-1 pr-1 text-xs font-medium"
-                  >
-                    <BotAvatar avatar={bot.avatar} size={16} label={bot.name} />
-                    <span>@{bot.name}</span>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      type="button"
-                      aria-label={`${t("common.delete")} ${bot.name}`}
-                      onClick={() => removeMentionChip(bot.id)}
-                      className="h-4 w-4 rounded-full p-0 text-fg-subtle hover:bg-bg-hover hover:text-fg"
-                    >
-                      <X className="h-2.5 w-2.5" weight="bold" />
-                    </Button>
-                  </Badge>
-                ))}
-              </div>
-            )}
-            <PromptInputTextarea
-              ref={textareaRef}
+            <PromptInputRichEditor
+              ref={editorRef}
               value={draft}
-              onChange={(e) => {
-                let val = e.target.value;
-                if (mentionJustAcceptedRef.current) {
-                  mentionJustAcceptedRef.current = false;
-                  const pos = e.target.selectionStart ?? val.length;
-                  if (pos > 0 && val[pos - 1] === "\n") {
-                    val = val.slice(0, pos - 1) + val.slice(pos);
-                  }
-                }
-                setDraftForChannel(channelId, val);
-                syncMentionTrigger(val, e.target.selectionStart);
+              onChange={handleDraftChange}
+              tokenVersion={attachmentVersion + enabledBots.length * 10000}
+              resolveToken={resolveComposerToken}
+              onClickToken={handleClickInlineToken}
+              onPasteFiles={(files) => {
+                if (hasToken) void uploadAttachmentFiles(files);
               }}
-              onPaste={(e) => {
-                if (!hasToken) return;
-                const items = Array.from(e.clipboardData?.items ?? []);
-                const imageFiles: File[] = [];
-                for (const item of items) {
-                  if (item.kind === "file" && item.type.startsWith("image/")) {
-                    const f = item.getAsFile();
-                    if (f) imageFiles.push(f);
-                  }
-                }
-                if (imageFiles.length > 0) {
-                  e.preventDefault();
-                  void uploadAttachmentFiles(imageFiles);
-                }
-              }}
-              onClick={(e) => {
-                syncMentionTrigger(
-                  e.currentTarget.value,
-                  e.currentTarget.selectionStart,
-                );
-              }}
-              onKeyUp={(e) => {
-                if (
-                  e.key === "ArrowDown" ||
-                  e.key === "ArrowUp" ||
-                  e.key === "Enter" ||
-                  e.key === "Tab" ||
-                  e.key === "Escape"
-                ) {
-                  return;
-                }
-                syncMentionTrigger(
-                  e.currentTarget.value,
-                  e.currentTarget.selectionStart,
-                );
+              onMentionTriggerChange={(trig) => {
+                setMentionQuery(trig ? trig.query : null);
+                if (trig) setMentionIndex(0);
               }}
               onKeyDown={(e) => {
-                if (
-                  e.key === "Backspace" &&
-                  !e.nativeEvent.isComposing &&
-                  e.currentTarget.selectionStart === 0 &&
-                  e.currentTarget.selectionEnd === 0 &&
-                  activeMentionBots.length > 0 &&
-                  mentionTrigger === null
-                ) {
-                  e.preventDefault();
-                  const last = activeMentionBots[activeMentionBots.length - 1];
-                  if (last) removeMentionChip(last.id);
-                  return;
-                }
-                if (mentionTrigger !== null && !e.nativeEvent.isComposing) {
+                if (mentionQuery !== null && !e.nativeEvent.isComposing) {
                   if (e.key === "Escape") {
                     e.preventDefault();
                     e.stopPropagation();
-                    setMentionTrigger(null);
+                    setMentionQuery(null);
                     return;
                   }
                   if (e.key === "Enter" || e.key === "Tab") {
@@ -924,14 +989,10 @@ export function ChatView({
                           Math.min(mentionIndex, filteredMentions.length - 1)
                         ];
                       if (picked) {
-                        mentionJustAcceptedRef.current = true;
                         insertMentionFromTrigger(picked);
-                        requestAnimationFrame(() => {
-                          mentionJustAcceptedRef.current = false;
-                        });
                       }
                     } else if (e.key === "Enter") {
-                      setMentionTrigger(null);
+                      setMentionQuery(null);
                     }
                     return;
                   }
@@ -956,7 +1017,7 @@ export function ChatView({
                 }
               }}
               onBlur={() => {
-                setMentionTrigger(null);
+                setMentionQuery(null);
               }}
               onSubmitShortcut={() => void handleSubmit()}
               disabled={!hasToken || sending}
@@ -1112,6 +1173,64 @@ export function ChatView({
           </PromptInput>
         </div>
       </div>
+
+      <Dialog
+        open={previewModal !== null}
+        onOpenChange={(open) => {
+          if (!open) setPreviewModal(null);
+        }}
+      >
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-sm">
+              <span>{previewModal?.label ?? t("chat.attachmentPreviewTitle")}</span>
+              {previewModal && (
+                <span className="truncate font-mono text-[11px] font-normal text-fg-subtle">
+                  {previewModal.filename} ({formatByteSize(previewModal.bytes)})
+                </span>
+              )}
+            </DialogTitle>
+          </DialogHeader>
+          {previewModal && (
+            <div className="flex max-h-[65vh] items-center justify-center overflow-hidden rounded-lg border border-border bg-bg-base p-2">
+              {previewModal.kind === "image" ? (
+                <img
+                  src={previewModal.src}
+                  alt={previewModal.filename}
+                  className="max-h-[60vh] max-w-full rounded object-contain"
+                />
+              ) : (
+                <video
+                  src={previewModal.src}
+                  controls
+                  className="max-h-[60vh] max-w-full rounded"
+                />
+              )}
+            </div>
+          )}
+          <DialogFooter>
+            {previewModal?.pendingAttId && (
+              <Button
+                variant="danger"
+                size="sm"
+                type="button"
+                onClick={() => removeAttachment(previewModal.pendingAttId!)}
+              >
+                <Trash className="h-3.5 w-3.5" />
+                {t("chat.removeAttachment")}
+              </Button>
+            )}
+            <Button
+              variant="secondary"
+              size="sm"
+              type="button"
+              onClick={() => setPreviewModal(null)}
+            >
+              {t("common.close")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
         </>
       )}
     </div>
@@ -1132,6 +1251,7 @@ function ChatMessageRow({
   onOpenWorkItem,
   onApprove,
   onVerifyMerge,
+  onPreviewImage,
 }: {
   message: ChatMessage;
   views: ViewsSnapshot | null;
@@ -1146,6 +1266,7 @@ function ChatMessageRow({
   onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
   onApprove: (item: InboxItem) => void;
   onVerifyMerge: (attemptId: number) => void;
+  onPreviewImage?: (src: string, filename: string, bytes: number) => void;
 }) {
   const { t } = useI18n();
   const isUser = message.role === "user";
@@ -1222,6 +1343,7 @@ function ChatMessageRow({
                     attachment={att}
                     token={token}
                     repoPath={repoPath}
+                    onPreview={onPreviewImage}
                   />
                 );
               }
@@ -1284,10 +1406,12 @@ function AuthenticatedAttachmentImage({
   attachment,
   token,
   repoPath,
+  onPreview,
 }: {
   attachment: ChatAttachmentRef;
   token: string | null;
   repoPath: string | null;
+  onPreview?: (src: string, filename: string, bytes: number) => void;
 }) {
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
@@ -1360,7 +1484,11 @@ function AuthenticatedAttachmentImage({
     <img
       src={dataUrl}
       alt={attachment.filename}
-      className="max-h-56 max-w-full rounded-xl border border-border object-contain"
+      onClick={() => onPreview?.(dataUrl, attachment.filename, attachment.bytes)}
+      className={cn(
+        "max-h-56 max-w-full rounded-xl border border-border object-contain",
+        onPreview && "cursor-zoom-in transition-opacity hover:opacity-90",
+      )}
     />
   );
 }

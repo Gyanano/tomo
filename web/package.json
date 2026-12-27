@@ -6,7 +6,10 @@
   "scripts": {
     "dev": "vite",
     "lint:shadcn": "node scripts/lint-shadcn.mjs",
-    "lint": "pnpm run lint:shadcn && tsc --noEmit",
+    "lint:i18n": "node scripts/lint-i18n.mjs",
+    "lint:contracts": "node ../scripts/lint-contracts.mjs",
+    "lint:formal": "node ../scripts/lint-formal-guard.mjs --check",
+    "lint": "pnpm run lint:shadcn && pnpm run lint:i18n && pnpm run lint:contracts && tsc --noEmit",
     "typecheck": "tsc --noEmit",
     "build": "vite build",
     "build:desktop": "VITE_TARGET=desktop vite build"
