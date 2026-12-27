@@ -47,6 +47,8 @@ pub struct TurnStartSpec {
     pub keep_user_mcp: Option<bool>,
     pub auto_system_proxy: Option<bool>,
     pub proxy_env_overrides: BTreeMap<String, String>,
+    /// Optional path to a generated `{"mcpServers": ...}` JSON config file (CLI harnesses).
+    pub mcp_config_path: Option<PathBuf>,
     /// Extra non-secret allowlisted environment variables (e.g. `TOMO_BOT_HOME`).
     pub extra_env: BTreeMap<String, String>,
 }
@@ -848,7 +850,10 @@ fn build_claude_args_inner(
         args.push("--settings".to_string());
         args.push(r#"{"sandbox":{"enabled":false}}"#.to_string());
     }
-    if !keep_user_mcp {
+    if let Some(ref mcp_path) = spec.mcp_config_path {
+        args.push("--mcp-config".to_string());
+        args.push(mcp_path.to_string_lossy().to_string());
+    } else if !keep_user_mcp {
         args.push("--strict-mcp-config".to_string());
     }
     if let Some(ref s) = spec.resume {
@@ -1573,6 +1578,7 @@ impl HarnessDriver for ClaudeCodeDriver {
             keep_user_mcp: None,
             auto_system_proxy: None,
             proxy_env_overrides: BTreeMap::new(),
+            mcp_config_path: None,
             extra_env: BTreeMap::new(),
         };
         self.start_live_turn(&spec)
@@ -1661,6 +1667,7 @@ impl HarnessDriver for CodexDriver {
             keep_user_mcp: None,
             auto_system_proxy: None,
             proxy_env_overrides: BTreeMap::new(),
+            mcp_config_path: None,
             extra_env: BTreeMap::new(),
         };
         self.start_live_turn(&spec)
@@ -1939,6 +1946,7 @@ macro_rules! define_generic_cli_driver {
                     keep_user_mcp: None,
                     auto_system_proxy: None,
                     proxy_env_overrides: BTreeMap::new(),
+            mcp_config_path: None,
             extra_env: BTreeMap::new(),
                 };
                 self.start_live_turn(&spec)
@@ -2108,6 +2116,7 @@ mod tests {
             keep_user_mcp: None,
             auto_system_proxy: None,
             proxy_env_overrides: BTreeMap::new(),
+            mcp_config_path: None,
             extra_env: BTreeMap::new(),
         }
     }
@@ -2412,6 +2421,7 @@ mod tests {
             keep_user_mcp: None,
             auto_system_proxy: None,
             proxy_env_overrides: BTreeMap::new(),
+            mcp_config_path: None,
             extra_env: BTreeMap::new(),
         };
 

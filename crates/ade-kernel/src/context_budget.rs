@@ -1,0 +1,322 @@
+use serde::{Deserialize, Serialize};
+
+use crate::chat::{now_ms_chat, ChatMessage};
+
+pub const DEFAULT_KEEP_RECENT_MESSAGES: usize = 10;
+pub const AUTO_COMPACT_MIN_UNCOMPACTED: usize = 40;
+pub const MAX_COMPACTED_SUMMARY_CHARS: usize = 4000;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelCompactionSummary {
+    pub summary: String,
+    pub compacted_up_to_message_id: u64,
+    pub compacted_message_count: usize,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelTokenUsage {
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextBudgetSnapshot {
+    pub channel_id: String,
+    pub estimated_tokens: u64,
+    pub context_window: u64,
+    pub usage_ratio: f64,
+    pub message_count: usize,
+    pub compacted_count: usize,
+    pub has_summary: bool,
+    pub summary_updated_at_ms: Option<u64>,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub auto_compact_threshold: u8,
+}
+
+/// Fast CJK-aware token estimator:
+/// - ASCII chars count as ~1/4 token
+/// - Non-ASCII (CJK, emoji, etc.) count as ~2/3 token
+pub fn estimate_tokens(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii_count = 0u64;
+    let mut non_ascii_count = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_count += 1;
+        } else {
+            non_ascii_count += 1;
+        }
+    }
+    let ascii_tok = ascii_count.div_ceil(4);
+    let non_ascii_tok = (non_ascii_count * 2).div_ceil(3);
+    (ascii_tok + non_ascii_tok).max(1)
+}
+
+/// Returns a realistic context window size (in tokens) for the given driver/model pair.
+pub fn model_context_window(driver: &str, model: &str) -> u64 {
+    let d = driver.trim().to_ascii_lowercase();
+    let m = model.trim().to_ascii_lowercase();
+    if d.contains("gemini") || m.contains("gemini") {
+        return 1_000_000;
+    }
+    if d.contains("deepseek") || m.contains("deepseek") {
+        return 128_000;
+    }
+    if d.contains("claude")
+        || d.contains("anthropic")
+        || m.contains("claude")
+        || d.contains("codex")
+        || d.contains("openai")
+        || m.contains("gpt-5")
+        || m.contains("o3")
+        || m.contains("o4")
+    {
+        return 200_000;
+    }
+    128_000
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Builds a deterministic rolling extractive summary of older messages so compaction is fast,
+/// predictable, and works offline without blocking chat sends.
+pub fn build_deterministic_summary(
+    existing_summary: Option<&str>,
+    messages: &[ChatMessage],
+) -> String {
+    let mut sections = Vec::new();
+    if let Some(prev) = existing_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(prev.to_string());
+    }
+    for msg in messages {
+        let single_line = msg
+            .content
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if single_line.is_empty() {
+            continue;
+        }
+        let clipped = truncate_chars(&single_line, 180);
+        let author = if msg.author_name.trim().is_empty() {
+            "msg"
+        } else {
+            msg.author_name.trim()
+        };
+        sections.push(format!("- [{author}] {clipped}"));
+    }
+    let joined = sections.join("\n");
+    if joined.chars().count() <= MAX_COMPACTED_SUMMARY_CHARS {
+        return joined;
+    }
+    // Keep the most recent summary tail within the cap so fresh facts survive.
+    let chars: Vec<char> = joined.chars().collect();
+    let start = chars.len().saturating_sub(MAX_COMPACTED_SUMMARY_CHARS - 20);
+    let tail: String = chars[start..].iter().collect();
+    let trimmed = tail.split_once('\n').map(|(_, rest)| rest).unwrap_or(&tail);
+    format!("...[earlier compacted]\n{trimmed}")
+}
+
+/// Computes the live context budget snapshot for a single chat channel.
+pub fn compute_channel_budget(
+    channel_id: &str,
+    messages: &[ChatMessage],
+    summary: Option<&ChannelCompactionSummary>,
+    usage: Option<&ChannelTokenUsage>,
+    driver: &str,
+    model: &str,
+    auto_compact_threshold: u8,
+) -> ContextBudgetSnapshot {
+    let cutoff = summary.map(|s| s.compacted_up_to_message_id).unwrap_or(0);
+    let mut estimated_tokens = summary
+        .map(|s| estimate_tokens(&s.summary))
+        .unwrap_or(0);
+    for msg in messages {
+        if msg.id > cutoff {
+            estimated_tokens = estimated_tokens.saturating_add(estimate_tokens(&msg.content) + 8);
+        }
+    }
+    let context_window = model_context_window(driver, model).max(1);
+    let usage_ratio = (estimated_tokens as f64 / context_window as f64).min(1.0);
+    let threshold = auto_compact_threshold.clamp(50, 95);
+
+    ContextBudgetSnapshot {
+        channel_id: channel_id.to_string(),
+        estimated_tokens,
+        context_window,
+        usage_ratio,
+        message_count: messages.len(),
+        compacted_count: summary.map(|s| s.compacted_message_count).unwrap_or(0),
+        has_summary: summary.is_some(),
+        summary_updated_at_ms: summary.map(|s| s.updated_at_ms),
+        total_input_tokens: usage.map(|u| u.total_input_tokens).unwrap_or(0),
+        total_output_tokens: usage.map(|u| u.total_output_tokens).unwrap_or(0),
+        auto_compact_threshold: threshold,
+    }
+}
+
+/// Compacts older uncompacted messages while keeping the latest `keep_recent` messages verbatim.
+/// Returns `Some(new_summary)` if compaction ran, or `None` if nothing needed compacting.
+pub fn compact_channel_messages(
+    messages: &[ChatMessage],
+    existing: Option<&ChannelCompactionSummary>,
+    keep_recent: usize,
+    driver: &str,
+    model: &str,
+    threshold_pct: u8,
+    force: bool,
+) -> Option<ChannelCompactionSummary> {
+    if messages.len() <= keep_recent {
+        return None;
+    }
+    let cutoff = existing.map(|s| s.compacted_up_to_message_id).unwrap_or(0);
+    let eligible_end = messages.len() - keep_recent;
+    let uncompacted_slice: Vec<ChatMessage> = messages[..eligible_end]
+        .iter()
+        .filter(|m| m.id > cutoff)
+        .cloned()
+        .collect();
+    if uncompacted_slice.is_empty() {
+        return None;
+    }
+
+    if !force {
+        let mut active_tokens = existing.map(|s| estimate_tokens(&s.summary)).unwrap_or(0);
+        for m in messages.iter().filter(|m| m.id > cutoff) {
+            active_tokens = active_tokens.saturating_add(estimate_tokens(&m.content) + 8);
+        }
+        let window = model_context_window(driver, model).max(1);
+        let pct = (active_tokens as f64 / window as f64) * 100.0;
+        let total_uncompacted = messages.iter().filter(|m| m.id > cutoff).count();
+        if pct < f64::from(threshold_pct.clamp(50, 95))
+            && total_uncompacted < AUTO_COMPACT_MIN_UNCOMPACTED
+        {
+            return None;
+        }
+    }
+
+    let last_id = uncompacted_slice
+        .last()
+        .map(|m| m.id)
+        .unwrap_or(cutoff);
+    let prev_count = existing.map(|s| s.compacted_message_count).unwrap_or(0);
+    let summary_text = build_deterministic_summary(
+        existing.map(|s| s.summary.as_str()),
+        &uncompacted_slice,
+    );
+
+    Some(ChannelCompactionSummary {
+        summary: summary_text,
+        compacted_up_to_message_id: last_id,
+        compacted_message_count: prev_count + uncompacted_slice.len(),
+        updated_at_ms: now_ms_chat(),
+    })
+}
+
+/// Parses `(in=X, out=Y...)` usage annotations emitted by drivers in `TurnTerminated.summary`.
+pub fn parse_usage_tokens_from_summary(summary: &str) -> Option<(u64, u64)> {
+    let start = summary.rfind('(')?;
+    let end = summary[start..].find(')')? + start;
+    let inner = &summary[start + 1..end];
+    let mut input = None;
+    let mut output = None;
+    for part in inner.split(',') {
+        let p = part.trim();
+        if let Some(val) = p.strip_prefix("in=") {
+            input = val.trim().parse::<u64>().ok();
+        } else if let Some(val) = p.strip_prefix("out=") {
+            output = val.trim().parse::<u64>().ok();
+        }
+    }
+    match (input, output) {
+        (Some(i), Some(o)) => Some((i, o)),
+        (Some(i), None) => Some((i, 0)),
+        (None, Some(o)) => Some((0, o)),
+        (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::ChatRole;
+
+    fn mk_msg(id: u64, author: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            id,
+            channel_id: "bot:arch".into(),
+            role: ChatRole::User,
+            bot_id: None,
+            author_name: author.into(),
+            content: content.into(),
+            created_at_ms: id * 1000,
+            dispatch: None,
+            linked_work_item_ids: vec![],
+            linked_attempt_ids: vec![],
+            pending_confirmation: false,
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn estimate_tokens_handles_ascii_and_cjk() {
+        assert_eq!(estimate_tokens(""), 0);
+        assert_eq!(estimate_tokens("hello world!"), 3);
+        let cjk = estimate_tokens("你好世界测试上下文压缩");
+        assert!((6..=12).contains(&cjk));
+    }
+
+    #[test]
+    fn compact_preserves_recent_tail_and_updates_rolling_summary() {
+        let msgs: Vec<ChatMessage> = (1..=45)
+            .map(|i| mk_msg(i, "user", &format!("Decision point number {i}")))
+            .collect();
+        let compacted = compact_channel_messages(&msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false)
+            .expect("should compact when uncompacted >= 40");
+        assert_eq!(compacted.compacted_up_to_message_id, 35);
+        assert_eq!(compacted.compacted_message_count, 35);
+        assert!(compacted.summary.contains("Decision point number 1"));
+        assert!(compacted.summary.contains("Decision point number 35"));
+        assert!(!compacted.summary.contains("Decision point number 45"));
+
+        let snap = compute_channel_budget(
+            "bot:arch",
+            &msgs,
+            Some(&compacted),
+            None,
+            "claude",
+            "claude-sonnet-4-6",
+            75,
+        );
+        assert!(snap.has_summary);
+        assert_eq!(snap.compacted_count, 35);
+        assert_eq!(snap.message_count, 45);
+    }
+
+    #[test]
+    fn parse_usage_tokens_from_summary_extracts_in_and_out() {
+        assert_eq!(
+            parse_usage_tokens_from_summary("done (in=120, out=45, tools=2)"),
+            Some((120, 45))
+        );
+        assert_eq!(
+            parse_usage_tokens_from_summary("turn completed (in=99)"),
+            Some((99, 0))
+        );
+        assert_eq!(parse_usage_tokens_from_summary("no usage"), None);
+    }
+}

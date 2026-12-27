@@ -72,6 +72,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tip } from "@/components/ui/tooltip";
 import {
@@ -198,6 +199,7 @@ interface ChatViewProps {
   onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
   onApprove: (item: InboxItem) => void;
   onVerifyMerge: (attemptId: number) => void;
+  onCompactChannel?: (channelId: string) => Promise<void>;
   threads?: ThreadSummary[];
   activeSessionWorkItemId?: number | null;
   onSelectSession?: (workItemId: number | null) => void;
@@ -232,6 +234,7 @@ export function ChatView({
   onOpenWorkItem,
   onApprove,
   onVerifyMerge,
+  onCompactChannel,
   threads = [],
   activeSessionWorkItemId = null,
   onSelectSession,
@@ -1231,6 +1234,80 @@ export function ChatView({
               </PromptInputTools>
 
               <PromptInputTools className="ml-auto justify-end">
+                {(() => {
+                  const budget = chatState?.channel_budgets?.[channelId];
+                  if (!budget) return null;
+                  const pct = Math.min(100, Math.round(budget.usage_ratio * 100));
+                  const fmtTok = (n: number) =>
+                    n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+                  const toneClass =
+                    pct >= 85
+                      ? "border-status-danger/50 text-status-danger"
+                      : pct >= budget.auto_compact_threshold
+                        ? "border-status-warn/50 text-status-warn"
+                        : "border-border-strong text-muted-foreground";
+                  return (
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className={cn(
+                            "h-7 rounded-full px-2.5 text-[11px] tabular-nums",
+                            toneClass,
+                          )}
+                          aria-label={t("chat.contextBudgetTitle")}
+                        >
+                          {fmtTok(budget.estimated_tokens)} /{" "}
+                          {fmtTok(budget.context_window)} · {pct}%
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent align="end" className="w-64 p-3">
+                        <div className="flex flex-col gap-2.5">
+                          <div className="flex items-center justify-between text-xs font-medium">
+                            <span>{t("chat.contextBudgetTitle")}</span>
+                            <span className="tabular-nums text-fg-muted">
+                              {pct}%
+                            </span>
+                          </div>
+                          <Progress value={pct} className="h-1.5" />
+                          <div className="grid grid-cols-2 gap-1.5 text-[11px] text-fg-muted tabular-nums">
+                            <span>
+                              {t("chat.contextMessages", {
+                                count: budget.message_count,
+                              })}
+                            </span>
+                            <span>
+                              {t("chat.contextCompacted", {
+                                count: budget.compacted_count,
+                              })}
+                            </span>
+                            <span>
+                              {t("chat.contextInTok", {
+                                count: fmtTok(budget.total_input_tokens),
+                              })}
+                            </span>
+                            <span>
+                              {t("chat.contextOutTok", {
+                                count: fmtTok(budget.total_output_tokens),
+                              })}
+                            </span>
+                          </div>
+                          {onCompactChannel && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={!hasToken || budget.message_count <= 10}
+                              onClick={() => void onCompactChannel(channelId)}
+                            >
+                              {t("chat.compactContextBtn")}
+                            </Button>
+                          )}
+                        </div>
+                      </PopoverContent>
+                    </Popover>
+                  );
+                })()}
                 {!isBotDm && (
                   <>
                     <Select

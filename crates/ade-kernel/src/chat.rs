@@ -134,7 +134,7 @@ pub struct ChatMessage {
     pub attachments: Vec<ChatAttachmentRef>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatStateResponse {
     pub superagent_router_mode: SuperAgentRouterMode,
     pub superagent_auto_dispatch: bool,
@@ -143,6 +143,8 @@ pub struct ChatStateResponse {
     pub bot_category_map: BTreeMap<String, String>,
     pub pinned_channel_ids: Vec<String>,
     pub messages: BTreeMap<String, Vec<ChatMessage>>,
+    #[serde(default)]
+    pub channel_budgets: BTreeMap<String, crate::context_budget::ContextBudgetSnapshot>,
 }
 
 /// Validates channel IDs strictly: `"superagent"`, `"group:<id>"`, or `"bot:<id>"`.
@@ -187,6 +189,10 @@ struct ChatStoreData {
     /// Bounded set of already-notified monotonic kernel `event_id`s (F-09 / F-11).
     #[serde(default)]
     notified_event_ids: BTreeSet<u64>,
+    #[serde(default)]
+    channel_summaries: BTreeMap<String, crate::context_budget::ChannelCompactionSummary>,
+    #[serde(default)]
+    channel_token_usage: BTreeMap<String, crate::context_budget::ChannelTokenUsage>,
 }
 
 /// Per-repo persistent IM chat store backed by `<state_dir>/chat.json` using hardened
@@ -223,6 +229,43 @@ impl ChatStore {
 
     pub fn messages(&self) -> &BTreeMap<String, Vec<ChatMessage>> {
         &self.data.messages
+    }
+
+    pub fn channel_summary(
+        &self,
+        channel_id: &str,
+    ) -> Option<&crate::context_budget::ChannelCompactionSummary> {
+        self.data.channel_summaries.get(channel_id)
+    }
+
+    pub fn set_channel_summary(
+        &mut self,
+        channel_id: String,
+        summary: crate::context_budget::ChannelCompactionSummary,
+    ) {
+        self.data.channel_summaries.insert(channel_id, summary);
+    }
+
+    pub fn channel_token_usage(
+        &self,
+        channel_id: &str,
+    ) -> Option<&crate::context_budget::ChannelTokenUsage> {
+        self.data.channel_token_usage.get(channel_id)
+    }
+
+    pub fn add_channel_token_usage(
+        &mut self,
+        channel_id: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) {
+        let entry = self
+            .data
+            .channel_token_usage
+            .entry(channel_id.to_string())
+            .or_default();
+        entry.total_input_tokens = entry.total_input_tokens.saturating_add(input_tokens);
+        entry.total_output_tokens = entry.total_output_tokens.saturating_add(output_tokens);
     }
 
     pub fn work_item_channel(&self, work_item_id: u64) -> Option<&str> {
@@ -2045,6 +2088,7 @@ async fn try_llm_plan_dispatch(
         keep_user_mcp: Some(false),
         auto_system_proxy: Some(req.planner_config.auto_system_proxy),
         proxy_env_overrides: req.planner_config.proxy_env_overrides.clone(),
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
 

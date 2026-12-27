@@ -1,0 +1,816 @@
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use ade_proto::SandboxTier;
+use serde_json::{json, Value};
+use tokio::process::Command;
+
+use crate::driver::DriverRole;
+use crate::mcp_hub::{call_mcp_tool, probe_mcp_server, McpServerSpec};
+use crate::sandbox::{select_sandbox_strict, CommandSpec};
+
+pub const MAX_READ_FILE_BYTES: usize = 32 * 1024;
+pub const MAX_WRITE_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_LIST_FILES_ENTRIES: usize = 200;
+pub const MAX_SEARCH_HITS: usize = 50;
+pub const MAX_SHELL_OUTPUT_BYTES: usize = 16 * 1024;
+pub const SHELL_TIMEOUT_SECS: u64 = 30;
+pub const MCP_PROBE_TIMEOUT_SECS: u64 = 5;
+pub const MCP_CALL_TIMEOUT_SECS: u64 = 20;
+
+const SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    ".next",
+    ".turbo",
+    ".cache",
+];
+
+#[derive(Clone, Debug)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub mcp_route: Option<(McpServerSpec, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolCallRequest {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolExecutionContext {
+    pub work_dir: PathBuf,
+    pub role: DriverRole,
+    pub sandbox_tier: SandboxTier,
+    pub kernel_port: Option<u16>,
+    pub denied_read_paths: Vec<PathBuf>,
+    pub auto_system_proxy: bool,
+    pub proxy_env_overrides: BTreeMap<String, String>,
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push_str("\n...[truncated]");
+    out
+}
+
+/// Resolves a relative path strictly inside canonical `work_dir`.
+/// Rejects `..`, absolute escapes, symlinks escaping `work_dir`, `.git/hooks`, and `denied_read_paths`.
+pub fn resolve_confined_path(
+    work_dir: &Path,
+    rel: &str,
+    denied_read_paths: &[PathBuf],
+    allow_missing_leaf: bool,
+) -> Result<PathBuf, String> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return work_dir
+            .canonicalize()
+            .map_err(|e| format!("failed to canonicalize work_dir: {e}"));
+    }
+    if trimmed.contains('\0') {
+        return Err("path contains null byte".into());
+    }
+    let rel_path = Path::new(trimmed);
+    if rel_path.is_absolute() {
+        return Err("absolute paths are not allowed; use a path relative to work_dir".into());
+    }
+    let mut clean = PathBuf::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path escape rejected: '{trimmed}'"));
+            }
+        }
+    }
+    let base = work_dir
+        .canonicalize()
+        .map_err(|e| format!("failed to canonicalize work_dir: {e}"))?;
+    let joined = base.join(&clean);
+
+    // Block .git/hooks and .git internals on write paths (and deny hooks even on read).
+    let first_comp = clean
+        .components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .unwrap_or("");
+    if first_comp == ".git" {
+        if allow_missing_leaf {
+            return Err("modifying files inside .git is forbidden".into());
+        }
+        let second_comp = clean
+            .components()
+            .nth(1)
+            .and_then(|c| c.as_os_str().to_str())
+            .unwrap_or("");
+        if second_comp == "hooks" || second_comp == "config" {
+            return Err("accessing .git/hooks or .git/config is forbidden".into());
+        }
+    }
+
+    let resolved = if joined.exists() {
+        joined
+            .canonicalize()
+            .map_err(|e| format!("failed to resolve '{trimmed}': {e}"))?
+    } else if allow_missing_leaf {
+        // Walk up to the deepest existing ancestor and verify it stays inside `base`.
+        let mut cursor = joined.as_path();
+        let mut tail = Vec::new();
+        loop {
+            if cursor.exists() {
+                let canon_ancestor = cursor
+                    .canonicalize()
+                    .map_err(|e| format!("failed to resolve ancestor of '{trimmed}': {e}"))?;
+                if !canon_ancestor.starts_with(&base) {
+                    return Err(format!("path escapes work_dir: '{trimmed}'"));
+                }
+                let mut rebuilt = canon_ancestor;
+                for seg in tail.into_iter().rev() {
+                    rebuilt.push(seg);
+                }
+                break rebuilt;
+            }
+            let Some(name) = cursor.file_name() else {
+                return Err(format!("path escapes work_dir: '{trimmed}'"));
+            };
+            tail.push(name.to_os_string());
+            let Some(parent) = cursor.parent() else {
+                return Err(format!("path escapes work_dir: '{trimmed}'"));
+            };
+            cursor = parent;
+        }
+    } else {
+        return Err(format!("file not found: '{trimmed}'"));
+    };
+
+    if !resolved.starts_with(&base) {
+        return Err(format!("symlink or path escapes work_dir: '{trimmed}'"));
+    }
+    for denied in denied_read_paths {
+        let canon_denied = denied.canonicalize().unwrap_or_else(|_| denied.clone());
+        if resolved.starts_with(&canon_denied) {
+            return Err(format!("access denied to protected path: '{trimmed}'"));
+        }
+    }
+    Ok(resolved)
+}
+
+pub fn builtin_tool_definitions(role: DriverRole) -> Vec<ToolDefinition> {
+    let mut tools = vec![
+        ToolDefinition {
+            name: "read_file".into(),
+            description: "Read a UTF-8 text file inside the workspace with optional 1-based line range.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative path inside workspace" },
+                    "start_line": { "type": "integer", "description": "Optional 1-based start line" },
+                    "end_line": { "type": "integer", "description": "Optional 1-based end line (inclusive)" }
+                },
+                "required": ["path"]
+            }),
+            mcp_route: None,
+        },
+        ToolDefinition {
+            name: "list_files".into(),
+            description: "List files and directories inside the workspace (max depth 4, skips .git and node_modules).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional relative subdirectory (default '.')" }
+                }
+            }),
+            mcp_route: None,
+        },
+        ToolDefinition {
+            name: "search_text".into(),
+            description: "Case-insensitive substring search across text files in the workspace.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Text to search for" },
+                    "path": { "type": "string", "description": "Optional relative subdirectory (default '.')" }
+                },
+                "required": ["query"]
+            }),
+            mcp_route: None,
+        },
+    ];
+
+    if role == DriverRole::Coder {
+        tools.push(ToolDefinition {
+            name: "write_file".into(),
+            description: "Write or overwrite a UTF-8 text file inside the workspace (creates parent dirs).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative path inside workspace" },
+                    "content": { "type": "string", "description": "Full file content" }
+                },
+                "required": ["path", "content"]
+            }),
+            mcp_route: None,
+        });
+        tools.push(ToolDefinition {
+            name: "run_shell".into(),
+            description: "Run a shell command inside the workspace sandbox (30s timeout).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "Shell command executed with sh -c" }
+                },
+                "required": ["command"]
+            }),
+            mcp_route: None,
+        });
+    }
+
+    tools
+}
+
+fn sanitize_tool_segment(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "tool".into()
+    } else {
+        out
+    }
+}
+
+/// Discovers enabled MCP tools (Coder role only) and merges them with built-in tools.
+pub async fn collect_turn_tools(
+    role: DriverRole,
+    mcp_servers: &[McpServerSpec],
+    auto_system_proxy: bool,
+    proxy_overrides: &BTreeMap<String, String>,
+) -> Vec<ToolDefinition> {
+    let mut defs = builtin_tool_definitions(role);
+    if role != DriverRole::Coder || mcp_servers.is_empty() {
+        return defs;
+    }
+    let timeout = Duration::from_secs(MCP_PROBE_TIMEOUT_SECS);
+    for server in mcp_servers {
+        let probe = probe_mcp_server(server, timeout, auto_system_proxy, proxy_overrides).await;
+        if !probe.ok {
+            continue;
+        }
+        let sid = sanitize_tool_segment(&server.id);
+        for tool in probe.tools {
+            let tname = sanitize_tool_segment(&tool.name);
+            let full = format!("mcp__{sid}__{tname}");
+            let truncated: String = full.chars().take(64).collect();
+            defs.push(ToolDefinition {
+                name: truncated,
+                description: if tool.description.is_empty() {
+                    format!("MCP tool {} from {}", tool.name, server.name)
+                } else {
+                    format!("[MCP:{}] {}", server.name, tool.description)
+                },
+                input_schema: tool.input_schema,
+                mcp_route: Some((server.clone(), tool.name)),
+            });
+        }
+    }
+    defs
+}
+
+pub fn build_openai_tools_json(defs: &[ToolDefinition]) -> Value {
+    let arr: Vec<Value> = defs
+        .iter()
+        .map(|d| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": d.name,
+                    "description": d.description,
+                    "parameters": d.input_schema,
+                }
+            })
+        })
+        .collect();
+    Value::Array(arr)
+}
+
+pub fn build_anthropic_tools_json(defs: &[ToolDefinition]) -> Value {
+    let arr: Vec<Value> = defs
+        .iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "description": d.description,
+                "input_schema": d.input_schema,
+            })
+        })
+        .collect();
+    Value::Array(arr)
+}
+
+pub fn build_gemini_tools_json(defs: &[ToolDefinition]) -> Value {
+    let decls: Vec<Value> = defs
+        .iter()
+        .map(|d| {
+            json!({
+                "name": d.name,
+                "description": d.description,
+                "parameters": d.input_schema,
+            })
+        })
+        .collect();
+    json!([{ "functionDeclarations": decls }])
+}
+
+fn should_skip_dir(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+}
+
+fn walk_list_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 4 || out.len() >= MAX_LIST_FILES_ENTRIES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = entries.flatten().collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        if out.len() >= MAX_LIST_FILES_ENTRIES {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .to_string();
+        if ft.is_dir() {
+            if should_skip_dir(&name) {
+                continue;
+            }
+            out.push(format!("{rel}/"));
+            walk_list_files(root, &path, depth + 1, out);
+        } else if ft.is_file() {
+            out.push(rel);
+        }
+    }
+}
+
+fn walk_search_text(root: &Path, dir: &Path, depth: usize, needle_lower: &str, out: &mut Vec<String>) {
+    if depth > 5 || out.len() >= MAX_SEARCH_HITS {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = entries.flatten().collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        if out.len() >= MAX_SEARCH_HITS {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if should_skip_dir(&name) {
+                continue;
+            }
+            walk_search_text(root, &path, depth + 1, needle_lower, out);
+        } else if ft.is_file() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() > 512 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            if bytes.contains(&0) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .to_string();
+            for (idx, line) in text.lines().enumerate() {
+                if out.len() >= MAX_SEARCH_HITS {
+                    break;
+                }
+                if line.to_ascii_lowercase().contains(needle_lower)
+                    || line.to_lowercase().contains(needle_lower)
+                {
+                    let snippet: String = line.chars().take(180).collect();
+                    out.push(format!("{rel}:{}: {snippet}", idx + 1));
+                }
+            }
+        }
+    }
+}
+
+pub async fn execute_tool_call(
+    ctx: &ToolExecutionContext,
+    defs: &[ToolDefinition],
+    call: &ToolCallRequest,
+) -> String {
+    let Some(def) = defs.iter().find(|d| d.name == call.name) else {
+        return format!("error: unknown or disallowed tool '{}'", call.name);
+    };
+
+    if let Some((ref server, ref remote_name)) = def.mcp_route {
+        if ctx.role != DriverRole::Coder {
+            return "error: MCP tools are disabled in read-only review mode".into();
+        }
+        return match call_mcp_tool(
+            server,
+            remote_name,
+            call.arguments.clone(),
+            Duration::from_secs(MCP_CALL_TIMEOUT_SECS),
+            ctx.auto_system_proxy,
+            &ctx.proxy_env_overrides,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(e) => format!("error: {e}"),
+        };
+    }
+
+    match call.name.as_str() {
+        "read_file" => {
+            let rel = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let start = call
+                .arguments
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .max(1) as usize;
+            let end = call
+                .arguments
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize);
+            match resolve_confined_path(&ctx.work_dir, rel, &ctx.denied_read_paths, false) {
+                Ok(p) => match std::fs::read_to_string(&p) {
+                    Ok(content) => {
+                        let lines: Vec<&str> = content.lines().collect();
+                        let s_idx = (start - 1).min(lines.len());
+                        let e_idx = end.map(|e| e.min(lines.len())).unwrap_or(lines.len());
+                        if s_idx >= e_idx {
+                            return String::new();
+                        }
+                        let numbered: Vec<String> = lines[s_idx..e_idx]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, line)| format!("{}: {line}", s_idx + i + 1))
+                            .collect();
+                        truncate_utf8_bytes(&numbered.join("\n"), MAX_READ_FILE_BYTES)
+                    }
+                    Err(e) => format!("error: failed to read '{rel}': {e}"),
+                },
+                Err(e) => format!("error: {e}"),
+            }
+        }
+        "list_files" => {
+            let rel = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(".");
+            match resolve_confined_path(&ctx.work_dir, rel, &ctx.denied_read_paths, false) {
+                Ok(target) => {
+                    let base = ctx
+                        .work_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| ctx.work_dir.clone());
+                    let mut out = Vec::new();
+                    walk_list_files(&base, &target, 0, &mut out);
+                    if out.is_empty() {
+                        "(empty)".into()
+                    } else {
+                        out.join("\n")
+                    }
+                }
+                Err(e) => format!("error: {e}"),
+            }
+        }
+        "search_text" => {
+            let query = call
+                .arguments
+                .get("query")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                return "error: query must not be empty".into();
+            }
+            let rel = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or(".");
+            match resolve_confined_path(&ctx.work_dir, rel, &ctx.denied_read_paths, false) {
+                Ok(target) => {
+                    let base = ctx
+                        .work_dir
+                        .canonicalize()
+                        .unwrap_or_else(|_| ctx.work_dir.clone());
+                    let mut out = Vec::new();
+                    walk_search_text(&base, &target, 0, &query.to_lowercase(), &mut out);
+                    if out.is_empty() {
+                        "(no matches)".into()
+                    } else {
+                        truncate_utf8_bytes(&out.join("\n"), MAX_READ_FILE_BYTES)
+                    }
+                }
+                Err(e) => format!("error: {e}"),
+            }
+        }
+        "write_file" => {
+            if ctx.role != DriverRole::Coder {
+                return "error: write_file is disabled in read-only review mode".into();
+            }
+            let rel = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let content = call
+                .arguments
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if content.len() > MAX_WRITE_FILE_BYTES {
+                return format!("error: content exceeds {MAX_WRITE_FILE_BYTES} bytes limit");
+            }
+            match resolve_confined_path(&ctx.work_dir, rel, &ctx.denied_read_paths, true) {
+                Ok(target) => {
+                    if let Some(parent) = target.parent() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            return format!("error: failed to create parent dirs: {e}");
+                        }
+                    }
+                    match std::fs::write(&target, content) {
+                        Ok(()) => format!("ok: wrote {} bytes to {rel}", content.len()),
+                        Err(e) => format!("error: failed to write '{rel}': {e}"),
+                    }
+                }
+                Err(e) => format!("error: {e}"),
+            }
+        }
+        "run_shell" => {
+            if ctx.role != DriverRole::Coder {
+                return "error: run_shell is disabled in read-only review mode".into();
+            }
+            let cmd_str = call
+                .arguments
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if cmd_str.is_empty() {
+                return "error: command must not be empty".into();
+            }
+            run_sandboxed_shell(ctx, cmd_str).await
+        }
+        _ => format!("error: unsupported tool '{}'", call.name),
+    }
+}
+
+async fn run_sandboxed_shell(ctx: &ToolExecutionContext, cmd_str: &str) -> String {
+    let sandbox = match select_sandbox_strict(ctx.sandbox_tier) {
+        Ok(sb) => sb,
+        Err(e) => return format!("error: sandbox unavailable: {e}"),
+    };
+    let mut env_allowlist = BTreeMap::new();
+    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"] {
+        if let Ok(val) = std::env::var(key) {
+            env_allowlist.insert(key.to_string(), val);
+        }
+    }
+    let spec = CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), cmd_str.to_string()],
+        cwd: ctx.work_dir.clone(),
+        env_allowlist,
+        network_allowed: true,
+        writable_paths: vec![],
+        denied_read_paths: ctx.denied_read_paths.clone(),
+        kernel_port: ctx.kernel_port,
+        read_only_cwd: false,
+        auto_system_proxy: ctx.auto_system_proxy,
+        proxy_env_overrides: ctx.proxy_env_overrides.clone(),
+    };
+    let prepared = match sandbox.prepare(&spec) {
+        Ok(p) => p,
+        Err(e) => return format!("error: failed to prepare sandboxed shell: {e}"),
+    };
+
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args)
+        .current_dir(&prepared.cwd)
+        .env_clear()
+        .envs(&prepared.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let out = tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), cmd.output()).await;
+    drop(prepared);
+
+    match out {
+        Ok(Ok(output)) => {
+            let code = output.status.code().unwrap_or(-1);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut combined = format!("exit_code: {code}\n");
+            if !stdout.trim().is_empty() {
+                combined.push_str("--- stdout ---\n");
+                combined.push_str(&stdout);
+                if !stdout.ends_with('\n') {
+                    combined.push('\n');
+                }
+            }
+            if !stderr.trim().is_empty() {
+                combined.push_str("--- stderr ---\n");
+                combined.push_str(&stderr);
+            }
+            truncate_utf8_bytes(&combined, MAX_SHELL_OUTPUT_BYTES)
+        }
+        Ok(Err(e)) => format!("error: shell spawn failed: {e}"),
+        Err(_) => format!("error: command timed out after {SHELL_TIMEOUT_SECS}s"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_ctx(dir: &Path, role: DriverRole) -> ToolExecutionContext {
+        ToolExecutionContext {
+            work_dir: dir.to_path_buf(),
+            role,
+            sandbox_tier: SandboxTier::LocalTrusted,
+            kernel_port: None,
+            denied_read_paths: vec![],
+            auto_system_proxy: false,
+            proxy_env_overrides: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn reviewer_role_excludes_write_and_shell_tools() {
+        let reviewer_tools = builtin_tool_definitions(DriverRole::ReviewerReadOnly);
+        let names: Vec<_> = reviewer_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"read_file"));
+        assert!(names.contains(&"list_files"));
+        assert!(names.contains(&"search_text"));
+        assert!(!names.contains(&"write_file"));
+        assert!(!names.contains(&"run_shell"));
+
+        let coder_tools = builtin_tool_definitions(DriverRole::Coder);
+        let cnames: Vec<_> = coder_tools.iter().map(|t| t.name.as_str()).collect();
+        assert!(cnames.contains(&"write_file"));
+        assert!(cnames.contains(&"run_shell"));
+    }
+
+    #[test]
+    fn resolve_confined_path_blocks_traversal_git_hooks_and_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "topsecret").unwrap();
+        std::fs::write(tmp.path().join("ok.txt"), "hello").unwrap();
+
+        assert!(resolve_confined_path(tmp.path(), "../secret.txt", &[], false).is_err());
+        assert!(resolve_confined_path(tmp.path(), "/etc/passwd", &[], false).is_err());
+        assert!(resolve_confined_path(tmp.path(), ".git/hooks/pre-commit", &[], true).is_err());
+        assert!(resolve_confined_path(tmp.path(), ".git/config", &[], false).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("escape_link");
+            std::os::unix::fs::symlink(&secret, &link).unwrap();
+            assert!(resolve_confined_path(tmp.path(), "escape_link", &[], false).is_err());
+        }
+
+        let ok = resolve_confined_path(tmp.path(), "ok.txt", &[], false).unwrap();
+        assert!(ok.ends_with("ok.txt"));
+    }
+
+    #[tokio::test]
+    async fn builtin_tools_read_write_list_search_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = mk_ctx(tmp.path(), DriverRole::Coder);
+        let defs = builtin_tool_definitions(DriverRole::Coder);
+
+        let w = execute_tool_call(
+            &ctx,
+            &defs,
+            &ToolCallRequest {
+                id: "1".into(),
+                name: "write_file".into(),
+                arguments: json!({ "path": "src/hello.rs", "content": "fn main() {\n    println!(\"hi tomo\");\n}\n" }),
+            },
+        )
+        .await;
+        assert!(w.starts_with("ok:"));
+
+        let l = execute_tool_call(
+            &ctx,
+            &defs,
+            &ToolCallRequest {
+                id: "2".into(),
+                name: "list_files".into(),
+                arguments: json!({}),
+            },
+        )
+        .await;
+        assert!(l.contains("src/hello.rs"));
+
+        let s = execute_tool_call(
+            &ctx,
+            &defs,
+            &ToolCallRequest {
+                id: "3".into(),
+                name: "search_text".into(),
+                arguments: json!({ "query": "tomo" }),
+            },
+        )
+        .await;
+        assert!(s.contains("src/hello.rs:2:"));
+
+        let r = execute_tool_call(
+            &ctx,
+            &defs,
+            &ToolCallRequest {
+                id: "4".into(),
+                name: "read_file".into(),
+                arguments: json!({ "path": "src/hello.rs", "start_line": 2, "end_line": 2 }),
+            },
+        )
+        .await;
+        assert!(r.contains("println!(\"hi tomo\")"));
+
+        // Reviewer role must be rejected if trying to invoke write_file.
+        let ro_ctx = mk_ctx(tmp.path(), DriverRole::ReviewerReadOnly);
+        let ro_defs = builtin_tool_definitions(DriverRole::ReviewerReadOnly);
+        let denied = execute_tool_call(
+            &ro_ctx,
+            &ro_defs,
+            &ToolCallRequest {
+                id: "5".into(),
+                name: "write_file".into(),
+                arguments: json!({ "path": "evil.txt", "content": "nope" }),
+            },
+        )
+        .await;
+        assert!(denied.starts_with("error:"));
+    }
+}

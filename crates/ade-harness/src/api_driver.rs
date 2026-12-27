@@ -9,14 +9,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
+use crate::api_tools::{
+    build_anthropic_tools_json, build_gemini_tools_json, build_openai_tools_json,
+    collect_turn_tools, execute_tool_call, ToolCallRequest, ToolDefinition, ToolExecutionContext,
+};
 use crate::driver::{
     allocate_driver_instance_id, push_envelope, ActorHandler, SteerOutcome, TurnStartSpec,
     MAX_VERBATIM_ASSISTANT_BYTES,
 };
+use crate::mcp_hub::McpServerSpec;
 use crate::sandbox::HarnessError;
 
 const DEFAULT_TURN_TIMEOUT_SECS: u64 = 180;
 const TEST_CONNECTION_TIMEOUT_SECS: u64 = 15;
+const DEFAULT_MAX_TOOL_STEPS: usize = 12;
+const HARD_MAX_TOOL_STEPS: usize = 24;
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const MAX_ERROR_BODY_CHARS: usize = 240;
 
@@ -138,6 +145,9 @@ pub struct ApiTurnConfig {
     pub system_prompt: Option<String>,
     pub proxy_env_overrides: BTreeMap<String, String>,
     pub auto_system_proxy: bool,
+    pub enable_tools: bool,
+    pub max_tool_steps: usize,
+    pub mcp_servers: Vec<McpServerSpec>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -550,6 +560,252 @@ pub fn parse_api_response(vendor: ApiVendor, body: &Value) -> Result<ParsedApiRe
     }
 }
 
+pub fn parse_openai_tool_calls(body: &Value) -> Vec<ToolCallRequest> {
+    let Some(calls) = body
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("tool_calls"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, tc) in calls.iter().enumerate() {
+        let Some(name) = tc
+            .pointer("/function/name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = tc
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("call_{idx}"));
+        let args = match tc.pointer("/function/arguments") {
+            Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+            Some(v) if v.is_object() => v.clone(),
+            _ => json!({}),
+        };
+        out.push(ToolCallRequest {
+            id,
+            name: name.to_string(),
+            arguments: args,
+        });
+    }
+    out
+}
+
+pub fn parse_anthropic_tool_calls(body: &Value) -> Vec<ToolCallRequest> {
+    let Some(blocks) = body.get("content").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+            continue;
+        }
+        let Some(name) = block
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let id = block
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("toolu_{idx}"));
+        let args = block
+            .get("input")
+            .cloned()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        out.push(ToolCallRequest {
+            id,
+            name: name.to_string(),
+            arguments: args,
+        });
+    }
+    out
+}
+
+pub fn parse_gemini_tool_calls(body: &Value) -> Vec<ToolCallRequest> {
+    let Some(parts) = body
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("content"))
+        .and_then(|c| c.get("parts"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        let Some(fc) = part.get("functionCall") else {
+            continue;
+        };
+        let Some(name) = fc
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let args = fc
+            .get("args")
+            .cloned()
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| json!({}));
+        out.push(ToolCallRequest {
+            id: format!("gem_{idx}"),
+            name: name.to_string(),
+            arguments: args,
+        });
+    }
+    out
+}
+
+pub fn parse_token_usage(vendor: ApiVendor, body: &Value) -> (u64, u64) {
+    match vendor {
+        ApiVendor::OpenAi | ApiVendor::DeepSeek => {
+            let input = body
+                .pointer("/usage/prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = body
+                .pointer("/usage/completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (input, output)
+        }
+        ApiVendor::Anthropic => {
+            let input = body
+                .pointer("/usage/input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = body
+                .pointer("/usage/output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (input, output)
+        }
+        ApiVendor::Gemini => {
+            let input = body
+                .pointer("/usageMetadata/promptTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output = body
+                .pointer("/usageMetadata/candidatesTokenCount")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            (input, output)
+        }
+    }
+}
+
+fn build_loop_payload(
+    vendor: ApiVendor,
+    model: &str,
+    system_prompt: Option<&str>,
+    effort: &str,
+    history: &[Value],
+    tools: &[ToolDefinition],
+) -> Value {
+    let sys = system_prompt.map(str::trim).filter(|s| !s.is_empty());
+    match vendor {
+        ApiVendor::OpenAi => {
+            let mut messages = Vec::with_capacity(history.len() + 1);
+            if let Some(s) = sys {
+                messages.push(json!({ "role": "system", "content": s }));
+            }
+            messages.extend(history.iter().cloned());
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+            });
+            if matches!(effort, "low" | "medium" | "high") && is_openai_reasoning_model(model) {
+                body["reasoning_effort"] = json!(effort);
+            }
+            if !tools.is_empty() {
+                body["tools"] = build_openai_tools_json(tools);
+            }
+            body
+        }
+        ApiVendor::DeepSeek => {
+            let mut messages = Vec::with_capacity(history.len() + 1);
+            if let Some(s) = sys {
+                messages.push(json!({ "role": "system", "content": s }));
+            }
+            messages.extend(history.iter().cloned());
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+            });
+            if !tools.is_empty() {
+                body["tools"] = build_openai_tools_json(tools);
+            }
+            body
+        }
+        ApiVendor::Anthropic => {
+            let budget = anthropic_thinking_budget(effort);
+            let max_tokens = if budget.is_some() { 16384 } else { 8192 };
+            let mut body = json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": history,
+            });
+            if let Some(s) = sys {
+                body["system"] = json!(s);
+            }
+            if let Some(b) = budget {
+                body["thinking"] = json!({
+                    "type": "enabled",
+                    "budget_tokens": b,
+                });
+            }
+            if !tools.is_empty() {
+                body["tools"] = build_anthropic_tools_json(tools);
+            }
+            body
+        }
+        ApiVendor::Gemini => {
+            let mut body = json!({
+                "contents": history,
+            });
+            if let Some(s) = sys {
+                body["systemInstruction"] = json!({
+                    "parts": [{ "text": s }],
+                });
+            }
+            if let Some(budget) = gemini_thinking_budget(effort) {
+                body["generationConfig"] = json!({
+                    "thinkingConfig": {
+                        "thinkingBudget": budget,
+                    }
+                });
+            }
+            if !tools.is_empty() {
+                body["tools"] = build_gemini_tools_json(tools);
+            }
+            body
+        }
+    }
+}
+
+fn summarize_tool_args(args: &Value) -> String {
+    let raw = args.to_string();
+    truncate_chars(&raw, 90)
+}
+
 fn build_auth_headers(vendor: ApiVendor, api_key: &str) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -753,15 +1009,26 @@ impl DirectApiDriver {
             .map_err(|e| HarnessError::Driver(redact_secret(&e, &api_key)))?;
 
         let model = normalize_model(cfg.vendor, &cfg.model);
-        let effort = normalize_effort(&cfg.reasoning_effort);
+        let effort = normalize_effort(&cfg.reasoning_effort).to_string();
         let endpoint = build_request_endpoint(cfg.vendor, &cfg.base_url, &model);
-        let payload = build_request_payload(
-            cfg.vendor,
-            &model,
-            &spec.prompt,
-            cfg.system_prompt.as_deref(),
-            effort,
-        );
+        let enable_tools = cfg.enable_tools;
+        let max_tool_steps = if cfg.max_tool_steps == 0 {
+            DEFAULT_MAX_TOOL_STEPS
+        } else {
+            cfg.max_tool_steps.min(HARD_MAX_TOOL_STEPS)
+        };
+        let mcp_servers = cfg.mcp_servers.clone();
+        let system_prompt = cfg.system_prompt.clone();
+        let initial_prompt = spec.prompt.clone();
+        let tool_ctx = ToolExecutionContext {
+            work_dir: spec.work_dir.clone(),
+            role: spec.role,
+            sandbox_tier: spec.sandbox_tier,
+            kernel_port: spec.kernel_port,
+            denied_read_paths: spec.denied_read_paths.clone(),
+            auto_system_proxy: cfg.auto_system_proxy,
+            proxy_env_overrides: cfg.proxy_env_overrides.clone(),
+        };
 
         let driver_instance_id = allocate_driver_instance_id();
         let events = Arc::new(Mutex::new(VecDeque::new()));
@@ -790,6 +1057,18 @@ impl DirectApiDriver {
 
         tokio::spawn(async move {
             let mut next_seq = 1u64;
+            let tool_defs = if enable_tools {
+                collect_turn_tools(
+                    tool_ctx.role,
+                    &mcp_servers,
+                    tool_ctx.auto_system_proxy,
+                    &tool_ctx.proxy_env_overrides,
+                )
+                .await
+            } else {
+                Vec::new()
+            };
+
             push_envelope(
                 &events_bg,
                 attempt_id,
@@ -799,19 +1078,144 @@ impl DirectApiDriver {
                 &mut next_seq,
                 ActorEvent::ProgressUpdated {
                     summary: format!(
-                        "[api] {} / {} (thinking={})",
+                        "[api] {} / {} (thinking={}, tools={})",
                         vendor.display_name(),
                         model,
-                        effort
+                        effort,
+                        tool_defs.len()
                     ),
                     percent: Some(5),
                 },
             );
 
-            let req_fut = client.post(&endpoint).headers(headers).json(&payload).send();
-            let resp = tokio::select! {
-                _ = &mut cancel_rx => {
-                    stopped_bg.store(true, Ordering::SeqCst);
+            let mut history: Vec<Value> = match vendor {
+                ApiVendor::Gemini => vec![json!({
+                    "role": "user",
+                    "parts": [{ "text": initial_prompt }],
+                })],
+                _ => vec![json!({
+                    "role": "user",
+                    "content": initial_prompt,
+                })],
+            };
+
+            let mut total_in_tokens = 0u64;
+            let mut total_out_tokens = 0u64;
+            let mut total_tool_calls = 0usize;
+            let mut final_reply = String::new();
+            let max_iters = if enable_tools { max_tool_steps } else { 1 };
+
+            for step in 0..max_iters {
+                let is_last_step = step + 1 == max_iters;
+                let active_tools: &[ToolDefinition] = if enable_tools && !is_last_step {
+                    &tool_defs
+                } else {
+                    &[]
+                };
+                if enable_tools && is_last_step && step > 0 {
+                    match vendor {
+                        ApiVendor::Gemini => history.push(json!({
+                            "role": "user",
+                            "parts": [{ "text": "You have reached the tool step limit. Summarize your findings and final answer now." }],
+                        })),
+                        _ => history.push(json!({
+                            "role": "user",
+                            "content": "You have reached the tool step limit. Summarize your findings and final answer now.",
+                        })),
+                    }
+                }
+
+                let payload = build_loop_payload(
+                    vendor,
+                    &model,
+                    system_prompt.as_deref(),
+                    &effort,
+                    &history,
+                    active_tools,
+                );
+
+                let req_fut = client
+                    .post(&endpoint)
+                    .headers(headers.clone())
+                    .json(&payload)
+                    .send();
+                let resp = tokio::select! {
+                    _ = &mut cancel_rx => {
+                        stopped_bg.store(true, Ordering::SeqCst);
+                        push_envelope(
+                            &events_bg,
+                            attempt_id,
+                            epoch,
+                            turn_id,
+                            driver_instance_id,
+                            &mut next_seq,
+                            ActorEvent::TurnTerminated {
+                                exit_code: None,
+                                summary: "turn cancelled".to_string(),
+                                candidate_branch: None,
+                            },
+                        );
+                        return;
+                    }
+                    res = req_fut => res,
+                };
+
+                let resp = match resp {
+                    Ok(r) => r,
+                    Err(e) => {
+                        stopped_bg.store(true, Ordering::SeqCst);
+                        let msg = truncate_chars(
+                            &redact_secret(&e.to_string(), &api_key),
+                            MAX_ERROR_BODY_CHARS,
+                        );
+                        push_envelope(
+                            &events_bg,
+                            attempt_id,
+                            epoch,
+                            turn_id,
+                            driver_instance_id,
+                            &mut next_seq,
+                            ActorEvent::TurnTerminated {
+                                exit_code: Some(1),
+                                summary: format!("[api] request failed: {msg}"),
+                                candidate_branch: None,
+                            },
+                        );
+                        return;
+                    }
+                };
+
+                let status = resp.status();
+                let retry_after_ms = parse_retry_after_ms(resp.headers());
+                let body_text = tokio::select! {
+                    _ = &mut cancel_rx => {
+                        stopped_bg.store(true, Ordering::SeqCst);
+                        push_envelope(
+                            &events_bg,
+                            attempt_id,
+                            epoch,
+                            turn_id,
+                            driver_instance_id,
+                            &mut next_seq,
+                            ActorEvent::TurnTerminated {
+                                exit_code: None,
+                                summary: "turn cancelled".to_string(),
+                                candidate_branch: None,
+                            },
+                        );
+                        return;
+                    }
+                    res = resp.text() => res.unwrap_or_default(),
+                };
+
+                if status.as_u16() == 401 || status.as_u16() == 403 {
+                    let detail = extract_error_detail(&body_text, &api_key);
+                    let reason = format!(
+                        "{} authentication failed (HTTP {}): {}",
+                        vendor.display_name(),
+                        status.as_u16(),
+                        detail
+                    );
                     push_envelope(
                         &events_bg,
                         attempt_id,
@@ -819,22 +1223,13 @@ impl DirectApiDriver {
                         turn_id,
                         driver_instance_id,
                         &mut next_seq,
-                        ActorEvent::TurnTerminated {
-                            exit_code: None,
-                            summary: "turn cancelled".to_string(),
-                            candidate_branch: None,
+                        ActorEvent::RateLimitedOrOffline {
+                            reason: reason.clone(),
+                            retry_after_ms: None,
+                            auth_expired: true,
                         },
                     );
-                    return;
-                }
-                res = req_fut => res,
-            };
-
-            let resp = match resp {
-                Ok(r) => r,
-                Err(e) => {
                     stopped_bg.store(true, Ordering::SeqCst);
-                    let msg = truncate_chars(&redact_secret(&e.to_string(), &api_key), MAX_ERROR_BODY_CHARS);
                     push_envelope(
                         &events_bg,
                         attempt_id,
@@ -844,18 +1239,33 @@ impl DirectApiDriver {
                         &mut next_seq,
                         ActorEvent::TurnTerminated {
                             exit_code: Some(1),
-                            summary: format!("[api] request failed: {msg}"),
+                            summary: reason,
                             candidate_branch: None,
                         },
                     );
                     return;
                 }
-            };
 
-            let status = resp.status();
-            let retry_after_ms = parse_retry_after_ms(resp.headers());
-            let body_text = tokio::select! {
-                _ = &mut cancel_rx => {
+                if status.as_u16() == 429 {
+                    let detail = extract_error_detail(&body_text, &api_key);
+                    let reason = format!(
+                        "{} rate limited (HTTP 429): {}",
+                        vendor.display_name(),
+                        detail
+                    );
+                    push_envelope(
+                        &events_bg,
+                        attempt_id,
+                        epoch,
+                        turn_id,
+                        driver_instance_id,
+                        &mut next_seq,
+                        ActorEvent::RateLimitedOrOffline {
+                            reason: reason.clone(),
+                            retry_after_ms,
+                            auth_expired: false,
+                        },
+                    );
                     stopped_bg.store(true, Ordering::SeqCst);
                     push_envelope(
                         &events_bg,
@@ -865,118 +1275,16 @@ impl DirectApiDriver {
                         driver_instance_id,
                         &mut next_seq,
                         ActorEvent::TurnTerminated {
-                            exit_code: None,
-                            summary: "turn cancelled".to_string(),
+                            exit_code: Some(1),
+                            summary: reason,
                             candidate_branch: None,
                         },
                     );
                     return;
                 }
-                res = resp.text() => res.unwrap_or_default(),
-            };
 
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                let detail = extract_error_detail(&body_text, &api_key);
-                let reason = format!(
-                    "{} authentication failed (HTTP {}): {}",
-                    vendor.display_name(),
-                    status.as_u16(),
-                    detail
-                );
-                push_envelope(
-                    &events_bg,
-                    attempt_id,
-                    epoch,
-                    turn_id,
-                    driver_instance_id,
-                    &mut next_seq,
-                    ActorEvent::RateLimitedOrOffline {
-                        reason: reason.clone(),
-                        retry_after_ms: None,
-                        auth_expired: true,
-                    },
-                );
-                stopped_bg.store(true, Ordering::SeqCst);
-                push_envelope(
-                    &events_bg,
-                    attempt_id,
-                    epoch,
-                    turn_id,
-                    driver_instance_id,
-                    &mut next_seq,
-                    ActorEvent::TurnTerminated {
-                        exit_code: Some(1),
-                        summary: reason,
-                        candidate_branch: None,
-                    },
-                );
-                return;
-            }
-
-            if status.as_u16() == 429 {
-                let detail = extract_error_detail(&body_text, &api_key);
-                let reason = format!(
-                    "{} rate limited (HTTP 429): {}",
-                    vendor.display_name(),
-                    detail
-                );
-                push_envelope(
-                    &events_bg,
-                    attempt_id,
-                    epoch,
-                    turn_id,
-                    driver_instance_id,
-                    &mut next_seq,
-                    ActorEvent::RateLimitedOrOffline {
-                        reason: reason.clone(),
-                        retry_after_ms,
-                        auth_expired: false,
-                    },
-                );
-                stopped_bg.store(true, Ordering::SeqCst);
-                push_envelope(
-                    &events_bg,
-                    attempt_id,
-                    epoch,
-                    turn_id,
-                    driver_instance_id,
-                    &mut next_seq,
-                    ActorEvent::TurnTerminated {
-                        exit_code: Some(1),
-                        summary: reason,
-                        candidate_branch: None,
-                    },
-                );
-                return;
-            }
-
-            if !status.is_success() {
-                let detail = extract_error_detail(&body_text, &api_key);
-                stopped_bg.store(true, Ordering::SeqCst);
-                push_envelope(
-                    &events_bg,
-                    attempt_id,
-                    epoch,
-                    turn_id,
-                    driver_instance_id,
-                    &mut next_seq,
-                    ActorEvent::TurnTerminated {
-                        exit_code: Some(1),
-                        summary: format!(
-                            "{} API error (HTTP {}): {}",
-                            vendor.display_name(),
-                            status.as_u16(),
-                            detail
-                        ),
-                        candidate_branch: None,
-                    },
-                );
-                return;
-            }
-
-            let parsed_json: Value = match serde_json::from_str(&body_text) {
-                Ok(v) => v,
-                Err(e) => {
+                if !status.is_success() {
+                    let detail = extract_error_detail(&body_text, &api_key);
                     stopped_bg.store(true, Ordering::SeqCst);
                     push_envelope(
                         &events_bg,
@@ -988,21 +1296,69 @@ impl DirectApiDriver {
                         ActorEvent::TurnTerminated {
                             exit_code: Some(1),
                             summary: format!(
-                                "{} invalid JSON response: {}",
+                                "{} API error (HTTP {}): {}",
                                 vendor.display_name(),
-                                truncate_chars(&redact_secret(&e.to_string(), &api_key), 160)
+                                status.as_u16(),
+                                detail
                             ),
                             candidate_branch: None,
                         },
                     );
                     return;
                 }
-            };
 
-            let parsed = match parse_api_response(vendor, &parsed_json) {
-                Ok(p) => p,
-                Err(e) => {
-                    stopped_bg.store(true, Ordering::SeqCst);
+                let parsed_json: Value = match serde_json::from_str(&body_text) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        stopped_bg.store(true, Ordering::SeqCst);
+                        push_envelope(
+                            &events_bg,
+                            attempt_id,
+                            epoch,
+                            turn_id,
+                            driver_instance_id,
+                            &mut next_seq,
+                            ActorEvent::TurnTerminated {
+                                exit_code: Some(1),
+                                summary: format!(
+                                    "{} invalid JSON response: {}",
+                                    vendor.display_name(),
+                                    truncate_chars(&redact_secret(&e.to_string(), &api_key), 160)
+                                ),
+                                candidate_branch: None,
+                            },
+                        );
+                        return;
+                    }
+                };
+
+                let (in_tok, out_tok) = parse_token_usage(vendor, &parsed_json);
+                total_in_tokens = total_in_tokens.saturating_add(in_tok);
+                total_out_tokens = total_out_tokens.saturating_add(out_tok);
+
+                let parsed = match parse_api_response(vendor, &parsed_json) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        stopped_bg.store(true, Ordering::SeqCst);
+                        push_envelope(
+                            &events_bg,
+                            attempt_id,
+                            epoch,
+                            turn_id,
+                            driver_instance_id,
+                            &mut next_seq,
+                            ActorEvent::TurnTerminated {
+                                exit_code: Some(1),
+                                summary: format!("{} response parse error: {e}", vendor.display_name()),
+                                candidate_branch: None,
+                            },
+                        );
+                        return;
+                    }
+                };
+
+                if let Some(thinking) = parsed.thinking {
+                    let preview = truncate_chars(&redact_secret(&thinking, &api_key), 200);
                     push_envelope(
                         &events_bg,
                         attempt_id,
@@ -1010,37 +1366,122 @@ impl DirectApiDriver {
                         turn_id,
                         driver_instance_id,
                         &mut next_seq,
-                        ActorEvent::TurnTerminated {
-                            exit_code: Some(1),
-                            summary: format!("{} response parse error: {e}", vendor.display_name()),
-                            candidate_branch: None,
+                        ActorEvent::ProgressUpdated {
+                            summary: format!("[thinking] {preview}"),
+                            percent: Some((15 + (step * 70 / max_iters)).min(85) as u8),
                         },
                     );
-                    return;
                 }
-            };
 
-            if let Some(thinking) = parsed.thinking {
-                let preview = truncate_chars(&redact_secret(&thinking, &api_key), 200);
-                push_envelope(
-                    &events_bg,
-                    attempt_id,
-                    epoch,
-                    turn_id,
-                    driver_instance_id,
-                    &mut next_seq,
-                    ActorEvent::ProgressUpdated {
-                        summary: format!("[thinking] {preview}"),
-                        percent: Some(60),
-                    },
-                );
+                let tool_calls = if !active_tools.is_empty() {
+                    match vendor {
+                        ApiVendor::OpenAi | ApiVendor::DeepSeek => {
+                            parse_openai_tool_calls(&parsed_json)
+                        }
+                        ApiVendor::Anthropic => parse_anthropic_tool_calls(&parsed_json),
+                        ApiVendor::Gemini => parse_gemini_tool_calls(&parsed_json),
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                if tool_calls.is_empty() {
+                    final_reply = redact_secret(&parsed.text, &api_key);
+                    break;
+                }
+
+                // Append assistant tool-call message to history in vendor-native shape.
+                match vendor {
+                    ApiVendor::OpenAi | ApiVendor::DeepSeek => {
+                        if let Some(msg) = parsed_json
+                            .pointer("/choices/0/message")
+                            .cloned()
+                        {
+                            history.push(msg);
+                        }
+                    }
+                    ApiVendor::Anthropic => {
+                        if let Some(content) = parsed_json.get("content").cloned() {
+                            history.push(json!({
+                                "role": "assistant",
+                                "content": content,
+                            }));
+                        }
+                    }
+                    ApiVendor::Gemini => {
+                        if let Some(content) = parsed_json
+                            .pointer("/candidates/0/content")
+                            .cloned()
+                        {
+                            history.push(content);
+                        }
+                    }
+                }
+
+                let mut anthropic_results = Vec::new();
+                let mut gemini_parts = Vec::new();
+                for call in tool_calls {
+                    total_tool_calls += 1;
+                    push_envelope(
+                        &events_bg,
+                        attempt_id,
+                        epoch,
+                        turn_id,
+                        driver_instance_id,
+                        &mut next_seq,
+                        ActorEvent::ProgressUpdated {
+                            summary: format!(
+                                "[tool] {}({})",
+                                call.name,
+                                summarize_tool_args(&call.arguments)
+                            ),
+                            percent: Some((20 + (step * 70 / max_iters)).min(90) as u8),
+                        },
+                    );
+                    let output = execute_tool_call(&tool_ctx, active_tools, &call).await;
+                    let safe_output = redact_secret(&output, &api_key);
+                    match vendor {
+                        ApiVendor::OpenAi | ApiVendor::DeepSeek => {
+                            history.push(json!({
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": safe_output,
+                            }));
+                        }
+                        ApiVendor::Anthropic => {
+                            anthropic_results.push(json!({
+                                "type": "tool_result",
+                                "tool_use_id": call.id,
+                                "content": safe_output,
+                            }));
+                        }
+                        ApiVendor::Gemini => {
+                            gemini_parts.push(json!({
+                                "functionResponse": {
+                                    "name": call.name,
+                                    "response": { "result": safe_output }
+                                }
+                            }));
+                        }
+                    }
+                }
+                if vendor == ApiVendor::Anthropic && !anthropic_results.is_empty() {
+                    history.push(json!({
+                        "role": "user",
+                        "content": anthropic_results,
+                    }));
+                } else if vendor == ApiVendor::Gemini && !gemini_parts.is_empty() {
+                    history.push(json!({
+                        "role": "user",
+                        "parts": gemini_parts,
+                    }));
+                }
             }
 
-            let redacted_reply = redact_secret(&parsed.text, &api_key);
             if let Ok(mut slot) = verbatim_bg.lock() {
-                *slot = Some(truncate_utf8_bytes(&redacted_reply, MAX_VERBATIM_ASSISTANT_BYTES));
+                *slot = Some(truncate_utf8_bytes(&final_reply, MAX_VERBATIM_ASSISTANT_BYTES));
             }
-            let summary_preview = truncate_chars(&redacted_reply, 240);
+            let summary_preview = truncate_chars(&final_reply, 200);
             if !summary_preview.trim().is_empty() {
                 push_envelope(
                     &events_bg,
@@ -1056,6 +1497,11 @@ impl DirectApiDriver {
                 );
             }
 
+            let usage_suffix = if total_in_tokens > 0 || total_out_tokens > 0 || total_tool_calls > 0 {
+                format!(" (in={total_in_tokens}, out={total_out_tokens}, tools={total_tool_calls})")
+            } else {
+                String::new()
+            };
             stopped_bg.store(true, Ordering::SeqCst);
             push_envelope(
                 &events_bg,
@@ -1067,9 +1513,9 @@ impl DirectApiDriver {
                 ActorEvent::TurnTerminated {
                     exit_code: Some(0),
                     summary: if summary_preview.trim().is_empty() {
-                        format!("{} turn completed", vendor.display_name())
+                        format!("{} turn completed{usage_suffix}", vendor.display_name())
                     } else {
-                        summary_preview
+                        format!("{summary_preview}{usage_suffix}")
                     },
                     candidate_branch: None,
                 },
@@ -1235,5 +1681,58 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
         );
         assert!(!endpoint.contains("key="));
+    }
+
+    #[test]
+    fn tool_call_and_usage_parsers_cover_all_vendors() {
+        let oa = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": { "name": "read_file", "arguments": "{\"path\":\"README.md\"}" }
+                    }]
+                }
+            }],
+            "usage": { "prompt_tokens": 120, "completion_tokens": 45 }
+        });
+        let oa_calls = parse_openai_tool_calls(&oa);
+        assert_eq!(oa_calls.len(), 1);
+        assert_eq!(oa_calls[0].name, "read_file");
+        assert_eq!(oa_calls[0].arguments["path"], "README.md");
+        assert_eq!(parse_token_usage(ApiVendor::OpenAi, &oa), (120, 45));
+
+        let ant = json!({
+            "content": [{
+                "type": "tool_use",
+                "id": "toolu_1",
+                "name": "list_files",
+                "input": { "path": "src" }
+            }],
+            "usage": { "input_tokens": 200, "output_tokens": 30 }
+        });
+        let ant_calls = parse_anthropic_tool_calls(&ant);
+        assert_eq!(ant_calls.len(), 1);
+        assert_eq!(ant_calls[0].name, "list_files");
+        assert_eq!(ant_calls[0].arguments["path"], "src");
+        assert_eq!(parse_token_usage(ApiVendor::Anthropic, &ant), (200, 30));
+
+        let gem = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "functionCall": { "name": "search_text", "args": { "query": "tomo" } }
+                    }]
+                }
+            }],
+            "usageMetadata": { "promptTokenCount": 80, "candidatesTokenCount": 15 }
+        });
+        let gem_calls = parse_gemini_tool_calls(&gem);
+        assert_eq!(gem_calls.len(), 1);
+        assert_eq!(gem_calls[0].name, "search_text");
+        assert_eq!(gem_calls[0].arguments["query"], "tomo");
+        assert_eq!(parse_token_usage(ApiVendor::Gemini, &gem), (80, 15));
     }
 }

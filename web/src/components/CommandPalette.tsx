@@ -1,9 +1,11 @@
+import { useEffect, useState } from "react";
 import {
   CalendarBlank,
   ChatCircle,
   ChatText,
   CheckCircle,
   ClockCounterClockwise,
+  FileText,
   FlowArrow,
   FolderOpen,
   GearSix,
@@ -17,14 +19,17 @@ import {
   Sun,
   Tray,
 } from "@phosphor-icons/react";
+import { searchGlobal } from "@/lib/api";
 import type {
   BotProfile,
+  GlobalSearchHit,
   ResolvedTheme,
 } from "@/lib/types";
 import type { WorkspaceView } from "@/components/IconRail";
 import type { ThreadSummary } from "@/lib/selectors";
 import { useI18n } from "@/lib/i18n";
 import { BotAvatar } from "./BotAvatar";
+import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import {
   Command,
@@ -39,6 +44,7 @@ import { Kbd } from "@/components/ui/kbd";
 interface CommandPaletteProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  token?: string | null;
   threads: ThreadSummary[];
   bots?: BotProfile[];
   selectedAttemptId: number | null;
@@ -48,6 +54,7 @@ interface CommandPaletteProps {
   onOpenRepo?: () => void;
   onSelectView: (view: WorkspaceView) => void;
   onSelectBot?: (botId: string) => void;
+  onSelectSearchHit?: (hit: GlobalSearchHit) => void;
   onSelectThread: (workItemId: number) => void;
   onNewThread: () => void;
   onToggleInspector: () => void;
@@ -61,6 +68,7 @@ interface CommandPaletteProps {
 export function CommandPalette({
   open,
   onOpenChange,
+  token = null,
   threads,
   bots = [],
   selectedAttemptId,
@@ -70,6 +78,7 @@ export function CommandPalette({
   onOpenRepo,
   onSelectView,
   onSelectBot,
+  onSelectSearchHit,
   onSelectThread,
   onNewThread,
   onToggleInspector,
@@ -80,6 +89,33 @@ export function CommandPalette({
   onAbort,
 }: CommandPaletteProps) {
   const { t } = useI18n();
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<GlobalSearchHit[]>([]);
+
+  useEffect(() => {
+    if (!open) {
+      setSearchQuery("");
+      setSearchHits([]);
+      return;
+    }
+    const q = searchQuery.trim();
+    if (!hasToken || q.length < 2) {
+      setSearchHits([]);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void searchGlobal(q, token, { limit: 12, signal: controller.signal })
+        .then((res) => setSearchHits(res.hits ?? []))
+        .catch(() => {
+          if (!controller.signal.aborted) setSearchHits([]);
+        });
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [open, searchQuery, hasToken, token]);
 
   const run = (fn: () => void) => {
     onOpenChange(false);
@@ -96,9 +132,45 @@ export function CommandPalette({
       >
         <DialogTitle className="sr-only">{t("palette.title")}</DialogTitle>
         <Command label={t("palette.title")}>
-          <CommandInput autoFocus placeholder={t("palette.placeholder")} />
+          <CommandInput
+            autoFocus
+            value={searchQuery}
+            onValueChange={setSearchQuery}
+            placeholder={t("palette.placeholder")}
+          />
           <CommandList>
             <CommandEmpty>{t("palette.empty")}</CommandEmpty>
+
+            {searchHits.length > 0 && onSelectSearchHit && (
+              <CommandGroup heading={t("palette.groupSearch")}>
+                {searchHits.map((hit) => (
+                  <CommandItem
+                    key={hit.doc_id}
+                    value={`${searchQuery} ${hit.title} ${hit.snippet}`}
+                    onSelect={() => run(() => onSelectSearchHit(hit))}
+                  >
+                    <FileText className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-medium">
+                        {hit.title}
+                      </div>
+                      {hit.snippet && (
+                        <div className="truncate text-[11px] text-fg-muted">
+                          {hit.snippet}
+                        </div>
+                      )}
+                    </div>
+                    <Badge variant="neutral" className="shrink-0 text-[10px]">
+                      {hit.kind === "bot_file"
+                        ? t("palette.kindBotFile")
+                        : hit.kind === "chat_message"
+                          ? t("palette.kindChat")
+                          : t("palette.kindWorkItem")}
+                    </Badge>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
 
             <CommandGroup heading={t("palette.groupActions")}>
               <CommandItem onSelect={() => run(onNewThread)}>

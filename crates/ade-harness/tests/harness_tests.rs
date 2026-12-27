@@ -569,6 +569,7 @@ fi
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
 
@@ -669,6 +670,7 @@ fi
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
     let mut h2 = driver.start_live_turn(&turn2_spec).unwrap();
@@ -725,6 +727,7 @@ fi
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
     let mut h3 = driver.start_live_turn(&turn3_spec).unwrap();
@@ -792,6 +795,7 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
     let mut h1 = driver.start_live_turn(&spec_native).unwrap();
@@ -835,6 +839,7 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
     let mut h2 = driver.start_live_turn(&spec_local).unwrap();
@@ -909,6 +914,7 @@ fn codex_args_and_rich_event_parser() {
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
 
@@ -1031,6 +1037,7 @@ fn claude_args_tiers_and_multi_block_stream_parser() {
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
 
@@ -1155,6 +1162,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"override 
         keep_user_mcp: Some(true),
         auto_system_proxy: Some(false),
         proxy_env_overrides: proxy_overrides,
+        mcp_config_path: None,
         extra_env: BTreeMap::new(),
     };
 

@@ -756,3 +756,54 @@ export function wsReadonlyUrl(repoPath?: string | null): string {
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}/ws/readonly${query}`;
 }
+
+export function testMcpServer(
+  token: string | null,
+  body: {
+    id: string;
+    name: string;
+    transport: import("./types").McpTransport;
+    command: string;
+    args: string[];
+    url: string;
+    env: Record<string, string>;
+  },
+): Promise<import("./types").McpProbeResult> {
+  return postJson<import("./types").McpProbeResult>(
+    "/api/v1/arbiter/mcp/test",
+    token,
+    body,
+    null,
+  );
+}
+
+export function compactChatChannel(
+  token: string | null,
+  channelId: string,
+  force = true,
+): Promise<import("./types").CompactChannelResponse> {
+  return postJson<import("./types").CompactChannelResponse>(
+    "/api/v1/chat/compact",
+    token,
+    { channel_id: channelId, force },
+    null,
+  );
+}
+
+export function searchGlobal(
+  q: string,
+  token?: string | null,
+  opts?: { kind?: string; botId?: string; limit?: number; signal?: AbortSignal },
+): Promise<import("./types").GlobalSearchResponse> {
+  const params = new URLSearchParams();
+  params.set("q", q);
+  if (opts?.kind) params.set("kind", opts.kind);
+  if (opts?.botId) params.set("bot_id", opts.botId);
+  if (typeof opts?.limit === "number") params.set("limit", String(opts.limit));
+  return getJson<import("./types").GlobalSearchResponse>(
+    `/api/v1/search?${params.toString()}`,
+    opts?.signal,
+    token,
+    null,
+  );
+}

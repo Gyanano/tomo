@@ -2,6 +2,7 @@ import {
   fetchLogsTail,
   openLogsDir,
   testApiProvider,
+  testMcpServer,
   testTrackerProvider,
   uploadCustomAvatar,
 } from "@/lib/api";
@@ -43,6 +44,9 @@ import {
   type DriverChoice,
   type KernelLocks,
   type LanguageSetting,
+  type McpProbeResult,
+  type McpServerEntry,
+  type McpTransport,
   type ProjectSummary,
   type ReasoningEffort,
   type ReviewDriverChoice,
@@ -272,6 +276,7 @@ const PROVIDER_CARDS = [
 export type SettingsTab =
   | "general"
   | "models"
+  | "mcp"
   | "trackers"
   | "network"
   | "sandbox"
@@ -311,6 +316,9 @@ function makeFallbackSettings(
     opencode_keep_user_mcp: false,
     pi_keep_user_mcp: false,
     cursor_keep_user_mcp: false,
+    mcp_servers: [],
+    auto_compact_enabled: true,
+    context_compaction_threshold: 75,
     auto_system_proxy: true,
     http_proxy: "",
     https_proxy: "",
@@ -334,6 +342,14 @@ function cloneSettings(s: UserSettings): UserSettings {
     bots: (Array.isArray(s.bots) ? s.bots : DEFAULT_BOTS).map((b) => ({
       ...b,
     })),
+    mcp_servers: (Array.isArray(s.mcp_servers) ? s.mcp_servers : []).map(
+      (m) => ({
+        ...m,
+        args: [...(m.args ?? [])],
+        env: { ...(m.env ?? {}) },
+        allowed_bots: [...(m.allowed_bots ?? [])],
+      }),
+    ),
   };
 }
 
@@ -440,6 +456,73 @@ export function SettingsDialog({
   const [trackerTestRes, setTrackerTestRes] = useState<
     Partial<Record<TrackerProviderId, TrackerTestResult>>
   >({});
+  const [testingMcpId, setTestingMcpId] = useState<string | null>(null);
+  const [mcpTestRes, setMcpTestRes] = useState<Record<string, McpProbeResult>>({});
+  const mcpList = draft.mcp_servers ?? [];
+
+  const updateMcpServer = (id: string, patch: Partial<McpServerEntry>) => {
+    setDraft((prev) => ({
+      ...prev,
+      mcp_servers: (prev.mcp_servers ?? []).map((s) =>
+        s.id === id ? { ...s, ...patch } : s,
+      ),
+    }));
+  };
+
+  const handleAddMcpServer = () => {
+    const id = `mcp-${Date.now().toString(36).slice(-5)}`;
+    const next: McpServerEntry = {
+      id,
+      name: id,
+      transport: "stdio",
+      enabled: true,
+      command: "npx",
+      args: [],
+      url: "",
+      env: {},
+      allowed_bots: [],
+    };
+    setDraft((prev) => ({
+      ...prev,
+      mcp_servers: [...(prev.mcp_servers ?? []), next],
+    }));
+  };
+
+  const handleDeleteMcpServer = (id: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      mcp_servers: (prev.mcp_servers ?? []).filter((s) => s.id !== id),
+    }));
+  };
+
+  const handleTestMcp = async (srv: McpServerEntry) => {
+    if (!hasToken || testingMcpId) return;
+    setTestingMcpId(srv.id);
+    try {
+      const res = await testMcpServer(token, {
+        id: srv.id,
+        name: srv.name,
+        transport: srv.transport,
+        command: srv.command,
+        args: srv.args,
+        url: srv.url,
+        env: srv.env,
+      });
+      setMcpTestRes((prev) => ({ ...prev, [srv.id]: res }));
+    } catch (err) {
+      setMcpTestRes((prev) => ({
+        ...prev,
+        [srv.id]: {
+          ok: false,
+          latency_ms: 0,
+          tools: [],
+          message: err instanceof Error ? err.message : String(err),
+        },
+      }));
+    } finally {
+      setTestingMcpId(null);
+    }
+  };
   const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [pendingAction, setPendingAction] = useState<"close" | "createBot" | null>(
     null,
@@ -814,6 +897,7 @@ export function SettingsDialog({
   }> = [
     { id: "general", label: t("settings.tabGeneral"), icon: SlidersHorizontal },
     { id: "models", label: t("settings.tabModels"), icon: Cpu },
+    { id: "mcp", label: t("settings.tabMcp"), icon: PlugCharging },
     { id: "trackers", label: t("settings.tabTrackers"), icon: LinkSimple },
     { id: "network", label: t("settings.tabNetwork"), icon: Globe },
     { id: "sandbox", label: t("settings.tabSandbox"), icon: ShieldCheck },
@@ -1047,6 +1131,38 @@ export function SettingsDialog({
                   />
                 </SettingRow>
 
+                <SettingRow
+                  label={t("settings.autoCompactLabel")}
+                  description={t("settings.autoCompactDesc")}
+                >
+                  <div className="flex items-center gap-2">
+                    <Select
+                      value={String(draft.context_compaction_threshold ?? 75)}
+                      disabled={!canEditServerFields || draft.auto_compact_enabled === false}
+                      onValueChange={(v) =>
+                        updateDraft("context_compaction_threshold", Number(v))
+                      }
+                    >
+                      <SelectTrigger className="h-8 w-[88px] text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="60">60%</SelectItem>
+                        <SelectItem value="75">75%</SelectItem>
+                        <SelectItem value="85">85%</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <Switch
+                      checked={draft.auto_compact_enabled !== false}
+                      disabled={!canEditServerFields}
+                      onCheckedChange={(checked) =>
+                        updateDraft("auto_compact_enabled", checked)
+                      }
+                      aria-label={t("settings.autoCompactLabel")}
+                    />
+                  </div>
+                </SettingRow>
+
                 <div className="flex flex-col gap-3 border-t border-border pt-5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
@@ -1096,6 +1212,203 @@ export function SettingsDialog({
                     </div>
                   )}
                 </div>
+              </div>
+            )}
+
+            {tab === "mcp" && (
+              <div className="flex flex-col gap-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="max-w-md text-xs leading-relaxed text-fg-muted">
+                    {t("settings.mcpDesc")}
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!canEditServerFields}
+                    onClick={handleAddMcpServer}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {t("settings.mcpAdd")}
+                  </Button>
+                </div>
+                {mcpList.length === 0 ? (
+                  <Card className="p-5 text-center text-xs text-fg-muted">
+                    {t("settings.mcpEmpty")}
+                  </Card>
+                ) : (
+                  mcpList.map((srv) => {
+                    const testRes = mcpTestRes[srv.id];
+                    const envText = Object.entries(srv.env ?? {})
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join("\n");
+                    return (
+                      <Card key={srv.id} className="flex flex-col gap-3 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <Input
+                              value={srv.name}
+                              disabled={!canEditServerFields}
+                              onChange={(e) =>
+                                updateMcpServer(srv.id, { name: e.target.value })
+                              }
+                              className="h-8 w-40 text-xs font-medium"
+                              placeholder={t("settings.mcpNamePlaceholder")}
+                            />
+                            <Badge variant="neutral" className="font-mono text-[10px]">
+                              {srv.id}
+                            </Badge>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <Switch
+                              checked={srv.enabled}
+                              disabled={!canEditServerFields}
+                              onCheckedChange={(checked) =>
+                                updateMcpServer(srv.id, { enabled: checked })
+                              }
+                              aria-label={srv.name}
+                            />
+                            <Button
+                              variant="ghost"
+                              size="icon-sm"
+                              disabled={!canEditServerFields}
+                              aria-label={t("common.delete")}
+                              onClick={() => handleDeleteMcpServer(srv.id)}
+                            >
+                              <Trash className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2 min-[540px]:grid-cols-3">
+                          <div className="flex flex-col gap-1">
+                            <span className="text-[11px] text-fg-muted">
+                              {t("settings.mcpTransport")}
+                            </span>
+                            <Select
+                              value={srv.transport}
+                              disabled={!canEditServerFields}
+                              onValueChange={(v) =>
+                                updateMcpServer(srv.id, {
+                                  transport: v as McpTransport,
+                                })
+                              }
+                            >
+                              <SelectTrigger className="h-8 text-xs">
+                                <SelectValue />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="stdio">stdio</SelectItem>
+                                <SelectItem value="http">HTTP / SSE</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                          {srv.transport === "stdio" ? (
+                            <>
+                              <div className="flex flex-col gap-1">
+                                <span className="text-[11px] text-fg-muted">
+                                  {t("settings.mcpCommand")}
+                                </span>
+                                <Input
+                                  value={srv.command}
+                                  disabled={!canEditServerFields}
+                                  onChange={(e) =>
+                                    updateMcpServer(srv.id, {
+                                      command: e.target.value,
+                                    })
+                                  }
+                                  placeholder="npx"
+                                  className="h-8 font-mono text-[11px]"
+                                />
+                              </div>
+                              <div className="flex flex-col gap-1">
+                                <span className="text-[11px] text-fg-muted">
+                                  {t("settings.mcpArgs")}
+                                </span>
+                                <Input
+                                  value={formatArgs(srv.args ?? [])}
+                                  disabled={!canEditServerFields}
+                                  onChange={(e) =>
+                                    updateMcpServer(srv.id, {
+                                      args: parseArgs(e.target.value),
+                                    })
+                                  }
+                                  placeholder="-y @org/mcp-server"
+                                  className="h-8 font-mono text-[11px]"
+                                />
+                              </div>
+                            </>
+                          ) : (
+                            <div className="flex flex-col gap-1 min-[540px]:col-span-2">
+                              <span className="text-[11px] text-fg-muted">
+                                {t("settings.mcpUrl")}
+                              </span>
+                              <Input
+                                value={srv.url}
+                                disabled={!canEditServerFields}
+                                onChange={(e) =>
+                                  updateMcpServer(srv.id, {
+                                    url: e.target.value,
+                                  })
+                                }
+                                placeholder="mcp.example.com/mcp"
+                                className="h-8 font-mono text-[11px]"
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] text-fg-muted">
+                            {t("settings.mcpEnvHint")}
+                          </span>
+                          <Textarea
+                            value={envText}
+                            disabled={!canEditServerFields}
+                            onChange={(e) => {
+                              const nextEnv: Record<string, string> = {};
+                              for (const line of e.target.value.split(/\r?\n/)) {
+                                const eq = line.indexOf("=");
+                                if (eq <= 0) continue;
+                                const k = line.slice(0, eq).trim();
+                                const v = line.slice(eq + 1);
+                                if (k) nextEnv[k] = v;
+                              }
+                              updateMcpServer(srv.id, { env: nextEnv });
+                            }}
+                            rows={2}
+                            placeholder="API_KEY="
+                            className="font-mono text-[11px]"
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2.5">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={!hasToken || testingMcpId === srv.id}
+                            onClick={() => void handleTestMcp(srv)}
+                          >
+                            {testingMcpId === srv.id
+                              ? t("settings.apiTesting")
+                              : t("settings.mcpTestBtn")}
+                          </Button>
+                          {testRes && (
+                            <Badge
+                              variant={testRes.ok ? "ok" : "warn"}
+                              className="max-w-[320px] truncate text-[10px]"
+                            >
+                              {testRes.ok
+                                ? t("settings.mcpToolsFound", {
+                                    count: testRes.tools.length,
+                                  })
+                                : testRes.message}
+                            </Badge>
+                          )}
+                        </div>
+                      </Card>
+                    );
+                  })
+                )}
               </div>
             )}
 

@@ -9,11 +9,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
     describe_effective_proxy, detect_installed_clis, detect_installed_editors, fetch_github_issues,
-    fetch_linear_issues, parse_editor_spec, test_api_provider_connection, test_github_connection,
-    test_linear_connection, ApiTurnConfig, ApiVendor, ClaudeCodeDriver, CodexDriver, CursorDriver,
-    DetectedEditor, DirectApiDriver, DriverRole, GeminiDriver, OpenCodeDriver, PiDriver,
-    SandboxProvider, TrackerProvider, TurnStartSpec,
+    fetch_linear_issues, is_secret_env_key, parse_editor_spec, probe_mcp_server,
+    test_api_provider_connection, test_github_connection, test_linear_connection,
+    write_mcp_config_json, ApiTurnConfig, ApiVendor, ClaudeCodeDriver, CodexDriver, CursorDriver,
+    DetectedEditor, DirectApiDriver, DriverRole, GeminiDriver, McpServerSpec, McpTransport,
+    OpenCodeDriver, PiDriver, SandboxProvider, TrackerProvider, TurnStartSpec,
 };
+use crate::context_budget::{
+    compact_channel_messages, compute_channel_budget, parse_usage_tokens_from_summary,
+    ContextBudgetSnapshot, DEFAULT_KEEP_RECENT_MESSAGES,
+};
+use crate::search_index::{SearchDocument, SearchIndex};
 use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
 use ade_policy::{CapSet, PolicyAmendmentProof};
 use ade_projector::{
@@ -421,6 +427,8 @@ pub struct AppState {
     pub settings_path: PathBuf,
     pub chat_store: Arc<Mutex<ChatStore>>,
     pub chat_events: broadcast::Sender<String>,
+    pub search_index: Arc<Mutex<SearchIndex>>,
+    pub last_search_sync_ms: Arc<AtomicU64>,
     pub in_flight_confirms: Arc<std::sync::Mutex<BTreeSet<u64>>>,
     pub cli_overrides: CliOverrides,
     pub next_log_seq: Arc<AtomicU64>,
@@ -475,6 +483,13 @@ impl AppState {
         }
         let chat_path = kernel.state_dir().join("chat.json");
         let chat_store = ChatStore::load(chat_path);
+        let search_db_path = settings_path
+            .parent()
+            .map(|p| p.join("search.db"))
+            .unwrap_or_else(|| kernel.state_dir().join("search.db"));
+        let search_index = SearchIndex::open(&search_db_path)
+            .or_else(|_| SearchIndex::open_in_memory())
+            .expect("in-memory FTS5 search index must initialize");
         let (chat_events, _) = broadcast::channel(128);
         Self {
             kernel: Arc::new(Mutex::new(kernel)),
@@ -498,6 +513,8 @@ impl AppState {
             settings_path,
             chat_store: Arc::new(Mutex::new(chat_store)),
             chat_events,
+            search_index: Arc::new(Mutex::new(search_index)),
+            last_search_sync_ms: Arc::new(AtomicU64::new(0)),
             in_flight_confirms: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             cli_overrides: CliOverrides::default(),
             next_log_seq: Arc::new(AtomicU64::new(1)),
@@ -1089,6 +1106,8 @@ fn build_api_turn_config(
     driver_kind: &str,
     bot_id: Option<&str>,
     system_prompt_override: Option<String>,
+    enable_tools: bool,
+    mcp_servers: Vec<McpServerSpec>,
 ) -> Result<ApiTurnConfig, String> {
     let vendor = ApiVendor::from_driver_id(driver_kind)
         .ok_or_else(|| format!("unknown Direct API driver '{driver_kind}'"))?;
@@ -1145,6 +1164,9 @@ fn build_api_turn_config(
         system_prompt,
         proxy_env_overrides: settings.proxy_env_overrides(),
         auto_system_proxy: settings.auto_system_proxy,
+        enable_tools,
+        max_tool_steps: if mcp_servers.is_empty() { 10 } else { 14 },
+        mcp_servers,
     })
 }
 
@@ -1992,6 +2014,9 @@ async fn test_api_provider(
         system_prompt: None,
         proxy_env_overrides: settings.proxy_env_overrides(),
         auto_system_proxy: settings.auto_system_proxy,
+        enable_tools: false,
+        max_tool_steps: 1,
+        mcp_servers: Vec::new(),
     };
 
     let result = test_api_provider_connection(&cfg).await;
@@ -2871,6 +2896,27 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             } else {
                 format!("{prompt_preamble}{turn_prompt_body}")
             };
+            let bot_mcp_specs = settings_snap.mcp_specs_for_bot(launch.bot_id.as_deref());
+            let mut mcp_cfg_guard: Option<TempMcpConfigGuard> = None;
+            let mcp_config_path = if !bot_mcp_specs.is_empty()
+                && ApiVendor::from_driver_id(&launch.driver_kind).is_none()
+            {
+                let p = launch
+                    .state_dir
+                    .join(format!("mcp-{}-{}.json", attempt_id.0, turn_num));
+                match write_mcp_config_json(&p, &bot_mcp_specs) {
+                    Ok(()) => {
+                        mcp_cfg_guard = Some(TempMcpConfigGuard { path: p.clone() });
+                        Some(p)
+                    }
+                    Err(e) => {
+                        tracing::warn!(attempt_id = attempt_id.0, error = %e, "failed to write temp MCP config");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let spec = TurnStartSpec {
                 attempt_id,
                 epoch: AttemptEpoch(1),
@@ -2887,6 +2933,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 keep_user_mcp,
                 auto_system_proxy,
                 proxy_env_overrides,
+                mcp_config_path,
                 extra_env,
             };
 
@@ -2897,6 +2944,8 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                     &launch.driver_kind,
                     launch.bot_id.as_deref(),
                     None,
+                    true,
+                    bot_mcp_specs,
                 ) {
                     Ok(api_cfg) => DirectApiDriver::new().start_api_turn(&spec, api_cfg),
                     Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
@@ -3027,6 +3076,28 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                         ActorEvent::TurnTerminated {
                             exit_code, summary, ..
                         } => {
+                            if let Some((in_tok, out_tok)) =
+                                parse_usage_tokens_from_summary(&summary)
+                            {
+                                let wi_id_opt = {
+                                    let k = state.kernel.lock().await;
+                                    k.attempts.get(&attempt_id).map(|a| a.work_item_id.0)
+                                };
+                                let ch_opt = if let Some(wid) = wi_id_opt {
+                                    let mut store = state.chat_store.lock().await;
+                                    let ch = store.work_item_channel(wid).map(str::to_string);
+                                    if let Some(ref c) = ch {
+                                        store.add_channel_token_usage(c, in_tok, out_tok);
+                                        let _ = store.save();
+                                    }
+                                    ch
+                                } else {
+                                    None
+                                };
+                                if ch_opt.is_some() {
+                                    let _ = state.chat_events.send("updated".to_string());
+                                }
+                            }
                             append_attempt_log(
                                 &state,
                                 attempt_id.0,
@@ -3101,6 +3172,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 && is_pre_execution_resume_error(&final_summary)
                 && pass_elapsed_ms < 15_000
                 && confirmed_stopped;
+            drop(mcp_cfg_guard);
 
             if should_level2_fallback {
                 append_attempt_log(
@@ -4636,6 +4708,7 @@ async fn start_readonly_review_for_attempt_inner(
             keep_user_mcp,
             auto_system_proxy,
             proxy_env_overrides,
+            mcp_config_path: None,
             extra_env: BTreeMap::new(),
         };
 
@@ -4645,6 +4718,8 @@ async fn start_readonly_review_for_attempt_inner(
                 &reviewer_clone,
                 reviewer_bot_id_clone.as_deref(),
                 Some("You are a concise, strictly read-only code reviewer.".to_string()),
+                true,
+                Vec::new(),
             ) {
                 Ok(api_cfg) => DirectApiDriver::new().start_api_turn(&spec, api_cfg),
                 Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
@@ -5611,6 +5686,16 @@ fn redact_attachment_excerpts_for_meta(prompt: &str) -> String {
     }
 }
 
+struct TempMcpConfigGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempMcpConfigGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 struct StagedAttachmentsGuard {
     dir: PathBuf,
 }
@@ -6502,9 +6587,77 @@ pub struct UpdateChatOrganizationRequest {
     pub superagent_auto_dispatch: Option<bool>,
 }
 
+fn resolve_channel_driver_and_model(settings: &UserSettings, channel_id: &str) -> (String, String) {
+    let driver = if let Some(bid) = channel_id.strip_prefix("bot:") {
+        settings
+            .bots
+            .iter()
+            .find(|b| b.id == bid)
+            .map(|b| b.driver.clone())
+            .unwrap_or_else(|| settings.default_driver.clone())
+    } else {
+        settings.default_driver.clone()
+    };
+    let model = if let Some(vendor) = ApiVendor::from_driver_id(&driver) {
+        let bot_override = channel_id
+            .strip_prefix("bot:")
+            .and_then(|bid| settings.bots.iter().find(|b| b.id == bid))
+            .map(|b| b.model_override.trim())
+            .filter(|s| !s.is_empty());
+        let pcfg = settings.api_providers.get(vendor);
+        bot_override
+            .unwrap_or_else(|| {
+                if pcfg.model.trim().is_empty() {
+                    vendor.default_model()
+                } else {
+                    pcfg.model.trim()
+                }
+            })
+            .to_string()
+    } else {
+        String::new()
+    };
+    (driver, model)
+}
+
 async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
     let settings = state.settings.read().await.clone();
-    let messages = state.chat_store.lock().await.messages().clone();
+    let (messages, channel_budgets) = {
+        let store = state.chat_store.lock().await;
+        let msgs = store.messages().clone();
+        let mut budgets = BTreeMap::new();
+        for (ch_id, ch_msgs) in &msgs {
+            let (drv, mdl) = resolve_channel_driver_and_model(&settings, ch_id);
+            budgets.insert(
+                ch_id.clone(),
+                compute_channel_budget(
+                    ch_id,
+                    ch_msgs,
+                    store.channel_summary(ch_id),
+                    store.channel_token_usage(ch_id),
+                    &drv,
+                    &mdl,
+                    settings.context_compaction_threshold,
+                ),
+            );
+        }
+        if !budgets.contains_key("superagent") {
+            let (drv, mdl) = resolve_channel_driver_and_model(&settings, "superagent");
+            budgets.insert(
+                "superagent".to_string(),
+                compute_channel_budget(
+                    "superagent",
+                    &[],
+                    store.channel_summary("superagent"),
+                    store.channel_token_usage("superagent"),
+                    &drv,
+                    &mdl,
+                    settings.context_compaction_threshold,
+                ),
+            );
+        }
+        (msgs, budgets)
+    };
     ChatStateResponse {
         superagent_router_mode: settings.superagent_router_mode,
         superagent_auto_dispatch: settings.superagent_auto_dispatch,
@@ -6513,6 +6666,7 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
         bot_category_map: settings.bot_category_map,
         pinned_channel_ids: settings.pinned_channel_ids,
         messages,
+        channel_budgets,
     }
 }
 
@@ -7103,15 +7257,43 @@ async fn chat_post_message(
     let repo_status = build_repo_status_summary(&state).await;
     let attachment_prompt_block =
         format_attachments_prompt_block(&state_dir, &validated_attachments);
+    let mut channel_summary_block = String::new();
+    if settings_snap.auto_compact_enabled {
+        let (drv, mdl) = resolve_channel_driver_and_model(&settings_snap, &channel_id);
+        let mut store = state.chat_store.lock().await;
+        let ch_msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
+        let existing_sum = store.channel_summary(&channel_id).cloned();
+        if let Some(new_sum) = compact_channel_messages(
+            &ch_msgs,
+            existing_sum.as_ref(),
+            DEFAULT_KEEP_RECENT_MESSAGES,
+            &drv,
+            &mdl,
+            settings_snap.context_compaction_threshold,
+            false,
+        ) {
+            channel_summary_block = format!(
+                "\n[Earlier conversation summary]\n{}\n",
+                new_sum.summary
+            );
+            store.set_channel_summary(channel_id.clone(), new_sum);
+            let _ = store.save();
+        } else if let Some(prev) = existing_sum {
+            channel_summary_block = format!(
+                "\n[Earlier conversation summary]\n{}\n",
+                prev.summary
+            );
+        }
+    }
     let planner_content = if attachment_prompt_block.is_empty() {
-        stored_content
+        format!("{channel_summary_block}{stored_content}")
     } else {
         let names = validated_attachments
             .iter()
             .map(|a| a.filename.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{stored_content}\n[Attachments: {names}]")
+        format!("{channel_summary_block}{stored_content}\n[Attachments: {names}]")
     };
     let planner_config = LlmPlannerConfig {
         state_dir: Some(state_dir),
@@ -7477,10 +7659,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/arbiter/settings/redetect", post(redetect_settings))
         .route("/api/v1/arbiter/providers/test", post(test_api_provider))
+        .route("/api/v1/arbiter/mcp/test", post(test_mcp_server))
         .route("/api/v1/arbiter/trackers/issues", get(list_tracker_issues))
         .route("/api/v1/arbiter/trackers/test", post(test_tracker_provider))
         .route("/api/v1/arbiter/logs/tail", get(get_logs_tail))
         .route("/api/v1/arbiter/logs/open", post(open_logs_dir))
+        .route("/api/v1/search", get(global_search))
         .route("/api/v1/arbiter/tasks", post(create_task))
         .route(
             "/api/v1/arbiter/attempts/{attempt_id}/verify-merge",
@@ -7507,6 +7691,7 @@ pub fn build_router(state: AppState) -> Router {
             post(chat_confirm_message),
         )
         .route("/api/v1/chat/organization", put(chat_update_organization))
+        .route("/api/v1/chat/compact", post(chat_compact_channel))
         .route(
             "/api/v1/chat/attachments",
             post(upload_chat_attachment)
@@ -7549,6 +7734,284 @@ pub fn build_router(state: AppState) -> Router {
     } else {
         router
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct TestMcpRequest {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    transport: McpTransport,
+    #[serde(default)]
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+}
+
+async fn test_mcp_server(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TestMcpRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let settings = state.settings.read().await.clone();
+    let prev = settings.mcp_servers.iter().find(|s| s.id == req.id.trim());
+    let mut merged_env = BTreeMap::new();
+    for (k, v) in &req.env {
+        let kt = k.trim();
+        if kt.is_empty() {
+            continue;
+        }
+        let vt = v.trim();
+        if is_secret_env_key(kt) && vt.is_empty() {
+            if let Some(old) = prev.and_then(|p| p.env.get(kt)) {
+                merged_env.insert(kt.to_string(), old.clone());
+            }
+        } else if vt != API_KEY_CLEAR_SENTINEL {
+            merged_env.insert(kt.to_string(), v.clone());
+        }
+    }
+    if let Some(p) = prev {
+        for (pk, pv) in &p.env {
+            if is_secret_env_key(pk) && !pv.is_empty() && !merged_env.contains_key(pk) {
+                merged_env.insert(pk.clone(), pv.clone());
+            }
+        }
+    }
+    let spec = McpServerSpec {
+        id: req.id.trim().to_string(),
+        name: if req.name.trim().is_empty() {
+            req.id.trim().to_string()
+        } else {
+            req.name.trim().to_string()
+        },
+        transport: req.transport,
+        command: req.command.trim().to_string(),
+        args: req.args,
+        url: req.url.trim().to_string(),
+        env: merged_env,
+    };
+    let result = probe_mcp_server(
+        &spec,
+        Duration::from_secs(10),
+        settings.auto_system_proxy,
+        &settings.proxy_env_overrides(),
+    )
+    .await;
+    tracing::info!(
+        mcp_id = %spec.id,
+        ok = result.ok,
+        tools = result.tools.len(),
+        latency_ms = result.latency_ms,
+        "mcp server probe finished"
+    );
+    Ok(Json(serde_json::to_value(result).unwrap_or_default()))
+}
+
+#[derive(Debug, Deserialize)]
+struct CompactChannelRequest {
+    channel_id: String,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct CompactChannelResponse {
+    ok: bool,
+    compacted: bool,
+    budget: ContextBudgetSnapshot,
+    chat_state: ChatStateResponse,
+}
+
+async fn chat_compact_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CompactChannelRequest>,
+) -> Result<Json<CompactChannelResponse>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let channel_id = req.channel_id.trim().to_string();
+    crate::chat::validate_channel_id(&channel_id)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let settings = state.settings.read().await.clone();
+    let (drv, mdl) = resolve_channel_driver_and_model(&settings, &channel_id);
+    let (compacted, budget) = {
+        let mut store = state.chat_store.lock().await;
+        let msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
+        let existing = store.channel_summary(&channel_id).cloned();
+        let did_compact = if let Some(new_sum) = compact_channel_messages(
+            &msgs,
+            existing.as_ref(),
+            DEFAULT_KEEP_RECENT_MESSAGES,
+            &drv,
+            &mdl,
+            settings.context_compaction_threshold,
+            req.force,
+        ) {
+            store.set_channel_summary(channel_id.clone(), new_sum);
+            let _ = store.save();
+            true
+        } else {
+            false
+        };
+        let snap = compute_channel_budget(
+            &channel_id,
+            &msgs,
+            store.channel_summary(&channel_id),
+            store.channel_token_usage(&channel_id),
+            &drv,
+            &mdl,
+            settings.context_compaction_threshold,
+        );
+        (did_compact, snap)
+    };
+    let _ = state.chat_events.send("updated".to_string());
+    let chat_state = build_chat_state_response(&state).await;
+    Ok(Json(CompactChannelResponse {
+        ok: true,
+        compacted,
+        budget,
+        chat_state,
+    }))
+}
+
+async fn sync_search_index_if_stale(state: &AppState) {
+    let now = now_ms();
+    let last = state.last_search_sync_ms.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 5_000 {
+        return;
+    }
+    state.last_search_sync_ms.store(now, Ordering::Relaxed);
+
+    let mut docs = Vec::new();
+    // 1. Chat messages across all channels.
+    {
+        let store = state.chat_store.lock().await;
+        for (ch_id, msgs) in store.messages() {
+            for m in msgs {
+                let title = if let Some(bid) = ch_id.strip_prefix("bot:") {
+                    format!("{bid} · {}", m.author_name)
+                } else {
+                    format!("{ch_id} · {}", m.author_name)
+                };
+                docs.push(SearchDocument {
+                    doc_id: format!("chat:{}", m.id),
+                    kind: "chat_message".into(),
+                    bot_id: m.bot_id.clone().unwrap_or_default(),
+                    channel_id: ch_id.clone(),
+                    work_item_id: m.linked_work_item_ids.first().copied(),
+                    title,
+                    body: m.content.clone(),
+                    source_path: String::new(),
+                    updated_at_ms: m.created_at_ms,
+                });
+            }
+        }
+    }
+    // 2. Work items from kernel snapshot.
+    {
+        let k = state.kernel.lock().await;
+        for wi in k.work_items.values() {
+            docs.push(SearchDocument {
+                doc_id: format!("wi:{}", wi.id.0),
+                kind: "work_item".into(),
+                bot_id: String::new(),
+                channel_id: String::new(),
+                work_item_id: Some(wi.id.0),
+                title: format!("#{} {}", wi.id.0, wi.title),
+                body: wi.title.clone(),
+                source_path: String::new(),
+                updated_at_ms: now,
+            });
+        }
+    }
+    // 3. Bot workspace markdown/text files.
+    let bots = state.settings.read().await.bots.clone();
+    if let Ok(ws_store) = BotWorkspaceStore::from_settings_path(&state.settings_path) {
+        for bot in bots {
+            let persona_opt = if bot.persona_prompt.trim().is_empty() {
+                None
+            } else {
+                Some(bot.persona_prompt.as_str())
+            };
+            if let Ok(listing) = ws_store.list_files(&bot.id, persona_opt) {
+                for entry in listing.files.into_iter().take(40) {
+                    if !entry.is_text || entry.bytes > 128 * 1024 {
+                        continue;
+                    }
+                    let lower = entry.rel_path.to_ascii_lowercase();
+                    if !(lower.ends_with(".md")
+                        || lower.ends_with(".txt")
+                        || lower.ends_with(".json"))
+                    {
+                        continue;
+                    }
+                    if let Ok(fc) = ws_store.read_file(&bot.id, &entry.rel_path, persona_opt) {
+                        if let Some(body) = fc.content {
+                            docs.push(SearchDocument {
+                                doc_id: format!("botfile:{}:{}", bot.id, entry.rel_path),
+                                kind: "bot_file".into(),
+                                bot_id: bot.id.clone(),
+                                channel_id: format!("bot:{}", bot.id),
+                                work_item_id: None,
+                                title: format!("{} · {}", bot.name, entry.rel_path),
+                                body,
+                                source_path: entry.rel_path,
+                                updated_at_ms: entry.updated_at_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut idx = state.search_index.lock().await;
+    if let Err(e) = idx.sync_documents(&docs) {
+        tracing::warn!(error = %e, "search index sync failed");
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GlobalSearchQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    bot_id: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn global_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<GlobalSearchQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    sync_search_index_if_stale(&state).await;
+    let idx = state.search_index.lock().await;
+    let hits = idx
+        .search(
+            &query.q,
+            query.kind.as_deref(),
+            query.bot_id.as_deref(),
+            query.limit.unwrap_or(20),
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let indexed_docs = idx.doc_count().unwrap_or(0);
+    Ok(Json(serde_json::json!({
+        "query": query.q,
+        "hits": hits,
+        "indexed_docs": indexed_docs,
+    })))
 }
 
 #[cfg(test)]

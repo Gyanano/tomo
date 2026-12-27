@@ -25,6 +25,7 @@ import type {
   CreateTaskBody,
   DetectedEditor,
   ExternalIssue,
+  GlobalSearchHit,
   InboxItem,
   KernelLocks,
   LanguageSetting,
@@ -43,6 +44,7 @@ import type {
 } from "@/lib/types";
 import {
   ApiError,
+  compactChatChannel,
   confirmChatDispatch,
   createTask,
   fetchLiveDiff,
@@ -2288,6 +2290,18 @@ export function App() {
               onToggleAutoDispatch={(next) =>
                 void handleUpdateChatOrg({ superagent_auto_dispatch: next })
               }
+              onCompactChannel={async (chId) => {
+                try {
+                  const res = await compactChatChannel(token, chId, true);
+                  setChatState(res.chat_state);
+                  toast.success(t("chat.compactDone"));
+                } catch (err) {
+                  toast.error(t("chat.compactFailed"), {
+                    description:
+                      err instanceof Error ? err.message : String(err),
+                  });
+                }
+              }}
               onChangeRouterMode={(mode) =>
                 void handleUpdateChatOrg({ superagent_router_mode: mode })
               }
@@ -2640,6 +2654,7 @@ export function App() {
             <CommandPalette
               open={paletteOpen}
               onOpenChange={setPaletteOpen}
+              token={token}
               threads={threads}
               bots={getEnabledBots(settings)}
               selectedAttemptId={effectiveAttemptId}
@@ -2649,6 +2664,17 @@ export function App() {
               onOpenRepo={() => void handlePickRepositoryFolder()}
               onSelectView={handleSelectView}
               onSelectBot={(botId) => handleSelectChannel(`bot:${botId}`)}
+              onSelectSearchHit={(hit: GlobalSearchHit) => {
+                if (hit.kind === "work_item" && hit.work_item_id) {
+                  handleSelectThread(hit.work_item_id);
+                } else if (hit.kind === "bot_file" && hit.bot_id) {
+                  handleSelectChannel(`bot:${hit.bot_id}`);
+                  setRightSidebarTab("workspace");
+                  setInspectorOpen(true);
+                } else if (hit.channel_id) {
+                  handleSelectChannel(hit.channel_id);
+                }
+              }}
               onSelectThread={handleSelectThread}
               onNewThread={() => handleNewThread([])}
               onToggleInspector={() => setInspectorOpen((p) => !p)}

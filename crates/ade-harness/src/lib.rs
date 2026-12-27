@@ -1,6 +1,8 @@
 pub mod api_driver;
+pub mod api_tools;
 pub mod driver;
 pub mod filter;
+pub mod mcp_hub;
 pub mod sandbox;
 pub mod supervisor;
 pub mod trackers;
@@ -8,6 +10,11 @@ pub mod trackers;
 pub use api_driver::{
     test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
     DirectApiDriver,
+};
+pub use mcp_hub::{
+    build_mcp_config_json, call_mcp_tool, is_secret_env_key, probe_mcp_server,
+    validate_mcp_server_spec, write_mcp_config_json, McpProbeResult, McpServerSpec, McpToolInfo,
+    McpTransport,
 };
 pub use trackers::{
     fetch_github_issues, fetch_linear_issues, test_github_connection, test_linear_connection,

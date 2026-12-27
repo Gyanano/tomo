@@ -348,6 +348,7 @@ export interface ChatStateResponse {
   bot_category_map: Record<string, string>;
   pinned_channel_ids: string[];
   messages: Record<string, ChatMessage[]>;
+  channel_budgets?: Record<string, ContextBudgetSnapshot>;
 }
 
 export interface SendChatMessageBody {
@@ -720,6 +721,73 @@ export interface LogsTailResponse {
   lines: string[];
 }
 
+export type McpTransport = "stdio" | "http";
+
+export interface McpServerEntry {
+  id: string;
+  name: string;
+  transport: McpTransport;
+  enabled: boolean;
+  command: string;
+  args: string[];
+  url: string;
+  env: Record<string, string>;
+  allowed_bots: string[];
+}
+
+export interface McpToolInfo {
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+}
+
+export interface McpProbeResult {
+  ok: boolean;
+  latency_ms: number;
+  tools: McpToolInfo[];
+  message: string;
+}
+
+export interface ContextBudgetSnapshot {
+  channel_id: string;
+  estimated_tokens: number;
+  context_window: number;
+  usage_ratio: number;
+  message_count: number;
+  compacted_count: number;
+  has_summary: boolean;
+  summary_updated_at_ms?: number | null;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  auto_compact_threshold: number;
+}
+
+export interface CompactChannelResponse {
+  ok: boolean;
+  compacted: boolean;
+  budget: ContextBudgetSnapshot;
+  chat_state: ChatStateResponse;
+}
+
+export interface GlobalSearchHit {
+  doc_id: string;
+  kind: "bot_file" | "chat_message" | "work_item" | string;
+  bot_id?: string | null;
+  channel_id?: string | null;
+  work_item_id?: number | null;
+  title: string;
+  snippet: string;
+  source_path?: string | null;
+  score: number;
+  updated_at_ms: number;
+}
+
+export interface GlobalSearchResponse {
+  query: string;
+  hits: GlobalSearchHit[];
+  indexed_docs: number;
+}
+
 export interface UserSettings {
   language: LanguageSetting;
   theme: ThemeMode;
@@ -741,6 +809,9 @@ export interface UserSettings {
   opencode_keep_user_mcp?: boolean;
   pi_keep_user_mcp?: boolean;
   cursor_keep_user_mcp?: boolean;
+  mcp_servers?: McpServerEntry[];
+  auto_compact_enabled?: boolean;
+  context_compaction_threshold?: number;
   api_providers?: ApiProvidersSettings;
   trackers?: TrackerIntegrationsSettings;
   auto_system_proxy: boolean;

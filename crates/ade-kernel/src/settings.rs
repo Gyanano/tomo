@@ -7,7 +7,10 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ade_harness::{detect_installed_editors, parse_editor_spec, ApiVendor};
+use ade_harness::{
+    detect_installed_editors, is_secret_env_key, parse_editor_spec, validate_mcp_server_spec,
+    ApiVendor, McpServerSpec, McpTransport,
+};
 use serde::{Deserialize, Serialize};
 #[cfg(not(unix))]
 use tempfile::NamedTempFile;
@@ -126,6 +129,7 @@ pub const ALLOWED_BOT_DRIVERS: &[&str] = &[
 ];
 pub const ALLOWED_REASONING_EFFORTS: &[&str] = &["off", "low", "medium", "high"];
 pub const API_KEY_CLEAR_SENTINEL: &str = "__TOMO_CLEAR_KEY__";
+pub const MAX_MCP_SERVERS: usize = 32;
 pub const MAX_WORKFLOWS: usize = 20;
 pub const MAX_BOTS: usize = 20;
 pub const MAX_ALLOWED_REPO_PATHS: usize = 16;
@@ -474,6 +478,44 @@ pub fn default_bot_category_map() -> BTreeMap<String, String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub transport: McpTransport,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allowed_bots: Vec<String>,
+}
+
+impl McpServerEntry {
+    pub fn to_spec(&self) -> McpServerSpec {
+        McpServerSpec {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            transport: self.transport,
+            command: self.command.clone(),
+            args: self.args.clone(),
+            url: self.url.clone(),
+            env: self.env.clone(),
+        }
+    }
+}
+
+fn default_compact_threshold() -> u8 {
+    75
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
     pub language: String,
@@ -496,6 +538,12 @@ pub struct UserSettings {
     pub opencode_keep_user_mcp: bool,
     pub pi_keep_user_mcp: bool,
     pub cursor_keep_user_mcp: bool,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerEntry>,
+    #[serde(default = "default_true")]
+    pub auto_compact_enabled: bool,
+    #[serde(default = "default_compact_threshold")]
+    pub context_compaction_threshold: u8,
     #[serde(default)]
     pub api_providers: ApiProvidersSettings,
     #[serde(default)]
@@ -688,6 +736,9 @@ impl Default for UserSettings {
             opencode_keep_user_mcp: false,
             pi_keep_user_mcp: false,
             cursor_keep_user_mcp: false,
+            mcp_servers: Vec::new(),
+            auto_compact_enabled: true,
+            context_compaction_threshold: 75,
             api_providers: ApiProvidersSettings::default(),
             trackers: TrackerIntegrationsSettings::default(),
             auto_system_proxy: true,
@@ -872,6 +923,61 @@ impl UserSettings {
         } else {
             gh_in
         };
+        // Merge write-only secret env keys on shared MCP servers.
+        for srv in &mut self.mcp_servers {
+            let prev_srv = existing.mcp_servers.iter().find(|s| s.id == srv.id);
+            let mut next_env = BTreeMap::new();
+            for (k, v) in &srv.env {
+                let kt = k.trim().to_string();
+                if kt.is_empty() {
+                    continue;
+                }
+                let vt = v.trim();
+                if is_secret_env_key(&kt) {
+                    if vt == API_KEY_CLEAR_SENTINEL {
+                        continue;
+                    } else if vt.is_empty() {
+                        if let Some(prev) = prev_srv.and_then(|ps| ps.env.get(&kt)) {
+                            if !prev.is_empty() {
+                                next_env.insert(kt, prev.clone());
+                            }
+                        }
+                    } else {
+                        next_env.insert(kt, vt.to_string());
+                    }
+                } else {
+                    next_env.insert(kt, v.clone());
+                }
+            }
+            if let Some(ps) = prev_srv {
+                for (pk, pv) in &ps.env {
+                    if is_secret_env_key(pk)
+                        && !pv.is_empty()
+                        && !srv.env.contains_key(pk)
+                    {
+                        next_env.insert(pk.clone(), pv.clone());
+                    }
+                }
+            }
+            srv.env = next_env;
+        }
+    }
+
+    pub fn mcp_specs_for_bot(&self, bot_id: Option<&str>) -> Vec<McpServerSpec> {
+        self.mcp_servers
+            .iter()
+            .filter(|s| s.enabled)
+            .filter(|s| {
+                if s.allowed_bots.is_empty() {
+                    true
+                } else if let Some(bid) = bot_id {
+                    s.allowed_bots.iter().any(|b| b == bid)
+                } else {
+                    false
+                }
+            })
+            .map(|s| s.to_spec())
+            .collect()
     }
 
     pub fn resolve_linear_api_key(&self) -> Option<(String, String)> {
@@ -961,6 +1067,13 @@ impl UserSettings {
         }
         copy.trackers.linear.api_key.clear();
         copy.trackers.github.token.clear();
+        for srv in &mut copy.mcp_servers {
+            for (k, v) in srv.env.iter_mut() {
+                if is_secret_env_key(k) {
+                    v.clear();
+                }
+            }
+        }
         copy
     }
 
@@ -1469,6 +1582,25 @@ pub fn validate_settings(
         ));
     }
 
+    if !(50..=95).contains(&settings.context_compaction_threshold) {
+        return Err(format!(
+            "invalid context_compaction_threshold {} (expected 50..=95)",
+            settings.context_compaction_threshold
+        ));
+    }
+    if settings.mcp_servers.len() > MAX_MCP_SERVERS {
+        return Err(format!(
+            "mcp_servers exceeds max {MAX_MCP_SERVERS} entries"
+        ));
+    }
+    let mut seen_mcp_ids = BTreeSet::new();
+    for srv in &settings.mcp_servers {
+        let spec = srv.to_spec();
+        validate_mcp_server_spec(&spec).map_err(|e| format!("mcp_servers: {e}"))?;
+        if !seen_mcp_ids.insert(srv.id.trim().to_string()) {
+            return Err(format!("duplicate MCP server id '{}'", srv.id.trim()));
+        }
+    }
     // F-10: Validate non-empty editor strictly via shared ade_harness::parse_editor_spec.
     if !settings.editor.is_empty() {
         parse_editor_spec(&settings.editor).map_err(|e| format!("editor: {e}"))?;
