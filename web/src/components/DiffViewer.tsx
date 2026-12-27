@@ -3,6 +3,12 @@ import { FileCode, ShieldWarning } from "@phosphor-icons/react";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "@/components/ui/accordion";
 
 interface DiffRow {
   kind: "meta" | "hunk" | "add" | "del" | "ctx";
@@ -142,6 +148,11 @@ export function DiffViewer({
     return parsed.filter((f) => f.path === selectedFile);
   }, [parsed, selectedFile]);
 
+  const defaultOpenKeys = useMemo(
+    () => visibleSections.map((s, idx) => `${s.path}-${idx}`),
+    [visibleSections],
+  );
+
   const statsMap = useMemo(() => {
     const m = new Map<string, { add: number; del: number }>();
     for (const f of parsed) {
@@ -151,9 +162,9 @@ export function DiffViewer({
   }, [parsed]);
 
   return (
-    <div className="flex flex-col gap-3 min-w-0 max-w-full">
+    <div className="flex min-w-0 max-w-full flex-col gap-3">
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex min-w-0 items-center gap-1.5">
           <span className="text-[11px] font-medium text-fg-muted">
             {allFiles.length === 1
               ? t("diff.fileChanged", { count: allFiles.length })
@@ -169,14 +180,14 @@ export function DiffViewer({
       </div>
 
       {allFiles.length > 0 && (
-        <div className="rounded-md border border-border bg-bg-base overflow-hidden">
+        <div className="overflow-hidden rounded-md border border-border bg-bg-base">
           <button
             type="button"
             onClick={() => setSelectedFile("__all__")}
             className={cn(
-              "flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] border-b border-border transition-colors",
+              "flex w-full items-center justify-between gap-2 border-b border-border px-2.5 py-1.5 text-left text-[11px] transition-colors",
               selectedFile === "__all__"
-                ? "bg-bg-elevated text-fg font-medium"
+                ? "bg-bg-elevated font-medium text-fg"
                 : "text-fg-muted hover:bg-bg-hover hover:text-fg",
             )}
           >
@@ -185,7 +196,7 @@ export function DiffViewer({
               {allFiles.length}
             </span>
           </button>
-          <div className="max-h-40 overflow-y-auto thin-scroll divide-y divide-border/60">
+          <div className="max-h-40 divide-y divide-border/60 overflow-y-auto thin-scroll">
             {allFiles.map((filePath) => {
               const st = statsMap.get(filePath);
               const isProtected = protectedSet.has(filePath);
@@ -201,7 +212,7 @@ export function DiffViewer({
                       : "text-fg-muted hover:bg-bg-hover hover:text-fg",
                   )}
                 >
-                  <span className="flex items-center gap-1.5 min-w-0">
+                  <span className="flex min-w-0 items-center gap-1.5">
                     {isProtected ? (
                       <ShieldWarning className="h-3.5 w-3.5 shrink-0 text-status-warn" />
                     ) : (
@@ -210,7 +221,7 @@ export function DiffViewer({
                     <span className="truncate font-mono">{filePath}</span>
                   </span>
                   {st && (st.add > 0 || st.del > 0) && (
-                    <span className="flex items-center gap-1 font-mono text-[10px] shrink-0">
+                    <span className="flex shrink-0 items-center gap-1 font-mono text-[10px]">
                       <span className="text-status-ok">+{st.add}</span>
                       <span className="text-status-danger">-{st.del}</span>
                     </span>
@@ -227,54 +238,66 @@ export function DiffViewer({
           {diffText.trim() ? t("diff.noMatch") : t("diff.noneYet")}
         </div>
       ) : (
-        <div className="flex flex-col gap-3">
-          {visibleSections.map((section, idx) => (
-            <div
-              key={`${section.path}-${idx}`}
-              className="rounded-md border border-border bg-bg-base overflow-hidden"
-            >
-              <div className="flex items-center justify-between gap-2 min-w-0 border-b border-border bg-bg-elevated px-2.5 py-1.5">
-                <span className="truncate flex-1 min-w-0 font-mono text-[11px] font-medium text-fg">
-                  {section.path}
-                </span>
-                <span className="flex items-center gap-1.5 font-mono text-[10px] shrink-0 whitespace-nowrap">
-                  {protectedSet.has(section.path) && (
-                    <Badge variant="warn">{t("diff.protectedBadge")}</Badge>
-                  )}
-                  <span className="text-status-ok">+{section.additions}</span>
-                  <span className="text-status-danger">-{section.deletions}</span>
-                </span>
-              </div>
-              <div className="overflow-x-auto min-w-0 max-w-full thin-scroll">
-                <table className="w-full border-collapse font-mono text-[11px] leading-[1.5]">
-                  <tbody>
-                    {section.rows.map((row, rIdx) => (
-                      <tr
-                        key={rIdx}
-                        className={cn(
-                          row.kind === "add" && "diff-line-add",
-                          row.kind === "del" && "diff-line-del",
-                          row.kind === "hunk" && "diff-line-hunk",
-                          row.kind === "meta" && "text-fg-subtle bg-bg-surface/60",
-                        )}
-                      >
-                        <td className="w-8 select-none px-1.5 text-right text-[10px] text-fg-subtle/70 align-top">
-                          {row.oldLine ?? ""}
-                        </td>
-                        <td className="w-8 select-none px-1.5 text-right text-[10px] text-fg-subtle/70 align-top border-r border-border/50">
-                          {row.newLine ?? ""}
-                        </td>
-                        <td className="whitespace-pre px-2.5 align-top">
-                          {row.text}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          ))}
-        </div>
+        <Accordion
+          key={`${selectedFile}-${defaultOpenKeys.length}`}
+          type="multiple"
+          defaultValue={defaultOpenKeys}
+          className="flex flex-col gap-2.5"
+        >
+          {visibleSections.map((section, idx) => {
+            const key = `${section.path}-${idx}`;
+            return (
+              <AccordionItem key={key} value={key}>
+                <AccordionTrigger className="bg-bg-elevated px-2.5 py-1.5">
+                  <div className="flex min-w-0 flex-1 items-center justify-between gap-2 pr-1">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-medium text-fg">
+                      {section.path}
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5 whitespace-nowrap font-mono text-[10px]">
+                      {protectedSet.has(section.path) && (
+                        <Badge variant="warn">{t("diff.protectedBadge")}</Badge>
+                      )}
+                      <span className="text-status-ok">+{section.additions}</span>
+                      <span className="text-status-danger">
+                        -{section.deletions}
+                      </span>
+                    </span>
+                  </div>
+                </AccordionTrigger>
+                <AccordionContent>
+                  <div className="max-w-full min-w-0 overflow-x-auto border-t border-border thin-scroll">
+                    <table className="w-full border-collapse font-mono text-[11px] leading-[1.5]">
+                      <tbody>
+                        {section.rows.map((row, rIdx) => (
+                          <tr
+                            key={rIdx}
+                            className={cn(
+                              row.kind === "add" && "diff-line-add",
+                              row.kind === "del" && "diff-line-del",
+                              row.kind === "hunk" && "diff-line-hunk",
+                              row.kind === "meta" &&
+                                "bg-bg-surface/60 text-fg-subtle",
+                            )}
+                          >
+                            <td className="w-8 select-none px-1.5 text-right align-top text-[10px] text-fg-subtle/70">
+                              {row.oldLine ?? ""}
+                            </td>
+                            <td className="w-8 select-none border-r border-border/50 px-1.5 text-right align-top text-[10px] text-fg-subtle/70">
+                              {row.newLine ?? ""}
+                            </td>
+                            <td className="whitespace-pre px-2.5 align-top">
+                              {row.text}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </AccordionContent>
+              </AccordionItem>
+            );
+          })}
+        </Accordion>
       )}
     </div>
   );

@@ -11,11 +11,17 @@ export const DialogClose = DialogPrimitive.Close;
 
 export const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Overlay>,
-  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay>
->(({ className, ...props }, ref) => (
+  React.ComponentPropsWithoutRef<typeof DialogPrimitive.Overlay> & {
+    fast?: boolean;
+  }
+>(({ className, fast = false, ...props }, ref) => (
   <DialogPrimitive.Overlay
     ref={ref}
-    className={cn("fixed inset-0 z-50 bg-black/60", className)}
+    className={cn(
+      fast ? "tomo-palette-overlay" : "tomo-overlay",
+      "fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px]",
+      className,
+    )}
     {...props}
   />
 ));
@@ -25,15 +31,17 @@ export const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
     hideClose?: boolean;
+    fast?: boolean;
   }
->(({ className, children, hideClose = false, ...props }, ref) => {
+>(({ className, children, hideClose = false, fast = false, ...props }, ref) => {
   const { t } = useI18n();
   return (
     <DialogPortal>
-      <DialogOverlay />
+      <DialogOverlay fast={fast} />
       <DialogPrimitive.Content
         ref={ref}
         className={cn(
+          fast ? "tomo-palette" : "tomo-dialog",
           "fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-lg border border-border-strong bg-bg-surface text-fg shadow-panel focus:outline-none",
           className,
         )}
@@ -43,7 +51,7 @@ export const DialogContent = React.forwardRef<
         {!hideClose && (
           <DialogPrimitive.Close
             aria-label={t("common.closeDialog")}
-            className="absolute right-3 top-3 inline-flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-bg-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            className="press-scale absolute right-3 top-3 inline-flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-bg-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <X className="h-4 w-4" />
           </DialogPrimitive.Close>

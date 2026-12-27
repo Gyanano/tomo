@@ -1,0 +1,165 @@
+import {
+  useEffect,
+  useRef,
+  type FormEvent,
+  type KeyboardEvent,
+  type ReactNode,
+  type TextareaHTMLAttributes,
+} from "react";
+import { ArrowUp, Lock, SpinnerGap, Stop, WarningCircle } from "@phosphor-icons/react";
+import { cn } from "@/lib/utils";
+import { Button } from "@/components/ui/button";
+
+export type PromptSubmitStatus = "ready" | "submitted" | "streaming" | "error";
+
+export function PromptInput({
+  onSubmit,
+  className,
+  children,
+}: {
+  onSubmit: () => void;
+  className?: string;
+  children: ReactNode;
+}) {
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    onSubmit();
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className={cn(
+        "flex flex-col rounded-lg border border-border bg-bg-elevated p-2 transition-colors focus-within:border-accent",
+        className,
+      )}
+    >
+      {children}
+    </form>
+  );
+}
+
+export function PromptInputTextarea({
+  className,
+  onSubmitShortcut,
+  value,
+  ...props
+}: TextareaHTMLAttributes<HTMLTextAreaElement> & {
+  onSubmitShortcut?: () => void;
+}) {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(168, Math.max(36, el.scrollHeight))}px`;
+  }, [value]);
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    props.onKeyDown?.(e);
+    if (e.defaultPrevented) return;
+    if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      onSubmitShortcut?.();
+    }
+  };
+
+  return (
+    <textarea
+      ref={ref}
+      value={value}
+      rows={1}
+      onKeyDown={handleKeyDown}
+      className={cn(
+        "max-h-[168px] min-h-[36px] w-full resize-none bg-transparent px-1.5 py-1.5 text-[13px] leading-relaxed text-fg placeholder:text-fg-subtle outline-none disabled:cursor-not-allowed disabled:opacity-50 thin-scroll",
+        className,
+      )}
+      {...props}
+    />
+  );
+}
+
+export function PromptInputToolbar({
+  className,
+  children,
+}: {
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={cn("mt-1 flex items-center justify-between gap-2", className)}>
+      {children}
+    </div>
+  );
+}
+
+export function PromptInputTools({
+  className,
+  children,
+}: {
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={cn("flex min-w-0 flex-wrap items-center gap-1.5", className)}>
+      {children}
+    </div>
+  );
+}
+
+export function PromptInputSubmit({
+  status = "ready",
+  disabled = false,
+  locked = false,
+  onStop,
+  ariaLabel,
+  className,
+}: {
+  status?: PromptSubmitStatus;
+  disabled?: boolean;
+  locked?: boolean;
+  onStop?: () => void;
+  ariaLabel: string;
+  className?: string;
+}) {
+  const isStreaming = status === "streaming";
+  const isSubmitted = status === "submitted";
+  const isError = status === "error";
+
+  if (isStreaming && onStop) {
+    return (
+      <Button
+        type="button"
+        variant="danger"
+        size="icon"
+        onClick={onStop}
+        aria-label={ariaLabel}
+        className={cn("h-7 w-7 rounded-md", className)}
+      >
+        <Stop className="h-3.5 w-3.5" weight="fill" />
+      </Button>
+    );
+  }
+
+  return (
+    <Button
+      type="submit"
+      variant={isError ? "danger" : "default"}
+      size="icon"
+      disabled={disabled || isSubmitted}
+      aria-label={ariaLabel}
+      className={cn("h-7 w-7 rounded-md", className)}
+    >
+      {isSubmitted ? (
+        <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+      ) : locked ? (
+        <Lock className="h-3.5 w-3.5" />
+      ) : isError ? (
+        <WarningCircle className="h-3.5 w-3.5" />
+      ) : (
+        <ArrowUp className="h-3.5 w-3.5" weight="bold" />
+      )}
+    </Button>
+  );
+}

@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="tomoTileGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#171717" />
+      <stop offset="100%" stop-color="#090909" />
+    </linearGradient>
+  </defs>
+
+  <!-- macOS standard squircle tile -->
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tomoTileGrad)" />
+  <rect
+    x="102"
+    y="102"
+    width="820"
+    height="820"
+    rx="183"
+    fill="none"
+    stroke="rgba(255,255,255,0.12)"
+    stroke-width="4"
+  />
+
+  <!-- Minimalist B&W "T" lead bot + 2 cute companion mini-bots (single flat white color, zero seams) -->
+  <g transform="translate(162, 162) scale(10.9375)">
+    <!-- Single unified geometric "T" silhouette with smooth concave shoulder fillets -->
+    <path
+      d="M 16.5 13
+         H 47.5
+         A 8.5 8.5 0 0 1 56 21.5
+         V 22.5
+         A 8.5 8.5 0 0 1 47.5 31
+         H 43
+         A 4 4 0 0 0 39 35
+         V 44.5
+         A 7 7 0 0 1 32 51.5
+         A 7 7 0 0 1 25 44.5
+         V 35
+         A 4 4 0 0 0 21 31
+         H 16.5
+         A 8.5 8.5 0 0 1 8 22.5
+         V 21.5
+         A 8.5 8.5 0 0 1 16.5 13
+         Z"
+      fill="#FAFAFA"
+    />
+
+    <!-- Cute wide-set pill eyes on main T visor -->
+    <rect x="20.2" y="18.2" width="5" height="7.6" rx="2.5" fill="#0A0A0A" />
+    <rect x="38.8" y="18.2" width="5" height="7.6" rx="2.5" fill="#0A0A0A" />
+
+    <!-- Left companion mini-bot (cute rounded pill with tiny eyes) -->
+    <rect x="9.5" y="39" width="11.5" height="10" rx="5" fill="#FAFAFA" />
+    <circle cx="13.4" cy="44" r="1.15" fill="#0A0A0A" />
+    <circle cx="17.1" cy="44" r="1.15" fill="#0A0A0A" />
+
+    <!-- Right companion mini-bot -->
+    <rect x="43" y="39" width="11.5" height="10" rx="5" fill="#FAFAFA" />
+    <circle cx="46.9" cy="44" r="1.15" fill="#0A0A0A" />
+    <circle cx="50.6" cy="44" r="1.15" fill="#0A0A0A" />
+  </g>
+</svg>

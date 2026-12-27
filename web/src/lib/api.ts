@@ -13,7 +13,30 @@ import type {
   ViewsSnapshot,
 } from "./types";
 
+let runtimeBaseUrl = "";
+let runtimeToken: string | null = null;
+
+export function setApiRuntimeConfig(config: {
+  baseUrl?: string | null;
+  token?: string | null;
+}): void {
+  const rawBase = config.baseUrl?.trim() ?? "";
+  runtimeBaseUrl = rawBase.replace(/\/+$/, "");
+  if (config.token !== undefined) {
+    runtimeToken = config.token && config.token.trim().length > 0
+      ? config.token.trim()
+      : null;
+  }
+}
+
+export function resolveApiUrl(path: string): string {
+  if (!runtimeBaseUrl) return path;
+  if (/^https?:\/\//i.test(path)) return path;
+  return `${runtimeBaseUrl}${path.startsWith("/") ? path : `/${path}`}`;
+}
+
 export function readArbiterToken(): string | null {
+  if (runtimeToken) return runtimeToken;
   try {
     const hash = window.location.hash.startsWith("#")
       ? window.location.hash.slice(1)
@@ -66,7 +89,7 @@ async function getJson<T>(
   if (token) {
     headers["X-ADE-Arbiter-Token"] = token;
   }
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     method: "GET",
     headers,
     cache: "no-store",
@@ -91,7 +114,7 @@ async function sendJson<T>(
   if (token) {
     headers["X-ADE-Arbiter-Token"] = token;
   }
-  const res = await fetch(url, {
+  const res = await fetch(resolveApiUrl(url), {
     method,
     headers,
     body: JSON.stringify(body),
@@ -206,11 +229,15 @@ export function requestReview(
   token: string | null,
   attemptId: number,
   reviewerDriver?: string,
+  reviewerBotId?: string,
 ): Promise<ReviewResponse> {
+  const payload: Record<string, string> = {};
+  if (reviewerDriver) payload.reviewer_driver = reviewerDriver;
+  if (reviewerBotId) payload.reviewer_bot_id = reviewerBotId;
   return postJson<ReviewResponse>(
     `/api/v1/arbiter/attempts/${attemptId}/review`,
     token,
-    reviewerDriver ? { reviewer_driver: reviewerDriver } : {},
+    payload,
   );
 }
 
@@ -249,6 +276,12 @@ export function openEditor(
 }
 
 export function wsReadonlyUrl(): string {
+  if (runtimeBaseUrl) {
+    const wsBase = runtimeBaseUrl
+      .replace(/^https:/i, "wss:")
+      .replace(/^http:/i, "ws:");
+    return `${wsBase}/ws/readonly`;
+  }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}/ws/readonly`;
 }

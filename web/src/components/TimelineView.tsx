@@ -1,6 +1,10 @@
 import { ArrowRight } from "@phosphor-icons/react";
 import type { ViewsSnapshot } from "@/lib/types";
-import { translateState, useI18n } from "@/lib/i18n";
+import { useI18n } from "@/lib/i18n";
+import {
+  humanizeTimelineReason,
+  humanizeTimelineState,
+} from "@/lib/humanize";
 import { stateTone } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -84,18 +88,18 @@ export function TimelineView({
                             #{tr.seq_id}
                           </span>
                           <span className="text-fg-muted">
-                            {translateState(t, tr.from)}
+                            {humanizeTimelineState(t, tr.from)}
                           </span>
                           <ArrowRight className="h-3 w-3 text-fg-subtle" />
                           <Badge variant={stateTone(tr.to)}>
-                            {translateState(t, tr.to)}
+                            {humanizeTimelineState(t, tr.to)}
                           </Badge>
                           {tr.reason && (
                             <span
-                              className="max-w-[160px] truncate text-[10px] text-fg-subtle"
-                              title={tr.reason}
+                              className="max-w-[200px] truncate text-[10px] text-fg-subtle"
+                              title={humanizeTimelineReason(t, tr.reason)}
                             >
-                              ({tr.reason})
+                              {humanizeTimelineReason(t, tr.reason)}
                             </span>
                           )}
                         </div>

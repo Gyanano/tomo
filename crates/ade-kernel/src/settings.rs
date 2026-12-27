@@ -1,12 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(not(unix))]
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ade_harness::{detect_installed_editors, parse_editor_spec};
 use serde::{Deserialize, Serialize};
+#[cfg(not(unix))]
 use tempfile::NamedTempFile;
 use tracing::warn;
+
+#[cfg(unix)]
+static SETTINGS_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const ALLOWED_LANGUAGES: &[&str] = &[
     "auto", "en", "zh-CN", "zh-TW", "ja", "ko", "es", "fr", "de",
@@ -16,7 +24,16 @@ pub const ALLOWED_DRIVERS: &[&str] = &["claude", "codex", "compare", "mock"];
 pub const ALLOWED_REVIEW_DRIVERS: &[&str] = &["auto", "claude", "codex", "mock"];
 pub const ALLOWED_SANDBOX_TIERS: &[&str] = &["native", "local"];
 pub const ALLOWED_WORKFLOW_MODES: &[&str] = &["single", "compare", "fullstack_dag"];
+pub const ALLOWED_BOT_AVATARS: &[&str] = &[
+    "octopus-coral",
+    "jelly-violet",
+    "otter-sky",
+    "fox-amber",
+    "owl-emerald",
+];
+pub const ALLOWED_BOT_DRIVERS: &[&str] = &["claude", "codex", "mock"];
 pub const MAX_WORKFLOWS: usize = 20;
+pub const MAX_BOTS: usize = 20;
 pub const MAX_SETTINGS_BYTES: u64 = 128 * 1024;
 
 const FORBIDDEN_VERIFY_PROGRAMS: &[&str] = &[
@@ -56,41 +73,37 @@ const FORBIDDEN_VERIFY_PROGRAMS: &[&str] = &[
 ];
 
 #[cfg(unix)]
-fn unix_o_nofollow() -> i32 {
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
+struct OwnedTempFileGuard<'a> {
+    dir_fd: &'a std::os::fd::OwnedFd,
+    name: String,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl<'a> OwnedTempFileGuard<'a> {
+    fn new(dir_fd: &'a std::os::fd::OwnedFd, name: String) -> Self {
+        Self {
+            dir_fd,
+            name,
+            armed: true,
+        }
     }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        0o0100000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    {
-        0o0400000
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        0
+
+    fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 #[cfg(unix)]
-fn unix_o_nonblock() -> i32 {
-    #[cfg(target_os = "macos")]
-    {
-        0x0004
-    }
-    #[cfg(target_os = "linux")]
-    {
-        0o0004000
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        0
+impl Drop for OwnedTempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = nix::unistd::unlinkat(
+                self.dir_fd,
+                self.name.as_str(),
+                nix::unistd::UnlinkatFlags::NoRemoveDir,
+            );
+        }
     }
 }
 
@@ -121,6 +134,22 @@ pub struct WorkflowPreset {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotProfile {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub avatar: String,
+    pub driver: String,
+    pub sandbox_tier: String,
+    #[serde(default)]
+    pub persona_prompt: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
     pub language: String,
@@ -143,6 +172,8 @@ pub struct UserSettings {
     pub default_verify_program: String,
     pub default_verify_args: Vec<String>,
     pub workflows: Vec<WorkflowPreset>,
+    #[serde(default = "default_bots")]
+    pub bots: Vec<BotProfile>,
 }
 
 fn default_editor_command() -> String {
@@ -233,6 +264,55 @@ pub fn default_workflows() -> Vec<WorkflowPreset> {
     ]
 }
 
+pub fn default_bots() -> Vec<BotProfile> {
+    vec![
+        BotProfile {
+            id: "bot-arch".to_string(),
+            name: "阿克".to_string(),
+            role: "架构工程师".to_string(),
+            avatar: "otter-sky".to_string(),
+            driver: "claude".to_string(),
+            sandbox_tier: "native".to_string(),
+            persona_prompt: "Focus on clean architecture, invariants, edge cases, and minimal modular changes.".to_string(),
+            enabled: true,
+            builtin: true,
+        },
+        BotProfile {
+            id: "bot-codex".to_string(),
+            name: "柯德".to_string(),
+            role: "后端与严审官".to_string(),
+            avatar: "octopus-coral".to_string(),
+            driver: "codex".to_string(),
+            sandbox_tier: "native".to_string(),
+            persona_prompt: "Prioritize backend correctness, concurrency safety, strict validation, and rigorous code review.".to_string(),
+            enabled: true,
+            builtin: true,
+        },
+        BotProfile {
+            id: "bot-ui".to_string(),
+            name: "小艺".to_string(),
+            role: "界面工程师".to_string(),
+            avatar: "jelly-violet".to_string(),
+            driver: "claude".to_string(),
+            sandbox_tier: "native".to_string(),
+            persona_prompt: "Craft minimalist, high-contrast, accessible UI with symmetric spacing and fluid physical motion.".to_string(),
+            enabled: true,
+            builtin: true,
+        },
+        BotProfile {
+            id: "bot-mock".to_string(),
+            name: "演练".to_string(),
+            role: "离线助手".to_string(),
+            avatar: "owl-emerald".to_string(),
+            driver: "mock".to_string(),
+            sandbox_tier: "native".to_string(),
+            persona_prompt: "Offline mock teammate for rapid workflow rehearsals and sandbox verification.".to_string(),
+            enabled: true,
+            builtin: true,
+        },
+    ]
+}
+
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
@@ -256,6 +336,7 @@ impl Default for UserSettings {
             default_verify_program: String::new(),
             default_verify_args: Vec::new(),
             workflows: default_workflows(),
+            bots: default_bots(),
         }
     }
 }
@@ -282,6 +363,19 @@ pub fn redact_proxy_url(raw: &str) -> String {
 }
 
 impl UserSettings {
+    /// Returns a normalized copy with trimmed `BotProfile` text fields (`id`, `name`, `role`,
+    /// `persona_prompt`) so validated and persisted data stay strictly consistent (F-10).
+    pub fn normalized(&self) -> Self {
+        let mut copy = self.clone();
+        for bot in &mut copy.bots {
+            bot.id = bot.id.trim().to_string();
+            bot.name = bot.name.trim().to_string();
+            bot.role = bot.role.trim().to_string();
+            bot.persona_prompt = bot.persona_prompt.trim().to_string();
+        }
+        copy
+    }
+
     /// Returns a redacted copy safe for unauthenticated read-only query endpoints (F-01):
     /// masks proxy URL userinfo credentials (`user:pass@`) so local unauthenticated callers
     /// can never read embedded proxy passwords.
@@ -381,10 +475,17 @@ pub fn settings_path_overlaps_repo(settings_path: &Path, canonical_repo: &Path) 
     resolved.starts_with(&repo_canon) || repo_canon.starts_with(&resolved)
 }
 
+fn is_dedicated_config_dir(dir: &Path) -> bool {
+    matches!(
+        dir.file_name().and_then(|n| n.to_str()),
+        Some("config" | "tomo-config")
+    )
+}
+
 /// Returns exact literal + canonicalized paths for `settings.json` — and its dedicated private
-/// `config/` parent directory when named `"config"` — to include in sandbox `denied_read_paths`
-/// (F-02), covering BOTH the atomic-save `NamedTempFile` AND final `settings.json` without ever
-/// denying `~/.tomo` as a whole.
+/// parent directory when named `"config"` or `"tomo-config"` — to include in sandbox
+/// `denied_read_paths` (F-02), covering BOTH the atomic-save `NamedTempFile` AND final
+/// `settings.json` without ever denying `~/.tomo` as a whole.
 pub fn canonical_settings_deny_paths(settings_path: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::with_capacity(4);
     let mut push_unique = |p: PathBuf| {
@@ -397,7 +498,7 @@ pub fn canonical_settings_deny_paths(settings_path: &Path) -> Vec<PathBuf> {
         push_unique(canon);
     }
     if let Some(parent) = settings_path.parent() {
-        if parent.file_name().and_then(|n| n.to_str()) == Some("config") {
+        if is_dedicated_config_dir(parent) {
             push_unique(parent.to_path_buf());
             if let Some(canon_parent) = resolve_canonical_including_nonexistent(parent) {
                 push_unique(canon_parent);
@@ -405,6 +506,130 @@ pub fn canonical_settings_deny_paths(settings_path: &Path) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+/// Rejects a symlinked `.tomo` base directory immediately above a dedicated `config/` dir
+/// before creating directories or opening files (F-02).
+fn reject_symlinked_dedicated_base(parent: &Path) -> Result<(), String> {
+    if is_dedicated_config_dir(parent) {
+        if let Some(base) = parent.parent() {
+            if base.file_name().and_then(|n| n.to_str()) == Some(".tomo") {
+                if let Ok(meta) = std::fs::symlink_metadata(base) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to use symbolic link as TOMO home directory '{}'",
+                            base.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "TOMO home path '{}' is not a directory",
+                            base.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Eagerly creates and verifies the parent directory of `settings_path` (applying `0700`
+/// permissions on Unix for dedicated `config` / `tomo-config` directories, verifying `(dev, ino)`
+/// identity against the `O_NOFOLLOW` dir fd, and always refusing symbolic links). Calling this on
+/// startup and before spawning any sandbox guarantees the dedicated config directory exists on disk
+/// so Seatbelt always compiles `(deny file-read* (subpath "..."))` and
+/// `(deny file-write* (subpath "..."))` even before the user's first `PUT /settings` (F-02).
+pub fn ensure_settings_config_dir(settings_path: &Path) -> Result<PathBuf, String> {
+    let parent = settings_path.parent().ok_or_else(|| {
+        format!(
+            "settings path '{}' has no parent directory",
+            settings_path.display()
+        )
+    })?;
+    reject_symlinked_dedicated_base(parent)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(parent) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symbolic link as settings directory '{}'",
+                parent.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!(
+                "settings parent path '{}' is not a directory",
+                parent.display()
+            ));
+        }
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            if is_dedicated_config_dir(parent) {
+                builder.mode(0o700);
+            }
+            builder.create(parent).map_err(|e| {
+                format!("failed to create settings dir '{}': {e}", parent.display())
+            })?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create settings dir '{}': {e}", parent.display())
+            })?;
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use nix::sys::stat::{fchmod, fstat, Mode};
+        use std::os::unix::fs::MetadataExt;
+        let dir_fd = open_verified_dir_fd(parent)?;
+        if is_dedicated_config_dir(parent) {
+            fchmod(&dir_fd, Mode::from_bits_truncate(0o700)).map_err(|e| {
+                format!(
+                    "failed to chmod settings dir '{}' to 0700: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let fd_stat = fstat(&dir_fd).map_err(|e| {
+            format!(
+                "failed to fstat verified settings dir '{}': {e}",
+                parent.display()
+            )
+        })?;
+        let canon = std::fs::canonicalize(parent).map_err(|e| {
+            format!(
+                "failed to canonicalize settings dir '{}': {e}",
+                parent.display()
+            )
+        })?;
+        let path_meta = std::fs::symlink_metadata(&canon).map_err(|e| {
+            format!(
+                "failed to stat canonical settings dir '{}': {e}",
+                canon.display()
+            )
+        })?;
+        if path_meta.file_type().is_symlink()
+            || path_meta.dev() != fd_stat.st_dev as u64
+            || path_meta.ino() != fd_stat.st_ino as u64
+        {
+            return Err(format!(
+                "settings directory identity changed during verification for '{}'",
+                parent.display()
+            ));
+        }
+        Ok(canon)
+    }
+    #[cfg(not(unix))]
+    {
+        verify_non_symlink_dir(parent)?;
+        Ok(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+    }
 }
 
 fn find_on_absolute_path(name: &str) -> Option<PathBuf> {
@@ -638,6 +863,71 @@ pub fn validate_settings(
         }
     }
 
+    if settings.bots.len() > MAX_BOTS {
+        return Err(format!(
+            "too many bots ({}); maximum allowed is {MAX_BOTS}",
+            settings.bots.len()
+        ));
+    }
+
+    let mut seen_bot_ids = BTreeSet::new();
+    for bot in &settings.bots {
+        if bot.id != bot.id.trim() {
+            return Err(format!(
+                "bot id '{}' must not have leading or trailing whitespace",
+                bot.id
+            ));
+        }
+        let id = bot.id.as_str();
+        if id.is_empty() || id.len() > 64 {
+            return Err("bot id must be 1..=64 characters".to_string());
+        }
+        if id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(format!("bot id '{id}' contains invalid characters"));
+        }
+        if !seen_bot_ids.insert(id.to_string()) {
+            return Err(format!("duplicate bot id '{id}'"));
+        }
+        let name = bot.name.trim();
+        if name.is_empty() || name.len() > 80 {
+            return Err(format!("bot '{id}' name must be 1..=80 characters"));
+        }
+        if name.chars().any(|c| c.is_control()) {
+            return Err(format!("bot '{id}' name contains control characters"));
+        }
+        let role = bot.role.trim();
+        if role.len() > 120 || role.chars().any(|c| c.is_control()) {
+            return Err(format!(
+                "bot '{id}' role must be <= 120 characters without control characters"
+            ));
+        }
+        if !ALLOWED_BOT_AVATARS.contains(&bot.avatar.as_str()) {
+            return Err(format!(
+                "bot '{id}' has invalid avatar '{}' (expected one of: {})",
+                bot.avatar,
+                ALLOWED_BOT_AVATARS.join(", ")
+            ));
+        }
+        if !ALLOWED_BOT_DRIVERS.contains(&bot.driver.as_str()) {
+            return Err(format!(
+                "bot '{id}' has invalid driver '{}' (expected claude, codex, or mock)",
+                bot.driver
+            ));
+        }
+        if !ALLOWED_SANDBOX_TIERS.contains(&bot.sandbox_tier.as_str()) {
+            return Err(format!(
+                "bot '{id}' has invalid sandbox_tier '{}' (expected native or local)",
+                bot.sandbox_tier
+            ));
+        }
+        let persona = bot.persona_prompt.trim();
+        if persona.contains('\0') || persona.len() > 8192 {
+            return Err(format!(
+                "bot '{id}' persona_prompt must be <= 8192 bytes without NUL bytes"
+            ));
+        }
+    }
+
     // F-09: Enforce consistent serialized byte budget for both PUT and load.
     let encoded_len = serde_json::to_vec(settings)
         .map_err(|e| format!("failed to serialize settings: {e}"))?
@@ -651,30 +941,126 @@ pub fn validate_settings(
     Ok(())
 }
 
-/// Safely reads `UserSettings` from `path` using `O_NOFOLLOW | O_NONBLOCK` on Unix, verifying a
-/// regular file on the opened fd and capping reads at `MAX_SETTINGS_BYTES` (F-06 / F-09).
-/// Falls back cleanly to `UserSettings::default()` (logging a warning) on missing/invalid files.
+/// Safely reads `UserSettings` from `path` using a verified `O_NOFOLLOW | O_DIRECTORY` dirfd
+/// and relative `openat(dir_fd, file_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` on
+/// Unix, verifying a regular file on the opened fd and capping reads at `MAX_SETTINGS_BYTES`
+/// (F-02 / F-06 / F-09). Falls back cleanly to `UserSettings::default()` on missing/invalid files.
 pub fn load_settings(path: &Path) -> UserSettings {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
-    }
+    let Some(parent) = path.parent() else {
+        warn!(path = %path.display(), "settings path has no parent directory; falling back to defaults");
+        return UserSettings::default();
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        warn!(path = %path.display(), "settings path has invalid file name; falling back to defaults");
+        return UserSettings::default();
+    };
 
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return UserSettings::default();
-        }
-        Err(err) => {
+    if is_dedicated_config_dir(parent) {
+        if let Err(err) = ensure_settings_config_dir(path) {
             warn!(
                 path = %path.display(),
                 error = %err,
-                "failed to safely open settings file (missing/symlink/unreadable); falling back to defaults"
+                "failed to ensure private settings config directory; falling back to defaults"
             );
             return UserSettings::default();
+        }
+    } else if let Err(err) = reject_symlinked_dedicated_base(parent) {
+        warn!(path = %path.display(), error = %err, "settings parent base rejected; falling back to defaults");
+        return UserSettings::default();
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::Mode;
+
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                warn!(
+                    path = %path.display(),
+                    "refusing to read settings from symlinked parent directory; falling back to defaults"
+                );
+                return UserSettings::default();
+            }
+            Ok(meta) if !meta.is_dir() => {
+                warn!(
+                    path = %path.display(),
+                    "settings parent path is not a directory; falling back to defaults"
+                );
+                return UserSettings::default();
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return UserSettings::default();
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to stat settings parent directory; falling back to defaults"
+                );
+                return UserSettings::default();
+            }
+            Ok(_) => {}
+        }
+
+        let dir_fd = match open_verified_dir_fd(parent) {
+            Ok(fd) => fd,
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "settings parent directory failed dirfd verification; falling back to defaults"
+                );
+                return UserSettings::default();
+            }
+        };
+
+        match openat(
+            &dir_fd,
+            file_name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::ENOENT) => return UserSettings::default(),
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to safely open settings file via dirfd openat; falling back to defaults"
+                );
+                return UserSettings::default();
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let _ = file_name;
+        if parent.exists() || std::fs::symlink_metadata(parent).is_ok() {
+            if let Err(err) = verify_non_symlink_dir(parent) {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "settings parent directory failed non-symlink verification; falling back to defaults"
+                );
+                return UserSettings::default();
+            }
+        }
+        match OpenOptions::new().read(true).open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return UserSettings::default();
+            }
+            Err(err) => {
+                warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "failed to safely open settings file; falling back to defaults"
+                );
+                return UserSettings::default();
+            }
         }
     };
 
@@ -727,7 +1113,8 @@ pub fn load_settings(path: &Path) -> UserSettings {
             return UserSettings::default();
         }
     };
-    if let Err(err) = validate_settings(&parsed, validate_verify_program) {
+    let normalized = parsed.normalized();
+    if let Err(err) = validate_settings(&normalized, validate_verify_program) {
         warn!(
             path = %path.display(),
             error = %err,
@@ -735,47 +1122,107 @@ pub fn load_settings(path: &Path) -> UserSettings {
         );
         return UserSettings::default();
     }
-    parsed
+    normalized
 }
 
 #[cfg(unix)]
-fn open_verified_non_symlink_dir(dir: &Path) -> Result<File, String> {
-    if let Ok(meta) = std::fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to use symbolic link as settings directory '{}'",
-                dir.display()
-            ));
+fn open_verified_dir_fd(dir: &Path) -> Result<std::os::fd::OwnedFd, String> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::{fstat, Mode, SFlag};
+
+    // F-02: Step-wise O_NOFOLLOW traversal without pre-open path re-resolution so neither
+    // `.tomo` nor its dedicated `config/` leaf can be swapped via symlinks between checks.
+    let dir_fd = if is_dedicated_config_dir(dir) {
+        if let (Some(base), Some(leaf)) = (dir.parent(), dir.file_name()) {
+            if base.file_name().and_then(|n| n.to_str()) == Some(".tomo") {
+                let base_fd = open(
+                    base,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "refusing symlinked or invalid TOMO home directory '{}': {e}",
+                        base.display()
+                    )
+                })?;
+                let base_stat = fstat(&base_fd).map_err(|e| {
+                    format!(
+                        "failed to fstat TOMO home directory '{}': {e}",
+                        base.display()
+                    )
+                })?;
+                if !SFlag::from_bits_truncate(base_stat.st_mode).contains(SFlag::S_IFDIR) {
+                    return Err(format!(
+                        "TOMO home path '{}' is not a directory",
+                        base.display()
+                    ));
+                }
+                openat(
+                    &base_fd,
+                    leaf,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "refusing symlinked or invalid config directory '{}': {e}",
+                        dir.display()
+                    )
+                })?
+            } else {
+                open(
+                    dir,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "failed to open verified settings parent directory '{}': {e}",
+                        dir.display()
+                    )
+                })?
+            }
+        } else {
+            open(
+                dir,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                format!(
+                    "failed to open verified settings parent directory '{}': {e}",
+                    dir.display()
+                )
+            })?
         }
-        if !meta.is_dir() {
-            return Err(format!(
-                "settings parent path '{}' is not a directory",
+    } else {
+        open(
+            dir,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            format!(
+                "failed to open verified settings parent directory '{}': {e}",
                 dir.display()
-            ));
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow());
-    }
-    let f = opts.open(dir).map_err(|e| {
+            )
+        })?
+    };
+
+    let fd_stat = fstat(&dir_fd).map_err(|e| {
         format!(
-            "failed to open verified settings parent directory '{}': {e}",
+            "failed to fstat settings parent directory '{}': {e}",
             dir.display()
         )
     })?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("failed to stat settings parent directory '{}': {e}", dir.display()))?;
-    if !meta.is_dir() {
+    if !SFlag::from_bits_truncate(fd_stat.st_mode).contains(SFlag::S_IFDIR) {
         return Err(format!(
             "settings parent path '{}' is not a directory",
             dir.display()
         ));
     }
-    Ok(f)
+    Ok(dir_fd)
 }
 
 #[cfg(not(unix))]
@@ -809,12 +1256,12 @@ pub enum SaveSettingsOutcome {
     SavedWithoutDirSync(String),
 }
 
-/// Atomically persists `UserSettings` to `path` (F-06 / F-08 / F-09 / F-17 / F-18):
-/// verifies parent directory and target are not symlinks, enforces `MAX_SETTINGS_BYTES`,
-/// writes a same-directory temp file with `0600` permissions on Unix, calls `sync_all()` on the
-/// temp file, atomically renames into place, and (on Unix) calls `sync_all()` on the verified
-/// parent dir fd — returning `Ok(SaveSettingsOutcome::SavedWithoutDirSync(_))` if only the
-/// post-rename directory sync fails after disk already reflects the new file.
+/// Atomically persists `UserSettings` to `path` (F-02 / F-06 / F-08 / F-09 / F-10 / F-17 / F-18):
+/// normalizes text fields, verifies parent directory via `O_NOFOLLOW | O_DIRECTORY` dirfd, binds
+/// target check (`fstatat`), temp creation (`openat(O_CREAT | O_EXCL | O_NOFOLLOW, 0600)`),
+/// `fchmod(0600)`, `renameat`, and `fsync(dir_fd)` directly to the verified `dir_fd` with zero
+/// post-rename path-based `chmod` — returning `Ok(SaveSettingsOutcome::SavedWithoutDirSync(_))`
+/// if only the post-rename directory sync fails after disk already reflects the new file.
 pub fn save_settings_atomic_detailed(
     path: &Path,
     settings: &UserSettings,
@@ -822,41 +1269,14 @@ pub fn save_settings_atomic_detailed(
     let parent = path
         .parent()
         .ok_or_else(|| format!("settings path '{}' has no parent directory", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != ".." && !n.contains('/') && !n.contains('\\'))
+        .ok_or_else(|| format!("settings path '{}' has invalid filename", path.display()))?;
 
-    // F-06: Reject symlinked parent directory BEFORE create_dir_all.
-    if let Ok(meta) = std::fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write settings inside symbolic link directory '{}'",
-                parent.display()
-            ));
-        }
-        if !meta.is_dir() {
-            return Err(format!(
-                "settings parent path '{}' is not a directory",
-                parent.display()
-            ));
-        }
-    } else {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create settings dir '{}': {e}", parent.display()))?;
-    }
-
-    #[cfg(unix)]
-    let parent_dir_file = open_verified_non_symlink_dir(parent)?;
-    #[cfg(not(unix))]
-    verify_non_symlink_dir(parent)?;
-
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to write settings through symbolic link '{}'",
-                path.display()
-            ));
-        }
-    }
-
-    let mut payload = serde_json::to_string_pretty(settings)
+    let normalized = settings.normalized();
+    let mut payload = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("failed to serialize settings: {e}"))?;
     payload.push('\n');
     if (payload.len() as u64) > MAX_SETTINGS_BYTES {
@@ -865,46 +1285,127 @@ pub fn save_settings_atomic_detailed(
         ));
     }
 
-    let mut tmp = NamedTempFile::new_in(parent).map_err(|e| {
-        format!(
-            "failed to create temp settings file in '{}': {e}",
-            parent.display()
-        )
-    })?;
+    let canon_dir = ensure_settings_config_dir(path)?;
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("failed to chmod temp settings file: {e}"))?;
-    }
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, renameat, AtFlags, OFlag};
+        use nix::sys::stat::{fchmod, fstatat, Mode, SFlag};
+        use nix::unistd::fsync;
 
-    tmp.as_file_mut()
-        .write_all(payload.as_bytes())
-        .map_err(|e| format!("failed to write temp settings file: {e}"))?;
-    tmp.as_file_mut()
-        .sync_all()
-        .map_err(|e| format!("failed to sync temp settings file: {e}"))?;
+        let dir_fd = open_verified_dir_fd(&canon_dir)?;
+        if is_dedicated_config_dir(parent) {
+            fchmod(&dir_fd, Mode::from_bits_truncate(0o700)).map_err(|e| {
+                format!(
+                    "failed to chmod settings dir '{}' to 0700: {e}",
+                    canon_dir.display()
+                )
+            })?;
+        }
 
-    tmp.persist(path).map_err(|e| {
-        format!(
-            "failed to persist settings to '{}': {}",
-            path.display(),
-            e.error
+        // Refuse to overwrite an existing symlink or non-regular target relative to dir_fd.
+        match fstatat(&dir_fd, file_name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                let kind = SFlag::from_bits_truncate(st.st_mode);
+                if kind.contains(SFlag::S_IFLNK) || !kind.contains(SFlag::S_IFREG) {
+                    return Err(format!(
+                        "refusing to write settings through symbolic link or non-regular file '{}'",
+                        path.display()
+                    ));
+                }
+            }
+            Err(Errno::ENOENT) => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect existing settings file '{}': {e}",
+                    path.display()
+                ));
+            }
+        }
+
+        let seq = SETTINGS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+
+        let tmp_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
         )
-    })?;
+        .map_err(|e| {
+            format!(
+                "failed to create temp settings file '{tmp_name}' in '{}': {e}",
+                canon_dir.display()
+            )
+        })?;
+        let mut tmp_guard = OwnedTempFileGuard::new(&dir_fd, tmp_name.clone());
 
-    // F-08 & F-17 & F-18: Durably flush parent directory entry on Unix after atomic rename;
-    // since persist() already succeeded on disk, surface sync failure as SavedWithoutDirSync.
-    #[cfg(unix)]
-    if let Err(e) = parent_dir_file.sync_all() {
-        return Ok(SaveSettingsOutcome::SavedWithoutDirSync(format!(
-            "failed to sync parent directory '{}' after persist: {e}",
-            parent.display()
-        )));
+        fchmod(&tmp_fd, Mode::from_bits_truncate(0o600))
+            .map_err(|e| format!("failed to chmod temp settings file '{tmp_name}': {e}"))?;
+
+        let mut tmp_file = File::from(tmp_fd);
+        tmp_file
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("failed to write temp settings file: {e}"))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("failed to sync temp settings file: {e}"))?;
+        drop(tmp_file);
+
+        // Atomic dirfd-relative rename — zero post-rename path-based chmod!
+        renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name).map_err(|e| {
+            format!(
+                "failed to persist settings to '{}': {e}",
+                path.display()
+            )
+        })?;
+        tmp_guard.disarm();
+
+        // F-08 & F-17 & F-18: Durably flush parent directory entry on Unix after atomic rename;
+        // since renameat() already succeeded on disk, surface sync failure as SavedWithoutDirSync.
+        if let Err(e) = fsync(&dir_fd) {
+            return Ok(SaveSettingsOutcome::SavedWithoutDirSync(format!(
+                "failed to sync parent directory '{}' after persist: {e}",
+                canon_dir.display()
+            )));
+        }
+        Ok(SaveSettingsOutcome::Saved)
     }
-    Ok(SaveSettingsOutcome::Saved)
+
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, file_name);
+        verify_non_symlink_dir(&canon_dir)?;
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write settings through symbolic link '{}'",
+                    path.display()
+                ));
+            }
+        }
+        let mut tmp = NamedTempFile::new_in(&canon_dir).map_err(|e| {
+            format!(
+                "failed to create temp settings file in '{}': {e}",
+                canon_dir.display()
+            )
+        })?;
+        tmp.as_file_mut()
+            .write_all(payload.as_bytes())
+            .map_err(|e| format!("failed to write temp settings file: {e}"))?;
+        tmp.as_file_mut()
+            .sync_all()
+            .map_err(|e| format!("failed to sync temp settings file: {e}"))?;
+        tmp.persist(path).map_err(|e| {
+            format!(
+                "failed to persist settings to '{}': {}",
+                path.display(),
+                e.error
+            )
+        })?;
+        Ok(SaveSettingsOutcome::Saved)
+    }
 }
 
 /// Convenience wrapper over [`save_settings_atomic_detailed`] returning `Result<(), String>`.
@@ -946,6 +1447,12 @@ mod tests {
         assert_eq!(s.workflows[1].mode, "compare");
         assert!(s.workflows[2].auto_review);
         assert_eq!(s.workflows[3].mode, "fullstack_dag");
+        assert_eq!(s.bots.len(), 4);
+        let bot_ids: Vec<&str> = s.bots.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(
+            bot_ids,
+            vec!["bot-arch", "bot-codex", "bot-ui", "bot-mock"]
+        );
         validate_settings(&s, validate_verify_program).expect("defaults must validate");
     }
 
@@ -985,6 +1492,19 @@ mod tests {
 
         let reloaded = load_settings(&path);
         assert_eq!(reloaded, custom);
+
+        // F-10: Normalized bot fields (trimmed name/role/persona_prompt) are persisted cleanly.
+        let mut unnormalized = custom.clone();
+        unnormalized.bots[0].name = "  阿克  ".to_string();
+        unnormalized.bots[0].role = "  架构工程师  ".to_string();
+        unnormalized.bots[0].persona_prompt = "  Keep changes minimal.  ".to_string();
+        save_settings_atomic(&path, &unnormalized).unwrap();
+        let reloaded_norm = load_settings(&path);
+        assert_eq!(reloaded_norm.bots[0].name, "阿克");
+        assert_eq!(reloaded_norm.bots[0].role, "架构工程师");
+        assert_eq!(reloaded_norm.bots[0].persona_prompt, "Keep changes minimal.");
+        // Restore custom for remaining assertions
+        save_settings_atomic(&path, &custom).unwrap();
 
         // F-01: Public redaction masks proxy userinfo while preserving host:port
         let public = reloaded.redacted_for_public();
@@ -1116,5 +1636,40 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_settings(&s, validate_verify_program).is_err());
+
+        // BotProfile validation
+        let mut bad_avatar = UserSettings::default();
+        bad_avatar.bots[0].avatar = "alien-neon".to_string();
+        assert!(validate_settings(&bad_avatar, validate_verify_program).is_err());
+
+        let mut bad_driver = UserSettings::default();
+        bad_driver.bots[0].driver = "compare".to_string();
+        assert!(validate_settings(&bad_driver, validate_verify_program).is_err());
+
+        let mut bad_tier = UserSettings::default();
+        bad_tier.bots[0].sandbox_tier = "container".to_string();
+        assert!(validate_settings(&bad_tier, validate_verify_program).is_err());
+
+        let mut empty_name = UserSettings::default();
+        empty_name.bots[0].name = "   ".to_string();
+        assert!(validate_settings(&empty_name, validate_verify_program).is_err());
+
+        let too_many_bots = UserSettings {
+            bots: (0..21)
+                .map(|i| BotProfile {
+                    id: format!("bot-{i}"),
+                    name: format!("Bot {i}"),
+                    role: "Dev".to_string(),
+                    avatar: "otter-sky".to_string(),
+                    driver: "mock".to_string(),
+                    sandbox_tier: "native".to_string(),
+                    persona_prompt: String::new(),
+                    enabled: true,
+                    builtin: false,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert!(validate_settings(&too_many_bots, validate_verify_program).is_err());
     }
 }

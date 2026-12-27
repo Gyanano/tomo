@@ -3202,7 +3202,75 @@ impl Kernel {
         env_tier: SandboxTier,
         now_ms: u64,
     ) -> Result<FinalizeVerifyStep, KernelError> {
-        self.finalize_prepared_verification_inner(prepared, vres, env_tier, false, now_ms)
+        self.finalize_prepared_verification_inner(prepared, vres, env_tier, false, now_ms, None)
+    }
+
+    /// Variant of [`Self::finalize_prepared_verification`] that re-checks an external
+    /// `shutting_down` gate immediately before `commit_head` so a stalled verification task
+    /// cannot advance authoritative HEAD after shutdown begins (F-01).
+    pub fn finalize_prepared_verification_with_shutdown(
+        &mut self,
+        prepared: PreparedVerification,
+        vres: VerificationExecutionResult,
+        env_tier: SandboxTier,
+        now_ms: u64,
+        shutting_down: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<FinalizeVerifyStep, KernelError> {
+        self.finalize_prepared_verification_inner(
+            prepared,
+            vres,
+            env_tier,
+            false,
+            now_ms,
+            shutting_down,
+        )
+    }
+
+    /// Aborts a `PreparedVerification` before `commit_head` / `MergeCasCommitted` when server
+    /// shutdown or quarantine intervenes (F-01), releasing its heavy permit and transitioning
+    /// the attempt back from `Verifying` to `WaitingHuman` if still at the expected revision.
+    pub fn abort_prepared_verification_on_shutdown(
+        &mut self,
+        prepared: PreparedVerification,
+        confirmed_stopped: bool,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        self.permits.finalize(prepared.permit_id, confirmed_stopped);
+        self.merge_queue
+            .remove(&self.repo_id, &prepared.target_ref, prepared.attempt_id);
+        let still_valid = self
+            .attempts
+            .get(&prepared.attempt_id)
+            .map(|a| {
+                a.state == AttemptState::Verifying
+                    && a.epoch == prepared.epoch
+                    && a.state_revision == prepared.rev_ver
+            })
+            .unwrap_or(false);
+        if still_valid {
+            let next_rev = prepared.rev_ver + 1;
+            if let Some(a) = self.attempts.get_mut(&prepared.attempt_id) {
+                a.state = AttemptState::WaitingHuman;
+                a.state_revision = next_rev;
+            }
+            let e_st = self.build_envelope(
+                Principal::Kernel,
+                Some(prepared.target_ref),
+                Some(prepared.work_item_id),
+                Some(prepared.attempt_id),
+                prepared.rev_ver,
+                next_rev,
+                now_ms,
+                KernelDomainEvent::AttemptStateChanged {
+                    from: AttemptState::Verifying,
+                    to: AttemptState::WaitingHuman,
+                    epoch: prepared.epoch,
+                    reason: Some(WaitReason::FlakyOrInfra),
+                },
+            );
+            let _ = self.emit(e_st);
+        }
+        Ok(())
     }
 
     /// Completes cancellation of a Best-of-N sibling Attempt after its physical driver process
@@ -3261,6 +3329,7 @@ impl Kernel {
         env_tier: SandboxTier,
         release_sibling_leases_immediately: bool,
         now_ms: u64,
+        shutting_down: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<FinalizeVerifyStep, KernelError> {
         self.permits.finalize(prepared.permit_id, vres.confirmed_stopped);
         vres.anti_tamper_reasons.extend(prepared.pre_tamper_reasons);
@@ -3450,6 +3519,39 @@ impl Kernel {
             }
             return Ok(FinalizeVerifyStep::Completed(effective_outcome));
         };
+
+        // F-01: Final shared shutdown gate immediately before transitioning ReadyToMerge /
+        // calling commit_head so a verification task that stalled on WAL/Git cannot advance HEAD
+        // after shutdown starts.
+        if shutting_down
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
+            let rev_abort = rev_after_ver + 1;
+            if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                a.state = AttemptState::WaitingHuman;
+                a.state_revision = rev_abort;
+            }
+            let e_st = self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref),
+                Some(wid),
+                Some(attempt_id),
+                rev_after_ver,
+                rev_abort,
+                now_ms,
+                KernelDomainEvent::AttemptStateChanged {
+                    from: AttemptState::Verifying,
+                    to: AttemptState::WaitingHuman,
+                    epoch,
+                    reason: Some(WaitReason::FlakyOrInfra),
+                },
+            );
+            let _ = self.emit(e_st);
+            return Err(KernelError::InvalidState(
+                "verify-merge aborted before commit_head due to server shutdown".to_string(),
+            ));
+        }
 
         if let Some(a) = self.attempts.get_mut(&attempt_id) {
             a.state = AttemptState::ReadyToMerge;
@@ -3992,6 +4094,7 @@ impl Kernel {
                 sandbox.tier(),
                 false,
                 now_ms,
+                None,
             )? {
                 FinalizeVerifyStep::Completed(out) => return Ok(out),
                 FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,

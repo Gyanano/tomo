@@ -1,0 +1,272 @@
+import type { TranslateFn } from "./i18n";
+
+export const ACTIVITY_READ_STORAGE_KEY = "tomo.activity.read";
+
+export function readActivityReadKeys(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(ACTIVITY_READ_STORAGE_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((x): x is string => typeof x === "string"));
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return new Set();
+}
+
+export function writeActivityReadKeys(keys: Set<string>): void {
+  try {
+    const trimmed = Array.from(keys).slice(-500);
+    window.localStorage.setItem(
+      ACTIVITY_READ_STORAGE_KEY,
+      JSON.stringify(trimmed),
+    );
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+export function formatRelativeTime(tsMs: number, t: TranslateFn): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return "";
+  const diffMs = Math.max(0, Date.now() - tsMs);
+  const mins = Math.floor(diffMs / 60000);
+  if (mins < 1) return t("time.justNow");
+  if (mins < 60) return t("time.minutesAgo", { n: mins });
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return t("time.hoursAgo", { n: hours });
+  const days = Math.floor(hours / 24);
+  return t("time.daysAgo", { n: days });
+}
+
+export function humanizeAttemptSummary(
+  t: TranslateFn,
+  params: {
+    state: string;
+    driverState: string;
+    verifyOutcome: string;
+    isReviewing: boolean;
+    hasReviewEvent: boolean;
+    reviewerName?: string;
+    needsAttention?: boolean;
+  },
+): {
+  text: string;
+  category: "decision" | "working" | "issue" | "done";
+} {
+  const s = params.state.toLowerCase();
+  const ds = params.driverState.toLowerCase();
+  const v = params.verifyOutcome.toLowerCase();
+
+  if (params.isReviewing) {
+    return {
+      text: t("human.reviewingNow", {
+        name: params.reviewerName || "Reviewer",
+      }),
+      category: "working",
+    };
+  }
+
+  if (params.needsAttention || s.includes("waiting")) {
+    return { text: t("human.needsDecision"), category: "decision" };
+  }
+
+  if (ds === "running" || s.includes("running") || s.includes("verifying")) {
+    return { text: t("human.workingParallel"), category: "working" };
+  }
+
+  if (v.includes("flaky") || s.includes("flaky") || s.includes("infra")) {
+    return { text: t("human.envIssue"), category: "issue" };
+  }
+
+  if (s.includes("budget")) {
+    return { text: t("human.budgetStopped"), category: "issue" };
+  }
+
+  if (s.includes("integrated")) {
+    return { text: t("human.mergedDone"), category: "done" };
+  }
+
+  if (s.includes("cancel") || s.includes("abort") || ds === "confirmedstopped" && s.includes("stop")) {
+    return { text: t("human.stoppedCleanly"), category: "issue" };
+  }
+
+  if (s.includes("fail") || v.includes("fail") || s.includes("reject")) {
+    return { text: t("human.failedRetry"), category: "issue" };
+  }
+
+  if (params.hasReviewEvent && !s.includes("integrated")) {
+    return {
+      text: t("human.reviewDone", {
+        name: params.reviewerName || "Reviewer",
+      }),
+      category: "decision",
+    };
+  }
+
+  if (s.includes("candidate") || s.includes("succeed") || v.includes("pass")) {
+    return { text: t("human.readyForMerge"), category: "decision" };
+  }
+
+  if (s.includes("block")) {
+    return { text: t("human.waitingUpstream"), category: "working" };
+  }
+
+  if (s.includes("runnable") || s.includes("queue") || s.includes("ready")) {
+    return { text: t("human.queuedReady"), category: "working" };
+  }
+
+  return { text: t("human.defaultUpdate"), category: "working" };
+}
+
+export function humanizeAttentionReason(
+  t: TranslateFn,
+  reason: string,
+): string {
+  const key = normalizeEnumKey(reason);
+  switch (key) {
+    case "approval":
+      return t("human.attentionApproval");
+    case "clarification":
+      return t("human.clarification");
+    case "dependencyfailure":
+      return t("human.waitingUpstream");
+    case "budgetexhausted":
+      return t("human.budgetStopped");
+    case "ratelimitexhausted":
+      return t("human.rateLimit");
+    case "mergeconflict":
+      return t("human.mergeConflict");
+    case "reverifyexhausted":
+      return t("human.reverifyExhausted");
+    case "externalspecdrift":
+      return t("human.externalSpecDrift");
+    case "recoveryunknown":
+      return t("human.recoveryUnknown");
+    case "flakyorinfra":
+      return t("human.envIssue");
+    case "authexpired":
+      return t("human.authExpired");
+    default:
+      return t("human.needsDecision");
+  }
+}
+
+function normalizeEnumKey(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+export function humanizeTimelineState(
+  t: TranslateFn,
+  rawState: string,
+): string {
+  switch (normalizeEnumKey(rawState)) {
+    // WorkState (8)
+    case "blocked":
+      return t("state.blocked");
+    case "runnable":
+    case "queued":
+      return t("state.runnable");
+    case "running":
+    case "executing":
+      return t("state.running");
+    case "waitinghuman":
+      return t("state.waitingHuman");
+    case "integrationpending":
+      return t("state.integrationPending");
+    case "succeeded":
+    case "passed":
+      return t("state.succeeded");
+    case "failed":
+      return t("state.failed");
+    case "cancelled":
+    case "canceled":
+      return t("state.cancelled");
+    // AttemptState (additional)
+    case "waitingchildren":
+      return t("state.waitingChildren");
+    case "cooldown":
+      return t("state.cooldown");
+    case "verifying":
+      return t("state.verifying");
+    case "readytomerge":
+    case "candidateready":
+      return t("state.candidateReady");
+    case "integrating":
+      return t("state.integrating");
+    case "cancelling":
+    case "canceling":
+      return t("state.cancelling");
+    case "recovering":
+      return t("state.recovering");
+    case "integrated":
+      return t("state.integrated");
+    // WaitReason if ever passed as state
+    case "mergeconflict":
+      return t("state.mergeConflict");
+    case "budgetexhausted":
+      return t("human.budgetStopped");
+    case "flakyorinfra":
+      return t("state.flaky");
+    case "confirmedstopped":
+      return t("state.confirmedStopped");
+    default:
+      return t("state.unknown");
+  }
+}
+
+export function humanizeTimelineReason(
+  t: TranslateFn,
+  reason: string,
+): string {
+  switch (normalizeEnumKey(reason)) {
+    case "":
+      return "";
+    case "approval":
+      return t("human.attentionApproval");
+    case "clarification":
+      return t("human.clarification");
+    case "dependencyfailure":
+      return t("human.waitingUpstream");
+    case "budgetexhausted":
+      return t("human.budgetStopped");
+    case "ratelimitexhausted":
+      return t("human.rateLimit");
+    case "mergeconflict":
+      return t("human.mergeConflict");
+    case "reverifyexhausted":
+      return t("human.reverifyExhausted");
+    case "externalspecdrift":
+      return t("human.externalSpecDrift");
+    case "recoveryunknown":
+      return t("human.recoveryUnknown");
+    case "flakyorinfra":
+      return t("human.envIssue");
+    case "authexpired":
+      return t("human.authExpired");
+    case "cancelling":
+    case "canceling":
+      return t("state.cancelling");
+    case "cancelled":
+    case "canceled":
+      return t("human.stoppedCleanly");
+    case "integrating":
+      return t("state.integrating");
+    case "integrated":
+      return t("human.mergedDone");
+    case "readytomerge":
+      return t("state.candidateReady");
+    case "waitingchildren":
+      return t("state.waitingChildren");
+    case "cooldown":
+      return t("state.cooldown");
+    case "recovering":
+      return t("state.recovering");
+    case "failed":
+    case "rejected":
+      return t("human.failedRetry");
+    default:
+      return reason;
+  }
+}

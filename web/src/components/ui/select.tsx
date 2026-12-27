@@ -14,7 +14,7 @@ export const SelectTrigger = React.forwardRef<
   <SelectPrimitive.Trigger
     ref={ref}
     className={cn(
-      "flex h-8 w-full items-center justify-between gap-2 rounded-md border border-border bg-bg-elevated px-2.5 text-xs text-fg whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent hover:border-border-strong disabled:cursor-not-allowed disabled:opacity-45 [&>span]:truncate",
+      "press-scale flex h-8 w-full items-center justify-between gap-2 rounded-md border border-border bg-bg-elevated px-2.5 text-xs text-fg whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring hover:border-border-strong disabled:cursor-not-allowed disabled:opacity-45 [&>span]:truncate",
       className,
     )}
     {...props}
@@ -30,14 +30,18 @@ SelectTrigger.displayName = SelectPrimitive.Trigger.displayName;
 export const SelectContent = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof SelectPrimitive.Content>
->(({ className, children, position = "popper", ...props }, ref) => (
+>(({ className, children, position = "popper", style, ...props }, ref) => (
   <SelectPrimitive.Portal>
     <SelectPrimitive.Content
       ref={ref}
       position={position}
       sideOffset={4}
+      style={{
+        transformOrigin: "var(--radix-select-content-transform-origin)",
+        ...style,
+      }}
       className={cn(
-        "relative z-50 max-h-64 min-w-[140px] overflow-hidden rounded-md border border-border-strong bg-bg-surface text-fg shadow-panel",
+        "tomo-popover relative z-50 max-h-64 min-w-[140px] overflow-hidden rounded-md border border-border-strong bg-bg-surface text-fg shadow-panel",
         position === "popper" && "w-[var(--radix-select-trigger-width)]",
         className,
       )}

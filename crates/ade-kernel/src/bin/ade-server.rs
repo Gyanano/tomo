@@ -1,5 +1,4 @@
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 
 use ade_harness::{detect_installed_clis, parse_editor_spec};
 use ade_kernel::server::{
@@ -8,74 +7,10 @@ use ade_kernel::server::{
 use ade_kernel::settings::{
     default_settings_path, load_settings, settings_path_overlaps_repo,
 };
-use ade_kernel::Kernel;
+use ade_kernel::{ensure_git_repo_ready, Kernel};
 use ade_proto::RepoId;
 use ade_workspace::{CloneStrategy, WorkspaceLayout};
 use tokio::net::TcpListener;
-
-fn has_git_head(repo: &Path) -> bool {
-    Command::new("git")
-        .current_dir(repo)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-}
-
-fn ensure_repo_ready(repo: &Path, auto_init: bool) -> Result<(), String> {
-    if !repo.exists() {
-        return Err(format!("Repository directory does not exist: {}", repo.display()));
-    }
-    if has_git_head(repo) {
-        return Ok(());
-    }
-    if !auto_init {
-        return Err(format!(
-            "Directory '{}' is not an initialized Git repository with at least one commit.\n\
-             Run with --init to initialize it automatically, or run:\n\
-               git init -b main && git commit --allow-empty -m \"chore: init repo\"",
-            repo.display()
-        ));
-    }
-
-    if !repo.join(".git").exists() {
-        let out = Command::new("git")
-            .current_dir(repo)
-            .args(["init", "-b", "main"])
-            .output()
-            .map_err(|e| format!("failed to run git init: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git init failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        println!("  Initialized Git repository (branch: main)");
-    }
-
-    let out = Command::new("git")
-        .current_dir(repo)
-        .args([
-            "-c",
-            "user.name=TOMO",
-            "-c",
-            "user.email=tomo@local",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "chore: init repo for TOMO",
-        ])
-        .output()
-        .map_err(|e| format!("failed to create initial commit: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "initial git commit failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    println!("  Created initial empty commit for TOMO workspace isolation");
-    Ok(())
-}
 
 fn print_usage() {
     println!(
@@ -172,7 +107,7 @@ async fn main() {
             }
         };
 
-    if let Err(msg) = ensure_repo_ready(&repo, auto_init) {
+    if let Err(msg) = ensure_git_repo_ready(&repo, auto_init) {
         eprintln!("Error: {msg}");
         std::process::exit(2);
     }

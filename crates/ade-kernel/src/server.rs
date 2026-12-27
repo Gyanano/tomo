@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,8 +24,9 @@ use ade_proto::{
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -35,9 +36,9 @@ use tokio::sync::{oneshot, watch, Mutex, RwLock};
 use crate::error::KernelError;
 use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
 use crate::settings::{
-    canonical_settings_deny_paths, load_settings, save_settings_atomic_detailed,
-    settings_path_overlaps_repo, validate_settings, validate_verify_program, SaveSettingsOutcome,
-    UserSettings,
+    canonical_settings_deny_paths, ensure_settings_config_dir, load_settings,
+    save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
+    validate_verify_program, BotProfile, SaveSettingsOutcome, UserSettings,
 };
 use crate::verify::VerificationRecipe;
 
@@ -47,6 +48,62 @@ const APP_CSS: &str = include_str!("../assets/dist/app.css");
 const MAX_LIVE_DIFF_BYTES: usize = 128 * 1024;
 const MAX_LIVE_DIFF_FILES: usize = 64;
 const LIVE_DIFF_TIMEOUT: Duration = Duration::from_secs(5);
+const TAURI_ALLOWED_ORIGINS: &[&str] = &["tauri://localhost", "http://tauri.localhost"];
+
+fn matched_tauri_origin(headers: &HeaderMap) -> Option<&'static str> {
+    let raw = headers.get(header::ORIGIN)?.to_str().ok()?;
+    TAURI_ALLOWED_ORIGINS
+        .iter()
+        .copied()
+        .find(|&allowed| allowed == raw)
+}
+
+async fn tauri_cors_middleware(req: Request, next: Next) -> Response {
+    let allowed_origin = matched_tauri_origin(req.headers());
+    if req.method() == Method::OPTIONS {
+        if let Some(origin) = allowed_origin {
+            let mut resp = StatusCode::NO_CONTENT.into_response();
+            let hdrs = resp.headers_mut();
+            hdrs.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static(origin),
+            );
+            hdrs.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Content-Type, X-ADE-Arbiter-Token"),
+            );
+            hdrs.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, PUT, OPTIONS"),
+            );
+            hdrs.insert(header::VARY, HeaderValue::from_static("Origin"));
+            return resp;
+        }
+        return next.run(req).await;
+    }
+
+    let mut resp = next.run(req).await;
+    if let Some(origin) = allowed_origin {
+        let hdrs = resp.headers_mut();
+        hdrs.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static(origin),
+        );
+        if let Some(existing) = hdrs.get(header::VARY).and_then(|v| v.to_str().ok()) {
+            if !existing
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("origin"))
+            {
+                if let Ok(val) = HeaderValue::from_str(&format!("{existing}, Origin")) {
+                    hdrs.insert(header::VARY, val);
+                }
+            }
+        } else {
+            hdrs.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+    }
+    resp
+}
 
 /// Coherent 5-projector bundle protected by a single `RwLock` so every query observes
 /// all 5 views at the EXACT same monotonic event-log cursor (F-17 / T9).
@@ -285,6 +342,18 @@ pub struct AttemptRuntimeMeta {
     pub elapsed_ms: u64,
     pub verify_program: Option<String>,
     pub verify_args: Vec<String>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    #[serde(default)]
+    pub bot_name: Option<String>,
+    #[serde(default)]
+    pub bot_role: Option<String>,
+    #[serde(default)]
+    pub bot_avatar: Option<String>,
+    #[serde(default)]
+    pub reviewer_bot_id: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -293,6 +362,7 @@ pub struct PendingDagLaunch {
     pub title: String,
     pub prompt: String,
     pub drivers: Vec<String>,
+    pub bots: Vec<Option<BotProfile>>,
     pub trust: TrustLevel,
     pub sandbox_tier: SandboxTier,
     pub sandbox_iso: ade_proto::IsolationCapabilities,
@@ -315,6 +385,7 @@ pub struct AppState {
     pub views: Arc<RwLock<ProjectedViews>>,
     pub drivers: Arc<Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>>,
     pub review_drivers: Arc<Mutex<BTreeMap<AttemptId, DriverSupervisorHandle>>>,
+    pub verify_waiters: Arc<Mutex<BTreeMap<AttemptId, watch::Receiver<bool>>>>,
     pub review_cancel_requested: Arc<std::sync::Mutex<BTreeSet<AttemptId>>>,
     pub attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
     pub active_turn_started_at: Arc<RwLock<BTreeMap<u64, Instant>>>,
@@ -336,6 +407,8 @@ pub struct AppState {
     pub bound_port: u16,
     pub editor_bin: String,
     pub human_principal: String,
+    pub allow_tauri_origin: bool,
+    pub shutting_down: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -371,11 +444,19 @@ impl AppState {
         settings: UserSettings,
         settings_path: PathBuf,
     ) -> Self {
+        if let Err(err) = ensure_settings_config_dir(&settings_path) {
+            tracing::warn!(
+                path = %settings_path.display(),
+                error = %err,
+                "failed to eagerly create settings config directory"
+            );
+        }
         Self {
             kernel: Arc::new(Mutex::new(kernel)),
             views: Arc::new(RwLock::new(ProjectedViews::new())),
             drivers: Arc::new(Mutex::new(BTreeMap::new())),
             review_drivers: Arc::new(Mutex::new(BTreeMap::new())),
+            verify_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             review_cancel_requested: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             attempt_ops: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             active_turn_started_at: Arc::new(RwLock::new(BTreeMap::new())),
@@ -397,6 +478,8 @@ impl AppState {
             bound_port,
             editor_bin,
             human_principal,
+            allow_tauri_origin: false,
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -404,6 +487,135 @@ impl AppState {
         self.cli_overrides = cli_overrides;
         self
     }
+
+    pub fn with_tauri_origin(mut self) -> Self {
+        self.allow_tauri_origin = true;
+        self
+    }
+
+    /// F-01: Gracefully halts new task/followup/review/verify admission, cancels and awaits all
+    /// registered coder & reviewer handles in parallel, awaits all tracked Verify & Merge tasks
+    /// up to `timeout`, and quarantines any op not cleanly settled by deadline.
+    pub async fn shutdown_gracefully(&self, timeout: Duration) {
+        self.shutting_down.store(true, Ordering::Release);
+        let deadline = Instant::now() + timeout;
+
+        // Collect all known active attempt IDs across drivers, reviewers, and attempt_ops.
+        let mut attempt_ids: BTreeSet<AttemptId> = BTreeSet::new();
+        {
+            let drivers = self.drivers.lock().await;
+            attempt_ids.extend(drivers.keys().copied());
+        }
+        {
+            let review_drivers = self.review_drivers.lock().await;
+            attempt_ids.extend(review_drivers.keys().copied());
+        }
+        if let Ok(ops) = self.attempt_ops.lock() {
+            for (&aid, &st) in ops.iter() {
+                if !matches!(st, AttemptOpState::Idle | AttemptOpState::UnknownQuarantined) {
+                    attempt_ids.insert(aid);
+                }
+            }
+        }
+
+        // Cancel & await all registered coder and reviewer handles concurrently within budget.
+        let mut join_set = tokio::task::JoinSet::new();
+        for aid in attempt_ids {
+            let state = self.clone();
+            join_set.spawn(async move {
+                let stopped = cancel_and_wait_driver_stop(&state, aid).await;
+                (aid, stopped)
+            });
+        }
+        // Also await all tracked Verify & Merge task waiters concurrently within budget.
+        let verify_rxs: Vec<(AttemptId, watch::Receiver<bool>)> = {
+            let waiters = self.verify_waiters.lock().await;
+            waiters
+                .iter()
+                .filter(|(_, rx)| !*rx.borrow())
+                .map(|(&aid, rx)| (aid, rx.clone()))
+                .collect()
+        };
+        for (aid, mut rx) in verify_rxs {
+            join_set.spawn(async move {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                (aid, true)
+            });
+        }
+
+        while !join_set.is_empty() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                join_set.abort_all();
+                break;
+            };
+            match tokio::time::timeout(remaining, join_set.join_next()).await {
+                Ok(Some(Ok((aid, false)))) => {
+                    if let Ok(mut ops) = self.attempt_ops.lock() {
+                        ops.insert(aid, AttemptOpState::UnknownQuarantined);
+                    }
+                }
+                Ok(Some(Ok((_, true)))) => {}
+                Ok(Some(Err(_))) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    join_set.abort_all();
+                    break;
+                }
+            }
+        }
+
+        // Wait up to remaining deadline for all in-flight ops (including Verifying) to settle.
+        loop {
+            let has_inflight = self
+                .attempt_ops
+                .lock()
+                .map(|ops| {
+                    ops.values().any(|&st| {
+                        !matches!(st, AttemptOpState::Idle | AttemptOpState::UnknownQuarantined)
+                    })
+                })
+                .unwrap_or(false);
+            let reviews_empty = self.active_reviews.lock().await.is_empty();
+            let verifies_done = self
+                .verify_waiters
+                .lock()
+                .await
+                .values()
+                .all(|rx| *rx.borrow());
+            if !has_inflight && reviews_empty && verifies_done {
+                break;
+            }
+            if Instant::now() >= deadline {
+                // Fail-closed: quarantine any op that did not cleanly settle before deadline.
+                if let Ok(mut ops) = self.attempt_ops.lock() {
+                    for st in ops.values_mut() {
+                        if !matches!(
+                            *st,
+                            AttemptOpState::Idle | AttemptOpState::UnknownQuarantined
+                        ) {
+                            *st = AttemptOpState::UnknownQuarantined;
+                        }
+                    }
+                }
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+}
+
+fn reject_if_shutting_down(state: &AppState) -> Result<(), (StatusCode, String)> {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server is shutting down".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn reserve_attempt_op(
@@ -411,6 +623,7 @@ fn reserve_attempt_op(
     aid: AttemptId,
     target: AttemptOpState,
 ) -> Result<OpReserveGuard, (StatusCode, String)> {
+    reject_if_shutting_down(state)?;
     let mut ops = state
         .attempt_ops
         .lock()
@@ -561,6 +774,12 @@ async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
             entry.drain(0..drain_count);
         }
     }
+    {
+        let mut meta = state.attempt_meta.write().await;
+        if let Some(m) = meta.get_mut(&attempt_id) {
+            m.updated_at_ms = m.updated_at_ms.max(ts_ms);
+        }
+    }
     state.log_version.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -575,10 +794,6 @@ pub struct OpenEditorRequest {
 pub enum EditorMode {
     ReadOnly,
     TakeOver,
-}
-
-fn default_driver() -> String {
-    "mock".to_string()
 }
 
 fn default_best_of_n() -> usize {
@@ -605,10 +820,12 @@ pub struct VerifyRecipeInput {
 pub struct CreateTaskRequest {
     pub title: String,
     pub prompt: String,
-    #[serde(default = "default_driver")]
-    pub driver: String,
+    #[serde(default)]
+    pub driver: Option<String>,
     #[serde(default)]
     pub drivers: Option<Vec<String>>,
+    #[serde(default)]
+    pub bot_ids: Option<Vec<String>>,
     #[serde(default = "default_best_of_n")]
     pub best_of_n: usize,
     #[serde(default = "default_sandbox_tier")]
@@ -634,6 +851,8 @@ pub struct FollowUpRequest {
 pub struct ReviewRequest {
     #[serde(default)]
     pub reviewer_driver: Option<String>,
+    #[serde(default)]
+    pub reviewer_bot_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -860,7 +1079,9 @@ fn verify_arbiter_request(
             format!("http://127.0.0.1:{}", state.bound_port),
             format!("http://localhost:{}", state.bound_port),
         ];
-        if !allowed_origins.iter().any(|o| o == origin) {
+        let allowed = allowed_origins.iter().any(|o| o == origin)
+            || (state.allow_tauri_origin && TAURI_ALLOWED_ORIGINS.contains(&origin));
+        if !allowed {
             return Err((StatusCode::FORBIDDEN, "Origin header rejected (CSRF guard)"));
         }
     }
@@ -1091,6 +1312,8 @@ async fn update_settings(
     tokio::spawn(async move {
         let _write_guard = state.settings_write_lock.lock().await;
 
+        // F-10: Normalize bot text fields before validating, persisting, and publishing.
+        let req = req.normalized();
         validate_settings(&req, validate_verify_program)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
@@ -1454,18 +1677,26 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (stop_tx, stop_rx) = watch::channel(DriverStopState::Running);
 
-    // F-03: Atomically transition Starting -> Running; abort if cancelled/quarantined before spawn.
+    // F-01 & F-03: Atomically transition Starting -> Running; abort if shutting down,
+    // cancelled, or quarantined before spawn.
     let admitted_to_run = {
         let mut ops = state.attempt_ops.lock().unwrap();
-        match ops.get(&attempt_id).copied() {
-            Some(AttemptOpState::Starting) => {
-                ops.insert(attempt_id, AttemptOpState::Running);
-                if let Ok(mut pending_cancels) = state.review_cancel_requested.lock() {
-                    pending_cancels.remove(&attempt_id);
-                }
-                true
+        if state.shutting_down.load(Ordering::SeqCst) {
+            if ops.get(&attempt_id).copied() == Some(AttemptOpState::Starting) {
+                ops.insert(attempt_id, AttemptOpState::Idle);
             }
-            _ => false,
+            false
+        } else {
+            match ops.get(&attempt_id).copied() {
+                Some(AttemptOpState::Starting) => {
+                    ops.insert(attempt_id, AttemptOpState::Running);
+                    if let Ok(mut pending_cancels) = state.review_cancel_requested.lock() {
+                        pending_cancels.remove(&attempt_id);
+                    }
+                    true
+                }
+                _ => false,
+            }
         }
     };
     if !admitted_to_run {
@@ -1607,10 +1838,14 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 let mut meta = state.attempt_meta.write().await;
                 if let Some(m) = meta.get_mut(&attempt_id.0) {
                     m.elapsed_ms = total_elapsed_ms;
+                    m.updated_at_ms = m.updated_at_ms.max(now_ms());
                 }
             }
             append_attempt_log(&state, attempt_id.0, log_msg).await;
-            if launch.auto_review && clean_snapshot_recorded {
+            if launch.auto_review
+                && clean_snapshot_recorded
+                && !state.shutting_down.load(Ordering::SeqCst)
+            {
                 // F-04: Atomic Running -> Reviewing handoff without ever flashing through Idle!
                 if op_guard.transition_running_to_reviewing() {
                     let pre_reserved = OpReserveGuard::new(
@@ -1625,6 +1860,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                         state.clone(),
                         attempt_id.0,
                         Some(reviewer_driver),
+                        None,
                         Some(pre_reserved),
                     )
                     .await
@@ -1680,6 +1916,22 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             let settings_snap = state.settings.read().await.clone();
             let (binary_override, keep_user_mcp, auto_system_proxy, proxy_env_overrides) =
                 driver_overrides_from_settings(&settings_snap, &launch.driver_kind);
+            // F-02: Eagerly ensure private settings config dir exists (0700, non-symlink) so
+            // Seatbelt always compiles `(deny file-read*/file-write* (subpath ".../config"))`.
+            if let Err(err) = ensure_settings_config_dir(&state.settings_path) {
+                let msg = format!("[error] Settings config directory check failed: {err}");
+                append_attempt_log(&state, attempt_id.0, msg.clone()).await;
+                let mut k = state.kernel.lock().await;
+                let _ = k.escalate_attempt_to_human(
+                    attempt_id,
+                    WaitReason::FlakyOrInfra,
+                    "settings-config-dir-invalid",
+                    msg,
+                    now_ms(),
+                );
+                start_failed = true;
+                break;
+            }
             // F-02: Include exact settings_path (literal + canonical) in sandbox deny-read set.
             let mut denied_read_paths = vec![launch.state_dir.clone(), launch.auth_repo.clone()];
             for p in canonical_settings_deny_paths(&state.settings_path) {
@@ -1933,6 +2185,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             let mut meta = state.attempt_meta.write().await;
             if let Some(m) = meta.get_mut(&attempt_id.0) {
                 m.elapsed_ms = total_elapsed_ms;
+                m.updated_at_ms = m.updated_at_ms.max(now_ms());
             }
         }
 
@@ -2061,7 +2314,10 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
 
         // F-03(B) & F-04(2): Release op state ONLY at the very end after WAL commits complete!
         if confirmed_stopped {
-            if launch.auto_review && clean_snapshot_recorded {
+            if launch.auto_review
+                && clean_snapshot_recorded
+                && !state.shutting_down.load(Ordering::SeqCst)
+            {
                 // F-04: Atomic Running -> Reviewing handoff without ever flashing through Idle!
                 if op_guard.transition_running_to_reviewing() {
                     let pre_reserved = OpReserveGuard::new(
@@ -2076,6 +2332,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                         state.clone(),
                         attempt_id.0,
                         Some(reviewer_driver),
+                        None,
                         Some(pre_reserved),
                     )
                     .await
@@ -2104,6 +2361,7 @@ async fn launch_work_item_attempts(
     title: &str,
     prompt: &str,
     drivers: &[String],
+    bots: &[Option<BotProfile>],
     trust: TrustLevel,
     admitted_tier: SandboxTier,
     admitted_iso: &ade_proto::IsolationCapabilities,
@@ -2123,7 +2381,7 @@ async fn launch_work_item_attempts(
         let state_dir = k.state_dir().to_path_buf();
         let auth_repo = k.authoritative_repo.clone();
         let mut launched = Vec::with_capacity(drivers.len());
-        for (drv, sb) in drivers.iter().zip(sandboxes) {
+        for (idx, (drv, sb)) in drivers.iter().zip(sandboxes).enumerate() {
             let aid = k
                 .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, ts)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -2138,14 +2396,23 @@ async fn launch_work_item_attempts(
                     ops.insert(aid, AttemptOpState::Starting);
                 }
             }
-            launched.push((aid, ws_id, ws_path, drv.clone(), sb));
+            let bot_opt = bots.get(idx).cloned().flatten();
+            launched.push((aid, ws_id, ws_path, drv.clone(), bot_opt, sb));
         }
         (state_dir, auth_repo, launched)
     };
 
     let mut attempt_ids = Vec::with_capacity(launched.len());
-    for (aid, ws_id, ws_path, drv, sb) in launched {
+    for (aid, ws_id, ws_path, drv, bot_opt, sb) in launched {
         attempt_ids.push(aid.0);
+        let turn_prompt = match bot_opt
+            .as_ref()
+            .map(|b| b.persona_prompt.trim())
+            .filter(|p| !p.is_empty())
+        {
+            Some(persona) if !prompt.starts_with(persona) => format!("{persona}\n\n{prompt}"),
+            _ => prompt.to_string(),
+        };
         {
             let mut meta = state.attempt_meta.write().await;
             meta.insert(
@@ -2165,6 +2432,12 @@ async fn launch_work_item_attempts(
                     elapsed_ms: 0,
                     verify_program: verify_program.clone(),
                     verify_args: verify_args.clone(),
+                    bot_id: bot_opt.as_ref().map(|b| b.id.clone()),
+                    bot_name: bot_opt.as_ref().map(|b| b.name.clone()),
+                    bot_role: bot_opt.as_ref().map(|b| b.role.clone()),
+                    bot_avatar: bot_opt.as_ref().map(|b| b.avatar.clone()),
+                    reviewer_bot_id: None,
+                    updated_at_ms: ts,
                 },
             );
         }
@@ -2178,7 +2451,7 @@ async fn launch_work_item_attempts(
                 auth_repo: auth_repo.clone(),
                 title: title.to_string(),
                 original_prompt: prompt.to_string(),
-                prompt: prompt.to_string(),
+                prompt: turn_prompt,
                 last_diff_summary: None,
                 driver_kind: drv,
                 resume: None,
@@ -2194,6 +2467,9 @@ async fn launch_work_item_attempts(
 }
 
 async fn dispatch_unblocked_dag_launches(state: &AppState) {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
     // F-12: Always lock `pending_dag_launches` BEFORE `kernel` (matching `create_task`)
     // so there is zero lost-wakeup window and zero lock-order inversion.
     let ready: Vec<PendingDagLaunch> = {
@@ -2228,6 +2504,7 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
             &launch.title,
             &launch.prompt,
             &launch.drivers,
+            &launch.bots,
             launch.trust,
             launch.sandbox_tier,
             &launch.sandbox_iso,
@@ -2271,34 +2548,137 @@ async fn create_task(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
 
     let title = req.title.trim().to_string();
     if title.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "title must not be empty".to_string()));
     }
 
-    let driver_list: Vec<String> = match req.drivers {
-        Some(list) => {
-            if !(1..=3).contains(&list.len()) {
+    let (driver_list, bot_profiles): (Vec<String>, Vec<Option<BotProfile>>) = match req.bot_ids {
+        Some(bot_ids) => {
+            if !(1..=3).contains(&bot_ids.len()) {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    "drivers list must contain between 1 and 3 entries".to_string(),
+                    "bot_ids list must contain between 1 and 3 entries".to_string(),
                 ));
             }
-            for drv in &list {
-                validate_driver_name(drv)?;
+            let configured_bots = state.settings.read().await.bots.clone();
+            let mut resolved_bots = Vec::with_capacity(bot_ids.len());
+            for bid in &bot_ids {
+                let bot = configured_bots
+                    .iter()
+                    .find(|b| b.id == *bid)
+                    .cloned()
+                    .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("unknown bot_id '{bid}'")))?;
+                // F-08: Reject disabled bots.
+                if !bot.enabled {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!("bot '{bid}' is disabled"),
+                    ));
+                }
+                resolved_bots.push(bot);
             }
-            list
+            let drivers = match req.drivers {
+                Some(list) => {
+                    if list.is_empty() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "drivers must not be empty".to_string(),
+                        ));
+                    }
+                    if list.len() != resolved_bots.len() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "drivers and bot_ids must have the same length".to_string(),
+                        ));
+                    }
+                    // F-08: Reject conflicting explicit drivers when bot_ids are specified.
+                    for (drv, bot) in list.iter().zip(&resolved_bots) {
+                        validate_driver_name(drv)?;
+                        if drv != &bot.driver {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                format!(
+                                    "driver '{drv}' conflicts with bot '{}' driver '{}'",
+                                    bot.id, bot.driver
+                                ),
+                            ));
+                        }
+                    }
+                    // F-08: In heterogeneous Compare mode, allow singular `driver` only when it is
+                    // omitted or agrees with `drivers[0]`. Reject genuinely conflicting singular
+                    // values (e.g. `driver: "mock"` alongside `drivers: ["claude", "codex"]`).
+                    if let Some(ref explicit_drv) = req.driver {
+                        validate_driver_name(explicit_drv)?;
+                        if explicit_drv != &list[0] {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                format!(
+                                    "driver '{explicit_drv}' conflicts with primary drivers[0] '{}'",
+                                    list[0]
+                                ),
+                            ));
+                        }
+                    }
+                    list
+                }
+                None => {
+                    // F-08: Without explicit `drivers`, a singular `driver` must agree with every
+                    // selected bot.
+                    if let Some(ref explicit_drv) = req.driver {
+                        validate_driver_name(explicit_drv)?;
+                        for bot in &resolved_bots {
+                            if explicit_drv != &bot.driver {
+                                return Err((
+                                    StatusCode::BAD_REQUEST,
+                                    format!(
+                                        "driver '{explicit_drv}' conflicts with bot '{}' driver '{}'",
+                                        bot.id, bot.driver
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    let mut derived = Vec::with_capacity(resolved_bots.len());
+                    for bot in &resolved_bots {
+                        validate_driver_name(&bot.driver)?;
+                        derived.push(bot.driver.clone());
+                    }
+                    derived
+                }
+            };
+            (drivers, resolved_bots.into_iter().map(Some).collect())
         }
         None => {
-            validate_driver_name(&req.driver)?;
-            if !(1..=3).contains(&req.best_of_n) {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    "best_of_n must be between 1 and 3".to_string(),
-                ));
-            }
-            vec![req.driver.clone(); req.best_of_n]
+            let drivers = match req.drivers {
+                Some(list) => {
+                    if !(1..=3).contains(&list.len()) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "drivers list must contain between 1 and 3 entries".to_string(),
+                        ));
+                    }
+                    for drv in &list {
+                        validate_driver_name(drv)?;
+                    }
+                    list
+                }
+                None => {
+                    let drv = req.driver.unwrap_or_else(|| "mock".to_string());
+                    validate_driver_name(&drv)?;
+                    if !(1..=3).contains(&req.best_of_n) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "best_of_n must be between 1 and 3".to_string(),
+                        ));
+                    }
+                    vec![drv; req.best_of_n]
+                }
+            };
+            let len = drivers.len();
+            (drivers, vec![None; len])
         }
     };
 
@@ -2354,6 +2734,7 @@ async fn create_task(
                 title: title.clone(),
                 prompt: req.prompt.clone(),
                 drivers: driver_list.clone(),
+                bots: bot_profiles.clone(),
                 trust,
                 sandbox_tier: admitted_tier,
                 sandbox_iso: admitted_iso.clone(),
@@ -2388,6 +2769,7 @@ async fn create_task(
         &title,
         &req.prompt,
         &driver_list,
+        &bot_profiles,
         trust,
         admitted_tier,
         &admitted_iso,
@@ -2421,6 +2803,7 @@ async fn followup_attempt(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
 
     let prompt = req.prompt.trim().to_string();
     if prompt.is_empty() {
@@ -2566,9 +2949,17 @@ async fn followup_attempt(
             let mut meta = state.attempt_meta.write().await;
             meta.entry(attempt_id)
                 .and_modify(|m| {
+                    // F-09: Clear stale coder Bot ownership when follow-up switches driver.
+                    if m.driver != driver_kind {
+                        m.bot_id = None;
+                        m.bot_name = None;
+                        m.bot_role = None;
+                        m.bot_avatar = None;
+                    }
                     m.driver = driver_kind.clone();
                     m.workspace_id = Some(ws_id.0);
                     m.workspace_path = Some(ws_path.to_string_lossy().to_string());
+                    m.updated_at_ms = m.updated_at_ms.max(ts);
                     if let Some(ref sref) = matched_resume {
                         m.session_id = Some(sref.session_id.clone());
                     } else if existing_meta
@@ -2594,6 +2985,12 @@ async fn followup_attempt(
                     elapsed_ms: 0,
                     verify_program,
                     verify_args,
+                    bot_id: None,
+                    bot_name: None,
+                    bot_role: None,
+                    bot_avatar: None,
+                    reviewer_bot_id: None,
+                    updated_at_ms: ts,
                 });
         }
 
@@ -2642,16 +3039,25 @@ async fn start_readonly_review_for_attempt(
     state: AppState,
     attempt_id: u64,
     requested_reviewer_driver: Option<String>,
-) -> Result<String, (StatusCode, String)> {
-    start_readonly_review_for_attempt_inner(state, attempt_id, requested_reviewer_driver, None).await
+    requested_reviewer_bot_id: Option<String>,
+) -> Result<(String, Option<String>), (StatusCode, String)> {
+    start_readonly_review_for_attempt_inner(
+        state,
+        attempt_id,
+        requested_reviewer_driver,
+        requested_reviewer_bot_id,
+        None,
+    )
+    .await
 }
 
 async fn start_readonly_review_for_attempt_inner(
     state: AppState,
     attempt_id: u64,
     requested_reviewer_driver: Option<String>,
+    requested_reviewer_bot_id: Option<String>,
     pre_reserved_guard: Option<OpReserveGuard>,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<(String, Option<String>), (StatusCode, String)> {
     let aid = AttemptId(attempt_id);
 
     // F-03 & F-04: Either take ownership of an atomically handed-off Reviewing guard
@@ -2662,27 +3068,71 @@ async fn start_readonly_review_for_attempt_inner(
     };
 
     let existing_meta = state.attempt_meta.read().await.get(&attempt_id).cloned();
+    let settings_snap = state.settings.read().await.clone();
+    let resolved_reviewer_bot: Option<BotProfile> = match requested_reviewer_bot_id {
+        Some(ref bid) => {
+            let bot = settings_snap
+                .bots
+                .iter()
+                .find(|b| b.id == *bid)
+                .cloned()
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        format!("unknown reviewer_bot_id '{bid}'"),
+                    )
+                })?;
+            // F-08: Reject disabled reviewer bots.
+            if !bot.enabled {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("reviewer bot '{bid}' is disabled"),
+                ));
+            }
+            Some(bot)
+        }
+        None => None,
+    };
+    let resolved_reviewer_bot_id = resolved_reviewer_bot.as_ref().map(|b| b.id.clone());
+
     let reviewer_driver = match requested_reviewer_driver {
         Some(d) => {
             validate_driver_name(&d)?;
+            // F-08: Reject conflicting explicit reviewer_driver when reviewer_bot_id is specified.
+            if let Some(ref bot) = resolved_reviewer_bot {
+                if d != bot.driver {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        format!(
+                            "reviewer_driver '{d}' conflicts with reviewer bot '{}' driver '{}'",
+                            bot.id, bot.driver
+                        ),
+                    ));
+                }
+            }
             d
         }
-        None => {
-            let settings_snap = state.settings.read().await.clone();
-            let coder_driver = existing_meta
-                .as_ref()
-                .map(|m| m.driver.as_str())
-                .unwrap_or("codex");
-            match settings_snap.default_review_driver.as_str() {
-                "claude" => "claude".to_string(),
-                "codex" => "codex".to_string(),
-                "mock" => "mock".to_string(),
-                _ => match coder_driver {
-                    "claude" => "codex".to_string(),
-                    _ => "claude".to_string(),
-                },
+        None => match resolved_reviewer_bot.as_ref() {
+            Some(bot) => {
+                validate_driver_name(&bot.driver)?;
+                bot.driver.clone()
             }
-        }
+            None => {
+                let coder_driver = existing_meta
+                    .as_ref()
+                    .map(|m| m.driver.as_str())
+                    .unwrap_or("codex");
+                match settings_snap.default_review_driver.as_str() {
+                    "claude" => "claude".to_string(),
+                    "codex" => "codex".to_string(),
+                    "mock" => "mock".to_string(),
+                    _ => match coder_driver {
+                        "claude" => "codex".to_string(),
+                        _ => "claude".to_string(),
+                    },
+                }
+            }
+        },
     };
 
     let driver_stop_state = {
@@ -2848,6 +3298,14 @@ async fn start_readonly_review_for_attempt_inner(
     }
 
     op_guard.disarm();
+    {
+        let mut meta = state.attempt_meta.write().await;
+        if let Some(m) = meta.get_mut(&attempt_id) {
+            // F-09: Unconditionally update reviewer_bot_id so stale prior reviewers never persist.
+            m.reviewer_bot_id = resolved_reviewer_bot_id.clone();
+            m.updated_at_ms = m.updated_at_ms.max(now_ms());
+        }
+    }
     let state_clone = state.clone();
     let reviewer_clone = reviewer_driver.clone();
     tokio::spawn(async move {
@@ -2929,6 +3387,19 @@ async fn start_readonly_review_for_attempt_inner(
         let settings_snap = state_clone.settings.read().await.clone();
         let (binary_override, keep_user_mcp, auto_system_proxy, proxy_env_overrides) =
             driver_overrides_from_settings(&settings_snap, &reviewer_clone);
+        // F-02: Eagerly ensure private settings config dir exists (0700, non-symlink) so
+        // Seatbelt always compiles `(deny file-read*/file-write* (subpath ".../config"))`.
+        if let Err(err) = ensure_settings_config_dir(&state_clone.settings_path) {
+            append_attempt_log(
+                &state_clone,
+                attempt_id,
+                format!("[review] [error] Settings config directory check failed: {err}"),
+            )
+            .await;
+            state_clone.active_reviews.lock().await.remove(&attempt_id);
+            review_op_guard.finish_confirmed_stopped();
+            return;
+        }
         // F-02: Include exact settings_path (literal + canonical) in reviewer sandbox deny-read set.
         let mut denied_read_paths = vec![state_dir, auth_repo];
         for p in canonical_settings_deny_paths(&state_clone.settings_path) {
@@ -3105,7 +3576,7 @@ async fn start_readonly_review_for_attempt_inner(
         }
     });
 
-    Ok(reviewer_driver)
+    Ok((reviewer_driver, resolved_reviewer_bot_id))
 }
 
 async fn review_attempt(
@@ -3116,6 +3587,7 @@ async fn review_attempt(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
 
     let req: ReviewRequest = if body.is_empty() {
         ReviewRequest::default()
@@ -3126,12 +3598,18 @@ async fn review_attempt(
 
     // F-03(D): Run reservation + reviewer spawn in a detached task immune to HTTP cancellation.
     tokio::spawn(async move {
-        let reviewer_driver =
-            start_readonly_review_for_attempt(state, attempt_id, req.reviewer_driver).await?;
+        let (reviewer_driver, reviewer_bot_id) = start_readonly_review_for_attempt(
+            state,
+            attempt_id,
+            req.reviewer_driver,
+            req.reviewer_bot_id,
+        )
+        .await?;
         Ok(Json(serde_json::json!({
             "ok": true,
             "attempt_id": attempt_id,
             "reviewer_driver": reviewer_driver,
+            "reviewer_bot_id": reviewer_bot_id,
         })))
     })
     .await
@@ -3151,6 +3629,7 @@ async fn verify_and_merge_attempt(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
 
     let req: VerifyMergeRequest = if body.is_empty() {
         VerifyMergeRequest::default()
@@ -3159,10 +3638,23 @@ async fn verify_and_merge_attempt(
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
     };
 
-    // F-03(D): Run Verify & Merge inside a detached tokio::spawn task so HTTP client disconnect
-    // cannot drop `OpReserveGuard` prematurely while verification subprocesses or CAS run!
+    // F-01 & F-03(D): Run Verify & Merge inside a detached tokio::spawn task tracked in
+    // `verify_waiters` so HTTP disconnect cannot drop `OpReserveGuard` mid-run AND
+    // `shutdown_gracefully` awaits/gates verification before any authoritative HEAD commit!
+    let aid = AttemptId(attempt_id);
+    let (verify_done_tx, verify_done_rx) = watch::channel(false);
+    struct VerifyDoneGuard(Option<watch::Sender<bool>>);
+    impl Drop for VerifyDoneGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(true);
+            }
+        }
+    }
+    state.verify_waiters.lock().await.insert(aid, verify_done_rx);
+
     tokio::spawn(async move {
-        let aid = AttemptId(attempt_id);
+        let _done_guard = VerifyDoneGuard(Some(verify_done_tx));
 
         // F-03 & F-04: Atomically reserve Verifying; refuse Running, Reviewing, Starting, or Unknown!
         let mut op_guard = reserve_attempt_op(&state, aid, AttemptOpState::Verifying)?;
@@ -3235,6 +3727,10 @@ async fn verify_and_merge_attempt(
                     ));
                 }
             };
+            // F-02: Eagerly ensure private settings config dir exists (0700, non-symlink) so
+            // Seatbelt always compiles `(deny file-read*/file-write* (subpath ".../config"))`.
+            ensure_settings_config_dir(&state.settings_path)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             // F-02: Include exact settings_path (literal + canonical) in verification sandbox deny-read set.
             for p in canonical_settings_deny_paths(&state.settings_path) {
                 if !recipe.denied_read_paths.contains(&p) {
@@ -3253,11 +3749,18 @@ async fn verify_and_merge_attempt(
                     .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
             }
 
+            reject_if_shutting_down(&state)?;
             match k
                 .prepare_candidate_verification(aid, &recipe, now_ms())
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
             {
                 PrepareVerifyResult::Blocked(out) => {
+                    {
+                        let mut meta = state.attempt_meta.write().await;
+                        if let Some(m) = meta.get_mut(&attempt_id) {
+                            m.updated_at_ms = m.updated_at_ms.max(now_ms());
+                        }
+                    }
                     op_guard.complete_idle();
                     return Ok(Json(serde_json::json!({
                         "ok": false,
@@ -3276,6 +3779,14 @@ async fn verify_and_merge_attempt(
         // F-18 & F-21: Execute sandboxed verification OUTSIDE global `Mutex<Kernel>`,
         // moving `prepared` by value so one heavy permit cannot spawn concurrent runs.
         let (outcome, last_evidence) = loop {
+            if state.shutting_down.load(Ordering::Acquire) {
+                let mut k = state.kernel.lock().await;
+                let _ = k.abort_prepared_verification_on_shutdown(prepared, true, now_ms());
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "verify-merge aborted due to server shutdown".to_string(),
+                ));
+            }
             let (prepared_back, vres) =
                 Kernel::execute_prepared_verification(prepared, sandbox.as_ref())
                     .await
@@ -3283,8 +3794,39 @@ async fn verify_and_merge_attempt(
             let evidence = vres.evidence_summary.clone();
             let step = {
                 let mut k = state.kernel.lock().await;
-                k.finalize_prepared_verification(prepared_back, vres, sandbox.tier(), now_ms())
-                    .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+                // F-01: Re-check shutdown & quarantine gate right before committing HEAD /
+                // emitting MergeCasCommitted so a stale verify task can NEVER mutate repo HEAD
+                // after shutdown begins or after timeout quarantine!
+                let op_still_verifying = state
+                    .attempt_ops
+                    .lock()
+                    .map(|ops| ops.get(&aid).copied() == Some(AttemptOpState::Verifying))
+                    .unwrap_or(false);
+                if state.shutting_down.load(Ordering::Acquire) || !op_still_verifying {
+                    let _ = k.abort_prepared_verification_on_shutdown(
+                        prepared_back,
+                        vres.confirmed_stopped,
+                        now_ms(),
+                    );
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "verify-merge aborted before commit due to server shutdown or quarantine"
+                            .to_string(),
+                    ));
+                }
+                k.finalize_prepared_verification_with_shutdown(
+                    prepared_back,
+                    vres,
+                    sandbox.tier(),
+                    now_ms(),
+                    Some(&state.shutting_down),
+                )
+                .map_err(|e| match e {
+                    KernelError::InvalidState(msg) if msg.contains("server shutdown") => {
+                        (StatusCode::SERVICE_UNAVAILABLE, msg)
+                    }
+                    other => (StatusCode::BAD_REQUEST, other.to_string()),
+                })?
             };
             match step {
                 FinalizeVerifyStep::Completed(out) => break (out, Some(evidence)),
@@ -3589,7 +4131,8 @@ async fn open_editor(
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    let allow_tauri_origin = state.allow_tauri_origin;
+    let router = Router::new()
         // Static UI Assets & Read-Only Query Channel
         .route("/", get(serve_index))
         .route("/assets/app.js", get(serve_app_js))
@@ -3625,5 +4168,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/arbiter/command", post(arbiter_command))
         .route("/api/v1/arbiter/open-editor", post(open_editor))
-        .with_state(state)
+        .with_state(state);
+
+    if allow_tauri_origin {
+        router.layer(middleware::from_fn(tauri_cors_middleware))
+    } else {
+        router
+    }
 }

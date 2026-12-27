@@ -2064,3 +2064,949 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
         );
     }
 }
+
+#[tokio::test]
+async fn cli_default_rejects_tauri_origin() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let kernel = Kernel::new(
+        RepoId(1),
+        repo,
+        &tmp.path().join("state"),
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    let port = 49301u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    assert!(
+        !state.allow_tauri_origin,
+        "AppState::new MUST default allow_tauri_origin to false"
+    );
+    let app = build_router(state);
+
+    for tauri_origin in ["tauri://localhost", "http://tauri.localhost"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/arbiter/settings")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, tauri_origin)
+                    .header("x-ade-arbiter-token", &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "CLI default MUST reject Origin {tauri_origin} with 403"
+        );
+        assert!(
+            resp.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "CLI default MUST NOT emit CORS headers"
+        );
+
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/arbiter/tasks")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, tauri_origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            preflight.status(),
+            StatusCode::NO_CONTENT,
+            "CLI default MUST NOT serve Tauri CORS preflight"
+        );
+        assert!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "CLI default preflight MUST NOT emit Access-Control-Allow-Origin"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tauri_origin_opt_in_accepts_tauri_cors_and_enforces_security() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let kernel = Kernel::new(
+        RepoId(1),
+        repo,
+        &tmp.path().join("state"),
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    let port = 49302u16;
+    let token = generate_session_token();
+    let state =
+        AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into()).with_tauri_origin();
+    assert!(state.allow_tauri_origin);
+    let app = build_router(state);
+
+    for tauri_origin in ["tauri://localhost", "http://tauri.localhost"] {
+        // 1. OPTIONS preflight returns 204 with exact echoed allowed origin (never *)
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/v1/arbiter/tasks")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, tauri_origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(tauri_origin)
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
+                .and_then(|v| v.to_str().ok()),
+            Some("Content-Type, X-ADE-Arbiter-Token")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+                .and_then(|v| v.to_str().ok()),
+            Some("GET, POST, PUT, OPTIONS")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+
+        // 2. Normal authenticated request succeeds with exact echoed ACAO + Vary: Origin
+        let auth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/arbiter/settings")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, tauri_origin)
+                    .header("x-ade-arbiter-token", &token)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::OK);
+        assert_eq!(
+            auth_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(tauri_origin)
+        );
+        assert_eq!(
+            auth_resp
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+
+        // 3. Normal read-only query also receives exact echoed ACAO + Vary: Origin
+        let query_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, tauri_origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(query_resp.status(), StatusCode::OK);
+        assert_eq!(
+            query_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some(tauri_origin)
+        );
+        assert_eq!(
+            query_resp
+                .headers()
+                .get(header::VARY)
+                .and_then(|v| v.to_str().ok()),
+            Some("Origin")
+        );
+    }
+
+    // 4. Arbitrary Origin MUST still be rejected with 403 and NEVER echoed in ACAO
+    let evil_preflight = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(evil_preflight.status(), StatusCode::NO_CONTENT);
+    assert!(evil_preflight
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    let evil_req = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, "https://evil.example")
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evil_req.status(), StatusCode::FORBIDDEN);
+    assert!(evil_req
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    // 5. Missing token with Tauri Origin MUST still fail with 401
+    let no_token = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, "tauri://localhost")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_token.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. Forged Host with Tauri Origin MUST still fail with 403
+    let bad_host = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, "evil.attacker.com")
+                .header(header::ORIGIN, "tauri://localhost")
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
+}
+
+#[test]
+fn ensure_settings_config_dir_creates_private_dir_and_seatbelt_subpath_deny() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("config");
+    let settings_path = cfg_dir.join("settings.json");
+    assert!(!cfg_dir.exists());
+
+    let ensured = ade_kernel::ensure_settings_config_dir(&settings_path)
+        .expect("ensure_settings_config_dir must create config dir");
+    assert!(cfg_dir.is_dir(), "config/ directory must exist");
+    assert!(ensured.is_dir(), "returned canonical config dir must exist");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&cfg_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "config/ directory must be chmod 0700 on Unix");
+    }
+
+    let deny_paths = ade_kernel::canonical_settings_deny_paths(&settings_path);
+    assert!(
+        deny_paths.iter().any(|p| p == &ensured && p.is_dir()),
+        "canonical_settings_deny_paths must include existing config/ directory: {deny_paths:?}"
+    );
+
+    // Dedicated fallback `tomo-config/` dir is also handled cleanly as a subpath deny dir.
+    let fallback_dir = tmp.path().join("tomo-config");
+    let fallback_path = fallback_dir.join("settings.json");
+    let fallback_ensured = ade_kernel::ensure_settings_config_dir(&fallback_path)
+        .expect("ensure_settings_config_dir must create tomo-config dir");
+    assert!(fallback_dir.is_dir());
+    let fallback_deny = ade_kernel::canonical_settings_deny_paths(&fallback_path);
+    assert!(fallback_deny
+        .iter()
+        .any(|p| p == &fallback_ensured && p.is_dir()));
+
+    // Verify load_settings eagerly creates config/ even before first PUT /settings.
+    let eager_base = tmp.path().join("eager-home");
+    let eager_settings_path = eager_base.join("config").join("settings.json");
+    assert!(!eager_base.join("config").exists());
+    let loaded = ade_kernel::load_settings(&eager_settings_path);
+    assert_eq!(loaded.language, "auto");
+    assert!(eager_base.join("config").is_dir());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(eager_base.join("config"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    // Verify Seatbelt compiles subpath deny rules BEFORE settings.json exists on macOS.
+    #[cfg(target_os = "macos")]
+    {
+        let sb = ade_harness::sandbox::MacOsSeatbeltSandbox;
+        let spec = ade_harness::sandbox::CommandSpec {
+            program: "/usr/bin/true".into(),
+            args: vec![],
+            cwd: tmp.path().to_path_buf(),
+            env_allowlist: Default::default(),
+            network_allowed: false,
+            writable_paths: vec![],
+            denied_read_paths: deny_paths.clone(),
+            kernel_port: None,
+            read_only_cwd: false,
+            auto_system_proxy: false,
+            proxy_env_overrides: Default::default(),
+        };
+        let profile = sb.build_profile(&spec).expect("build Seatbelt profile");
+        let ensured_str = ensured.to_string_lossy();
+        assert!(
+            profile.contains(&format!("(deny file-read* (subpath \"{ensured_str}\"))")),
+            "Seatbelt profile must deny file-read* subpath on config/: {profile}"
+        );
+        assert!(
+            profile.contains(&format!("(deny file-write* (subpath \"{ensured_str}\"))")),
+            "Seatbelt profile must deny file-write* subpath on config/: {profile}"
+        );
+    }
+
+    // Symlinked config/ directory MUST be refused on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_target = tmp.path().join("real-target");
+        fs::create_dir_all(&real_target).unwrap();
+        let sym_base = tmp.path().join("sym-home");
+        fs::create_dir_all(&sym_base).unwrap();
+        symlink(&real_target, sym_base.join("config")).unwrap();
+        assert!(
+            ade_kernel::ensure_settings_config_dir(&sym_base.join("config").join("settings.json"))
+                .is_err(),
+            "ensure_settings_config_dir MUST refuse symlinked config/ dir"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
+    let port = 49305u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+
+    // 1. Default settings expose the 4 built-in Bots
+    let settings_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/query/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(settings_resp.status(), StatusCode::OK);
+    let settings_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(settings_resp.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let bots = settings_json["settings"]["bots"].as_array().unwrap();
+    assert_eq!(bots.len(), 4);
+    assert_eq!(bots[0]["id"], "bot-arch");
+    assert_eq!(bots[1]["id"], "bot-codex");
+    assert_eq!(bots[2]["id"], "bot-ui");
+    assert_eq!(bots[3]["id"], "bot-mock");
+    assert_eq!(bots[3]["driver"], "mock");
+
+    // 2. Creating a task with unknown bot_id -> 400
+    let bad_bot_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Unknown bot",
+                        "prompt": "test",
+                        "bot_ids": ["bot-does-not-exist"],
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_bot_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Creating a task with bot_ids: ["bot-mock"] derives driver="mock" & maps bot metadata
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Bot rehearsal",
+                        "prompt": "Verify bot ownership metadata",
+                        "bot_ids": ["bot-mock"],
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(create_resp.into_body(), 64 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let wid = create_json["work_item_id"].as_u64().unwrap();
+    let aid = create_json["attempt_ids"][0].as_u64().unwrap();
+
+    // F-08: Conflicting explicit driver / drivers MUST be rejected with 400
+    let conflict_drivers_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Conflicting drivers",
+                        "prompt": "test",
+                        "bot_ids": ["bot-mock"],
+                        "drivers": ["claude"],
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_drivers_resp.status(), StatusCode::BAD_REQUEST);
+
+    let conflict_singular_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Conflicting singular driver",
+                        "prompt": "test",
+                        "bot_ids": ["bot-mock"],
+                        "driver": "claude",
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_singular_resp.status(), StatusCode::BAD_REQUEST);
+
+    // F-08: When BOTH `drivers` (matching) AND singular `driver` (conflicting with drivers[0])
+    // are sent, reject 400!
+    let conflict_both_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Conflicting singular alongside matching drivers",
+                        "prompt": "test",
+                        "bot_ids": ["bot-mock"],
+                        "drivers": ["mock"],
+                        "driver": "claude",
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_both_resp.status(), StatusCode::BAD_REQUEST);
+
+    // F-08: Heterogeneous Compare MUST succeed both when singular `driver` is omitted and when
+    // it equals `drivers[0]`, and MUST reject when singular `driver` conflicts with `drivers[0]`.
+    let hetero_omitted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Heterogeneous compare omitted driver",
+                        "prompt": "test",
+                        "bot_ids": ["bot-arch", "bot-codex"],
+                        "drivers": ["claude", "codex"],
+                        "best_of_n": 2,
+                        "depends_on": [wid],
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        hetero_omitted.status(),
+        StatusCode::BAD_REQUEST,
+        "heterogeneous compare without singular driver must not return 400"
+    );
+    let hetero_match_primary = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Heterogeneous compare matching primary driver",
+                        "prompt": "test",
+                        "bot_ids": ["bot-arch", "bot-codex"],
+                        "driver": "claude",
+                        "drivers": ["claude", "codex"],
+                        "best_of_n": 2,
+                        "depends_on": [wid],
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        hetero_match_primary.status(),
+        StatusCode::BAD_REQUEST,
+        "heterogeneous compare with driver == drivers[0] must not return 400"
+    );
+    let hetero_conflict_primary = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Heterogeneous compare conflicting primary driver",
+                        "prompt": "test",
+                        "bot_ids": ["bot-arch", "bot-codex"],
+                        "driver": "mock",
+                        "drivers": ["claude", "codex"],
+                        "best_of_n": 2,
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hetero_conflict_primary.status(), StatusCode::BAD_REQUEST);
+
+    // F-14: Bounded poll loop instead of fixed sleep for turn completion + Idle op state
+    let mut views_json = serde_json::Value::Null;
+    let mut turn_settled = false;
+    for _ in 0..60 {
+        let is_idle = state
+            .attempt_ops
+            .lock()
+            .unwrap()
+            .get(&ade_proto::AttemptId(aid))
+            .copied()
+            == Some(ade_kernel::server::AttemptOpState::Idle);
+        let views_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        views_json = serde_json::from_slice(
+            &to_bytes(views_resp.into_body(), 256 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        if is_idle
+            && views_json["attempt_meta"][aid.to_string()]["turns_used"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        {
+            turn_settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(turn_settled, "bot attempt did not settle within poll window");
+    let meta = &views_json["attempt_meta"][aid.to_string()];
+    assert_eq!(meta["driver"], "mock");
+    assert_eq!(meta["bot_id"], "bot-mock");
+    assert_eq!(meta["bot_name"], "演练");
+    assert_eq!(meta["bot_role"], "离线助手");
+    assert_eq!(meta["bot_avatar"], "owl-emerald");
+    let updated_before_review = meta["updated_at_ms"].as_u64().unwrap();
+    assert!(updated_before_review >= meta["started_at_ms"].as_u64().unwrap());
+    assert!(updated_before_review > 0);
+
+    // F-08: Conflicting reviewer_bot_id + reviewer_driver MUST be rejected with 400
+    let conflict_rev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/review"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "reviewer_bot_id": "bot-mock",
+                        "reviewer_driver": "claude"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_rev.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Review with reviewer_bot_id: "bot-mock" derives driver="mock" and records reviewer_bot_id
+    let rev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/review"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "reviewer_bot_id": "bot-mock" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), StatusCode::OK);
+    let rev_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(rev_resp.into_body(), 64 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rev_json["reviewer_driver"], "mock");
+    assert_eq!(rev_json["reviewer_bot_id"], "bot-mock");
+
+    // F-14: Bounded poll loop waiting for review completion
+    let mut views_after_json = serde_json::Value::Null;
+    let mut review_settled = false;
+    for _ in 0..60 {
+        let is_idle = state
+            .attempt_ops
+            .lock()
+            .unwrap()
+            .get(&ade_proto::AttemptId(aid))
+            .copied()
+            == Some(ade_kernel::server::AttemptOpState::Idle);
+        let views_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        views_after_json = serde_json::from_slice(
+            &to_bytes(views_after.into_body(), 256 * 1024).await.unwrap(),
+        )
+        .unwrap();
+        let active_empty = views_after_json["active_reviews"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(false);
+        if is_idle && active_empty {
+            review_settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(review_settled, "review did not settle within poll window");
+    let meta_after = &views_after_json["attempt_meta"][aid.to_string()];
+    assert_eq!(meta_after["reviewer_bot_id"], "bot-mock");
+    assert!(meta_after["updated_at_ms"].as_u64().unwrap() >= updated_before_review);
+
+    // 5. F-09: Subsequent non-bot review MUST clear stale reviewer_bot_id
+    let plain_rev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/review"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "reviewer_driver": "mock" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plain_rev.status(), StatusCode::OK);
+    let mut plain_review_settled = false;
+    for _ in 0..60 {
+        let is_idle = state
+            .attempt_ops
+            .lock()
+            .unwrap()
+            .get(&ade_proto::AttemptId(aid))
+            .copied()
+            == Some(ade_kernel::server::AttemptOpState::Idle);
+        if is_idle && state.active_reviews.lock().await.is_empty() {
+            plain_review_settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        plain_review_settled,
+        "plain non-bot review did not settle within poll window"
+    );
+    assert_eq!(
+        state
+            .attempt_meta
+            .read()
+            .await
+            .get(&aid)
+            .unwrap()
+            .reviewer_bot_id,
+        None,
+        "non-bot review MUST clear stale reviewer_bot_id"
+    );
+
+    // 6. F-08: Disabling a bot MUST reject both task creation and review with 400
+    {
+        let mut s = state.settings.write().await;
+        if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-mock") {
+            b.enabled = false;
+        }
+    }
+    let disabled_task = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/tasks")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "title": "Disabled bot",
+                        "prompt": "test",
+                        "bot_ids": ["bot-mock"],
+                        "sandbox_tier": test_sandbox_tier()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_task.status(), StatusCode::BAD_REQUEST);
+
+    let disabled_rev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/review"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "reviewer_bot_id": "bot-mock" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(disabled_rev.status(), StatusCode::BAD_REQUEST);
+
+    // 7. F-01: shutdown_gracefully blocks new task/followup/review/verify admissions with 503
+    state.shutdown_gracefully(Duration::from_secs(2)).await;
+    assert!(state.shutting_down.load(std::sync::atomic::Ordering::SeqCst));
+
+    for (uri, body) in [
+        (
+            "/api/v1/arbiter/tasks".to_string(),
+            serde_json::json!({
+                "title": "After shutdown",
+                "prompt": "nope",
+                "driver": "mock"
+            })
+            .to_string(),
+        ),
+        (
+            format!("/api/v1/arbiter/attempts/{aid}/followup"),
+            serde_json::json!({ "prompt": "nope" }).to_string(),
+        ),
+        (
+            format!("/api/v1/arbiter/attempts/{aid}/review"),
+            serde_json::json!({ "reviewer_driver": "mock" }).to_string(),
+        ),
+        (
+            format!("/api/v1/arbiter/attempts/{aid}/verify-merge"),
+            "{}".to_string(),
+        ),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                    .header("x-ade-arbiter-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "endpoint {uri} MUST reject with 503 during shutdown"
+        );
+    }
+}

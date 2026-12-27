@@ -9,14 +9,18 @@ export const DropdownMenuGroup = DropdownMenuPrimitive.Group;
 export const DropdownMenuContent = React.forwardRef<
   React.ElementRef<typeof DropdownMenuPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Content>
->(({ className, sideOffset = 6, align = "end", ...props }, ref) => (
+>(({ className, sideOffset = 6, align = "end", style, ...props }, ref) => (
   <DropdownMenuPrimitive.Portal>
     <DropdownMenuPrimitive.Content
       ref={ref}
       sideOffset={sideOffset}
       align={align}
+      style={{
+        transformOrigin: "var(--radix-dropdown-menu-content-transform-origin)",
+        ...style,
+      }}
       className={cn(
-        "z-50 min-w-[180px] rounded-md border border-border-strong bg-bg-surface p-1 text-fg shadow-panel",
+        "tomo-popover z-50 min-w-[180px] rounded-md border border-border-strong bg-bg-surface p-1 text-fg shadow-panel",
         className,
       )}
       {...props}

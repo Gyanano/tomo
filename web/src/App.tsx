@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
   Command,
+  FolderOpen,
   GearSix,
+  GitBranch,
   GitDiff,
   Plus,
   SidebarSimple,
@@ -33,10 +36,21 @@ import {
   saveSettings,
   sendCommand,
   sendFollowUp,
+  setApiRuntimeConfig,
   verifyAndMerge,
   wsReadonlyUrl,
 } from "@/lib/api";
+import {
+  getActiveBackend,
+  isNeedsGitInitError,
+  isTauriRuntime,
+  listenDesktopMenuEvents,
+  openRepository,
+  pickRepositoryFolder,
+  removeRecentRepo,
+} from "@/lib/desktop";
 import { LANG_STORAGE_KEY, isLanguageSetting, useI18n } from "@/lib/i18n";
+import { VIEW_TRANSITION } from "@/lib/motion";
 import {
   buildThreadSummaries,
   getAttemptDiff,
@@ -46,10 +60,33 @@ import {
   getPrimaryAttemptId,
   isTerminalState,
 } from "@/lib/selectors";
-import { cn } from "@/lib/utils";
+import { basename, cn } from "@/lib/utils";
 import { TooltipProvider, Tip } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
+} from "@/components/ui/resizable";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import { Toaster, toast } from "@/components/ui/sonner";
 import { Sidebar } from "@/components/Sidebar";
+import { TomoLogo } from "@/components/TomoLogo";
+import { WelcomeView } from "@/components/WelcomeView";
 import { Composer } from "@/components/Composer";
 import { ThreadView } from "@/components/ThreadView";
 import { InspectorDrawer } from "@/components/InspectorDrawer";
@@ -60,10 +97,10 @@ import { TimelineView } from "@/components/TimelineView";
 import { CommandPalette } from "@/components/CommandPalette";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { RejectDialog, type RejectTarget } from "@/components/RejectDialog";
-import { Toasts, type ToastMessage } from "@/components/Toasts";
 
 const THEME_STORAGE_KEY = "tomo.theme";
 const BACKOFF_MS = [1000, 2000, 5000];
+const DESKTOP_MEDIA = "(min-width: 1024px)";
 
 function readInitialTheme(): ThemeMode {
   try {
@@ -84,8 +121,23 @@ function getSystemTheme(): ResolvedTheme {
     : "light";
 }
 
+function getIsDesktop(): boolean {
+  if (typeof window === "undefined" || !window.matchMedia) return true;
+  return window.matchMedia(DESKTOP_MEDIA).matches;
+}
+
 export function App() {
   const { t, languageSetting, setLanguageSetting } = useI18n();
+  const isTauri = useMemo(() => isTauriRuntime(), []);
+
+  // Desktop / Tauri state
+  const [desktopReady, setDesktopReady] = useState(!isTauri);
+  const [activeRepoPath, setActiveRepoPath] = useState<string | null>(null);
+  const [recentRepos, setRecentRepos] = useState<string[]>([]);
+  const [openingRepoPath, setOpeningRepoPath] = useState<string | null>(null);
+  const [gitInitPath, setGitInitPath] = useState<string | null>(null);
+  const [gitInitBusy, setGitInitBusy] = useState(false);
+  const [backendEpoch, setBackendEpoch] = useState(0);
 
   const [token, setToken] = useState<string | null>(() => readArbiterToken());
   const [themeMode, setThemeMode] = useState<ThemeMode>(() =>
@@ -94,6 +146,8 @@ export function App() {
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() =>
     getSystemTheme(),
   );
+  const [isDesktop, setIsDesktop] = useState<boolean>(() => getIsDesktop());
+
   const [views, setViews] = useState<ViewsSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [wsStatus, setWsStatus] = useState<WsStatus>("reconnecting");
@@ -118,16 +172,13 @@ export function App() {
   const [composing, setComposing] = useState(true);
   const [composerDeps, setComposerDeps] = useState<number[]>([]);
 
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth >= 1024 : true,
-  );
+  const [sidebarOpen, setSidebarOpen] = useState(() => getIsDesktop());
   const [inspectorOpen, setInspectorOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1100 : true,
   );
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [rejectTarget, setRejectTarget] = useState<RejectTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const [liveDiff, setLiveDiff] = useState<LiveDiffResponse | null>(null);
   const [liveDiffLoading, setLiveDiffLoading] = useState(false);
@@ -140,26 +191,32 @@ export function App() {
   const resolvedTheme: ResolvedTheme =
     themeMode === "system" ? systemTheme : themeMode;
 
+  const hasBackendConnection = !isTauri || (desktopReady && activeRepoPath !== null);
+
   const installedClis = useMemo(
     () => settingsClis ?? views?.installed_clis ?? [],
     [settingsClis, views?.installed_clis],
   );
 
-  const pushToast = useCallback(
-    (kind: ToastMessage["kind"], title: string, detail?: string) => {
-      const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-      setToasts((prev) => [...prev.slice(-4), { id, kind, title, detail }]);
-      if (kind !== "error") {
-        window.setTimeout(() => {
-          setToasts((prev) => prev.filter((item) => item.id !== id));
-        }, 4200);
+  // Track desktop breakpoint for ResizablePanelGroup vs Sheet drawers.
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia ? window.matchMedia(DESKTOP_MEDIA) : null;
+    const sync = () => {
+      const nextDesktop = mq ? mq.matches : window.innerWidth >= 1024;
+      setIsDesktop(nextDesktop);
+      if (!nextDesktop) {
+        setSidebarOpen(false);
+        setInspectorOpen(false);
       }
-    },
-    [],
-  );
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((prev) => prev.filter((item) => item.id !== id));
+    };
+    sync();
+    mq?.addEventListener("change", sync);
+    window.addEventListener("resize", sync);
+    return () => {
+      mq?.removeEventListener("change", sync);
+      window.removeEventListener("resize", sync);
+    };
   }, []);
 
   // Track prefers-color-scheme changes for "system" theme mode.
@@ -186,35 +243,133 @@ export function App() {
     }
   }, [resolvedTheme, themeMode]);
 
-  // Listen for hash token changes.
+  // Listen for hash token changes in browser CLI mode.
   useEffect(() => {
+    if (isTauri) return;
     const onHash = () => setToken(readArbiterToken());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+  }, [isTauri]);
 
-  // Auto-collapse side panels when viewport narrows below desktop breakpoints.
+  // Initialize Tauri backend state on launch.
   useEffect(() => {
-    const onResize = () => {
-      if (window.innerWidth < 1024) {
-        setSidebarOpen(false);
-      }
-      if (window.innerWidth < 1100) {
-        setInspectorOpen(false);
-      }
+    if (!isTauri) return;
+    let cancelled = false;
+    getActiveBackend()
+      .then((res) => {
+        if (cancelled) return;
+        setRecentRepos(res.recent_repos ?? []);
+        if (res.active) {
+          setApiRuntimeConfig({
+            baseUrl: res.active.base_url,
+            token: res.active.token,
+          });
+          setToken(res.active.token);
+          setActiveRepoPath(res.active.repo_path);
+          setBackendEpoch((e) => e + 1);
+        } else {
+          setApiRuntimeConfig({ baseUrl: "", token: null });
+          setActiveRepoPath(null);
+        }
+        setDesktopReady(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        toast.error(t("desktop.repoOpenFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+        setDesktopReady(true);
+      });
+    return () => {
+      cancelled = true;
     };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
+  }, [isTauri, t]);
+
+  const handleOpenRepository = useCallback(
+    async (repoPath: string, autoInit = false) => {
+      if (!isTauri) return;
+      setOpeningRepoPath(repoPath);
+      if (autoInit) setGitInitBusy(true);
+      try {
+        const res = await openRepository({ path: repoPath, autoInit });
+        setApiRuntimeConfig({ baseUrl: res.base_url, token: res.token });
+        setToken(res.token);
+        setActiveRepoPath(res.repo_path);
+        setRecentRepos(res.recent_repos ?? []);
+        setGitInitPath(null);
+
+        // Reset per-repo UI state cleanly.
+        hasAutoSelectedRef.current = false;
+        hasAppliedServerPrefsRef.current = false;
+        lastCursorRef.current = -1;
+        setViews(null);
+        setLoadError(null);
+        setSelectedWorkItemId(null);
+        setSelectedAttemptId(null);
+        setComposing(true);
+        setComposerDeps([]);
+        setActiveView("threads");
+        setLiveDiff(null);
+        setBackendEpoch((e) => e + 1);
+
+        toast.success(
+          autoInit
+            ? t("desktop.repoInitialized", { name: basename(res.repo_path) })
+            : t("desktop.repoOpened", { name: basename(res.repo_path) }),
+        );
+      } catch (err) {
+        if (!autoInit && isNeedsGitInitError(err) !== null) {
+          setGitInitPath(repoPath);
+          return;
+        }
+        toast.error(t("desktop.repoOpenFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setOpeningRepoPath(null);
+        setGitInitBusy(false);
+      }
+    },
+    [isTauri, t],
+  );
+
+  const handlePickRepositoryFolder = useCallback(async () => {
+    if (!isTauri) return;
+    try {
+      const picked = await pickRepositoryFolder();
+      if (picked) {
+        await handleOpenRepository(picked, false);
+      }
+    } catch (err) {
+      toast.error(t("desktop.repoOpenFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, [isTauri, handleOpenRepository, t]);
+
+  const handleRemoveRecentRepo = useCallback(
+    async (repoPath: string) => {
+      if (!isTauri) return;
+      try {
+        const next = await removeRecentRepo(repoPath);
+        setRecentRepos(next);
+      } catch (err) {
+        toast.error(t("desktop.repoOpenFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [isTauri, t],
+  );
 
   const handleNewThread = useCallback((deps: number[] = []) => {
     setComposerDeps(deps);
     setActiveView("threads");
     setComposing(true);
-    if (window.innerWidth < 1024) setSidebarOpen(false);
+    if (!getIsDesktop()) setSidebarOpen(false);
   }, []);
 
-  // Global Alma-style shortcuts: Cmd+K, Cmd+N, Cmd+B, Cmd+,
+  // Global keyboard shortcuts: Cmd+K, Cmd+N, Cmd+B, Cmd+,, Cmd+O (desktop)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
@@ -235,14 +390,47 @@ export function App() {
       } else if (key === "b") {
         e.preventDefault();
         setSidebarOpen((prev) => !prev);
+      } else if (key === "o" && isTauri) {
+        e.preventDefault();
+        void handlePickRepositoryFolder();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleNewThread]);
+  }, [handleNewThread, isTauri, handlePickRepositoryFolder]);
 
-  // Fetch settings from backend (authenticated when token present, redacted fallback otherwise).
+  // Native macOS menu events via Tauri IPC.
+  useEffect(() => {
+    if (!isTauri) return;
+    let cleanup: (() => void) | undefined;
+    void listenDesktopMenuEvents({
+      onNewThread: () => {
+        setPaletteOpen(false);
+        setSettingsOpen(false);
+        handleNewThread([]);
+      },
+      onOpenRepo: () => {
+        void handlePickRepositoryFolder();
+      },
+      onSettings: () => {
+        setPaletteOpen(false);
+        setSettingsOpen((prev) => !prev);
+      },
+      onToggleSidebar: () => setSidebarOpen((prev) => !prev),
+      onToggleInspector: () => setInspectorOpen((prev) => !prev),
+      onCommandPalette: () => {
+        setSettingsOpen(false);
+        setPaletteOpen((prev) => !prev);
+      },
+    }).then((unlisten) => {
+      cleanup = unlisten;
+    });
+    return () => cleanup?.();
+  }, [isTauri, handleNewThread, handlePickRepositoryFolder]);
+
+  // Fetch settings from backend.
   const refreshSettings = useCallback(async () => {
+    if (!hasBackendConnection) return;
     try {
       const data = await fetchSettings(token);
       setSettings(data.settings);
@@ -274,10 +462,11 @@ export function App() {
     } catch {
       // Non-fatal: UI still operates with local defaults.
     }
-  }, [token, setLanguageSetting]);
+  }, [hasBackendConnection, token, setLanguageSetting]);
 
   // Fetch views snapshot.
   const refreshViews = useCallback(async () => {
+    if (!hasBackendConnection) return;
     try {
       const data = await fetchViews();
       lastCursorRef.current = data.cursor;
@@ -298,7 +487,7 @@ export function App() {
       const msg = err instanceof Error ? err.message : String(err);
       setLoadError(msg);
     }
-  }, []);
+  }, [hasBackendConnection]);
 
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current !== null) return;
@@ -309,20 +498,23 @@ export function App() {
   }, [refreshViews]);
 
   useEffect(() => {
+    if (!hasBackendConnection) return;
     void refreshViews();
     return () => {
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
       }
     };
-  }, [refreshViews]);
+  }, [hasBackendConnection, backendEpoch, refreshViews]);
 
   useEffect(() => {
+    if (!hasBackendConnection) return;
     void refreshSettings();
-  }, [refreshSettings]);
+  }, [hasBackendConnection, backendEpoch, refreshSettings]);
 
   // WebSocket /ws/readonly with exponential backoff (1s -> 2s -> 5s).
   useEffect(() => {
+    if (!hasBackendConnection) return;
     let cancelled = false;
     let ws: WebSocket | null = null;
     let retryTimer: number | null = null;
@@ -402,7 +594,7 @@ export function App() {
         ws.close();
       }
     };
-  }, [scheduleRefresh]);
+  }, [hasBackendConnection, backendEpoch, scheduleRefresh]);
 
   const threads = useMemo(() => buildThreadSummaries(views), [views]);
   const pendingItems = useMemo(() => getPendingAttentionItems(views), [views]);
@@ -437,6 +629,7 @@ export function App() {
   // Fetch live diff only while workspace exists and attempt is non-terminal.
   useEffect(() => {
     if (
+      !hasBackendConnection ||
       !inspectorOpen ||
       effectiveAttemptId === null ||
       effectiveWorkspaceId === null ||
@@ -474,6 +667,7 @@ export function App() {
       if (poll !== null) window.clearInterval(poll);
     };
   }, [
+    hasBackendConnection,
     inspectorOpen,
     effectiveAttemptId,
     effectiveWorkspaceId,
@@ -496,18 +690,16 @@ export function App() {
         setSettings(res.settings);
         setLanguageSetting(res.settings.language);
         setThemeMode(res.settings.theme);
-        pushToast("success", t("settings.settingsSaved"));
+        toast.success(t("settings.settingsSaved"));
       } catch (err) {
-        pushToast(
-          "error",
-          t("settings.settingsSaveFailed"),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("settings.settingsSaveFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         setSavingSettings(false);
       }
     },
-    [token, setLanguageSetting, pushToast, t],
+    [token, setLanguageSetting, t],
   );
 
   const handleRedetect = useCallback(async () => {
@@ -516,17 +708,15 @@ export function App() {
       const res = await redetectSettings(token);
       setSettingsClis(res.installed_clis);
       setDetectedEditors(res.detected_editors);
-      pushToast("success", t("settings.redetectDone"));
+      toast.success(t("settings.redetectDone"));
     } catch (err) {
-      pushToast(
-        "error",
-        t("settings.redetectFailed"),
-        err instanceof Error ? err.message : String(err),
-      );
+      toast.error(t("settings.redetectFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setRedetecting(false);
     }
-  }, [token, pushToast, t]);
+  }, [token, t]);
 
   const handleSelectView = useCallback(
     (v: AppView) => {
@@ -537,7 +727,7 @@ export function App() {
       if (v === "threads" && selectedWorkItemId === null) {
         setComposing(true);
       }
-      if (window.innerWidth < 1024) setSidebarOpen(false);
+      if (!getIsDesktop()) setSidebarOpen(false);
     },
     [selectedWorkItemId],
   );
@@ -551,7 +741,7 @@ export function App() {
       if (settings?.auto_open_diff && window.innerWidth >= 1100) {
         setInspectorOpen(true);
       }
-      if (window.innerWidth < 1024) setSidebarOpen(false);
+      if (!getIsDesktop()) setSidebarOpen(false);
     },
     [views, settings?.auto_open_diff],
   );
@@ -565,7 +755,7 @@ export function App() {
       if (settings?.auto_open_diff && window.innerWidth >= 1100) {
         setInspectorOpen(true);
       }
-      if (window.innerWidth < 1024) setSidebarOpen(false);
+      if (!getIsDesktop()) setSidebarOpen(false);
     },
     [settings?.auto_open_diff],
   );
@@ -575,16 +765,18 @@ export function App() {
       setBusyAction("create-task");
       try {
         const res = await createTask(token, body);
-        pushToast(
-          "success",
+        toast.success(
           res.status === "blocked"
             ? t("toast.taskBlocked", { id: res.work_item_id })
             : t("toast.taskStarted", { id: res.work_item_id }),
-          res.attempt_ids.length > 0
-            ? t("toast.attemptsList", {
-                list: res.attempt_ids.map((id) => `#${id}`).join(", "),
-              })
-            : undefined,
+          {
+            description:
+              res.attempt_ids.length > 0
+                ? t("toast.attemptsList", {
+                    list: res.attempt_ids.map((id) => `#${id}`).join(", "),
+                  })
+                : undefined,
+          },
         );
         setSelectedWorkItemId(res.work_item_id);
         setSelectedAttemptId(res.attempt_ids[0] ?? null);
@@ -596,17 +788,15 @@ export function App() {
         }
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.taskFailed"),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.taskFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
         throw err;
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, settings?.auto_open_diff, t],
+    [token, refreshViews, settings?.auto_open_diff, t],
   );
 
   const handleCreateFullstackDag = useCallback(
@@ -618,13 +808,12 @@ export function App() {
           ...stage2,
           depends_on: [first.work_item_id],
         });
-        pushToast(
-          "success",
+        toast.success(
           t("toast.dagStarted", {
             first: first.work_item_id,
             second: second.work_item_id,
           }),
-          t("toast.dagDetail"),
+          { description: t("toast.dagDetail") },
         );
         setSelectedWorkItemId(first.work_item_id);
         setSelectedAttemptId(first.attempt_ids[0] ?? null);
@@ -636,17 +825,15 @@ export function App() {
         }
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.taskFailed"),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.taskFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
         throw err;
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, settings?.auto_open_diff, t],
+    [token, refreshViews, settings?.auto_open_diff, t],
   );
 
   const handleFollowUp = useCallback(
@@ -656,40 +843,43 @@ export function App() {
         await sendFollowUp(token, attemptId, { prompt });
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.followUpFailed", { id: attemptId }),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.followUpFailed", { id: attemptId }), {
+          description: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, t],
+    [token, refreshViews, t],
   );
 
   const handleReview = useCallback(
-    async (attemptId: number, reviewerDriver?: string) => {
+    async (
+      attemptId: number,
+      reviewerDriver?: string,
+      reviewerBotId?: string,
+    ) => {
       setBusyAction(`review-${attemptId}`);
       try {
-        const res = await requestReview(token, attemptId, reviewerDriver);
-        pushToast(
-          "success",
-          t("toast.reviewStarted", { id: attemptId }),
-          t("toast.reviewerDetail", { driver: res.reviewer_driver }),
+        const res = await requestReview(
+          token,
+          attemptId,
+          reviewerDriver,
+          reviewerBotId,
         );
+        toast.success(t("toast.reviewStarted", { id: attemptId }), {
+          description: t("toast.reviewerDetail", { driver: res.reviewer_driver }),
+        });
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.reviewFailed", { id: attemptId }),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.reviewFailed", { id: attemptId }), {
+          description: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, t],
+    [token, refreshViews, t],
   );
 
   const handleVerifyMerge = useCallback(
@@ -697,25 +887,21 @@ export function App() {
       setBusyAction(`verify-${attemptId}`);
       try {
         const res = await verifyAndMerge(token, attemptId);
-        pushToast(
-          "success",
-          t("toast.verifyResult", { outcome: res.outcome }),
-          res.backup_ref
+        toast.success(t("toast.verifyResult", { outcome: res.outcome }), {
+          description: res.backup_ref
             ? t("toast.backupRef", { ref: res.backup_ref })
             : undefined,
-        );
+        });
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.verifyFailed", { id: attemptId }),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.verifyFailed", { id: attemptId }), {
+          description: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, t],
+    [token, refreshViews, t],
   );
 
   const handleAbort = useCallback(
@@ -723,19 +909,17 @@ export function App() {
       setBusyAction(`abort-${attemptId}`);
       try {
         await sendCommand(token, { kind: "Abort", attempt_id: attemptId });
-        pushToast("info", t("toast.abortSent", { id: attemptId }));
+        toast.info(t("toast.abortSent", { id: attemptId }));
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.abortFailed", { id: attemptId }),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.abortFailed", { id: attemptId }), {
+          description: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, t],
+    [token, refreshViews, t],
   );
 
   const handleApprove = useCallback(
@@ -750,19 +934,17 @@ export function App() {
           manifest_digest_hex: att.manifest_digest_hex,
           dedupe_key: att.dedupe_key,
         });
-        pushToast("success", t("toast.approved"));
+        toast.success(t("toast.approved"));
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.approveFailed"),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.approveFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, t],
+    [token, refreshViews, t],
   );
 
   const handleRejectSubmit = useCallback(
@@ -776,20 +958,18 @@ export function App() {
           comment,
           dedupe_key: target.dedupeKey,
         });
-        pushToast("info", t("toast.rejected"));
+        toast.info(t("toast.rejected"));
         setRejectTarget(null);
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.rejectFailed"),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.rejectFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, t],
+    [token, refreshViews, t],
   );
 
   const handleEditorAction = useCallback(
@@ -804,11 +984,10 @@ export function App() {
             kind: "ReturnWorkspace",
             workspace_id: workspaceId,
           });
-          pushToast("info", t("toast.workspaceReturned", { id: workspaceId }));
+          toast.info(t("toast.workspaceReturned", { id: workspaceId }));
         } else {
           await openEditor(token, workspaceId, action);
-          pushToast(
-            "success",
+          toast.success(
             action === "take_over"
               ? t("toast.workspaceTakenOver", { id: workspaceId })
               : t("toast.workspaceOpenedReadOnly", { id: workspaceId }),
@@ -816,16 +995,14 @@ export function App() {
         }
         await refreshViews();
       } catch (err) {
-        pushToast(
-          "error",
-          t("toast.editorFailed", { id: workspaceId }),
-          err instanceof Error ? err.message : String(err),
-        );
+        toast.error(t("toast.editorFailed", { id: workspaceId }), {
+          description: err instanceof Error ? err.message : String(err),
+        });
       } finally {
         setBusyAction(null);
       }
     },
-    [token, pushToast, refreshViews, t],
+    [token, refreshViews, t],
   );
 
   const handleLiveLanguageChange = useCallback(
@@ -835,121 +1012,177 @@ export function App() {
     [setLanguageSetting],
   );
 
-  const showMobileChrome = !sidebarOpen;
+  const sidebarElement = (
+    <Sidebar
+      views={views}
+      settings={settings}
+      installedClis={installedClis}
+      wsStatus={wsStatus}
+      hasToken={hasToken}
+      resolvedTheme={resolvedTheme}
+      activeView={activeView}
+      selectedWorkItemId={selectedWorkItemId}
+      composing={composing}
+      pendingCount={pendingItems.length}
+      threads={threads}
+      isTauri={isTauri}
+      activeRepoPath={activeRepoPath}
+      recentRepos={recentRepos}
+      onSwitchRepo={(p) => void handleOpenRepository(p, false)}
+      onOpenRepoPicker={() => void handlePickRepositoryFolder()}
+      onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
+      onSelectView={handleSelectView}
+      onNewThread={() => handleNewThread([])}
+      onSelectThread={handleSelectThread}
+      onToggleTheme={handleToggleTheme}
+      onOpenPalette={() => setPaletteOpen(true)}
+      onOpenSettings={() => setSettingsOpen(true)}
+      onCollapse={() => setSidebarOpen(false)}
+    />
+  );
 
-  return (
-    <TooltipProvider delayDuration={250}>
-      <div className="flex h-full w-full overflow-hidden bg-bg-base text-fg">
-        {/* Desktop & mobile sidebar */}
-        {sidebarOpen && (
-          <>
-            <div
-              className="fixed inset-0 z-30 bg-black/50 lg:hidden"
-              onClick={() => setSidebarOpen(false)}
-              aria-hidden="true"
-            />
-            <div className="fixed inset-y-0 left-0 z-40 flex h-full shadow-xl lg:static lg:z-auto lg:shadow-none">
-              <Sidebar
-                views={views}
-                installedClis={installedClis}
-                wsStatus={wsStatus}
-                hasToken={hasToken}
-                resolvedTheme={resolvedTheme}
-                activeView={activeView}
-                selectedWorkItemId={selectedWorkItemId}
-                composing={composing}
-                pendingCount={pendingItems.length}
-                threads={threads}
-                onSelectView={handleSelectView}
-                onNewThread={() => handleNewThread([])}
-                onSelectThread={handleSelectThread}
-                onToggleTheme={handleToggleTheme}
-                onOpenPalette={() => setPaletteOpen(true)}
-                onOpenSettings={() => setSettingsOpen(true)}
-                onCollapse={() => setSidebarOpen(false)}
-              />
+  const inspectorElement = (
+    <InspectorDrawer
+      views={views}
+      attemptId={effectiveAttemptId}
+      liveDiff={liveDiff}
+      liveDiffLoading={liveDiffLoading}
+      isTauri={isTauri}
+      onClose={() => setInspectorOpen(false)}
+    />
+  );
+
+  const activeContentKey =
+    !views && !loadError
+      ? "loading"
+      : activeView === "threads"
+        ? composing || selectedWorkItemId === null
+          ? "composer"
+          : `thread-${selectedWorkItemId}`
+        : activeView;
+
+  const mainContentElement = (
+    <main className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg-base">
+      {/* Subtle macOS drag strip when sidebar is visible on desktop */}
+      {isTauri && sidebarOpen && isDesktop && (
+        <div
+          data-tauri-drag-region
+          className="h-8 w-full shrink-0 bg-bg-surface border-b border-border/50"
+          aria-hidden="true"
+        />
+      )}
+
+      {/* Compact top utility bar when sidebar is collapsed */}
+      {!sidebarOpen && (
+        <div
+          data-tauri-drag-region={isTauri ? "" : undefined}
+          className={cn(
+            "flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg-surface px-3",
+            isTauri && "pl-[76px]",
+          )}
+        >
+          <div className="flex items-center gap-1.5" data-no-drag>
+            <Tip label={t("sidebar.expand")}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => setSidebarOpen(true)}
+                aria-label={t("sidebar.expand")}
+              >
+                <SidebarSimple className="h-4 w-4" />
+              </Button>
+            </Tip>
+            <div className="flex items-center gap-1.5">
+              <TomoLogo size={22} />
+              <span className="text-xs font-semibold text-fg">
+                {t("sidebar.brand")}
+              </span>
             </div>
-          </>
-        )}
-
-        {/* Center workspace */}
-        <main className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Compact top utility bar when sidebar is collapsed */}
-          {showMobileChrome && (
-            <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg-surface px-3">
-              <div className="flex items-center gap-1.5">
-                <Tip label={t("sidebar.expand")}>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    onClick={() => setSidebarOpen(true)}
-                    aria-label={t("sidebar.expand")}
-                  >
-                    <SidebarSimple className="h-4 w-4" />
-                  </Button>
-                </Tip>
-                <span className="text-xs font-semibold text-fg">
-                  {t("sidebar.brand")}
-                </span>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => handleNewThread([])}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {t("common.new")}
+            </Button>
+          </div>
+          <div className="flex items-center gap-1" data-no-drag>
+            {isTauri && (
+              <Tip label={t("desktop.openRepoShortcut")}>
                 <Button
                   variant="ghost"
-                  size="sm"
-                  onClick={() => handleNewThread([])}
+                  size="icon-sm"
+                  onClick={() => void handlePickRepositoryFolder()}
+                  aria-label={t("desktop.openRepository")}
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  {t("common.new")}
+                  <FolderOpen className="h-4 w-4" />
                 </Button>
-              </div>
-              <div className="flex items-center gap-1">
-                <Tip label={`${t("sidebar.settings")} (⌘,)`}>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    onClick={() => setSettingsOpen(true)}
-                    aria-label={t("sidebar.settings")}
-                  >
-                    <GearSix className="h-4 w-4" />
-                  </Button>
-                </Tip>
-                <Tip label={t("sidebar.paletteShortcut")}>
-                  <Button
-                    variant="ghost"
-                    size="icon-sm"
-                    onClick={() => setPaletteOpen(true)}
-                    aria-label={t("sidebar.openPalette")}
-                  >
-                    <Command className="h-4 w-4" />
-                  </Button>
-                </Tip>
-                <Tip label={t("sidebar.toggleDiffDrawer")}>
-                  <Button
-                    variant={inspectorOpen ? "secondary" : "ghost"}
-                    size="icon-sm"
-                    onClick={() => setInspectorOpen((p) => !p)}
-                    aria-label={t("sidebar.toggleDiffDrawer")}
-                  >
-                    <GitDiff className="h-4 w-4" />
-                  </Button>
-                </Tip>
-              </div>
-            </div>
-          )}
-
-          {/* Error banner if initial/refresh fetch fails */}
-          {loadError && (
-            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-status-danger/35 bg-status-danger-soft px-4 py-2 text-xs text-status-danger">
-              <span className="truncate font-mono">{loadError}</span>
+              </Tip>
+            )}
+            <Tip label={`${t("sidebar.settings")} (⌘,)`}>
               <Button
-                variant="outline"
-                size="sm"
-                onClick={() => void refreshViews()}
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => setSettingsOpen(true)}
+                aria-label={t("sidebar.settings")}
               >
-                {t("common.retry")}
+                <GearSix className="h-4 w-4" />
               </Button>
-            </div>
-          )}
+            </Tip>
+            <Tip label={t("sidebar.paletteShortcut")}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => setPaletteOpen(true)}
+                aria-label={t("sidebar.openPalette")}
+              >
+                <Command className="h-4 w-4" />
+              </Button>
+            </Tip>
+            <Tip label={t("sidebar.toggleDiffDrawer")}>
+              <Button
+                variant={inspectorOpen ? "secondary" : "ghost"}
+                size="icon-sm"
+                onClick={() => setInspectorOpen((p) => !p)}
+                aria-label={t("sidebar.toggleDiffDrawer")}
+              >
+                <GitDiff className="h-4 w-4" />
+              </Button>
+            </Tip>
+          </div>
+        </div>
+      )}
 
-          {/* Initial loading state */}
+      {/* Error banner if initial/refresh fetch fails */}
+      {loadError && (
+        <Alert
+          variant="danger"
+          className="shrink-0 items-center justify-between rounded-none border-x-0 border-t-0 py-2"
+        >
+          <AlertDescription className="mt-0 truncate font-mono text-xs">
+            {loadError}
+          </AlertDescription>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void refreshViews()}
+          >
+            {t("common.retry")}
+          </Button>
+        </Alert>
+      )}
+
+      {/* Cross-fading main view */}
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={activeContentKey}
+          initial={{ opacity: 0, y: 5 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, y: -3 }}
+          transition={VIEW_TRANSITION}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
           {!views && !loadError ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-xs text-fg-muted">
               <SpinnerGap className="h-4 w-4 animate-spin text-accent" />
@@ -969,6 +1202,7 @@ export function App() {
             ) : (
               <ThreadView
                 views={views}
+                settings={settings}
                 workItemId={selectedWorkItemId}
                 selectedAttemptId={effectiveAttemptId}
                 hasToken={hasToken}
@@ -977,7 +1211,7 @@ export function App() {
                 onSelectAttempt={setSelectedAttemptId}
                 onToggleInspector={() => setInspectorOpen((p) => !p)}
                 onFollowUp={handleFollowUp}
-                onReview={(aid, d) => void handleReview(aid, d)}
+                onReview={(aid, d, botId) => void handleReview(aid, d, botId)}
                 onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
                 onAbort={(aid) => void handleAbort(aid)}
                 onEditorAction={(wsId, act) =>
@@ -990,6 +1224,7 @@ export function App() {
           ) : activeView === "inbox" ? (
             <InboxView
               views={views}
+              settings={settings}
               hasToken={hasToken}
               busyAction={busyAction}
               onOpenAttempt={handleOpenAttempt}
@@ -999,10 +1234,15 @@ export function App() {
               onAbort={(aid) => void handleAbort(aid)}
             />
           ) : activeView === "board" ? (
-            <BoardView views={views} onSelectThread={handleSelectThread} />
+            <BoardView
+              views={views}
+              settings={settings}
+              onSelectThread={handleSelectThread}
+            />
           ) : activeView === "dag" ? (
             <DagView
               views={views}
+              settings={settings}
               onOpenAttempt={handleOpenAttempt}
               onSelectThread={handleSelectThread}
               onAddDependentTask={(parentId) => handleNewThread([parentId])}
@@ -1010,83 +1250,209 @@ export function App() {
           ) : (
             <TimelineView views={views} onOpenAttempt={handleOpenAttempt} />
           )}
-        </main>
+        </motion.div>
+      </AnimatePresence>
+    </main>
+  );
 
-        {/* Right collapsible inspector drawer */}
-        {inspectorOpen && (
-          <>
-            <div
-              className="fixed inset-0 z-30 bg-black/50 lg:hidden"
-              onClick={() => setInspectorOpen(false)}
-              aria-hidden="true"
-            />
-            <div
-              className={cn(
-                "fixed inset-y-0 right-0 z-40 flex h-full w-[min(380px,100vw)] max-w-full lg:static lg:z-auto lg:w-[380px]",
-              )}
-            >
-              <InspectorDrawer
-                views={views}
-                attemptId={effectiveAttemptId}
-                liveDiff={liveDiff}
-                liveDiffLoading={liveDiffLoading}
-                onClose={() => setInspectorOpen(false)}
-              />
+  // Git init confirmation dialog shared across WelcomeView and active workspace.
+  const gitInitDialog = (
+    <Dialog
+      open={gitInitPath !== null}
+      onOpenChange={(open) => {
+        if (!open && !gitInitBusy) setGitInitPath(null);
+      }}
+    >
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <GitBranch className="h-4 w-4 text-accent" />
+            {t("desktop.gitInitTitle")}
+          </DialogTitle>
+          <DialogDescription>{t("desktop.gitInitDescription")}</DialogDescription>
+        </DialogHeader>
+        {gitInitPath && (
+          <div className="px-4 py-3">
+            <div className="break-all rounded-md border border-border bg-bg-base px-3 py-2 font-mono text-[11px] text-fg-muted">
+              {gitInitPath}
             </div>
-          </>
+          </div>
         )}
+        <DialogFooter>
+          <Button
+            variant="ghost"
+            disabled={gitInitBusy}
+            onClick={() => setGitInitPath(null)}
+          >
+            {t("common.cancel")}
+          </Button>
+          <Button
+            variant="default"
+            disabled={gitInitBusy || !gitInitPath}
+            onClick={() => {
+              if (gitInitPath) {
+                void handleOpenRepository(gitInitPath, true);
+              }
+            }}
+          >
+            {gitInitBusy && <SpinnerGap className="h-3.5 w-3.5 animate-spin" />}
+            {gitInitBusy
+              ? t("desktop.gitInitBusy")
+              : t("desktop.gitInitConfirm")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
 
-        <CommandPalette
-          open={paletteOpen}
-          onOpenChange={setPaletteOpen}
-          threads={threads}
-          selectedAttemptId={effectiveAttemptId}
-          hasToken={hasToken}
-          resolvedTheme={resolvedTheme}
-          onSelectView={handleSelectView}
-          onSelectThread={handleSelectThread}
-          onNewThread={() => handleNewThread([])}
-          onToggleInspector={() => setInspectorOpen((p) => !p)}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onToggleTheme={handleToggleTheme}
-          onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
-          onReview={(aid) => void handleReview(aid)}
-          onAbort={(aid) => void handleAbort(aid)}
-        />
+  return (
+    <MotionConfig reducedMotion="user">
+      <TooltipProvider delayDuration={250} skipDelayDuration={300}>
+        {isTauri && !desktopReady ? (
+          <div className="flex h-full w-full items-center justify-center bg-bg-base text-xs text-fg-muted">
+            <SpinnerGap className="mr-2 h-4 w-4 animate-spin text-accent" />
+            {t("common.connecting")}
+          </div>
+        ) : isTauri && activeRepoPath === null ? (
+          <div className="h-full w-full overflow-hidden bg-bg-base text-fg">
+            <WelcomeView
+              recentRepos={recentRepos}
+              openingPath={openingRepoPath}
+              onPickFolder={() => void handlePickRepositoryFolder()}
+              onOpenRepo={(p) => void handleOpenRepository(p, false)}
+              onRemoveRecent={(p) => void handleRemoveRecentRepo(p)}
+            />
+            {gitInitDialog}
+            <Toaster theme={resolvedTheme} />
+          </div>
+        ) : (
+          <div className="flex h-full w-full overflow-hidden bg-bg-base text-fg">
+            {isDesktop ? (
+              <ResizablePanelGroup
+                key={`${sidebarOpen ? "s" : "ns"}-${inspectorOpen ? "i" : "ni"}`}
+                orientation="horizontal"
+              >
+                {sidebarOpen && (
+                  <>
+                    <ResizablePanel
+                      id="sidebar"
+                      defaultSize="260px"
+                      minSize="210px"
+                      maxSize="380px"
+                    >
+                      {sidebarElement}
+                    </ResizablePanel>
+                    <ResizableHandle />
+                  </>
+                )}
 
-        <SettingsDialog
-          open={settingsOpen}
-          onOpenChange={setSettingsOpen}
-          hasToken={hasToken}
-          settings={settings}
-          settingsPath={settingsPath}
-          installedClis={installedClis}
-          detectedEditors={detectedEditors}
-          kernelLocks={kernelLocks}
-          saving={savingSettings}
-          redetecting={redetecting}
-          currentLanguage={languageSetting}
-          currentTheme={themeMode}
-          onLiveLanguageChange={handleLiveLanguageChange}
-          onLiveThemeChange={setThemeMode}
-          onSave={handleSaveSettings}
-          onRedetect={handleRedetect}
-        />
+                <ResizablePanel id="main" minSize="360px">
+                  {mainContentElement}
+                </ResizablePanel>
 
-        <RejectDialog
-          target={rejectTarget}
-          busy={busyAction === "reject"}
-          onOpenChange={(open) => {
-            if (!open) setRejectTarget(null);
-          }}
-          onSubmit={(target, comment) =>
-            void handleRejectSubmit(target, comment)
-          }
-        />
+                {inspectorOpen && (
+                  <>
+                    <ResizableHandle />
+                    <ResizablePanel
+                      id="inspector"
+                      defaultSize="380px"
+                      minSize="300px"
+                      maxSize="580px"
+                    >
+                      {inspectorElement}
+                    </ResizablePanel>
+                  </>
+                )}
+              </ResizablePanelGroup>
+            ) : (
+              <>
+                {mainContentElement}
 
-        <Toasts toasts={toasts} onDismiss={dismissToast} />
-      </div>
-    </TooltipProvider>
+                <Sheet open={sidebarOpen} onOpenChange={setSidebarOpen}>
+                  <SheetContent side="left" className="w-[260px] p-0">
+                    <SheetTitle className="sr-only">
+                      {t("sidebar.primaryViews")}
+                    </SheetTitle>
+                    <SheetDescription className="sr-only">
+                      {t("sidebar.brand")}
+                    </SheetDescription>
+                    {sidebarElement}
+                  </SheetContent>
+                </Sheet>
+
+                <Sheet open={inspectorOpen} onOpenChange={setInspectorOpen}>
+                  <SheetContent
+                    side="right"
+                    className="w-[min(380px,100vw)] p-0"
+                  >
+                    <SheetTitle className="sr-only">
+                      {t("inspector.title")}
+                    </SheetTitle>
+                    <SheetDescription className="sr-only">
+                      {t("inspector.tabDiff")}
+                    </SheetDescription>
+                    {inspectorElement}
+                  </SheetContent>
+                </Sheet>
+              </>
+            )}
+
+            <CommandPalette
+              open={paletteOpen}
+              onOpenChange={setPaletteOpen}
+              threads={threads}
+              selectedAttemptId={effectiveAttemptId}
+              hasToken={hasToken}
+              resolvedTheme={resolvedTheme}
+              isTauri={isTauri}
+              onOpenRepo={() => void handlePickRepositoryFolder()}
+              onSelectView={handleSelectView}
+              onSelectThread={handleSelectThread}
+              onNewThread={() => handleNewThread([])}
+              onToggleInspector={() => setInspectorOpen((p) => !p)}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onToggleTheme={handleToggleTheme}
+              onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+              onReview={(aid) => void handleReview(aid)}
+              onAbort={(aid) => void handleAbort(aid)}
+            />
+
+            <SettingsDialog
+              open={settingsOpen}
+              onOpenChange={setSettingsOpen}
+              hasToken={hasToken}
+              settings={settings}
+              settingsPath={settingsPath}
+              installedClis={installedClis}
+              detectedEditors={detectedEditors}
+              kernelLocks={kernelLocks}
+              saving={savingSettings}
+              redetecting={redetecting}
+              currentLanguage={languageSetting}
+              currentTheme={themeMode}
+              onLiveLanguageChange={handleLiveLanguageChange}
+              onLiveThemeChange={setThemeMode}
+              onSave={handleSaveSettings}
+              onRedetect={handleRedetect}
+            />
+
+            <RejectDialog
+              target={rejectTarget}
+              busy={busyAction === "reject"}
+              onOpenChange={(open) => {
+                if (!open) setRejectTarget(null);
+              }}
+              onSubmit={(target, comment) =>
+                void handleRejectSubmit(target, comment)
+              }
+            />
+
+            {gitInitDialog}
+            <Toaster theme={resolvedTheme} />
+          </div>
+        )}
+      </TooltipProvider>
+    </MotionConfig>
   );
 }
 export default App;

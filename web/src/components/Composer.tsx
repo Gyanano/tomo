@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowRight,
   CaretDown,
@@ -18,7 +19,9 @@ import type {
   WorkflowPreset,
 } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
+import { getEnabledBots } from "@/lib/bots";
 import { getAllWorkItemsList } from "@/lib/selectors";
+import { COLLAPSE_TRANSITION } from "@/lib/motion";
 import {
   cn,
   deriveTitle,
@@ -26,6 +29,7 @@ import {
   parseArgs,
   shortRef,
 } from "@/lib/utils";
+import { BotAvatar } from "./BotAvatar";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -39,10 +43,18 @@ import {
 } from "@/components/ui/select";
 import {
   Collapsible,
-  CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { Tip } from "@/components/ui/tooltip";
+import {
+  Plan,
+  PlanContent,
+  PlanDescription,
+  PlanHeader,
+  PlanTitle,
+  PlanTrigger,
+} from "@/components/ai/plan";
+import { Suggestion, Suggestions } from "@/components/ai/suggestion";
 
 interface ComposerProps {
   views: ViewsSnapshot | null;
@@ -97,7 +109,73 @@ export function Composer({
   );
   const [dependsOn, setDependsOn] = useState<number[]>(initialDependsOn);
   const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
+  const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
+  const [compareBotId, setCompareBotId] = useState<string | null>(null);
+  const [stage2BotId, setStage2BotId] = useState<string | null>(null);
   const appliedSettingsRef = useRef<string | null>(null);
+
+  const enabledBots = useMemo(
+    () => getEnabledBots(settings),
+    [settings],
+  );
+
+  const pickBotForDriver = (
+    targetDriver: string,
+    excludeId?: string,
+  ) =>
+    enabledBots.find(
+      (b) => b.driver === targetDriver && b.id !== excludeId,
+    ) ?? null;
+
+  const isCompareDriver = driver === "compare";
+  const primaryBot = useMemo(() => {
+    const explicit = enabledBots.find((b) => b.id === selectedBotId) ?? null;
+    if (isCompareDriver) {
+      return explicit ?? enabledBots[0] ?? null;
+    }
+    if (explicit && explicit.driver === driver) {
+      return explicit;
+    }
+    return enabledBots.find((b) => b.driver === driver) ?? null;
+  }, [enabledBots, selectedBotId, driver, isCompareDriver]);
+
+  const secondBot = useMemo(() => {
+    const explicitId = compareBotId ?? stage2BotId;
+    const explicit = explicitId
+      ? enabledBots.find((b) => b.id === explicitId) ?? null
+      : null;
+    if (explicit && explicit.id !== primaryBot?.id) {
+      return explicit;
+    }
+    if (isCompareDriver) {
+      const wantDriver = primaryBot?.driver === "codex" ? "claude" : "codex";
+      return (
+        enabledBots.find(
+          (b) => b.driver === wantDriver && b.id !== primaryBot?.id,
+        ) ??
+        enabledBots.find((b) => b.id !== primaryBot?.id) ??
+        null
+      );
+    }
+    return enabledBots.find((b) => b.id !== primaryBot?.id) ?? primaryBot;
+  }, [enabledBots, compareBotId, stage2BotId, primaryBot, isCompareDriver]);
+
+  const syncBotsForDriver = (nextDriver: DriverChoice) => {
+    if (nextDriver === "compare") {
+      const first = pickBotForDriver("claude");
+      const second = pickBotForDriver("codex", first?.id);
+      setSelectedBotId(first?.id ?? null);
+      setCompareBotId(second?.id ?? null);
+    } else {
+      setSelectedBotId(pickBotForDriver(nextDriver)?.id ?? null);
+      setCompareBotId(null);
+    }
+  };
+
+  const handleDriverChange = (nextDriver: DriverChoice) => {
+    setDriver(nextDriver);
+    syncBotsForDriver(nextDriver);
+  };
 
   const enabledWorkflows = useMemo<WorkflowPreset[]>(
     () => (settings?.workflows ?? []).filter((w) => w.enabled),
@@ -122,6 +200,7 @@ export function Composer({
     appliedSettingsRef.current = key;
     if (!activePreset) {
       setDriver(settings.default_driver);
+      syncBotsForDriver(settings.default_driver);
       setSandbox(settings.default_sandbox_tier);
       if (!verifyProgram.trim()) {
         setVerifyProgram(settings.default_verify_program);
@@ -159,17 +238,18 @@ export function Composer({
   const applyPreset = (preset: WorkflowPreset | null) => {
     if (!preset) {
       setSelectedPresetId(null);
-      setDriver(settings?.default_driver ?? "claude");
+      const nextDriver = settings?.default_driver ?? "claude";
+      setDriver(nextDriver);
+      syncBotsForDriver(nextDriver);
       setVerifyProgram(settings?.default_verify_program ?? "");
       setVerifyArgs(formatArgs(settings?.default_verify_args ?? []));
       return;
     }
     setSelectedPresetId(preset.id);
-    if (preset.mode === "compare") {
-      setDriver("compare");
-    } else {
-      setDriver(preset.driver);
-    }
+    const nextDriver: DriverChoice =
+      preset.mode === "compare" ? "compare" : preset.driver;
+    setDriver(nextDriver);
+    syncBotsForDriver(nextDriver);
     if (preset.verify_program.trim()) {
       setVerifyProgram(preset.verify_program);
       setVerifyArgs(formatArgs(preset.verify_args));
@@ -225,12 +305,46 @@ export function Composer({
         deriveTitle(stage2Prompt);
       const stageDriver = driver === "compare" ? "claude" : driver;
 
+      const buildComparePayload = () => {
+        const b1 = primaryBot ?? pickBotForDriver("claude");
+        const b2 =
+          secondBot && secondBot.id !== b1?.id
+            ? secondBot
+            : pickBotForDriver(
+                b1?.driver === "codex" ? "claude" : "codex",
+                b1?.id,
+              );
+        if (b1 && b2 && b1.id !== b2.id) {
+          return {
+            driver: b1.driver,
+            drivers: [b1.driver, b2.driver],
+            bot_ids: [b1.id, b2.id],
+          };
+        }
+        return {
+          driver: "claude",
+          drivers: ["claude", "codex"],
+          bot_ids: undefined as string[] | undefined,
+        };
+      };
+
+      const stage1Compare = driver === "compare" ? buildComparePayload() : null;
+      const stage1SingleBot =
+        driver !== "compare" && primaryBot && primaryBot.driver === driver
+          ? primaryBot
+          : null;
+
       const stage1Body: CreateTaskBody = {
         title: s1Title,
         prompt: s1Prompt,
-        driver: stageDriver,
-        drivers: driver === "compare" ? ["claude", "codex"] : undefined,
-        best_of_n: driver === "compare" ? 2 : 1,
+        driver: stage1Compare ? undefined : stageDriver,
+        drivers: stage1Compare?.drivers,
+        bot_ids: stage1Compare
+          ? stage1Compare.bot_ids
+          : stage1SingleBot
+            ? [stage1SingleBot.id]
+            : undefined,
+        best_of_n: stage1Compare ? 2 : 1,
         sandbox_tier: sandbox,
         depends_on: dependsOn.length > 0 ? dependsOn : undefined,
         verify_recipe: verifyRecipe,
@@ -239,9 +353,16 @@ export function Composer({
       const stage2Body: CreateTaskBody = {
         title: s2Title,
         prompt: s2Prompt,
-        driver: stageDriver,
-        drivers: driver === "compare" ? ["claude", "codex"] : undefined,
-        best_of_n: driver === "compare" ? 2 : 1,
+        driver: stage1Compare
+          ? undefined
+          : secondBot?.driver ?? stageDriver,
+        drivers: stage1Compare?.drivers,
+        bot_ids: stage1Compare
+          ? stage1Compare.bot_ids
+          : secondBot
+            ? [secondBot.id]
+            : undefined,
+        best_of_n: stage1Compare ? 2 : 1,
         sandbox_tier: sandbox,
         verify_recipe: verifyRecipe,
         auto_review: autoReview || undefined,
@@ -261,11 +382,46 @@ export function Composer({
       : prompt.trim();
     const finalTitle = title.trim() || deriveTitle(prompt);
 
+    const compareSpec = effectiveCompare
+      ? (() => {
+          const b1 = primaryBot ?? pickBotForDriver("claude");
+          const b2 =
+            secondBot && secondBot.id !== b1?.id
+              ? secondBot
+              : pickBotForDriver(
+                  b1?.driver === "codex" ? "claude" : "codex",
+                  b1?.id,
+                );
+          if (b1 && b2 && b1.id !== b2.id) {
+            return {
+              driver: b1.driver,
+              drivers: [b1.driver, b2.driver],
+              bot_ids: [b1.id, b2.id],
+            };
+          }
+          return {
+            driver: "claude",
+            drivers: ["claude", "codex"],
+            bot_ids: undefined as string[] | undefined,
+          };
+        })()
+      : null;
+
+    const singleMatchedBot =
+      !effectiveCompare && primaryBot && primaryBot.driver === driver
+        ? primaryBot
+        : null;
+
     const body: CreateTaskBody = {
       title: finalTitle,
       prompt: finalPrompt,
-      driver: effectiveCompare ? "claude" : driver,
-      drivers: effectiveCompare ? ["claude", "codex"] : undefined,
+      driver: compareSpec ? undefined : driver,
+      drivers: compareSpec?.drivers,
+      bot_ids: compareSpec
+        ? compareSpec.bot_ids
+        : singleMatchedBot
+          ? [singleMatchedBot.id]
+          : undefined,
       best_of_n: effectiveCompare ? 2 : 1,
       sandbox_tier: sandbox,
       depends_on: dependsOn.length > 0 ? dependsOn : undefined,
@@ -296,6 +452,68 @@ export function Composer({
             {t("composer.subtitle")}
           </p>
         </div>
+
+        {/* Bot teammate assignment row */}
+        {enabledBots.length > 0 && (
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-1.5">
+            <span className="mr-0.5 shrink-0 whitespace-nowrap text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+              {isDagMode
+                ? t("bot.dagHandoff")
+                : effectiveCompare
+                  ? t("bot.compareBots")
+                  : t("bot.pickBot")}
+            </span>
+            {enabledBots.map((bot) => {
+              const isPrimary = primaryBot?.id === bot.id;
+              const isSecond =
+                (effectiveCompare || isDagMode) &&
+                secondBot?.id === bot.id &&
+                bot.id !== primaryBot?.id;
+              return (
+                <button
+                  key={bot.id}
+                  type="button"
+                  onClick={() => {
+                    if (isDagMode) {
+                      if (!isPrimary) {
+                        setStage2BotId(bot.id);
+                      }
+                      return;
+                    }
+                    if (effectiveCompare && !isPrimary) {
+                      setCompareBotId(bot.id);
+                      return;
+                    }
+                    setSelectedBotId(bot.id);
+                    if (driver !== "compare") {
+                      setDriver(bot.driver);
+                    }
+                    setSandbox(bot.sandbox_tier);
+                  }}
+                  className={cn(
+                    "press-scale inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border pl-1 pr-2.5 text-[11px] font-medium whitespace-nowrap",
+                    isPrimary
+                      ? "border-accent/55 bg-accent-soft text-fg"
+                      : isSecond
+                        ? "border-border-strong bg-bg-elevated text-fg"
+                        : "border-border bg-bg-surface text-fg-muted hover:border-border-strong hover:text-fg",
+                  )}
+                >
+                  <BotAvatar variant={bot.avatar} size={18} />
+                  <span>{bot.name}</span>
+                  <span className="text-[10px] text-fg-subtle">{bot.role}</span>
+                </button>
+              );
+            })}
+            {(effectiveCompare || isDagMode) && primaryBot && secondBot && (
+              <span className="ml-1 inline-flex items-center gap-1 rounded-full border border-border bg-bg-base px-2 py-0.5 text-[10px] text-fg-muted">
+                <span>{primaryBot.name}</span>
+                <span>{isDagMode ? "→" : "+"}</span>
+                <span>{secondBot.name}</span>
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Optional workflow preset bar (hidden completely if all disabled) */}
         {enabledWorkflows.length > 0 && (
@@ -346,8 +564,16 @@ export function Composer({
         )}
 
         <div className="overflow-hidden rounded-xl border border-border-strong bg-bg-surface shadow-panel">
+          <AnimatePresence mode="wait" initial={false}>
           {isDagMode ? (
-            <div className="flex flex-col divide-y divide-border">
+            <motion.div
+              key="dag-mode"
+              initial={{ opacity: 0, height: 0 }}
+              animate={{ opacity: 1, height: "auto" }}
+              exit={{ opacity: 0, height: 0 }}
+              transition={COLLAPSE_TRANSITION}
+              className="flex flex-col divide-y divide-border overflow-hidden"
+            >
               {/* Stage 1: Backend */}
               <div className="flex flex-col gap-2 px-4 py-3">
                 <div className="flex items-center justify-between gap-2">
@@ -414,9 +640,15 @@ export function Composer({
                   }}
                 />
               </div>
-            </div>
+            </motion.div>
           ) : (
-            <>
+            <motion.div
+              key="single-mode"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={COLLAPSE_TRANSITION}
+            >
               <div className="border-b border-border px-4 py-2.5">
                 <div className="flex items-center gap-2">
                   <Input
@@ -449,8 +681,9 @@ export function Composer({
                   }}
                 />
               </div>
-            </>
+            </motion.div>
           )}
+          </AnimatePresence>
 
           {/* Inline control row */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-bg-base/50 px-4 py-2.5">
@@ -458,7 +691,7 @@ export function Composer({
               <div className="w-[170px] sm:w-[190px]">
                 <Select
                   value={driver}
-                  onValueChange={(v) => setDriver(v as DriverChoice)}
+                  onValueChange={(v) => handleDriverChange(v as DriverChoice)}
                 >
                   <SelectTrigger aria-label={t("composer.driverAria")}>
                     <SelectValue />
@@ -565,7 +798,17 @@ export function Composer({
                 </button>
               </CollapsibleTrigger>
 
-              <CollapsibleContent className="flex flex-col gap-3 pb-1 pt-3">
+              <AnimatePresence initial={false}>
+              {advancedOpen && (
+              <motion.div
+                key="advanced-body"
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={COLLAPSE_TRANSITION}
+                className="overflow-hidden"
+              >
+              <div className="flex flex-col gap-3 pb-1 pt-3">
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="flex flex-col gap-1">
                     <label
@@ -614,7 +857,7 @@ export function Composer({
                             type="button"
                             onClick={() => toggleDep(wi.id)}
                             className={cn(
-                              "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] transition-colors",
+                              "press-scale inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px]",
                               selected
                                 ? "border-accent bg-accent-soft text-accent"
                                 : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
@@ -630,10 +873,64 @@ export function Composer({
                     </div>
                   </div>
                 )}
-              </CollapsibleContent>
+              </div>
+              </motion.div>
+              )}
+              </AnimatePresence>
             </div>
           </Collapsible>
         </div>
+
+        {/* Starter suggestions when empty OR live 2-stage DAG Plan preview */}
+        {isDagMode ? (
+          <Plan defaultOpen>
+            <PlanHeader>
+              <div className="min-w-0 flex-1">
+                <PlanTitle>{t("ai.planDagTitle")}</PlanTitle>
+                <PlanDescription>{t("ai.planDagDesc")}</PlanDescription>
+              </div>
+              <PlanTrigger />
+            </PlanHeader>
+            <PlanContent className="flex flex-col gap-2">
+              <div className="flex items-center gap-2 text-xs text-fg">
+                {primaryBot && <BotAvatar variant={primaryBot.avatar} size={18} />}
+                <span className="font-medium">
+                  1. {title.trim() || t("composer.stage1Label")}
+                </span>
+                {primaryBot && (
+                  <span className="text-[11px] text-fg-subtle">
+                    ({primaryBot.name})
+                  </span>
+                )}
+              </div>
+              <div className="flex items-center gap-2 text-xs text-fg">
+                {secondBot && <BotAvatar variant={secondBot.avatar} size={18} />}
+                <span className="font-medium">
+                  2. {stage2Title.trim() || t("composer.stage2DefaultTitle")}
+                </span>
+                {secondBot && (
+                  <span className="text-[11px] text-fg-subtle">
+                    ({secondBot.name})
+                  </span>
+                )}
+              </div>
+            </PlanContent>
+          </Plan>
+        ) : !prompt.trim() ? (
+          <Suggestions className="justify-center">
+            {[
+              t("ai.suggestComposer1"),
+              t("ai.suggestComposer2"),
+              t("ai.suggestComposer3"),
+            ].map((s) => (
+              <Suggestion
+                key={s}
+                suggestion={s}
+                onClick={(val) => setPrompt(val)}
+              />
+            ))}
+          </Suggestions>
+        ) : null}
       </div>
     </div>
   );

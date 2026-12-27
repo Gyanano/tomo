@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowsClockwise,
   Check,
@@ -11,9 +12,12 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash,
+  Users,
   WarningCircle,
 } from "@phosphor-icons/react";
 import type {
+  BotAvatarId,
+  BotProfile,
   DetectedEditor,
   DriverChoice,
   KernelLocks,
@@ -26,6 +30,13 @@ import type {
   WorkflowPreset,
 } from "@/lib/types";
 import { SUPPORTED_LOCALES, translateDriver, useI18n } from "@/lib/i18n";
+import { BOT_AVATAR_OPTIONS, DEFAULT_BOTS } from "@/lib/bots";
+import { BotAvatar } from "./BotAvatar";
+import {
+  COLLAPSE_TRANSITION,
+  SPRING_SMOOTH,
+  VIEW_TRANSITION,
+} from "@/lib/motion";
 import { cn, formatArgs, parseArgs } from "@/lib/utils";
 import {
   Dialog,
@@ -46,7 +57,13 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-type SettingsTab = "general" | "models" | "network" | "sandbox" | "workflows";
+type SettingsTab =
+  | "general"
+  | "models"
+  | "network"
+  | "sandbox"
+  | "workflows"
+  | "team";
 
 const CUSTOM_EDITOR_VALUE = "__custom__";
 
@@ -81,6 +98,7 @@ function makeFallbackSettings(
     default_verify_program: "",
     default_verify_args: [],
     workflows: [],
+    bots: DEFAULT_BOTS.map((b) => ({ ...b })),
   };
 }
 
@@ -91,6 +109,9 @@ function cloneSettings(s: UserSettings): UserSettings {
     workflows: s.workflows.map((w) => ({
       ...w,
       verify_args: [...w.verify_args],
+    })),
+    bots: (s.bots && s.bots.length > 0 ? s.bots : DEFAULT_BOTS).map((b) => ({
+      ...b,
     })),
   };
 }
@@ -146,6 +167,7 @@ export function SettingsDialog({
   const [editingWorkflowId, setEditingWorkflowId] = useState<string | null>(
     null,
   );
+  const [editingBotId, setEditingBotId] = useState<string | null>(null);
   const [wfArgsDraft, setWfArgsDraft] = useState<Record<string, string>>({});
 
   // Sync draft when modal opens or server settings arrive cleanly.
@@ -163,6 +185,7 @@ export function SettingsDialog({
     );
     setUseCustomEditor(detectedEditors.length === 0 || !matchesDetected);
     setEditingWorkflowId(null);
+    setEditingBotId(null);
     const argsMap: Record<string, string> = {};
     for (const wf of base.workflows) {
       argsMap[wf.id] = formatArgs(wf.verify_args);
@@ -243,12 +266,14 @@ export function SettingsDialog({
     onLiveLanguageChange(base.language);
     onLiveThemeChange(base.theme);
     setEditingWorkflowId(null);
+    setEditingBotId(null);
   };
 
   const handleSave = async () => {
     if (!hasToken || saving) return;
     await onSave(normalizedDraft);
     setEditingWorkflowId(null);
+    setEditingBotId(null);
   };
 
   const handleAddWorkflow = () => {
@@ -300,6 +325,49 @@ export function SettingsDialog({
     }
   };
 
+  const draftBots = draft.bots ?? DEFAULT_BOTS;
+
+  const handleAddBot = () => {
+    const id = `bot-${Date.now().toString(36)}`;
+    const nextAvatar: BotAvatarId =
+      BOT_AVATAR_OPTIONS[draftBots.length % BOT_AVATAR_OPTIONS.length].id;
+    const next: BotProfile = {
+      id,
+      name: t("settings.botDefaultName"),
+      role: t("settings.botDefaultRole"),
+      avatar: nextAvatar,
+      driver: draft.default_driver === "compare" ? "claude" : draft.default_driver,
+      sandbox_tier: draft.default_sandbox_tier,
+      persona_prompt: "",
+      enabled: true,
+      builtin: false,
+    };
+    setDraft((prev) => ({
+      ...prev,
+      bots: [...(prev.bots ?? DEFAULT_BOTS), next],
+    }));
+    setEditingBotId(id);
+  };
+
+  const updateBot = (id: string, patch: Partial<BotProfile>) => {
+    setDraft((prev) => ({
+      ...prev,
+      bots: (prev.bots ?? DEFAULT_BOTS).map((b) =>
+        b.id === id ? { ...b, ...patch } : b,
+      ),
+    }));
+  };
+
+  const deleteBot = (id: string) => {
+    setDraft((prev) => ({
+      ...prev,
+      bots: (prev.bots ?? DEFAULT_BOTS).filter((b) => b.id !== id),
+    }));
+    if (editingBotId === id) {
+      setEditingBotId(null);
+    }
+  };
+
   const navItems: Array<{
     id: SettingsTab;
     label: string;
@@ -310,6 +378,7 @@ export function SettingsDialog({
     { id: "network", label: t("settings.tabNetwork"), icon: Globe },
     { id: "sandbox", label: t("settings.tabSandbox"), icon: ShieldCheck },
     { id: "workflows", label: t("settings.tabWorkflows"), icon: FlowArrow },
+    { id: "team", label: t("settings.tabTeam"), icon: Users },
   ];
 
   const editorSelectValue = useCustomEditor
@@ -358,14 +427,21 @@ export function SettingsDialog({
                   type="button"
                   onClick={() => setTab(item.id)}
                   className={cn(
-                    "flex h-8 shrink-0 items-center gap-2 rounded-md border px-2.5 text-left text-xs font-medium whitespace-nowrap transition-colors min-[720px]:w-full",
+                    "press-scale relative flex h-8 shrink-0 items-center gap-2 rounded-md border px-2.5 text-left text-xs font-medium whitespace-nowrap min-[720px]:w-full",
                     active
-                      ? "border-border-strong bg-bg-elevated text-fg"
-                      : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
+                      ? "border-transparent text-fg"
+                      : "border-transparent text-fg-muted hover:bg-bg-hover/70 hover:text-fg",
                   )}
                 >
-                  <Icon className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">{item.label}</span>
+                  {active && (
+                    <motion.span
+                      layoutId="settings-tab-active"
+                      transition={SPRING_SMOOTH}
+                      className="absolute inset-0 rounded-md border border-border-strong bg-bg-elevated"
+                    />
+                  )}
+                  <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                  <span className="relative z-10 truncate">{item.label}</span>
                 </button>
               );
             })}
@@ -373,6 +449,14 @@ export function SettingsDialog({
 
           {/* Right scrollable pane */}
           <div className="min-h-0 min-w-0 flex-1 overflow-y-auto thin-scroll p-5">
+            <AnimatePresence mode="wait" initial={false}>
+            <motion.div
+              key={tab}
+              initial={{ opacity: 0, y: 5 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -3 }}
+              transition={VIEW_TRANSITION}
+            >
             {tab === "general" && (
               <div className="flex flex-col gap-5">
                 <SettingRow
@@ -414,21 +498,31 @@ export function SettingsDialog({
                         ["light", t("settings.themeLight")],
                         ["system", t("settings.themeSystem")],
                       ] as const
-                    ).map(([mode, label]) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        onClick={() => handleThemeChange(mode)}
-                        className={cn(
-                          "rounded px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap",
-                          draft.theme === mode
-                            ? "bg-bg-elevated text-fg shadow-none border border-border-strong"
-                            : "text-fg-muted border border-transparent hover:text-fg",
-                        )}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                    ).map(([mode, label]) => {
+                      const active = draft.theme === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => handleThemeChange(mode)}
+                          className={cn(
+                            "press-scale relative rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap",
+                            active
+                              ? "text-fg"
+                              : "text-fg-muted hover:text-fg",
+                          )}
+                        >
+                          {active && (
+                            <motion.span
+                              layoutId="theme-pill-active"
+                              transition={SPRING_SMOOTH}
+                              className="absolute inset-0 rounded border border-border-strong bg-bg-elevated"
+                            />
+                          )}
+                          <span className="relative z-10">{label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </SettingRow>
 
@@ -1045,7 +1139,16 @@ export function SettingsDialog({
                             </div>
                           </div>
 
+                          <AnimatePresence initial={false}>
                           {isEditing && (
+                            <motion.div
+                              key={`wf-edit-${wf.id}`}
+                              initial={{ height: 0, opacity: 0 }}
+                              animate={{ height: "auto", opacity: 1 }}
+                              exit={{ height: 0, opacity: 0 }}
+                              transition={COLLAPSE_TRANSITION}
+                              className="overflow-hidden"
+                            >
                             <div className="flex flex-col gap-3 border-t border-border pt-3">
                               <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
                                 <div className="flex flex-col gap-1">
@@ -1247,7 +1350,9 @@ export function SettingsDialog({
                                 </Button>
                               </div>
                             </div>
+                            </motion.div>
                           )}
+                          </AnimatePresence>
                         </div>
                       );
                     })}
@@ -1255,6 +1360,267 @@ export function SettingsDialog({
                 )}
               </div>
             )}
+            {tab === "team" && (
+              <div className="flex flex-col gap-4">
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <p className="max-w-md text-xs leading-relaxed text-fg-muted">
+                    {t("settings.teamDesc")}
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!canEditServerFields}
+                    onClick={handleAddBot}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {t("settings.addBot")}
+                  </Button>
+                </div>
+
+                {draftBots.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-border bg-bg-base/50 p-6 text-center text-xs text-fg-subtle">
+                    {t("settings.noBots")}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2.5">
+                    {draftBots.map((bot) => {
+                      const isEditing = editingBotId === bot.id;
+                      return (
+                        <div
+                          key={bot.id}
+                          className="flex flex-col gap-3 rounded-lg border border-border bg-bg-base/60 p-3.5"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                              <BotAvatar variant={bot.avatar} size={32} />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="truncate text-xs font-semibold text-fg">
+                                    {bot.name}
+                                  </span>
+                                  <Badge variant="neutral">{bot.role}</Badge>
+                                  <Badge variant="neutral">
+                                    {translateDriver(t, bot.driver)}
+                                  </Badge>
+                                  {bot.builtin && (
+                                    <Badge variant="info">
+                                      {t("settings.botBuiltin")}
+                                    </Badge>
+                                  )}
+                                </div>
+                                {bot.persona_prompt && (
+                                  <p className="mt-1 truncate text-[11px] text-fg-muted">
+                                    {bot.persona_prompt}
+                                  </p>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                disabled={!canEditServerFields}
+                                onClick={() =>
+                                  setEditingBotId(isEditing ? null : bot.id)
+                                }
+                                aria-label={t("common.edit")}
+                              >
+                                <PencilSimple className="h-3.5 w-3.5" />
+                              </Button>
+                              {!bot.builtin && (
+                                <Button
+                                  variant="ghost"
+                                  size="icon-sm"
+                                  disabled={!canEditServerFields}
+                                  onClick={() => deleteBot(bot.id)}
+                                  aria-label={t("common.delete")}
+                                >
+                                  <Trash className="h-3.5 w-3.5 text-status-danger" />
+                                </Button>
+                              )}
+                              <Switch
+                                checked={bot.enabled}
+                                disabled={!canEditServerFields}
+                                onCheckedChange={(checked) =>
+                                  updateBot(bot.id, { enabled: checked })
+                                }
+                                aria-label={bot.name}
+                              />
+                            </div>
+                          </div>
+
+                          <AnimatePresence initial={false}>
+                            {isEditing && (
+                              <motion.div
+                                key={`bot-edit-${bot.id}`}
+                                initial={{ height: 0, opacity: 0 }}
+                                animate={{ height: "auto", opacity: 1 }}
+                                exit={{ height: 0, opacity: 0 }}
+                                transition={COLLAPSE_TRANSITION}
+                                className="overflow-hidden"
+                              >
+                                <div className="flex flex-col gap-3 border-t border-border pt-3">
+                                  <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
+                                    <div className="flex flex-col gap-1">
+                                      <label className="text-[11px] font-medium text-fg-muted">
+                                        {t("settings.botName")}
+                                      </label>
+                                      <Input
+                                        value={bot.name}
+                                        onChange={(e) =>
+                                          updateBot(bot.id, {
+                                            name: e.target.value,
+                                          })
+                                        }
+                                      />
+                                    </div>
+                                    <div className="flex flex-col gap-1">
+                                      <label className="text-[11px] font-medium text-fg-muted">
+                                        {t("settings.botRole")}
+                                      </label>
+                                      <Input
+                                        value={bot.role}
+                                        onChange={(e) =>
+                                          updateBot(bot.id, {
+                                            role: e.target.value,
+                                          })
+                                        }
+                                      />
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-col gap-1.5">
+                                    <label className="text-[11px] font-medium text-fg-muted">
+                                      {t("settings.botAvatar")}
+                                    </label>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      {BOT_AVATAR_OPTIONS.map((opt) => {
+                                        const selected = bot.avatar === opt.id;
+                                        return (
+                                          <button
+                                            key={opt.id}
+                                            type="button"
+                                            title={t(opt.labelKey)}
+                                            onClick={() =>
+                                              updateBot(bot.id, {
+                                                avatar: opt.id,
+                                              })
+                                            }
+                                            className={cn(
+                                              "press-scale inline-flex items-center gap-1.5 rounded-full border p-1 pr-2.5 text-[11px]",
+                                              selected
+                                                ? "border-accent bg-accent-soft text-fg"
+                                                : "border-border bg-bg-surface text-fg-muted hover:border-border-strong",
+                                            )}
+                                          >
+                                            <BotAvatar
+                                              variant={opt.id}
+                                              size={22}
+                                            />
+                                            <span>{t(opt.labelKey)}</span>
+                                          </button>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+
+                                  <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
+                                    <div className="flex flex-col gap-1">
+                                      <label className="text-[11px] font-medium text-fg-muted">
+                                        {t("settings.botDriver")}
+                                      </label>
+                                      <Select
+                                        value={bot.driver}
+                                        onValueChange={(v) =>
+                                          updateBot(bot.id, {
+                                            driver: v as DriverChoice,
+                                          })
+                                        }
+                                      >
+                                        <SelectTrigger>
+                                          <SelectValue />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                          <SelectItem value="claude">
+                                            {t("composer.driverClaude")}
+                                          </SelectItem>
+                                          <SelectItem value="codex">
+                                            {t("composer.driverCodex")}
+                                          </SelectItem>
+                                          <SelectItem value="mock">
+                                            {t("composer.driverMock")}
+                                          </SelectItem>
+                                        </SelectContent>
+                                      </Select>
+                                    </div>
+                                    <div className="flex flex-col gap-1">
+                                      <label className="text-[11px] font-medium text-fg-muted">
+                                        {t("settings.botSandbox")}
+                                      </label>
+                                      <Select
+                                        value={bot.sandbox_tier}
+                                        onValueChange={(v) =>
+                                          updateBot(bot.id, {
+                                            sandbox_tier: v as SandboxChoice,
+                                          })
+                                        }
+                                      >
+                                        <SelectTrigger>
+                                          <SelectValue />
+                                        </SelectTrigger>
+                                        <SelectContent>
+                                          <SelectItem value="native">
+                                            {t("composer.sandboxNative")}
+                                          </SelectItem>
+                                          <SelectItem value="local">
+                                            {t("composer.sandboxLocal")}
+                                          </SelectItem>
+                                        </SelectContent>
+                                      </Select>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex flex-col gap-1">
+                                    <label className="text-[11px] font-medium text-fg-muted">
+                                      {t("settings.botPersona")}
+                                    </label>
+                                    <Textarea
+                                      rows={2}
+                                      value={bot.persona_prompt}
+                                      onChange={(e) =>
+                                        updateBot(bot.id, {
+                                          persona_prompt: e.target.value,
+                                        })
+                                      }
+                                      placeholder={t(
+                                        "settings.botPersonaPlaceholder",
+                                      )}
+                                    />
+                                  </div>
+
+                                  <div className="flex justify-end">
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      onClick={() => setEditingBotId(null)}
+                                    >
+                                      {t("settings.wfDone")}
+                                    </Button>
+                                  </div>
+                                </div>
+                              </motion.div>
+                            )}
+                          </AnimatePresence>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+            </motion.div>
+            </AnimatePresence>
           </div>
         </div>
 

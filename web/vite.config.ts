@@ -2,11 +2,29 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";
 
-function adeCspHtmlPlugin(): Plugin {
+const isDesktopBuild = process.env.VITE_TARGET === "desktop";
+
+function adeHtmlPlugin(desktop: boolean): Plugin {
   return {
     name: "ade-csp-html",
     enforce: "post",
     transformIndexHtml() {
+      if (desktop) {
+        return `<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>TOMO</title>
+    <link rel="stylesheet" href="/assets/app.css" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
+</html>
+`;
+      }
       return `<!doctype html>
 <html lang="en" class="dark">
   <head>
@@ -26,14 +44,17 @@ function adeCspHtmlPlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), adeCspHtmlPlugin()],
+  plugins: [react(), adeHtmlPlugin(isDesktopBuild)],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),
     },
   },
   build: {
-    outDir: path.resolve(__dirname, "../crates/ade-kernel/assets/dist"),
+    outDir: path.resolve(
+      __dirname,
+      isDesktopBuild ? "../desktop/dist" : "../crates/ade-kernel/assets/dist",
+    ),
     emptyOutDir: true,
     cssCodeSplit: false,
     assetsInlineLimit: 0,
@@ -41,14 +62,14 @@ export default defineConfig({
     rollupOptions: {
       output: {
         inlineDynamicImports: true,
-        entryFileNames: "app.js",
-        chunkFileNames: "app.js",
+        entryFileNames: isDesktopBuild ? "assets/app.js" : "app.js",
+        chunkFileNames: isDesktopBuild ? "assets/app.js" : "app.js",
         assetFileNames: (assetInfo) => {
           const name = assetInfo.names?.[0] ?? assetInfo.name ?? "";
           if (name.endsWith(".css")) {
-            return "app.css";
+            return isDesktopBuild ? "assets/app.css" : "app.css";
           }
-          return "[name][extname]";
+          return isDesktopBuild ? "assets/[name][extname]" : "[name][extname]";
         },
       },
     },

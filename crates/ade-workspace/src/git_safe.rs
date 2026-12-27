@@ -66,6 +66,7 @@ pub fn run_safe_git(
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
             .current_dir(repo_dir);
 
         if op_class == GitOpClass::ReadOnly {

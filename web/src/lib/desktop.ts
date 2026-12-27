@@ -1,0 +1,83 @@
+export interface ActiveBackendInfo {
+  base_url: string;
+  token: string;
+  repo_path: string;
+}
+
+export interface ActiveBackendResponse {
+  active: ActiveBackendInfo | null;
+  recent_repos: string[];
+}
+
+export interface OpenRepositoryResponse {
+  base_url: string;
+  token: string;
+  repo_path: string;
+  recent_repos: string[];
+}
+
+export interface DesktopMenuHandlers {
+  onNewThread: () => void;
+  onOpenRepo: () => void;
+  onSettings: () => void;
+  onToggleSidebar: () => void;
+  onToggleInspector: () => void;
+  onCommandPalette: () => void;
+}
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+}
+
+export function isNeedsGitInitError(err: unknown): string | null {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.startsWith("NEEDS_GIT_INIT:")) {
+    return msg.slice("NEEDS_GIT_INIT:".length).trim() || null;
+  }
+  return null;
+}
+
+export async function getActiveBackend(): Promise<ActiveBackendResponse> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<ActiveBackendResponse>("get_active_backend");
+}
+
+export async function openRepository(params: {
+  path: string;
+  autoInit: boolean;
+}): Promise<OpenRepositoryResponse> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<OpenRepositoryResponse>("open_repository", params);
+}
+
+export async function pickRepositoryFolder(): Promise<string | null> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string | null>("pick_repository_folder");
+}
+
+export async function removeRecentRepo(path: string): Promise<string[]> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string[]>("remove_recent_repo", { path });
+}
+
+export async function listenDesktopMenuEvents(
+  handlers: DesktopMenuHandlers,
+): Promise<() => void> {
+  const { listen } = await import("@tauri-apps/api/event");
+  const unlisteners = await Promise.all([
+    listen("menu:new-thread", () => handlers.onNewThread()),
+    listen("menu:open-repo", () => handlers.onOpenRepo()),
+    listen("menu:settings", () => handlers.onSettings()),
+    listen("menu:toggle-sidebar", () => handlers.onToggleSidebar()),
+    listen("menu:toggle-inspector", () => handlers.onToggleInspector()),
+    listen("menu:command-palette", () => handlers.onCommandPalette()),
+  ]);
+  return () => {
+    for (const unlisten of unlisteners) {
+      unlisten();
+    }
+  };
+}

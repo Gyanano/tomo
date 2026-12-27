@@ -1,30 +1,80 @@
+import { useMemo, useState } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowRight,
   CheckCircle,
+  Checks,
+  Clock,
   GitMerge,
-  ShieldWarning,
-  SpinnerGap,
+  MagnifyingGlass,
   StopCircle,
   WarningCircle,
+  X,
   XCircle,
 } from "@phosphor-icons/react";
-import type { InboxItem, ViewsSnapshot } from "@/lib/types";
-import { translateDriver, translateState, useI18n } from "@/lib/i18n";
+import type { InboxItem, UserSettings, ViewsSnapshot } from "@/lib/types";
+import { useI18n } from "@/lib/i18n";
 import {
-  getAttemptDriver,
+  formatBotLabel,
+  getAvailableBots,
+  resolveBotForAttempt,
+  resolveReviewerBot,
+  type ResolvedBot,
+} from "@/lib/bots";
+import {
+  formatRelativeTime,
+  humanizeAttemptSummary,
+  humanizeAttentionReason,
+  readActivityReadKeys,
+  writeActivityReadKeys,
+} from "@/lib/humanize";
+import {
   getAttemptDriverState,
+  getAttemptEvents,
+  getAttemptMeta,
   getPendingAttentionItems,
+  isAttemptReviewing,
 } from "@/lib/selectors";
-import { stateTone } from "@/lib/utils";
-import { Badge } from "@/components/ui/badge";
+import { COLLAPSE_TRANSITION, VIEW_TRANSITION } from "@/lib/motion";
+import { cn } from "@/lib/utils";
+import { BotAvatar } from "./BotAvatar";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Tip } from "@/components/ui/tooltip";
+import {
+  ConfirmationAction,
+  ConfirmationActions,
+} from "@/components/ai/confirmation";
 import type { RejectTarget } from "./RejectDialog";
+
+type StatusFilter = "all" | "decision" | "working" | "issue";
+
+interface ActivityEntry {
+  key: string;
+  tsMs: number;
+  workItemId?: number;
+  attemptId?: number;
+  bot: ResolvedBot;
+  title: string;
+  summary: string;
+  category: "decision" | "working" | "issue" | "done";
+  attentionItem?: InboxItem;
+  canVerifyMerge?: boolean;
+  canAbort?: boolean;
+  isUnread: boolean;
+}
 
 interface InboxViewProps {
   views: ViewsSnapshot | null;
+  settings?: UserSettings | null;
   hasToken: boolean;
   busyAction: string | null;
   onOpenAttempt: (workItemId: number, attemptId: number) => void;
@@ -36,6 +86,7 @@ interface InboxViewProps {
 
 export function InboxView({
   views,
+  settings = null,
   hasToken,
   busyAction,
   onOpenAttempt,
@@ -45,315 +96,542 @@ export function InboxView({
   onAbort,
 }: InboxViewProps) {
   const { t } = useI18n();
-  const pending = getPendingAttentionItems(views);
-  const attempts = views
-    ? Object.values(views.diffs.attempts).sort(
-        (a, b) => b.attempt_id - a.attempt_id,
-      )
-    : [];
+  const [readKeys, setReadKeys] = useState<Set<string>>(() =>
+    readActivityReadKeys(),
+  );
+  const [botFilter, setBotFilter] = useState<string>("all");
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
-  const activeAttempts = attempts.filter((a) => {
-    const s = a.state.toLowerCase();
-    const ds = getAttemptDriverState(views, a.attempt_id);
-    return (
-      ds === "Running" ||
-      (!s.includes("integrated") &&
-        !s.includes("cancel") &&
-        !s.includes("fail") &&
-        !s.includes("complete"))
+  const availableBots = useMemo(
+    () => getAvailableBots(settings),
+    [settings],
+  );
+
+  const entries = useMemo<ActivityEntry[]>(() => {
+    if (!views) return [];
+    const list: ActivityEntry[] = [];
+    const attentionByAttempt = new Set<number>();
+
+    // 1. Pending human decisions first
+    for (const item of getPendingAttentionItems(views)) {
+      const att = item.attention;
+      const attemptId = att.attempt_id;
+      if (typeof attemptId === "number") {
+        attentionByAttempt.add(attemptId);
+      }
+      const meta =
+        typeof attemptId === "number"
+          ? getAttemptMeta(views, attemptId)
+          : null;
+      const events =
+        typeof attemptId === "number"
+          ? getAttemptEvents(views, attemptId)
+          : [];
+      const lastTs =
+        meta?.updated_at_ms ||
+        events[events.length - 1]?.ts_ms ||
+        meta?.started_at_ms ||
+        0;
+      const bot =
+        typeof attemptId === "number"
+          ? resolveBotForAttempt(views, settings, attemptId)
+          : resolveBotForAttempt(views, settings, 0, "claude");
+      const wiTitle =
+        att.work_item_id !== undefined
+          ? views.diffs.work_items[String(att.work_item_id)]?.title ||
+            t("thread.workItemFallback", { id: att.work_item_id })
+          : att.summary;
+      const key = `att-${att.dedupe_key}`;
+      list.push({
+        key,
+        tsMs: lastTs,
+        workItemId: att.work_item_id,
+        attemptId,
+        bot,
+        title: wiTitle,
+        summary: humanizeAttentionReason(t, att.reason),
+        category: "decision",
+        attentionItem: item,
+        canVerifyMerge: typeof attemptId === "number",
+        canAbort: typeof attemptId === "number",
+        isUnread: !readKeys.has(key),
+      });
+    }
+
+    // 2. Recent attempts conversational feed
+    const attempts = Object.values(views.diffs.attempts).sort(
+      (a, b) => b.attempt_id - a.attempt_id,
     );
-  });
+    for (const att of attempts) {
+      if (attentionByAttempt.has(att.attempt_id)) continue;
+      const meta = getAttemptMeta(views, att.attempt_id);
+      const events = getAttemptEvents(views, att.attempt_id);
+      const lastTs =
+        meta?.updated_at_ms ||
+        events[events.length - 1]?.ts_ms ||
+        meta?.started_at_ms ||
+        0;
+      const bot = resolveBotForAttempt(views, settings, att.attempt_id);
+      const reviewerBot = resolveReviewerBot(
+        views,
+        settings,
+        att.attempt_id,
+        bot,
+      );
+      const driverState = getAttemptDriverState(views, att.attempt_id);
+      const isReviewing = isAttemptReviewing(views, att.attempt_id);
+      const hasReviewEvent = events.some(
+        (ev) =>
+          ev.kind.toLowerCase().includes("review") ||
+          ev.title.toLowerCase().startsWith("[review]"),
+      );
+      const humanized = humanizeAttemptSummary(t, {
+        state: att.state,
+        driverState,
+        verifyOutcome: att.verify_outcome,
+        isReviewing,
+        hasReviewEvent,
+        reviewerName: reviewerBot.name,
+      });
+      const wiTitle =
+        att.work_item_id !== undefined
+          ? views.diffs.work_items[String(att.work_item_id)]?.title ||
+            t("thread.workItemFallback", { id: att.work_item_id })
+          : t("inbox.attemptBadge", { id: att.attempt_id });
+      const key = `run-${att.attempt_id}-${att.state}-${att.verify_outcome}-${isReviewing ? "r" : "n"}`;
+      const isRunning = driverState === "Running";
+      const isDone = att.state.toLowerCase().includes("integrated");
+      const isCancelled = att.state.toLowerCase().includes("cancel");
+      list.push({
+        key,
+        tsMs: lastTs,
+        workItemId: att.work_item_id,
+        attemptId: att.attempt_id,
+        bot,
+        title: wiTitle,
+        summary: humanized.text,
+        category: humanized.category,
+        canVerifyMerge: !isRunning && !isDone && !isCancelled && !isReviewing,
+        canAbort: isRunning || isReviewing,
+        isUnread: !readKeys.has(key),
+      });
+    }
+
+    return list.sort((a, b) => {
+      if (a.attentionItem && !b.attentionItem) return -1;
+      if (!a.attentionItem && b.attentionItem) return 1;
+      return b.tsMs - a.tsMs || (b.attemptId ?? 0) - (a.attemptId ?? 0);
+    });
+  }, [views, settings, readKeys, t]);
+
+  const filteredEntries = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return entries.filter((entry) => {
+      if (botFilter !== "all" && entry.bot.id !== botFilter) return false;
+      if (unreadOnly && !entry.isUnread) return false;
+      if (statusFilter !== "all" && entry.category !== statusFilter) {
+        return false;
+      }
+      if (q) {
+        const hay = `${entry.title} ${entry.summary} ${entry.bot.name} ${entry.bot.role} #${entry.workItemId ?? ""} #${entry.attemptId ?? ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [entries, botFilter, unreadOnly, statusFilter, searchQuery]);
+
+  const unreadCount = useMemo(
+    () => entries.filter((e) => e.isUnread).length,
+    [entries],
+  );
+
+  const persistRead = (next: Set<string>) => {
+    setReadKeys(next);
+    writeActivityReadKeys(next);
+  };
+
+  const markRead = (key: string) => {
+    if (readKeys.has(key)) return;
+    const next = new Set(readKeys);
+    next.add(key);
+    persistRead(next);
+  };
+
+  const handleMarkAllRead = () => {
+    const next = new Set(readKeys);
+    for (const e of entries) {
+      next.add(e.key);
+    }
+    persistRead(next);
+  };
 
   const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
 
   return (
-    <ScrollArea className="flex-1 bg-bg-base">
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-6 p-6">
-        <div className="flex flex-col gap-1">
-          <h1 className="text-base font-semibold text-fg">{t("inbox.title")}</h1>
-          <p className="text-xs text-fg-muted">{t("inbox.subtitle")}</p>
+    <div className="flex h-full min-h-0 flex-1 flex-col bg-bg-base">
+      {/* Header matching Orca clean Activity feed */}
+      <header className="flex shrink-0 flex-col gap-2.5 border-b border-border bg-bg-surface px-5 py-3.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-baseline gap-2">
+            <h1 className="text-[15px] font-semibold tracking-tight text-fg">
+              {t("inbox.activityTitle")}
+            </h1>
+            <span className="font-mono text-xs font-medium text-fg-subtle">
+              {filteredEntries.length}
+            </span>
+          </div>
+          <Tip label={t("inbox.markAllRead")}>
+            <Button
+              variant="ghost"
+              size="sm"
+              className="gap-1.5 text-fg-muted hover:text-fg"
+              disabled={unreadCount === 0}
+              onClick={handleMarkAllRead}
+              aria-label={t("inbox.markAllRead")}
+            >
+              <Checks className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline text-[11px]">
+                {t("inbox.markAllRead")}
+              </span>
+            </Button>
+          </Tip>
         </div>
 
-        {/* Pending attention */}
-        <section className="flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
-              {t("inbox.pendingAttention")}
-            </h2>
-            <Badge variant={pending.length > 0 ? "warn" : "neutral"}>
-              {pending.length}
-            </Badge>
+        {/* Compact filter strip */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="w-[152px]">
+            <Select value={botFilter} onValueChange={setBotFilter}>
+              <SelectTrigger
+                className="h-7 px-2 text-[11px]"
+                aria-label={t("inbox.allBots")}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t("inbox.allBots")}</SelectItem>
+                {availableBots.map((b) => (
+                  <SelectItem key={b.id} value={b.id}>
+                    <span className="inline-flex items-center gap-1.5">
+                      <BotAvatar variant={b.avatar} size={14} />
+                      <span>{formatBotLabel(b)}</span>
+                    </span>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
-          {pending.length === 0 ? (
-            <Card>
-              <CardContent className="p-6 text-center text-xs text-fg-subtle">
-                {t("inbox.allClear")}
-              </CardContent>
-            </Card>
+          <button
+            type="button"
+            onClick={() => setUnreadOnly((p) => !p)}
+            className={cn(
+              "press-scale inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium whitespace-nowrap",
+              unreadOnly
+                ? "border-accent/50 bg-accent-soft text-accent"
+                : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
+            )}
+          >
+            {unreadOnly && (
+              <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+            )}
+            <span>{t("inbox.unreadOnly")}</span>
+            {unreadCount > 0 && (
+              <span className="font-mono text-[10px] opacity-80">
+                {unreadCount}
+              </span>
+            )}
+          </button>
+
+          <div className="w-[124px]">
+            <Select
+              value={statusFilter}
+              onValueChange={(v) => setStatusFilter(v as StatusFilter)}
+            >
+              <SelectTrigger
+                className="h-7 px-2 text-[11px]"
+                aria-label={t("inbox.filterAll")}
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t("inbox.filterAll")}</SelectItem>
+                <SelectItem value="decision">
+                  {t("inbox.filterDecision")}
+                </SelectItem>
+                <SelectItem value="working">
+                  {t("inbox.filterWorking")}
+                </SelectItem>
+                <SelectItem value="issue">{t("inbox.filterIssues")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          <div className="ml-auto flex items-center gap-1">
+            <Tip label={t("inbox.searchToggle")}>
+              <Button
+                variant={searchOpen ? "secondary" : "ghost"}
+                size="icon-sm"
+                onClick={() => {
+                  setSearchOpen((prev) => {
+                    if (prev) setSearchQuery("");
+                    return !prev;
+                  });
+                }}
+                aria-label={t("inbox.searchToggle")}
+              >
+                {searchOpen ? (
+                  <X className="h-3.5 w-3.5" />
+                ) : (
+                  <MagnifyingGlass className="h-3.5 w-3.5" />
+                )}
+              </Button>
+            </Tip>
+          </div>
+        </div>
+
+        <AnimatePresence initial={false}>
+          {searchOpen && (
+            <motion.div
+              key="activity-search"
+              initial={{ height: 0, opacity: 0 }}
+              animate={{ height: "auto", opacity: 1 }}
+              exit={{ height: 0, opacity: 0 }}
+              transition={COLLAPSE_TRANSITION}
+              className="overflow-hidden"
+            >
+              <Input
+                autoFocus
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t("inbox.searchPlaceholder")}
+                className="h-8 bg-bg-base text-xs"
+              />
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </header>
+
+      {/* Feed list */}
+      <ScrollArea className="min-h-0 flex-1">
+        <div className="mx-auto flex w-full max-w-3xl flex-col divide-y divide-border/70 px-2 py-2 sm:px-4">
+          {filteredEntries.length === 0 ? (
+            <div className="py-16 text-center text-xs text-fg-subtle">
+              {entries.length === 0
+                ? t("inbox.allClear")
+                : t("inbox.emptyFiltered")}
+            </div>
           ) : (
-            <div className="flex flex-col gap-2.5">
-              {pending.map((item) => {
-                const att = item.attention;
-                return (
-                  <Card
-                    key={att.dedupe_key}
-                    className="border-status-warn/35"
-                  >
-                    <CardContent className="flex flex-col gap-3 p-4">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="flex min-w-0 items-start gap-2">
-                          <WarningCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-warn" />
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-xs font-semibold text-fg">
-                                {att.reason}
-                              </span>
-                              {att.blocking && (
-                                <Badge variant="warn">
-                                  {t("thread.blocking")}
-                                </Badge>
-                              )}
-                              {typeof att.work_item_id === "number" && (
-                                <Badge variant="neutral" className="font-mono">
-                                  {t("inbox.wiBadge", { id: att.work_item_id })}
-                                </Badge>
-                              )}
-                              {typeof att.attempt_id === "number" && (
-                                <Badge variant="neutral" className="font-mono">
-                                  {t("inbox.attemptBadge", {
-                                    id: att.attempt_id,
-                                  })}
-                                </Badge>
-                              )}
-                            </div>
-                            <p className="mt-1 break-words text-xs text-fg-muted">
-                              {att.summary}
-                            </p>
-                          </div>
-                        </div>
+            filteredEntries.map((entry) => {
+              const selected =
+                selectedKey === entry.key || Boolean(entry.attentionItem);
+              const relTime = formatRelativeTime(entry.tsMs, t);
+              const refNum = entry.workItemId ?? entry.attemptId;
 
-                        {typeof att.work_item_id === "number" &&
-                          typeof att.attempt_id === "number" && (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              onClick={() =>
-                                onOpenAttempt(
-                                  att.work_item_id!,
-                                  att.attempt_id!,
-                                )
-                              }
-                            >
-                              {t("common.open")}
-                              <ArrowRight className="h-3.5 w-3.5" />
-                            </Button>
-                          )}
-                      </div>
-
-                      {att.protected_paths.length > 0 && (
-                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                          <ShieldWarning className="h-3.5 w-3.5 shrink-0 text-status-warn" />
-                          {att.protected_paths.map((p) => (
-                            <code
-                              key={p}
-                              className="rounded border border-status-warn/25 bg-status-warn-soft px-1.5 py-0.5 font-mono text-[10px] text-status-warn"
-                            >
-                              {p}
-                            </code>
-                          ))}
-                        </div>
+              return (
+                <motion.div
+                  key={entry.key}
+                  layout="position"
+                  initial={{ opacity: 0, y: 4 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={VIEW_TRANSITION}
+                  onClick={() => {
+                    markRead(entry.key);
+                    setSelectedKey((prev) =>
+                      prev === entry.key ? null : entry.key,
+                    );
+                  }}
+                  className={cn(
+                    "group relative my-0.5 flex cursor-pointer flex-col gap-1.5 rounded-lg border px-3.5 py-3 transition-colors",
+                    selectedKey === entry.key
+                      ? "border-border-strong bg-bg-elevated/80"
+                      : entry.attentionItem
+                        ? "border-status-warn/30 bg-status-warn-soft/40 hover:bg-status-warn-soft/65"
+                        : "border-transparent hover:bg-bg-surface",
+                  )}
+                >
+                  {/* Row 1: Avatar + Role-Name + Relative Time */}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <BotAvatar
+                        variant={entry.bot.avatar}
+                        size={24}
+                        title={formatBotLabel(entry.bot)}
+                      />
+                      <span className="truncate text-xs font-semibold text-fg">
+                        {formatBotLabel(entry.bot)}
+                      </span>
+                      {entry.isUnread && (
+                        <span
+                          className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent"
+                          aria-label={t("inbox.unreadOnly")}
+                        />
                       )}
+                    </div>
+                    {relTime && (
+                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg-subtle">
+                        {relTime}
+                      </span>
+                    )}
+                  </div>
 
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Tip label={readonlyTip}>
-                          <span>
-                            <Button
-                              variant="success"
-                              size="sm"
-                              disabled={!hasToken || busyAction !== null}
-                              onClick={() => onApprove(item)}
-                            >
-                              <CheckCircle className="h-3.5 w-3.5" />
-                              {t("thread.approve")}
-                            </Button>
-                          </span>
-                        </Tip>
-                        <Tip label={readonlyTip}>
-                          <span>
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              disabled={!hasToken || busyAction !== null}
-                              onClick={() =>
-                                onOpenReject({
-                                  attemptId: att.attempt_id,
-                                  requestId: att.request_id,
-                                  dedupeKey: att.dedupe_key,
-                                  summary: att.summary,
-                                })
-                              }
-                            >
-                              <XCircle className="h-3.5 w-3.5" />
-                              {t("thread.reject")}
-                            </Button>
-                          </span>
-                        </Tip>
-                        {typeof att.attempt_id === "number" && (
-                          <>
-                            <Tip label={readonlyTip}>
-                              <span>
-                                <Button
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={!hasToken || busyAction !== null}
-                                  onClick={() => onVerifyMerge(att.attempt_id!)}
-                                >
-                                  <GitMerge className="h-3.5 w-3.5" />
-                                  {t("thread.verifyAndMerge")}
-                                </Button>
-                              </span>
-                            </Tip>
-                            <Tip label={readonlyTip}>
-                              <span>
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  disabled={!hasToken || busyAction !== null}
-                                  onClick={() => onAbort(att.attempt_id!)}
-                                >
-                                  <StopCircle className="h-3.5 w-3.5 text-status-danger" />
-                                  {t("thread.abort")}
-                                </Button>
-                              </span>
-                            </Tip>
-                          </>
-                        )}
-                      </div>
-                    </CardContent>
-                  </Card>
-                );
-              })}
-            </div>
-          )}
-        </section>
+                  {/* Row 2: Clean readable task title */}
+                  <div className="line-clamp-2 pl-8 text-[13px] font-medium leading-snug text-fg">
+                    {entry.title}
+                  </div>
 
-        {/* Active attempts */}
-        <section className="flex flex-col gap-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-fg-muted">
-              {t("inbox.activeAttempts")}
-            </h2>
-            <Badge variant="neutral">{activeAttempts.length}</Badge>
-          </div>
-
-          {activeAttempts.length === 0 ? (
-            <Card>
-              <CardContent className="p-6 text-center text-xs text-fg-subtle">
-                {t("inbox.noActive")}
-              </CardContent>
-            </Card>
-          ) : (
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-              {activeAttempts.map((att) => {
-                const ds = getAttemptDriverState(views, att.attempt_id);
-                const driver = getAttemptDriver(views, att.attempt_id);
-                const wiTitle =
-                  att.work_item_id !== undefined
-                    ? views?.diffs.work_items[String(att.work_item_id)]?.title ||
-                      t("thread.workItemFallback", { id: att.work_item_id })
-                    : t("inbox.attemptBadge", { id: att.attempt_id });
-                return (
-                  <Card key={att.attempt_id}>
-                    <CardContent className="flex flex-col gap-3 p-4">
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            {ds === "Running" && (
-                              <SpinnerGap className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
-                            )}
-                            <span className="font-mono text-[11px] text-fg-subtle">
-                              #{att.attempt_id}
-                            </span>
-                            <Badge variant={stateTone(att.state)}>
-                              {translateState(t, att.state)}
-                            </Badge>
-                          </div>
-                          <div className="mt-1 truncate text-xs font-semibold text-fg">
-                            {wiTitle}
-                          </div>
-                        </div>
-                        <Badge variant="neutral">
-                          {translateDriver(t, driver)}
-                        </Badge>
-                      </div>
-
-                      <div className="flex items-center justify-between font-mono text-[11px] text-fg-subtle">
-                        <span>
-                          {t("inbox.filesChanged", {
-                            count: att.changed_paths.length,
-                          })}
+                  {/* Row 3: Subtle semantic icon + #id · warm conversational summary */}
+                  <div className="flex items-start gap-1.5 pl-8 text-xs leading-relaxed text-fg-muted">
+                    <CategoryIcon category={entry.category} />
+                    <span className="min-w-0 flex-1 break-words">
+                      {typeof refNum === "number" && (
+                        <span className="font-mono text-[11px] text-fg-subtle">
+                          #{refNum} ·{" "}
                         </span>
-                        <span>{translateState(t, ds)}</span>
-                      </div>
+                      )}
+                      {entry.summary}
+                    </span>
+                  </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {att.work_item_id !== undefined && (
-                          <Button
-                            variant="secondary"
-                            size="sm"
-                            onClick={() =>
-                              onOpenAttempt(att.work_item_id!, att.attempt_id)
-                            }
-                          >
-                            {t("inbox.openThread")}
-                          </Button>
-                        )}
-                        <Tip
-                          label={
-                            readonlyTip ??
-                            (ds === "Running"
-                              ? t("inbox.waitDriver")
-                              : undefined)
-                          }
-                        >
-                          <span>
-                            <Button
-                              variant="success"
-                              size="sm"
-                              disabled={
-                                !hasToken ||
-                                ds === "Running" ||
-                                busyAction !== null
-                              }
-                              onClick={() => onVerifyMerge(att.attempt_id)}
-                            >
-                              <GitMerge className="h-3.5 w-3.5" />
-                              {t("inbox.verify")}
-                            </Button>
-                          </span>
-                        </Tip>
-                        <Tip label={readonlyTip}>
-                          <span>
-                            <Button
-                              variant="danger"
-                              size="sm"
-                              disabled={!hasToken || busyAction !== null}
-                              onClick={() => onAbort(att.attempt_id)}
-                            >
-                              {t("thread.abort")}
-                            </Button>
-                          </span>
-                        </Tip>
-                      </div>
-                    </CardContent>
-                  </Card>
-                );
-              })}
-            </div>
+                  {/* Inline actions on pending or selected cards */}
+                  <AnimatePresence initial={false}>
+                    {selected && (
+                      <motion.div
+                        key={`actions-${entry.key}`}
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: "auto", opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={COLLAPSE_TRANSITION}
+                        className="overflow-hidden"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <ConfirmationActions className="pl-8 pt-2">
+                          {entry.attentionItem && (
+                            <>
+                              <ConfirmationAction
+                                variant="success"
+                                disabled={!hasToken || busyAction !== null}
+                                onClick={() => onApprove(entry.attentionItem!)}
+                                tooltip={readonlyTip}
+                              >
+                                <CheckCircle className="h-3.5 w-3.5" />
+                                {t("inbox.approveContinue")}
+                              </ConfirmationAction>
+                              <ConfirmationAction
+                                variant="danger"
+                                disabled={!hasToken || busyAction !== null}
+                                onClick={() =>
+                                  onOpenReject({
+                                    attemptId:
+                                      entry.attentionItem!.attention.attempt_id,
+                                    requestId:
+                                      entry.attentionItem!.attention.request_id,
+                                    dedupeKey:
+                                      entry.attentionItem!.attention.dedupe_key,
+                                    summary:
+                                      entry.attentionItem!.attention.summary,
+                                  })
+                                }
+                                tooltip={readonlyTip}
+                              >
+                                <XCircle className="h-3.5 w-3.5" />
+                                {t("inbox.sendBack")}
+                              </ConfirmationAction>
+                            </>
+                          )}
+
+                          {entry.canVerifyMerge &&
+                            typeof entry.attemptId === "number" && (
+                              <ConfirmationAction
+                                variant={
+                                  entry.attentionItem ? "outline" : "success"
+                                }
+                                disabled={!hasToken || busyAction !== null}
+                                onClick={() => onVerifyMerge(entry.attemptId!)}
+                                tooltip={readonlyTip}
+                              >
+                                <GitMerge className="h-3.5 w-3.5" />
+                                {t("inbox.verifyMergeAction")}
+                              </ConfirmationAction>
+                            )}
+
+                          {entry.canAbort &&
+                            typeof entry.attemptId === "number" && (
+                              <ConfirmationAction
+                                variant="ghost"
+                                disabled={!hasToken || busyAction !== null}
+                                onClick={() => onAbort(entry.attemptId!)}
+                                tooltip={readonlyTip}
+                              >
+                                <StopCircle className="h-3.5 w-3.5 text-status-danger" />
+                                {t("inbox.pauseAction")}
+                              </ConfirmationAction>
+                            )}
+
+                          {typeof entry.workItemId === "number" &&
+                            typeof entry.attemptId === "number" && (
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                onClick={() => {
+                                  markRead(entry.key);
+                                  onOpenAttempt(
+                                    entry.workItemId!,
+                                    entry.attemptId!,
+                                  );
+                                }}
+                              >
+                                {t("inbox.openConversation")}
+                                <ArrowRight className="h-3.5 w-3.5" />
+                              </Button>
+                            )}
+                        </ConfirmationActions>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+                </motion.div>
+              );
+            })
           )}
-        </section>
-      </div>
-    </ScrollArea>
+        </div>
+      </ScrollArea>
+    </div>
+  );
+}
+
+function CategoryIcon({
+  category,
+}: {
+  category: ActivityEntry["category"];
+}) {
+  if (category === "done") {
+    return (
+      <CheckCircle
+        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-ok"
+        weight="fill"
+      />
+    );
+  }
+  if (category === "decision") {
+    return (
+      <WarningCircle
+        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-warn"
+        weight="fill"
+      />
+    );
+  }
+  if (category === "issue") {
+    return (
+      <XCircle
+        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-danger"
+        weight="fill"
+      />
+    );
+  }
+  return (
+    <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />
   );
 }

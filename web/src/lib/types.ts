@@ -8,6 +8,25 @@ export interface AttemptEvent {
   detail: string;
 }
 
+export type BotAvatarId =
+  | "octopus-coral"
+  | "jelly-violet"
+  | "otter-sky"
+  | "fox-amber"
+  | "owl-emerald";
+
+export interface BotProfile {
+  id: string;
+  name: string;
+  role: string;
+  avatar: BotAvatarId;
+  driver: DriverChoice;
+  sandbox_tier: SandboxChoice;
+  persona_prompt: string;
+  enabled: boolean;
+  builtin?: boolean;
+}
+
 export interface AttemptMeta {
   attempt_id: number;
   work_item_id: number;
@@ -20,9 +39,15 @@ export interface AttemptMeta {
   session_id: string | null;
   turns_used: number;
   started_at_ms: number;
+  updated_at_ms?: number | null;
   elapsed_ms: number;
   verify_program: string | null;
   verify_args: string[];
+  bot_id?: string | null;
+  bot_name?: string | null;
+  bot_role?: string | null;
+  bot_avatar?: BotAvatarId | null;
+  reviewer_bot_id?: string | null;
 }
 
 export interface AttentionPayload {
@@ -138,8 +163,9 @@ export interface VerifyRecipeBody {
 export interface CreateTaskBody {
   title: string;
   prompt: string;
-  driver: string;
+  driver?: string;
   drivers?: string[];
+  bot_ids?: string[];
   best_of_n: number;
   sandbox_tier: string;
   depends_on?: number[];
@@ -273,6 +299,7 @@ export interface UserSettings {
   default_verify_program: string;
   default_verify_args: string[];
   workflows: WorkflowPreset[];
+  bots?: BotProfile[];
 }
 
 export interface SettingsResponse {

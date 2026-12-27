@@ -1,23 +1,31 @@
-import { useEffect, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { motion } from "motion/react";
 import {
-  ArrowUp,
   CaretDown,
-  CaretRight,
+  ChatText,
   CheckCircle,
   Code,
   GitDiff,
   GitMerge,
-  Lock,
   ShieldCheck,
   ShieldWarning,
   SpinnerGap,
   StopCircle,
-  TerminalWindow,
   WarningCircle,
   XCircle,
 } from "@phosphor-icons/react";
-import type { AttemptEvent, InboxItem, ViewsSnapshot } from "@/lib/types";
+import type {
+  AttemptEvent,
+  InboxItem,
+  UserSettings,
+  ViewsSnapshot,
+} from "@/lib/types";
 import { translateDriver, translateState, useI18n } from "@/lib/i18n";
+import {
+  getAvailableBots,
+  resolveBotForAttempt,
+  resolveReviewerBot,
+} from "@/lib/bots";
 import {
   getAttemptDiff,
   getAttemptDriver,
@@ -30,16 +38,11 @@ import {
   isAttemptReviewing,
   isTerminalState,
 } from "@/lib/selectors";
-import {
-  cn,
-  formatClock,
-  formatElapsed,
-  stateTone,
-} from "@/lib/utils";
+import { LIVE_EVENT_TRANSITION, SPRING_SMOOTH } from "@/lib/motion";
+import { cn, formatClock, formatElapsed, stateTone } from "@/lib/utils";
+import { BotAvatar } from "./BotAvatar";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { ScrollArea } from "@/components/ui/scroll-area";
-import { Textarea } from "@/components/ui/textarea";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -48,16 +51,76 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { Tip } from "@/components/ui/tooltip";
+import {
+  Conversation,
+  ConversationContent,
+  ConversationEmptyState,
+  ConversationScrollButton,
+} from "@/components/ai/conversation";
+import {
+  Message,
+  MessageActions,
+  MessageAvatar,
+  MessageBranch,
+  MessageContent,
+  MessageCopyAction,
+} from "@/components/ai/message";
+import {
+  PromptInput,
+  PromptInputSubmit,
+  PromptInputTextarea,
+  PromptInputToolbar,
+  PromptInputTools,
+  type PromptSubmitStatus,
+} from "@/components/ai/prompt-input";
+import {
+  Reasoning,
+  ReasoningContent,
+  ReasoningTrigger,
+} from "@/components/ai/reasoning";
+import {
+  ChainOfThought,
+  ChainOfThoughtContent,
+  ChainOfThoughtHeader,
+  ChainOfThoughtStep,
+} from "@/components/ai/chain-of-thought";
+import {
+  Tool,
+  ToolContent,
+  ToolHeader,
+  ToolInput,
+  ToolOutput,
+} from "@/components/ai/tool";
+import {
+  Terminal,
+  TerminalContent,
+  TerminalCopyButton,
+  TerminalHeader,
+} from "@/components/ai/terminal";
+import {
+  Confirmation,
+  ConfirmationAction,
+  ConfirmationActions,
+  ConfirmationRequest,
+  ConfirmationTitle,
+} from "@/components/ai/confirmation";
+import {
+  Plan,
+  PlanContent,
+  PlanDescription,
+  PlanHeader,
+  PlanTitle,
+  PlanTrigger,
+} from "@/components/ai/plan";
+import { Context, ContextContent, ContextTrigger } from "@/components/ai/context";
+import { Shimmer } from "@/components/ai/shimmer";
+import { Suggestion, Suggestions } from "@/components/ai/suggestion";
 import type { RejectTarget } from "./RejectDialog";
 
 interface ThreadViewProps {
   views: ViewsSnapshot | null;
+  settings?: UserSettings | null;
   workItemId: number;
   selectedAttemptId: number | null;
   hasToken: boolean;
@@ -66,7 +129,11 @@ interface ThreadViewProps {
   onSelectAttempt: (attemptId: number) => void;
   onToggleInspector: () => void;
   onFollowUp: (attemptId: number, prompt: string) => Promise<void>;
-  onReview: (attemptId: number, reviewerDriver: string) => void;
+  onReview: (
+    attemptId: number,
+    reviewerDriver: string,
+    reviewerBotId?: string,
+  ) => void;
   onVerifyMerge: (attemptId: number) => void;
   onAbort: (attemptId: number) => void;
   onEditorAction: (
@@ -79,6 +146,7 @@ interface ThreadViewProps {
 
 export function ThreadView({
   views,
+  settings = null,
   workItemId,
   selectedAttemptId,
   hasToken,
@@ -96,8 +164,8 @@ export function ThreadView({
 }: ThreadViewProps) {
   const { t } = useI18n();
   const [followUp, setFollowUp] = useState("");
-  const endRef = useRef<HTMLDivElement | null>(null);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const seenAttemptRef = useRef<number | null>(null);
+  const initialSeqsRef = useRef<Set<string>>(new Set());
 
   const wiDiff = views?.diffs.work_items[String(workItemId)];
   const dagNode = views?.dag.nodes[String(workItemId)];
@@ -115,6 +183,9 @@ export function ThreadView({
           attemptIds.includes(wiDiff.winner_attempt_id)
         ? wiDiff.winner_attempt_id
         : attemptIds[attemptIds.length - 1] ?? null;
+
+  const activeBranchIdx =
+    activeAttemptId !== null ? attemptIds.indexOf(activeAttemptId) : -1;
 
   const meta =
     activeAttemptId !== null ? getAttemptMeta(views, activeAttemptId) : null;
@@ -151,10 +222,61 @@ export function ThreadView({
       ? getAttemptPendingAttention(views, activeAttemptId)
       : [];
 
-  useEffect(() => {
-    if (!isRunning) return;
-    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [isRunning, events.length, rawLogs.length]);
+  const activeBot =
+    activeAttemptId !== null
+      ? resolveBotForAttempt(views, settings, activeAttemptId)
+      : null;
+  const reviewerBot =
+    activeAttemptId !== null && activeBot
+      ? resolveReviewerBot(views, settings, activeAttemptId, activeBot)
+      : null;
+  const upstreamDepId = dagNode?.dependencies[0] ?? null;
+  const upstreamBot = useMemo(() => {
+    if (upstreamDepId === null) return null;
+    const upNode = views?.dag.nodes[String(upstreamDepId)];
+    const upAid = upNode?.attempts[upNode.attempts.length - 1]?.attempt_id;
+    if (typeof upAid !== "number") return null;
+    return resolveBotForAttempt(views, settings, upAid);
+  }, [upstreamDepId, views, settings]);
+  const comparePartnerBot = useMemo(() => {
+    if (attemptIds.length < 2 || !activeBot) return null;
+    const otherId = attemptIds.find((id) => id !== activeAttemptId);
+    if (otherId === undefined) return null;
+    return resolveBotForAttempt(views, settings, otherId);
+  }, [attemptIds, activeAttemptId, activeBot, views, settings]);
+  const enabledBots = useMemo(
+    () => getAvailableBots(settings).filter((b) => b.enabled),
+    [settings],
+  );
+
+  // Snapshot existing event keys on switch so historical loads render instantly
+  // while newly arriving stream events fade/slide gently.
+  if (seenAttemptRef.current !== activeAttemptId) {
+    seenAttemptRef.current = activeAttemptId;
+    initialSeqsRef.current = new Set(events.map((ev) => `${ev.seq}-${ev.ts_ms}`));
+  }
+  const initialKeys = useMemo(
+    () => initialSeqsRef.current,
+    [activeAttemptId],
+  );
+
+  // Gather tool/cmd/think events for ChainOfThought overview
+  const stepEvents = useMemo(
+    () =>
+      events.filter((ev) => {
+        const k = ev.kind.toLowerCase();
+        return (
+          k.includes("tool") ||
+          k.includes("cmd") ||
+          k.includes("command") ||
+          k.includes("exec") ||
+          k.includes("think") ||
+          k.includes("reason") ||
+          k.includes("file")
+        );
+      }),
+    [events],
+  );
 
   const handleSendFollowUp = async () => {
     if (
@@ -171,7 +293,20 @@ export function ThreadView({
     await onFollowUp(activeAttemptId, text);
   };
 
+  const submitStatus: PromptSubmitStatus =
+    busyAction === `followup-${activeAttemptId}`
+      ? "submitted"
+      : isBusy
+        ? "streaming"
+        : "ready";
+
   const disabledReason = !hasToken ? t("common.readonlyTooltip") : undefined;
+
+  const followUpSuggestions = [
+    t("ai.suggestFollow1"),
+    t("ai.suggestFollow2"),
+    t("ai.suggestFollow3"),
+  ];
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col bg-bg-base">
@@ -189,18 +324,35 @@ export function ThreadView({
             {isRunning && (
               <Badge variant="info">
                 <SpinnerGap className="h-3 w-3 animate-spin" />
-                {t("thread.running")}
+                <Shimmer active>{t("thread.running")}</Shimmer>
               </Badge>
             )}
             {isReviewing && (
               <Badge variant="accent">
                 <SpinnerGap className="h-3 w-3 animate-spin" />
-                {t("thread.reviewing")}
+                <Shimmer active>{t("thread.reviewing")}</Shimmer>
               </Badge>
             )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {activeAttemptId !== null && meta && (
+              <Context>
+                <ContextTrigger
+                  turnsUsed={meta.turns_used}
+                  changedFilesCount={diff?.changed_paths.length ?? 0}
+                />
+                <ContextContent
+                  turnsUsed={meta.turns_used}
+                  elapsedMs={meta.elapsed_ms}
+                  changedFilesCount={diff?.changed_paths.length ?? 0}
+                  sessionId={meta.session_id}
+                  sandboxTier={meta.sandbox_tier}
+                  verifyOutcome={diff?.verify_outcome ?? "None"}
+                />
+              </Context>
+            )}
+
             {activeAttemptId !== null && (
               <>
                 <DropdownMenu>
@@ -292,16 +444,19 @@ export function ThreadView({
                     </span>
                   </Tip>
                   <DropdownMenuContent align="end">
-                    <DropdownMenuItem
-                      onSelect={() => onReview(activeAttemptId, "claude")}
-                    >
-                      {t("thread.reviewWithClaude")}
-                    </DropdownMenuItem>
-                    <DropdownMenuItem
-                      onSelect={() => onReview(activeAttemptId, "codex")}
-                    >
-                      {t("thread.reviewWithCodex")}
-                    </DropdownMenuItem>
+                    {enabledBots.slice(0, 4).map((b) => (
+                      <DropdownMenuItem
+                        key={b.id}
+                        onSelect={() =>
+                          onReview(activeAttemptId, b.driver, b.id)
+                        }
+                      >
+                        <BotAvatar variant={b.avatar} size={16} />
+                        <span>
+                          {b.name} ({b.role})
+                        </span>
+                      </DropdownMenuItem>
+                    ))}
                   </DropdownMenuContent>
                 </DropdownMenu>
 
@@ -369,12 +524,48 @@ export function ThreadView({
           </div>
         </div>
 
-        {/* Attempt switcher tabs */}
+        {/* Bot ownership & collaboration strip */}
+        {activeBot && (
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
+            {upstreamBot && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-border bg-bg-elevated px-2 py-0.5">
+                <span className="text-fg-subtle">{t("bot.upstreamLabel")}:</span>
+                <BotAvatar variant={upstreamBot.avatar} size={14} />
+                <span className="text-fg">{upstreamBot.name}</span>
+                <span className="text-fg-subtle">→</span>
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-border-strong bg-bg-elevated px-2 py-0.5 text-fg">
+              <BotAvatar variant={activeBot.avatar} size={15} />
+              <span className="font-medium">{activeBot.name}</span>
+              <span className="text-[10px] text-fg-subtle">{activeBot.role}</span>
+            </span>
+            {comparePartnerBot && (
+              <span className="inline-flex items-center gap-1.5 text-[11px] text-fg-muted">
+                <span className="text-fg-subtle">{t("bot.versusLabel")}</span>
+                <span className="inline-flex items-center gap-1 rounded-full border border-border bg-bg-elevated px-2 py-0.5">
+                  <BotAvatar variant={comparePartnerBot.avatar} size={14} />
+                  <span className="text-fg">{comparePartnerBot.name}</span>
+                </span>
+              </span>
+            )}
+            {isReviewing && reviewerBot && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-accent/35 bg-accent-soft px-2 py-0.5 text-accent">
+                <span>⇄</span>
+                <BotAvatar variant={reviewerBot.avatar} size={14} />
+                <span className="font-medium">{reviewerBot.name}</span>
+                <span className="text-[10px]">({t("bot.reviewingBy")})</span>
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Attempt switcher tabs + Best-of-N MessageBranch */}
         {attemptIds.length > 0 && (
           <div className="flex items-center justify-between gap-2 overflow-x-auto thin-scroll">
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
               {attemptIds.map((aid) => {
-                const aDriver = getAttemptDriver(views, aid);
+                const aBot = resolveBotForAttempt(views, settings, aid);
                 const aRun = getAttemptDriverState(views, aid) === "Running";
                 const aReview = isAttemptReviewing(views, aid);
                 const aSelected = aid === activeAttemptId;
@@ -385,29 +576,49 @@ export function ThreadView({
                     type="button"
                     onClick={() => onSelectAttempt(aid)}
                     className={cn(
-                      "inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors",
+                      "press-scale relative inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 py-1 text-[11px] font-medium",
                       aSelected
-                        ? "border-accent/50 bg-accent-soft text-fg"
+                        ? "border-transparent text-fg"
                         : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
                     )}
                   >
-                    {(aRun || aReview) && (
-                      <SpinnerGap className="h-3 w-3 animate-spin text-accent" />
+                    {aSelected && (
+                      <motion.span
+                        layoutId="attempt-tab-active"
+                        transition={SPRING_SMOOTH}
+                        className="absolute inset-0 rounded-md border border-accent/50 bg-accent-soft"
+                      />
                     )}
-                    <span className="font-mono">
-                      {t("thread.attemptTab", { id: aid })}
+                    <span className="relative z-10 inline-flex items-center gap-1.5">
+                      {aRun || aReview ? (
+                        <SpinnerGap className="h-3 w-3 animate-spin text-accent" />
+                      ) : (
+                        <BotAvatar variant={aBot.avatar} size={14} />
+                      )}
+                      <span>{aBot.name}</span>
+                      <span className="font-mono text-[10px] text-fg-subtle">
+                        #{aid}
+                      </span>
+                      {aReview && (
+                        <Badge variant="accent">{t("thread.reviewingTag")}</Badge>
+                      )}
+                      {isWinner && (
+                        <Badge variant="ok">{t("thread.winnerTag")}</Badge>
+                      )}
                     </span>
-                    <span className="text-fg-subtle">({aDriver})</span>
-                    {aReview && (
-                      <Badge variant="accent">{t("thread.reviewingTag")}</Badge>
-                    )}
-                    {isWinner && (
-                      <Badge variant="ok">{t("thread.winnerTag")}</Badge>
-                    )}
                   </button>
                 );
               })}
+
+              {attemptIds.length > 1 && activeBranchIdx >= 0 && (
+                <MessageBranch
+                  currentIndex={activeBranchIdx}
+                  total={attemptIds.length}
+                  onChange={(idx) => onSelectAttempt(attemptIds[idx])}
+                />
+              )}
             </div>
+
             {meta && (
               <div className="hidden shrink-0 items-center gap-3 font-mono text-[11px] text-fg-subtle md:flex">
                 <span>{t("thread.turns", { count: meta.turns_used })}</span>
@@ -419,28 +630,34 @@ export function ThreadView({
         )}
       </header>
 
-      {/* Event stream */}
-      <ScrollArea viewportRef={viewportRef} className="min-h-0 flex-1">
-        <div className="mx-auto flex w-full max-w-3xl flex-col gap-3 px-4 py-5">
+      {/* Conversation stream with smart stick-to-bottom + floating jump button */}
+      <Conversation itemCount={events.length + rawLogs.length} autoStick={isRunning}>
+        <ConversationContent>
           {activeAttemptId === null ? (
-            <div className="rounded-lg border border-border bg-bg-surface p-6 text-center text-xs text-fg-subtle">
-              {t("thread.noAttempts")}
-            </div>
+            <ConversationEmptyState
+              icon={<ChatText className="h-6 w-6" />}
+              title={t("thread.noAttempts")}
+            />
           ) : (
             <>
-              {/* Prompt card */}
+              {/* Prompt message */}
               {meta?.prompt && (
-                <div className="rounded-lg border border-border-strong bg-bg-surface p-4">
-                  <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                    <span>{t("thread.prompt")}</span>
-                    <span className="font-mono font-normal normal-case">
-                      {translateDriver(t, driver)} / {meta.sandbox_tier}
-                    </span>
-                  </div>
-                  <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg">
-                    {meta.prompt}
-                  </div>
-                </div>
+                <Message from="user">
+                  <MessageContent from="user">
+                    <div className="mb-1.5 flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                      <span>{t("thread.prompt")}</span>
+                      <span className="font-mono font-normal normal-case">
+                        {translateDriver(t, driver)} / {meta.sandbox_tier}
+                      </span>
+                    </div>
+                    <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg">
+                      {meta.prompt}
+                    </div>
+                    <MessageActions>
+                      <MessageCopyAction text={meta.prompt} />
+                    </MessageActions>
+                  </MessageContent>
+                </Message>
               )}
 
               {/* Verify outcome banner */}
@@ -476,22 +693,70 @@ export function ThreadView({
                   </div>
                 )}
 
-              {/* Structured events or log fallback */}
+              {/* ChainOfThought summary when multiple steps ran */}
+              {stepEvents.length >= 2 && (
+                <ChainOfThought defaultOpen={false}>
+                  <ChainOfThoughtHeader>
+                    <Shimmer active={isRunning}>
+                      {t("ai.cotHeader", { count: stepEvents.length })}
+                    </Shimmer>
+                  </ChainOfThoughtHeader>
+                  <ChainOfThoughtContent>
+                    {stepEvents.map((ev, idx) => {
+                      const isLastActive =
+                        isRunning && idx === stepEvents.length - 1;
+                      return (
+                        <ChainOfThoughtStep
+                          key={`${ev.seq}-${idx}`}
+                          status={isLastActive ? "active" : "complete"}
+                          label={ev.title || ev.kind}
+                          description={formatClock(ev.ts_ms)}
+                        />
+                      );
+                    })}
+                  </ChainOfThoughtContent>
+                </ChainOfThought>
+              )}
+
+              {/* Structured AI Elements event stream */}
               {events.length > 0 ? (
-                events.map((ev) => (
-                  <EventCard key={`${ev.seq}-${ev.ts_ms}`} event={ev} />
-                ))
+                events.map((ev, idx) => {
+                  const key = `${ev.seq}-${ev.ts_ms}`;
+                  const isLiveArrival = !initialKeys.has(key);
+                  const isLastEvent = idx === events.length - 1;
+                  return (
+                    <EventCard
+                      key={key}
+                      event={ev}
+                      botAvatar={activeBot?.avatar}
+                      botName={activeBot?.name}
+                      reviewerAvatar={reviewerBot?.avatar}
+                      reviewerName={reviewerBot?.name}
+                      isStreaming={isRunning && isLastEvent}
+                      animateIn={isLiveArrival}
+                    />
+                  );
+                })
               ) : rawLogs.length > 0 ? (
                 rawLogs.map((line, i) => <LogLineCard key={i} line={line} />)
               ) : (
-                <div className="rounded-lg border border-border bg-bg-surface p-6 text-center text-xs text-fg-subtle">
-                  {isRunning
-                    ? t("thread.waitingForOutput")
-                    : t("thread.noEvents")}
-                </div>
+                <ConversationEmptyState
+                  icon={
+                    isRunning ? (
+                      <SpinnerGap className="h-5 w-5 animate-spin text-accent" />
+                    ) : (
+                      <ChatText className="h-5 w-5" />
+                    )
+                  }
+                  title={
+                    isRunning
+                      ? t("thread.waitingForOutput")
+                      : t("thread.noEvents")
+                  }
+                />
               )}
 
-              {/* Inline pending attention / approval cards */}
+              {/* Inline pending Confirmation cards */}
               {pendingAttention.map((item) => (
                 <AttentionCard
                   key={item.attention.dedupe_key}
@@ -513,28 +778,36 @@ export function ThreadView({
                   }
                 />
               ))}
-
-              <div ref={endRef} />
             </>
           )}
-        </div>
-      </ScrollArea>
+        </ConversationContent>
+        <ConversationScrollButton />
+      </Conversation>
 
-      {/* Follow-up composer */}
+      {/* Follow-up PromptInput + contextual Suggestions */}
       {activeAttemptId !== null && (
         <div className="border-t border-border bg-bg-surface px-4 py-3">
-          <div className="mx-auto w-full max-w-3xl">
-            <div
-              className={cn(
-                "flex items-end gap-2 rounded-lg border bg-bg-elevated p-2 transition-colors",
-                isRunning
-                  ? "border-accent/35"
-                  : "border-border focus-within:border-accent",
-              )}
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
+            {hasToken && !isBusy && !followUp.trim() && (
+              <Suggestions>
+                {followUpSuggestions.map((s) => (
+                  <Suggestion
+                    key={s}
+                    suggestion={s}
+                    onClick={(val) => setFollowUp(val)}
+                  />
+                ))}
+              </Suggestions>
+            )}
+
+            <PromptInput
+              onSubmit={() => void handleSendFollowUp()}
+              className={cn(isRunning && "border-accent/35")}
             >
-              <Textarea
+              <PromptInputTextarea
                 value={followUp}
                 onChange={(e) => setFollowUp(e.target.value)}
+                onSubmitShortcut={() => void handleSendFollowUp()}
                 disabled={!hasToken || isBusy || busyAction !== null}
                 placeholder={
                   !hasToken
@@ -547,67 +820,55 @@ export function ThreadView({
                             id: activeAttemptId,
                           })
                 }
-                rows={1}
-                className="max-h-36 min-h-[36px] flex-1 border-transparent bg-transparent px-1.5 py-1.5 text-[13px] focus-visible:border-transparent focus-visible:ring-0"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void handleSendFollowUp();
-                  }
-                }}
               />
-              <Tip
-                label={
-                  !hasToken
-                    ? t("common.readonlyTooltip")
-                    : isReviewing
-                      ? t("thread.followUpReviewing")
+              <PromptInputToolbar>
+                <PromptInputTools className="px-1 text-[10px] text-fg-subtle">
+                  <span>
+                    {isReviewing
+                      ? t("thread.followUpHintReviewing")
                       : isRunning
-                        ? t("thread.followUpRunning")
+                        ? t("thread.followUpHintRunning")
+                        : t("thread.followUpHintIdle")}
+                  </span>
+                  {diff && (
+                    <span className="font-mono">
+                      {t("thread.filesMeta", {
+                        state: translateState(t, diff.state),
+                        count: diff.changed_paths.length,
+                      })}
+                    </span>
+                  )}
+                </PromptInputTools>
+                <Tip
+                  label={
+                    !hasToken
+                      ? t("common.readonlyTooltip")
+                      : isRunning
+                        ? t("thread.abortTooltip")
                         : t("thread.followUpSendTooltip")
-                }
-              >
-                <span>
-                  <Button
-                    variant="default"
-                    size="icon"
-                    disabled={
-                      !hasToken ||
-                      isBusy ||
-                      !followUp.trim() ||
-                      busyAction !== null
-                    }
-                    onClick={() => void handleSendFollowUp()}
-                    aria-label={t("thread.followUpAria")}
-                  >
-                    {isBusy ? (
-                      <SpinnerGap className="h-4 w-4 animate-spin" />
-                    ) : !hasToken ? (
-                      <Lock className="h-4 w-4" />
-                    ) : (
-                      <ArrowUp className="h-4 w-4" weight="bold" />
-                    )}
-                  </Button>
-                </span>
-              </Tip>
-            </div>
-            <div className="mt-1.5 flex items-center justify-between px-1 text-[10px] text-fg-subtle">
-              <span>
-                {isReviewing
-                  ? t("thread.followUpHintReviewing")
-                  : isRunning
-                    ? t("thread.followUpHintRunning")
-                    : t("thread.followUpHintIdle")}
-              </span>
-              {diff && (
-                <span className="font-mono">
-                  {t("thread.filesMeta", {
-                    state: translateState(t, diff.state),
-                    count: diff.changed_paths.length,
-                  })}
-                </span>
-              )}
-            </div>
+                  }
+                >
+                  <span>
+                    <PromptInputSubmit
+                      status={submitStatus}
+                      locked={!hasToken}
+                      disabled={
+                        !hasToken ||
+                        (!isRunning && (!followUp.trim() || busyAction !== null))
+                      }
+                      onStop={
+                        isRunning && hasToken
+                          ? () => onAbort(activeAttemptId)
+                          : undefined
+                      }
+                      ariaLabel={
+                        isRunning ? t("thread.abort") : t("thread.followUpAria")
+                      }
+                    />
+                  </span>
+                </Tip>
+              </PromptInputToolbar>
+            </PromptInput>
           </div>
         </div>
       )}
@@ -615,39 +876,84 @@ export function ThreadView({
   );
 }
 
-function EventCard({ event }: { event: AttemptEvent }) {
+function EventCard({
+  event,
+  botAvatar,
+  botName,
+  reviewerAvatar,
+  reviewerName,
+  isStreaming = false,
+  animateIn = false,
+}: {
+  event: AttemptEvent;
+  botAvatar?: string | null;
+  botName?: string;
+  reviewerAvatar?: string | null;
+  reviewerName?: string;
+  isStreaming?: boolean;
+  animateIn?: boolean;
+}) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
   const k = event.kind.toLowerCase();
   const titleLower = event.title.toLowerCase();
 
   const isReview = k.includes("review") || titleLower.startsWith("[review]");
   const isVerify = k.includes("verify") || titleLower.startsWith("[verify]");
+  const isPlan = k.includes("plan") || titleLower.startsWith("[plan]");
+  const isReasoning = k.includes("think") || k.includes("reason");
+  const isTerminal =
+    k.includes("cmd") || k.includes("command") || k.includes("exec");
+  const isTool = k.includes("tool") || k.includes("file");
   const isUser = k.includes("user") || k.includes("prompt");
-  const isTool =
-    k.includes("tool") ||
-    k.includes("cmd") ||
-    k.includes("command") ||
-    k.includes("file") ||
-    k.includes("think") ||
-    k.includes("exec");
+
+  const wrapMotion = (node: React.ReactNode) =>
+    animateIn ? (
+      <motion.div
+        initial={{ opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={LIVE_EVENT_TRANSITION}
+      >
+        {node}
+      </motion.div>
+    ) : (
+      node
+    );
+
+  if (isPlan) {
+    return wrapMotion(
+      <Plan defaultOpen>
+        <PlanHeader>
+          <div className="min-w-0 flex-1">
+            <PlanTitle>{event.title || event.kind}</PlanTitle>
+            <PlanDescription>{formatClock(event.ts_ms)}</PlanDescription>
+          </div>
+          <PlanTrigger />
+        </PlanHeader>
+        <PlanContent>{event.detail}</PlanContent>
+      </Plan>,
+    );
+  }
 
   if (isReview) {
-    return (
-      <div className="rounded-lg border border-accent/35 bg-accent-soft p-3.5">
-        <div className="mb-1 flex items-center justify-between gap-2">
-          <span className="flex items-center gap-1.5 text-[11px] font-semibold text-accent">
-            <CheckCircle className="h-3.5 w-3.5" />
-            {event.title || t("thread.defaultReviewTitle")}
-          </span>
-          <span className="font-mono text-[10px] text-fg-subtle">
-            {formatClock(event.ts_ms)}
-          </span>
-        </div>
-        <div className="whitespace-pre-wrap break-words text-xs leading-relaxed text-fg">
-          {event.detail}
-        </div>
-      </div>
+    return wrapMotion(
+      <Message from="assistant">
+        <MessageAvatar variant={reviewerAvatar} label={reviewerName} size={24} />
+        <MessageContent className="border-accent/35 bg-accent-soft">
+          <div className="mb-1 flex items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-[11px] font-semibold text-accent">
+              <CheckCircle className="h-3.5 w-3.5" />
+              {event.title || t("thread.defaultReviewTitle")}
+            </span>
+            <span className="font-mono text-[10px] text-fg-subtle">
+              {formatClock(event.ts_ms)}
+            </span>
+          </div>
+          <MessageContent from="assistant" text={event.detail} className="border-0 bg-transparent p-0" />
+          <MessageActions>
+            <MessageCopyAction text={event.detail} />
+          </MessageActions>
+        </MessageContent>
+      </Message>,
     );
   }
 
@@ -655,96 +961,86 @@ function EventCard({ event }: { event: AttemptEvent }) {
     const fail =
       event.detail.toLowerCase().includes("fail") ||
       event.title.toLowerCase().includes("fail");
-    return (
-      <div
-        className={cn(
-          "rounded-lg border p-3.5",
-          fail
-            ? "border-status-danger/35 bg-status-danger-soft"
-            : "border-status-ok/35 bg-status-ok-soft",
-        )}
-      >
-        <div className="mb-1 flex items-center justify-between gap-2">
-          <span
-            className={cn(
-              "flex items-center gap-1.5 text-[11px] font-semibold",
-              fail ? "text-status-danger" : "text-status-ok",
-            )}
-          >
-            {fail ? (
-              <XCircle className="h-3.5 w-3.5" />
-            ) : (
-              <ShieldCheck className="h-3.5 w-3.5" />
-            )}
-            {event.title || t("thread.defaultVerifyTitle")}
-          </span>
-          <span className="font-mono text-[10px] text-fg-subtle">
-            {formatClock(event.ts_ms)}
-          </span>
-        </div>
-        <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-fg">
-          {event.detail}
-        </pre>
-      </div>
+    return wrapMotion(
+      <Terminal output={event.detail} status={fail ? "error" : "ok"}>
+        <TerminalHeader
+          title={event.title || t("thread.defaultVerifyTitle")}
+          exitCode={fail ? 1 : 0}
+          meta={formatClock(event.ts_ms)}
+        >
+          <TerminalCopyButton />
+        </TerminalHeader>
+        <TerminalContent />
+      </Terminal>,
+    );
+  }
+
+  if (isReasoning) {
+    return wrapMotion(
+      <Reasoning isStreaming={isStreaming} startedAtMs={event.ts_ms}>
+        <ReasoningTrigger title={event.title || t("ai.reasoningDone")} />
+        <ReasoningContent>{event.detail}</ReasoningContent>
+      </Reasoning>,
+    );
+  }
+
+  if (isTerminal) {
+    const fail = event.detail.toLowerCase().includes("error:");
+    return wrapMotion(
+      <Terminal output={event.detail} status={fail ? "error" : "neutral"}>
+        <TerminalHeader
+          title={event.title || event.kind}
+          meta={formatClock(event.ts_ms)}
+        >
+          <TerminalCopyButton />
+        </TerminalHeader>
+        {event.detail && <TerminalContent />}
+      </Terminal>,
     );
   }
 
   if (isTool) {
-    return (
-      <Collapsible open={open} onOpenChange={setOpen}>
-        <div className="overflow-hidden rounded-md border border-border bg-bg-surface">
-          <CollapsibleTrigger asChild>
-            <button
-              type="button"
-              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[11px] transition-colors hover:bg-bg-hover"
-            >
-              <span className="flex min-w-0 items-center gap-2">
-                {open ? (
-                  <CaretDown className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                ) : (
-                  <CaretRight className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                )}
-                <TerminalWindow className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-                <span className="truncate font-mono text-fg">
-                  {event.title || event.kind}
-                </span>
-              </span>
-              <span className="shrink-0 font-mono text-[10px] text-fg-subtle">
-                {formatClock(event.ts_ms)}
-              </span>
-            </button>
-          </CollapsibleTrigger>
-          <CollapsibleContent>
-            {event.detail && (
-              <pre className="max-h-72 overflow-y-auto whitespace-pre-wrap break-words border-t border-border bg-bg-base p-3 font-mono text-[11px] leading-relaxed text-fg-muted thin-scroll">
-                {event.detail}
-              </pre>
-            )}
-          </CollapsibleContent>
-        </div>
-      </Collapsible>
+    return wrapMotion(
+      <Tool>
+        <ToolHeader
+          title={event.title || event.kind}
+          state={isStreaming ? "running" : "complete"}
+          meta={formatClock(event.ts_ms)}
+        />
+        <ToolContent>
+          {event.title && <ToolInput label={t("ai.toolInput")} value={event.title} />}
+          {event.detail && (
+            <ToolOutput label={t("ai.toolOutput")} value={event.detail} />
+          )}
+        </ToolContent>
+      </Tool>,
     );
   }
 
-  return (
-    <div
-      className={cn(
-        "rounded-lg border p-3.5",
-        isUser
-          ? "border-border-strong bg-bg-elevated"
-          : "border-border bg-bg-surface",
+  return wrapMotion(
+    <Message from={isUser ? "user" : "assistant"}>
+      {!isUser && (
+        <MessageAvatar variant={botAvatar} label={botName} size={24} />
       )}
-    >
-      <div className="mb-1 flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-fg-subtle">
-        <span className="font-semibold">{event.title || event.kind}</span>
-        <span className="font-mono normal-case">
-          {formatClock(event.ts_ms)}
-        </span>
-      </div>
-      <div className="whitespace-pre-wrap break-words text-[13px] leading-relaxed text-fg">
-        {event.detail}
-      </div>
-    </div>
+      <MessageContent from={isUser ? "user" : "assistant"}>
+        <div className="mb-1 flex items-center justify-between gap-2 text-[10px] uppercase tracking-wider text-fg-subtle">
+          <span className="font-semibold">
+            {isUser ? event.title || event.kind : botName || event.title || event.kind}
+          </span>
+          <span className="font-mono normal-case">
+            {formatClock(event.ts_ms)}
+          </span>
+        </div>
+        <MessageContent
+          from={isUser ? "user" : "assistant"}
+          text={event.detail}
+          className="border-0 bg-transparent p-0"
+        />
+        <MessageActions>
+          <MessageCopyAction text={event.detail} />
+        </MessageActions>
+      </MessageContent>
+    </Message>,
   );
 }
 
@@ -761,9 +1057,12 @@ function LogLineCard({ line }: { line: string }) {
   }
   if (isVerify) {
     return (
-      <div className="whitespace-pre-wrap break-words rounded-lg border border-status-ok/35 bg-status-ok-soft px-3.5 py-2.5 font-mono text-[11px] text-fg">
-        {line}
-      </div>
+      <Terminal output={line} status="ok">
+        <TerminalHeader title="[verify]">
+          <TerminalCopyButton />
+        </TerminalHeader>
+        <TerminalContent />
+      </Terminal>
     );
   }
   return (
@@ -794,28 +1093,22 @@ function AttentionCard({
   const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
 
   return (
-    <div className="rounded-lg border border-status-warn/45 bg-status-warn-soft p-4">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex min-w-0 items-start gap-2">
-          <WarningCircle className="mt-0.5 h-4 w-4 shrink-0 text-status-warn" />
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-xs font-semibold text-fg">
-                {t("thread.attentionTitle", { reason: att.reason })}
-              </span>
-              {att.blocking && (
-                <Badge variant="warn">{t("thread.blocking")}</Badge>
-              )}
-            </div>
-            <p className="mt-1 break-words text-xs text-fg-muted">
-              {att.summary}
-            </p>
-          </div>
-        </div>
-      </div>
+    <Confirmation>
+      <ConfirmationTitle
+        icon={<WarningCircle className="h-4 w-4 shrink-0 text-status-warn" />}
+        badge={
+          att.blocking ? (
+            <Badge variant="warn">{t("thread.blocking")}</Badge>
+          ) : undefined
+        }
+      >
+        {t("thread.attentionTitle", { reason: att.reason })}
+      </ConfirmationTitle>
+
+      <ConfirmationRequest>{att.summary}</ConfirmationRequest>
 
       {att.protected_paths.length > 0 && (
-        <div className="mt-3 flex flex-col gap-1 rounded-md border border-status-warn/25 bg-bg-base/70 p-2.5">
+        <div className="flex flex-col gap-1 rounded-md border border-status-warn/25 bg-bg-base/70 p-2.5">
           <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-status-warn">
             <ShieldWarning className="h-3.5 w-3.5" />
             {t("thread.protectedPaths")}
@@ -828,51 +1121,39 @@ function AttentionCard({
         </div>
       )}
 
-      <div className="mt-3 flex flex-wrap items-center gap-2">
+      <ConfirmationActions>
         {hasApprovalDigest && (
-          <Tip label={readonlyTip}>
-            <span>
-              <Button
-                variant="success"
-                size="sm"
-                disabled={!hasToken || busy}
-                onClick={onApprove}
-              >
-                <CheckCircle className="h-3.5 w-3.5" />
-                {t("thread.approve")}
-              </Button>
-            </span>
-          </Tip>
+          <ConfirmationAction
+            variant="success"
+            disabled={!hasToken || busy}
+            onClick={onApprove}
+            tooltip={readonlyTip}
+          >
+            <CheckCircle className="h-3.5 w-3.5" />
+            {t("thread.approve")}
+          </ConfirmationAction>
         )}
-        <Tip label={readonlyTip}>
-          <span>
-            <Button
-              variant="danger"
-              size="sm"
-              disabled={!hasToken || busy}
-              onClick={onReject}
-            >
-              <XCircle className="h-3.5 w-3.5" />
-              {t("thread.reject")}
-            </Button>
-          </span>
-        </Tip>
+        <ConfirmationAction
+          variant="danger"
+          disabled={!hasToken || busy}
+          onClick={onReject}
+          tooltip={readonlyTip}
+        >
+          <XCircle className="h-3.5 w-3.5" />
+          {t("thread.reject")}
+        </ConfirmationAction>
         {typeof att.attempt_id === "number" && (
-          <Tip label={readonlyTip}>
-            <span>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!hasToken || busy}
-                onClick={onVerifyMerge}
-              >
-                <GitMerge className="h-3.5 w-3.5" />
-                {t("thread.verifyAndMerge")}
-              </Button>
-            </span>
-          </Tip>
+          <ConfirmationAction
+            variant="outline"
+            disabled={!hasToken || busy}
+            onClick={onVerifyMerge}
+            tooltip={readonlyTip}
+          >
+            <GitMerge className="h-3.5 w-3.5" />
+            {t("thread.verifyAndMerge")}
+          </ConfirmationAction>
         )}
-      </div>
-    </div>
+      </ConfirmationActions>
+    </Confirmation>
   );
 }

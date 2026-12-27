@@ -1,0 +1,1303 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ade_kernel::server::{build_router, generate_session_token, spawn_projector_pump, AppState};
+use ade_kernel::settings::{
+    default_settings_path, ensure_settings_config_dir, load_settings, settings_path_overlaps_repo,
+};
+use ade_kernel::{check_git_repo_readiness, ensure_git_repo_ready, Kernel, RepoReadiness};
+use ade_proto::RepoId;
+use ade_workspace::{CloneStrategy, WorkspaceLayout};
+use serde::Serialize;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri_plugin_dialog::DialogExt;
+use tokio::net::TcpListener;
+use tokio::sync::{oneshot, Mutex};
+
+const MAX_RECENT_REPOS: usize = 10;
+const MAX_RECENT_REPOS_BYTES: usize = 64 * 1024;
+const KERNEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
+const TOTAL_EXIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct EmbeddedServerHandle {
+    app_state: AppState,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: tokio::task::JoinHandle<()>,
+    pump_task: tokio::task::JoinHandle<()>,
+    base_url: String,
+    token: String,
+    repo_path: String,
+}
+
+impl EmbeddedServerHandle {
+    fn to_active_backend(&self) -> ActiveBackend {
+        ActiveBackend {
+            base_url: self.base_url.clone(),
+            token: self.token.clone(),
+            repo_path: self.repo_path.clone(),
+        }
+    }
+
+    async fn shutdown(mut self, total_budget: Duration) {
+        let deadline = Instant::now() + total_budget;
+
+        // F-01: Stop admitting new kernel ops and drain/cancel all live coder, reviewer,
+        // verification, and merge tasks before closing the HTTP server and projector pump.
+        let kernel_budget = total_budget.min(KERNEL_SHUTDOWN_TIMEOUT);
+        self.app_state.shutdown_gracefully(kernel_budget).await;
+
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+
+        let http_budget = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(250));
+        if tokio::time::timeout(http_budget, &mut self.server_task)
+            .await
+            .is_err()
+        {
+            self.server_task.abort();
+            let _ = self.server_task.await;
+        }
+
+        self.pump_task.abort();
+        let _ = self.pump_task.await;
+    }
+
+    fn force_abort_nonblocking(mut self) {
+        self.app_state.shutting_down.store(true, Ordering::SeqCst);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.server_task.abort();
+        self.pump_task.abort();
+    }
+}
+
+struct DesktopState {
+    server: Arc<Mutex<Option<EmbeddedServerHandle>>>,
+    recent_lock: Arc<std::sync::Mutex<()>>,
+    is_exiting: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ActiveBackend {
+    base_url: String,
+    token: String,
+    repo_path: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ActiveBackendResponse {
+    active: Option<ActiveBackend>,
+    recent_repos: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct OpenRepoResponse {
+    base_url: String,
+    token: String,
+    repo_path: String,
+    recent_repos: Vec<String>,
+}
+
+fn recent_repos_path() -> PathBuf {
+    default_settings_path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("recent-repos.json")
+}
+
+fn normalize_repo_key(raw: &str) -> String {
+    fs::canonicalize(raw)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+fn is_dedicated_config_dir(dir: &Path) -> bool {
+    matches!(
+        dir.file_name().and_then(|n| n.to_str()),
+        Some("config" | "tomo-config")
+    )
+}
+
+fn reject_symlinked_dedicated_base(parent: &Path) -> Result<(), String> {
+    if is_dedicated_config_dir(parent) {
+        if let Some(base) = parent.parent() {
+            if base.file_name().and_then(|n| n.to_str()) == Some(".tomo") {
+                if let Ok(meta) = fs::symlink_metadata(base) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "refusing to use symlinked TOMO home directory '{}'",
+                            base.display()
+                        ));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!(
+                            "TOMO home path '{}' is not a directory",
+                            base.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_verified_dir_fd(parent: &Path) -> Result<std::os::fd::OwnedFd, String> {
+    use nix::fcntl::{open, openat, OFlag};
+    use nix::sys::stat::{fstat, Mode, SFlag};
+
+    // F-02: Never canonicalize `parent` before opening with O_NOFOLLOW.
+    // When `parent` is a dedicated `config` dir under `.tomo`, open `.tomo` first with
+    // `O_NOFOLLOW | O_DIRECTORY` and traverse into `config` via `openat(..., O_NOFOLLOW)`
+    // so neither `.tomo` nor `config` can be redirected via symlinks or TOCTOU swaps.
+    let dir_fd = if is_dedicated_config_dir(parent) {
+        if let (Some(base), Some(leaf)) = (parent.parent(), parent.file_name()) {
+            if base.file_name().and_then(|n| n.to_str()) == Some(".tomo") {
+                let base_fd = open(
+                    base,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "refusing symlinked or invalid TOMO home directory '{}': {e}",
+                        base.display()
+                    )
+                })?;
+                let base_stat = fstat(&base_fd).map_err(|e| {
+                    format!("failed to fstat TOMO home directory '{}': {e}", base.display())
+                })?;
+                if !SFlag::from_bits_truncate(base_stat.st_mode).contains(SFlag::S_IFDIR) {
+                    return Err(format!(
+                        "TOMO home path '{}' is not a directory",
+                        base.display()
+                    ));
+                }
+                openat(
+                    &base_fd,
+                    leaf,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "refusing symlinked or invalid config directory '{}': {e}",
+                        parent.display()
+                    )
+                })?
+            } else {
+                open(
+                    parent,
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    format!(
+                        "refusing symlinked or invalid config directory '{}': {e}",
+                        parent.display()
+                    )
+                })?
+            }
+        } else {
+            open(
+                parent,
+                OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                format!(
+                    "refusing symlinked or invalid config directory '{}': {e}",
+                    parent.display()
+                )
+            })?
+        }
+    } else {
+        open(
+            parent,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            format!(
+                "refusing symlinked or invalid config directory '{}': {e}",
+                parent.display()
+            )
+        })?
+    };
+
+    let fd_stat = fstat(&dir_fd).map_err(|e| {
+        format!(
+            "failed to fstat verified config directory '{}': {e}",
+            parent.display()
+        )
+    })?;
+    if !SFlag::from_bits_truncate(fd_stat.st_mode).contains(SFlag::S_IFDIR) {
+        return Err(format!(
+            "config path '{}' is not a directory",
+            parent.display()
+        ));
+    }
+
+    Ok(dir_fd)
+}
+
+#[cfg(unix)]
+struct OwnedTempFileGuard<'a> {
+    dir_fd: &'a std::os::fd::OwnedFd,
+    name: String,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl<'a> OwnedTempFileGuard<'a> {
+    fn new(dir_fd: &'a std::os::fd::OwnedFd, name: String) -> Self {
+        Self {
+            dir_fd,
+            name,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedTempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = nix::unistd::unlinkat(
+                self.dir_fd,
+                self.name.as_str(),
+                nix::unistd::UnlinkatFlags::NoRemoveDir,
+            );
+        }
+    }
+}
+
+fn filter_valid_recent_entries(entries: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::new();
+    for entry in entries {
+        // F-11: Preserve valid leading/trailing spaces in directory names.
+        if entry.is_empty() {
+            continue;
+        }
+        let p = Path::new(&entry);
+        if !p.is_dir() {
+            continue;
+        }
+        let canonical = normalize_repo_key(&entry);
+        if seen.insert(canonical.clone()) {
+            cleaned.push(canonical);
+            if cleaned.len() >= MAX_RECENT_REPOS {
+                break;
+            }
+        }
+    }
+    cleaned
+}
+
+fn load_recent_repos_from_path(path: &Path) -> Result<Vec<String>, String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid recent-repos path '{}'", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid recent-repos filename '{}'", path.display()))?;
+
+    reject_symlinked_dedicated_base(parent)?;
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to read from symlinked config directory '{}'",
+                    parent.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "config path '{}' is not a directory",
+                    parent.display()
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect config directory '{}': {e}",
+                parent.display()
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    let file = {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::Mode;
+
+        let dir_fd = open_verified_dir_fd(parent)?;
+        match openat(
+            &dir_fd,
+            file_name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::ENOENT) => return Ok(Vec::new()),
+            Err(Errno::ELOOP) => {
+                return Err(format!(
+                    "refusing to read symlinked recent-repos file '{}'",
+                    path.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to open recent-repos file '{}': {e}",
+                    path.display()
+                ));
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "failed to open recent-repos file '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "failed to stat recent-repos file '{}': {e}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "refusing to read non-regular recent-repos file '{}'",
+            path.display()
+        ));
+    }
+    if meta.len() > MAX_RECENT_REPOS_BYTES as u64 {
+        return Err(format!(
+            "recent-repos file '{}' exceeds maximum allowed size ({MAX_RECENT_REPOS_BYTES} bytes)",
+            path.display()
+        ));
+    }
+
+    let mut buf = Vec::new();
+    file.take((MAX_RECENT_REPOS_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read recent-repos file '{}': {e}", path.display()))?;
+    if buf.len() > MAX_RECENT_REPOS_BYTES {
+        return Err(format!(
+            "recent-repos file '{}' exceeds maximum allowed size ({MAX_RECENT_REPOS_BYTES} bytes)",
+            path.display()
+        ));
+    }
+
+    let entries: Vec<String> = serde_json::from_slice(&buf).map_err(|e| {
+        format!(
+            "failed to parse recent-repos file '{}': {e}",
+            path.display()
+        )
+    })?;
+    Ok(filter_valid_recent_entries(entries))
+}
+
+fn save_recent_repos_to_path(
+    path: &Path,
+    repos: &[String],
+    active_repo: Option<&Path>,
+) -> Result<(), String> {
+    // F-12: Never write private desktop state inside any target repository.
+    if let Some(repo) = active_repo {
+        if settings_path_overlaps_repo(path, repo) {
+            return Err(format!(
+                "recent-repos path '{}' overlaps target repository '{}'; refusing write",
+                path.display(),
+                repo.display()
+            ));
+        }
+    }
+    for entry in repos {
+        let repo_path = Path::new(entry);
+        if settings_path_overlaps_repo(path, repo_path) {
+            return Err(format!(
+                "recent-repos path '{}' overlaps repository '{}'; refusing write",
+                path.display(),
+                repo_path.display()
+            ));
+        }
+    }
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("invalid recent-repos path '{}'", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid recent-repos filename '{}'", path.display()))?;
+
+    let canon_dir = ensure_settings_config_dir(path)?;
+
+    let payload = serde_json::to_vec_pretty(repos)
+        .map_err(|e| format!("failed to serialize recent repos: {e}"))?;
+    if payload.len() > MAX_RECENT_REPOS_BYTES {
+        return Err(format!(
+            "serialized recent-repos payload exceeds {MAX_RECENT_REPOS_BYTES} bytes"
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, renameat, AtFlags, OFlag};
+        use nix::sys::stat::{fchmod, fstat, fstatat, Mode, SFlag};
+        use nix::unistd::fsync;
+        use std::os::unix::fs::MetadataExt;
+
+        // Open directly via `parent` with O_NOFOLLOW (never via canonicalized path), then verify
+        // `(dev, ino)` identity against `ensure_settings_config_dir`'s returned path. All
+        // subsequent operations use ONLY `dir_fd` with zero path re-resolution.
+        let dir_fd = open_verified_dir_fd(parent)?;
+        let fd_stat = fstat(&dir_fd).map_err(|e| {
+            format!(
+                "failed to fstat verified config directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+        let canon_meta = fs::symlink_metadata(&canon_dir).map_err(|e| {
+            format!(
+                "failed to stat ensured config directory '{}': {e}",
+                canon_dir.display()
+            )
+        })?;
+        if canon_meta.file_type().is_symlink()
+            || fd_stat.st_dev as u64 != canon_meta.dev()
+            || fd_stat.st_ino as u64 != canon_meta.ino()
+        {
+            return Err(format!(
+                "config directory identity changed during verification for '{}'",
+                parent.display()
+            ));
+        }
+
+        if is_dedicated_config_dir(parent) {
+            fchmod(&dir_fd, Mode::from_bits_truncate(0o700)).map_err(|e| {
+                format!(
+                    "failed to chmod verified config directory '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+
+        // Refuse to overwrite an existing symlink or non-regular file via relative fstatat.
+        match fstatat(&dir_fd, file_name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                let kind = SFlag::from_bits_truncate(st.st_mode);
+                if kind.contains(SFlag::S_IFLNK) || !kind.contains(SFlag::S_IFREG) {
+                    return Err(format!(
+                        "refusing to overwrite symlinked or non-regular recent-repos file '{}'",
+                        path.display()
+                    ));
+                }
+            }
+            Err(Errno::ENOENT) => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect existing recent-repos file '{}': {e}",
+                    path.display()
+                ));
+            }
+        }
+
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".recent-repos.json.tmp.{}.{seq}", std::process::id());
+
+        // F-07: Only guard/unlink the temp file AFTER O_CREAT | O_EXCL succeeds so we never
+        // unlink a pre-existing unowned file.
+        let tmp_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|e| format!("failed to create temp recent-repos file '{tmp_name}': {e}"))?;
+        let mut tmp_guard = OwnedTempFileGuard::new(&dir_fd, tmp_name.clone());
+
+        fchmod(&tmp_fd, Mode::from_bits_truncate(0o600)).map_err(|e| {
+            format!("failed to set 0600 permissions on temp recent-repos file '{tmp_name}': {e}")
+        })?;
+
+        let mut tmp_file = File::from(tmp_fd);
+        tmp_file
+            .write_all(&payload)
+            .map_err(|e| format!("failed to write temp recent-repos file: {e}"))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("failed to sync temp recent-repos file: {e}"))?;
+        drop(tmp_file);
+
+        // Atomic dirfd-relative rename — no post-rename path-based chmod!
+        renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name).map_err(|e| {
+            format!(
+                "failed to atomically replace recent-repos file '{}': {e}",
+                path.display()
+            )
+        })?;
+        tmp_guard.disarm();
+
+        fsync(&dir_fd).map_err(|e| {
+            format!(
+                "failed to fsync config directory '{}': {e}",
+                canon_dir.display()
+            )
+        })?;
+    }
+
+    #[cfg(not(unix))]
+    {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = canon_dir.join(format!(
+            ".recent-repos.json.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        let mut tmp_file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed to create temp recent-repos file: {e}"))?;
+        let write_res = tmp_file
+            .write_all(&payload)
+            .and_then(|()| tmp_file.sync_all());
+        drop(tmp_file);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write temp recent-repos file: {e}"));
+        }
+        if let Err(e) = fs::rename(&tmp_path, canon_dir.join(file_name)) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to replace recent-repos file: {e}"));
+        }
+    }
+
+    Ok(())
+}
+
+fn load_recent_repos(lock: &std::sync::Mutex<()>) -> Result<Vec<String>, String> {
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    load_recent_repos_from_path(&recent_repos_path())
+}
+
+fn record_recent_repo(lock: &std::sync::Mutex<()>, repo_path: &str) -> Result<Vec<String>, String> {
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = recent_repos_path();
+    let target = normalize_repo_key(repo_path);
+    // F-07: Propagate read/parse errors instead of clobbering existing data with an empty list.
+    let mut repos = load_recent_repos_from_path(&path)?;
+    repos.retain(|existing| normalize_repo_key(existing) != target);
+    repos.insert(0, target.clone());
+    repos.truncate(MAX_RECENT_REPOS);
+    save_recent_repos_to_path(&path, &repos, Some(Path::new(&target)))?;
+    Ok(repos)
+}
+
+fn remove_recent_repo_entry_at(
+    recent_path: &Path,
+    repo_path: &str,
+    active_repo: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    // F-12: Enforce repo-overlap guard on delete as well as save (against both active repo
+    // and the removed repo path).
+    if let Some(active) = active_repo {
+        if settings_path_overlaps_repo(recent_path, active) {
+            return Err(format!(
+                "recent-repos path '{}' overlaps active repository '{}'; refusing write",
+                recent_path.display(),
+                active.display()
+            ));
+        }
+    }
+    if !repo_path.is_empty() && settings_path_overlaps_repo(recent_path, Path::new(repo_path)) {
+        return Err(format!(
+            "recent-repos path '{}' overlaps repository '{}'; refusing write",
+            recent_path.display(),
+            repo_path
+        ));
+    }
+
+    let target = normalize_repo_key(repo_path);
+    let mut repos = load_recent_repos_from_path(recent_path)?;
+    repos.retain(|existing| existing != repo_path && normalize_repo_key(existing) != target);
+    save_recent_repos_to_path(recent_path, &repos, active_repo)?;
+    Ok(repos)
+}
+
+fn remove_recent_repo_entry(
+    lock: &std::sync::Mutex<()>,
+    repo_path: &str,
+    active_repo: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let path = recent_repos_path();
+    remove_recent_repo_entry_at(&path, repo_path, active_repo)
+}
+
+async fn validate_repo_for_open(repo: PathBuf, auto_init: bool) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        // F-05: Classify Git readiness using typed RepoReadiness so real probe errors
+        // (missing dir, missing git, permission error, corrupt .git) are never mislabelled
+        // as NEEDS_GIT_INIT.
+        match check_git_repo_readiness(&repo)? {
+            RepoReadiness::Ready => Ok(()),
+            RepoReadiness::MissingRepository | RepoReadiness::UnbornHead => {
+                if !auto_init {
+                    let msg = format!(
+                        "Directory '{}' is not an initialized Git repository with at least one commit.",
+                        repo.display()
+                    );
+                    Err(format!("NEEDS_GIT_INIT:{msg}"))
+                } else {
+                    ensure_git_repo_ready(&repo, true)
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("repository validation task failed: {e}"))?
+}
+
+async fn spawn_embedded_server(repo: PathBuf) -> Result<EmbeddedServerHandle, String> {
+    let (kernel, settings, settings_path, editor_bin, canonical_repo) =
+        tokio::task::spawn_blocking(move || {
+            let layout = WorkspaceLayout::resolve(&repo, None, None, None)
+                .map_err(|e| format!("failed to resolve ~/.tomo workspace layout: {e}"))?;
+
+            let mut settings_path = default_settings_path();
+            if settings_path_overlaps_repo(&settings_path, &layout.canonical_repo) {
+                settings_path = layout.state_dir.join("config").join("settings.json");
+            }
+            ensure_settings_config_dir(&settings_path)
+                .map_err(|e| format!("failed to prepare config directory: {e}"))?;
+
+            let settings = load_settings(&settings_path);
+            let max_concurrency = settings.max_concurrency.clamp(1, 8);
+            let editor_bin = if !settings.editor.trim().is_empty() {
+                settings.editor.clone()
+            } else {
+                "code".to_string()
+            };
+
+            let kernel = Kernel::new_with_layout(
+                RepoId(1),
+                &layout,
+                CloneStrategy::CowLocalNoHardlinks,
+                max_concurrency,
+            )
+            .map_err(|e| format!("failed to initialize TOMO kernel: {e}"))?;
+
+            Ok::<_, String>((
+                kernel,
+                settings,
+                settings_path,
+                editor_bin,
+                layout.canonical_repo,
+            ))
+        })
+        .await
+        .map_err(|e| format!("kernel initialization task failed: {e}"))??;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .map_err(|e| format!("failed to bind loopback server on 127.0.0.1:0: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to inspect bound loopback port: {e}"))?
+        .port();
+    let token = generate_session_token();
+
+    let app_state = AppState::new_with_settings(
+        kernel,
+        token.clone(),
+        port,
+        editor_bin,
+        "local-human".to_string(),
+        settings,
+        settings_path,
+    )
+    .with_tauri_origin();
+
+    let pump_task = spawn_projector_pump(app_state.clone());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let router = build_router(app_state.clone());
+    let server_task = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        {
+            tracing::error!("embedded ade-kernel server exited with error: {e}");
+        }
+    });
+
+    Ok(EmbeddedServerHandle {
+        app_state,
+        shutdown_tx: Some(shutdown_tx),
+        server_task,
+        pump_task,
+        base_url: format!("http://127.0.0.1:{port}"),
+        token,
+        repo_path: canonical_repo.to_string_lossy().to_string(),
+    })
+}
+
+fn best_effort_record_recent_repo(lock: &std::sync::Mutex<()>, repo_path: &str) -> Vec<String> {
+    match record_recent_repo(lock, repo_path) {
+        Ok(repos) => repos,
+        Err(err) => {
+            tracing::warn!("failed to persist recent-repos.json for '{repo_path}': {err}");
+            match load_recent_repos(lock) {
+                Ok(mut existing) => {
+                    let target = normalize_repo_key(repo_path);
+                    existing.retain(|p| normalize_repo_key(p) != target);
+                    existing.insert(0, target);
+                    existing.truncate(MAX_RECENT_REPOS);
+                    existing
+                }
+                Err(_) => vec![normalize_repo_key(repo_path)],
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_active_backend(
+    state: State<'_, DesktopState>,
+) -> Result<ActiveBackendResponse, String> {
+    let guard = state.server.lock().await;
+    let active = guard.as_ref().map(EmbeddedServerHandle::to_active_backend);
+    let recent_repos = match load_recent_repos(&state.recent_lock) {
+        Ok(repos) => repos,
+        Err(err) => {
+            tracing::warn!("failed to read recent-repos.json: {err}");
+            Vec::new()
+        }
+    };
+    Ok(ActiveBackendResponse {
+        active,
+        recent_repos,
+    })
+}
+
+#[tauri::command]
+async fn open_repository(
+    path: String,
+    auto_init: bool,
+    state: State<'_, DesktopState>,
+) -> Result<OpenRepoResponse, String> {
+    // F-11: Preserve valid leading/trailing spaces in directory names; only reject empty input.
+    if path.is_empty() {
+        return Err("Repository path cannot be empty".to_string());
+    }
+    if state.is_exiting.load(Ordering::SeqCst) {
+        return Err("TOMO is shutting down".to_string());
+    }
+    let repo = PathBuf::from(&path);
+
+    let mut guard = state.server.lock().await;
+    if state.is_exiting.load(Ordering::SeqCst) {
+        return Err("TOMO is shutting down".to_string());
+    }
+
+    // Validate readiness BEFORE touching any currently running server.
+    validate_repo_for_open(repo.clone(), auto_init).await?;
+
+    // F-03: If the active server already serves the exact same canonical repository,
+    // return it directly without restarting.
+    let canonical_target = tokio::task::spawn_blocking({
+        let repo = repo.clone();
+        move || fs::canonicalize(&repo)
+    })
+    .await
+    .map_err(|e| format!("failed to canonicalize repository path: {e}"))?
+    .map_err(|e| format!("failed to canonicalize repository '{}': {e}", repo.display()))?;
+    let canonical_str = canonical_target.to_string_lossy().to_string();
+
+    if let Some(active) = guard.as_ref() {
+        if active.repo_path == canonical_str {
+            let base_url = active.base_url.clone();
+            let token = active.token.clone();
+            let repo_path = active.repo_path.clone();
+            drop(guard);
+            let recent_repos = best_effort_record_recent_repo(&state.recent_lock, &repo_path);
+            return Ok(OpenRepoResponse {
+                base_url,
+                token,
+                repo_path,
+                recent_repos,
+            });
+        }
+    }
+
+    // F-03: Prepare and bind the NEW embedded server BEFORE shutting down the old one,
+    // so any kernel init or bind failure leaves the previously active repository untouched.
+    let new_handle = spawn_embedded_server(canonical_target).await?;
+
+    if state.is_exiting.load(Ordering::SeqCst) {
+        drop(guard);
+        new_handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
+        return Err("TOMO is shutting down".to_string());
+    }
+
+    let base_url = new_handle.base_url.clone();
+    let token = new_handle.token.clone();
+    let repo_path = new_handle.repo_path.clone();
+    let previous = guard.replace(new_handle);
+
+    // Drain & shut down the replaced repository's kernel tasks cleanly while serialized.
+    if let Some(prev) = previous {
+        prev.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
+    }
+    drop(guard);
+
+    // F-03: Do not return Err after committing the new backend; warn and preserve frontend sync.
+    let recent_repos = best_effort_record_recent_repo(&state.recent_lock, &repo_path);
+    Ok(OpenRepoResponse {
+        base_url,
+        token,
+        repo_path,
+        recent_repos,
+    })
+}
+
+#[tauri::command]
+async fn pick_repository_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Open Repository")
+        .pick_folder(move |folder| {
+            let selected = folder
+                .and_then(|fp| fp.into_path().ok())
+                .map(|p| p.to_string_lossy().to_string());
+            let _ = tx.send(selected);
+        });
+
+    rx.await
+        .map_err(|_| "folder picker closed unexpectedly".to_string())
+}
+
+#[tauri::command]
+async fn remove_recent_repo(
+    path: String,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<String>, String> {
+    let active_repo = {
+        let guard = state.server.lock().await;
+        guard.as_ref().map(|h| PathBuf::from(&h.repo_path))
+    };
+    remove_recent_repo_entry(&state.recent_lock, &path, active_repo.as_deref())
+}
+
+fn build_native_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
+    let settings_item =
+        MenuItem::with_id(app, "menu:settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    let app_submenu = Submenu::with_items(
+        app,
+        "TOMO",
+        true,
+        &[
+            &PredefinedMenuItem::about(app, Some("About TOMO"), None)?,
+            &settings_item,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
+        ],
+    )?;
+
+    let new_thread_item =
+        MenuItem::with_id(app, "menu:new-thread", "New Thread", true, Some("CmdOrCtrl+N"))?;
+    let open_repo_item = MenuItem::with_id(
+        app,
+        "menu:open-repo",
+        "Open Repository…",
+        true,
+        Some("CmdOrCtrl+O"),
+    )?;
+    let file_submenu = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[
+            &new_thread_item,
+            &open_repo_item,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::close_window(app, None)?,
+        ],
+    )?;
+
+    let edit_submenu = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+
+    let toggle_sidebar_item = MenuItem::with_id(
+        app,
+        "menu:toggle-sidebar",
+        "Toggle Sidebar",
+        true,
+        Some("CmdOrCtrl+B"),
+    )?;
+    let toggle_inspector_item = MenuItem::with_id(
+        app,
+        "menu:toggle-inspector",
+        "Toggle Diff Drawer",
+        true,
+        Some("CmdOrCtrl+Shift+D"),
+    )?;
+    let command_palette_item = MenuItem::with_id(
+        app,
+        "menu:command-palette",
+        "Command Palette",
+        true,
+        Some("CmdOrCtrl+K"),
+    )?;
+    let view_submenu = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[
+            &toggle_sidebar_item,
+            &toggle_inspector_item,
+            &command_palette_item,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::fullscreen(app, None)?,
+        ],
+    )?;
+
+    Menu::with_items(
+        app,
+        &[&app_submenu, &file_submenu, &edit_submenu, &view_submenu],
+    )
+}
+
+fn main() {
+    let server_state = Arc::new(Mutex::new(None));
+    let recent_lock = Arc::new(std::sync::Mutex::new(()));
+    let is_exiting = Arc::new(AtomicBool::new(false));
+    let exit_started = Arc::new(AtomicBool::new(false));
+    let shutdown_done = Arc::new(AtomicBool::new(false));
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(DesktopState {
+            server: server_state.clone(),
+            recent_lock: recent_lock.clone(),
+            is_exiting: is_exiting.clone(),
+        })
+        .menu(build_native_menu)
+        .on_menu_event(|app, event| {
+            let id = event.id().as_ref();
+            match id {
+                "menu:settings"
+                | "menu:new-thread"
+                | "menu:open-repo"
+                | "menu:toggle-sidebar"
+                | "menu:toggle-inspector"
+                | "menu:command-palette" => {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.set_focus();
+                    }
+                    let _ = app.emit(id, ());
+                }
+                _ => {}
+            }
+        })
+        .setup({
+            let server_state = server_state.clone();
+            let recent_lock = recent_lock.clone();
+            let is_exiting = is_exiting.clone();
+            move |_app| {
+                let recent = match load_recent_repos(&recent_lock) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::warn!("skipping auto-start; failed to load recent repos: {err}");
+                        Vec::new()
+                    }
+                };
+                if let Some(most_recent) = recent.into_iter().next() {
+                    // Acquire the server mutex before spawning so an immediate frontend
+                    // `get_active_backend()` waits briefly for auto-start rather than racing.
+                    if let Ok(mut guard) = server_state.clone().try_lock_owned() {
+                        let repo = PathBuf::from(most_recent);
+                        let is_exiting = is_exiting.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if is_exiting.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            let ready = tokio::task::spawn_blocking({
+                                let repo = repo.clone();
+                                move || matches!(check_git_repo_readiness(&repo), Ok(RepoReadiness::Ready))
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if !ready || is_exiting.load(Ordering::SeqCst) {
+                                return;
+                            }
+                            match spawn_embedded_server(repo).await {
+                                Ok(handle) => {
+                                    // F-06: Never publish a new server after exit has begun.
+                                    if is_exiting.load(Ordering::SeqCst) {
+                                        drop(guard);
+                                        handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
+                                    } else {
+                                        *guard = Some(handle);
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "auto-start of most recent repository skipped: {err}"
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+                Ok(())
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_active_backend,
+            open_repository,
+            pick_repository_folder,
+            remove_recent_repo
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building TOMO desktop application");
+
+    app.run(move |app_handle, event| match event {
+        // F-06: Intercept first ExitRequested and run a single-shot bounded async shutdown
+        // without ever blocking the macOS AppKit main event loop.
+        RunEvent::ExitRequested { api, .. } => {
+            if !shutdown_done.load(Ordering::SeqCst) {
+                api.prevent_exit();
+                if exit_started
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    is_exiting.store(true, Ordering::SeqCst);
+                    let app_handle = app_handle.clone();
+                    let server_state = server_state.clone();
+                    let shutdown_done = shutdown_done.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let timed = tokio::time::timeout(TOTAL_EXIT_SHUTDOWN_TIMEOUT, async {
+                            let active = {
+                                let mut guard = server_state.lock().await;
+                                guard.take()
+                            };
+                            if let Some(handle) = active {
+                                handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
+                            }
+                        })
+                        .await;
+                        if timed.is_err() {
+                            tracing::warn!(
+                                "bounded exit shutdown exceeded {:?}; forcing exit",
+                                TOTAL_EXIT_SHUTDOWN_TIMEOUT
+                            );
+                            if let Ok(mut guard) = server_state.try_lock() {
+                                if let Some(handle) = guard.take() {
+                                    handle.force_abort_nonblocking();
+                                }
+                            }
+                        }
+                        shutdown_done.store(true, Ordering::SeqCst);
+                        app_handle.exit(0);
+                    });
+                }
+            }
+        }
+        RunEvent::Exit => {
+            is_exiting.store(true, Ordering::SeqCst);
+            if let Ok(mut guard) = server_state.try_lock() {
+                if let Some(handle) = guard.take() {
+                    handle.force_abort_nonblocking();
+                }
+            }
+        }
+        _ => {}
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn recent_repos_roundtrip_and_preserves_spaces() {
+        let tmp = TempDir::new().expect("tempdir");
+        let config_dir = tmp.path().join(".tomo").join("config");
+        let recent_path = config_dir.join("recent-repos.json");
+
+        // Nonexistent config dir returns Ok(empty) without creating files.
+        assert_eq!(
+            load_recent_repos_from_path(&recent_path).expect("missing should be ok"),
+            Vec::<String>::new()
+        );
+
+        let spaced_repo = tmp.path().join(" spaced repo ");
+        fs::create_dir_all(&spaced_repo).expect("create spaced repo");
+        let canon_spaced = fs::canonicalize(&spaced_repo)
+            .expect("canon")
+            .to_string_lossy()
+            .to_string();
+
+        save_recent_repos_to_path(&recent_path, std::slice::from_ref(&canon_spaced), Some(&spaced_repo))
+            .expect("save should succeed");
+
+        let loaded = load_recent_repos_from_path(&recent_path).expect("load should succeed");
+        assert_eq!(loaded, vec![canon_spaced]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::symlink_metadata(&recent_path)
+                .expect("meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            let dir_mode = fs::symlink_metadata(&config_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+    }
+
+    #[test]
+    fn recent_repos_propagates_corrupt_json_instead_of_clobbering() {
+        let tmp = TempDir::new().expect("tempdir");
+        let config_dir = tmp.path().join(".tomo").join("config");
+        fs::create_dir_all(&config_dir).expect("mkdir");
+        let recent_path = config_dir.join("recent-repos.json");
+        fs::write(&recent_path, b"{not valid json").expect("write corrupt");
+
+        let err = load_recent_repos_from_path(&recent_path).unwrap_err();
+        assert!(err.contains("failed to parse"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn recent_repos_rejects_oversized_file() {
+        let tmp = TempDir::new().expect("tempdir");
+        let config_dir = tmp.path().join(".tomo").join("config");
+        fs::create_dir_all(&config_dir).expect("mkdir");
+        let recent_path = config_dir.join("recent-repos.json");
+        fs::write(&recent_path, vec![b' '; MAX_RECENT_REPOS_BYTES + 16]).expect("write big");
+
+        let err = load_recent_repos_from_path(&recent_path).unwrap_err();
+        assert!(err.contains("maximum allowed size"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn recent_repos_refuses_repo_overlap() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("my-repo");
+        let overlapping = repo.join(".tomo").join("config").join("recent-repos.json");
+        fs::create_dir_all(&repo).expect("mkdir");
+
+        let err = save_recent_repos_to_path(&overlapping, &[], Some(&repo)).unwrap_err();
+        assert!(err.contains("overlaps"), "unexpected err: {err}");
+
+        // F-12: Removing a recent repo must also enforce overlap against active_repo.
+        let remove_err =
+            remove_recent_repo_entry_at(&overlapping, "/nonexistent/other", Some(&repo))
+                .unwrap_err();
+        assert!(
+            remove_err.contains("overlaps"),
+            "unexpected remove err: {remove_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recent_repos_rejects_symlinked_file_and_dir() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let config_dir = tmp.path().join(".tomo").join("config");
+        fs::create_dir_all(&config_dir).expect("mkdir");
+        let target = tmp.path().join("outside.json");
+        fs::write(&target, b"[]").expect("write target");
+        let link_file = config_dir.join("recent-repos.json");
+        symlink(&target, &link_file).expect("symlink file");
+
+        assert!(load_recent_repos_from_path(&link_file).is_err());
+        assert!(save_recent_repos_to_path(&link_file, &[], None).is_err());
+
+        let tmp2 = TempDir::new().expect("tempdir");
+        let real_dir = tmp2.path().join("real");
+        fs::create_dir_all(&real_dir).expect("mkdir real");
+        let tomo_dir = tmp2.path().join(".tomo");
+        fs::create_dir_all(&tomo_dir).expect("mkdir .tomo");
+        symlink(&real_dir, tomo_dir.join("config")).expect("symlink config");
+        let link_dir_file = tomo_dir.join("config").join("recent-repos.json");
+
+        assert!(load_recent_repos_from_path(&link_dir_file).is_err());
+        assert!(save_recent_repos_to_path(&link_dir_file, &[], None).is_err());
+        assert!(open_verified_dir_fd(&tomo_dir.join("config")).is_err());
+
+        // F-02: Symlinked `.tomo` base directory must also be rejected directly by dirfd open.
+        let tmp3 = TempDir::new().expect("tempdir");
+        let real_home = tmp3.path().join("real-home");
+        fs::create_dir_all(real_home.join("config")).expect("mkdir real-home/config");
+        symlink(&real_home, tmp3.path().join(".tomo")).expect("symlink .tomo");
+        let link_base_config = tmp3.path().join(".tomo").join("config");
+        assert!(open_verified_dir_fd(&link_base_config).is_err());
+        assert!(load_recent_repos_from_path(&link_base_config.join("recent-repos.json")).is_err());
+        assert!(save_recent_repos_to_path(&link_base_config.join("recent-repos.json"), &[], None).is_err());
+    }
+}

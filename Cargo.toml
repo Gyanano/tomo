@@ -8,7 +8,7 @@ members = [
     "crates/ade-kernel",
     "crates/ade-projector",
 ]
-exclude = ["specs/rust-verify"]
+exclude = ["specs/rust-verify", "desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
