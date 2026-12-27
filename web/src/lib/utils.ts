@@ -151,8 +151,12 @@ export function stateTone(
 
 export function driverLabel(driver: string): string {
   const d = driver.toLowerCase();
-  if (d === "claude") return "Claude";
+  if (d === "claude") return "Claude Code";
   if (d === "codex") return "Codex";
+  if (d === "gemini") return "Gemini CLI";
+  if (d === "opencode") return "OpenCode";
+  if (d === "pi") return "Pi";
+  if (d === "cursor") return "Cursor Agent";
   if (d === "mock") return "Mock";
   return driver || "Unknown";
 }

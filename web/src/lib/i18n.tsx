@@ -196,6 +196,10 @@ export function translateDriver(t: TranslateFn, rawDriver: string): string {
   const d = rawDriver.toLowerCase();
   if (d === "claude") return t("composer.driverClaude");
   if (d === "codex") return t("composer.driverCodex");
+  if (d === "gemini") return t("composer.driverGemini");
+  if (d === "opencode") return t("composer.driverOpenCode");
+  if (d === "pi") return t("composer.driverPi");
+  if (d === "cursor") return t("composer.driverCursor");
   if (d === "compare") return t("driver.compare");
   if (d === "mock") return t("composer.driverMock");
   return rawDriver || t("common.unknown");

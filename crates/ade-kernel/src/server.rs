@@ -9,7 +9,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
     detect_installed_clis, detect_installed_editors, parse_editor_spec, ClaudeCodeDriver,
-    CodexDriver, DetectedEditor, DriverRole, SandboxProvider, TurnStartSpec,
+    CodexDriver, CursorDriver, DetectedEditor, DriverRole, GeminiDriver, OpenCodeDriver, PiDriver,
+    SandboxProvider, TurnStartSpec,
 };
 use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
 use ade_policy::{CapSet, PolicyAmendmentProof};
@@ -666,6 +667,10 @@ fn session_matches_driver(sref: &SessionRef, driver_kind: &str) -> bool {
     match driver_kind {
         "claude" => sref.harness == "claude-code" || sref.harness == "claude",
         "codex" => sref.harness == "codex",
+        "gemini" => sref.harness == "gemini",
+        "opencode" => sref.harness == "opencode",
+        "pi" => sref.harness == "pi",
+        "cursor" => sref.harness == "cursor" || sref.harness == "cursor-agent",
         _ => false,
     }
 }
@@ -979,7 +984,10 @@ fn sandbox_tier_label(tier: SandboxTier) -> &'static str {
 }
 
 fn validate_driver_name(driver: &str) -> Result<(), (StatusCode, String)> {
-    if matches!(driver, "claude" | "codex" | "mock") {
+    if matches!(
+        driver,
+        "claude" | "codex" | "gemini" | "opencode" | "pi" | "cursor" | "mock"
+    ) {
         Ok(())
     } else {
         Err((
@@ -1024,11 +1032,19 @@ fn driver_overrides_from_settings(
     let binary_override = match driver_kind {
         "claude" => non_empty_trimmed(&settings.claude_bin),
         "codex" => non_empty_trimmed(&settings.codex_bin),
+        "gemini" => non_empty_trimmed(&settings.gemini_bin),
+        "opencode" => non_empty_trimmed(&settings.opencode_bin),
+        "pi" => non_empty_trimmed(&settings.pi_bin),
+        "cursor" => non_empty_trimmed(&settings.cursor_bin),
         _ => None,
     };
     let keep_user_mcp = match driver_kind {
         "claude" => Some(settings.claude_keep_user_mcp),
         "codex" => Some(settings.codex_keep_user_mcp),
+        "gemini" => Some(settings.gemini_keep_user_mcp),
+        "opencode" => Some(settings.opencode_keep_user_mcp),
+        "pi" => Some(settings.pi_keep_user_mcp),
+        "cursor" => Some(settings.cursor_keep_user_mcp),
         _ => None,
     };
     let auto_system_proxy = Some(settings.auto_system_proxy);
@@ -1046,9 +1062,9 @@ fn resolve_auto_review_driver(coder_driver: &str, settings: &UserSettings) -> St
         return "mock".to_string();
     }
     match settings.default_review_driver.as_str() {
-        "claude" => "claude".to_string(),
-        "codex" => "codex".to_string(),
-        "mock" => "mock".to_string(),
+        "claude" | "codex" | "gemini" | "opencode" | "pi" | "cursor" | "mock" => {
+            settings.default_review_driver.clone()
+        }
         _ => match coder_driver {
             "claude" => "codex".to_string(),
             "codex" => "claude".to_string(),
@@ -2388,6 +2404,14 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                         .start_live_turn_with_sandbox(&spec, sb),
                     "codex" => CodexDriver::new(launch.sandbox_iso.clone())
                         .start_live_turn_with_sandbox(&spec, sb),
+                    "gemini" => GeminiDriver::new(launch.sandbox_iso.clone())
+                        .start_live_turn_with_sandbox(&spec, sb),
+                    "opencode" => OpenCodeDriver::new(launch.sandbox_iso.clone())
+                        .start_live_turn_with_sandbox(&spec, sb),
+                    "pi" => PiDriver::new(launch.sandbox_iso.clone())
+                        .start_live_turn_with_sandbox(&spec, sb),
+                    "cursor" => CursorDriver::new(launch.sandbox_iso.clone())
+                        .start_live_turn_with_sandbox(&spec, sb),
                     _ => {
                         append_attempt_log(
                             &state,
@@ -3609,9 +3633,9 @@ async fn start_readonly_review_for_attempt_inner(
                     .map(|m| m.driver.as_str())
                     .unwrap_or("codex");
                 match settings_snap.default_review_driver.as_str() {
-                    "claude" => "claude".to_string(),
-                    "codex" => "codex".to_string(),
-                    "mock" => "mock".to_string(),
+                    "claude" | "codex" | "gemini" | "opencode" | "pi" | "cursor" | "mock" => {
+                        settings_snap.default_review_driver.clone()
+                    }
                     _ => match coder_driver {
                         "claude" => "codex".to_string(),
                         _ => "claude".to_string(),
@@ -3915,6 +3939,14 @@ async fn start_readonly_review_for_attempt_inner(
             "claude" => ClaudeCodeDriver::new(admitted_iso)
                 .start_live_turn_with_sandbox(&spec, admitted_sandbox),
             "codex" => CodexDriver::new(admitted_iso)
+                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+            "gemini" => GeminiDriver::new(admitted_iso)
+                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+            "opencode" => OpenCodeDriver::new(admitted_iso)
+                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+            "pi" => PiDriver::new(admitted_iso)
+                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+            "cursor" => CursorDriver::new(admitted_iso)
                 .start_live_turn_with_sandbox(&spec, admitted_sandbox),
             _ => {
                 append_attempt_log(

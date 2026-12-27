@@ -197,6 +197,9 @@ export function App() {
   const [activeView, setActiveView] = useState<WorkspaceView>("chat");
   const [chatState, setChatState] = useState<ChatStateResponse | null>(null);
   const [activeChannelId, setActiveChannelId] = useState<string>("superagent");
+  const [activeBotSessionId, setActiveBotSessionId] = useState<number | null>(
+    null,
+  );
   const [sendingChannels, setSendingChannels] = useState<
     Record<string, boolean>
   >({});
@@ -1223,10 +1226,26 @@ export function App() {
   const handleSelectChannel = useCallback(
     (channelId: string) => {
       setActiveChannelId(channelId);
+      setActiveBotSessionId(null);
       setActiveView("chat");
       if (!getIsDesktop() || rail.autoHide) setSidebarOpen(false);
     },
     [rail.autoHide],
+  );
+
+  const handleSelectChannelSession = useCallback(
+    (channelId: string, workItemId: number | null) => {
+      setActiveChannelId(channelId);
+      setActiveBotSessionId(workItemId);
+      setActiveView("chat");
+      if (workItemId !== null) {
+        setSelectedWorkItemId(workItemId);
+        setSelectedAttemptId(getPrimaryAttemptId(views, workItemId));
+        setComposing(false);
+      }
+      if (!getIsDesktop() || rail.autoHide) setSidebarOpen(false);
+    },
+    [rail.autoHide, views],
   );
 
   const handleOpenWorkItemFromChat = useCallback(
@@ -1530,6 +1549,8 @@ export function App() {
       onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
       onCreateBot={() => openSettings("team")}
       onSelectChannel={handleSelectChannel}
+      activeSessionWorkItemId={activeBotSessionId}
+      onSelectChannelSession={handleSelectChannelSession}
       onCreateGroup={() => {
         setEditingGroup(null);
         setGroupDialogOpen(true);
@@ -1746,6 +1767,37 @@ export function App() {
               onOpenWorkItem={handleOpenWorkItemFromChat}
               onApprove={(item) => void handleApprove(item)}
               onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+              threads={threads}
+              activeSessionWorkItemId={activeBotSessionId}
+              onSelectSession={(wid) =>
+                handleSelectChannelSession(activeChannelId, wid)
+              }
+              activeSessionNode={
+                activeBotSessionId !== null ? (
+                  <ThreadView
+                    views={views}
+                    settings={settings}
+                    workItemId={activeBotSessionId}
+                    selectedAttemptId={effectiveAttemptId}
+                    hasToken={hasToken}
+                    inspectorOpen={inspectorOpen}
+                    busyAction={busyAction}
+                    onSelectAttempt={setSelectedAttemptId}
+                    onToggleInspector={() => setInspectorOpen((p) => !p)}
+                    onFollowUp={handleFollowUp}
+                    onReview={(aid, d, botId) =>
+                      void handleReview(aid, d, botId)
+                    }
+                    onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+                    onAbort={(aid) => void handleAbort(aid)}
+                    onEditorAction={(wsId, act) =>
+                      void handleEditorAction(wsId, act)
+                    }
+                    onApprove={(item) => void handleApprove(item)}
+                    onOpenReject={setRejectTarget}
+                  />
+                ) : null
+              }
               rightSidebarOpen={inspectorOpen}
               onToggleRightSidebar={
                 !isTauri ? () => setInspectorOpen((prev) => !prev) : undefined

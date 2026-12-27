@@ -53,6 +53,7 @@ import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
 import {
   Select,
   SelectContent,
@@ -60,6 +61,57 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+
+const PROVIDER_CARDS = [
+  {
+    id: "claude",
+    name: "Claude Code",
+    vendor: "Anthropic",
+    defaultBin: "claude",
+    binKey: "claude_bin",
+    mcpKey: "claude_keep_user_mcp",
+  },
+  {
+    id: "codex",
+    name: "OpenAI Codex",
+    vendor: "OpenAI",
+    defaultBin: "codex",
+    binKey: "codex_bin",
+    mcpKey: "codex_keep_user_mcp",
+  },
+  {
+    id: "gemini",
+    name: "Gemini CLI",
+    vendor: "Google",
+    defaultBin: "gemini",
+    binKey: "gemini_bin",
+    mcpKey: "gemini_keep_user_mcp",
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    vendor: "SST",
+    defaultBin: "opencode",
+    binKey: "opencode_bin",
+    mcpKey: "opencode_keep_user_mcp",
+  },
+  {
+    id: "pi",
+    name: "Pi",
+    vendor: "Pi Coding Agent",
+    defaultBin: "pi",
+    binKey: "pi_bin",
+    mcpKey: "pi_keep_user_mcp",
+  },
+  {
+    id: "cursor",
+    name: "Cursor Agent",
+    vendor: "Cursor",
+    defaultBin: "cursor-agent",
+    binKey: "cursor_bin",
+    mcpKey: "cursor_keep_user_mcp",
+  },
+] as const;
 
 export type SettingsTab =
   | "general"
@@ -92,8 +144,16 @@ function makeFallbackSettings(
     max_concurrency: 4,
     claude_bin: "",
     codex_bin: "",
+    gemini_bin: "",
+    opencode_bin: "",
+    pi_bin: "",
+    cursor_bin: "",
     claude_keep_user_mcp: false,
     codex_keep_user_mcp: false,
+    gemini_keep_user_mcp: false,
+    opencode_keep_user_mcp: false,
+    pi_keep_user_mcp: false,
+    cursor_keep_user_mcp: false,
     auto_system_proxy: true,
     http_proxy: "",
     https_proxy: "",
@@ -692,12 +752,12 @@ export function SettingsDialog({
             )}
 
             {tab === "models" && (
-              <div className="flex flex-col gap-5">
-                <SettingRow
-                  label={t("settings.defaultDriver")}
-                  description={t("settings.defaultDriverDesc")}
-                >
-                  <div className="w-full min-[520px]:w-[210px]">
+              <div className="flex flex-col gap-4">
+                <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-bg-base/50 p-3.5 min-[540px]:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="text-xs font-medium text-fg">
+                      {t("settings.defaultDriver")}
+                    </div>
                     <Select
                       value={draft.default_driver}
                       disabled={!canEditServerFields}
@@ -715,6 +775,18 @@ export function SettingsDialog({
                         <SelectItem value="codex">
                           {t("composer.driverCodex")}
                         </SelectItem>
+                        <SelectItem value="gemini">
+                          {t("composer.driverGemini")}
+                        </SelectItem>
+                        <SelectItem value="opencode">
+                          {t("composer.driverOpenCode")}
+                        </SelectItem>
+                        <SelectItem value="pi">
+                          {t("composer.driverPi")}
+                        </SelectItem>
+                        <SelectItem value="cursor">
+                          {t("composer.driverCursor")}
+                        </SelectItem>
                         <SelectItem value="compare">
                           {t("composer.driverCompare")}
                         </SelectItem>
@@ -723,14 +795,15 @@ export function SettingsDialog({
                         </SelectItem>
                       </SelectContent>
                     </Select>
+                    <p className="text-[11px] text-fg-muted">
+                      {t("settings.defaultDriverDesc")}
+                    </p>
                   </div>
-                </SettingRow>
 
-                <SettingRow
-                  label={t("settings.defaultReviewDriver")}
-                  description={t("settings.defaultReviewDriverDesc")}
-                >
-                  <div className="w-full min-[520px]:w-[210px]">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="text-xs font-medium text-fg">
+                      {t("settings.defaultReviewDriver")}
+                    </div>
                     <Select
                       value={draft.default_review_driver}
                       disabled={!canEditServerFields}
@@ -756,24 +829,43 @@ export function SettingsDialog({
                         <SelectItem value="codex">
                           {t("composer.driverCodex")}
                         </SelectItem>
+                        <SelectItem value="gemini">
+                          {t("composer.driverGemini")}
+                        </SelectItem>
+                        <SelectItem value="opencode">
+                          {t("composer.driverOpenCode")}
+                        </SelectItem>
+                        <SelectItem value="pi">
+                          {t("composer.driverPi")}
+                        </SelectItem>
+                        <SelectItem value="cursor">
+                          {t("composer.driverCursor")}
+                        </SelectItem>
                         <SelectItem value="mock">
                           {t("composer.driverMock")}
                         </SelectItem>
                       </SelectContent>
                     </Select>
+                    <p className="text-[11px] text-fg-muted">
+                      {t("settings.defaultReviewDriverDesc")}
+                    </p>
                   </div>
-                </SettingRow>
+                </div>
 
-                {/* CLI detection */}
-                <div className="flex flex-col gap-3 rounded-lg border border-border bg-bg-base/60 p-3.5">
+                {/* Unified 2-column 6-Provider Matrix */}
+                <div className="flex flex-col gap-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-fg">
-                        {t("settings.cliStatus")}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-fg-muted">
-                        {t("settings.cliStatusDesc")}
-                      </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs font-semibold text-fg">
+                        {t("settings.providersTitle")}
+                      </span>
+                      <Badge variant="neutral" className="font-mono text-[10px]">
+                        {t("settings.providersDetected", {
+                          ready: PROVIDER_CARDS.filter((p) => cliSet.has(p.id))
+                            .length,
+                          total: PROVIDER_CARDS.length,
+                        })}
+                      </Badge>
                     </div>
                     <Button
                       variant="outline"
@@ -792,94 +884,93 @@ export function SettingsDialog({
                         : t("settings.redetect")}
                     </Button>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {(["claude", "codex"] as const).map((cli) => {
-                      const available = cliSet.has(cli);
+
+                  <div
+                    data-testid="provider-grid"
+                    className="grid grid-cols-1 gap-3 min-[560px]:grid-cols-2"
+                  >
+                    {PROVIDER_CARDS.map((provider) => {
+                      const available = cliSet.has(provider.id);
+                      const binVal = (draft[provider.binKey] ?? "") as string;
+                      const mcpVal = Boolean(draft[provider.mcpKey]);
                       return (
-                        <Badge
-                          key={cli}
-                          variant={available ? "ok" : "neutral"}
-                          className="gap-1.5 px-2 py-1"
-                        >
-                          {available ? (
-                            <Check className="h-3 w-3" weight="bold" />
-                          ) : (
-                            <WarningCircle className="h-3 w-3" />
+                        <Card
+                          key={provider.id}
+                          data-testid={`provider-card-${provider.id}`}
+                          className={cn(
+                            "flex flex-col gap-2.5 p-3 transition-colors",
+                            available
+                              ? "border-border-strong/70 bg-card"
+                              : "border-border bg-bg-base/40",
                           )}
-                          {translateDriver(t, cli)}
-                        </Badge>
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="truncate text-xs font-semibold text-fg">
+                                {provider.name}
+                              </div>
+                              <div className="truncate text-[10px] text-fg-subtle">
+                                {provider.vendor}
+                              </div>
+                            </div>
+                            <Badge
+                              variant={available ? "ok" : "neutral"}
+                              className="shrink-0 gap-1 px-1.5 py-0.5 text-[10px]"
+                            >
+                              {available ? (
+                                <Check className="h-3 w-3" weight="bold" />
+                              ) : (
+                                <WarningCircle className="h-3 w-3" />
+                              )}
+                              {available
+                                ? t("settings.providerInstalled")
+                                : t("settings.providerMissing")}
+                            </Badge>
+                          </div>
+
+                          <div className="flex flex-wrap gap-1">
+                            <Badge variant="neutral" className="text-[9px]">
+                              {t("settings.capStreamJson")}
+                            </Badge>
+                            <Badge variant="neutral" className="text-[9px]">
+                              {t("settings.capResume")}
+                            </Badge>
+                            <Badge variant="neutral" className="text-[9px]">
+                              {t("settings.capReadonlyReview")}
+                            </Badge>
+                          </div>
+
+                          <Input
+                            id={`settings-${provider.id}-bin`}
+                            value={binVal}
+                            disabled={!canEditServerFields}
+                            onChange={(e) =>
+                              updateDraft(provider.binKey, e.target.value)
+                            }
+                            placeholder={t("settings.providerPathPlaceholder", {
+                              bin: provider.defaultBin,
+                            })}
+                            className="h-8 font-mono text-[11px]"
+                          />
+
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <span className="truncate text-[11px] text-fg-muted">
+                              {t("settings.providerKeepMcp")}
+                            </span>
+                            <Switch
+                              checked={mcpVal}
+                              disabled={!canEditServerFields}
+                              onCheckedChange={(checked) =>
+                                updateDraft(provider.mcpKey, checked)
+                              }
+                              aria-label={`${provider.name} ${t("settings.providerKeepMcp")}`}
+                            />
+                          </div>
+                        </Card>
                       );
                     })}
                   </div>
                 </div>
-
-                {/* Binary path overrides */}
-                <div className="grid grid-cols-1 gap-3 border-t border-border pt-5 min-[520px]:grid-cols-2">
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="settings-claude-bin"
-                      className="text-xs font-medium text-fg"
-                    >
-                      {t("settings.claudeBin")}
-                    </label>
-                    <Input
-                      id="settings-claude-bin"
-                      value={draft.claude_bin}
-                      disabled={!canEditServerFields}
-                      onChange={(e) =>
-                        updateDraft("claude_bin", e.target.value)
-                      }
-                      placeholder={t("settings.binPlaceholder")}
-                      className="font-mono"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="settings-codex-bin"
-                      className="text-xs font-medium text-fg"
-                    >
-                      {t("settings.codexBin")}
-                    </label>
-                    <Input
-                      id="settings-codex-bin"
-                      value={draft.codex_bin}
-                      disabled={!canEditServerFields}
-                      onChange={(e) => updateDraft("codex_bin", e.target.value)}
-                      placeholder={t("settings.binPlaceholder")}
-                      className="font-mono"
-                    />
-                  </div>
-                </div>
-
-                {/* Keep User MCP */}
-                <SettingRow
-                  className="border-t border-border pt-5"
-                  label={t("settings.keepClaudeMcp")}
-                  description={t("settings.keepClaudeMcpDesc")}
-                >
-                  <Switch
-                    checked={draft.claude_keep_user_mcp}
-                    disabled={!canEditServerFields}
-                    onCheckedChange={(checked) =>
-                      updateDraft("claude_keep_user_mcp", checked)
-                    }
-                    aria-label={t("settings.keepClaudeMcp")}
-                  />
-                </SettingRow>
-
-                <SettingRow
-                  label={t("settings.keepCodexMcp")}
-                  description={t("settings.keepCodexMcpDesc")}
-                >
-                  <Switch
-                    checked={draft.codex_keep_user_mcp}
-                    disabled={!canEditServerFields}
-                    onCheckedChange={(checked) =>
-                      updateDraft("codex_keep_user_mcp", checked)
-                    }
-                    aria-label={t("settings.keepCodexMcp")}
-                  />
-                </SettingRow>
               </div>
             )}
 
@@ -1327,6 +1418,18 @@ export function SettingsDialog({
                                       <SelectItem value="codex">
                                         {t("composer.driverCodex")}
                                       </SelectItem>
+                                      <SelectItem value="gemini">
+                                        {t("composer.driverGemini")}
+                                      </SelectItem>
+                                      <SelectItem value="opencode">
+                                        {t("composer.driverOpenCode")}
+                                      </SelectItem>
+                                      <SelectItem value="pi">
+                                        {t("composer.driverPi")}
+                                      </SelectItem>
+                                      <SelectItem value="cursor">
+                                        {t("composer.driverCursor")}
+                                      </SelectItem>
                                       <SelectItem value="compare">
                                         {t("composer.driverCompare")}
                                       </SelectItem>
@@ -1658,6 +1761,18 @@ export function SettingsDialog({
                                           </SelectItem>
                                           <SelectItem value="codex">
                                             {t("composer.driverCodex")}
+                                          </SelectItem>
+                                          <SelectItem value="gemini">
+                                            {t("composer.driverGemini")}
+                                          </SelectItem>
+                                          <SelectItem value="opencode">
+                                            {t("composer.driverOpenCode")}
+                                          </SelectItem>
+                                          <SelectItem value="pi">
+                                            {t("composer.driverPi")}
+                                          </SelectItem>
+                                          <SelectItem value="cursor">
+                                            {t("composer.driverCursor")}
                                           </SelectItem>
                                           <SelectItem value="mock">
                                             {t("composer.driverMock")}

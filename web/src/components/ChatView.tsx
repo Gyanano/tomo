@@ -11,6 +11,7 @@ import {
   SidebarSimple,
   SpinnerGap,
   WarningCircle,
+  X,
 } from "@phosphor-icons/react";
 import type {
   BotProfile,
@@ -37,6 +38,7 @@ import {
   getAttemptMeta,
   getAttemptPendingAttention,
   isAttemptReviewing,
+  type ThreadSummary,
 } from "@/lib/selectors";
 import { LIVE_EVENT_TRANSITION } from "@/lib/motion";
 import { cn, formatClock } from "@/lib/utils";
@@ -138,6 +140,10 @@ interface ChatViewProps {
   onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
   onApprove: (item: InboxItem) => void;
   onVerifyMerge: (attemptId: number) => void;
+  threads?: ThreadSummary[];
+  activeSessionWorkItemId?: number | null;
+  onSelectSession?: (workItemId: number | null) => void;
+  activeSessionNode?: React.ReactNode;
   rightSidebarOpen?: boolean;
   onToggleRightSidebar?: () => void;
 }
@@ -162,16 +168,23 @@ export function ChatView({
   onOpenWorkItem,
   onApprove,
   onVerifyMerge,
+  threads = [],
+  activeSessionWorkItemId = null,
+  onSelectSession,
+  activeSessionNode,
   rightSidebarOpen = false,
   onToggleRightSidebar,
 }: ChatViewProps) {
   const { t } = useI18n();
-  // Per-channel draft state (F-20) so switching channels never leaks drafts.
+  // Per-channel draft & mention chip state (F-20) so switching channels never leaks state.
 
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionTrigger, setMentionTrigger] =
     useState<MentionTriggerState | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
+  const [channelMentions, setChannelMentions] = useState<
+    Record<string, string[]>
+  >({});
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const draft = drafts[channelId] ?? "";
@@ -232,14 +245,69 @@ export function ChatView({
   const routerMode: SuperAgentRouterMode =
     chatState?.superagent_router_mode ?? "auto";
 
+  const activeMentionIds = channelMentions[channelId] ?? [];
+  const activeMentionBots = useMemo(
+    () =>
+      activeMentionIds
+        .map((id) => botById.get(id))
+        .filter((b): b is BotProfile => Boolean(b)),
+    [activeMentionIds, botById],
+  );
+
+  const botThreads = useMemo(() => {
+    if (!isBotDm || !activeBot) return [];
+    const matching = threads.filter((th) =>
+      th.attemptIds.some(
+        (aid) => resolveBotForAttempt(views, settings, aid)?.id === activeBot.id,
+      ),
+    );
+    const rank = (th: ThreadSummary) =>
+      th.group === "attention" || th.needsAttention
+        ? 0
+        : th.group === "active" || th.isRunning || th.isReviewing
+          ? 1
+          : 2;
+    return [...matching].sort((a, b) => rank(a) - rank(b));
+  }, [isBotDm, activeBot, threads, views, settings]);
+
+  const addMentionChip = (bot: BotProfile) => {
+    setChannelMentions((prev) => {
+      const existing = prev[channelId] ?? [];
+      if (existing.includes(bot.id)) return prev;
+      return { ...prev, [channelId]: [...existing, bot.id] };
+    });
+  };
+
+  const removeMentionChip = (botId: string) => {
+    setChannelMentions((prev) => {
+      const existing = prev[channelId] ?? [];
+      if (!existing.includes(botId)) return prev;
+      return {
+        ...prev,
+        [channelId]: existing.filter((id) => id !== botId),
+      };
+    });
+  };
+
   const handleSubmit = async () => {
     const cid = channelId;
-    const text = (drafts[cid] ?? "").trim();
-    if (!text || !hasToken || sendingChannels[cid]) return;
+    const rawText = (drafts[cid] ?? "").trim();
+    const chipBots = (channelMentions[cid] ?? [])
+      .map((id) => botById.get(id))
+      .filter((b): b is BotProfile => Boolean(b));
+    if (!rawText || !hasToken || sendingChannels[cid]) return;
+    const prefixTokens = chipBots
+      .map((b) => `@${b.name}`)
+      .filter((tok) => !rawText.includes(tok));
+    const outgoing =
+      prefixTokens.length > 0
+        ? `${prefixTokens.join(" ")} ${rawText}`
+        : rawText;
     setMentionOpen(false);
     setMentionTrigger(null);
-    if (await onSendMessage(cid, text)) {
+    if (await onSendMessage(cid, outgoing)) {
       setDraftForChannel(cid, (current) => (current === draft ? "" : current));
+      setChannelMentions((prev) => ({ ...prev, [cid]: [] }));
     }
   };
 
@@ -270,31 +338,31 @@ export function ChatView({
 
   const insertMentionFromTrigger = (bot: BotProfile) => {
     const trig = mentionTrigger;
-    const token = `@${bot.name} `;
-    if (!trig) {
-      insertMention(bot);
-      return;
+    addMentionChip(bot);
+    if (trig) {
+      setDraftForChannel(channelId, (prev) => {
+        const before = prev.slice(0, trig.start);
+        const after = prev.slice(trig.end);
+        const needsTrim = /\s$/.test(before) && /^\s/.test(after);
+        return needsTrim ? `${before}${after.slice(1)}` : `${before}${after}`;
+      });
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          const pos = Math.min(trig.start, el.value.length);
+          el.setSelectionRange(pos, pos);
+        }
+      });
+    } else {
+      requestAnimationFrame(() => textareaRef.current?.focus());
     }
-    const nextCaret = trig.start + token.length;
-    setDraftForChannel(channelId, (prev) => {
-      return `${prev.slice(0, trig.start)}${token}${prev.slice(trig.end)}`;
-    });
     setMentionTrigger(null);
     setMentionOpen(false);
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(nextCaret, nextCaret);
-      }
-    });
   };
 
   const insertMention = (bot: BotProfile) => {
-    setDraftForChannel(channelId, (prev) => {
-      const spacer = prev.length > 0 && !/\s$/.test(prev) ? " " : "";
-      return `${prev}${spacer}@${bot.name} `;
-    });
+    addMentionChip(bot);
     setMentionOpen(false);
     setMentionTrigger(null);
     requestAnimationFrame(() => textareaRef.current?.focus());
@@ -395,77 +463,178 @@ export function ChatView({
         )}
       </header>
 
-      {/* Stream */}
-      <Conversation itemCount={messages.length} autoStick>
-        <ConversationContent
-          key={channelId}
-          className={
-            messages.length === 0 ? "min-h-full justify-center" : undefined
-          }
+      {/* Per-Bot Session / Worker Tab Switcher */}
+      {isBotDm && botThreads.length > 0 && onSelectSession && (
+        <div
+          data-testid="bot-session-tabs"
+          className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/60 bg-bg-surface/40 px-5 py-1.5 thin-scroll"
         >
-          {messages.length === 0 ? (
-            <ConversationEmptyState
-              icon={
-                isSuperAgent ? (
-                  <TomoLogo
-                    size={40}
-                    className="rounded-xl dark:bg-secondary ring-0"
-                  />
-                ) : isGroup ? (
-                  <GroupAvatarMosaic bots={groupMembers} size={40} />
-                ) : (
-                  <BotAvatar avatar={activeBot?.avatar} size={40} />
-                )
-              }
-              title={
-                isSuperAgent
-                  ? t("chat.emptySuperTitle")
-                  : isGroup
-                    ? (activeGroup?.name ?? t("chat.groupsSection"))
-                    : (activeBot?.name ?? "Bot")
-              }
-              description={
-                isSuperAgent
-                  ? t("chat.emptySuperDesc")
-                  : isGroup
-                    ? t("chat.emptyGroupDesc")
-                    : t("chat.emptyBotDesc", { name: activeBot?.name ?? "Bot" })
-              }
-            />
-          ) : (
-            messages.map((msg) => (
-              <motion.div
-                key={msg.id}
-                initial={{ opacity: 0, y: 5 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={LIVE_EVENT_TRANSITION}
+          <Button
+            variant={activeSessionWorkItemId === null ? "secondary" : "ghost"}
+            size="sm"
+            data-testid="bot-session-tab-main"
+            onClick={() => onSelectSession(null)}
+            className="h-7 shrink-0 gap-1.5 rounded-full px-2.5 text-[11px]"
+          >
+            {t("chat.mainChat")}
+          </Button>
+          {botThreads.map((th) => {
+            const isSelected = activeSessionWorkItemId === th.workItemId;
+            const isAttn = th.group === "attention" || th.needsAttention;
+            const isRun = th.isRunning || th.isReviewing;
+            return (
+              <Button
+                key={th.workItemId}
+                variant={isSelected ? "secondary" : "ghost"}
+                size="sm"
+                data-testid={`bot-session-tab-${th.workItemId}`}
+                onClick={() => onSelectSession(th.workItemId)}
+                className="h-7 max-w-[220px] shrink-0 gap-1.5 rounded-full px-2.5 text-[11px]"
               >
-                <ChatMessageRow
-                  message={msg}
-                  views={views}
-                  settings={settings}
-                  botById={botById}
-                  hasToken={hasToken}
-                  confirming={Boolean(confirmingIds[msg.id])}
-                  busyAction={busyAction}
-                  onConfirmDispatch={() => void onConfirmDispatch(msg.id)}
-                  onOpenWorkItem={onOpenWorkItem}
-                  onApprove={onApprove}
-                  onVerifyMerge={onVerifyMerge}
-                />
-              </motion.div>
-            ))
-          )}
+                {isRun ? (
+                  <SpinnerGap className="h-3 w-3 shrink-0 animate-spin text-fg-muted" />
+                ) : (
+                  <span
+                    className={cn(
+                      "h-1.5 w-1.5 shrink-0 rounded-full",
+                      isAttn
+                        ? "bg-status-warn"
+                        : th.group === "completed"
+                          ? "bg-status-ok"
+                          : "bg-accent",
+                    )}
+                  />
+                )}
+                <span className="font-mono text-[10px] text-fg-subtle">
+                  #{th.workItemId}
+                </span>
+                <span className="truncate">{th.title}</span>
+                {th.attemptIds.length > 1 && (
+                  <Badge
+                    variant="neutral"
+                    className="h-4 px-1 py-0 font-mono text-[9px]"
+                  >
+                    {th.attemptIds.length}w
+                  </Badge>
+                )}
+              </Button>
+            );
+          })}
+        </div>
+      )}
 
-          {sending && (
-            <div className="flex items-center gap-2 px-1 text-xs text-fg-muted">
-              <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
-              <Shimmer active>{t("chat.denoisedIntent")}</Shimmer>
-            </div>
-          )}
-        </ConversationContent>
-        <ConversationScrollButton />
-      </Conversation>
+      {isBotDm && activeSessionWorkItemId !== null && activeSessionNode ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {activeSessionNode}
+        </div>
+      ) : (
+        <>
+          {/* Stream */}
+          <Conversation itemCount={messages.length} autoStick>
+            <ConversationContent
+              key={channelId}
+              className={
+                messages.length === 0 && !(isBotDm && botThreads.length > 0)
+                  ? "min-h-full justify-center"
+                  : undefined
+              }
+            >
+              {messages.length === 0 && isBotDm && botThreads.length > 0 ? (
+                <div
+                  data-testid="bot-pending-sessions"
+                  className="mx-auto flex w-full max-w-2xl flex-col gap-3 py-4"
+                >
+                  <div className="flex items-center gap-2 text-xs font-medium text-fg-muted">
+                    <BotAvatar avatar={activeBot?.avatar} size={22} />
+                    <span>{t("chat.pendingSessionsHint")}</span>
+                  </div>
+                  <div className="flex flex-col gap-2">
+                    {botThreads.map((th) => (
+                      <LinkedWorkItemCard
+                        key={th.workItemId}
+                        workItemId={th.workItemId}
+                        views={views}
+                        settings={settings}
+                        hasToken={hasToken}
+                        busyAction={busyAction}
+                        onOpen={(aid) => {
+                          if (onSelectSession) {
+                            onSelectSession(th.workItemId);
+                          } else {
+                            onOpenWorkItem(th.workItemId, aid);
+                          }
+                        }}
+                        onApprove={onApprove}
+                        onVerifyMerge={onVerifyMerge}
+                      />
+                    ))}
+                  </div>
+                </div>
+              ) : messages.length === 0 ? (
+                <ConversationEmptyState
+                  icon={
+                    isSuperAgent ? (
+                      <TomoLogo
+                        size={40}
+                        className="rounded-xl dark:bg-secondary ring-0"
+                      />
+                    ) : isGroup ? (
+                      <GroupAvatarMosaic bots={groupMembers} size={40} />
+                    ) : (
+                      <BotAvatar avatar={activeBot?.avatar} size={40} />
+                    )
+                  }
+                  title={
+                    isSuperAgent
+                      ? t("chat.emptySuperTitle")
+                      : isGroup
+                        ? (activeGroup?.name ?? t("chat.groupsSection"))
+                        : (activeBot?.name ?? "Bot")
+                  }
+                  description={
+                    isSuperAgent
+                      ? t("chat.emptySuperDesc")
+                      : isGroup
+                        ? t("chat.emptyGroupDesc")
+                        : t("chat.emptyBotDesc", {
+                            name: activeBot?.name ?? "Bot",
+                          })
+                  }
+                />
+              ) : (
+                messages.map((msg) => (
+                  <motion.div
+                    key={msg.id}
+                    initial={{ opacity: 0, y: 5 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={LIVE_EVENT_TRANSITION}
+                  >
+                    <ChatMessageRow
+                      message={msg}
+                      views={views}
+                      settings={settings}
+                      botById={botById}
+                      hasToken={hasToken}
+                      confirming={Boolean(confirmingIds[msg.id])}
+                      busyAction={busyAction}
+                      onConfirmDispatch={() => void onConfirmDispatch(msg.id)}
+                      onOpenWorkItem={onOpenWorkItem}
+                      onApprove={onApprove}
+                      onVerifyMerge={onVerifyMerge}
+                    />
+                  </motion.div>
+                ))
+              )}
+
+              {sending && (
+                <div className="flex items-center gap-2 px-1 text-xs text-fg-muted">
+                  <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+                  <Shimmer active>{t("chat.denoisedIntent")}</Shimmer>
+                </div>
+              )}
+            </ConversationContent>
+            <ConversationScrollButton />
+          </Conversation>
 
       {/* Omni-Composer */}
       <div className="shrink-0 px-3 pb-5 pt-2 sm:px-6">
@@ -509,6 +678,34 @@ export function ChatView({
           )}
 
           <PromptInput onSubmit={() => void handleSubmit()}>
+            {activeMentionBots.length > 0 && (
+              <div
+                data-testid="mention-chips"
+                className="mb-1.5 flex flex-wrap items-center gap-1.5"
+              >
+                {activeMentionBots.map((bot) => (
+                  <Badge
+                    key={bot.id}
+                    variant="neutral"
+                    data-testid={`mention-chip-${bot.id}`}
+                    className="gap-1.5 rounded-full py-0.5 pl-1 pr-1 text-xs font-medium"
+                  >
+                    <BotAvatar avatar={bot.avatar} size={16} label={bot.name} />
+                    <span>@{bot.name}</span>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      type="button"
+                      aria-label={`${t("common.delete")} ${bot.name}`}
+                      onClick={() => removeMentionChip(bot.id)}
+                      className="h-4 w-4 rounded-full p-0 text-fg-subtle hover:bg-bg-hover hover:text-fg"
+                    >
+                      <X className="h-2.5 w-2.5" weight="bold" />
+                    </Button>
+                  </Badge>
+                ))}
+              </div>
+            )}
             <PromptInputTextarea
               ref={textareaRef}
               value={draft}
@@ -539,6 +736,19 @@ export function ChatView({
                 );
               }}
               onKeyDown={(e) => {
+                if (
+                  e.key === "Backspace" &&
+                  !e.nativeEvent.isComposing &&
+                  e.currentTarget.selectionStart === 0 &&
+                  e.currentTarget.selectionEnd === 0 &&
+                  activeMentionBots.length > 0 &&
+                  mentionTrigger === null
+                ) {
+                  e.preventDefault();
+                  const last = activeMentionBots[activeMentionBots.length - 1];
+                  if (last) removeMentionChip(last.id);
+                  return;
+                }
                 if (mentionTrigger !== null && !e.nativeEvent.isComposing) {
                   if (e.key === "Escape") {
                     e.preventDefault();
@@ -696,6 +906,8 @@ export function ChatView({
           </PromptInput>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

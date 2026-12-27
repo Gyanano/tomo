@@ -361,8 +361,24 @@ export interface UpdateChatOrganizationBody {
 export type WsStatus = "connected" | "reconnecting" | "offline";
 export type ThemeMode = "dark" | "light" | "system";
 export type ResolvedTheme = "dark" | "light";
-export type DriverChoice = "claude" | "codex" | "compare" | "mock";
-export type ReviewDriverChoice = "auto" | "claude" | "codex" | "mock";
+export type DriverChoice =
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "opencode"
+  | "pi"
+  | "cursor"
+  | "compare"
+  | "mock";
+export type ReviewDriverChoice =
+  | "auto"
+  | "claude"
+  | "codex"
+  | "gemini"
+  | "opencode"
+  | "pi"
+  | "cursor"
+  | "mock";
 export type SandboxChoice = "native" | "local";
 export type LocaleCode =
   | "en"
@@ -416,8 +432,16 @@ export interface UserSettings {
   max_concurrency: number;
   claude_bin: string;
   codex_bin: string;
+  gemini_bin?: string;
+  opencode_bin?: string;
+  pi_bin?: string;
+  cursor_bin?: string;
   claude_keep_user_mcp: boolean;
   codex_keep_user_mcp: boolean;
+  gemini_keep_user_mcp?: boolean;
+  opencode_keep_user_mcp?: boolean;
+  pi_keep_user_mcp?: boolean;
+  cursor_keep_user_mcp?: boolean;
   auto_system_proxy: boolean;
   http_proxy: string;
   https_proxy: string;

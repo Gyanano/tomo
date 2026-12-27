@@ -244,12 +244,21 @@ fn resolve_driver_binary_with_override(
     canonical_executable_path(default_name, &found)
 }
 
-/// Detects which supported coding agent CLIs (`claude`, `codex`) are installed in `PATH` or `~/.local/bin`.
+/// Detects which supported coding agent CLIs are installed in `PATH` or `~/.local/bin`,
+/// returning canonical driver IDs (`claude`, `codex`, `gemini`, `opencode`, `pi`, `cursor`).
 pub fn detect_installed_clis() -> Vec<String> {
-    ["claude", "codex"]
-        .into_iter()
-        .filter(|name| find_binary_in_search_paths(name).is_some())
-        .map(str::to_string)
+    const PROVIDERS: &[(&str, &str)] = &[
+        ("claude", "claude"),
+        ("codex", "codex"),
+        ("gemini", "gemini"),
+        ("opencode", "opencode"),
+        ("pi", "pi"),
+        ("cursor", "cursor-agent"),
+    ];
+    PROVIDERS
+        .iter()
+        .filter(|(_, bin)| find_binary_in_search_paths(bin).is_some())
+        .map(|(id, _)| (*id).to_string())
         .collect()
 }
 
@@ -1546,6 +1555,313 @@ impl HarnessDriver for CodexDriver {
     }
 }
 
+/// Shared NDJSON parser for mainstream coding agent CLIs (`gemini`, `opencode`, `pi`, `cursor`).
+/// Extracts session IDs, assistant messages, tool calls, and rate-limit/auth errors cleanly.
+pub fn parse_generic_harness_json_line(line: &str) -> (Option<String>, Vec<ActorEvent>) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return (None, Vec::new());
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        let mut events = Vec::new();
+        if let Some(rl) = classify_rate_limit_or_auth(trimmed) {
+            events.push(rl);
+        } else {
+            events.push(ActorEvent::ProgressUpdated {
+                percent: None,
+                summary: format_prefixed("[assistant]", trimmed, 240),
+            });
+        }
+        return (None, events);
+    };
+
+    let session_id = val
+        .get("session_id")
+        .or_else(|| val.get("sessionId"))
+        .or_else(|| val.get("session").and_then(|s| s.get("id")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut events = Vec::new();
+    let ev_type = val
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if ev_type.contains("error") {
+        let msg = val
+            .get("error")
+            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(|m| m.as_str())))
+            .or_else(|| val.get("message").and_then(|m| m.as_str()))
+            .unwrap_or(trimmed);
+        events.push(classify_error_event(msg));
+        return (session_id, events);
+    }
+
+    if ev_type.contains("tool") {
+        let name = val
+            .get("name")
+            .or_else(|| val.get("tool_name"))
+            .or_else(|| val.get("tool").and_then(|t| t.get("name")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("tool");
+        events.push(ActorEvent::ProgressUpdated {
+            percent: None,
+            summary: format_prefixed("[tool]", name, 240),
+        });
+        return (session_id, events);
+    }
+
+    let text_opt = val
+        .get("text")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("delta").and_then(|v| v.as_str()))
+        .or_else(|| {
+            val.get("content")
+                .and_then(|v| v.as_str())
+                .or_else(|| val.get("part").and_then(|p| p.get("text")).and_then(|v| v.as_str()))
+        })
+        .or_else(|| {
+            val.get("message").and_then(|m| {
+                m.as_str()
+                    .or_else(|| m.get("text").and_then(|v| v.as_str()))
+                    .or_else(|| {
+                        m.get("content")
+                            .and_then(|c| c.as_array())
+                            .and_then(|arr| {
+                                arr.iter()
+                                    .find_map(|item| item.get("text").and_then(|t| t.as_str()))
+                            })
+                    })
+            })
+        });
+
+    if let Some(txt) = text_opt {
+        if !txt.trim().is_empty() {
+            events.push(ActorEvent::ProgressUpdated {
+                percent: None,
+                summary: format_prefixed("[assistant]", txt, 240),
+            });
+        }
+    }
+
+    (session_id, events)
+}
+
+pub fn build_gemini_args(spec: &TurnStartSpec) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        spec.prompt.clone(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+    ];
+    if let Some(ref s) = spec.resume {
+        if s.harness == "gemini" && !s.session_id.trim().is_empty() {
+            args.push("--resume".to_string());
+            args.push(s.session_id.clone());
+        }
+    }
+    if spec.role == DriverRole::Coder {
+        args.push("--yolo".to_string());
+    }
+    args
+}
+
+pub fn build_opencode_args(spec: &TurnStartSpec) -> Vec<String> {
+    let mut args = vec![
+        "run".to_string(),
+        "--format".to_string(),
+        "json".to_string(),
+    ];
+    if let Some(ref s) = spec.resume {
+        if s.harness == "opencode" && !s.session_id.trim().is_empty() {
+            args.push("--session".to_string());
+            args.push(s.session_id.clone());
+        }
+    }
+    if spec.role == DriverRole::Coder {
+        args.push("--auto".to_string());
+    }
+    if spec.prompt.starts_with('-') {
+        args.push("--".to_string());
+    }
+    args.push(spec.prompt.clone());
+    args
+}
+
+pub fn build_pi_args(spec: &TurnStartSpec) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--mode".to_string(),
+        "json".to_string(),
+    ];
+    if let Some(ref s) = spec.resume {
+        if s.harness == "pi" && !s.session_id.trim().is_empty() {
+            args.push("--session".to_string());
+            args.push(s.session_id.clone());
+        }
+    }
+    if spec.role == DriverRole::ReviewerReadOnly {
+        args.push("--tools".to_string());
+        args.push("read".to_string());
+    }
+    if spec.prompt.starts_with('-') {
+        args.push("--".to_string());
+    }
+    args.push(spec.prompt.clone());
+    args
+}
+
+pub fn build_cursor_args(spec: &TurnStartSpec) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+    ];
+    if let Some(ref s) = spec.resume {
+        if s.harness == "cursor" && !s.session_id.trim().is_empty() {
+            args.push("--resume".to_string());
+            args.push(s.session_id.clone());
+        }
+    }
+    if spec.prompt.starts_with('-') {
+        args.push("--".to_string());
+    }
+    args.push(spec.prompt.clone());
+    args
+}
+
+macro_rules! define_generic_cli_driver {
+    ($name:ident, $harness:literal, $dot_dir:literal, $env_var:literal, $bin:literal, $proto:literal, $builder:ident) => {
+        pub struct $name {
+            isolation: IsolationCapabilities,
+        }
+
+        impl $name {
+            pub fn new(isolation: IsolationCapabilities) -> Self {
+                Self { isolation }
+            }
+
+            pub fn start_live_turn_with_sandbox(
+                &self,
+                spec: &TurnStartSpec,
+                sandbox: Box<dyn SandboxProvider>,
+            ) -> Result<Box<dyn ActorHandler>, HarnessError> {
+                if sandbox.tier() < spec.sandbox_tier {
+                    return Err(HarnessError::SandboxUnavailable(spec.sandbox_tier));
+                }
+                let bin = resolve_driver_binary_with_override(
+                    spec.binary_override.as_deref(),
+                    $env_var,
+                    $bin,
+                )?;
+                let args = $builder(spec);
+                spawn_live_turn(
+                    $harness,
+                    $dot_dir,
+                    bin,
+                    args,
+                    spec,
+                    sandbox,
+                    parse_generic_harness_json_line,
+                )
+            }
+
+            pub fn start_live_turn(
+                &self,
+                spec: &TurnStartSpec,
+            ) -> Result<Box<dyn ActorHandler>, HarnessError> {
+                let sandbox = select_sandbox_strict(spec.sandbox_tier)?;
+                self.start_live_turn_with_sandbox(spec, sandbox)
+            }
+        }
+
+        impl HarnessDriver for $name {
+            fn handshake(&self) -> HarnessCapabilities {
+                HarnessCapabilities {
+                    protocol_version: $proto.to_string(),
+                    harness_name: $harness.to_string(),
+                    isolation: self.isolation.clone(),
+                    supports_steer_ack: false,
+                    supports_session_resume: true,
+                    supports_turn_correlation: true,
+                    cost_unit: "tokens".to_string(),
+                    rate_limit_scope: "account".to_string(),
+                }
+            }
+
+            fn start_turn(
+                &self,
+                attempt_id: AttemptId,
+                epoch: AttemptEpoch,
+                turn_id: TurnId,
+                work_dir: &Path,
+                prompt: &str,
+                resume: Option<&SessionRef>,
+            ) -> Result<Box<dyn ActorHandler>, HarnessError> {
+                let spec = TurnStartSpec {
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    work_dir: work_dir.to_path_buf(),
+                    prompt: prompt.to_string(),
+                    role: DriverRole::Coder,
+                    resume: resume.cloned(),
+                    sandbox_tier: self.isolation.tier,
+                    kernel_port: None,
+                    denied_read_paths: Vec::new(),
+                    extra_writable_paths: Vec::new(),
+                    binary_override: None,
+                    keep_user_mcp: None,
+                    auto_system_proxy: None,
+                    proxy_env_overrides: BTreeMap::new(),
+                };
+                self.start_live_turn(&spec)
+            }
+        }
+    };
+}
+
+define_generic_cli_driver!(
+    GeminiDriver,
+    "gemini",
+    ".gemini",
+    "ADE_GEMINI_BIN",
+    "gemini",
+    "gemini-stream-json-v1",
+    build_gemini_args
+);
+define_generic_cli_driver!(
+    OpenCodeDriver,
+    "opencode",
+    ".opencode",
+    "ADE_OPENCODE_BIN",
+    "opencode",
+    "opencode-json-v1",
+    build_opencode_args
+);
+define_generic_cli_driver!(
+    PiDriver,
+    "pi",
+    ".pi",
+    "ADE_PI_BIN",
+    "pi",
+    "pi-json-v1",
+    build_pi_args
+);
+define_generic_cli_driver!(
+    CursorDriver,
+    "cursor",
+    ".cursor",
+    "ADE_CURSOR_BIN",
+    "cursor-agent",
+    "cursor-stream-json-v1",
+    build_cursor_args
+);
+
 /// Deterministic scripted driver for integration and adversarial tests.
 pub struct MockScriptedDriver {
     isolation: IsolationCapabilities,
@@ -1948,5 +2264,70 @@ mod tests {
             .expect("codex verbatim text must be extracted");
         assert_eq!(extracted_codex, long_json);
         assert!(extracted_codex.ends_with('}'));
+    }
+
+    #[test]
+    fn generic_harness_arg_builders_and_json_parser_cover_four_providers() {
+        let mk_spec = |role: DriverRole, harness: &str, sid: &str| TurnStartSpec {
+            attempt_id: AttemptId(1),
+            epoch: AttemptEpoch(1),
+            turn_id: TurnId(1),
+            work_dir: PathBuf::from("/tmp/ws"),
+            prompt: "refactor sidebar".to_string(),
+            role,
+            resume: Some(SessionRef {
+                harness: harness.to_string(),
+                cli_version: "stream-v1".to_string(),
+                session_id: sid.to_string(),
+                last_turn: TurnId(1),
+            }),
+            sandbox_tier: SandboxTier::NativeLightweight,
+            kernel_port: None,
+            denied_read_paths: Vec::new(),
+            extra_writable_paths: Vec::new(),
+            binary_override: None,
+            keep_user_mcp: None,
+            auto_system_proxy: None,
+            proxy_env_overrides: BTreeMap::new(),
+        };
+
+        let g_args = build_gemini_args(&mk_spec(DriverRole::Coder, "gemini", "g-123"));
+        assert!(g_args.contains(&"--output-format".to_string()));
+        assert!(g_args.contains(&"--resume".to_string()));
+        assert!(g_args.contains(&"g-123".to_string()));
+        assert!(g_args.contains(&"--yolo".to_string()));
+
+        let o_args = build_opencode_args(&mk_spec(DriverRole::Coder, "opencode", "oc-456"));
+        assert_eq!(o_args[0], "run");
+        assert!(o_args.contains(&"--session".to_string()));
+        assert!(o_args.contains(&"oc-456".to_string()));
+        assert!(o_args.contains(&"--auto".to_string()));
+
+        let p_args = build_pi_args(&mk_spec(DriverRole::ReviewerReadOnly, "pi", "pi-789"));
+        assert!(p_args.contains(&"--mode".to_string()));
+        assert!(p_args.contains(&"--session".to_string()));
+        assert!(p_args.contains(&"--tools".to_string()));
+        assert!(p_args.contains(&"read".to_string()));
+
+        let c_args = build_cursor_args(&mk_spec(DriverRole::Coder, "cursor", "cur-1"));
+        assert!(c_args.contains(&"--output-format".to_string()));
+        assert!(c_args.contains(&"--resume".to_string()));
+        assert!(c_args.contains(&"cur-1".to_string()));
+
+        let (sid, evs) = parse_generic_harness_json_line(
+            r#"{"session_id":"s-42","type":"message","text":"All checks passed"}"#,
+        );
+        assert_eq!(sid.as_deref(), Some("s-42"));
+        assert!(matches!(
+            evs.first(),
+            Some(ActorEvent::ProgressUpdated { summary, .. }) if summary.contains("All checks passed")
+        ));
+
+        let (_, err_evs) =
+            parse_generic_harness_json_line(r#"{"type":"error","error":{"message":"429 rate limit"}}"#);
+        assert!(matches!(
+            err_evs.first(),
+            Some(ActorEvent::RateLimitedOrOffline { auth_expired: false, .. })
+        ));
     }
 }

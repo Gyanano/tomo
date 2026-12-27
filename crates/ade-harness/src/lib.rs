@@ -4,11 +4,13 @@ pub mod sandbox;
 pub mod supervisor;
 
 pub use driver::{
-    build_claude_args, build_claude_args_with_tier, build_codex_args, detect_installed_clis,
+    build_claude_args, build_claude_args_with_tier, build_codex_args, build_cursor_args,
+    build_gemini_args, build_opencode_args, build_pi_args, detect_installed_clis,
     parse_claude_stream_json_events, parse_claude_stream_json_line,
-    parse_claude_stream_json_line_with_session, parse_codex_json_line, ActorHandler,
-    ClaudeCodeDriver, CodexDriver, DriverRole, HarnessDriver, MockScriptedDriver, SteerOutcome,
-    TurnStartSpec,
+    parse_claude_stream_json_line_with_session, parse_codex_json_line,
+    parse_generic_harness_json_line, ActorHandler, ClaudeCodeDriver, CodexDriver, CursorDriver,
+    DriverRole, GeminiDriver, HarnessDriver, MockScriptedDriver, OpenCodeDriver, PiDriver,
+    SteerOutcome, TurnStartSpec,
 };
 pub use filter::{EnvelopeFilter, EnvelopeRejectReason};
 #[cfg(target_os = "macos")]

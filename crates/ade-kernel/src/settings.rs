@@ -20,8 +20,12 @@ pub const ALLOWED_LANGUAGES: &[&str] = &[
     "auto", "en", "zh-CN", "zh-TW", "ja", "ko", "es", "fr", "de",
 ];
 pub const ALLOWED_THEMES: &[&str] = &["dark", "light", "system"];
-pub const ALLOWED_DRIVERS: &[&str] = &["claude", "codex", "compare", "mock"];
-pub const ALLOWED_REVIEW_DRIVERS: &[&str] = &["auto", "claude", "codex", "mock"];
+pub const ALLOWED_DRIVERS: &[&str] = &[
+    "claude", "codex", "gemini", "opencode", "pi", "cursor", "compare", "mock",
+];
+pub const ALLOWED_REVIEW_DRIVERS: &[&str] = &[
+    "auto", "claude", "codex", "gemini", "opencode", "pi", "cursor", "mock",
+];
 pub const ALLOWED_SANDBOX_TIERS: &[&str] = &["native", "local"];
 pub const ALLOWED_WORKFLOW_MODES: &[&str] = &["single", "compare", "fullstack_dag"];
 pub const ALLOWED_BOT_AVATARS: &[&str] = &[
@@ -64,7 +68,9 @@ pub fn is_valid_bot_avatar(avatar: &str) -> bool {
     }
     false
 }
-pub const ALLOWED_BOT_DRIVERS: &[&str] = &["claude", "codex", "mock"];
+pub const ALLOWED_BOT_DRIVERS: &[&str] = &[
+    "claude", "codex", "gemini", "opencode", "pi", "cursor", "mock",
+];
 pub const MAX_WORKFLOWS: usize = 20;
 pub const MAX_BOTS: usize = 20;
 pub const MAX_CHAT_CATEGORIES: usize = 64;
@@ -276,8 +282,16 @@ pub struct UserSettings {
     pub max_concurrency: usize,
     pub claude_bin: String,
     pub codex_bin: String,
+    pub gemini_bin: String,
+    pub opencode_bin: String,
+    pub pi_bin: String,
+    pub cursor_bin: String,
     pub claude_keep_user_mcp: bool,
     pub codex_keep_user_mcp: bool,
+    pub gemini_keep_user_mcp: bool,
+    pub opencode_keep_user_mcp: bool,
+    pub pi_keep_user_mcp: bool,
+    pub cursor_keep_user_mcp: bool,
     pub auto_system_proxy: bool,
     pub http_proxy: String,
     pub https_proxy: String,
@@ -452,8 +466,16 @@ impl Default for UserSettings {
             max_concurrency: 4,
             claude_bin: String::new(),
             codex_bin: String::new(),
+            gemini_bin: String::new(),
+            opencode_bin: String::new(),
+            pi_bin: String::new(),
+            cursor_bin: String::new(),
             claude_keep_user_mcp: false,
             codex_keep_user_mcp: false,
+            gemini_keep_user_mcp: false,
+            opencode_keep_user_mcp: false,
+            pi_keep_user_mcp: false,
+            cursor_keep_user_mcp: false,
             auto_system_proxy: true,
             http_proxy: String::new(),
             https_proxy: String::new(),
@@ -989,6 +1011,10 @@ pub fn validate_settings(
     }
     validate_driver_bin_field("claude_bin", &settings.claude_bin)?;
     validate_driver_bin_field("codex_bin", &settings.codex_bin)?;
+    validate_driver_bin_field("gemini_bin", &settings.gemini_bin)?;
+    validate_driver_bin_field("opencode_bin", &settings.opencode_bin)?;
+    validate_driver_bin_field("pi_bin", &settings.pi_bin)?;
+    validate_driver_bin_field("cursor_bin", &settings.cursor_bin)?;
 
     validate_proxy_url("http_proxy", &settings.http_proxy)?;
     validate_proxy_url("https_proxy", &settings.https_proxy)?;

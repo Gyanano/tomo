@@ -104,6 +104,8 @@ interface SidebarProps {
   onRemoveRecentRepo?: (path: string) => void;
   onCreateBot?: () => void;
   onSelectChannel?: (channelId: string) => void;
+  activeSessionWorkItemId?: number | null;
+  onSelectChannelSession?: (channelId: string, workItemId: number | null) => void;
   onCreateGroup?: () => void;
   onEditGroup?: (group: ChatGroup) => void;
   onDeleteGroup?: (groupId: string) => void;
@@ -150,6 +152,8 @@ export function Sidebar({
   onRemoveRecentRepo,
   onCreateBot,
   onSelectChannel,
+  activeSessionWorkItemId = null,
+  onSelectChannelSession,
   onCreateGroup,
   onEditGroup,
   onDeleteGroup,
@@ -204,6 +208,33 @@ export function Sidebar({
     () => new Map(allBots.map((b) => [b.id, b])),
     [allBots],
   );
+
+  const botThreadMap = useMemo(() => {
+    const map = new Map<string, ThreadSummary[]>();
+    for (const th of threads) {
+      const seen = new Set<string>();
+      for (const aid of th.attemptIds) {
+        const bot = resolveBotForAttempt(views, settings, aid);
+        if (!bot || seen.has(bot.id)) continue;
+        seen.add(bot.id);
+        const list = map.get(bot.id) ?? [];
+        list.push(th);
+        map.set(bot.id, list);
+      }
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => {
+        const rank = (th: ThreadSummary) =>
+          th.group === "attention" || th.needsAttention
+            ? 0
+            : th.group === "active" || th.isRunning || th.isReviewing
+              ? 1
+              : 2;
+        return rank(a) - rank(b);
+      });
+    }
+    return map;
+  }, [threads, views, settings]);
 
   const botCounts = useMemo(() => {
     const counts = new Map<string, { attention: number; active: number }>();
@@ -862,6 +893,60 @@ export function Sidebar({
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
+        {!pinnedCard && selected && (botThreadMap.get(bot.id)?.length ?? 0) > 0 && (
+          <div className="ml-6 flex flex-col gap-0.5 border-l border-border/60 pl-2 pt-0.5">
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              onClick={() => onSelectChannelSession?.(cid, null)}
+              className={cn(
+                "h-6 justify-start gap-1.5 px-2 text-[11px]",
+                activeSessionWorkItemId === null
+                  ? "bg-sidebar-accent/70 font-medium text-fg"
+                  : "text-fg-muted hover:text-fg",
+              )}
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-fg-subtle" />
+              <span className="truncate">{t("chat.mainChat")}</span>
+            </Button>
+            {(botThreadMap.get(bot.id) ?? []).slice(0, 4).map((th) => {
+              const isAttn = th.group === "attention" || th.needsAttention;
+              const isActiveSess = activeSessionWorkItemId === th.workItemId;
+              return (
+                <Button
+                  key={th.workItemId}
+                  variant="ghost"
+                  size="sm"
+                  type="button"
+                  onClick={() => onSelectChannelSession?.(cid, th.workItemId)}
+                  className={cn(
+                    "h-6 justify-start gap-1.5 px-2 text-[11px]",
+                    isActiveSess
+                      ? "bg-sidebar-accent/70 font-medium text-fg"
+                      : "text-fg-muted hover:text-fg",
+                  )}
+                >
+                  {th.isRunning || th.isReviewing ? (
+                    <SpinnerGap className="h-2.5 w-2.5 shrink-0 animate-spin text-fg-muted" />
+                  ) : (
+                    <span
+                      className={cn(
+                        "h-1.5 w-1.5 shrink-0 rounded-full",
+                        isAttn
+                          ? "bg-status-warn"
+                          : th.group === "completed"
+                            ? "bg-status-ok"
+                            : "bg-accent",
+                      )}
+                    />
+                  )}
+                  <span className="truncate">{th.title}</span>
+                </Button>
+              );
+            })}
+          </div>
+        )}
         {lineAfter && renderDropLine()}
       </div>
     );
