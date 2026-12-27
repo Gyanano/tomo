@@ -548,6 +548,7 @@ export const ko: Messages = {
   "chat.routerRule": "규칙 우선",
   "chat.engineLlm": "스마트 라우터",
   "chat.engineRule": "규칙 라우터",
+  "chat.routerFallback": "대체됨: {reason}",
   "chat.modeDirectReply": "바로 답변",
   "chat.modeFollowup": "이어 진행",
   "chat.modeSingleTask": "단일 작업",

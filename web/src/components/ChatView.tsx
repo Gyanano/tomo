@@ -718,9 +718,16 @@ function DispatchPlanCard({
           </Button>
         </CollapsibleTrigger>
         <CollapsibleContent className="flex flex-col gap-2.5 px-3 pb-3 text-xs leading-relaxed text-muted-foreground data-[state=closed]:hidden">
-          <div>
-            {engineLabel} ·{" "}
-            {plan.denoised_summary || plan.rationale || modeLabel}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span>
+              {engineLabel} ·{" "}
+              {plan.denoised_summary || plan.rationale || modeLabel}
+            </span>
+            {plan.fallback_reason && (
+              <Badge variant="neutral" className="font-mono text-[10px]">
+                {t("chat.routerFallback", { reason: plan.fallback_reason })}
+              </Badge>
+            )}
           </div>
           {steps.length > 0 && (
             <ChainOfThought defaultOpen>

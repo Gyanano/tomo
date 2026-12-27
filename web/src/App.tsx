@@ -174,7 +174,7 @@ export function App() {
 
   const [views, setViews] = useState<ViewsSnapshot | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [wsStatus, setWsStatus] = useState<WsStatus>("reconnecting");
+  const [, setWsStatus] = useState<WsStatus>("reconnecting");
 
   // Settings state from backend
   const [settings, setSettings] = useState<UserSettings | null>(null);
@@ -1414,19 +1414,12 @@ export function App() {
       settings={settings}
       chatState={chatState}
       activeChannelId={activeChannelId}
-      installedClis={installedClis}
-      wsStatus={wsStatus}
       hasToken={hasToken}
       activeView={activeView}
       selectedWorkItemId={selectedWorkItemId}
       composing={composing}
       threads={threads}
       isTauri={isTauri}
-      activeRepoPath={activeRepoPath}
-      recentRepos={recentRepos}
-      onSwitchRepo={(p) => void handleOpenRepository(p, false)}
-      onOpenRepoPicker={() => void handlePickRepositoryFolder()}
-      onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
       onSelectChannel={handleSelectChannel}
       onCreateGroup={() => {
         setEditingGroup(null);
@@ -1450,10 +1443,7 @@ export function App() {
       onTogglePinChannel={handleTogglePinChannel}
       onMoveChannelToCategory={handleMoveChannelToCategory}
       chatOrgBusy={chatOrgBusy}
-      onNewThread={() => handleNewThread([])}
       onSelectThread={handleSelectThread}
-      onOpenPalette={() => setPaletteOpen(true)}
-      onToggleInspector={() => setInspectorOpen((prev) => !prev)}
       onCollapse={() => setSidebarOpen(false)}
     />
   );

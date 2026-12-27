@@ -547,6 +547,7 @@ export const zhCN: Messages = {
   "chat.routerRule": "规则极速",
   "chat.engineLlm": "智能路由",
   "chat.engineRule": "规则路由",
+  "chat.routerFallback": "已回退: {reason}",
   "chat.modeDirectReply": "直接回复",
   "chat.modeFollowup": "归并续轮",
   "chat.modeSingleTask": "单 Bot 建单",

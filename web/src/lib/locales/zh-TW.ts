@@ -547,6 +547,7 @@ export const zhTW: Messages = {
   "chat.routerRule": "規則極速",
   "chat.engineLlm": "智慧路由",
   "chat.engineRule": "規則路由",
+  "chat.routerFallback": "已回退: {reason}",
   "chat.modeDirectReply": "直接回覆",
   "chat.modeFollowup": "歸併續輪",
   "chat.modeSingleTask": "單 Bot 建單",

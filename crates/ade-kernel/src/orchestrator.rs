@@ -1351,6 +1351,7 @@ impl Kernel {
                     },
                 );
                 self.emit(e_st)?;
+                self.sync_work_item_running(wid, attempt_id, now_ms)?;
                 return Ok(ResumeStrategy::NativeSessionResume(sref));
             }
         }
@@ -1376,6 +1377,7 @@ impl Kernel {
             },
         );
         self.emit(e_st)?;
+        self.sync_work_item_running(wid, attempt_id, now_ms)?;
         let diff_excerpt: String = last_diff
             .unwrap_or_default()
             .chars()
@@ -1416,6 +1418,91 @@ impl Kernel {
             ],
         )?;
         Ok(true)
+    }
+
+    fn sync_work_item_waiting_human(
+        &mut self,
+        wid: WorkItemId,
+        trigger_attempt: AttemptId,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let Some(target_ref) = self.work_items.get(&wid).and_then(|w| {
+            if w.state == WorkState::Running {
+                Some(w.target_ref.clone())
+            } else {
+                None
+            }
+        }) else {
+            return Ok(());
+        };
+        let non_terminal: Vec<AttemptState> = self
+            .attempts
+            .values()
+            .filter(|a| a.work_item_id == wid && !a.state.is_terminal())
+            .map(|a| a.state)
+            .collect();
+        if non_terminal.is_empty()
+            || !non_terminal
+                .iter()
+                .all(|s| *s == AttemptState::WaitingHuman)
+        {
+            return Ok(());
+        }
+        let e_work = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref),
+            Some(wid),
+            Some(trigger_attempt),
+            1,
+            2,
+            now_ms,
+            KernelDomainEvent::WorkStateChanged {
+                from: WorkState::Running,
+                to: WorkState::WaitingHuman,
+                winner_attempt_id: None,
+            },
+        );
+        self.emit(e_work)?;
+        if let Some(w) = self.work_items.get_mut(&wid) {
+            w.state = WorkState::WaitingHuman;
+        }
+        Ok(())
+    }
+
+    fn sync_work_item_running(
+        &mut self,
+        wid: WorkItemId,
+        trigger_attempt: AttemptId,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let Some((prev_state, target_ref)) = self.work_items.get(&wid).and_then(|w| {
+            if matches!(w.state, WorkState::Runnable | WorkState::WaitingHuman) {
+                Some((w.state, w.target_ref.clone()))
+            } else {
+                None
+            }
+        }) else {
+            return Ok(());
+        };
+        let e_work = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref),
+            Some(wid),
+            Some(trigger_attempt),
+            1,
+            2,
+            now_ms,
+            KernelDomainEvent::WorkStateChanged {
+                from: prev_state,
+                to: WorkState::Running,
+                winner_attempt_id: None,
+            },
+        );
+        self.emit(e_work)?;
+        if let Some(w) = self.work_items.get_mut(&wid) {
+            w.state = WorkState::Running;
+        }
+        Ok(())
     }
 
     /// Transitions an Attempt to `WaitingHuman` with a blocking `AttentionRequired` notice
@@ -1489,6 +1576,7 @@ impl Kernel {
             },
         );
         self.emit(e_att)?;
+        self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
         Ok(())
     }
 
@@ -1606,6 +1694,7 @@ impl Kernel {
                 affected_paths: protected_hits.clone(),
             };
             let _ = self.request_action(attempt_id, manifest, sandbox_tier, now_ms)?;
+            self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
         } else {
             let rev_to = rev_from + 1;
             let e_st = self.build_envelope(
@@ -1655,6 +1744,7 @@ impl Kernel {
                 },
             );
             self.emit(e_att)?;
+            self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
         }
 
         Ok(fetched.changed_paths)
@@ -2285,6 +2375,7 @@ impl Kernel {
             },
         );
         self.emit(e_res)?;
+        self.sync_work_item_running(wid, attempt_id, now_ms)?;
         Ok(effect_id)
     }
 
@@ -2364,6 +2455,9 @@ impl Kernel {
             },
         );
         self.emit(e2)?;
+        if !fail_attempt {
+            self.sync_work_item_running(wid, attempt_id, now_ms)?;
+        }
         Ok(())
     }
 
@@ -2407,6 +2501,7 @@ impl Kernel {
             },
         );
         self.emit(ev)?;
+        self.sync_work_item_running(wid, attempt_id, now_ms)?;
         Ok(cmd_seq)
     }
 
@@ -2618,25 +2713,8 @@ impl Kernel {
         );
         self.emit(e_res)?;
 
-        if work_was_runnable {
-            let e_work = self.build_envelope(
-                Principal::Kernel,
-                Some(target_ref),
-                Some(wid),
-                Some(attempt_id),
-                1,
-                2,
-                now_ms,
-                KernelDomainEvent::WorkStateChanged {
-                    from: WorkState::Runnable,
-                    to: WorkState::Running,
-                    winner_attempt_id: None,
-                },
-            );
-            self.emit(e_work)?;
-            if let Some(w) = self.work_items.get_mut(&wid) {
-                w.state = WorkState::Running;
-            }
+        if work_was_runnable || matches!(self.work_items.get(&wid).map(|w| w.state), Some(WorkState::WaitingHuman)) {
+            self.sync_work_item_running(wid, attempt_id, now_ms)?;
         }
 
         Ok((ws_id, ws_path, session_ref, next_turn_id))
@@ -3138,6 +3216,7 @@ impl Kernel {
             },
         );
         self.emit(e_sub)?;
+        self.sync_work_item_running(wid, attempt_id, now_ms)?;
 
         let verification_id = format!("ver-{}", self.next_verify_id);
         self.next_verify_id += 1;
@@ -3427,6 +3506,7 @@ impl Kernel {
                 },
             );
             self.emit(e_att)?;
+            self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
             return Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Invalidated));
         }
 
@@ -3516,6 +3596,7 @@ impl Kernel {
                     },
                 );
                 self.emit(e_att)?;
+                self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
             }
             return Ok(FinalizeVerifyStep::Completed(effective_outcome));
         };
@@ -3574,6 +3655,11 @@ impl Kernel {
                     a.state = AttemptState::Integrated;
                     a.state_revision = rev_int;
                 }
+                let prev_work_state = self
+                    .work_items
+                    .get(&wid)
+                    .map(|w| w.state)
+                    .unwrap_or(WorkState::Running);
                 if let Some(w) = self.work_items.get_mut(&wid) {
                     w.state = WorkState::Succeeded;
                     w.winner_attempt_id = Some(attempt_id);
@@ -3650,7 +3736,7 @@ impl Kernel {
                     2,
                     now_ms,
                     KernelDomainEvent::WorkStateChanged {
-                        from: WorkState::Running,
+                        from: prev_work_state,
                         to: WorkState::Succeeded,
                         winner_attempt_id: Some(attempt_id),
                     },

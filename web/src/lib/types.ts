@@ -302,6 +302,7 @@ export interface DispatchPlanRecord {
   router_engine: RouterEngine;
   denoised_summary: string;
   rationale: string;
+  fallback_reason?: string | null;
   steps: DispatchStepRecord[];
 }
 

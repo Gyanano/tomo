@@ -2,17 +2,10 @@ import { useMemo, useState } from "react";
 import type { WorkspaceView } from "./IconRail";
 import {
   CaretDown,
-  CaretUpDown,
-  Check,
-  Command,
   DotsThree,
-  FolderOpen,
   FolderPlus,
-  GitBranch,
-  GitDiff,
   Lock,
   MagnifyingGlass,
-  Plus,
   PushPin,
   SidebarSimple,
   SpinnerGap,
@@ -27,13 +20,12 @@ import type {
   ChatStateResponse,
   UserSettings,
   ViewsSnapshot,
-  WsStatus,
 } from "@/lib/types";
 import type { ThreadSummary } from "@/lib/selectors";
 import { useI18n } from "@/lib/i18n";
 import { getAvailableBots, resolveBotForAttempt } from "@/lib/bots";
 import { formatRelativeTime } from "@/lib/humanize";
-import { basename, cn, driverLabel, shortRef } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
@@ -48,13 +40,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Separator } from "@/components/ui/separator";
 import { Tip } from "@/components/ui/tooltip";
 import {
   Queue,
@@ -71,19 +57,12 @@ interface SidebarProps {
   settings?: UserSettings | null;
   chatState?: ChatStateResponse | null;
   activeChannelId?: string;
-  installedClis: string[];
-  wsStatus: WsStatus;
   hasToken: boolean;
   activeView: WorkspaceView;
   selectedWorkItemId: number | null;
   composing: boolean;
   threads: ThreadSummary[];
   isTauri?: boolean;
-  activeRepoPath?: string | null;
-  recentRepos?: string[];
-  onSwitchRepo?: (path: string) => void;
-  onOpenRepoPicker?: () => void;
-  onRemoveRecentRepo?: (path: string) => void;
   onSelectChannel?: (channelId: string) => void;
   onCreateGroup?: () => void;
   onEditGroup?: (group: ChatGroup) => void;
@@ -98,10 +77,7 @@ interface SidebarProps {
     categoryId: string | null,
   ) => void;
   chatOrgBusy?: boolean;
-  onNewThread: () => void;
   onSelectThread: (workItemId: number) => void;
-  onOpenPalette: () => void;
-  onToggleInspector: () => void;
   onCollapse: () => void;
 }
 
@@ -110,19 +86,12 @@ export function Sidebar({
   settings = null,
   chatState = null,
   activeChannelId = "superagent",
-  installedClis,
-  wsStatus,
   hasToken,
   activeView,
   selectedWorkItemId,
   composing,
   threads,
   isTauri = false,
-  activeRepoPath = null,
-  recentRepos = [],
-  onSwitchRepo,
-  onOpenRepoPicker,
-  onRemoveRecentRepo,
   onSelectChannel,
   onCreateGroup,
   onEditGroup,
@@ -134,23 +103,13 @@ export function Sidebar({
   onTogglePinChannel,
   onMoveChannelToCategory,
   chatOrgBusy = false,
-  onNewThread,
   onSelectThread,
-  onOpenPalette,
-  onToggleInspector,
   onCollapse,
 }: SidebarProps) {
   const { t } = useI18n();
-  const [repoMenuOpen, setRepoMenuOpen] = useState(false);
   const [channelQuery, setChannelQuery] = useState("");
-  const [threadsOpen, setThreadsOpen] = useState(activeView !== "chat");
-
-  const effectiveRepoPath = activeRepoPath || views?.repo_path || "";
-  const repoName = effectiveRepoPath
-    ? basename(effectiveRepoPath)
-    : t("sidebar.brand");
-  const branch = views ? shortRef(views.default_target_ref) : "main";
-  const installed = new Set(installedClis.map((c) => c.toLowerCase()));
+  const [groupsCollapsed, setGroupsCollapsed] = useState(false);
+  const [botsCollapsed, setBotsCollapsed] = useState(false);
 
   const allBots = useMemo(() => getAvailableBots(settings), [settings]);
   const botById = useMemo(
@@ -215,26 +174,8 @@ export function Sidebar({
       !botCatMap[b.id] || !categories.some((c) => c.id === botCatMap[b.id]),
   );
 
-  const wsLabel =
-    wsStatus === "connected"
-      ? t("sidebar.wsConnected")
-      : wsStatus === "reconnecting"
-        ? t("sidebar.wsReconnecting")
-        : t("sidebar.wsOffline");
-
-  const repoHeaderContent = (
-    <div className="flex min-w-0 items-center gap-2">
-      <div className="min-w-0 text-left">
-        <div className="truncate text-xs font-semibold leading-tight text-fg">
-          {repoName}
-        </div>
-        <div className="mt-0.5 flex items-center gap-1.5 text-[10px] leading-tight text-fg-muted">
-          <GitBranch className="h-3 w-3 shrink-0" />
-          <span className="truncate font-mono">{branch}</span>
-        </div>
-      </div>
-    </div>
-  );
+  const expandedCategories = categories.filter((c) => !c.collapsed);
+  const collapsedCategories = categories.filter((c) => Boolean(c.collapsed));
 
   const renderGroupRow = (group: ChatGroup) => {
     const cid = `group:${group.id}`;
@@ -302,7 +243,6 @@ export function Sidebar({
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => onEditGroup?.(group)}>
               <UsersThree className="h-3.5 w-3.5" />
-              <span className="truncate">{t("chat.newGroup")}</span>
               {t("chat.editGroup")}
             </DropdownMenuItem>
             {categories.length > 0 && (
@@ -424,6 +364,87 @@ export function Sidebar({
     );
   };
 
+  const renderCategoryHeader = (cat: ChatCategory) => {
+    const catGroups = unpinnedGroups.filter((g) => g.category_id === cat.id);
+    const catBots = unpinnedBots.filter((b) => botCatMap[b.id] === cat.id);
+    const collapsed = Boolean(cat.collapsed);
+    return (
+      <div className="group/cat flex items-center justify-between gap-1 px-1.5">
+        <Button
+          variant="ghost"
+          type="button"
+          aria-expanded={!collapsed}
+          onClick={() => onToggleCategoryCollapse?.(cat.id)}
+          className="h-auto justify-start whitespace-normal p-0 flex min-w-0 flex-1 items-center gap-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:text-fg-muted"
+        >
+          <CaretDown
+            className={cn(
+              "h-3 w-3 shrink-0 transition-transform duration-150",
+              collapsed && "-rotate-90",
+            )}
+          />
+          <span className="truncate">{cat.name}</span>
+          <span className="ml-1 font-mono font-normal">
+            {catGroups.length + catBots.length}
+          </span>
+        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="h-5 w-5 opacity-0 group-hover/cat:opacity-100 focus-visible:opacity-100"
+              aria-label={cat.name}
+            >
+              <DotsThree className="h-3.5 w-3.5" weight="bold" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-36">
+            <DropdownMenuItem onSelect={() => onRenameCategory?.(cat)}>
+              {t("chat.renameCategory")}
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onSelect={() => onDeleteCategory?.(cat.id)}
+              className="text-status-danger focus:text-status-danger"
+            >
+              {t("chat.deleteCategory")}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      </div>
+    );
+  };
+
+  const renderSectionHeader = (
+    label: string,
+    count: number,
+    collapsed: boolean,
+    onToggle: () => void,
+  ) => (
+    <Button
+      variant="ghost"
+      type="button"
+      aria-expanded={!collapsed}
+      onClick={onToggle}
+      className="h-auto justify-start whitespace-normal p-0 flex w-full items-center gap-1 rounded px-1.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:bg-bg-hover/60 hover:text-fg-muted"
+    >
+      <CaretDown
+        className={cn(
+          "h-3 w-3 shrink-0 transition-transform duration-150",
+          collapsed && "-rotate-90",
+        )}
+      />
+      <span className="truncate">{label}</span>
+      <span className="ml-1 font-mono font-normal">{count}</span>
+    </Button>
+  );
+
+  const hasBottomDocked =
+    activeView === "chat" &&
+    (collapsedCategories.length > 0 ||
+      (uncatGroups.length > 0 && groupsCollapsed) ||
+      (uncatBots.length > 0 && botsCollapsed));
+
   return (
     <aside className="flex h-full w-full min-w-0 flex-col bg-bg-surface">
       {isTauri && (
@@ -434,178 +455,46 @@ export function Sidebar({
         />
       )}
 
-      {/* Top workspace header */}
+      {/* Minimal Agent Team header */}
       <div
         data-tauri-drag-region={isTauri ? "" : undefined}
-        className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5"
+        className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3"
       >
-        {isTauri && onOpenRepoPicker ? (
-          <Popover open={repoMenuOpen} onOpenChange={setRepoMenuOpen}>
-            <PopoverTrigger asChild>
-              <Button
-                variant="ghost"
-                type="button"
-                data-no-drag
-                aria-label={t("desktop.switchRepository")}
-                className="h-auto justify-start whitespace-normal p-0 press-scale flex min-w-0 flex-1 items-center justify-between gap-1.5 rounded-md px-1.5 py-1 hover:bg-bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                {repoHeaderContent}
-                <CaretUpDown className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-              </Button>
-            </PopoverTrigger>
-            <PopoverContent align="start" className="w-[244px] p-1.5">
-              <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                {t("desktop.recentRepositories")}
-              </div>
-              <div className="flex max-h-56 flex-col gap-0.5 overflow-y-auto thin-scroll">
-                {recentRepos.length === 0 ? (
-                  <div className="px-2 py-2.5 text-[11px] text-fg-subtle">
-                    {t("desktop.noRecentRepos")}
-                  </div>
-                ) : (
-                  recentRepos.map((path) => {
-                    const isCurrent = path === effectiveRepoPath;
-                    return (
-                      <div
-                        key={path}
-                        className="group flex items-center gap-1 rounded-md px-1.5 py-1 hover:bg-bg-hover"
-                      >
-                        <Button
-                          variant="ghost"
-                          type="button"
-                          onClick={() => {
-                            setRepoMenuOpen(false);
-                            if (!isCurrent) onSwitchRepo?.(path);
-                          }}
-                          className="h-auto justify-start whitespace-normal p-0 flex min-w-0 flex-1 items-center gap-2 text-left"
-                        >
-                          <GitBranch className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-medium text-fg">
-                              {basename(path)}
-                            </div>
-                            <div className="truncate font-mono text-[10px] text-fg-subtle">
-                              {path}
-                            </div>
-                          </div>
-                          {isCurrent && (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-fg" />
-                          )}
-                        </Button>
-                        {onRemoveRecentRepo && !isCurrent && (
-                          <Button
-                            variant="ghost"
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onRemoveRecentRepo(path);
-                            }}
-                            aria-label={t("desktop.removeRecent")}
-                            className="h-auto justify-start whitespace-normal p-0 rounded p-1 text-fg-subtle opacity-0 hover:bg-bg-elevated hover:text-status-danger group-hover:opacity-100 focus-visible:opacity-100"
-                          >
-                            <Trash className="h-3 w-3" />
-                          </Button>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-              <Separator className="my-1.5" />
-              <Button
-                variant="ghost"
-                type="button"
-                onClick={() => {
-                  setRepoMenuOpen(false);
-                  onOpenRepoPicker();
-                }}
-                className="h-auto justify-start whitespace-normal p-0 press-scale flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs font-medium text-fg hover:bg-bg-hover"
-              >
-                <span className="flex items-center gap-2">
-                  <FolderOpen className="h-3.5 w-3.5 text-fg-muted" />
-                  {t("desktop.openRepository")}
-                </span>
-                <kbd className="rounded border border-border bg-bg-elevated px-1 py-0.5 font-mono text-[10px] text-fg-subtle">
-                  ⌘O
-                </kbd>
-              </Button>
-            </PopoverContent>
-          </Popover>
-        ) : (
-          repoHeaderContent
-        )}
-
-        <div className="flex shrink-0 items-center gap-1" data-no-drag>
-          <Tip
-            label={t("sidebar.realtimeStream", { status: wsLabel })}
-            side="bottom"
+        <span className="truncate text-xs font-semibold tracking-tight text-fg">
+          {activeView === "chat" ? t("chat.navTab") : t("rail.tasks")}
+        </span>
+        <Tip label={t("sidebar.collapse")} side="bottom">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            data-no-drag
+            onClick={onCollapse}
+            aria-label={t("sidebar.collapse")}
           >
-            <span
-              className={cn(
-                "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-medium",
-                wsStatus === "connected" &&
-                  "border-status-ok/30 bg-status-ok-soft text-status-ok",
-                wsStatus === "reconnecting" &&
-                  "border-status-warn/30 bg-status-warn-soft text-status-warn",
-                wsStatus === "offline" &&
-                  "border-status-danger/30 bg-status-danger-soft text-status-danger",
-              )}
-            >
-              <span
-                className={cn(
-                  "h-1.5 w-1.5 rounded-full",
-                  wsStatus === "connected" && "bg-status-ok",
-                  wsStatus === "reconnecting" && "bg-status-warn",
-                  wsStatus === "offline" && "bg-status-danger",
-                )}
-              />
-              {wsStatus === "connected"
-                ? t("sidebar.wsLive")
-                : wsStatus === "reconnecting"
-                  ? t("sidebar.wsSync")
-                  : t("sidebar.wsOff")}
-            </span>
-          </Tip>
-          <Tip label={t("sidebar.collapse")} side="bottom">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={onCollapse}
-              aria-label={t("sidebar.collapse")}
-            >
-              <SidebarSimple className="h-4 w-4" />
-            </Button>
-          </Tip>
-        </div>
+            <SidebarSimple className="h-4 w-4" />
+          </Button>
+        </Tip>
       </div>
 
-      {/* Primary action + read-only indicator */}
-      <div className="flex flex-col gap-2 px-3 pb-2 pt-3">
-        <Button
-          variant="outline"
-          className="w-full justify-start rounded-lg"
-          onClick={onNewThread}
-        >
-          <Plus className="h-3.5 w-3.5" weight="bold" />
-          {t("sidebar.newThread")}
-        </Button>
-        {!hasToken && (
+      {/* Read-only indicator when no session token */}
+      {!hasToken && (
+        <div className="px-3 pt-2.5">
           <div className="flex items-center gap-1.5 rounded-md border border-status-warn/30 bg-status-warn-soft px-2.5 py-1.5 text-[11px] text-status-warn">
             <Lock className="h-3.5 w-3.5 shrink-0" />
             <span className="min-w-0 truncate">
               {t("sidebar.readonlyBanner")}
             </span>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
-      {/* Scrollable IM Channels + Collapsible WorkItem Threads */}
+      {/* Upper Scrollable Area */}
       <ScrollArea
-        className="min-h-0 flex-1 px-2"
+        className="min-h-0 flex-1 px-2 pt-2.5"
         viewportClassName="[&>div]:!block"
       >
         <div className="flex flex-col gap-3 pb-3">
-          {activeView === "chat" && (
+          {activeView === "chat" ? (
             <>
               {/* Pinned TOMO SuperAgent entry */}
               <div className="flex flex-col gap-1.5">
@@ -615,7 +504,7 @@ export function Sidebar({
                   onClick={() => onSelectChannel?.("superagent")}
                   className={cn(
                     "h-auto justify-start whitespace-normal p-0 press-scale flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left",
-                    activeView === "chat" && activeChannelId === "superagent"
+                    activeChannelId === "superagent"
                       ? "border-transparent bg-sidebar-accent text-fg"
                       : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
                   )}
@@ -695,117 +584,53 @@ export function Sidebar({
                 </div>
               )}
 
-              {/* Custom Collapsible Categories */}
-              {categories.map((cat) => {
+              {/* Expanded Custom Categories */}
+              {expandedCategories.map((cat) => {
                 const catGroups = unpinnedGroups.filter(
                   (g) => g.category_id === cat.id,
                 );
                 const catBots = unpinnedBots.filter(
                   (b) => botCatMap[b.id] === cat.id,
                 );
-                const collapsed = Boolean(cat.collapsed);
                 return (
                   <div key={cat.id} className="flex flex-col gap-0.5">
-                    <div className="group/cat flex items-center justify-between gap-1 px-1.5">
-                      <Button
-                        variant="ghost"
-                        type="button"
-                        onClick={() => onToggleCategoryCollapse?.(cat.id)}
-                        className="h-auto justify-start whitespace-normal p-0 flex min-w-0 flex-1 items-center gap-1 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:text-fg-muted"
-                      >
-                        <CaretDown
-                          className={cn(
-                            "h-3 w-3 shrink-0 transition-transform duration-150",
-                            collapsed && "-rotate-90",
-                          )}
-                        />
-                        <span className="truncate">{cat.name}</span>
-                        <span className="ml-1 font-mono font-normal">
-                          {catGroups.length + catBots.length}
-                        </span>
-                      </Button>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button
-                            variant="ghost"
-                            size="icon-sm"
-                            className="h-5 w-5 opacity-0 group-hover/cat:opacity-100 focus-visible:opacity-100"
-                            aria-label={cat.name}
-                          >
-                            <DotsThree className="h-3.5 w-3.5" weight="bold" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end" className="w-36">
-                          <DropdownMenuItem
-                            onSelect={() => onRenameCategory?.(cat)}
-                          >
-                            {t("chat.renameCategory")}
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            onSelect={() => onDeleteCategory?.(cat.id)}
-                            className="text-status-danger focus:text-status-danger"
-                          >
-                            {t("chat.deleteCategory")}
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
-                    </div>
-                    {!collapsed && (
-                      <>
-                        {catGroups.map(renderGroupRow)}
-                        {catBots.map(renderBotRow)}
-                      </>
-                    )}
+                    {renderCategoryHeader(cat)}
+                    {catGroups.map(renderGroupRow)}
+                    {catBots.map(renderBotRow)}
                   </div>
                 );
               })}
 
-              {/* Uncategorized Groups */}
-              {uncatGroups.length > 0 && (
+              {/* Expanded Uncategorized Groups */}
+              {uncatGroups.length > 0 && !groupsCollapsed && (
                 <div className="flex flex-col gap-0.5">
-                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                    {t("chat.groupsSection")}
-                  </div>
+                  {renderSectionHeader(
+                    t("chat.groupsSection"),
+                    uncatGroups.length,
+                    false,
+                    () => setGroupsCollapsed(true),
+                  )}
                   {uncatGroups.map(renderGroupRow)}
                 </div>
               )}
 
-              {/* Uncategorized Bot DMs */}
-              {uncatBots.length > 0 && (
+              {/* Expanded Uncategorized Bot DMs */}
+              {uncatBots.length > 0 && !botsCollapsed && (
                 <div className="flex flex-col gap-0.5">
-                  <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                    {t("chat.botsSection")}
-                  </div>
+                  {renderSectionHeader(
+                    t("chat.botsSection"),
+                    uncatBots.length,
+                    false,
+                    () => setBotsCollapsed(true),
+                  )}
                   {uncatBots.map(renderBotRow)}
                 </div>
               )}
-
-              <Separator />
             </>
-          )}
-          {/* Collapsible WorkItem Threads Queue */}
-          <div className="flex flex-col gap-1">
-            <Button
-              variant="ghost"
-              type="button"
-              aria-expanded={threadsOpen}
-              onClick={() => setThreadsOpen((p) => !p)}
-              className="h-auto justify-start whitespace-normal p-0 flex items-center justify-between gap-2 rounded px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:bg-bg-hover/60 hover:text-fg-muted"
-            >
-              <span className="flex items-center gap-1">
-                <CaretDown
-                  className={cn(
-                    "h-3 w-3 transition-transform duration-150",
-                    !threadsOpen && "-rotate-90",
-                  )}
-                />
-                <span>{t("chat.threadsSection")}</span>
-              </span>
-              <span className="font-mono">{threads.length}</span>
-            </Button>
-
-            {threadsOpen &&
-              (threads.length === 0 ? (
+          ) : (
+            /* Tasks View Queue (shown only outside Chat view) */
+            <div className="flex flex-col gap-1">
+              {threads.length === 0 ? (
                 <div className="px-2.5 py-3 text-center text-[11px] text-fg-subtle">
                   {t("sidebar.emptyThreads")}
                 </div>
@@ -858,65 +683,41 @@ export function Sidebar({
                     onSelect={onSelectThread}
                   />
                 </Queue>
-              ))}
-          </div>
+              )}
+            </div>
+          )}
         </div>
       </ScrollArea>
 
-      {/* Footer */}
-      <div className="flex flex-col gap-2 border-t border-border px-3 py-2.5">
-        <div className="flex items-center gap-1.5">
-          <Button
-            variant="outline"
-            size="sm"
-            className="flex-1 justify-between text-fg-muted"
-            onClick={onOpenPalette}
-          >
-            <span className="flex items-center gap-1.5 truncate">
-              <Command className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{t("sidebar.command")}</span>
-            </span>
-            <kbd className="rounded border border-border bg-bg-elevated px-1 py-0.5 font-mono text-[10px] text-fg-subtle">
-              ⌘K
-            </kbd>
-          </Button>
-          <Tip label={t("sidebar.toggleDiffDrawer")}>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              aria-label={t("sidebar.toggleDiffDrawer")}
-              onClick={onToggleInspector}
-            >
-              <GitDiff size={16} />
-            </Button>
-          </Tip>
+      {/* Bottom-docked collapsed categories */}
+      {hasBottomDocked && (
+        <div
+          data-testid="collapsed-categories-dock"
+          className="mt-auto flex shrink-0 flex-col gap-0.5 border-t border-border/60 bg-sidebar/40 px-2 py-1.5"
+        >
+          {collapsedCategories.map((cat) => (
+            <div key={cat.id} className="flex flex-col">
+              {renderCategoryHeader(cat)}
+            </div>
+          ))}
+          {uncatGroups.length > 0 &&
+            groupsCollapsed &&
+            renderSectionHeader(
+              t("chat.groupsSection"),
+              uncatGroups.length,
+              true,
+              () => setGroupsCollapsed(false),
+            )}
+          {uncatBots.length > 0 &&
+            botsCollapsed &&
+            renderSectionHeader(
+              t("chat.botsSection"),
+              uncatBots.length,
+              true,
+              () => setBotsCollapsed(false),
+            )}
         </div>
-
-        <div className="flex items-center justify-between gap-2 text-[10px]">
-          <span className="font-medium uppercase tracking-wider text-fg-subtle">
-            {t("sidebar.clis")}
-          </span>
-          <div className="flex items-center gap-1">
-            {(["claude", "codex"] as const).map((cli) => {
-              const available = installed.has(cli);
-              return (
-                <Tip
-                  key={cli}
-                  label={
-                    available
-                      ? t("sidebar.cliDetected", { cli: driverLabel(cli) })
-                      : t("sidebar.cliMissing", { cli: driverLabel(cli) })
-                  }
-                >
-                  <Badge variant={available ? "ok" : "neutral"}>
-                    {driverLabel(cli)}
-                  </Badge>
-                </Tip>
-              );
-            })}
-          </div>
-        </div>
-      </div>
+      )}
     </aside>
   );
 }

@@ -11,11 +11,11 @@ interface BotAvatarProps {
 }
 
 const LEGACY_TO_BUILTIN: Record<string, string> = {
-  "octopus-coral": "avatar-arch",
-  "jelly-violet": "avatar-sec",
-  "otter-sky": "avatar-codex",
+  "otter-sky": "avatar-arch",
+  "octopus-coral": "avatar-codex",
+  "jelly-violet": "avatar-ui",
+  "owl-emerald": "avatar-mock",
   "fox-amber": "avatar-ops",
-  "owl-emerald": "avatar-ui",
 };
 
 const BUILTIN_SWATCH: Record<string, string> = {

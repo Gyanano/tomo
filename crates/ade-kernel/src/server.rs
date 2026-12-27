@@ -4762,6 +4762,93 @@ fn default_chat_sandbox_tier(bot_tier: &str, force_mock: bool) -> String {
     }
 }
 
+/// Detects a safe, non-shell default verification recipe for SuperAgent-dispatched
+/// WorkItems when the user has not configured an explicit global default recipe.
+/// Every returned program is strictly validated via `validate_verify_program`.
+fn detect_default_verify_recipe(repo_root: &std::path::Path) -> Option<VerifyRecipeInput> {
+    let recipe = if repo_root.join("Cargo.toml").is_file() {
+        VerifyRecipeInput {
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            min_test_count: None,
+            baseline_rerun_on_failure: false,
+        }
+    } else if repo_root.join("package.json").is_file() {
+        let pkg_path = repo_root.join("package.json");
+        let file = std::fs::File::open(&pkg_path).ok()?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, 64 * 1024), &mut buf).ok()?;
+        let pkg: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+        let test_script = pkg
+            .get("scripts")
+            .and_then(|s| s.get("test"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)?;
+        if test_script.is_empty()
+            || test_script
+                .to_ascii_lowercase()
+                .contains("no test specified")
+        {
+            return None;
+        }
+        if test_script == "node --test" {
+            VerifyRecipeInput {
+                program: "node".to_string(),
+                args: vec!["--test".to_string()],
+                min_test_count: None,
+                baseline_rerun_on_failure: false,
+            }
+        } else if repo_root.join("pnpm-lock.yaml").is_file() {
+            VerifyRecipeInput {
+                program: "pnpm".to_string(),
+                args: vec!["test".to_string()],
+                min_test_count: None,
+                baseline_rerun_on_failure: false,
+            }
+        } else if repo_root.join("yarn.lock").is_file() {
+            VerifyRecipeInput {
+                program: "yarn".to_string(),
+                args: vec!["test".to_string()],
+                min_test_count: None,
+                baseline_rerun_on_failure: false,
+            }
+        } else if repo_root.join("bun.lockb").is_file() || repo_root.join("bun.lock").is_file() {
+            VerifyRecipeInput {
+                program: "bun".to_string(),
+                args: vec!["test".to_string()],
+                min_test_count: None,
+                baseline_rerun_on_failure: false,
+            }
+        } else {
+            VerifyRecipeInput {
+                program: "npm".to_string(),
+                args: vec!["test".to_string()],
+                min_test_count: None,
+                baseline_rerun_on_failure: false,
+            }
+        }
+    } else if repo_root.join("go.mod").is_file() {
+        VerifyRecipeInput {
+            program: "go".to_string(),
+            args: vec!["test".to_string(), "./...".to_string()],
+            min_test_count: None,
+            baseline_rerun_on_failure: false,
+        }
+    } else if repo_root.join("pyproject.toml").is_file() || repo_root.join("pytest.ini").is_file() {
+        VerifyRecipeInput {
+            program: "pytest".to_string(),
+            args: Vec::new(),
+            min_test_count: None,
+            baseline_rerun_on_failure: false,
+        }
+    } else {
+        return None;
+    };
+
+    validate_verify_program(&recipe.program).ok()?;
+    Some(recipe)
+}
+
 async fn execute_dispatch_plan(
     state: &AppState,
     channel_id: &str,
@@ -4796,7 +4883,8 @@ async fn execute_dispatch_plan(
             baseline_rerun_on_failure: false,
         })
     } else {
-        None
+        let repo_root = state.kernel.lock().await.authoritative_repo.clone();
+        detect_default_verify_recipe(&repo_root)
     };
 
     let mut step_work_items: BTreeMap<usize, u64> = BTreeMap::new();

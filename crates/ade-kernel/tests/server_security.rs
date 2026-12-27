@@ -3762,3 +3762,139 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
     assert_eq!(shutdown_chat.status(), StatusCode::SERVICE_UNAVAILABLE);
     let _ = single_wid;
 }
+
+#[tokio::test]
+async fn superagent_auto_binds_node_test_recipe_and_kanban_tracks_waiting_human() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    fs::write(
+        repo.join("package.json"),
+        r#"{"name":"ab-test","scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        repo.join("app.test.js"),
+        "import test from 'node:test'; import assert from 'node:assert/strict'; test('ok', () => assert.equal(1 + 1, 2));\n",
+    )
+    .unwrap();
+    let git_add = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["add", "package.json", "app.test.js"])
+        .status()
+        .unwrap();
+    assert!(git_add.success());
+    let git_commit = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["commit", "--no-verify", "-m", "add package.json and node test"])
+        .status()
+        .unwrap();
+    assert!(git_commit.success());
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
+    let port = 49299u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+
+    let send_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/superagent/messages")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "Add GET /api/stats returning top tags (sorted desc by count then asc by tag) first with tests",
+                        "force_mock": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(send_resp.status(), StatusCode::OK);
+    let send_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(send_resp.into_body(), 512 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let dispatch = &send_json["reply_messages"][0]["dispatch"];
+    assert_eq!(dispatch["mode"], "single_ticket");
+    assert_eq!(dispatch["steps"].as_array().unwrap().len(), 1);
+    let aid = dispatch["steps"][0]["attempt_id"].as_u64().unwrap();
+    let wid = dispatch["steps"][0]["work_item_id"].as_u64().unwrap();
+
+    // Poll until mock turn completes and Kanban transitions Running -> WaitingHuman
+    let mut saw_waiting_human = false;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        if vj["attempt_drivers"][aid.to_string()] == "ConfirmedStopped" {
+            let waiting = vj["kanban"]["columns"]["WaitingHuman"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c["work_item_id"] == wid));
+            let still_running = vj["kanban"]["columns"]["Running"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c["work_item_id"] == wid));
+            assert!(waiting, "Kanban must move WorkItem #{wid} to WaitingHuman after snapshot commit; got {:?}", vj["kanban"]);
+            assert!(!still_running, "Kanban must NOT leave WorkItem #{wid} in Running after snapshot commit");
+            saw_waiting_human = true;
+            break;
+        }
+    }
+    assert!(saw_waiting_human, "attempt #{aid} did not reach WaitingHuman on Kanban");
+
+    // Verify & Merge must succeed using the auto-bound `node --test` recipe (NO zero-verify error!)
+    let vm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/attempts/{aid}/verify-merge"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "sandbox_tier": test_sandbox_tier() }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = vm_resp.status();
+    let vm_bytes = to_bytes(vm_resp.into_body(), 64 * 1024).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "verify-merge failed: {}",
+        String::from_utf8_lossy(&vm_bytes)
+    );
+    let vm_json: serde_json::Value = serde_json::from_slice(&vm_bytes).unwrap();
+    assert_eq!(vm_json["outcome"], "Passed");
+
+    state.shutdown_gracefully(Duration::from_secs(2)).await;
+}

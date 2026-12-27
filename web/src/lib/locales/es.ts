@@ -574,6 +574,7 @@ export const es: Messages = {
   "chat.routerRule": "Reglas",
   "chat.engineLlm": "Enrutador inteligente",
   "chat.engineRule": "Enrutador por reglas",
+  "chat.routerFallback": "Alternativa: {reason}",
   "chat.modeDirectReply": "Respuesta directa",
   "chat.modeFollowup": "Continuar hilo",
   "chat.modeSingleTask": "Nueva tarea",

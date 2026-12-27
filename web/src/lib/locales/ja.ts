@@ -548,6 +548,7 @@ export const ja: Messages = {
   "chat.routerRule": "ルール高速",
   "chat.engineLlm": "スマートルーター",
   "chat.engineRule": "ルールルーター",
+  "chat.routerFallback": "フォールバック: {reason}",
   "chat.modeDirectReply": "直接返信",
   "chat.modeFollowup": "続きを実行",
   "chat.modeSingleTask": "単一タスク",

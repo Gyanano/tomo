@@ -574,6 +574,7 @@ export const fr: Messages = {
   "chat.routerRule": "Regles",
   "chat.engineLlm": "Routeur intelligent",
   "chat.engineRule": "Routeur regles",
+  "chat.routerFallback": "Repli : {reason}",
   "chat.modeDirectReply": "Reponse directe",
   "chat.modeFollowup": "Poursuivre",
   "chat.modeSingleTask": "Nouvelle tache",

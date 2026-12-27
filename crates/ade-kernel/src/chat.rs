@@ -95,6 +95,8 @@ pub struct DispatchPlanRecord {
     pub router_engine: RouterEngine,
     pub denoised_summary: String,
     pub rationale: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
     #[serde(default)]
     pub steps: Vec<DispatchStepRecord>,
 }
@@ -1159,30 +1161,114 @@ fn extract_list_items(text: &str) -> Vec<String> {
     items
 }
 
+fn delimiters_balanced(text: &str) -> bool {
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut in_backtick = false;
+    let mut in_double_quote = false;
+    let mut prev = '\0';
+    for ch in text.chars() {
+        if in_backtick {
+            if ch == '`' {
+                in_backtick = false;
+            }
+        } else if in_double_quote {
+            if ch == '"' && prev != '\\' {
+                in_double_quote = false;
+            }
+        } else {
+            match ch {
+                '`' => in_backtick = true,
+                '"' => in_double_quote = true,
+                '(' | '（' => paren += 1,
+                ')' | '）' => {
+                    paren -= 1;
+                    if paren < 0 {
+                        return false;
+                    }
+                }
+                '[' | '【' => bracket += 1,
+                ']' | '】' => {
+                    bracket -= 1;
+                    if bracket < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        prev = ch;
+    }
+    paren == 0 && bracket == 0 && !in_backtick && !in_double_quote
+}
+
 fn try_split_sequential_clauses(text: &str) -> Option<(String, String)> {
     for (p1, p2) in [("先", "再"), ("首先", "然后"), ("先", "然后")] {
         if let Some(i1) = text.find(p1) {
+            if !delimiters_balanced(&text[..i1]) {
+                continue;
+            }
             let after_p1 = &text[i1 + p1.len()..];
             if let Some(rel2) = after_p1.find(p2) {
                 let first = after_p1[..rel2]
                     .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'));
                 let second = after_p1[rel2 + p2.len()..]
                     .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'));
-                if first.chars().count() >= 3 && second.chars().count() >= 3 {
+                if first.chars().count() >= 4
+                    && second.chars().count() >= 4
+                    && delimiters_balanced(first)
+                    && delimiters_balanced(second)
+                {
                     return Some((first.to_string(), second.to_string()));
                 }
             }
         }
     }
     let lower = text.to_ascii_lowercase();
-    if let Some(i1) = lower.find("first ") {
-        let after1 = &lower[i1 + 6..];
-        if let Some(rel2) = after1.find(" then ") {
-            let first = text[i1 + 6..i1 + 6 + rel2]
-                .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
-            let second = text[i1 + 6 + rel2 + 6..]
-                .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
-            if first.len() >= 4 && second.len() >= 4 {
+    let first_marker = "first ";
+    let mut search_from = 0usize;
+    while let Some(rel1) = lower[search_from..].find(first_marker) {
+        let i1 = search_from + rel1;
+        search_from = i1 + first_marker.len();
+        let prev_char = lower[..i1].chars().next_back();
+        let at_word_boundary = prev_char.is_none_or(|c| !c.is_alphanumeric() && c != '_');
+        if !at_word_boundary || !delimiters_balanced(&text[..i1]) {
+            continue;
+        }
+        let body_start = i1 + first_marker.len();
+        let after1 = &lower[body_start..];
+        const CLAUSE_THEN_MARKERS: &[&str] = &[
+            "; then ",
+            ". then ",
+            ", then ",
+            "\nthen ",
+            " and then ",
+            ";then ",
+            ".then ",
+            ",then ",
+        ];
+        let mut best: Option<(usize, usize)> = None;
+        for marker in CLAUSE_THEN_MARKERS {
+            let mut m_from = 0usize;
+            while let Some(rel2) = after1[m_from..].find(marker) {
+                let pos = m_from + rel2;
+                m_from = pos + marker.len();
+                let first_slice = &text[body_start..body_start + pos];
+                let second_slice = &text[body_start + pos + marker.len()..];
+                if delimiters_balanced(first_slice) && delimiters_balanced(second_slice) {
+                    if best.is_none_or(|(bp, _)| pos < bp) {
+                        best = Some((pos, marker.len()));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((rel2, mlen)) = best {
+            let first = text[body_start..body_start + rel2]
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '.'));
+            let second = text[body_start + rel2 + mlen..]
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '.'));
+            if first.chars().count() >= 10 && second.chars().count() >= 10 {
                 return Some((first.to_string(), second.to_string()));
             }
         }
@@ -1359,6 +1445,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             denoised_summary: summary,
             rationale: "识别为状态查询/咨询类对话，直接汇总实时进展，无需创建隔离工作树。"
                 .to_string(),
+            fallback_reason: None,
             steps: Vec::new(),
         };
         return Ok(PlanOutput {
@@ -1444,6 +1531,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                     "识别为对进行中任务「{}」(Attempt #{}) 的补充跟进，复用原隔离工作树继续迭代。",
                     target.title, target.attempt_id
                 ),
+                fallback_reason: None,
                 steps: vec![step],
             };
             validate_dispatch_plan(&req.channel_id, &plan, &candidates, &req.repo_status.recent_active)?;
@@ -1495,6 +1583,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             router_engine: RouterEngine::Rule,
             denoised_summary: summary,
             rationale: format!("检测到 {} 位成员协同指令，拆分为多工单并行/依赖执行。", steps.len()),
+            fallback_reason: None,
             steps,
         };
         return Ok(PlanOutput {
@@ -1537,6 +1626,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             router_engine: RouterEngine::Rule,
             denoised_summary: summary,
             rationale: format!("识别为 {} 项有序子需求，自动编排为 DAG 依赖流水线。", steps.len()),
+            fallback_reason: None,
             steps,
         };
         return Ok(PlanOutput {
@@ -1586,6 +1676,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             denoised_summary: summary,
             rationale: "识别为先后顺序依赖需求，拆分为两阶段 DAG 工单（阶段 1 合并后自动触发阶段 2）。"
                 .to_string(),
+            fallback_reason: None,
             steps,
         };
         return Ok(PlanOutput {
@@ -1639,6 +1730,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             denoised_summary: summary,
             rationale: "识别为跨前后端全栈任务，自动拆分为后端先行 + 前端依赖的 2 阶段 DAG。"
                 .to_string(),
+            fallback_reason: None,
             steps,
         };
         return Ok(PlanOutput {
@@ -1674,6 +1766,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             "聚焦单一交付目标，按专业分工路由给 {}（{}）在独立工作树执行。",
             chosen_bot.name, chosen_bot.role
         ),
+        fallback_reason: None,
         steps: vec![step],
     };
     Ok(PlanOutput {
@@ -1770,6 +1863,7 @@ pub fn parse_and_validate_llm_plan(
         router_engine: RouterEngine::Llm,
         denoised_summary: truncate_chars(parsed.denoised_summary.trim(), 160),
         rationale: truncate_chars(parsed.rationale.trim(), 240),
+        fallback_reason: None,
         steps,
     };
     validate_dispatch_plan(channel_id, &plan, candidates, recent_active)?;
@@ -1786,22 +1880,21 @@ pub fn parse_and_validate_llm_plan(
 async fn try_llm_plan_dispatch(
     req: &PlanRequest,
     candidates: &[BotProfile],
-) -> Option<PlanOutput> {
-    if cfg!(test) || req.force_mock || req.router_mode != SuperAgentRouterMode::Auto {
-        return None;
-    }
+) -> Result<PlanOutput, String> {
     let planner_cli = if req.installed_clis.iter().any(|c| c == "claude") {
         "claude"
     } else if req.installed_clis.iter().any(|c| c == "codex") {
         "codex"
     } else {
-        return None;
+        return Err("no_cli_installed".to_string());
     };
 
     // Fail-closed to rule router if Tier 1 native read-only sandbox is unavailable.
-    let sandbox = select_sandbox_strict(SandboxTier::NativeLightweight).ok()?;
+    let sandbox = select_sandbox_strict(SandboxTier::NativeLightweight)
+        .map_err(|_| "sandbox_unavailable".to_string())?;
     let sandbox_iso = sandbox.capabilities();
-    let scratch_dir = tempfile::TempDir::new().ok()?;
+    let scratch_dir =
+        tempfile::TempDir::new().map_err(|e| format!("scratch_dir_failed: {e}"))?;
 
     let mut denied_read_paths = Vec::new();
     if let Some(ref sd) = req.planner_config.state_dir {
@@ -1852,7 +1945,7 @@ async fn try_llm_plan_dispatch(
             })
             .collect::<Vec<_>>(),
     )
-    .ok()?;
+    .map_err(|e| format!("serialize_roster_failed: {e}"))?;
     let active_json = serde_json::to_string(
         &req.repo_status
             .recent_active
@@ -1878,7 +1971,7 @@ async fn try_llm_plan_dispatch(
             })
             .collect::<Vec<_>>(),
     )
-    .ok()?;
+    .map_err(|e| format!("serialize_active_failed: {e}"))?;
 
     let prompt = format!(
         "You are TOMO SuperAgent router. Output ONLY a single valid JSON object (no markdown fences, \
@@ -1913,17 +2006,18 @@ async fn try_llm_plan_dispatch(
     let mut handler = match planner_cli {
         "claude" => ClaudeCodeDriver::new(sandbox_iso)
             .start_live_turn_with_sandbox(&spec, sandbox)
-            .ok()?,
+            .map_err(|e| format!("llm_spawn_failed: {e}"))?,
         "codex" => CodexDriver::new(sandbox_iso)
             .start_live_turn_with_sandbox(&spec, sandbox)
-            .ok()?,
-        _ => return None,
+            .map_err(|e| format!("llm_spawn_failed: {e}"))?,
+        _ => return Err("no_cli_installed".to_string()),
     };
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut assistant_chunks: Vec<String> = Vec::new();
     let mut final_summary: Option<String> = None;
     let mut exit_ok = false;
+    let mut saw_terminated = false;
 
     while Instant::now() < deadline {
         let mut terminated = false;
@@ -1937,6 +2031,7 @@ async fn try_llm_plan_dispatch(
                 ActorEvent::TurnTerminated {
                     exit_code, summary, ..
                 } => {
+                    saw_terminated = true;
                     exit_ok = exit_code == Some(0);
                     if !summary.trim().is_empty() {
                         final_summary = Some(summary);
@@ -1963,8 +2058,11 @@ async fn try_llm_plan_dispatch(
         }
     }
 
+    if !saw_terminated {
+        return Err("llm_timeout_15s".to_string());
+    }
     if !exit_ok {
-        return None;
+        return Err("llm_nonzero_exit".to_string());
     }
 
     // F-23: Prefer bounded verbatim assistant output (up to 32 KiB, untruncated) so JSON plans
@@ -1986,7 +2084,7 @@ async fn try_llm_plan_dispatch(
         candidates,
         &req.repo_status.recent_active,
     )
-    .ok()
+    .map_err(|e| format!("llm_invalid_json: {}", truncate_chars(&e, 120)))
 }
 
 /// Smart Hybrid SuperAgent planner: attempts short-timeout sandboxed read-only LLM routing when
@@ -1994,8 +2092,20 @@ async fn try_llm_plan_dispatch(
 /// deterministic rule router on any error/timeout or when `RuleOnly`/`force_mock`.
 pub async fn plan_dispatch(req: &PlanRequest) -> Result<PlanOutput, String> {
     let candidates = resolve_channel_candidates(&req.channel_id, &req.bots, &req.groups)?;
-    if let Some(llm_out) = try_llm_plan_dispatch(req, &candidates).await {
-        return Ok(llm_out);
+    if !cfg!(test) && !req.force_mock && req.router_mode == SuperAgentRouterMode::Auto {
+        match try_llm_plan_dispatch(req, &candidates).await {
+            Ok(llm_out) => return Ok(llm_out),
+            Err(reason) => {
+                tracing::warn!(
+                    channel_id = %req.channel_id,
+                    reason = %reason,
+                    "SuperAgent LLM planner fell back to rule router"
+                );
+                let mut out = plan_dispatch_rule(req)?;
+                out.plan.fallback_reason = Some(reason);
+                return Ok(out);
+            }
+        }
     }
     plan_dispatch_rule(req)
 }
@@ -2182,6 +2292,27 @@ mod tests {
         assert_eq!(dag_mentions.plan.steps[0].bot_id, "bot-arch");
         assert_eq!(dag_mentions.plan.steps[1].bot_id, "bot-ui");
         assert!(dag_mentions.plan.steps[1].depends_on_steps.is_empty());
+    }
+
+    #[test]
+    fn sequential_splitter_ignores_mid_phrase_then_and_splits_clause_boundaries() {
+        let req_single = sample_req(
+            "superagent",
+            "Add GET /api/stats returning top tags (sorted desc by count then asc by tag) first with tests",
+        );
+        let out_single = plan_dispatch_rule(&req_single).unwrap();
+        assert_eq!(out_single.plan.mode, DispatchMode::SingleTicket);
+        assert_eq!(out_single.plan.steps.len(), 1);
+        assert_eq!(out_single.plan.fallback_reason, None);
+
+        let req_seq = sample_req(
+            "superagent",
+            "First build the SQLite schema; then build the React stats card",
+        );
+        let out_seq = plan_dispatch_rule(&req_seq).unwrap();
+        assert_eq!(out_seq.plan.mode, DispatchMode::SplitDag);
+        assert_eq!(out_seq.plan.steps.len(), 2);
+        assert_eq!(out_seq.plan.steps[1].depends_on_steps, vec![0]);
     }
 
     #[test]

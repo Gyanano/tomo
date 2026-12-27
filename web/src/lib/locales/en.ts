@@ -571,6 +571,7 @@ export const en = {
   "chat.routerRule": "Rule-fast",
   "chat.engineLlm": "Smart router",
   "chat.engineRule": "Rule router",
+  "chat.routerFallback": "Fallback: {reason}",
   "chat.modeDirectReply": "Direct reply",
   "chat.modeFollowup": "Continue thread",
   "chat.modeSingleTask": "New task",
