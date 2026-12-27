@@ -27,7 +27,14 @@ case "$MODE" in
     node scripts/lint-formal-guard.mjs --check
     ;;
   --strict)
-    run_fast_checks
+    echo "[1/5] UI & CSP guard (lint:shadcn)"
+    pnpm --dir web run lint:shadcn
+    echo "[2/5] 8-Locale parity & reference guard (lint:i18n)"
+    pnpm --dir web run lint:i18n
+    echo "[3/5] Architecture, Rust<->TS contracts, dist freshness & Tauri CSP guard (lint:contracts --strict)"
+    node scripts/lint-contracts.mjs --strict
+    echo "[4/5] TypeScript strict check (typecheck)"
+    pnpm --dir web run typecheck
     echo "[5/5] Lean 4 integrity, SSOT protection & STRICT formal stamp check"
     node scripts/lint-formal-guard.mjs --check --strict
     ;;

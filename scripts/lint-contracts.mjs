@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 
+const cliArgs = new Set(process.argv.slice(2));
+const strictDistFresh = cliArgs.has("--strict") || cliArgs.has("--check-dist-fresh");
+
 const errors = [];
 
 function checkCrateBoundaries() {
@@ -258,6 +261,19 @@ function checkTauriCsp() {
   }
 }
 
+function latestMtimeMs(targetPath) {
+  if (!fs.existsSync(targetPath)) return 0;
+  const st = fs.statSync(targetPath);
+  if (!st.isDirectory()) return st.mtimeMs;
+  let max = 0;
+  for (const entry of fs.readdirSync(targetPath, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name === ".git") continue;
+    const child = latestMtimeMs(path.join(targetPath, entry.name));
+    if (child > max) max = child;
+  }
+  return max;
+}
+
 function checkEmbeddedAssets() {
   for (const rel of [
     "crates/ade-kernel/assets/dist/index.html",
@@ -266,6 +282,32 @@ function checkEmbeddedAssets() {
     const full = path.join(repoRoot, rel);
     if (!fs.existsSync(full)) {
       errors.push(`[assets] missing built frontend asset: ${rel}`);
+    }
+  }
+
+  let latestSrc = latestMtimeMs(path.join(repoRoot, "web/src"));
+  for (const f of ["web/index.html", "web/vite.config.ts", "web/vite.config.mjs", "web/tailwind.config.js", "web/tailwind.config.ts"]) {
+    const m = latestMtimeMs(path.join(repoRoot, f));
+    if (m > latestSrc) latestSrc = m;
+  }
+  const toleranceMs = 1500;
+  for (const rel of [
+    "crates/ade-kernel/assets/dist/app.js",
+    "desktop/dist/assets/app.js",
+  ]) {
+    const full = path.join(repoRoot, rel);
+    if (!fs.existsSync(full)) {
+      errors.push(`[assets] missing built frontend bundle: ${rel}`);
+      continue;
+    }
+    const bundleMtime = fs.statSync(full).mtimeMs;
+    if (latestSrc > bundleMtime + toleranceMs) {
+      const msg = `[assets-stale] web/src is newer than ${rel}; run: pnpm --dir web run build && pnpm --dir web run build:desktop`;
+      if (strictDistFresh) {
+        errors.push(msg);
+      } else {
+        console.warn(`WARN: ${msg}`);
+      }
     }
   }
 }

@@ -73,8 +73,8 @@
 本仓库在前端、跨语言协议、桌面 CSP 与形式化证明五层启用自动化门禁，统一入口为 `scripts/lint-all.sh` 并通过 `.githooks/` 自动触发：
 
 1. **UI 与严格 CSP 门禁（`pnpm --dir web run lint:shadcn`）**：校验 `web/src/components/ui/*` 官方白名单、零裸写原生交互控件、零 `innerHTML`、零外部 URL、零 `blob:` / `URL.createObjectURL`。
-2. **8 语言全局适配门禁（`pnpm --dir web run lint:i18n`）**：强制 `en`、`zh-CN`、`zh-TW`、`ja`、`ko`、`es`、`fr`、`de` 精确 8 文件并在 `SUPPORTED_LOCALES` 注册；校验零重复键、零空翻译、键集合与 `{var}` 插值占位符 100% 对齐、零破折号（`—`），并扫描 `t("...")` 字面量引用。
-3. **架构与前后端契约门禁（`node scripts/lint-contracts.mjs`）**：校验 `crates/` 严格 6 crate 与依赖隔离、`KernelCommand` ↔ `ArbiterCommandBody` 字段必填性一致、`tauri.conf.json` CSP 安全红线及嵌入前端 `dist` 产物存在。
+2. **8 语言全局适配门禁（`pnpm --dir web run lint:i18n`）**：强制 `en`、`zh-CN`、`zh-TW`、`ja`、`ko`、`es`、`fr`、`de` 精确 8 文件并在 `SUPPORTED_LOCALES` 注册；校验零重复键、零空翻译、键集合与 `{var}` 插值占位符 100% 对齐、零破折号（`—`）、`t("...")` 字面量引用，并拦截业务 JSX 中裸写的硬编码 CJK 文案。
+3. **架构与前后端契约门禁（`node scripts/lint-contracts.mjs`）**：校验 `crates/` 严格 6 crate 与依赖隔离、`KernelCommand` ↔ `ArbiterCommandBody` 字段必填性一致、`tauri.conf.json` CSP 安全红线、嵌入前端 `dist` 产物存在性及新鲜度（`--strict` 下 `web/src` 新于 `dist` 直接拦截）。
 4. **TypeScript 类型门禁（`pnpm --dir web run typecheck`）**：`tsc --noEmit` 零错误。
 5. **形式化证明条件变更门禁（`node scripts/lint-formal-guard.mjs`）**：静态禁绝 Lean 4 `sorry`/`admit`/`axiom`，保护 `docs/ade-spec.md` 单一事实源；对 `docs/ade-spec.md` + `specs/*` 与内核不变量文件计算 SHA-256 指纹并写入 `.git/tomo-formal-gate.stamp`。一旦条件或内核核心文件变更，推送或执行门禁时强制重跑 `specs/run-all-gates.sh`：
    - 提交前快速检查（自动）：`bash scripts/lint-all.sh --fast`（`.githooks/pre-commit`）

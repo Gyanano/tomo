@@ -10,6 +10,7 @@ import {
   GearSix,
   Image as ImageIcon,
   MagnifyingGlass,
+  PencilSimple,
   Plus,
   SpinnerGap,
   Trash,
@@ -27,8 +28,10 @@ import {
   saveBotMemory,
   saveBotWorkspaceFile,
   searchBotWorkspace,
+  uploadCustomAvatar,
 } from "@/lib/api";
 import type {
+  BotAvatarId,
   BotProfile,
   BotWorkspaceFileContent,
   BotWorkspaceFileEntry,
@@ -47,6 +50,7 @@ import { getAvailableBots, resolveBotForAttempt } from "@/lib/bots";
 import { basename, driverLabel, shortRef } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
+import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { InspectorDrawer } from "./InspectorDrawer";
 import { Badge } from "@/components/ui/badge";
@@ -58,6 +62,7 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { Tip } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/sonner";
 
 export type RightSidebarTab = "overview" | "workspace" | "skills" | "diff";
@@ -176,6 +181,59 @@ export function RightSidebar({
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [savingSkill, setSavingSkill] = useState<string | null>(null);
   const [openingFolder, setOpeningFolder] = useState(false);
+  const [editingAvatar, setEditingAvatar] = useState(false);
+  const [savingAvatar, setSavingAvatar] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+
+  useEffect(() => {
+    setEditingAvatar(false);
+  }, [activeBot?.id, activeTab]);
+
+  const handleUploadBotAvatar = async (
+    file: File,
+  ): Promise<BotAvatarId | null> => {
+    if (!token || uploadingAvatar) return null;
+    setUploadingAvatar(true);
+    const notice = toast.loading(t("bot.uploading"));
+    try {
+      const res = await uploadCustomAvatar(token, file);
+      if (
+        !res.ok ||
+        !/^custom:[a-f0-9]{16,32}\.(png|jpg|webp)$/.test(res.avatar_id)
+      ) {
+        throw new Error(t("bot.uploadError"));
+      }
+      toast.success(t("bot.uploaded"));
+      return res.avatar_id as BotAvatarId;
+    } catch (err) {
+      toast.error(t("bot.uploadError"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    } finally {
+      toast.dismiss(notice);
+      setUploadingAvatar(false);
+    }
+  };
+
+  const handleSaveBotAvatar = async (nextAvatar: BotAvatarId) => {
+    if (!activeBot || !settings || !onSaveSettings) return;
+    setSavingAvatar(true);
+    try {
+      const updatedBots = (settings.bots ?? []).map((b) =>
+        b.id === activeBot.id ? { ...b, avatar: nextAvatar } : b,
+      );
+      await onSaveSettings({ ...settings, bots: updatedBots });
+      toast.success(t("avatarStudio.saved"));
+      setEditingAvatar(false);
+    } catch (err) {
+      toast.error(t("bot.uploadError"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSavingAvatar(false);
+    }
+  };
 
   useEffect(() => {
     if (activeTab !== "skills") return;
@@ -336,14 +394,43 @@ export function RightSidebar({
           {activeTab === "overview" && (
             <div className="flex flex-col gap-3">
               {isBotDm && activeBot ? (
+                editingAvatar ? (
+                  <AvatarStudioPanel
+                    key={activeBot.id}
+                    compact
+                    botName={activeBot.name}
+                    initialAvatar={activeBot.avatar}
+                    saving={savingAvatar}
+                    uploading={uploadingAvatar}
+                    canUpload={hasToken}
+                    onUploadCustom={handleUploadBotAvatar}
+                    onSave={handleSaveBotAvatar}
+                    onCancel={() => setEditingAvatar(false)}
+                  />
+                ) : (
                 <>
                   <Card className="flex flex-col gap-3 p-3">
                     <div className="flex items-center gap-3">
-                      <BotAvatar
-                        avatar={activeBot.avatar}
-                        size={38}
-                        label={activeBot.name}
-                      />
+                      <Tip label={t("avatarStudio.clickToEdit")} side="top">
+                        <Button
+                          data-no-press-scale
+                          variant="ghost"
+                          type="button"
+                          disabled={!hasToken}
+                          onClick={() => setEditingAvatar(true)}
+                          aria-label={t("avatarStudio.clickToEdit")}
+                          className="group/av relative h-10 w-10 shrink-0 rounded-xl p-0 hover:bg-transparent"
+                        >
+                          <BotAvatar
+                            avatar={activeBot.avatar}
+                            size={40}
+                            label={activeBot.name}
+                          />
+                          <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/55 text-white opacity-0 transition-opacity group-hover/av:opacity-100">
+                            <PencilSimple className="h-4 w-4" />
+                          </span>
+                        </Button>
+                      </Tip>
                       <div className="min-w-0 flex-1">
                         <div className="truncate text-sm font-semibold text-fg">
                           {activeBot.name}
@@ -434,6 +521,7 @@ export function RightSidebar({
                     )}
                   </div>
                 </>
+                )
               ) : isGroup && activeGroup ? (
                 <>
                   <Card className="flex flex-col gap-3 p-3">

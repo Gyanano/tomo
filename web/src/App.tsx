@@ -16,6 +16,7 @@ import {
   SpinnerGap,
 } from "@phosphor-icons/react";
 import type {
+  BotProfile,
   ChatAttachmentRef,
   ChatCategory,
   ChatGroup,
@@ -69,8 +70,10 @@ import {
   pickRepositoryFolder,
   removeRecentRepo,
 } from "@/lib/desktop";
-import { LANG_STORAGE_KEY, isLanguageSetting, useI18n } from "@/lib/i18n";
+import { LANG_STORAGE_KEY, isLanguageSetting, useI18n, type TranslationKey } from "@/lib/i18n";
 import { getAvailableBots } from "@/lib/bots";
+import type { BotRolePreset } from "@/lib/avatar-kit";
+import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
 import { VIEW_TRANSITION } from "@/lib/motion";
 import {
   buildThreadSummaries,
@@ -197,11 +200,29 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTab>("general");
+  const [activeBotModal, setActiveBotModal] = useState<
+    "create" | "templates" | null
+  >(null);
+  const [createBotSeed, setCreateBotSeed] =
+    useState<Partial<BotProfile> | null>(null);
   const [rightSidebarTab, setRightSidebarTab] =
     useState<RightSidebarTab>("overview");
   const openSettings = useCallback((tab: SettingsTab = "general") => {
+    setActiveBotModal(null);
     setSettingsInitialTab(tab);
     setSettingsOpen(true);
+  }, []);
+  const openCreateBotModal = useCallback(
+    (seed?: Partial<BotProfile> | null) => {
+      setSettingsOpen(false);
+      setCreateBotSeed(seed ?? null);
+      setActiveBotModal("create");
+    },
+    [],
+  );
+  const openBotTemplatesModal = useCallback(() => {
+    setSettingsOpen(false);
+    setActiveBotModal("templates");
   }, []);
   const [savingSettings, setSavingSettings] = useState(false);
   const [redetecting, setRedetecting] = useState(false);
@@ -1820,7 +1841,7 @@ export function App() {
       onSwitchRepo={(p) => void handleSwitchRepo(p)}
       onOpenRepoPicker={() => void handlePickRepositoryFolder()}
       onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
-      onCreateBot={() => openSettings("team")}
+      onCreateBot={() => openCreateBotModal(null)}
       onEditBot={() => openSettings("team")}
       onOpenSuperagentSettings={() => openSettings("team")}
       onOpenBotWorkspace={(botId) => {
@@ -2458,6 +2479,58 @@ export function App() {
               onLiveThemeChange={setThemeMode}
               onSave={handleSaveSettings}
               onRedetect={handleRedetect}
+              onRequestCreateBot={() => openCreateBotModal(null)}
+            />
+
+            <CreateBotDialog
+              open={activeBotModal === "create"}
+              initialDraft={createBotSeed}
+              token={token}
+              hasToken={hasToken}
+              defaultDriver={
+                settings?.default_driver === "compare"
+                  ? "claude"
+                  : (settings?.default_driver ?? "claude")
+              }
+              defaultSandboxTier={settings?.default_sandbox_tier ?? "native"}
+              projects={projects}
+              onOpenChange={(open) => {
+                if (!open) setActiveBotModal(null);
+              }}
+              onOpenTemplates={openBotTemplatesModal}
+              onCreateBot={async (bot) => {
+                if (!settings) return false;
+                try {
+                  const nextBots = [...(settings.bots ?? []), bot];
+                  await handleSaveSettings({ ...settings, bots: nextBots });
+                  handleSelectChannel(`bot:${bot.id}`);
+                  toast.success(t("createBot.created"));
+                  return true;
+                } catch (err) {
+                  toast.error(t("bot.uploadError"), {
+                    description:
+                      err instanceof Error ? err.message : String(err),
+                  });
+                  return false;
+                }
+              }}
+            />
+
+            <BotTemplatesDialog
+              open={activeBotModal === "templates"}
+              onOpenChange={(open) => {
+                if (!open) setActiveBotModal(null);
+              }}
+              onSelectTemplate={(preset: BotRolePreset) => {
+                openCreateBotModal({
+                  name: t(preset.nameKey as TranslationKey),
+                  role: t(preset.roleKey as TranslationKey),
+                  avatar: preset.avatar,
+                  driver: preset.defaultDriver,
+                  persona_prompt: preset.personaPrompt,
+                });
+              }}
+              onCreateBlank={() => openCreateBotModal(null)}
             />
 
             <GroupDialog

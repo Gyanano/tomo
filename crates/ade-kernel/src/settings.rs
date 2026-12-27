@@ -58,7 +58,28 @@ pub fn is_valid_custom_avatar_file(file: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Validates either a built-in avatar key or a `custom:<file>` uploaded avatar identifier.
+pub const KIT_COLORS: &[&str] = &[
+    "coral", "sky", "pearl", "amber", "iris", "mint", "rose", "aqua", "lime", "chalk",
+];
+pub const KIT_HEADS: &[&str] = &["none", "comms", "studio", "beret", "crown", "sprout"];
+pub const KIT_EYES: &[&str] = &["none", "frame", "round", "visor"];
+pub const KIT_BODIES: &[&str] = &["none", "shield", "bow", "heart", "code"];
+pub const KIT_SIDES: &[&str] = &["none", "bolt", "sparkle", "planet", "music", "bubble"];
+
+/// Validates modular vector avatar IDs (`kit:<color>:<head>:<eyes>:<body>:<side>`).
+pub fn is_valid_kit_avatar(avatar: &str) -> bool {
+    let parts: Vec<&str> = avatar.split(':').collect();
+    if parts.len() != 6 || parts[0] != "kit" {
+        return false;
+    }
+    KIT_COLORS.contains(&parts[1])
+        && KIT_HEADS.contains(&parts[2])
+        && KIT_EYES.contains(&parts[3])
+        && KIT_BODIES.contains(&parts[4])
+        && KIT_SIDES.contains(&parts[5])
+}
+
+/// Validates a built-in avatar key, a `custom:<file>` upload, or a modular `kit:` vector avatar.
 pub fn is_valid_bot_avatar(avatar: &str) -> bool {
     if ALLOWED_BOT_AVATARS.contains(&avatar) {
         return true;
@@ -66,7 +87,7 @@ pub fn is_valid_bot_avatar(avatar: &str) -> bool {
     if let Some(file) = avatar.strip_prefix("custom:") {
         return is_valid_custom_avatar_file(file);
     }
-    false
+    is_valid_kit_avatar(avatar)
 }
 pub const ALLOWED_BOT_DRIVERS: &[&str] = &[
     "claude", "codex", "gemini", "opencode", "pi", "cursor", "mock",
@@ -2229,6 +2250,15 @@ mod tests {
         let mut bad_avatar = UserSettings::default();
         bad_avatar.bots[0].avatar = "alien-neon".to_string();
         assert!(validate_settings(&bad_avatar, validate_verify_program).is_err());
+
+        // Modular kit: vector avatar validation
+        let mut good_kit = UserSettings::default();
+        good_kit.bots[0].avatar = "kit:mint:beret:round:code:sparkle".to_string();
+        assert!(validate_settings(&good_kit, validate_verify_program).is_ok());
+        assert!(is_valid_bot_avatar("kit:chalk:none:none:none:none"));
+        assert!(!is_valid_bot_avatar("kit:neon:beret:none:none:none"));
+        assert!(!is_valid_bot_avatar("kit:mint:beret:none:none"));
+        assert!(!is_valid_bot_avatar("kit:mint:evil:none:none:none"));
 
         let mut bad_driver = UserSettings::default();
         bad_driver.bots[0].driver = "compare".to_string();

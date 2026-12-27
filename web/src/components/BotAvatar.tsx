@@ -1,5 +1,11 @@
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { resolveApiUrl } from "@/lib/api";
+import {
+  BUILTIN_AVATAR_TO_KIT,
+  parseAvatarKit,
+  renderAvatarKitDataUrl,
+  type AvatarColorId,
+} from "@/lib/avatar-kit";
 import type { BotAvatarId } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -27,6 +33,19 @@ const BUILTIN_SWATCH: Record<string, string> = {
   "avatar-mock": "bg-muted text-foreground",
 };
 
+const KIT_COLOR_SWATCH: Record<AvatarColorId, string> = {
+  coral: "bg-[#EE8173]/20 text-[#EE8173]",
+  sky: "bg-[#78AEFF]/20 text-[#78AEFF]",
+  pearl: "bg-[#DADBE3]/20 text-[#DADBE3]",
+  amber: "bg-[#FFBF54]/20 text-[#FFBF54]",
+  iris: "bg-[#B198F6]/20 text-[#B198F6]",
+  mint: "bg-[#58C5A0]/20 text-[#58C5A0]",
+  rose: "bg-[#FF96C2]/20 text-[#FF96C2]",
+  aqua: "bg-[#63D8E1]/20 text-[#63D8E1]",
+  lime: "bg-[#BFDF69]/20 text-[#BFDF69]",
+  chalk: "bg-muted text-foreground",
+};
+
 export function resolveBotAvatarUrl(avatar?: string | null): string {
   const raw = (avatar ?? "").trim();
   if (raw.startsWith("custom:")) {
@@ -35,22 +54,21 @@ export function resolveBotAvatarUrl(avatar?: string | null): string {
       return resolveApiUrl(`/api/v1/avatars/${file}`);
     }
   }
-  const mapped = LEGACY_TO_BUILTIN[raw] ?? raw;
-  switch (mapped) {
-    case "avatar-arch":
-    case "avatar-codex":
-    case "avatar-ui":
-    case "avatar-ops":
-    case "avatar-sec":
-    case "avatar-mock":
-      return `/avatars/${mapped}.png`;
-    default:
-      return `/avatars/avatar-arch.png`;
+  const kit = parseAvatarKit(raw);
+  if (kit) {
+    return renderAvatarKitDataUrl(kit);
   }
+  const mapped = LEGACY_TO_BUILTIN[raw] ?? raw;
+  const preset = BUILTIN_AVATAR_TO_KIT[mapped] ?? BUILTIN_AVATAR_TO_KIT["avatar-arch"];
+  return renderAvatarKitDataUrl(preset);
 }
 
 export function resolveBotAvatarSwatch(avatar?: string | null): string {
   const raw = (avatar ?? "").trim();
+  const kit = parseAvatarKit(raw);
+  if (kit) {
+    return KIT_COLOR_SWATCH[kit.color] ?? "bg-muted text-muted-foreground";
+  }
   const mapped = LEGACY_TO_BUILTIN[raw] ?? raw;
   return BUILTIN_SWATCH[mapped] ?? "bg-muted text-muted-foreground";
 }

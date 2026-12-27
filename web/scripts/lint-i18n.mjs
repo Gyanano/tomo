@@ -169,6 +169,31 @@ if (!en || en.map.size === 0) {
       }
     });
   }
+
+  // 5. Flag hardcoded CJK text in JSX text nodes or visible JSX string attributes
+  const CJK_CLASS = "[\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af]";
+  const JSX_TEXT_CJK_RE = new RegExp(`>[^<{]*${CJK_CLASS}[^<{]*<`);
+  const JSX_ATTR_CJK_RE = new RegExp(
+    `\\b(?:title|placeholder|aria-label|label)\\s*=\\s*"[^"]*${CJK_CLASS}[^"]*"`,
+  );
+  for (const file of walk(srcRoot)) {
+    const rel = path.relative(webRoot, file).replace(/\\/g, "/");
+    if (!rel.endsWith(".tsx")) continue;
+    if (rel !== "src/App.tsx" && !rel.startsWith("src/components/")) continue;
+    if (rel.startsWith("src/components/ui/") || rel.startsWith("src/components/ai/")) {
+      continue;
+    }
+    const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+    lines.forEach((line, idx) => {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("/*")) {
+        return;
+      }
+      if (JSX_TEXT_CJK_RE.test(line) || JSX_ATTR_CJK_RE.test(line)) {
+        errors.push(`[i18n-hardcoded] web/${rel}:${idx + 1}: hardcoded CJK JSX text/attr (${trimmed.slice(0, 90)})`);
+      }
+    });
+  }
 }
 
 if (errors.length > 0) {

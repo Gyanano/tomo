@@ -14,7 +14,6 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash,
-  Upload,
   Users,
   WarningCircle,
 } from "@phosphor-icons/react";
@@ -34,9 +33,14 @@ import type {
   WorkflowMode,
   WorkflowPreset,
 } from "@/lib/types";
-import { SUPPORTED_LOCALES, translateDriver, useI18n } from "@/lib/i18n";
-import { BOT_AVATAR_OPTIONS, DEFAULT_BOTS } from "@/lib/bots";
+import {
+  SUPPORTED_LOCALES,
+  translateDriver,
+  useI18n,
+} from "@/lib/i18n";
+import { DEFAULT_BOTS } from "@/lib/bots";
 import { BotAvatar } from "./BotAvatar";
+import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import {
   COLLAPSE_TRANSITION,
   SPRING_SMOOTH,
@@ -55,6 +59,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
+import { Tip } from "@/components/ui/tooltip";
 import {
   Select,
   SelectContent,
@@ -175,7 +180,7 @@ function cloneSettings(s: UserSettings): UserSettings {
       ...w,
       verify_args: [...w.verify_args],
     })),
-    bots: (s.bots && s.bots.length > 0 ? s.bots : DEFAULT_BOTS).map((b) => ({
+    bots: (Array.isArray(s.bots) ? s.bots : DEFAULT_BOTS).map((b) => ({
       ...b,
     })),
   };
@@ -205,6 +210,7 @@ interface SettingsDialogProps {
   onLiveThemeChange: (theme: ThemeMode) => void;
   onSave: (next: UserSettings) => Promise<void>;
   onRedetect: () => Promise<void>;
+  onRequestCreateBot?: () => void;
 }
 
 export function SettingsDialog({
@@ -231,10 +237,10 @@ export function SettingsDialog({
   onLiveThemeChange,
   onSave,
   onRedetect,
+  onRequestCreateBot,
 }: SettingsDialogProps) {
   const { t } = useI18n();
   const [uploading, setUploading] = useState(false);
-  const fileRef = useRef<HTMLInputElement>(null);
   const uploadEpoch = useRef(0);
   const wasOpenRef = useRef(false);
   const [tab, setTab] = useState<SettingsTab>(initialTab);
@@ -251,6 +257,9 @@ export function SettingsDialog({
     null,
   );
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
+  const [avatarEditingBotId, setAvatarEditingBotId] = useState<string | null>(
+    null,
+  );
   const [wfArgsDraft, setWfArgsDraft] = useState<Record<string, string>>({});
 
   // Sync draft when modal opens or server settings arrive cleanly.
@@ -278,6 +287,7 @@ export function SettingsDialog({
     setUseCustomEditor(detectedEditors.length === 0 || !matchesDetected);
     setEditingWorkflowId(null);
     setEditingBotId(null);
+    setAvatarEditingBotId(null);
     const argsMap: Record<string, string> = {};
     for (const wf of base.workflows) {
       argsMap[wf.id] = formatArgs(wf.verify_args);
@@ -419,28 +429,6 @@ export function SettingsDialog({
 
   const draftBots = draft.bots ?? DEFAULT_BOTS;
 
-  const handleAddBot = () => {
-    const id = `bot-${Date.now().toString(36)}`;
-    const nextAvatar: BotAvatarId =
-      BOT_AVATAR_OPTIONS[draftBots.length % BOT_AVATAR_OPTIONS.length].id;
-    const next: BotProfile = {
-      id,
-      name: t("settings.botDefaultName"),
-      role: t("settings.botDefaultRole"),
-      avatar: nextAvatar,
-      driver: draft.default_driver === "compare" ? "claude" : draft.default_driver,
-      sandbox_tier: draft.default_sandbox_tier,
-      persona_prompt: "",
-      enabled: true,
-      builtin: false,
-    };
-    setDraft((prev) => ({
-      ...prev,
-      bots: [...(prev.bots ?? DEFAULT_BOTS), next],
-    }));
-    setEditingBotId(id);
-  };
-
   const updateBot = (id: string, patch: Partial<BotProfile>) => {
     setDraft((prev) => ({
       ...prev,
@@ -450,21 +438,22 @@ export function SettingsDialog({
     }));
   };
 
-  const uploadAvatar = async (id: string, file: File) => {
-    if (!token || uploading) return;
+  const uploadAvatarFile = async (file: File): Promise<BotAvatarId | null> => {
+    if (!token || uploading) return null;
     const epoch = uploadEpoch.current;
     const notice = toast.loading(t("bot.uploading"));
     setUploading(true);
     try {
       const res = await uploadCustomAvatar(token, file);
-      if (epoch !== uploadEpoch.current) return;
+      if (epoch !== uploadEpoch.current) return null;
       if (!res.ok || !/^custom:[a-f0-9]{16,32}\.(png|jpg|webp)$/.test(res.avatar_id)) {
         throw new Error(t("bot.uploadError"));
       }
-      updateBot(id, { avatar: res.avatar_id as BotAvatarId });
       toast.success(t("bot.uploaded"));
+      return res.avatar_id as BotAvatarId;
     } catch (error) {
       toast.error(t("bot.uploadError"), { description: String(error) });
+      return null;
     } finally {
       toast.dismiss(notice);
       if (epoch === uploadEpoch.current) setUploading(false);
@@ -1340,7 +1329,7 @@ export function SettingsDialog({
                               transition={COLLAPSE_TRANSITION}
                               className="overflow-hidden"
                             >
-                            <div className="flex flex-col gap-3 border-t border-border pt-3">
+                            <div className="flex flex-col gap-3 border-t border-border px-1.5 pb-1.5 pt-3">
                               <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
                                 <div className="flex flex-col gap-1">
                                   <label className="text-[11px] font-medium text-fg-muted">
@@ -1563,7 +1552,30 @@ export function SettingsDialog({
                 )}
               </div>
             )}
-            {tab === "team" && (
+            {tab === "team" && (() => {
+              const avatarTarget = avatarEditingBotId
+                ? draftBots.find((b) => b.id === avatarEditingBotId) ?? null
+                : null;
+              if (avatarTarget) {
+                return (
+                  <AvatarStudioPanel
+                    key={avatarTarget.id}
+                    botName={avatarTarget.name}
+                    initialAvatar={avatarTarget.avatar}
+                    saving={saving}
+                    uploading={uploading}
+                    canUpload={hasToken && canEditServerFields}
+                    onUploadCustom={uploadAvatarFile}
+                    onSave={(nextAvatar) => {
+                      updateBot(avatarTarget.id, { avatar: nextAvatar });
+                      toast.success(t("avatarStudio.saved"));
+                      setAvatarEditingBotId(null);
+                    }}
+                    onCancel={() => setAvatarEditingBotId(null)}
+                  />
+                );
+              }
+              return (
               <div className="flex flex-col gap-4">
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <p className="max-w-md text-xs leading-relaxed text-fg-muted">
@@ -1573,7 +1585,10 @@ export function SettingsDialog({
                     variant="outline"
                     size="sm"
                     disabled={!canEditServerFields}
-                    onClick={handleAddBot}
+                    onClick={() => {
+                      onOpenChange(false);
+                      onRequestCreateBot?.();
+                    }}
                   >
                     <Plus className="h-3.5 w-3.5" />
                     {t("settings.addBot")}
@@ -1595,7 +1610,26 @@ export function SettingsDialog({
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                              <BotAvatar avatar={bot.avatar} size={32} />
+                              <Tip label={t("avatarStudio.clickToEdit")} side="top">
+                                <Button
+                                  data-no-press-scale
+                                  variant="ghost"
+                                  type="button"
+                                  disabled={!canEditServerFields}
+                                  onClick={() => setAvatarEditingBotId(bot.id)}
+                                  aria-label={t("avatarStudio.clickToEdit")}
+                                  className="group/av relative h-9 w-9 shrink-0 rounded-xl p-0 hover:bg-transparent"
+                                >
+                                  <BotAvatar
+                                    avatar={bot.avatar}
+                                    size={36}
+                                    label={bot.name}
+                                  />
+                                  <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/55 text-white opacity-0 transition-opacity group-hover/av:opacity-100">
+                                    <PencilSimple className="h-3.5 w-3.5" />
+                                  </span>
+                                </Button>
+                              </Tip>
                               <div className="min-w-0 flex-1">
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <span className="truncate text-xs font-semibold text-fg">
@@ -1631,17 +1665,15 @@ export function SettingsDialog({
                               >
                                 <PencilSimple className="h-3.5 w-3.5" />
                               </Button>
-                              {!bot.builtin && (
-                                <Button
-                                  variant="ghost"
-                                  size="icon-sm"
-                                  disabled={!canEditServerFields}
-                                  onClick={() => deleteBot(bot.id)}
-                                  aria-label={t("common.delete")}
-                                >
-                                  <Trash className="h-3.5 w-3.5 text-status-danger" />
-                                </Button>
-                              )}
+                              <Button
+                                variant="ghost"
+                                size="icon-sm"
+                                disabled={!canEditServerFields}
+                                onClick={() => deleteBot(bot.id)}
+                                aria-label={t("common.delete")}
+                              >
+                                <Trash className="h-3.5 w-3.5 text-status-danger" />
+                              </Button>
                               <Switch
                                 checked={bot.enabled}
                                 disabled={!canEditServerFields}
@@ -1663,7 +1695,7 @@ export function SettingsDialog({
                                 transition={COLLAPSE_TRANSITION}
                                 className="overflow-hidden"
                               >
-                                <div className="flex flex-col gap-3 border-t border-border pt-3">
+                                <div className="flex flex-col gap-3 border-t border-border px-1.5 pb-1.5 pt-3">
                                   <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
                                     <div className="flex flex-col gap-1">
                                       <label className="text-[11px] font-medium text-fg-muted">
@@ -1690,55 +1722,6 @@ export function SettingsDialog({
                                           })
                                         }
                                       />
-                                    </div>
-                                  </div>
-
-                                  <div className="flex flex-col gap-1.5">
-                                    <label className="text-[11px] font-medium text-fg-muted">
-                                      {t("settings.botAvatar")}
-                                    </label>
-                                    <div className="flex flex-wrap items-center gap-2">
-                                      {BOT_AVATAR_OPTIONS.map((opt) => {
-                                        const selected = bot.avatar === opt.id;
-                                        return (
-                                          <Button variant="ghost"
-                                            key={opt.id}
-                                            aria-pressed={selected}
-                                            disabled={uploading}
-                                            type="button"
-                                            title={t(opt.labelKey)}
-                                            onClick={() =>
-                                              updateBot(bot.id, {
-                                                avatar: opt.id,
-                                              })
-                                            }
-                                            className={cn(
-                                              "h-auto justify-start whitespace-normal p-0 press-scale inline-flex items-center gap-1.5 rounded-full border p-1 pr-2.5 text-[11px]",
-                                              selected
-                                                ? "border-accent bg-accent-soft text-fg"
-                                                : "border-border bg-bg-surface text-fg-muted hover:border-border-strong",
-                                            )}
-                                          >
-                                            <BotAvatar
-                                              avatar={opt.id}
-                                              size={26}
-                                            />
-                                            <span>{t(opt.labelKey)}</span>
-                                          </Button>
-                                        );
-                                      })}
-                                      {/* shadcn-file-input */}
-                                      <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden"
-                                        ref={fileRef} onChange={(e) => {
-                                          const file = e.target.files?.[0];
-                                          e.target.value = "";
-                                          if (file) void uploadAvatar(bot.id, file);
-                                        }} />
-                                      <Button type="button" variant="outline" className="rounded-full" disabled={!hasToken || uploading || saving}
-                                        onClick={() => fileRef.current?.click()}>
-                                        <Upload size={14} />
-                                        {t(uploading ? "bot.uploading" : "bot.upload")}
-                                      </Button>
                                     </div>
                                   </div>
 
@@ -1896,7 +1879,8 @@ export function SettingsDialog({
                   </div>
                 )}
               </div>
-            )}
+              );
+            })()}
             </motion.div>
             </AnimatePresence>
           </div>

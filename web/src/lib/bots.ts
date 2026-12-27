@@ -6,6 +6,7 @@ import type {
   ViewsSnapshot,
 } from "./types";
 import { getAttemptDriver, getAttemptMeta } from "./selectors";
+import { isValidAvatarKitId } from "./avatar-kit";
 
 export interface ResolvedBot {
   id: string;
@@ -107,6 +108,9 @@ function safeAvatar(val?: string | null): BotAvatarId {
   if (raw && VALID_AVATARS.has(raw)) {
     return raw as BotAvatarId;
   }
+  if (isValidAvatarKitId(raw)) {
+    return raw as BotAvatarId;
+  }
   if (raw.startsWith("custom:")) {
     const file = raw.slice("custom:".length);
     if (/^[a-f0-9]{16,32}\.(png|jpg|webp)$/.test(file)) {
@@ -127,7 +131,7 @@ function toResolved(b: BotProfile): ResolvedBot {
 }
 
 export function getAvailableBots(settings: UserSettings | null): BotProfile[] {
-  if (settings?.bots && settings.bots.length > 0) {
+  if (settings && Array.isArray(settings.bots)) {
     return settings.bots;
   }
   return DEFAULT_BOTS;

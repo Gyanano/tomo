@@ -20,7 +20,8 @@ export type BotAvatarId =
   | "otter-sky"
   | "fox-amber"
   | "owl-emerald"
-  | `custom:${string}`;
+  | `custom:${string}`
+  | `kit:${string}`;
 
 export interface BotProfile {
   id: string;
