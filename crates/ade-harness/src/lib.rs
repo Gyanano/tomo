@@ -1,8 +1,13 @@
+pub mod api_driver;
 pub mod driver;
 pub mod filter;
 pub mod sandbox;
 pub mod supervisor;
 
+pub use api_driver::{
+    test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
+    DirectApiDriver,
+};
 pub use driver::{
     build_claude_args, build_claude_args_with_tier, build_codex_args, build_cursor_args,
     build_gemini_args, build_opencode_args, build_pi_args, detect_installed_clis,

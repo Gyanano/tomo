@@ -191,6 +191,12 @@ export function App() {
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [settingsPath, setSettingsPath] = useState("~/.tomo/settings.json");
   const [settingsClis, setSettingsClis] = useState<string[] | null>(null);
+  const [readyApiProviders, setReadyApiProviders] = useState<string[] | null>(
+    null,
+  );
+  const [apiProviderStatus, setApiProviderStatus] = useState<
+    Record<string, import("./lib/types").ApiProviderStatus>
+  >({});
   const [detectedEditors, setDetectedEditors] = useState<DetectedEditor[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [unifiedInbox, setUnifiedInbox] = useState<UnifiedInboxResponse | null>(
@@ -305,6 +311,10 @@ export function App() {
   const installedClis = useMemo(
     () => settingsClis ?? views?.installed_clis ?? [],
     [settingsClis, views?.installed_clis],
+  );
+  const effectiveReadyApiProviders = useMemo(
+    () => readyApiProviders ?? views?.ready_api_providers ?? [],
+    [readyApiProviders, views?.ready_api_providers],
   );
 
   // Track desktop breakpoint for ResizablePanelGroup vs Sheet drawers.
@@ -661,6 +671,12 @@ export function App() {
       setSettings(data.settings);
       setSettingsPath(data.settings_path);
       setSettingsClis(data.installed_clis);
+      if (data.ready_api_providers) {
+        setReadyApiProviders(data.ready_api_providers);
+      }
+      if (data.api_provider_status) {
+        setApiProviderStatus(data.api_provider_status);
+      }
       setDetectedEditors(data.detected_editors);
       setKernelLocks(data.kernel_locks);
 
@@ -972,6 +988,12 @@ export function App() {
           const res = await saveSettings(token, merged);
           settingsRef.current = res.settings;
           setSettings(res.settings);
+          if (res.ready_api_providers) {
+            setReadyApiProviders(res.ready_api_providers);
+          }
+          if (res.api_provider_status) {
+            setApiProviderStatus(res.api_provider_status);
+          }
           setLanguageSetting(res.settings.language);
           setThemeMode(res.settings.theme);
           toast.success(t("settings.settingsSaved"));
@@ -2069,7 +2091,9 @@ export function App() {
               views={views}
               settings={settings}
               installedClis={installedClis}
+              readyApiProviders={effectiveReadyApiProviders}
               onOpenProviderSettings={() => openSettings("models")}
+              onOpenPalette={() => setPaletteOpen(true)}
               token={token}
               repoPath={activeChatTargetRepo}
               hasToken={hasToken}
@@ -2124,9 +2148,7 @@ export function App() {
                 ) : null
               }
               rightSidebarOpen={inspectorOpen}
-              onToggleRightSidebar={
-                !isTauri ? () => setInspectorOpen((prev) => !prev) : undefined
-              }
+              onToggleRightSidebar={() => setInspectorOpen((prev) => !prev)}
             />
           ) : activeView === "threads" ? (
             composing || selectedWorkItemId === null ? (
@@ -2300,30 +2322,6 @@ export function App() {
                     TOMO
                   </span>
                 </div>
-                <div className="flex items-center gap-1" data-no-drag>
-                  <Tip label={t("sidebar.paletteShortcut")} side="bottom">
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      className="h-7 w-7 text-fg-muted hover:text-fg"
-                      onClick={() => setPaletteOpen(true)}
-                      aria-label={t("sidebar.openPalette")}
-                    >
-                      <Command className="h-4 w-4" />
-                    </Button>
-                  </Tip>
-                  <Tip label={t("rightSidebar.toggle")} side="bottom">
-                    <Button
-                      variant={inspectorOpen ? "secondary" : "ghost"}
-                      size="icon-sm"
-                      className="h-7 w-7"
-                      onClick={() => setInspectorOpen((prev) => !prev)}
-                      aria-label={t("rightSidebar.toggle")}
-                    >
-                      <SidebarSimple className="h-4 w-4 -scale-x-100" />
-                    </Button>
-                  </Tip>
-                </div>
               </header>
             )}
             <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -2460,6 +2458,8 @@ export function App() {
               settings={settings}
               settingsPath={settingsPath}
               installedClis={installedClis}
+              readyApiProviders={effectiveReadyApiProviders}
+              apiProviderStatus={apiProviderStatus}
               detectedEditors={detectedEditors}
               projects={projects}
               kernelLocks={kernelLocks}
@@ -2497,6 +2497,7 @@ export function App() {
               defaultSandboxTier={settings?.default_sandbox_tier ?? "native"}
               projects={projects}
               installedClis={installedClis}
+              readyApiProviders={effectiveReadyApiProviders}
               onOpenProviderSettings={() => openSettings("models")}
               onOpenChange={(open) => {
                 if (!open) setActiveBotModal(null);

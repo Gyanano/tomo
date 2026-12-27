@@ -1,0 +1,1203 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ade_proto::{ActorEvent, ActorEventEnvelope, SessionRef};
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::oneshot;
+
+use crate::driver::{
+    allocate_driver_instance_id, push_envelope, ActorHandler, SteerOutcome, TurnStartSpec,
+    MAX_VERBATIM_ASSISTANT_BYTES,
+};
+use crate::sandbox::HarnessError;
+
+const DEFAULT_TURN_TIMEOUT_SECS: u64 = 180;
+const TEST_CONNECTION_TIMEOUT_SECS: u64 = 15;
+const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+const MAX_ERROR_BODY_CHARS: usize = 240;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiVendor {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    DeepSeek,
+}
+
+impl ApiVendor {
+    pub const ALL: &'static [ApiVendor] = &[
+        ApiVendor::OpenAi,
+        ApiVendor::Anthropic,
+        ApiVendor::Gemini,
+        ApiVendor::DeepSeek,
+    ];
+
+    pub fn from_driver_id(id: &str) -> Option<Self> {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "openai_api" => Some(Self::OpenAi),
+            "anthropic_api" => Some(Self::Anthropic),
+            "gemini_api" => Some(Self::Gemini),
+            "deepseek_api" => Some(Self::DeepSeek),
+            _ => None,
+        }
+    }
+
+    pub fn from_vendor_key(key: &str) -> Option<Self> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "openai" | "openai_api" => Some(Self::OpenAi),
+            "anthropic" | "anthropic_api" => Some(Self::Anthropic),
+            "gemini" | "gemini_api" => Some(Self::Gemini),
+            "deepseek" | "deepseek_api" => Some(Self::DeepSeek),
+            _ => None,
+        }
+    }
+
+    pub fn driver_id(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai_api",
+            Self::Anthropic => "anthropic_api",
+            Self::Gemini => "gemini_api",
+            Self::DeepSeek => "deepseek_api",
+        }
+    }
+
+    pub fn vendor_key(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::DeepSeek => "deepseek",
+        }
+    }
+
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::DeepSeek => "DeepSeek",
+        }
+    }
+
+    pub fn default_base_url(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            Self::DeepSeek => "https://api.deepseek.com",
+        }
+    }
+
+    pub fn default_model(&self) -> &'static str {
+        match self {
+            Self::OpenAi => "gpt-5.4",
+            Self::Anthropic => "claude-sonnet-4-6",
+            Self::Gemini => "gemini-2.5-pro",
+            Self::DeepSeek => "deepseek-reasoner",
+        }
+    }
+
+    pub fn env_var_names(&self) -> &'static [&'static str] {
+        match self {
+            Self::OpenAi => &["OPENAI_API_KEY"],
+            Self::Anthropic => &["ANTHROPIC_API_KEY"],
+            Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::DeepSeek => &["DEEPSEEK_API_KEY"],
+        }
+    }
+
+    pub fn primary_env_var(&self) -> &'static str {
+        self.env_var_names()[0]
+    }
+
+    pub fn resolve_env_api_key(&self) -> Option<(&'static str, String)> {
+        for name in self.env_var_names() {
+            if let Ok(val) = std::env::var(name) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some((*name, trimmed.to_string()));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ApiTurnConfig {
+    pub vendor: ApiVendor,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub reasoning_effort: String,
+    pub system_prompt: Option<String>,
+    pub proxy_env_overrides: BTreeMap<String, String>,
+    pub auto_system_proxy: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApiConnectionTestResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub message: String,
+    pub model: String,
+}
+
+pub fn redact_secret(text: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return text.to_string();
+    }
+    text.replace(trimmed, "[REDACTED]")
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn normalize_base_url(vendor: ApiVendor, raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        vendor.default_base_url().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_model(vendor: ApiVendor, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        vendor.default_model().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_effort(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => "off",
+        "low" => "low",
+        "high" => "high",
+        _ => "medium",
+    }
+}
+
+fn is_openai_reasoning_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+        || lower.starts_with("gpt-5")
+}
+
+fn anthropic_thinking_budget(effort: &str) -> Option<u32> {
+    match effort {
+        "low" => Some(2048),
+        "medium" => Some(8192),
+        "high" => Some(16384),
+        _ => None,
+    }
+}
+
+fn gemini_thinking_budget(effort: &str) -> Option<u32> {
+    match effort {
+        "low" => Some(1024),
+        "medium" => Some(8192),
+        "high" => Some(24576),
+        _ => None,
+    }
+}
+
+fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
+    let val = headers.get("retry-after")?.to_str().ok()?.trim();
+    let secs = val.parse::<u64>().ok()?;
+    Some(secs.saturating_mul(1000))
+}
+
+fn find_proxy_override(proxy_env: &BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(v) = proxy_env.get(*k) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn build_http_client(
+    timeout: Duration,
+    auto_system_proxy: bool,
+    proxy_env: &BTreeMap<String, String>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().timeout(timeout);
+    let has_explicit = find_proxy_override(proxy_env, &["HTTPS_PROXY", "https_proxy"]).is_some()
+        || find_proxy_override(proxy_env, &["HTTP_PROXY", "http_proxy"]).is_some()
+        || find_proxy_override(proxy_env, &["ALL_PROXY", "all_proxy"]).is_some();
+
+    if has_explicit {
+        let no_proxy = find_proxy_override(proxy_env, &["NO_PROXY", "no_proxy"])
+            .and_then(|s| reqwest::NoProxy::from_string(&s));
+        if let Some(all) = find_proxy_override(proxy_env, &["ALL_PROXY", "all_proxy"]) {
+            let mut p = reqwest::Proxy::all(&all)
+                .map_err(|e| format!("invalid ALL_PROXY URL: {e}"))?;
+            if let Some(np) = no_proxy.clone() {
+                p = p.no_proxy(Some(np));
+            }
+            builder = builder.proxy(p);
+        }
+        if let Some(http) = find_proxy_override(proxy_env, &["HTTP_PROXY", "http_proxy"]) {
+            let mut p = reqwest::Proxy::http(&http)
+                .map_err(|e| format!("invalid HTTP_PROXY URL: {e}"))?;
+            if let Some(np) = no_proxy.clone() {
+                p = p.no_proxy(Some(np));
+            }
+            builder = builder.proxy(p);
+        }
+        if let Some(https) = find_proxy_override(proxy_env, &["HTTPS_PROXY", "https_proxy"]) {
+            let mut p = reqwest::Proxy::https(&https)
+                .map_err(|e| format!("invalid HTTPS_PROXY URL: {e}"))?;
+            if let Some(np) = no_proxy {
+                p = p.no_proxy(Some(np));
+            }
+            builder = builder.proxy(p);
+        }
+    } else if !auto_system_proxy {
+        builder = builder.no_proxy();
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("failed to build HTTP client: {e}"))
+}
+
+pub fn build_request_endpoint(vendor: ApiVendor, base_url: &str, model: &str) -> String {
+    let base = normalize_base_url(vendor, base_url);
+    let m = normalize_model(vendor, model);
+    match vendor {
+        ApiVendor::OpenAi | ApiVendor::DeepSeek => format!("{base}/chat/completions"),
+        ApiVendor::Anthropic => {
+            if base.ends_with("/v1") {
+                format!("{base}/messages")
+            } else {
+                format!("{base}/v1/messages")
+            }
+        }
+        ApiVendor::Gemini => format!("{base}/models/{m}:generateContent"),
+    }
+}
+
+pub fn build_test_endpoint(vendor: ApiVendor, base_url: &str, model: &str) -> String {
+    let base = normalize_base_url(vendor, base_url);
+    let m = normalize_model(vendor, model);
+    match vendor {
+        ApiVendor::OpenAi | ApiVendor::DeepSeek => format!("{base}/models"),
+        ApiVendor::Anthropic => {
+            if base.ends_with("/v1") {
+                format!("{base}/models")
+            } else {
+                format!("{base}/v1/models")
+            }
+        }
+        ApiVendor::Gemini => format!("{base}/models/{m}"),
+    }
+}
+
+pub fn build_request_payload(
+    vendor: ApiVendor,
+    model: &str,
+    prompt: &str,
+    system_prompt: Option<&str>,
+    reasoning_effort: &str,
+) -> Value {
+    let m = normalize_model(vendor, model);
+    let effort = normalize_effort(reasoning_effort);
+    let sys = system_prompt.map(str::trim).filter(|s| !s.is_empty());
+
+    match vendor {
+        ApiVendor::OpenAi => {
+            let mut messages = Vec::new();
+            if let Some(s) = sys {
+                messages.push(json!({ "role": "system", "content": s }));
+            }
+            messages.push(json!({ "role": "user", "content": prompt }));
+            let mut body = json!({
+                "model": m,
+                "messages": messages,
+            });
+            if matches!(effort, "low" | "medium" | "high") && is_openai_reasoning_model(&m) {
+                body["reasoning_effort"] = json!(effort);
+            }
+            body
+        }
+        ApiVendor::DeepSeek => {
+            let mut messages = Vec::new();
+            if let Some(s) = sys {
+                messages.push(json!({ "role": "system", "content": s }));
+            }
+            messages.push(json!({ "role": "user", "content": prompt }));
+            json!({
+                "model": m,
+                "messages": messages,
+            })
+        }
+        ApiVendor::Anthropic => {
+            let budget = anthropic_thinking_budget(effort);
+            let max_tokens = if budget.is_some() { 16384 } else { 8192 };
+            let mut body = json!({
+                "model": m,
+                "max_tokens": max_tokens,
+                "messages": [{ "role": "user", "content": prompt }],
+            });
+            if let Some(s) = sys {
+                body["system"] = json!(s);
+            }
+            if let Some(b) = budget {
+                body["thinking"] = json!({
+                    "type": "enabled",
+                    "budget_tokens": b,
+                });
+            }
+            body
+        }
+        ApiVendor::Gemini => {
+            let mut body = json!({
+                "contents": [{
+                    "role": "user",
+                    "parts": [{ "text": prompt }],
+                }],
+            });
+            if let Some(s) = sys {
+                body["systemInstruction"] = json!({
+                    "parts": [{ "text": s }],
+                });
+            }
+            if let Some(budget) = gemini_thinking_budget(effort) {
+                body["generationConfig"] = json!({
+                    "thinkingConfig": {
+                        "thinkingBudget": budget,
+                    }
+                });
+            }
+            body
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedApiResponse {
+    pub text: String,
+    pub thinking: Option<String>,
+}
+
+pub fn parse_api_response(vendor: ApiVendor, body: &Value) -> Result<ParsedApiResponse, String> {
+    match vendor {
+        ApiVendor::OpenAi | ApiVendor::DeepSeek => {
+            let msg = body
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("message"))
+                .ok_or_else(|| "missing choices[0].message in API response".to_string())?;
+            let text = match msg.get("content") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => String::new(),
+            };
+            let thinking = msg
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            Ok(ParsedApiResponse { text, thinking })
+        }
+        ApiVendor::Anthropic => {
+            let blocks = body
+                .get("content")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "missing content array in Anthropic response".to_string())?;
+            let mut texts = Vec::new();
+            let mut thoughts = Vec::new();
+            for block in blocks {
+                let kind = block.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind {
+                    "text" => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            texts.push(t);
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                            let tr = t.trim();
+                            if !tr.is_empty() {
+                                thoughts.push(tr);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let thinking = if thoughts.is_empty() {
+                None
+            } else {
+                Some(thoughts.join("\n"))
+            };
+            Ok(ParsedApiResponse {
+                text: texts.join("\n"),
+                thinking,
+            })
+        }
+        ApiVendor::Gemini => {
+            let parts = body
+                .get("candidates")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|c| c.get("content"))
+                .and_then(|c| c.get("parts"))
+                .and_then(Value::as_array)
+                .ok_or_else(|| "missing candidates[0].content.parts in Gemini response".to_string())?;
+            let mut texts = Vec::new();
+            let mut thoughts = Vec::new();
+            for part in parts {
+                let is_thought = part.get("thought").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                    if is_thought {
+                        let tr = t.trim();
+                        if !tr.is_empty() {
+                            thoughts.push(tr);
+                        }
+                    } else {
+                        texts.push(t);
+                    }
+                }
+            }
+            let thinking = if thoughts.is_empty() {
+                None
+            } else {
+                Some(thoughts.join("\n"))
+            };
+            Ok(ParsedApiResponse {
+                text: texts.join("\n"),
+                thinking,
+            })
+        }
+    }
+}
+
+fn build_auth_headers(vendor: ApiVendor, api_key: &str) -> Result<HeaderMap, String> {
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Err(format!("missing API key for {}", vendor.display_name()));
+    }
+    match vendor {
+        ApiVendor::OpenAi | ApiVendor::DeepSeek => {
+            let val = HeaderValue::from_str(&format!("Bearer {trimmed}"))
+                .map_err(|_| "API key contains invalid HTTP header characters".to_string())?;
+            headers.insert(AUTHORIZATION, val);
+        }
+        ApiVendor::Anthropic => {
+            let val = HeaderValue::from_str(trimmed)
+                .map_err(|_| "API key contains invalid HTTP header characters".to_string())?;
+            headers.insert("x-api-key", val);
+            headers.insert(
+                "anthropic-version",
+                HeaderValue::from_static(ANTHROPIC_API_VERSION),
+            );
+        }
+        ApiVendor::Gemini => {
+            let val = HeaderValue::from_str(trimmed)
+                .map_err(|_| "API key contains invalid HTTP header characters".to_string())?;
+            headers.insert("x-goog-api-key", val);
+        }
+    }
+    Ok(headers)
+}
+
+fn extract_error_detail(body: &str, api_key: &str) -> String {
+    let parsed_msg = serde_json::from_str::<Value>(body).ok().and_then(|v| {
+        v.get("error")
+            .and_then(|e| e.get("message").or(Some(e)))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| v.get("message").and_then(Value::as_str).map(str::to_string))
+    });
+    let raw = parsed_msg.unwrap_or_else(|| body.trim().to_string());
+    let redacted = redact_secret(&raw, api_key);
+    truncate_chars(&redacted, MAX_ERROR_BODY_CHARS)
+}
+
+pub async fn test_api_provider_connection(cfg: &ApiTurnConfig) -> ApiConnectionTestResult {
+    let model = normalize_model(cfg.vendor, &cfg.model);
+    let api_key = cfg.api_key.trim();
+    if api_key.is_empty() {
+        return ApiConnectionTestResult {
+            ok: false,
+            latency_ms: 0,
+            message: format!("No API key configured for {}", cfg.vendor.display_name()),
+            model,
+        };
+    }
+
+    let client = match build_http_client(
+        Duration::from_secs(TEST_CONNECTION_TIMEOUT_SECS),
+        cfg.auto_system_proxy,
+        &cfg.proxy_env_overrides,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return ApiConnectionTestResult {
+                ok: false,
+                latency_ms: 0,
+                message: redact_secret(&e, api_key),
+                model,
+            };
+        }
+    };
+
+    let headers = match build_auth_headers(cfg.vendor, api_key) {
+        Ok(h) => h,
+        Err(e) => {
+            return ApiConnectionTestResult {
+                ok: false,
+                latency_ms: 0,
+                message: redact_secret(&e, api_key),
+                model,
+            };
+        }
+    };
+
+    let endpoint = build_test_endpoint(cfg.vendor, &cfg.base_url, &model);
+    let started = Instant::now();
+    let resp = match client.get(&endpoint).headers(headers).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return ApiConnectionTestResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: truncate_chars(&redact_secret(&e.to_string(), api_key), MAX_ERROR_BODY_CHARS),
+                model,
+            };
+        }
+    };
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let status = resp.status();
+    if status.is_success() {
+        ApiConnectionTestResult {
+            ok: true,
+            latency_ms,
+            message: format!(
+                "{} reachable ({} ms)",
+                cfg.vendor.display_name(),
+                latency_ms
+            ),
+            model,
+        }
+    } else {
+        let body = resp.text().await.unwrap_or_default();
+        let detail = extract_error_detail(&body, api_key);
+        let message = if detail.is_empty() {
+            format!("HTTP {}", status.as_u16())
+        } else {
+            format!("HTTP {}: {}", status.as_u16(), detail)
+        };
+        ApiConnectionTestResult {
+            ok: false,
+            latency_ms,
+            message,
+            model,
+        }
+    }
+}
+
+struct DirectApiActorHandler {
+    driver_instance_id: u64,
+    events: Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
+    session_ref: Arc<Mutex<Option<SessionRef>>>,
+    verbatim_assistant: Arc<Mutex<Option<String>>>,
+    stopped: Arc<AtomicBool>,
+    cancel_tx: Option<oneshot::Sender<()>>,
+    queued_steers: Vec<(u64, String)>,
+}
+
+impl ActorHandler for DirectApiActorHandler {
+    fn poll_domain_event(&mut self) -> Option<ActorEventEnvelope> {
+        self.events.lock().ok()?.pop_front()
+    }
+
+    fn send_steer(&mut self, command_seq: u64, instruction: &str) -> Result<SteerOutcome, HarnessError> {
+        self.queued_steers
+            .push((command_seq, instruction.to_string()));
+        Ok(SteerOutcome::QueuedForNextTurn { command_seq })
+    }
+
+    fn cancel_turn(&mut self) -> Result<(), HarnessError> {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+        Ok(())
+    }
+
+    fn session_ref(&self) -> Option<SessionRef> {
+        self.session_ref.lock().ok().and_then(|s| s.clone())
+    }
+
+    fn is_process_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn driver_instance_id(&self) -> u64 {
+        self.driver_instance_id
+    }
+
+    fn verbatim_assistant_output(&self) -> Option<String> {
+        self.verbatim_assistant.lock().ok().and_then(|v| v.clone())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DirectApiDriver;
+
+impl DirectApiDriver {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub fn start_api_turn(
+        &self,
+        spec: &TurnStartSpec,
+        cfg: ApiTurnConfig,
+    ) -> Result<Box<dyn ActorHandler>, HarnessError> {
+        let api_key = cfg.api_key.trim().to_string();
+        if api_key.is_empty() {
+            return Err(HarnessError::Driver(format!(
+                "missing API key for {} ({})",
+                cfg.vendor.display_name(),
+                cfg.vendor.primary_env_var()
+            )));
+        }
+        let client = build_http_client(
+            Duration::from_secs(DEFAULT_TURN_TIMEOUT_SECS),
+            cfg.auto_system_proxy,
+            &cfg.proxy_env_overrides,
+        )
+        .map_err(|e| HarnessError::Driver(redact_secret(&e, &api_key)))?;
+        let headers = build_auth_headers(cfg.vendor, &api_key)
+            .map_err(|e| HarnessError::Driver(redact_secret(&e, &api_key)))?;
+
+        let model = normalize_model(cfg.vendor, &cfg.model);
+        let effort = normalize_effort(&cfg.reasoning_effort);
+        let endpoint = build_request_endpoint(cfg.vendor, &cfg.base_url, &model);
+        let payload = build_request_payload(
+            cfg.vendor,
+            &model,
+            &spec.prompt,
+            cfg.system_prompt.as_deref(),
+            effort,
+        );
+
+        let driver_instance_id = allocate_driver_instance_id();
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let session_ref = Arc::new(Mutex::new(Some(SessionRef {
+            harness: cfg.vendor.driver_id().to_string(),
+            cli_version: model.clone(),
+            session_id: format!(
+                "{}:{}:{}",
+                cfg.vendor.driver_id(),
+                spec.attempt_id.0,
+                spec.turn_id.0
+            ),
+            last_turn: spec.turn_id,
+        })));
+        let verbatim_assistant = Arc::new(Mutex::new(None));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+
+        let events_bg = events.clone();
+        let verbatim_bg = verbatim_assistant.clone();
+        let stopped_bg = stopped.clone();
+        let attempt_id = spec.attempt_id;
+        let epoch = spec.epoch;
+        let turn_id = spec.turn_id;
+        let vendor = cfg.vendor;
+
+        tokio::spawn(async move {
+            let mut next_seq = 1u64;
+            push_envelope(
+                &events_bg,
+                attempt_id,
+                epoch,
+                turn_id,
+                driver_instance_id,
+                &mut next_seq,
+                ActorEvent::ProgressUpdated {
+                    summary: format!(
+                        "[api] {} / {} (thinking={})",
+                        vendor.display_name(),
+                        model,
+                        effort
+                    ),
+                    percent: Some(5),
+                },
+            );
+
+            let req_fut = client.post(&endpoint).headers(headers).json(&payload).send();
+            let resp = tokio::select! {
+                _ = &mut cancel_rx => {
+                    stopped_bg.store(true, Ordering::SeqCst);
+                    push_envelope(
+                        &events_bg,
+                        attempt_id,
+                        epoch,
+                        turn_id,
+                        driver_instance_id,
+                        &mut next_seq,
+                        ActorEvent::TurnTerminated {
+                            exit_code: None,
+                            summary: "turn cancelled".to_string(),
+                            candidate_branch: None,
+                        },
+                    );
+                    return;
+                }
+                res = req_fut => res,
+            };
+
+            let resp = match resp {
+                Ok(r) => r,
+                Err(e) => {
+                    stopped_bg.store(true, Ordering::SeqCst);
+                    let msg = truncate_chars(&redact_secret(&e.to_string(), &api_key), MAX_ERROR_BODY_CHARS);
+                    push_envelope(
+                        &events_bg,
+                        attempt_id,
+                        epoch,
+                        turn_id,
+                        driver_instance_id,
+                        &mut next_seq,
+                        ActorEvent::TurnTerminated {
+                            exit_code: Some(1),
+                            summary: format!("[api] request failed: {msg}"),
+                            candidate_branch: None,
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let status = resp.status();
+            let retry_after_ms = parse_retry_after_ms(resp.headers());
+            let body_text = tokio::select! {
+                _ = &mut cancel_rx => {
+                    stopped_bg.store(true, Ordering::SeqCst);
+                    push_envelope(
+                        &events_bg,
+                        attempt_id,
+                        epoch,
+                        turn_id,
+                        driver_instance_id,
+                        &mut next_seq,
+                        ActorEvent::TurnTerminated {
+                            exit_code: None,
+                            summary: "turn cancelled".to_string(),
+                            candidate_branch: None,
+                        },
+                    );
+                    return;
+                }
+                res = resp.text() => res.unwrap_or_default(),
+            };
+
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                let detail = extract_error_detail(&body_text, &api_key);
+                let reason = format!(
+                    "{} authentication failed (HTTP {}): {}",
+                    vendor.display_name(),
+                    status.as_u16(),
+                    detail
+                );
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    driver_instance_id,
+                    &mut next_seq,
+                    ActorEvent::RateLimitedOrOffline {
+                        reason: reason.clone(),
+                        retry_after_ms: None,
+                        auth_expired: true,
+                    },
+                );
+                stopped_bg.store(true, Ordering::SeqCst);
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    driver_instance_id,
+                    &mut next_seq,
+                    ActorEvent::TurnTerminated {
+                        exit_code: Some(1),
+                        summary: reason,
+                        candidate_branch: None,
+                    },
+                );
+                return;
+            }
+
+            if status.as_u16() == 429 {
+                let detail = extract_error_detail(&body_text, &api_key);
+                let reason = format!(
+                    "{} rate limited (HTTP 429): {}",
+                    vendor.display_name(),
+                    detail
+                );
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    driver_instance_id,
+                    &mut next_seq,
+                    ActorEvent::RateLimitedOrOffline {
+                        reason: reason.clone(),
+                        retry_after_ms,
+                        auth_expired: false,
+                    },
+                );
+                stopped_bg.store(true, Ordering::SeqCst);
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    driver_instance_id,
+                    &mut next_seq,
+                    ActorEvent::TurnTerminated {
+                        exit_code: Some(1),
+                        summary: reason,
+                        candidate_branch: None,
+                    },
+                );
+                return;
+            }
+
+            if !status.is_success() {
+                let detail = extract_error_detail(&body_text, &api_key);
+                stopped_bg.store(true, Ordering::SeqCst);
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    driver_instance_id,
+                    &mut next_seq,
+                    ActorEvent::TurnTerminated {
+                        exit_code: Some(1),
+                        summary: format!(
+                            "{} API error (HTTP {}): {}",
+                            vendor.display_name(),
+                            status.as_u16(),
+                            detail
+                        ),
+                        candidate_branch: None,
+                    },
+                );
+                return;
+            }
+
+            let parsed_json: Value = match serde_json::from_str(&body_text) {
+                Ok(v) => v,
+                Err(e) => {
+                    stopped_bg.store(true, Ordering::SeqCst);
+                    push_envelope(
+                        &events_bg,
+                        attempt_id,
+                        epoch,
+                        turn_id,
+                        driver_instance_id,
+                        &mut next_seq,
+                        ActorEvent::TurnTerminated {
+                            exit_code: Some(1),
+                            summary: format!(
+                                "{} invalid JSON response: {}",
+                                vendor.display_name(),
+                                truncate_chars(&redact_secret(&e.to_string(), &api_key), 160)
+                            ),
+                            candidate_branch: None,
+                        },
+                    );
+                    return;
+                }
+            };
+
+            let parsed = match parse_api_response(vendor, &parsed_json) {
+                Ok(p) => p,
+                Err(e) => {
+                    stopped_bg.store(true, Ordering::SeqCst);
+                    push_envelope(
+                        &events_bg,
+                        attempt_id,
+                        epoch,
+                        turn_id,
+                        driver_instance_id,
+                        &mut next_seq,
+                        ActorEvent::TurnTerminated {
+                            exit_code: Some(1),
+                            summary: format!("{} response parse error: {e}", vendor.display_name()),
+                            candidate_branch: None,
+                        },
+                    );
+                    return;
+                }
+            };
+
+            if let Some(thinking) = parsed.thinking {
+                let preview = truncate_chars(&redact_secret(&thinking, &api_key), 200);
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    driver_instance_id,
+                    &mut next_seq,
+                    ActorEvent::ProgressUpdated {
+                        summary: format!("[thinking] {preview}"),
+                        percent: Some(60),
+                    },
+                );
+            }
+
+            let redacted_reply = redact_secret(&parsed.text, &api_key);
+            if let Ok(mut slot) = verbatim_bg.lock() {
+                *slot = Some(truncate_utf8_bytes(&redacted_reply, MAX_VERBATIM_ASSISTANT_BYTES));
+            }
+            let summary_preview = truncate_chars(&redacted_reply, 240);
+            if !summary_preview.trim().is_empty() {
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    driver_instance_id,
+                    &mut next_seq,
+                    ActorEvent::ProgressUpdated {
+                        summary: format!("[assistant] {summary_preview}"),
+                        percent: Some(95),
+                    },
+                );
+            }
+
+            stopped_bg.store(true, Ordering::SeqCst);
+            push_envelope(
+                &events_bg,
+                attempt_id,
+                epoch,
+                turn_id,
+                driver_instance_id,
+                &mut next_seq,
+                ActorEvent::TurnTerminated {
+                    exit_code: Some(0),
+                    summary: if summary_preview.trim().is_empty() {
+                        format!("{} turn completed", vendor.display_name())
+                    } else {
+                        summary_preview
+                    },
+                    candidate_branch: None,
+                },
+            );
+        });
+
+        Ok(Box::new(DirectApiActorHandler {
+            driver_instance_id,
+            events,
+            session_ref,
+            verbatim_assistant,
+            stopped,
+            cancel_tx: Some(cancel_tx),
+            queued_steers: Vec::new(),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendor_ids_and_defaults_map_cleanly() {
+        assert_eq!(ApiVendor::from_driver_id("openai_api"), Some(ApiVendor::OpenAi));
+        assert_eq!(
+            ApiVendor::from_driver_id("anthropic_api"),
+            Some(ApiVendor::Anthropic)
+        );
+        assert_eq!(ApiVendor::from_driver_id("gemini_api"), Some(ApiVendor::Gemini));
+        assert_eq!(
+            ApiVendor::from_driver_id("deepseek_api"),
+            Some(ApiVendor::DeepSeek)
+        );
+        assert_eq!(ApiVendor::from_driver_id("claude"), None);
+        assert_eq!(ApiVendor::from_vendor_key("gemini"), Some(ApiVendor::Gemini));
+        assert_eq!(ApiVendor::OpenAi.primary_env_var(), "OPENAI_API_KEY");
+        assert_eq!(ApiVendor::Anthropic.primary_env_var(), "ANTHROPIC_API_KEY");
+        assert_eq!(ApiVendor::Gemini.primary_env_var(), "GEMINI_API_KEY");
+        assert_eq!(ApiVendor::DeepSeek.primary_env_var(), "DEEPSEEK_API_KEY");
+    }
+
+    #[test]
+    fn request_payloads_map_reasoning_and_thinking_per_vendor() {
+        let openai = build_request_payload(
+            ApiVendor::OpenAi,
+            "gpt-5.4",
+            "hello",
+            Some("be brief"),
+            "high",
+        );
+        assert_eq!(openai["reasoning_effort"], "high");
+        assert_eq!(openai["messages"][0]["role"], "system");
+        assert_eq!(openai["messages"][1]["content"], "hello");
+
+        let openai_non_reasoning = build_request_payload(
+            ApiVendor::OpenAi,
+            "gpt-4.1",
+            "hello",
+            None,
+            "high",
+        );
+        assert!(openai_non_reasoning.get("reasoning_effort").is_none());
+
+        let anthropic = build_request_payload(
+            ApiVendor::Anthropic,
+            "claude-sonnet-4-6",
+            "hello",
+            Some("sys"),
+            "medium",
+        );
+        assert_eq!(anthropic["thinking"]["type"], "enabled");
+        assert_eq!(anthropic["thinking"]["budget_tokens"], 8192);
+        assert_eq!(anthropic["max_tokens"], 16384);
+        assert_eq!(anthropic["system"], "sys");
+
+        let anthropic_off = build_request_payload(
+            ApiVendor::Anthropic,
+            "claude-sonnet-4-6",
+            "hello",
+            None,
+            "off",
+        );
+        assert!(anthropic_off.get("thinking").is_none());
+        assert_eq!(anthropic_off["max_tokens"], 8192);
+
+        let gemini = build_request_payload(
+            ApiVendor::Gemini,
+            "gemini-2.5-pro",
+            "hello",
+            Some("sys"),
+            "high",
+        );
+        assert_eq!(gemini["generationConfig"]["thinkingConfig"]["thinkingBudget"], 24576);
+        assert_eq!(gemini["systemInstruction"]["parts"][0]["text"], "sys");
+
+        let deepseek = build_request_payload(
+            ApiVendor::DeepSeek,
+            "deepseek-reasoner",
+            "hello",
+            Some("sys"),
+            "high",
+        );
+        assert_eq!(deepseek["model"], "deepseek-reasoner");
+        assert_eq!(deepseek["messages"][0]["content"], "sys");
+    }
+
+    #[test]
+    fn response_parsers_separate_thinking_and_text() {
+        let anthropic_json = json!({
+            "content": [
+                { "type": "thinking", "thinking": "step 1" },
+                { "type": "text", "text": "final answer" }
+            ]
+        });
+        let parsed = parse_api_response(ApiVendor::Anthropic, &anthropic_json).unwrap();
+        assert_eq!(parsed.thinking.as_deref(), Some("step 1"));
+        assert_eq!(parsed.text, "final answer");
+
+        let gemini_json = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "internal thought", "thought": true },
+                        { "text": "visible reply" }
+                    ]
+                }
+            }]
+        });
+        let parsed = parse_api_response(ApiVendor::Gemini, &gemini_json).unwrap();
+        assert_eq!(parsed.thinking.as_deref(), Some("internal thought"));
+        assert_eq!(parsed.text, "visible reply");
+
+        let deepseek_json = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "reasoning_content": "chain of thought",
+                    "content": "done"
+                }
+            }]
+        });
+        let parsed = parse_api_response(ApiVendor::DeepSeek, &deepseek_json).unwrap();
+        assert_eq!(parsed.thinking.as_deref(), Some("chain of thought"));
+        assert_eq!(parsed.text, "done");
+    }
+
+    #[test]
+    fn redaction_strips_api_key_everywhere() {
+        let key = "sk-secret-1234567890";
+        let raw = format!("error authenticating with {key} on server");
+        let redacted = redact_secret(&raw, key);
+        assert!(!redacted.contains(key));
+        assert!(redacted.contains("[REDACTED]"));
+
+        let endpoint = build_request_endpoint(
+            ApiVendor::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta/",
+            "gemini-2.5-pro",
+        );
+        assert_eq!(
+            endpoint,
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+        );
+        assert!(!endpoint.contains("key="));
+    }
+}

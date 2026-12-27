@@ -108,10 +108,6 @@ export function AvatarStudioPanel({
     applySelection(randomizeAvatarKit(selection));
   };
 
-  const handleReset = () => {
-    applySelection({ ...ORIGINAL_AVATAR_KIT });
-  };
-
   const handleFileChange = async (file: File) => {
     if (!onUploadCustom) return;
     const uploaded = await onUploadCustom(file);
@@ -205,15 +201,6 @@ export function AvatarStudioPanel({
             </Button>
           </Tip>
           <Button
-            variant="outline"
-            size="sm"
-            type="button"
-            onClick={handleReset}
-            className="h-7 px-2 text-[11px]"
-          >
-            {t("avatarStudio.resetOriginal")}
-          </Button>
-          <Button
             variant="secondary"
             size="sm"
             type="button"
@@ -228,16 +215,11 @@ export function AvatarStudioPanel({
       </div>
 
       {/* Live Preview Stage */}
-      <div
-        className={cn(
-          "flex flex-col items-center gap-3 rounded-xl border border-border bg-bg-base/70 p-4",
-          !compact && "min-[580px]:flex-row min-[580px]:justify-between",
-        )}
-      >
+      <div className="flex flex-row items-center gap-3.5 rounded-xl border border-border bg-bg-base/70 p-3.5">
         <div
           className={cn(
-            "flex items-center justify-center rounded-xl border border-border/70 bg-bg-surface p-3",
-            compact ? "w-full" : "w-full min-[580px]:w-auto",
+            "flex shrink-0 items-center justify-center rounded-xl border border-border/70 bg-bg-surface p-2.5",
+            compact ? "h-[84px] w-[84px]" : "h-[104px] w-[104px]",
           )}
           style={{
             backgroundImage:
@@ -248,7 +230,7 @@ export function AvatarStudioPanel({
           {customId ? (
             <BotAvatar
               avatar={customId}
-              size={compact ? 96 : 116}
+              size={compact ? 64 : 84}
               label={botName}
             />
           ) : (
@@ -257,16 +239,18 @@ export function AvatarStudioPanel({
               alt={botName}
               className={cn(
                 "select-none object-contain drop-shadow-md",
-                compact ? "h-24 w-24" : "h-[116px] w-[116px]",
+                compact ? "h-16 w-16" : "h-[84px] w-[84px]",
               )}
             />
           )}
         </div>
 
-        <div className="flex min-w-0 flex-1 flex-col items-center gap-2.5 min-[580px]:items-start">
-          <div className="flex flex-col items-center gap-1 min-[580px]:items-start">
-            <span className="text-xs font-semibold text-fg">{titleLabel}</span>
-            <div className="flex flex-wrap items-center justify-center gap-1 min-[580px]:justify-start">
+        <div className="flex min-w-0 flex-1 flex-col items-start gap-2">
+          <div className="flex w-full min-w-0 flex-col items-start gap-1">
+            <span className="truncate text-xs font-semibold text-fg">
+              {titleLabel}
+            </span>
+            <div className="flex flex-wrap items-center justify-start gap-1">
               {traitLabels.map((lbl) => (
                 <Badge
                   key={lbl}
@@ -276,17 +260,6 @@ export function AvatarStudioPanel({
                   {lbl}
                 </Badge>
               ))}
-            </div>
-          </div>
-
-          <div className="flex items-center gap-3 text-[10px] font-mono text-fg-subtle">
-            <div className="flex items-center gap-1">
-              <BotAvatar avatar={effectiveAvatarId} size={24} label={botName} />
-              <span>24</span>
-            </div>
-            <div className="flex items-center gap-1">
-              <BotAvatar avatar={effectiveAvatarId} size={36} label={botName} />
-              <span>36</span>
             </div>
           </div>
 

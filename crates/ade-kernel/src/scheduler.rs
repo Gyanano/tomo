@@ -1796,6 +1796,8 @@ mod tests {
             default_repo_path: None,
             allowed_repo_paths: Vec::new(),
             skills: Vec::new(),
+            model_override: String::new(),
+            reasoning_effort: String::new(),
         });
         let pool = RepoPool::new(
             "sched-token-999".to_string(),

@@ -2026,6 +2026,8 @@ mod tests {
                     default_repo_path: None,
                     allowed_repo_paths: Vec::new(),
                     skills: Vec::new(),
+                    model_override: String::new(),
+                    reasoning_effort: String::new(),
                 });
             }
             if let Some(bot) = s.bots.iter_mut().find(|b| b.id == "bot-mock") {
@@ -2408,6 +2410,8 @@ mod tests {
                     default_repo_path: None,
                     allowed_repo_paths: Vec::new(),
                     skills: Vec::new(),
+                    model_override: String::new(),
+                    reasoning_effort: String::new(),
                 });
             }
         }

@@ -1630,6 +1630,103 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
     assert_eq!(reloaded.default_verify_program, "test");
     assert_eq!(reloaded.default_verify_args, vec!["-f", "app.txt"]);
 
+    // 4b. Direct API keys are write-only over HTTP, preserved on empty string, cleared via sentinel.
+    payload["api_providers"] = serde_json::json!({
+        "openai": { "enabled": true, "api_key": "sk-proj-secret-4321", "base_url": "", "model": "gpt-5.4", "reasoning_effort": "high" },
+        "anthropic": { "enabled": false, "api_key": "", "base_url": "", "model": "claude-sonnet-4-6", "reasoning_effort": "medium" },
+        "gemini": { "enabled": false, "api_key": "", "base_url": "", "model": "gemini-2.5-pro", "reasoning_effort": "medium" },
+        "deepseek": { "enabled": false, "api_key": "", "base_url": "", "model": "deepseek-reasoner", "reasoning_effort": "medium" }
+    });
+    let api_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(api_put.status(), StatusCode::OK);
+    let api_put_body = to_bytes(api_put.into_body(), 256 * 1024).await.unwrap();
+    let api_put_str = String::from_utf8_lossy(&api_put_body);
+    assert!(!api_put_str.contains("sk-proj-secret-4321"), "PUT response must never echo raw API key");
+    let api_put_json: serde_json::Value = serde_json::from_slice(&api_put_body).unwrap();
+    assert_eq!(api_put_json["api_provider_status"]["openai"]["ready"], true);
+    assert_eq!(api_put_json["api_provider_status"]["openai"]["key_hint"], "sk-p•••4321");
+    assert!(api_put_json["ready_api_providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "openai_api"));
+
+    let pub_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/query/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pub_str = String::from_utf8_lossy(&to_bytes(pub_get.into_body(), 256 * 1024).await.unwrap()).to_string();
+    assert!(!pub_str.contains("sk-proj-secret-4321"), "public GET must never leak raw API key");
+    assert!(!pub_str.contains("sk-p•••4321"), "public GET must not reveal key_hint");
+
+    // Empty api_key preserves saved key; sentinel clears it.
+    payload["api_providers"]["openai"]["api_key"] = serde_json::json!("");
+    let keep_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(keep_put.status(), StatusCode::OK);
+    assert_eq!(
+        ade_kernel::settings::load_settings(&settings_path).api_providers.openai.api_key,
+        "sk-proj-secret-4321"
+    );
+
+    payload["api_providers"]["openai"]["api_key"] = serde_json::json!(ade_kernel::settings::API_KEY_CLEAR_SENTINEL);
+    let clear_put = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_put.status(), StatusCode::OK);
+    assert!(ade_kernel::settings::load_settings(&settings_path)
+        .api_providers
+        .openai
+        .api_key
+        .is_empty());
+
     // 5. POST /api/v1/arbiter/settings/redetect enforces auth & refreshes CLI/editor lists
     let unauth_redetect = app
         .clone()
@@ -2504,6 +2601,8 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
             default_repo_path: None,
             allowed_repo_paths: Vec::new(),
             skills: Vec::new(),
+            model_override: String::new(),
+            reasoning_effort: String::new(),
         });
     }
 

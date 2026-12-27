@@ -5,12 +5,13 @@ import {
   Plus,
   CaretDown,
   CheckCircle,
+  DotsThree,
   FlowArrow,
   GitMerge,
+  MagnifyingGlass,
   Paperclip,
   PencilSimple,
   Play,
-  SidebarSimple,
   SpinnerGap,
   Trash,
   WarningCircle,
@@ -72,6 +73,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Tip } from "@/components/ui/tooltip";
 import {
   Collapsible,
   CollapsibleTrigger,
@@ -174,7 +176,9 @@ interface ChatViewProps {
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
   installedClis?: string[];
+  readyApiProviders?: string[];
   onOpenProviderSettings?: () => void;
+  onOpenPalette?: () => void;
   token?: string | null;
   repoPath?: string | null;
   hasToken: boolean;
@@ -210,7 +214,9 @@ export function ChatView({
   views,
   settings,
   installedClis = [],
+  readyApiProviders = [],
   onOpenProviderSettings,
+  onOpenPalette,
   token = null,
   repoPath = null,
   hasToken,
@@ -326,8 +332,8 @@ export function ChatView({
 
   const providerCheckReady = views !== null || settings !== null;
   const installedReal = useMemo(
-    () => getInstalledRealProviders(installedClis),
-    [installedClis],
+    () => getInstalledRealProviders(installedClis, readyApiProviders),
+    [installedClis, readyApiProviders],
   );
   const composerBlockedMessage = useMemo(() => {
     if (!providerCheckReady) return null;
@@ -337,14 +343,22 @@ export function ChatView({
     if (
       isBotDm &&
       activeBot &&
-      !isBotProviderAvailable(activeBot.driver, installedClis)
+      !isBotProviderAvailable(activeBot.driver, installedClis, readyApiProviders)
     ) {
       return t("provider.botUnavailable", {
         driver: translateDriver(t, activeBot.driver),
       });
     }
     return null;
-  }, [providerCheckReady, installedReal.length, isBotDm, activeBot, installedClis, t]);
+  }, [
+    providerCheckReady,
+    installedReal.length,
+    isBotDm,
+    activeBot,
+    installedClis,
+    readyApiProviders,
+    t,
+  ]);
   const isComposerBlocked = composerBlockedMessage !== null;
 
   const attachmentLabel = (att: PendingComposerAttachment): string => {
@@ -678,17 +692,45 @@ export function ChatView({
             </>
           )}
         </div>
-        {onToggleRightSidebar && (
-          <Button
-            variant={rightSidebarOpen ? "secondary" : "ghost"}
-            size="icon-sm"
-            className="h-7 w-7 shrink-0"
-            onClick={onToggleRightSidebar}
-            aria-label={t("rightSidebar.toggle")}
-            title={t("rightSidebar.toggle")}
-          >
-            <SidebarSimple className="h-4 w-4 -scale-x-100" />
-          </Button>
+        {(onOpenPalette || onToggleRightSidebar) && (
+          <div className="flex shrink-0 items-center gap-1">
+            {onOpenPalette && (
+              <Tip label={t("sidebar.paletteShortcut")} side="bottom">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="h-7 w-7 shrink-0 text-fg-muted hover:text-fg"
+                  onClick={onOpenPalette}
+                  aria-label={t("chat.searchCommands")}
+                >
+                  <MagnifyingGlass className="h-4 w-4" />
+                </Button>
+              </Tip>
+            )}
+            {onToggleRightSidebar && (
+              <Tip
+                label={
+                  isBotDm ? t("chat.botDetailsMenu") : t("rightSidebar.toggle")
+                }
+                side="bottom"
+              >
+                <Button
+                  variant={rightSidebarOpen ? "secondary" : "ghost"}
+                  size="icon-sm"
+                  data-testid="chat-header-details-btn"
+                  className="h-7 w-7 shrink-0"
+                  onClick={onToggleRightSidebar}
+                  aria-label={
+                    isBotDm
+                      ? t("chat.botDetailsMenu")
+                      : t("rightSidebar.toggle")
+                  }
+                >
+                  <DotsThree className="h-4 w-4" weight="bold" />
+                </Button>
+              </Tip>
+            )}
+          </div>
         )}
       </header>
 

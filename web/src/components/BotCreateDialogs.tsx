@@ -15,8 +15,11 @@ import {
 } from "@/lib/avatar-kit";
 import { translateDriver, useI18n, type TranslationKey } from "@/lib/i18n";
 import {
+  API_PROVIDER_IDS,
+  CLI_PROVIDER_IDS,
   getInstalledRealProviders,
   isBotProviderAvailable,
+  isDirectApiDriver,
   pickPreferredProvider,
 } from "@/lib/bots";
 import { WarningCircle } from "@phosphor-icons/react";
@@ -26,6 +29,7 @@ import type {
   BotProfile,
   DriverChoice,
   ProjectSummary,
+  ReasoningEffort,
   SandboxChoice,
 } from "@/lib/types";
 import { basename, cn } from "@/lib/utils";
@@ -44,7 +48,9 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -53,15 +59,6 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
 
 const FOLLOW_ACTIVE_PROJECT = "__follow__";
-
-const DRIVER_OPTIONS: DriverChoice[] = [
-  "claude",
-  "codex",
-  "gemini",
-  "opencode",
-  "pi",
-  "cursor",
-];
 
 interface CreateBotDialogProps {
   open: boolean;
@@ -72,6 +69,7 @@ interface CreateBotDialogProps {
   defaultSandboxTier: SandboxChoice;
   projects: ProjectSummary[];
   installedClis: string[];
+  readyApiProviders?: string[];
   onOpenChange: (open: boolean) => void;
   onOpenTemplates: () => void;
   onOpenProviderSettings: () => void;
@@ -87,6 +85,7 @@ export function CreateBotDialog({
   defaultSandboxTier,
   projects,
   installedClis,
+  readyApiProviders = [],
   onOpenChange,
   onOpenTemplates,
   onOpenProviderSettings,
@@ -94,8 +93,8 @@ export function CreateBotDialog({
 }: CreateBotDialogProps) {
   const { t } = useI18n();
   const installedReal = useMemo(
-    () => getInstalledRealProviders(installedClis),
-    [installedClis],
+    () => getInstalledRealProviders(installedClis, readyApiProviders),
+    [installedClis, readyApiProviders],
   );
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
@@ -104,6 +103,8 @@ export function CreateBotDialog({
   );
   const [personaPrompt, setPersonaPrompt] = useState("");
   const [driver, setDriver] = useState<DriverChoice | "">("");
+  const [modelOverride, setModelOverride] = useState("");
+  const [reasoningEffort, setReasoningEffort] = useState<"" | ReasoningEffort>("");
   const [repoChoice, setRepoChoice] = useState<string>(FOLLOW_ACTIVE_PROJECT);
   const [editingAvatar, setEditingAvatar] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -123,20 +124,28 @@ export function CreateBotDialog({
         encodeAvatarKit(randomizeAvatarKit(ORIGINAL_AVATAR_KIT)),
     );
     setPersonaPrompt(initialDraft?.persona_prompt ?? "");
-    const preferred = pickPreferredProvider(installedClis);
+    setModelOverride(initialDraft?.model_override ?? "");
+    setReasoningEffort(initialDraft?.reasoning_effort ?? "");
+    const preferred = pickPreferredProvider(installedClis, readyApiProviders);
     const seedDriver = initialDraft?.driver;
-    if (seedDriver && isBotProviderAvailable(seedDriver, installedClis)) {
+    if (
+      seedDriver &&
+      isBotProviderAvailable(seedDriver, installedClis, readyApiProviders)
+    ) {
       setDriver(seedDriver);
-    } else if (isBotProviderAvailable(defaultDriver, installedClis)) {
+    } else if (
+      isBotProviderAvailable(defaultDriver, installedClis, readyApiProviders)
+    ) {
       setDriver(defaultDriver);
     } else {
       setDriver(preferred ?? "");
     }
     setRepoChoice(initialDraft?.default_repo_path ?? FOLLOW_ACTIVE_PROJECT);
-  }, [open, initialDraft, defaultDriver, installedClis]);
+  }, [open, initialDraft, defaultDriver, installedClis, readyApiProviders]);
 
   const providerReady =
-    installedReal.length > 0 && isBotProviderAvailable(driver, installedClis);
+    installedReal.length > 0 &&
+    isBotProviderAvailable(driver, installedClis, readyApiProviders);
 
   const handleUploadCustom = async (
     file: File,
@@ -188,6 +197,8 @@ export function CreateBotDialog({
         builtin: false,
         default_repo_path:
           repoChoice === FOLLOW_ACTIVE_PROJECT ? null : repoChoice,
+        model_override: isDirectApiDriver(driver) ? modelOverride.trim() : "",
+        reasoning_effort: isDirectApiDriver(driver) ? reasoningEffort : "",
       };
       const ok = await onCreateBot(bot);
       if (ok) {
@@ -296,19 +307,38 @@ export function CreateBotDialog({
                     <SelectValue placeholder={t("provider.missingBadge")} />
                   </SelectTrigger>
                   <SelectContent>
-                    {DRIVER_OPTIONS.map((d) => {
-                      const ready = installedReal.includes(d);
-                      return (
-                        <SelectItem key={d} value={d}>
-                          {translateDriver(t, d)} ·{" "}
-                          {t(
-                            ready
-                              ? "provider.installedTag"
-                              : "provider.notInstalledTag",
-                          )}
-                        </SelectItem>
-                      );
-                    })}
+                    <SelectGroup>
+                      <SelectLabel>{t("settings.groupCli")}</SelectLabel>
+                      {CLI_PROVIDER_IDS.map((d) => {
+                        const ready = installedReal.includes(d);
+                        return (
+                          <SelectItem key={d} value={d}>
+                            {translateDriver(t, d)} ·{" "}
+                            {t(
+                              ready
+                                ? "provider.installedTag"
+                                : "provider.notInstalledTag",
+                            )}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectGroup>
+                    <SelectGroup>
+                      <SelectLabel>{t("settings.groupApi")}</SelectLabel>
+                      {API_PROVIDER_IDS.map((d) => {
+                        const ready = installedReal.includes(d);
+                        return (
+                          <SelectItem key={d} value={d}>
+                            {translateDriver(t, d)} ·{" "}
+                            {t(
+                              ready
+                                ? "settings.apiStatusReady"
+                                : "provider.notInstalledTag",
+                            )}
+                          </SelectItem>
+                        );
+                      })}
+                    </SelectGroup>
                   </SelectContent>
                 </Select>
               </div>
@@ -334,6 +364,56 @@ export function CreateBotDialog({
                 </Select>
               </div>
             </div>
+
+            {isDirectApiDriver(driver) && (
+              <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2">
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[11px] font-medium text-fg-muted">
+                    {t("settings.botModelOverride")}
+                  </label>
+                  <Input
+                    value={modelOverride}
+                    onChange={(e) => setModelOverride(e.target.value)}
+                    placeholder={t("settings.botModelOverridePlaceholder")}
+                    className="h-8 font-mono text-[11px]"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <label className="text-[11px] font-medium text-fg-muted">
+                    {t("settings.botThinkingOverride")}
+                  </label>
+                  <Select
+                    value={reasoningEffort || "__inherit__"}
+                    onValueChange={(v) =>
+                      setReasoningEffort(
+                        v === "__inherit__" ? "" : (v as ReasoningEffort),
+                      )
+                    }
+                  >
+                    <SelectTrigger className="h-8 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__inherit__">
+                        {t("settings.apiThinkingInherit")}
+                      </SelectItem>
+                      <SelectItem value="off">
+                        {t("settings.apiThinkingOff")}
+                      </SelectItem>
+                      <SelectItem value="low">
+                        {t("settings.apiThinkingLow")}
+                      </SelectItem>
+                      <SelectItem value="medium">
+                        {t("settings.apiThinkingMedium")}
+                      </SelectItem>
+                      <SelectItem value="high">
+                        {t("settings.apiThinkingHigh")}
+                      </SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+            )}
 
             {!providerReady && (
               <Alert

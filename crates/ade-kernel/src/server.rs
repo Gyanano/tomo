@@ -8,9 +8,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
-    detect_installed_clis, detect_installed_editors, parse_editor_spec, ClaudeCodeDriver,
-    CodexDriver, CursorDriver, DetectedEditor, DriverRole, GeminiDriver, OpenCodeDriver, PiDriver,
-    SandboxProvider, TurnStartSpec,
+    detect_installed_clis, detect_installed_editors, parse_editor_spec, test_api_provider_connection,
+    ApiTurnConfig, ApiVendor, ClaudeCodeDriver, CodexDriver, CursorDriver, DetectedEditor,
+    DirectApiDriver, DriverRole, GeminiDriver, OpenCodeDriver, PiDriver, SandboxProvider,
+    TurnStartSpec,
 };
 use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
 use ade_policy::{CapSet, PolicyAmendmentProof};
@@ -50,8 +51,8 @@ use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
 use crate::settings::{
     canonical_settings_deny_paths, check_bot_repo_allowed, ensure_settings_config_dir,
     load_settings, save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
-    validate_verify_program, BotProfile, ChatCategory, ChatGroup, SaveSettingsOutcome,
-    SuperAgentRouterMode, UserSettings,
+    validate_verify_program, ApiProviderStatus, BotProfile, ChatCategory, ChatGroup,
+    SaveSettingsOutcome, SuperAgentRouterMode, UserSettings, API_KEY_CLEAR_SENTINEL,
 };
 use crate::verify::VerificationRecipe;
 
@@ -909,6 +910,8 @@ pub struct SettingsQueryResponse {
     pub settings: UserSettings,
     pub settings_path: String,
     pub installed_clis: Vec<String>,
+    pub ready_api_providers: Vec<String>,
+    pub api_provider_status: BTreeMap<String, ApiProviderStatus>,
     pub detected_editors: Vec<DetectedEditor>,
     pub kernel_locks: KernelLocksResponse,
 }
@@ -928,6 +931,7 @@ pub struct ViewsResponse {
     pub state_dir: String,
     pub workspaces_dir: String,
     pub installed_clis: Vec<String>,
+    pub ready_api_providers: Vec<String>,
     pub active_reviews: Vec<u64>,
     pub attempt_workspaces: BTreeMap<u64, u64>,
     pub attempt_drivers: BTreeMap<u64, String>,
@@ -993,13 +997,23 @@ fn sandbox_tier_label(tier: SandboxTier) -> &'static str {
 fn validate_driver_name(driver: &str) -> Result<(), (StatusCode, String)> {
     if matches!(
         driver,
-        "claude" | "codex" | "gemini" | "opencode" | "pi" | "cursor" | "mock"
+        "claude"
+            | "codex"
+            | "gemini"
+            | "opencode"
+            | "pi"
+            | "cursor"
+            | "openai_api"
+            | "anthropic_api"
+            | "gemini_api"
+            | "deepseek_api"
+            | "mock"
     ) {
         Ok(())
     } else {
         Err((
             StatusCode::BAD_REQUEST,
-            format!("invalid driver '{driver}' (expected claude, codex, or mock)"),
+            format!("invalid driver '{driver}'"),
         ))
     }
 }
@@ -1064,14 +1078,86 @@ fn driver_overrides_from_settings(
     )
 }
 
+fn build_api_turn_config(
+    settings: &UserSettings,
+    driver_kind: &str,
+    bot_id: Option<&str>,
+    system_prompt_override: Option<String>,
+) -> Result<ApiTurnConfig, String> {
+    let vendor = ApiVendor::from_driver_id(driver_kind)
+        .ok_or_else(|| format!("unknown Direct API driver '{driver_kind}'"))?;
+    let pcfg = settings.api_providers.get(vendor);
+    if !pcfg.enabled {
+        return Err(format!(
+            "{} API provider is disabled in Settings",
+            vendor.display_name()
+        ));
+    }
+    let (_, api_key) = settings.resolve_api_key(vendor).ok_or_else(|| {
+        format!(
+            "missing API key for {} (configure in Settings or set {})",
+            vendor.display_name(),
+            vendor.primary_env_var()
+        )
+    })?;
+    let bot = bot_id.and_then(|id| settings.bots.iter().find(|b| b.id == id));
+    let model = bot
+        .map(|b| b.model_override.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let configured = pcfg.model.trim();
+            if configured.is_empty() {
+                vendor.default_model()
+            } else {
+                configured
+            }
+        })
+        .to_string();
+    let reasoning_effort = bot
+        .map(|b| b.reasoning_effort.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let configured = pcfg.reasoning_effort.trim();
+            if configured.is_empty() {
+                "medium"
+            } else {
+                configured
+            }
+        })
+        .to_string();
+    let system_prompt = system_prompt_override.or_else(|| {
+        bot.map(|b| b.persona_prompt.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    Ok(ApiTurnConfig {
+        vendor,
+        api_key,
+        base_url: pcfg.base_url.clone(),
+        model,
+        reasoning_effort,
+        system_prompt,
+        proxy_env_overrides: settings.proxy_env_overrides(),
+        auto_system_proxy: settings.auto_system_proxy,
+    })
+}
+
 fn resolve_auto_review_driver(coder_driver: &str, settings: &UserSettings) -> String {
     if coder_driver == "mock" {
         return "mock".to_string();
     }
     match settings.default_review_driver.as_str() {
-        "claude" | "codex" | "gemini" | "opencode" | "pi" | "cursor" | "mock" => {
-            settings.default_review_driver.clone()
-        }
+        "claude"
+        | "codex"
+        | "gemini"
+        | "opencode"
+        | "pi"
+        | "cursor"
+        | "openai_api"
+        | "anthropic_api"
+        | "gemini_api"
+        | "deepseek_api"
+        | "mock" => settings.default_review_driver.clone(),
         _ => match coder_driver {
             "claude" => "codex".to_string(),
             "codex" => "claude".to_string(),
@@ -1614,6 +1700,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
     let (_, timeline) = views.timeline.snapshot();
 
     let installed_clis = state.installed_clis.read().await.clone();
+    let ready_api_providers = state.settings.read().await.ready_api_driver_ids();
 
     Json(ViewsResponse {
         cursor,
@@ -1622,6 +1709,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         state_dir,
         workspaces_dir,
         installed_clis,
+        ready_api_providers,
         active_reviews,
         attempt_workspaces,
         attempt_drivers,
@@ -1637,13 +1725,18 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
 }
 
 async fn build_settings_response(state: &AppState, redact: bool) -> SettingsQueryResponse {
-    let settings = {
+    let (settings, ready_api_providers, api_provider_status) = {
         let s = state.settings.read().await;
-        if redact {
+        let out_settings = if redact {
             s.redacted_for_public()
         } else {
-            s.clone()
-        }
+            s.stripped_api_keys()
+        };
+        (
+            out_settings,
+            s.ready_api_driver_ids(),
+            s.api_provider_statuses(!redact),
+        )
     };
     let installed_clis = state.installed_clis.read().await.clone();
     let detected_editors = state.detected_editors.read().await.clone();
@@ -1651,6 +1744,8 @@ async fn build_settings_response(state: &AppState, redact: bool) -> SettingsQuer
         settings,
         settings_path: state.settings_path.to_string_lossy().to_string(),
         installed_clis,
+        ready_api_providers,
+        api_provider_status,
         detected_editors,
         kernel_locks: KernelLocksResponse {
             untrusted_min_sandbox: "native",
@@ -1700,6 +1795,8 @@ async fn update_settings(
         // the incoming payload — so full Settings PUT never clobbers newer chat edits!
         let existing = state.settings.read().await.clone();
         let mut merged = req;
+        // Merge write-only API keys (empty preserves, sentinel clears) before moving fields out of `existing`.
+        merged.merge_api_keys_from(&existing);
         merged.chat_categories = existing.chat_categories;
         merged.chat_groups = existing.chat_groups;
         merged.bot_category_map = existing.bot_category_map;
@@ -1737,7 +1834,7 @@ async fn update_settings(
             }
         });
 
-        // F-10: Normalize bot & chat text fields before validating, persisting, and publishing.
+        // F-10: Normalize and validate merged settings before persisting and publishing.
         let req = merged.normalized();
         validate_settings(&req, validate_verify_program)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -1772,7 +1869,9 @@ async fn update_settings(
         *state.settings.write().await = req.clone();
         Ok(Json(serde_json::json!({
             "ok": true,
-            "settings": req,
+            "settings": req.stripped_api_keys(),
+            "ready_api_providers": req.ready_api_driver_ids(),
+            "api_provider_status": req.api_provider_statuses(true),
         })))
     })
     .await
@@ -1782,6 +1881,84 @@ async fn update_settings(
             format!("settings update task failed: {e}"),
         )
     })?
+}
+
+#[derive(Debug, Deserialize)]
+struct TestApiProviderRequest {
+    vendor: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    reasoning_effort: String,
+}
+
+async fn test_api_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TestApiProviderRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let vendor = ApiVendor::from_vendor_key(&req.vendor).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("invalid vendor '{}' (expected openai, anthropic, gemini, or deepseek)", req.vendor),
+        )
+    })?;
+    let settings = state.settings.read().await.clone();
+    let saved_cfg = settings.api_providers.get(vendor);
+
+    let incoming_key = req.api_key.trim();
+    let api_key = if !incoming_key.is_empty() && incoming_key != API_KEY_CLEAR_SENTINEL {
+        incoming_key.to_string()
+    } else if let Some((_, resolved)) = settings.resolve_api_key(vendor) {
+        resolved
+    } else {
+        String::new()
+    };
+
+    let base_url = if !req.base_url.trim().is_empty() {
+        req.base_url.trim().to_string()
+    } else {
+        saved_cfg.base_url.clone()
+    };
+    if !base_url.is_empty() && !base_url.starts_with("https://") && !base_url.starts_with("http://")
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "base_url must start with https:// or http://".to_string(),
+        ));
+    }
+
+    let model = if !req.model.trim().is_empty() {
+        req.model.trim().to_string()
+    } else if !saved_cfg.model.trim().is_empty() {
+        saved_cfg.model.trim().to_string()
+    } else {
+        vendor.default_model().to_string()
+    };
+
+    let cfg = ApiTurnConfig {
+        vendor,
+        api_key,
+        base_url,
+        model,
+        reasoning_effort: if req.reasoning_effort.trim().is_empty() {
+            saved_cfg.reasoning_effort.clone()
+        } else {
+            req.reasoning_effort.trim().to_string()
+        },
+        system_prompt: None,
+        proxy_env_overrides: settings.proxy_env_overrides(),
+        auto_system_proxy: settings.auto_system_proxy,
+    };
+
+    let result = test_api_provider_connection(&cfg).await;
+    Ok(Json(serde_json::to_value(result).unwrap_or_default()))
 }
 
 async fn redetect_settings(
@@ -2489,37 +2666,50 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 extra_env,
             };
 
-            let pass_sandbox = match admitted_sandbox_opt.take() {
-                Some(sb) => Ok(sb),
-                None => select_sandbox_strict(launch.sandbox_tier),
-            };
-            let handler_res = match pass_sandbox {
-                Ok(sb) => match launch.driver_kind.as_str() {
-                    "claude" => ClaudeCodeDriver::new(launch.sandbox_iso.clone())
-                        .start_live_turn_with_sandbox(&spec, sb),
-                    "codex" => CodexDriver::new(launch.sandbox_iso.clone())
-                        .start_live_turn_with_sandbox(&spec, sb),
-                    "gemini" => GeminiDriver::new(launch.sandbox_iso.clone())
-                        .start_live_turn_with_sandbox(&spec, sb),
-                    "opencode" => OpenCodeDriver::new(launch.sandbox_iso.clone())
-                        .start_live_turn_with_sandbox(&spec, sb),
-                    "pi" => PiDriver::new(launch.sandbox_iso.clone())
-                        .start_live_turn_with_sandbox(&spec, sb),
-                    "cursor" => CursorDriver::new(launch.sandbox_iso.clone())
-                        .start_live_turn_with_sandbox(&spec, sb),
-                    _ => {
-                        append_attempt_log(
-                            &state,
-                            attempt_id.0,
-                            format!("[error] Unsupported driver '{}'", launch.driver_kind),
-                        )
-                        .await;
-                        state.active_turn_started_at.write().await.remove(&attempt_id.0);
-                        op_guard.finish_confirmed_stopped();
-                        return;
-                    }
-                },
-                Err(e) => Err(e),
+            let handler_res = if ApiVendor::from_driver_id(&launch.driver_kind).is_some() {
+                drop(admitted_sandbox_opt.take());
+                match build_api_turn_config(
+                    &settings_snap,
+                    &launch.driver_kind,
+                    launch.bot_id.as_deref(),
+                    None,
+                ) {
+                    Ok(api_cfg) => DirectApiDriver::new().start_api_turn(&spec, api_cfg),
+                    Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
+                }
+            } else {
+                let pass_sandbox = match admitted_sandbox_opt.take() {
+                    Some(sb) => Ok(sb),
+                    None => select_sandbox_strict(launch.sandbox_tier),
+                };
+                match pass_sandbox {
+                    Ok(sb) => match launch.driver_kind.as_str() {
+                        "claude" => ClaudeCodeDriver::new(launch.sandbox_iso.clone())
+                            .start_live_turn_with_sandbox(&spec, sb),
+                        "codex" => CodexDriver::new(launch.sandbox_iso.clone())
+                            .start_live_turn_with_sandbox(&spec, sb),
+                        "gemini" => GeminiDriver::new(launch.sandbox_iso.clone())
+                            .start_live_turn_with_sandbox(&spec, sb),
+                        "opencode" => OpenCodeDriver::new(launch.sandbox_iso.clone())
+                            .start_live_turn_with_sandbox(&spec, sb),
+                        "pi" => PiDriver::new(launch.sandbox_iso.clone())
+                            .start_live_turn_with_sandbox(&spec, sb),
+                        "cursor" => CursorDriver::new(launch.sandbox_iso.clone())
+                            .start_live_turn_with_sandbox(&spec, sb),
+                        _ => {
+                            append_attempt_log(
+                                &state,
+                                attempt_id.0,
+                                format!("[error] Unsupported driver '{}'", launch.driver_kind),
+                            )
+                            .await;
+                            state.active_turn_started_at.write().await.remove(&attempt_id.0);
+                            op_guard.finish_confirmed_stopped();
+                            return;
+                        }
+                    },
+                    Err(e) => Err(e),
+                }
             };
 
             let mut handler = match handler_res {
@@ -4114,6 +4304,7 @@ async fn start_readonly_review_for_attempt_inner(
     }
     let state_clone = state.clone();
     let reviewer_clone = reviewer_driver.clone();
+    let reviewer_bot_id_clone = resolved_reviewer_bot_id.clone();
     tokio::spawn(async move {
         let mut review_op_guard = LiveProcessOpGuard::new(
             state_clone.attempt_ops.clone(),
@@ -4232,29 +4423,41 @@ async fn start_readonly_review_for_attempt_inner(
             extra_env: BTreeMap::new(),
         };
 
-        let handler_res = match reviewer_clone.as_str() {
-            "claude" => ClaudeCodeDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "codex" => CodexDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "gemini" => GeminiDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "opencode" => OpenCodeDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "pi" => PiDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "cursor" => CursorDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            _ => {
-                append_attempt_log(
-                    &state_clone,
-                    attempt_id,
-                    format!("[review] Unsupported reviewer driver '{reviewer_clone}'"),
-                )
-                .await;
-                state_clone.active_reviews.lock().await.remove(&attempt_id);
-                review_op_guard.finish_confirmed_stopped();
-                return;
+        let handler_res = if ApiVendor::from_driver_id(&reviewer_clone).is_some() {
+            match build_api_turn_config(
+                &settings_snap,
+                &reviewer_clone,
+                reviewer_bot_id_clone.as_deref(),
+                Some("You are a concise, strictly read-only code reviewer.".to_string()),
+            ) {
+                Ok(api_cfg) => DirectApiDriver::new().start_api_turn(&spec, api_cfg),
+                Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
+            }
+        } else {
+            match reviewer_clone.as_str() {
+                "claude" => ClaudeCodeDriver::new(admitted_iso)
+                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+                "codex" => CodexDriver::new(admitted_iso)
+                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+                "gemini" => GeminiDriver::new(admitted_iso)
+                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+                "opencode" => OpenCodeDriver::new(admitted_iso)
+                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+                "pi" => PiDriver::new(admitted_iso)
+                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+                "cursor" => CursorDriver::new(admitted_iso)
+                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
+                _ => {
+                    append_attempt_log(
+                        &state_clone,
+                        attempt_id,
+                        format!("[review] Unsupported reviewer driver '{reviewer_clone}'"),
+                    )
+                    .await;
+                    state_clone.active_reviews.lock().await.remove(&attempt_id);
+                    review_op_guard.finish_confirmed_stopped();
+                    return;
+                }
             }
         };
 
@@ -7057,6 +7260,7 @@ pub fn build_router(state: AppState) -> Router {
             get(arbiter_get_settings).put(update_settings),
         )
         .route("/api/v1/arbiter/settings/redetect", post(redetect_settings))
+        .route("/api/v1/arbiter/providers/test", post(test_api_provider))
         .route("/api/v1/arbiter/tasks", post(create_task))
         .route(
             "/api/v1/arbiter/attempts/{attempt_id}/verify-merge",

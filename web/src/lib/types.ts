@@ -36,6 +36,8 @@ export interface BotProfile {
   default_repo_path?: string | null;
   allowed_repo_paths?: string[];
   skills?: string[];
+  model_override?: string;
+  reasoning_effort?: "" | ReasoningEffort;
 }
 
 export interface AttemptMeta {
@@ -135,6 +137,7 @@ export interface ViewsSnapshot {
   state_dir: string;
   workspaces_dir: string;
   installed_clis: string[];
+  ready_api_providers?: string[];
   attempt_workspaces: Record<string, number>;
   attempt_drivers: Record<string, DriverStopState>;
   attempt_logs: Record<string, string[]>;
@@ -380,6 +383,49 @@ export interface UpdateChatOrganizationBody {
 export type WsStatus = "connected" | "reconnecting" | "offline";
 export type ThemeMode = "dark" | "light" | "system";
 export type ResolvedTheme = "dark" | "light";
+export type ApiVendorId = "openai" | "anthropic" | "gemini" | "deepseek";
+export type ReasoningEffort = "off" | "low" | "medium" | "high";
+export type DirectApiDriverId =
+  | "openai_api"
+  | "anthropic_api"
+  | "gemini_api"
+  | "deepseek_api";
+
+export const API_KEY_CLEAR_SENTINEL = "__TOMO_CLEAR_KEY__";
+
+export interface ApiProviderConfig {
+  enabled: boolean;
+  api_key: string;
+  base_url: string;
+  model: string;
+  reasoning_effort: ReasoningEffort;
+}
+
+export interface ApiProvidersSettings {
+  openai: ApiProviderConfig;
+  anthropic: ApiProviderConfig;
+  gemini: ApiProviderConfig;
+  deepseek: ApiProviderConfig;
+}
+
+export interface ApiProviderStatus {
+  enabled: boolean;
+  configured: boolean;
+  ready: boolean;
+  source: string;
+  key_hint: string;
+  env_var: string;
+  default_base_url: string;
+  default_model: string;
+}
+
+export interface ApiConnectionTestResult {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
+  model: string;
+}
+
 export type DriverChoice =
   | "claude"
   | "codex"
@@ -387,6 +433,7 @@ export type DriverChoice =
   | "opencode"
   | "pi"
   | "cursor"
+  | DirectApiDriverId
   | "compare"
   | "mock";
 export type ReviewDriverChoice =
@@ -397,6 +444,7 @@ export type ReviewDriverChoice =
   | "opencode"
   | "pi"
   | "cursor"
+  | DirectApiDriverId
   | "mock";
 export type SandboxChoice = "native" | "local";
 export type LocaleCode =
@@ -632,6 +680,7 @@ export interface UserSettings {
   opencode_keep_user_mcp?: boolean;
   pi_keep_user_mcp?: boolean;
   cursor_keep_user_mcp?: boolean;
+  api_providers?: ApiProvidersSettings;
   auto_system_proxy: boolean;
   http_proxy: string;
   https_proxy: string;
@@ -653,6 +702,8 @@ export interface SettingsResponse {
   settings: UserSettings;
   settings_path: string;
   installed_clis: string[];
+  ready_api_providers?: string[];
+  api_provider_status?: Record<string, ApiProviderStatus>;
   detected_editors: DetectedEditor[];
   kernel_locks: KernelLocks;
 }
@@ -660,6 +711,8 @@ export interface SettingsResponse {
 export interface SaveSettingsResponse {
   ok: boolean;
   settings: UserSettings;
+  ready_api_providers?: string[];
+  api_provider_status?: Record<string, ApiProviderStatus>;
 }
 
 export interface RedetectResponse {

@@ -1,4 +1,6 @@
 import type {
+  ApiConnectionTestResult,
+  ApiVendorId,
   ArbiterCommandBody,
   BotMemoryResponse,
   BotWorkspaceFileContent,
@@ -256,6 +258,23 @@ export function redetectSettings(
     "/api/v1/arbiter/settings/redetect",
     token,
     {},
+  );
+}
+
+export function testApiProvider(
+  token: string | null,
+  body: {
+    vendor: ApiVendorId;
+    api_key?: string;
+    base_url?: string;
+    model?: string;
+    reasoning_effort?: string;
+  },
+): Promise<ApiConnectionTestResult> {
+  return postJson<ApiConnectionTestResult>(
+    "/api/v1/arbiter/providers/test",
+    token,
+    body,
   );
 }
 

@@ -1,6 +1,8 @@
 import type {
+  ApiVendorId,
   BotAvatarId,
   BotProfile,
+  DirectApiDriverId,
   DriverChoice,
   UserSettings,
   ViewsSnapshot,
@@ -35,7 +37,7 @@ export const BOT_AVATAR_OPTIONS: ReadonlyArray<{
   { id: "avatar-mock", labelKey: "bot.avatarMock", swatch: "#d4d4d8" },
 ];
 
-export const REAL_PROVIDER_PRIORITY: ReadonlyArray<DriverChoice> = [
+export const CLI_PROVIDER_IDS: ReadonlyArray<DriverChoice> = [
   "claude",
   "codex",
   "gemini",
@@ -44,25 +46,65 @@ export const REAL_PROVIDER_PRIORITY: ReadonlyArray<DriverChoice> = [
   "cursor",
 ];
 
+export const API_PROVIDER_IDS: ReadonlyArray<DirectApiDriverId> = [
+  "openai_api",
+  "anthropic_api",
+  "gemini_api",
+  "deepseek_api",
+];
+
+export const REAL_PROVIDER_PRIORITY: ReadonlyArray<DriverChoice> = [
+  ...CLI_PROVIDER_IDS,
+  ...API_PROVIDER_IDS,
+];
+
+export function isDirectApiDriver(
+  driver: string | null | undefined,
+): driver is DirectApiDriverId {
+  return (
+    driver === "openai_api" ||
+    driver === "anthropic_api" ||
+    driver === "gemini_api" ||
+    driver === "deepseek_api"
+  );
+}
+
+export function directApiDriverToVendor(
+  driver: DirectApiDriverId,
+): ApiVendorId {
+  if (driver === "openai_api") return "openai";
+  if (driver === "anthropic_api") return "anthropic";
+  if (driver === "gemini_api") return "gemini";
+  return "deepseek";
+}
+
 export function getInstalledRealProviders(
   installedClis: readonly string[],
+  readyApiProviders: readonly string[] = [],
 ): DriverChoice[] {
-  const installedSet = new Set(installedClis.map((c) => c.trim().toLowerCase()));
-  return REAL_PROVIDER_PRIORITY.filter((p) => installedSet.has(p));
+  const readySet = new Set([
+    ...installedClis.map((c) => c.trim().toLowerCase()),
+    ...readyApiProviders.map((c) => c.trim().toLowerCase()),
+  ]);
+  return REAL_PROVIDER_PRIORITY.filter((p) => readySet.has(p));
 }
 
 export function pickPreferredProvider(
   installedClis: readonly string[],
+  readyApiProviders: readonly string[] = [],
 ): DriverChoice | null {
-  return getInstalledRealProviders(installedClis)[0] ?? null;
+  return getInstalledRealProviders(installedClis, readyApiProviders)[0] ?? null;
 }
 
 export function isBotProviderAvailable(
   driver: string | null | undefined,
   installedClis: readonly string[],
+  readyApiProviders: readonly string[] = [],
 ): boolean {
   if (!driver || driver === "mock") return false;
-  return getInstalledRealProviders(installedClis).includes(driver as DriverChoice);
+  return getInstalledRealProviders(installedClis, readyApiProviders).includes(
+    driver as DriverChoice,
+  );
 }
 
 export const DEFAULT_BOTS: BotProfile[] = [

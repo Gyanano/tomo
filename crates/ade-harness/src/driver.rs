@@ -17,7 +17,7 @@ pub const MAX_VERBATIM_ASSISTANT_BYTES: usize = 32 * 1024;
 
 static NEXT_DRIVER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-fn allocate_driver_instance_id() -> u64 {
+pub(crate) fn allocate_driver_instance_id() -> u64 {
     NEXT_DRIVER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -1182,7 +1182,7 @@ fn build_turn_command_spec(
     }
 }
 
-fn push_envelope(
+pub(crate) fn push_envelope(
     events: &Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
     attempt_id: AttemptId,
     epoch: AttemptEpoch,

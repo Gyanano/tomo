@@ -21,8 +21,8 @@ import type {
   ViewsSnapshot,
   WorkflowPreset,
 } from "@/lib/types";
-import { useI18n } from "@/lib/i18n";
-import { getEnabledBots } from "@/lib/bots";
+import { translateDriver, useI18n } from "@/lib/i18n";
+import { API_PROVIDER_IDS, getEnabledBots } from "@/lib/bots";
 import { getAllWorkItemsList } from "@/lib/selectors";
 import { COLLAPSE_TRANSITION } from "@/lib/motion";
 import { cn, deriveTitle, formatArgs, parseArgs, shortRef } from "@/lib/utils";
@@ -34,7 +34,9 @@ import { Badge } from "@/components/ui/badge";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -684,15 +686,26 @@ export function Composer({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="claude">
-                        {t("composer.driverClaude")}
-                      </SelectItem>
-                      <SelectItem value="codex">
-                        {t("composer.driverCodex")}
-                      </SelectItem>
-                      <SelectItem value="compare">
-                        {t("composer.driverCompare")}
-                      </SelectItem>
+                      <SelectGroup>
+                        <SelectLabel>{t("settings.groupCli")}</SelectLabel>
+                        <SelectItem value="claude">
+                          {t("composer.driverClaude")}
+                        </SelectItem>
+                        <SelectItem value="codex">
+                          {t("composer.driverCodex")}
+                        </SelectItem>
+                        <SelectItem value="compare">
+                          {t("composer.driverCompare")}
+                        </SelectItem>
+                      </SelectGroup>
+                      <SelectGroup>
+                        <SelectLabel>{t("settings.groupApi")}</SelectLabel>
+                        {API_PROVIDER_IDS.map((id) => (
+                          <SelectItem key={id} value={id}>
+                            {translateDriver(t, id)}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
                     </SelectContent>
                   </Select>
                 </div>

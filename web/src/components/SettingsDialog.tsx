@@ -1,4 +1,4 @@
-import { uploadCustomAvatar } from "@/lib/api";
+import { testApiProvider, uploadCustomAvatar } from "@/lib/api";
 import { toast } from "@/components/ui/sonner";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
@@ -6,39 +6,57 @@ import {
   ArrowsClockwise,
   Check,
   Cpu,
+  Eye,
+  EyeSlash,
   FlowArrow,
   Globe,
   Lock,
   PencilSimple,
+  PlugCharging,
   Plus,
   ShieldCheck,
   SlidersHorizontal,
+  SpinnerGap,
   Trash,
   Users,
   WarningCircle,
 } from "@phosphor-icons/react";
-import type {
-  BotAvatarId,
-  BotProfile,
-  DetectedEditor,
-  DriverChoice,
-  KernelLocks,
-  LanguageSetting,
-  ProjectSummary,
-  ReviewDriverChoice,
-  SandboxChoice,
-  SuperAgentRouterMode,
-  ThemeMode,
-  UserSettings,
-  WorkflowMode,
-  WorkflowPreset,
+import {
+  API_KEY_CLEAR_SENTINEL,
+  type ApiConnectionTestResult,
+  type ApiProviderConfig,
+  type ApiProviderStatus,
+  type ApiProvidersSettings,
+  type ApiVendorId,
+  type BotAvatarId,
+  type BotProfile,
+  type DetectedEditor,
+  type DriverChoice,
+  type KernelLocks,
+  type LanguageSetting,
+  type ProjectSummary,
+  type ReasoningEffort,
+  type ReviewDriverChoice,
+  type SandboxChoice,
+  type SuperAgentRouterMode,
+  type ThemeMode,
+  type UserSettings,
+  type WorkflowMode,
+  type WorkflowPreset,
 } from "@/lib/types";
 import {
   SUPPORTED_LOCALES,
   translateDriver,
   useI18n,
 } from "@/lib/i18n";
-import { DEFAULT_BOTS, getInstalledRealProviders, isBotProviderAvailable } from "@/lib/bots";
+import {
+  API_PROVIDER_IDS,
+  CLI_PROVIDER_IDS,
+  DEFAULT_BOTS,
+  getInstalledRealProviders,
+  isBotProviderAvailable,
+  isDirectApiDriver,
+} from "@/lib/bots";
 import { BotAvatar } from "./BotAvatar";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import {
@@ -64,10 +82,117 @@ import { Tip } from "@/components/ui/tooltip";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import {
+  Tabs,
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "@/components/ui/tabs";
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+
+const CUSTOM_MODEL_VALUE = "__custom_model__";
+
+const API_VENDORS: ReadonlyArray<{
+  id: ApiVendorId;
+  driverId: DriverChoice;
+  name: string;
+  envVar: string;
+  defaultModel: string;
+  models: ReadonlyArray<string>;
+}> = [
+  {
+    id: "openai",
+    driverId: "openai_api",
+    name: "OpenAI",
+    envVar: "OPENAI_API_KEY",
+    defaultModel: "gpt-5.4",
+    models: ["gpt-5.4", "gpt-5.4-mini", "o3", "o4-mini", "gpt-4.1"],
+  },
+  {
+    id: "anthropic",
+    driverId: "anthropic_api",
+    name: "Anthropic",
+    envVar: "ANTHROPIC_API_KEY",
+    defaultModel: "claude-sonnet-4-6",
+    models: [
+      "claude-opus-4-6",
+      "claude-sonnet-4-6",
+      "claude-haiku-4-5",
+    ],
+  },
+  {
+    id: "gemini",
+    driverId: "gemini_api",
+    name: "Gemini",
+    envVar: "GEMINI_API_KEY",
+    defaultModel: "gemini-2.5-pro",
+    models: [
+      "gemini-2.5-pro",
+      "gemini-2.5-flash",
+      "gemini-2.5-flash-lite",
+    ],
+  },
+  {
+    id: "deepseek",
+    driverId: "deepseek_api",
+    name: "DeepSeek",
+    envVar: "DEEPSEEK_API_KEY",
+    defaultModel: "deepseek-reasoner",
+    models: ["deepseek-reasoner", "deepseek-chat"],
+  },
+];
+
+function defaultApiProviders(): ApiProvidersSettings {
+  return {
+    openai: {
+      enabled: false,
+      api_key: "",
+      base_url: "",
+      model: "gpt-5.4",
+      reasoning_effort: "medium",
+    },
+    anthropic: {
+      enabled: false,
+      api_key: "",
+      base_url: "",
+      model: "claude-sonnet-4-6",
+      reasoning_effort: "medium",
+    },
+    gemini: {
+      enabled: false,
+      api_key: "",
+      base_url: "",
+      model: "gemini-2.5-pro",
+      reasoning_effort: "medium",
+    },
+    deepseek: {
+      enabled: false,
+      api_key: "",
+      base_url: "",
+      model: "deepseek-reasoner",
+      reasoning_effort: "medium",
+    },
+  };
+}
+
+function ensureApiProviders(
+  raw?: Partial<ApiProvidersSettings>,
+): ApiProvidersSettings {
+  const base = defaultApiProviders();
+  if (!raw) return base;
+  return {
+    openai: { ...base.openai, ...(raw.openai ?? {}) },
+    anthropic: { ...base.anthropic, ...(raw.anthropic ?? {}) },
+    gemini: { ...base.gemini, ...(raw.gemini ?? {}) },
+    deepseek: { ...base.deepseek, ...(raw.deepseek ?? {}) },
+  };
+}
 
 const PROVIDER_CARDS = [
   {
@@ -196,6 +321,8 @@ interface SettingsDialogProps {
   settings: UserSettings | null;
   settingsPath: string;
   installedClis: string[];
+  readyApiProviders?: string[];
+  apiProviderStatus?: Record<string, ApiProviderStatus>;
   detectedEditors: DetectedEditor[];
   projects?: ProjectSummary[];
   kernelLocks: KernelLocks | null;
@@ -223,6 +350,8 @@ export function SettingsDialog({
   settings,
   settingsPath,
   installedClis,
+  readyApiProviders = [],
+  apiProviderStatus = {},
   detectedEditors,
   projects = [],
   kernelLocks,
@@ -262,6 +391,15 @@ export function SettingsDialog({
     null,
   );
   const [wfArgsDraft, setWfArgsDraft] = useState<Record<string, string>>({});
+  const [selectedVendor, setSelectedVendor] = useState<ApiVendorId>("openai");
+  const [showKeyMap, setShowKeyMap] = useState<Record<string, boolean>>({});
+  const [customModelMode, setCustomModelMode] = useState<
+    Record<string, boolean>
+  >({});
+  const [testingVendor, setTestingVendor] = useState<ApiVendorId | null>(null);
+  const [testResults, setTestResults] = useState<
+    Partial<Record<ApiVendorId, ApiConnectionTestResult>>
+  >({});
 
   // Sync draft when modal opens or server settings arrive cleanly.
   useEffect(() => {
@@ -289,6 +427,8 @@ export function SettingsDialog({
     setEditingWorkflowId(null);
     setEditingBotId(null);
     setAvatarEditingBotId(null);
+    setShowKeyMap({});
+    setTestResults({});
     const argsMap: Record<string, string> = {};
     for (const wf of base.workflows) {
       argsMap[wf.id] = formatArgs(wf.verify_args);
@@ -324,6 +464,65 @@ export function SettingsDialog({
     () => new Set(installedClis.map((c) => c.toLowerCase())),
     [installedClis],
   );
+
+  const apiProviders = useMemo(
+    () => ensureApiProviders(draft.api_providers),
+    [draft.api_providers],
+  );
+
+  const readyApiCount = useMemo(
+    () =>
+      API_VENDORS.filter((v) => {
+        const st = apiProviderStatus[v.id];
+        if (st?.ready) return true;
+        return readyApiProviders.includes(v.driverId);
+      }).length,
+    [apiProviderStatus, readyApiProviders],
+  );
+
+  const updateApiVendor = (
+    vendor: ApiVendorId,
+    patch: Partial<ApiProviderConfig>,
+  ) => {
+    setDraft((prev) => {
+      const current = ensureApiProviders(prev.api_providers);
+      return {
+        ...prev,
+        api_providers: {
+          ...current,
+          [vendor]: { ...current[vendor], ...patch },
+        },
+      };
+    });
+  };
+
+  const handleTestApiVendor = async (vendorMeta: (typeof API_VENDORS)[number]) => {
+    if (!hasToken || testingVendor) return;
+    setTestingVendor(vendorMeta.id);
+    const cfg = apiProviders[vendorMeta.id];
+    try {
+      const res = await testApiProvider(token, {
+        vendor: vendorMeta.id,
+        api_key: cfg.api_key,
+        base_url: cfg.base_url,
+        model: cfg.model,
+        reasoning_effort: cfg.reasoning_effort,
+      });
+      setTestResults((prev) => ({ ...prev, [vendorMeta.id]: res }));
+    } catch (err) {
+      setTestResults((prev) => ({
+        ...prev,
+        [vendorMeta.id]: {
+          ok: false,
+          latency_ms: 0,
+          message: err instanceof Error ? err.message : String(err),
+          model: cfg.model,
+        },
+      }));
+    } finally {
+      setTestingVendor(null);
+    }
+  };
 
   const locks = kernelLocks ?? DEFAULT_KERNEL_LOCKS;
 
@@ -762,24 +961,22 @@ export function SettingsDialog({
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="claude">
-                          {t("composer.driverClaude")}
-                        </SelectItem>
-                        <SelectItem value="codex">
-                          {t("composer.driverCodex")}
-                        </SelectItem>
-                        <SelectItem value="gemini">
-                          {t("composer.driverGemini")}
-                        </SelectItem>
-                        <SelectItem value="opencode">
-                          {t("composer.driverOpenCode")}
-                        </SelectItem>
-                        <SelectItem value="pi">
-                          {t("composer.driverPi")}
-                        </SelectItem>
-                        <SelectItem value="cursor">
-                          {t("composer.driverCursor")}
-                        </SelectItem>
+                        <SelectGroup>
+                          <SelectLabel>{t("settings.groupCli")}</SelectLabel>
+                          {CLI_PROVIDER_IDS.map((id) => (
+                            <SelectItem key={id} value={id}>
+                              {translateDriver(t, id)}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                        <SelectGroup>
+                          <SelectLabel>{t("settings.groupApi")}</SelectLabel>
+                          {API_PROVIDER_IDS.map((id) => (
+                            <SelectItem key={id} value={id}>
+                              {translateDriver(t, id)}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
                         <SelectItem value="compare">
                           {t("composer.driverCompare")}
                         </SelectItem>
@@ -813,24 +1010,22 @@ export function SettingsDialog({
                         <SelectItem value="auto">
                           {t("settings.reviewAuto")}
                         </SelectItem>
-                        <SelectItem value="claude">
-                          {t("composer.driverClaude")}
-                        </SelectItem>
-                        <SelectItem value="codex">
-                          {t("composer.driverCodex")}
-                        </SelectItem>
-                        <SelectItem value="gemini">
-                          {t("composer.driverGemini")}
-                        </SelectItem>
-                        <SelectItem value="opencode">
-                          {t("composer.driverOpenCode")}
-                        </SelectItem>
-                        <SelectItem value="pi">
-                          {t("composer.driverPi")}
-                        </SelectItem>
-                        <SelectItem value="cursor">
-                          {t("composer.driverCursor")}
-                        </SelectItem>
+                        <SelectGroup>
+                          <SelectLabel>{t("settings.groupCli")}</SelectLabel>
+                          {CLI_PROVIDER_IDS.map((id) => (
+                            <SelectItem key={id} value={id}>
+                              {translateDriver(t, id)}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                        <SelectGroup>
+                          <SelectLabel>{t("settings.groupApi")}</SelectLabel>
+                          {API_PROVIDER_IDS.map((id) => (
+                            <SelectItem key={id} value={id}>
+                              {translateDriver(t, id)}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
                       </SelectContent>
                     </Select>
                     <p className="text-[11px] text-fg-muted">
@@ -839,125 +1034,517 @@ export function SettingsDialog({
                   </div>
                 </div>
 
-                {/* Unified 2-column 6-Provider Matrix */}
-                <div className="flex flex-col gap-3">
+                {/* Split Direct API vs CLI Harnesses (Mobbin-informed: Braintrust scannable strip + Adaline inline card) */}
+                <Tabs defaultValue="api" className="flex flex-col gap-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-semibold text-fg">
-                        {t("settings.providersTitle")}
-                      </span>
-                      <Badge variant="neutral" className="font-mono text-[10px]">
-                        {t("settings.providersDetected", {
-                          ready: PROVIDER_CARDS.filter((p) => cliSet.has(p.id))
-                            .length,
-                          total: PROVIDER_CARDS.length,
-                        })}
-                      </Badge>
-                    </div>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={!hasToken || redetecting}
-                      onClick={() => void onRedetect()}
-                    >
-                      <ArrowsClockwise
-                        className={cn(
-                          "h-3.5 w-3.5",
-                          redetecting && "animate-spin",
-                        )}
-                      />
-                      {redetecting
-                        ? t("settings.redetecting")
-                        : t("settings.redetect")}
-                    </Button>
+                    <TabsList>
+                      <TabsTrigger value="api" data-testid="tab-direct-api">
+                        <span>{t("settings.tabDirectApi")}</span>
+                        <Badge variant="neutral" className="font-mono text-[9px] px-1 py-0">
+                          {t("settings.apiReadyCount", {
+                            ready: readyApiCount,
+                            total: API_VENDORS.length,
+                          })}
+                        </Badge>
+                      </TabsTrigger>
+                      <TabsTrigger value="cli" data-testid="tab-cli-harnesses">
+                        <span>{t("settings.tabCliHarnesses")}</span>
+                        <Badge variant="neutral" className="font-mono text-[9px] px-1 py-0">
+                          {t("settings.apiReadyCount", {
+                            ready: PROVIDER_CARDS.filter((p) =>
+                              cliSet.has(p.id),
+                            ).length,
+                            total: PROVIDER_CARDS.length,
+                          })}
+                        </Badge>
+                      </TabsTrigger>
+                    </TabsList>
                   </div>
 
-                  <div
-                    data-testid="provider-grid"
-                    className="grid grid-cols-1 gap-3 min-[560px]:grid-cols-2"
-                  >
-                    {PROVIDER_CARDS.map((provider) => {
-                      const available = cliSet.has(provider.id);
-                      const binVal = (draft[provider.binKey] ?? "") as string;
-                      const mcpVal = Boolean(draft[provider.mcpKey]);
+                  <TabsContent value="api" className="mt-0 flex flex-col gap-3">
+                    {/* 4-Vendor Selector Strip */}
+                    <div
+                      data-testid="api-vendor-strip"
+                      className="grid grid-cols-2 gap-2 min-[520px]:grid-cols-4"
+                    >
+                      {API_VENDORS.map((vendor) => {
+                        const cfg = apiProviders[vendor.id];
+                        const st = apiProviderStatus[vendor.id];
+                        const isSelected = selectedVendor === vendor.id;
+                        const isClearing = cfg.api_key === API_KEY_CLEAR_SENTINEL;
+                        const hasKey =
+                          !isClearing &&
+                          (cfg.api_key.trim().length > 0 ||
+                            Boolean(st?.configured));
+                        const isReady = cfg.enabled && hasKey;
+                        const badgeText = isReady
+                          ? t("settings.apiStatusReady")
+                          : st?.source.startsWith("env:") && !isClearing
+                            ? t("settings.apiStatusEnv")
+                            : !cfg.enabled
+                              ? t("settings.apiStatusDisabled")
+                              : t("settings.apiStatusMissing");
+                        return (
+                          <Button
+                            key={vendor.id}
+                            type="button"
+                            variant="outline"
+                            data-testid={`api-vendor-tab-${vendor.id}`}
+                            onClick={() => setSelectedVendor(vendor.id)}
+                            className={cn(
+                              "flex h-auto flex-col items-start gap-1.5 rounded-lg p-2.5 text-left transition-colors",
+                              isSelected
+                                ? "border-border-strong bg-bg-elevated ring-1 ring-ring/40"
+                                : "border-border bg-bg-base/40 hover:bg-bg-elevated/60",
+                            )}
+                          >
+                            <div className="flex w-full items-center justify-between gap-1">
+                              <span className="truncate text-xs font-semibold text-fg">
+                                {vendor.name}
+                              </span>
+                              <span
+                                className={cn(
+                                  "h-2 w-2 shrink-0 rounded-full",
+                                  isReady
+                                    ? "bg-status-ok"
+                                    : hasKey
+                                      ? "bg-status-warn"
+                                      : "bg-border-strong",
+                                )}
+                              />
+                            </div>
+                            <span className="text-[10px] font-normal text-fg-muted">
+                              {badgeText}
+                            </span>
+                          </Button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Focused Single-Vendor Configuration Card */}
+                    {(() => {
+                      const vendor =
+                        API_VENDORS.find((v) => v.id === selectedVendor) ??
+                        API_VENDORS[0];
+                      const cfg = apiProviders[vendor.id];
+                      const st = apiProviderStatus[vendor.id];
+                      const isClearing = cfg.api_key === API_KEY_CLEAR_SENTINEL;
+                      const isCustomModel =
+                        customModelMode[vendor.id] ||
+                        (cfg.model.trim().length > 0 &&
+                          !vendor.models.includes(cfg.model));
+                      const showKey = Boolean(showKeyMap[vendor.id]);
+                      const hasSavedKey =
+                        !isClearing &&
+                        st?.source === "saved" &&
+                        Boolean(st?.key_hint);
+                      const hasEnvKey =
+                        !isClearing &&
+                        Boolean(st?.source.startsWith("env:"));
+                      const testRes = testResults[vendor.id];
+                      const keyPlaceholder = isClearing
+                        ? t("settings.apiKeyCleared")
+                        : hasSavedKey
+                          ? t("settings.apiKeySavedHint", {
+                              hint: st?.key_hint ?? "",
+                            })
+                          : hasEnvKey
+                            ? t("settings.apiKeyEnvHint", {
+                                env: st?.source.slice(4) ?? vendor.envVar,
+                              })
+                            : t("settings.apiKeyPlaceholder");
+
                       return (
                         <Card
-                          key={provider.id}
-                          data-testid={`provider-card-${provider.id}`}
-                          className={cn(
-                            "flex flex-col gap-2.5 p-3 transition-colors",
-                            available
-                              ? "border-border-strong/70 bg-card"
-                              : "border-border bg-bg-base/40",
-                          )}
+                          data-testid={`api-vendor-card-${vendor.id}`}
+                          className="flex flex-col gap-4 border-border bg-card p-4"
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="truncate text-xs font-semibold text-fg">
-                                {provider.name}
-                              </div>
-                              <div className="truncate text-[10px] text-fg-subtle">
-                                {provider.vendor}
-                              </div>
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <span className="text-sm font-semibold text-fg">
+                                {vendor.name} API
+                              </span>
+                              <Badge
+                                variant="neutral"
+                                className="font-mono text-[10px]"
+                              >
+                                {vendor.envVar}
+                              </Badge>
                             </div>
-                            <Badge
-                              variant={available ? "ok" : "neutral"}
-                              className="shrink-0 gap-1 px-1.5 py-0.5 text-[10px]"
-                            >
-                              {available ? (
-                                <Check className="h-3 w-3" weight="bold" />
-                              ) : (
-                                <WarningCircle className="h-3 w-3" />
+                            <div className="flex items-center gap-2">
+                              <span className="text-[11px] text-fg-muted">
+                                {t("settings.apiEnableLabel")}
+                              </span>
+                              <Switch
+                                checked={cfg.enabled}
+                                disabled={!canEditServerFields}
+                                data-testid={`api-vendor-enable-${vendor.id}`}
+                                onCheckedChange={(checked) =>
+                                  updateApiVendor(vendor.id, {
+                                    enabled: checked,
+                                  })
+                                }
+                                aria-label={`${vendor.name} ${t("settings.apiEnableLabel")}`}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-3 min-[560px]:grid-cols-2">
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[11px] font-medium text-fg-muted">
+                                {t("settings.apiModelLabel")}
+                              </label>
+                              <Select
+                                value={
+                                  isCustomModel
+                                    ? CUSTOM_MODEL_VALUE
+                                    : cfg.model || vendor.defaultModel
+                                }
+                                disabled={!canEditServerFields}
+                                onValueChange={(v) => {
+                                  if (v === CUSTOM_MODEL_VALUE) {
+                                    setCustomModelMode((prev) => ({
+                                      ...prev,
+                                      [vendor.id]: true,
+                                    }));
+                                  } else {
+                                    setCustomModelMode((prev) => ({
+                                      ...prev,
+                                      [vendor.id]: false,
+                                    }));
+                                    updateApiVendor(vendor.id, { model: v });
+                                  }
+                                }}
+                              >
+                                <SelectTrigger className="h-8 text-xs font-mono">
+                                  <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {vendor.models.map((m) => (
+                                    <SelectItem
+                                      key={m}
+                                      value={m}
+                                      className="font-mono text-xs"
+                                    >
+                                      {m}
+                                    </SelectItem>
+                                  ))}
+                                  <SelectItem value={CUSTOM_MODEL_VALUE}>
+                                    {t("settings.apiModelCustom")}
+                                  </SelectItem>
+                                </SelectContent>
+                              </Select>
+                              {isCustomModel && (
+                                <Input
+                                  value={cfg.model}
+                                  disabled={!canEditServerFields}
+                                  onChange={(e) =>
+                                    updateApiVendor(vendor.id, {
+                                      model: e.target.value,
+                                    })
+                                  }
+                                  placeholder={t(
+                                    "settings.apiModelCustomPlaceholder",
+                                  )}
+                                  className="h-8 font-mono text-[11px]"
+                                />
                               )}
-                              {available
-                                ? t("settings.providerInstalled")
-                                : t("settings.providerMissing")}
-                            </Badge>
+                            </div>
+
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[11px] font-medium text-fg-muted">
+                                {t("settings.apiThinkingLabel")}
+                              </label>
+                              <ToggleGroup
+                                type="single"
+                                value={cfg.reasoning_effort || "medium"}
+                                onValueChange={(v) => {
+                                  if (!v) return;
+                                  updateApiVendor(vendor.id, {
+                                    reasoning_effort: v as ReasoningEffort,
+                                  });
+                                }}
+                                disabled={!canEditServerFields}
+                                className="h-8 w-full justify-between"
+                              >
+                                {(
+                                  [
+                                    ["off", "settings.apiThinkingOff"],
+                                    ["low", "settings.apiThinkingLow"],
+                                    ["medium", "settings.apiThinkingMedium"],
+                                    ["high", "settings.apiThinkingHigh"],
+                                  ] as const
+                                ).map(([val, key]) => (
+                                  <ToggleGroupItem
+                                    key={val}
+                                    value={val}
+                                    className="flex-1 px-2 text-[11px] data-[state=on]:border-border-strong data-[state=on]:bg-bg-elevated data-[state=on]:text-fg"
+                                  >
+                                    {t(key)}
+                                  </ToggleGroupItem>
+                                ))}
+                              </ToggleGroup>
+                            </div>
                           </div>
 
-                          <div className="flex flex-wrap gap-1">
-                            <Badge variant="neutral" className="text-[9px]">
-                              {t("settings.capStreamJson")}
-                            </Badge>
-                            <Badge variant="neutral" className="text-[9px]">
-                              {t("settings.capResume")}
-                            </Badge>
-                            <Badge variant="neutral" className="text-[9px]">
-                              {t("settings.capReadonlyReview")}
-                            </Badge>
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-[11px] font-medium text-fg-muted">
+                              {t("settings.apiKeyLabel")}
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                type={showKey ? "text" : "password"}
+                                autoComplete="off"
+                                disabled={!canEditServerFields}
+                                data-testid={`api-vendor-key-${vendor.id}`}
+                                value={isClearing ? "" : cfg.api_key}
+                                onChange={(e) =>
+                                  updateApiVendor(vendor.id, {
+                                    api_key: e.target.value,
+                                  })
+                                }
+                                placeholder={keyPlaceholder}
+                                className="h-8 flex-1 font-mono text-[11px]"
+                              />
+                              <Tip
+                                label={t(
+                                  showKey
+                                    ? "settings.apiKeyHide"
+                                    : "settings.apiKeyShow",
+                                )}
+                                side="top"
+                              >
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="icon-sm"
+                                  className="h-8 w-8 shrink-0"
+                                  onClick={() =>
+                                    setShowKeyMap((prev) => ({
+                                      ...prev,
+                                      [vendor.id]: !showKey,
+                                    }))
+                                  }
+                                  aria-label={t(
+                                    showKey
+                                      ? "settings.apiKeyHide"
+                                      : "settings.apiKeyShow",
+                                  )}
+                                >
+                                  {showKey ? (
+                                    <EyeSlash className="h-3.5 w-3.5" />
+                                  ) : (
+                                    <Eye className="h-3.5 w-3.5" />
+                                  )}
+                                </Button>
+                              </Tip>
+                              {(hasSavedKey ||
+                                (!isClearing && cfg.api_key.length > 0)) && (
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={!canEditServerFields}
+                                  className="h-8 shrink-0 px-2 text-[11px]"
+                                  onClick={() =>
+                                    updateApiVendor(vendor.id, {
+                                      api_key: hasSavedKey
+                                        ? API_KEY_CLEAR_SENTINEL
+                                        : "",
+                                    })
+                                  }
+                                >
+                                  {t("settings.apiKeyClear")}
+                                </Button>
+                              )}
+                            </div>
                           </div>
 
-                          <Input
-                            id={`settings-${provider.id}-bin`}
-                            value={binVal}
-                            disabled={!canEditServerFields}
-                            onChange={(e) =>
-                              updateDraft(provider.binKey, e.target.value)
-                            }
-                            placeholder={t("settings.providerPathPlaceholder", {
-                              bin: provider.defaultBin,
-                            })}
-                            className="h-8 font-mono text-[11px]"
-                          />
-
-                          <div className="flex items-center justify-between gap-2 pt-0.5">
-                            <span className="truncate text-[11px] text-fg-muted">
-                              {t("settings.providerKeepMcp")}
-                            </span>
-                            <Switch
-                              checked={mcpVal}
+                          <div className="flex flex-col gap-1.5">
+                            <label className="text-[11px] font-medium text-fg-muted">
+                              {t("settings.apiBaseUrlLabel")}
+                            </label>
+                            <Input
                               disabled={!canEditServerFields}
-                              onCheckedChange={(checked) =>
-                                updateDraft(provider.mcpKey, checked)
+                              value={cfg.base_url}
+                              onChange={(e) =>
+                                updateApiVendor(vendor.id, {
+                                  base_url: e.target.value,
+                                })
                               }
-                              aria-label={`${provider.name} ${t("settings.providerKeepMcp")}`}
+                              placeholder={
+                                st?.default_base_url ||
+                                t("settings.apiBaseUrlLabel")
+                              }
+                              className="h-8 font-mono text-[11px]"
                             />
+                          </div>
+
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+                            <div className="flex min-w-0 items-center gap-2">
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                disabled={!hasToken || testingVendor === vendor.id}
+                                data-testid={`api-vendor-test-${vendor.id}`}
+                                onClick={() => void handleTestApiVendor(vendor)}
+                              >
+                                {testingVendor === vendor.id ? (
+                                  <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <PlugCharging className="h-3.5 w-3.5" />
+                                )}
+                                {testingVendor === vendor.id
+                                  ? t("settings.apiTesting")
+                                  : t("settings.apiTestConnection")}
+                              </Button>
+                              {testRes && (
+                                <Badge
+                                  variant={testRes.ok ? "ok" : "warn"}
+                                  className="max-w-[260px] truncate text-[10px]"
+                                >
+                                  {testRes.ok
+                                    ? t("settings.apiTestOk", {
+                                        ms: testRes.latency_ms,
+                                      })
+                                    : testRes.message ||
+                                      t("settings.apiTestFailed")}
+                                </Badge>
+                              )}
+                            </div>
+                            <span className="text-[10px] text-fg-subtle">
+                              {t("settings.apiSecurityNote")}
+                            </span>
                           </div>
                         </Card>
                       );
-                    })}
-                  </div>
-                </div>
+                    })()}
+                  </TabsContent>
+
+                  <TabsContent value="cli" className="mt-0 flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-semibold text-fg">
+                          {t("settings.providersTitle")}
+                        </span>
+                        <Badge
+                          variant="neutral"
+                          className="font-mono text-[10px]"
+                        >
+                          {t("settings.providersDetected", {
+                            ready: PROVIDER_CARDS.filter((p) =>
+                              cliSet.has(p.id),
+                            ).length,
+                            total: PROVIDER_CARDS.length,
+                          })}
+                        </Badge>
+                      </div>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={!hasToken || redetecting}
+                        onClick={() => void onRedetect()}
+                      >
+                        <ArrowsClockwise
+                          className={cn(
+                            "h-3.5 w-3.5",
+                            redetecting && "animate-spin",
+                          )}
+                        />
+                        {redetecting
+                          ? t("settings.redetecting")
+                          : t("settings.redetect")}
+                      </Button>
+                    </div>
+
+                    <div
+                      data-testid="provider-grid"
+                      className="grid grid-cols-1 gap-3 min-[560px]:grid-cols-2"
+                    >
+                      {PROVIDER_CARDS.map((provider) => {
+                        const available = cliSet.has(provider.id);
+                        const binVal = (draft[provider.binKey] ?? "") as string;
+                        const mcpVal = Boolean(draft[provider.mcpKey]);
+                        return (
+                          <Card
+                            key={provider.id}
+                            data-testid={`provider-card-${provider.id}`}
+                            className={cn(
+                              "flex flex-col gap-2.5 p-3 transition-colors",
+                              available
+                                ? "border-border-strong/70 bg-card"
+                                : "border-border bg-bg-base/40",
+                            )}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="truncate text-xs font-semibold text-fg">
+                                  {provider.name}
+                                </div>
+                                <div className="truncate text-[10px] text-fg-subtle">
+                                  {provider.vendor}
+                                </div>
+                              </div>
+                              <Badge
+                                variant={available ? "ok" : "neutral"}
+                                className="shrink-0 gap-1 px-1.5 py-0.5 text-[10px]"
+                              >
+                                {available ? (
+                                  <Check className="h-3 w-3" weight="bold" />
+                                ) : (
+                                  <WarningCircle className="h-3 w-3" />
+                                )}
+                                {available
+                                  ? t("settings.providerInstalled")
+                                  : t("settings.providerMissing")}
+                              </Badge>
+                            </div>
+
+                            <div className="flex flex-wrap gap-1">
+                              <Badge variant="neutral" className="text-[9px]">
+                                {t("settings.capStreamJson")}
+                              </Badge>
+                              <Badge variant="neutral" className="text-[9px]">
+                                {t("settings.capResume")}
+                              </Badge>
+                              <Badge variant="neutral" className="text-[9px]">
+                                {t("settings.capReadonlyReview")}
+                              </Badge>
+                            </div>
+
+                            <Input
+                              id={`settings-${provider.id}-bin`}
+                              value={binVal}
+                              disabled={!canEditServerFields}
+                              onChange={(e) =>
+                                updateDraft(provider.binKey, e.target.value)
+                              }
+                              placeholder={t("settings.providerPathPlaceholder", {
+                                bin: provider.defaultBin,
+                              })}
+                              className="h-8 font-mono text-[11px]"
+                            />
+
+                            <div className="flex items-center justify-between gap-2 pt-0.5">
+                              <span className="truncate text-[11px] text-fg-muted">
+                                {t("settings.providerKeepMcp")}
+                              </span>
+                              <Switch
+                                checked={mcpVal}
+                                disabled={!canEditServerFields}
+                                onCheckedChange={(checked) =>
+                                  updateDraft(provider.mcpKey, checked)
+                                }
+                                aria-label={`${provider.name} ${t("settings.providerKeepMcp")}`}
+                              />
+                            </div>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </TabsContent>
+                </Tabs>
               </div>
             )}
 
@@ -1655,6 +2242,7 @@ export function SettingsDialog({
                                   {!isBotProviderAvailable(
                                     bot.driver,
                                     installedClis,
+                                    readyApiProviders,
                                   ) && (
                                     <Badge variant="warn">
                                       {t("provider.missingBadge")}
@@ -1763,24 +2351,26 @@ export function SettingsDialog({
                                           <SelectValue />
                                         </SelectTrigger>
                                         <SelectContent>
-                                          <SelectItem value="claude">
-                                            {t("composer.driverClaude")}
-                                          </SelectItem>
-                                          <SelectItem value="codex">
-                                            {t("composer.driverCodex")}
-                                          </SelectItem>
-                                          <SelectItem value="gemini">
-                                            {t("composer.driverGemini")}
-                                          </SelectItem>
-                                          <SelectItem value="opencode">
-                                            {t("composer.driverOpenCode")}
-                                          </SelectItem>
-                                          <SelectItem value="pi">
-                                            {t("composer.driverPi")}
-                                          </SelectItem>
-                                          <SelectItem value="cursor">
-                                            {t("composer.driverCursor")}
-                                          </SelectItem>
+                                          <SelectGroup>
+                                            <SelectLabel>
+                                              {t("settings.groupCli")}
+                                            </SelectLabel>
+                                            {CLI_PROVIDER_IDS.map((id) => (
+                                              <SelectItem key={id} value={id}>
+                                                {translateDriver(t, id)}
+                                              </SelectItem>
+                                            ))}
+                                          </SelectGroup>
+                                          <SelectGroup>
+                                            <SelectLabel>
+                                              {t("settings.groupApi")}
+                                            </SelectLabel>
+                                            {API_PROVIDER_IDS.map((id) => (
+                                              <SelectItem key={id} value={id}>
+                                                {translateDriver(t, id)}
+                                              </SelectItem>
+                                            ))}
+                                          </SelectGroup>
                                         </SelectContent>
                                       </Select>
                                     </div>
@@ -1810,6 +2400,68 @@ export function SettingsDialog({
                                       </Select>
                                     </div>
                                   </div>
+
+                                  {isDirectApiDriver(bot.driver) && (
+                                    <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
+                                      <div className="flex flex-col gap-1">
+                                        <label className="text-[11px] font-medium text-fg-muted">
+                                          {t("settings.botModelOverride")}
+                                        </label>
+                                        <Input
+                                          value={bot.model_override ?? ""}
+                                          onChange={(e) =>
+                                            updateBot(bot.id, {
+                                              model_override: e.target.value,
+                                            })
+                                          }
+                                          placeholder={t(
+                                            "settings.botModelOverridePlaceholder",
+                                          )}
+                                          className="h-8 font-mono text-[11px]"
+                                        />
+                                      </div>
+                                      <div className="flex flex-col gap-1">
+                                        <label className="text-[11px] font-medium text-fg-muted">
+                                          {t("settings.botThinkingOverride")}
+                                        </label>
+                                        <Select
+                                          value={
+                                            bot.reasoning_effort ||
+                                            "__inherit__"
+                                          }
+                                          onValueChange={(v) =>
+                                            updateBot(bot.id, {
+                                              reasoning_effort:
+                                                v === "__inherit__"
+                                                  ? ""
+                                                  : (v as ReasoningEffort),
+                                            })
+                                          }
+                                        >
+                                          <SelectTrigger className="h-8 text-xs">
+                                            <SelectValue />
+                                          </SelectTrigger>
+                                          <SelectContent>
+                                            <SelectItem value="__inherit__">
+                                              {t("settings.apiThinkingInherit")}
+                                            </SelectItem>
+                                            <SelectItem value="off">
+                                              {t("settings.apiThinkingOff")}
+                                            </SelectItem>
+                                            <SelectItem value="low">
+                                              {t("settings.apiThinkingLow")}
+                                            </SelectItem>
+                                            <SelectItem value="medium">
+                                              {t("settings.apiThinkingMedium")}
+                                            </SelectItem>
+                                            <SelectItem value="high">
+                                              {t("settings.apiThinkingHigh")}
+                                            </SelectItem>
+                                          </SelectContent>
+                                        </Select>
+                                      </div>
+                                    </div>
+                                  )}
 
                                   <div className="flex flex-col gap-1">
                                     <label className="text-[11px] font-medium text-fg-muted">

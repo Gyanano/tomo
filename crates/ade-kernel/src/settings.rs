@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use ade_harness::{detect_installed_editors, parse_editor_spec};
+use ade_harness::{detect_installed_editors, parse_editor_spec, ApiVendor};
 use serde::{Deserialize, Serialize};
 #[cfg(not(unix))]
 use tempfile::NamedTempFile;
@@ -21,10 +21,32 @@ pub const ALLOWED_LANGUAGES: &[&str] = &[
 ];
 pub const ALLOWED_THEMES: &[&str] = &["dark", "light", "system"];
 pub const ALLOWED_DRIVERS: &[&str] = &[
-    "claude", "codex", "gemini", "opencode", "pi", "cursor", "compare", "mock",
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "pi",
+    "cursor",
+    "openai_api",
+    "anthropic_api",
+    "gemini_api",
+    "deepseek_api",
+    "compare",
+    "mock",
 ];
 pub const ALLOWED_REVIEW_DRIVERS: &[&str] = &[
-    "auto", "claude", "codex", "gemini", "opencode", "pi", "cursor", "mock",
+    "auto",
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "pi",
+    "cursor",
+    "openai_api",
+    "anthropic_api",
+    "gemini_api",
+    "deepseek_api",
+    "mock",
 ];
 pub const ALLOWED_SANDBOX_TIERS: &[&str] = &["native", "local"];
 pub const ALLOWED_WORKFLOW_MODES: &[&str] = &["single", "compare", "fullstack_dag"];
@@ -90,8 +112,20 @@ pub fn is_valid_bot_avatar(avatar: &str) -> bool {
     is_valid_kit_avatar(avatar)
 }
 pub const ALLOWED_BOT_DRIVERS: &[&str] = &[
-    "claude", "codex", "gemini", "opencode", "pi", "cursor", "mock",
+    "claude",
+    "codex",
+    "gemini",
+    "opencode",
+    "pi",
+    "cursor",
+    "openai_api",
+    "anthropic_api",
+    "gemini_api",
+    "deepseek_api",
+    "mock",
 ];
+pub const ALLOWED_REASONING_EFFORTS: &[&str] = &["off", "low", "medium", "high"];
+pub const API_KEY_CLEAR_SENTINEL: &str = "__TOMO_CLEAR_KEY__";
 pub const MAX_WORKFLOWS: usize = 20;
 pub const MAX_BOTS: usize = 20;
 pub const MAX_ALLOWED_REPO_PATHS: usize = 16;
@@ -218,6 +252,110 @@ pub struct BotProfile {
     pub allowed_repo_paths: Vec<String>,
     #[serde(default)]
     pub skills: Vec<String>,
+    #[serde(default)]
+    pub model_override: String,
+    #[serde(default)]
+    pub reasoning_effort: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiProviderConfig {
+    pub enabled: bool,
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    pub reasoning_effort: String,
+}
+
+impl Default for ApiProviderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key: String::new(),
+            base_url: String::new(),
+            model: String::new(),
+            reasoning_effort: "medium".to_string(),
+        }
+    }
+}
+
+impl ApiProviderConfig {
+    fn for_vendor(vendor: ApiVendor) -> Self {
+        Self {
+            enabled: false,
+            api_key: String::new(),
+            base_url: String::new(),
+            model: vendor.default_model().to_string(),
+            reasoning_effort: "medium".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiProvidersSettings {
+    pub openai: ApiProviderConfig,
+    pub anthropic: ApiProviderConfig,
+    pub gemini: ApiProviderConfig,
+    pub deepseek: ApiProviderConfig,
+}
+
+impl Default for ApiProvidersSettings {
+    fn default() -> Self {
+        Self {
+            openai: ApiProviderConfig::for_vendor(ApiVendor::OpenAi),
+            anthropic: ApiProviderConfig::for_vendor(ApiVendor::Anthropic),
+            gemini: ApiProviderConfig::for_vendor(ApiVendor::Gemini),
+            deepseek: ApiProviderConfig::for_vendor(ApiVendor::DeepSeek),
+        }
+    }
+}
+
+impl ApiProvidersSettings {
+    pub fn get(&self, vendor: ApiVendor) -> &ApiProviderConfig {
+        match vendor {
+            ApiVendor::OpenAi => &self.openai,
+            ApiVendor::Anthropic => &self.anthropic,
+            ApiVendor::Gemini => &self.gemini,
+            ApiVendor::DeepSeek => &self.deepseek,
+        }
+    }
+
+    pub fn get_mut(&mut self, vendor: ApiVendor) -> &mut ApiProviderConfig {
+        match vendor {
+            ApiVendor::OpenAi => &mut self.openai,
+            ApiVendor::Anthropic => &mut self.anthropic,
+            ApiVendor::Gemini => &mut self.gemini,
+            ApiVendor::DeepSeek => &mut self.deepseek,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiProviderStatus {
+    pub enabled: bool,
+    pub configured: bool,
+    pub ready: bool,
+    pub source: String,
+    pub key_hint: String,
+    pub env_var: String,
+    pub default_base_url: String,
+    pub default_model: String,
+}
+
+pub fn format_api_key_hint(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••".to_string();
+    }
+    let prefix: String = chars.iter().take(4).collect();
+    let suffix: String = chars.iter().skip(chars.len() - 4).collect();
+    format!("{prefix}•••{suffix}")
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -325,6 +463,8 @@ pub struct UserSettings {
     pub opencode_keep_user_mcp: bool,
     pub pi_keep_user_mcp: bool,
     pub cursor_keep_user_mcp: bool,
+    #[serde(default)]
+    pub api_providers: ApiProvidersSettings,
     pub auto_system_proxy: bool,
     pub http_proxy: String,
     pub https_proxy: String,
@@ -452,6 +592,8 @@ pub fn default_bots() -> Vec<BotProfile> {
             default_repo_path: None,
             allowed_repo_paths: Vec::new(),
             skills: Vec::new(),
+            model_override: String::new(),
+            reasoning_effort: String::new(),
         },
         BotProfile {
             id: "bot-codex".to_string(),
@@ -466,6 +608,8 @@ pub fn default_bots() -> Vec<BotProfile> {
             default_repo_path: None,
             allowed_repo_paths: Vec::new(),
             skills: Vec::new(),
+            model_override: String::new(),
+            reasoning_effort: String::new(),
         },
         BotProfile {
             id: "bot-ui".to_string(),
@@ -480,6 +624,8 @@ pub fn default_bots() -> Vec<BotProfile> {
             default_repo_path: None,
             allowed_repo_paths: Vec::new(),
             skills: Vec::new(),
+            model_override: String::new(),
+            reasoning_effort: String::new(),
         },
     ]
 }
@@ -507,6 +653,7 @@ impl Default for UserSettings {
             opencode_keep_user_mcp: false,
             pi_keep_user_mcp: false,
             cursor_keep_user_mcp: false,
+            api_providers: ApiProvidersSettings::default(),
             auto_system_proxy: true,
             http_proxy: String::new(),
             https_proxy: String::new(),
@@ -580,6 +727,21 @@ impl UserSettings {
                 }
             }
             bot.skills = deduped_skills;
+            bot.model_override = bot.model_override.trim().to_string();
+            bot.reasoning_effort = bot.reasoning_effort.trim().to_ascii_lowercase();
+        }
+        for vendor in ApiVendor::ALL {
+            let cfg = copy.api_providers.get_mut(*vendor);
+            cfg.api_key = cfg.api_key.trim().to_string();
+            cfg.base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
+            cfg.model = cfg.model.trim().to_string();
+            if cfg.model.is_empty() {
+                cfg.model = vendor.default_model().to_string();
+            }
+            cfg.reasoning_effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
+            if cfg.reasoning_effort.is_empty() {
+                cfg.reasoning_effort = "medium".to_string();
+            }
         }
         for cat in &mut copy.chat_categories {
             cat.id = cat.id.trim().to_string();
@@ -632,12 +794,93 @@ impl UserSettings {
         copy
     }
 
-    /// Returns a redacted copy safe for unauthenticated read-only query endpoints (F-01 / F-15):
-    /// masks proxy URL userinfo credentials (`user:pass@`), strips private bot `persona_prompt`s,
-    /// and omits private chat organization metadata (served exclusively on authenticated
-    /// `/api/v1/chat/state` & `/api/v1/arbiter/settings`).
-    pub fn redacted_for_public(&self) -> Self {
+    /// Merges write-only API key updates from an incoming Settings PUT against `existing`:
+    /// - `""` preserves the existing stored key
+    /// - `API_KEY_CLEAR_SENTINEL` explicitly clears the stored key
+    /// - any other non-empty string replaces the stored key
+    pub fn merge_api_keys_from(&mut self, existing: &UserSettings) {
+        for vendor in ApiVendor::ALL {
+            let incoming = self.api_providers.get(*vendor).api_key.trim().to_string();
+            let next = if incoming.is_empty() {
+                existing.api_providers.get(*vendor).api_key.clone()
+            } else if incoming == API_KEY_CLEAR_SENTINEL {
+                String::new()
+            } else {
+                incoming
+            };
+            self.api_providers.get_mut(*vendor).api_key = next;
+        }
+    }
+
+    /// Returns a copy with all stored API keys cleared so secrets are never echoed over HTTP.
+    pub fn stripped_api_keys(&self) -> Self {
         let mut copy = self.clone();
+        for vendor in ApiVendor::ALL {
+            copy.api_providers.get_mut(*vendor).api_key.clear();
+        }
+        copy
+    }
+
+    /// Resolves effective API key for a vendor (saved setting key first, then host env var).
+    pub fn resolve_api_key(&self, vendor: ApiVendor) -> Option<(String, String)> {
+        let saved = self.api_providers.get(vendor).api_key.trim();
+        if !saved.is_empty() {
+            return Some(("saved".to_string(), saved.to_string()));
+        }
+        vendor
+            .resolve_env_api_key()
+            .map(|(env_name, val)| (format!("env:{env_name}"), val))
+    }
+
+    pub fn api_provider_statuses(&self, include_key_hint: bool) -> BTreeMap<String, ApiProviderStatus> {
+        let mut out = BTreeMap::new();
+        for vendor in ApiVendor::ALL {
+            let cfg = self.api_providers.get(*vendor);
+            let resolved = self.resolve_api_key(*vendor);
+            let (configured, source, key_hint) = match resolved {
+                Some((src, key)) => {
+                    let hint = if include_key_hint && src == "saved" {
+                        format_api_key_hint(&key)
+                    } else {
+                        String::new()
+                    };
+                    (true, src, hint)
+                }
+                None => (false, "none".to_string(), String::new()),
+            };
+            out.insert(
+                vendor.vendor_key().to_string(),
+                ApiProviderStatus {
+                    enabled: cfg.enabled,
+                    configured,
+                    ready: cfg.enabled && configured,
+                    source,
+                    key_hint,
+                    env_var: vendor.primary_env_var().to_string(),
+                    default_base_url: vendor.default_base_url().to_string(),
+                    default_model: vendor.default_model().to_string(),
+                },
+            );
+        }
+        out
+    }
+
+    pub fn ready_api_driver_ids(&self) -> Vec<String> {
+        ApiVendor::ALL
+            .iter()
+            .filter(|v| {
+                self.api_providers.get(**v).enabled && self.resolve_api_key(**v).is_some()
+            })
+            .map(|v| v.driver_id().to_string())
+            .collect()
+    }
+
+    /// Returns a redacted copy safe for unauthenticated read-only query endpoints (F-01 / F-15):
+    /// masks proxy URL userinfo credentials (`user:pass@`), strips private bot `persona_prompt`s
+    /// and all Direct API keys, and omits private chat organization metadata (served exclusively
+    /// on authenticated `/api/v1/chat/state` & `/api/v1/arbiter/settings`).
+    pub fn redacted_for_public(&self) -> Self {
+        let mut copy = self.stripped_api_keys();
         copy.http_proxy = redact_proxy_url(&self.http_proxy);
         copy.https_proxy = redact_proxy_url(&self.https_proxy);
         copy.all_proxy = redact_proxy_url(&self.all_proxy);
@@ -1094,6 +1337,41 @@ pub fn validate_settings(
     validate_driver_bin_field("pi_bin", &settings.pi_bin)?;
     validate_driver_bin_field("cursor_bin", &settings.cursor_bin)?;
 
+    for vendor in ApiVendor::ALL {
+        let cfg = settings.api_providers.get(*vendor);
+        let key_name = vendor.vendor_key();
+        if cfg.api_key.len() > 512 || cfg.api_key.chars().any(|c| c.is_control() || c == '\0') {
+            return Err(format!(
+                "api_providers.{key_name}.api_key must be <= 512 characters without control characters"
+            ));
+        }
+        let base = cfg.base_url.trim();
+        if !base.is_empty() {
+            if base.len() > 256 || base.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(format!(
+                    "api_providers.{key_name}.base_url must be <= 256 characters without whitespace or control characters"
+                ));
+            }
+            if !base.starts_with("https://") && !base.starts_with("http://") {
+                return Err(format!(
+                    "api_providers.{key_name}.base_url must start with https:// or http://"
+                ));
+            }
+        }
+        let model = cfg.model.trim();
+        if model.len() > 128 || model.chars().any(|c| c.is_control()) {
+            return Err(format!(
+                "api_providers.{key_name}.model must be <= 128 characters without control characters"
+            ));
+        }
+        let effort = cfg.reasoning_effort.trim();
+        if !effort.is_empty() && !ALLOWED_REASONING_EFFORTS.contains(&effort) {
+            return Err(format!(
+                "api_providers.{key_name}.reasoning_effort '{effort}' is invalid (expected off, low, medium, or high)"
+            ));
+        }
+    }
+
     validate_proxy_url("http_proxy", &settings.http_proxy)?;
     validate_proxy_url("https_proxy", &settings.https_proxy)?;
     validate_proxy_url("all_proxy", &settings.all_proxy)?;
@@ -1256,6 +1534,18 @@ pub fn validate_settings(
         for sk in &bot.skills {
             crate::memory::validate_skill_name(sk)
                 .map_err(|e| format!("bot '{id}' skill '{sk}': {e}"))?;
+        }
+        let model_override = bot.model_override.trim();
+        if model_override.len() > 128 || model_override.chars().any(|c| c.is_control()) {
+            return Err(format!(
+                "bot '{id}' model_override must be <= 128 characters without control characters"
+            ));
+        }
+        let effort = bot.reasoning_effort.trim();
+        if !effort.is_empty() && !ALLOWED_REASONING_EFFORTS.contains(&effort) {
+            return Err(format!(
+                "bot '{id}' reasoning_effort '{effort}' is invalid (expected empty, off, low, medium, or high)"
+            ));
         }
     }
 
@@ -2270,6 +2560,8 @@ mod tests {
                     default_repo_path: None,
                     allowed_repo_paths: Vec::new(),
                     skills: Vec::new(),
+                    model_override: String::new(),
+                    reasoning_effort: String::new(),
                 })
                 .collect(),
             ..Default::default()
@@ -2349,5 +2641,52 @@ mod tests {
         let mut dup_case = UserSettings::default();
         dup_case.bots[1].id = dup_case.bots[0].id.to_ascii_uppercase();
         assert!(validate_settings(&dup_case, validate_verify_program).is_err());
+    }
+
+    #[test]
+    fn api_provider_key_merge_redaction_and_validation() {
+        let mut existing = UserSettings::default();
+        existing.api_providers.openai.enabled = true;
+        existing.api_providers.openai.api_key = "sk-existing-openai-9999".to_string();
+        existing.api_providers.anthropic.enabled = true;
+        existing.api_providers.anthropic.api_key = "sk-ant-existing-8888".to_string();
+
+        // Empty incoming key preserves existing; sentinel clears; non-empty replaces.
+        let mut incoming = existing.clone();
+        incoming.api_providers.openai.api_key = String::new();
+        incoming.api_providers.anthropic.api_key = API_KEY_CLEAR_SENTINEL.to_string();
+        incoming.api_providers.deepseek.enabled = true;
+        incoming.api_providers.deepseek.api_key = "sk-ds-new-7777".to_string();
+        incoming.merge_api_keys_from(&existing);
+
+        assert_eq!(incoming.api_providers.openai.api_key, "sk-existing-openai-9999");
+        assert!(incoming.api_providers.anthropic.api_key.is_empty());
+        assert_eq!(incoming.api_providers.deepseek.api_key, "sk-ds-new-7777");
+
+        let ready = incoming.ready_api_driver_ids();
+        assert!(ready.contains(&"openai_api".to_string()));
+        assert!(ready.contains(&"deepseek_api".to_string()));
+
+        // Both redacted_for_public and stripped_api_keys clear raw keys.
+        let pub_copy = incoming.redacted_for_public();
+        assert!(pub_copy.api_providers.openai.api_key.is_empty());
+        assert!(pub_copy.api_providers.deepseek.api_key.is_empty());
+        let stripped = incoming.stripped_api_keys();
+        assert!(stripped.api_providers.openai.api_key.is_empty());
+        assert!(stripped.api_providers.deepseek.api_key.is_empty());
+
+        let statuses = incoming.api_provider_statuses(true);
+        assert_eq!(statuses["openai"].key_hint, "sk-e•••9999");
+        assert_eq!(statuses["openai"].source, "saved");
+        assert!(incoming.api_provider_statuses(false)["openai"].key_hint.is_empty());
+
+        // Validation rejects bad base_url and reasoning_effort.
+        let mut bad_url = UserSettings::default();
+        bad_url.api_providers.openai.base_url = "ftp://bad.example.com".to_string();
+        assert!(validate_settings(&bad_url, validate_verify_program).is_err());
+
+        let mut bad_effort = UserSettings::default();
+        bad_effort.api_providers.gemini.reasoning_effort = "turbo".to_string();
+        assert!(validate_settings(&bad_effort, validate_verify_program).is_err());
     }
 }
