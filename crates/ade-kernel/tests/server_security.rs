@@ -2483,12 +2483,29 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
     )
     .unwrap();
     let bots = settings_json["settings"]["bots"].as_array().unwrap();
-    assert_eq!(bots.len(), 4);
+    assert_eq!(bots.len(), 3);
     assert_eq!(bots[0]["id"], "bot-arch");
     assert_eq!(bots[1]["id"], "bot-codex");
     assert_eq!(bots[2]["id"], "bot-ui");
-    assert_eq!(bots[3]["id"], "bot-mock");
-    assert_eq!(bots[3]["driver"], "mock");
+
+    // Register an offline mock Bot strictly inside this test fixture.
+    {
+        let mut s = state.settings.write().await;
+        s.bots.push(ade_kernel::settings::BotProfile {
+            id: "bot-mock".to_string(),
+            name: "演练".to_string(),
+            role: "离线助手".to_string(),
+            avatar: "avatar-mock".to_string(),
+            driver: "mock".to_string(),
+            sandbox_tier: "native".to_string(),
+            persona_prompt: String::new(),
+            enabled: true,
+            builtin: false,
+            default_repo_path: None,
+            allowed_repo_paths: Vec::new(),
+            skills: Vec::new(),
+        });
+    }
 
     // 2. Creating a task with unknown bot_id -> 400
     let bad_bot_resp = app

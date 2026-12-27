@@ -254,7 +254,7 @@ export const BUILTIN_AVATAR_TO_KIT: Record<string, AvatarKitSelection> = {
 };
 
 export interface BotRolePreset {
-  id: "arch" | "codex" | "ui" | "ops" | "sec" | "mock";
+  id: "arch" | "codex" | "ui" | "ops" | "sec";
   avatar: BotAvatarId;
   defaultDriver: DriverChoice;
   nameKey: string;
@@ -313,16 +313,6 @@ export const BOT_ROLE_PRESETS: ReadonlyArray<BotRolePreset> = [
     descKey: "rolePreset.secDesc",
     personaPrompt:
       "Audit auth boundaries, sandboxing, path traversal, CSP, and secret handling with concrete proofs.",
-  },
-  {
-    id: "mock",
-    avatar: "avatar-mock",
-    defaultDriver: "mock",
-    nameKey: "rolePreset.mockName",
-    roleKey: "rolePreset.mockRole",
-    descKey: "rolePreset.mockDesc",
-    personaPrompt:
-      "Run offline drills, verify workflows, and keep repository hygiene clean and reproducible.",
   },
 ];
 

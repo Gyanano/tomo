@@ -30,8 +30,13 @@ import type {
   ViewsSnapshot,
 } from "@/lib/types";
 import { toast } from "@/components/ui/sonner";
-import { useI18n } from "@/lib/i18n";
-import { getAvailableBots, resolveBotForAttempt } from "@/lib/bots";
+import { translateDriver, useI18n } from "@/lib/i18n";
+import {
+  getAvailableBots,
+  getInstalledRealProviders,
+  isBotProviderAvailable,
+  resolveBotForAttempt,
+} from "@/lib/bots";
 import {
   formatRelativeTime,
   humanizeAttemptSummary,
@@ -51,6 +56,7 @@ import { cn, formatClock } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -167,6 +173,8 @@ interface ChatViewProps {
   chatState: ChatStateResponse | null;
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
+  installedClis?: string[];
+  onOpenProviderSettings?: () => void;
   token?: string | null;
   repoPath?: string | null;
   hasToken: boolean;
@@ -201,6 +209,8 @@ export function ChatView({
   chatState,
   views,
   settings,
+  installedClis = [],
+  onOpenProviderSettings,
   token = null,
   repoPath = null,
   hasToken,
@@ -313,6 +323,29 @@ export function ChatView({
   const autoDispatch = chatState?.superagent_auto_dispatch ?? false;
   const routerMode: SuperAgentRouterMode =
     chatState?.superagent_router_mode ?? "auto";
+
+  const providerCheckReady = views !== null || settings !== null;
+  const installedReal = useMemo(
+    () => getInstalledRealProviders(installedClis),
+    [installedClis],
+  );
+  const composerBlockedMessage = useMemo(() => {
+    if (!providerCheckReady) return null;
+    if (installedReal.length === 0) {
+      return t("provider.noneInstalledDesc");
+    }
+    if (
+      isBotDm &&
+      activeBot &&
+      !isBotProviderAvailable(activeBot.driver, installedClis)
+    ) {
+      return t("provider.botUnavailable", {
+        driver: translateDriver(t, activeBot.driver),
+      });
+    }
+    return null;
+  }, [providerCheckReady, installedReal.length, isBotDm, activeBot, installedClis, t]);
+  const isComposerBlocked = composerBlockedMessage !== null;
 
   const attachmentLabel = (att: PendingComposerAttachment): string => {
     if (att.kind === "image") {
@@ -513,6 +546,7 @@ export function ChatView({
     if (
       (!expanded && attachments.length === 0) ||
       !hasToken ||
+      isComposerBlocked ||
       sendingChannels[cid] ||
       (uploadingCounts[cid] ?? 0) > 0
     ) {
@@ -883,6 +917,30 @@ export function ChatView({
             </div>
           )}
 
+          {composerBlockedMessage && (
+            <Alert
+              variant="warn"
+              data-testid="chat-provider-warning"
+              className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+            >
+              <AlertDescription className="flex min-w-0 flex-1 items-center gap-2 text-xs">
+                <WarningCircle className="h-4 w-4 shrink-0" />
+                <span>{composerBlockedMessage}</span>
+              </AlertDescription>
+              {onOpenProviderSettings && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  type="button"
+                  onClick={onOpenProviderSettings}
+                  className="h-7 shrink-0 text-[11px]"
+                >
+                  {t("provider.configureBtn")}
+                </Button>
+              )}
+            </Alert>
+          )}
+
           <PromptInput onSubmit={() => void handleSubmit()}>
             {(previewableAttachments.length > 0 || isUploading) && (
               <div
@@ -1163,6 +1221,7 @@ export function ChatView({
                 locked={!hasToken}
                 disabled={
                   !hasToken ||
+                  isComposerBlocked ||
                   (!draft.trim() && pendingAttachments.length === 0) ||
                   sending ||
                   isUploading

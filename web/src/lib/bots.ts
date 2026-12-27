@@ -35,6 +35,36 @@ export const BOT_AVATAR_OPTIONS: ReadonlyArray<{
   { id: "avatar-mock", labelKey: "bot.avatarMock", swatch: "#d4d4d8" },
 ];
 
+export const REAL_PROVIDER_PRIORITY: ReadonlyArray<DriverChoice> = [
+  "claude",
+  "codex",
+  "gemini",
+  "opencode",
+  "pi",
+  "cursor",
+];
+
+export function getInstalledRealProviders(
+  installedClis: readonly string[],
+): DriverChoice[] {
+  const installedSet = new Set(installedClis.map((c) => c.trim().toLowerCase()));
+  return REAL_PROVIDER_PRIORITY.filter((p) => installedSet.has(p));
+}
+
+export function pickPreferredProvider(
+  installedClis: readonly string[],
+): DriverChoice | null {
+  return getInstalledRealProviders(installedClis)[0] ?? null;
+}
+
+export function isBotProviderAvailable(
+  driver: string | null | undefined,
+  installedClis: readonly string[],
+): boolean {
+  if (!driver || driver === "mock") return false;
+  return getInstalledRealProviders(installedClis).includes(driver as DriverChoice);
+}
+
 export const DEFAULT_BOTS: BotProfile[] = [
   {
     id: "bot-arch",
@@ -69,17 +99,6 @@ export const DEFAULT_BOTS: BotProfile[] = [
     sandbox_tier: "native",
     persona_prompt:
       "Craft polished, accessible UI with crisp motion and clean tokens.",
-    enabled: true,
-    builtin: true,
-  },
-  {
-    id: "bot-mock",
-    name: "演练",
-    role: "工程管家",
-    avatar: "avatar-mock",
-    driver: "mock",
-    sandbox_tier: "native",
-    persona_prompt: "Keep builds, scripts, and configs clean and reproducible.",
     enabled: true,
     builtin: true,
   },

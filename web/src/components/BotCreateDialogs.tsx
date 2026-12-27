@@ -14,6 +14,13 @@ import {
   type BotRolePreset,
 } from "@/lib/avatar-kit";
 import { translateDriver, useI18n, type TranslationKey } from "@/lib/i18n";
+import {
+  getInstalledRealProviders,
+  isBotProviderAvailable,
+  pickPreferredProvider,
+} from "@/lib/bots";
+import { WarningCircle } from "@phosphor-icons/react";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import type {
   BotAvatarId,
   BotProfile,
@@ -54,7 +61,6 @@ const DRIVER_OPTIONS: DriverChoice[] = [
   "opencode",
   "pi",
   "cursor",
-  "mock",
 ];
 
 interface CreateBotDialogProps {
@@ -65,8 +71,10 @@ interface CreateBotDialogProps {
   defaultDriver: DriverChoice;
   defaultSandboxTier: SandboxChoice;
   projects: ProjectSummary[];
+  installedClis: string[];
   onOpenChange: (open: boolean) => void;
   onOpenTemplates: () => void;
+  onOpenProviderSettings: () => void;
   onCreateBot: (bot: BotProfile) => Promise<boolean>;
 }
 
@@ -78,18 +86,24 @@ export function CreateBotDialog({
   defaultDriver,
   defaultSandboxTier,
   projects,
+  installedClis,
   onOpenChange,
   onOpenTemplates,
+  onOpenProviderSettings,
   onCreateBot,
 }: CreateBotDialogProps) {
   const { t } = useI18n();
+  const installedReal = useMemo(
+    () => getInstalledRealProviders(installedClis),
+    [installedClis],
+  );
   const [name, setName] = useState("");
   const [role, setRole] = useState("");
   const [avatar, setAvatar] = useState<BotAvatarId>(() =>
     encodeAvatarKit(ORIGINAL_AVATAR_KIT),
   );
   const [personaPrompt, setPersonaPrompt] = useState("");
-  const [driver, setDriver] = useState<DriverChoice>(defaultDriver);
+  const [driver, setDriver] = useState<DriverChoice | "">("");
   const [repoChoice, setRepoChoice] = useState<string>(FOLLOW_ACTIVE_PROJECT);
   const [editingAvatar, setEditingAvatar] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -109,9 +123,20 @@ export function CreateBotDialog({
         encodeAvatarKit(randomizeAvatarKit(ORIGINAL_AVATAR_KIT)),
     );
     setPersonaPrompt(initialDraft?.persona_prompt ?? "");
-    setDriver(initialDraft?.driver ?? defaultDriver);
+    const preferred = pickPreferredProvider(installedClis);
+    const seedDriver = initialDraft?.driver;
+    if (seedDriver && isBotProviderAvailable(seedDriver, installedClis)) {
+      setDriver(seedDriver);
+    } else if (isBotProviderAvailable(defaultDriver, installedClis)) {
+      setDriver(defaultDriver);
+    } else {
+      setDriver(preferred ?? "");
+    }
     setRepoChoice(initialDraft?.default_repo_path ?? FOLLOW_ACTIVE_PROJECT);
-  }, [open, initialDraft, defaultDriver]);
+  }, [open, initialDraft, defaultDriver, installedClis]);
+
+  const providerReady =
+    installedReal.length > 0 && isBotProviderAvailable(driver, installedClis);
 
   const handleUploadCustom = async (
     file: File,
@@ -148,7 +173,7 @@ export function CreateBotDialog({
       toast.error(t("createBot.nameRequired"));
       return;
     }
-    if (!hasToken || creating) return;
+    if (!hasToken || creating || !providerReady || !driver) return;
     setCreating(true);
     try {
       const bot: BotProfile = {
@@ -268,14 +293,22 @@ export function CreateBotDialog({
                   onValueChange={(v) => setDriver(v as DriverChoice)}
                 >
                   <SelectTrigger>
-                    <SelectValue />
+                    <SelectValue placeholder={t("provider.missingBadge")} />
                   </SelectTrigger>
                   <SelectContent>
-                    {DRIVER_OPTIONS.map((d) => (
-                      <SelectItem key={d} value={d}>
-                        {translateDriver(t, d)}
-                      </SelectItem>
-                    ))}
+                    {DRIVER_OPTIONS.map((d) => {
+                      const ready = installedReal.includes(d);
+                      return (
+                        <SelectItem key={d} value={d}>
+                          {translateDriver(t, d)} ·{" "}
+                          {t(
+                            ready
+                              ? "provider.installedTag"
+                              : "provider.notInstalledTag",
+                          )}
+                        </SelectItem>
+                      );
+                    })}
                   </SelectContent>
                 </Select>
               </div>
@@ -302,6 +335,31 @@ export function CreateBotDialog({
               </div>
             </div>
 
+            {!providerReady && (
+              <Alert
+                variant="warn"
+                className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+              >
+                <AlertDescription className="flex min-w-0 flex-1 items-center gap-2 text-xs">
+                  <WarningCircle className="h-4 w-4 shrink-0" />
+                  <span>
+                    {installedReal.length === 0
+                      ? t("provider.noneInstalledDesc")
+                      : t("provider.requiredHint")}
+                  </span>
+                </AlertDescription>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  type="button"
+                  onClick={onOpenProviderSettings}
+                  className="h-7 shrink-0 text-[11px]"
+                >
+                  {t("provider.configureBtn")}
+                </Button>
+              </Alert>
+            )}
+
             <div className="flex items-center justify-between gap-2 pt-1">
               <Button
                 variant="ghost"
@@ -319,7 +377,7 @@ export function CreateBotDialog({
                 size="sm"
                 type="button"
                 data-testid="create-bot-submit"
-                disabled={!hasToken || creating || !name.trim()}
+                disabled={!hasToken || creating || !name.trim() || !providerReady}
                 onClick={() => void handleSubmit()}
                 className="px-4"
               >

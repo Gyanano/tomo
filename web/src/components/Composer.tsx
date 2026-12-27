@@ -693,9 +693,6 @@ export function Composer({
                       <SelectItem value="compare">
                         {t("composer.driverCompare")}
                       </SelectItem>
-                      <SelectItem value="mock">
-                        {t("composer.driverMock")}
-                      </SelectItem>
                     </SelectContent>
                   </Select>
                 </div>

@@ -296,7 +296,7 @@ pub fn default_pinned_channel_ids() -> Vec<String> {
 
 pub fn default_bot_category_map() -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
-    for id in ["bot-arch", "bot-codex", "bot-ui", "bot-mock"] {
+    for id in ["bot-arch", "bot-codex", "bot-ui"] {
         map.insert(id.to_string(), "cat-bots".to_string());
     }
     map
@@ -475,20 +475,6 @@ pub fn default_bots() -> Vec<BotProfile> {
             driver: "claude".to_string(),
             sandbox_tier: "native".to_string(),
             persona_prompt: "Craft minimalist, high-contrast, accessible UI with symmetric spacing and fluid physical motion.".to_string(),
-            enabled: true,
-            builtin: true,
-            default_repo_path: None,
-            allowed_repo_paths: Vec::new(),
-            skills: Vec::new(),
-        },
-        BotProfile {
-            id: "bot-mock".to_string(),
-            name: "演练".to_string(),
-            role: "离线助手".to_string(),
-            avatar: "avatar-mock".to_string(),
-            driver: "mock".to_string(),
-            sandbox_tier: "native".to_string(),
-            persona_prompt: "Offline mock teammate for rapid workflow rehearsals and sandbox verification.".to_string(),
             enabled: true,
             builtin: true,
             default_repo_path: None,
@@ -2056,12 +2042,9 @@ mod tests {
         assert_eq!(s.workflows[1].mode, "compare");
         assert!(s.workflows[2].auto_review);
         assert_eq!(s.workflows[3].mode, "fullstack_dag");
-        assert_eq!(s.bots.len(), 4);
+        assert_eq!(s.bots.len(), 3);
         let bot_ids: Vec<&str> = s.bots.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(
-            bot_ids,
-            vec!["bot-arch", "bot-codex", "bot-ui", "bot-mock"]
-        );
+        assert_eq!(bot_ids, vec!["bot-arch", "bot-codex", "bot-ui"]);
         validate_settings(&s, validate_verify_program).expect("defaults must validate");
     }
 

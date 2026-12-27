@@ -71,7 +71,7 @@ import {
   removeRecentRepo,
 } from "@/lib/desktop";
 import { LANG_STORAGE_KEY, isLanguageSetting, useI18n, type TranslationKey } from "@/lib/i18n";
-import { getAvailableBots } from "@/lib/bots";
+import { getAvailableBots, isBotProviderAvailable, pickPreferredProvider } from "@/lib/bots";
 import type { BotRolePreset } from "@/lib/avatar-kit";
 import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
 import { VIEW_TRANSITION } from "@/lib/motion";
@@ -2068,6 +2068,8 @@ export function App() {
               chatState={chatState}
               views={views}
               settings={settings}
+              installedClis={installedClis}
+              onOpenProviderSettings={() => openSettings("models")}
               token={token}
               repoPath={activeChatTargetRepo}
               hasToken={hasToken}
@@ -2494,6 +2496,8 @@ export function App() {
               }
               defaultSandboxTier={settings?.default_sandbox_tier ?? "native"}
               projects={projects}
+              installedClis={installedClis}
+              onOpenProviderSettings={() => openSettings("models")}
               onOpenChange={(open) => {
                 if (!open) setActiveBotModal(null);
               }}
@@ -2522,11 +2526,18 @@ export function App() {
                 if (!open) setActiveBotModal(null);
               }}
               onSelectTemplate={(preset: BotRolePreset) => {
+                const chosenDriver = isBotProviderAvailable(
+                  preset.defaultDriver,
+                  installedClis,
+                )
+                  ? preset.defaultDriver
+                  : (pickPreferredProvider(installedClis) ??
+                    preset.defaultDriver);
                 openCreateBotModal({
                   name: t(preset.nameKey as TranslationKey),
                   role: t(preset.roleKey as TranslationKey),
                   avatar: preset.avatar,
-                  driver: preset.defaultDriver,
+                  driver: chosenDriver,
                   persona_prompt: preset.personaPrompt,
                 });
               }}

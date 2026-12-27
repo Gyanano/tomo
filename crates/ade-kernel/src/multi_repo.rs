@@ -2012,6 +2012,22 @@ mod tests {
         // F-01 & F-02: Unmounted bot default_repo_path -> 409; disallowed repo in allowed_repo_paths -> 403.
         {
             let mut s = pool.settings.write().await;
+            if !s.bots.iter().any(|b| b.id == "bot-mock") {
+                s.bots.push(crate::settings::BotProfile {
+                    id: "bot-mock".to_string(),
+                    name: "Mock".to_string(),
+                    role: "Test".to_string(),
+                    avatar: "avatar-mock".to_string(),
+                    driver: "mock".to_string(),
+                    sandbox_tier: "native".to_string(),
+                    persona_prompt: String::new(),
+                    enabled: true,
+                    builtin: false,
+                    default_repo_path: None,
+                    allowed_repo_paths: Vec::new(),
+                    skills: Vec::new(),
+                });
+            }
             if let Some(bot) = s.bots.iter_mut().find(|b| b.id == "bot-mock") {
                 bot.default_repo_path = Some("/nonexistent/unmounted-default".to_string());
                 bot.allowed_repo_paths = vec![repo1.to_string_lossy().to_string()];
@@ -2376,6 +2392,25 @@ mod tests {
         }
 
         let app = build_pool_router(pool.clone());
+        {
+            let mut s = pool.settings.write().await;
+            if !s.bots.iter().any(|b| b.id == "bot-mock") {
+                s.bots.push(crate::settings::BotProfile {
+                    id: "bot-mock".to_string(),
+                    name: "Mock".to_string(),
+                    role: "Test".to_string(),
+                    avatar: "avatar-mock".to_string(),
+                    driver: "mock".to_string(),
+                    sandbox_tier: "native".to_string(),
+                    persona_prompt: String::new(),
+                    enabled: true,
+                    builtin: false,
+                    default_repo_path: None,
+                    allowed_repo_paths: Vec::new(),
+                    skills: Vec::new(),
+                });
+            }
+        }
         let resp = app
             .clone()
             .oneshot(

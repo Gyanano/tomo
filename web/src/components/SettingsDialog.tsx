@@ -38,7 +38,7 @@ import {
   translateDriver,
   useI18n,
 } from "@/lib/i18n";
-import { DEFAULT_BOTS } from "@/lib/bots";
+import { DEFAULT_BOTS, getInstalledRealProviders, isBotProviderAvailable } from "@/lib/bots";
 import { BotAvatar } from "./BotAvatar";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import {
@@ -57,6 +57,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Tip } from "@/components/ui/tooltip";
@@ -782,9 +783,6 @@ export function SettingsDialog({
                         <SelectItem value="compare">
                           {t("composer.driverCompare")}
                         </SelectItem>
-                        <SelectItem value="mock">
-                          {t("composer.driverMock")}
-                        </SelectItem>
                       </SelectContent>
                     </Select>
                     <p className="text-[11px] text-fg-muted">
@@ -832,9 +830,6 @@ export function SettingsDialog({
                         </SelectItem>
                         <SelectItem value="cursor">
                           {t("composer.driverCursor")}
-                        </SelectItem>
-                        <SelectItem value="mock">
-                          {t("composer.driverMock")}
                         </SelectItem>
                       </SelectContent>
                     </Select>
@@ -1425,9 +1420,6 @@ export function SettingsDialog({
                                       <SelectItem value="compare">
                                         {t("composer.driverCompare")}
                                       </SelectItem>
-                                      <SelectItem value="mock">
-                                        {t("composer.driverMock")}
-                                      </SelectItem>
                                     </SelectContent>
                                   </Select>
                                 </div>
@@ -1595,6 +1587,27 @@ export function SettingsDialog({
                   </Button>
                 </div>
 
+                {getInstalledRealProviders(installedClis).length === 0 && (
+                  <Alert
+                    variant="warn"
+                    className="flex flex-wrap items-center justify-between gap-2 py-2.5"
+                  >
+                    <AlertDescription className="flex min-w-0 flex-1 items-center gap-2 text-xs">
+                      <WarningCircle className="h-4 w-4 shrink-0" />
+                      <span>{t("provider.noneInstalledDesc")}</span>
+                    </AlertDescription>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      type="button"
+                      onClick={() => setTab("models")}
+                      className="h-7 shrink-0 text-[11px]"
+                    >
+                      {t("provider.configureBtn")}
+                    </Button>
+                  </Alert>
+                )}
+
                 {draftBots.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border bg-bg-base/50 p-6 text-center text-xs text-fg-subtle">
                     {t("settings.noBots")}
@@ -1639,6 +1652,14 @@ export function SettingsDialog({
                                   <Badge variant="neutral">
                                     {translateDriver(t, bot.driver)}
                                   </Badge>
+                                  {!isBotProviderAvailable(
+                                    bot.driver,
+                                    installedClis,
+                                  ) && (
+                                    <Badge variant="warn">
+                                      {t("provider.missingBadge")}
+                                    </Badge>
+                                  )}
                                   {bot.builtin && (
                                     <Badge variant="info">
                                       {t("settings.botBuiltin")}
@@ -1759,9 +1780,6 @@ export function SettingsDialog({
                                           </SelectItem>
                                           <SelectItem value="cursor">
                                             {t("composer.driverCursor")}
-                                          </SelectItem>
-                                          <SelectItem value="mock">
-                                            {t("composer.driverMock")}
                                           </SelectItem>
                                         </SelectContent>
                                       </Select>

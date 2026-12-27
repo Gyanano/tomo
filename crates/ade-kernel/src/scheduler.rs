@@ -1782,12 +1782,27 @@ mod tests {
         let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
 
         let settings_path = tmp.path().join("config").join("settings.json");
+        let mut settings = UserSettings::default();
+        settings.bots.push(crate::settings::BotProfile {
+            id: "bot-mock".to_string(),
+            name: "Mock".to_string(),
+            role: "Test".to_string(),
+            avatar: "avatar-mock".to_string(),
+            driver: "mock".to_string(),
+            sandbox_tier: "native".to_string(),
+            persona_prompt: String::new(),
+            enabled: true,
+            builtin: false,
+            default_repo_path: None,
+            allowed_repo_paths: Vec::new(),
+            skills: Vec::new(),
+        });
         let pool = RepoPool::new(
             "sched-token-999".to_string(),
             43211,
             "code".to_string(),
             "local-human".to_string(),
-            UserSettings::default(),
+            settings,
             settings_path,
         );
         pool.open_or_mount_with_overrides(
