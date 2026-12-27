@@ -2788,6 +2788,86 @@ impl Kernel {
             },
         );
         self.emit(ev)?;
+
+        // Resolve any unresolved AttentionRaised items belonging to this aborted attempt
+        // so residual cards clear cleanly from ArbiterInboxProjector (preserving T9 replay).
+        let mut unresolved_keys: BTreeSet<String> = BTreeSet::new();
+        for env in &self.event_log {
+            match &env.payload {
+                KernelDomainEvent::AttentionRaised { attention }
+                    if attention.attempt_id == Some(attempt_id) =>
+                {
+                    unresolved_keys.insert(attention.dedupe_key.clone());
+                }
+                KernelDomainEvent::AttentionResolved { dedupe_key, .. } => {
+                    unresolved_keys.remove(dedupe_key);
+                }
+                _ => {}
+            }
+        }
+        for dedupe_key in unresolved_keys {
+            let e_res = self.build_envelope(
+                Principal::Human(decision.principal().to_string()),
+                None,
+                Some(wid),
+                Some(attempt_id),
+                rev_from + 1,
+                rev_from + 1,
+                now_ms,
+                KernelDomainEvent::AttentionResolved {
+                    dedupe_key,
+                    resolution: "aborted".to_string(),
+                },
+            );
+            self.emit(e_res)?;
+        }
+
+        // If the parent WorkItem has no remaining non-terminal attempts and isn't terminal yet,
+        // transition it to Cancelled so Board/Inbox/Badges stay consistent.
+        let has_live_attempt = self.attempts.values().any(|a| {
+            a.work_item_id == wid
+                && matches!(
+                    a.state,
+                    AttemptState::Queued
+                        | AttemptState::Executing
+                        | AttemptState::WaitingChildren
+                        | AttemptState::WaitingHuman
+                        | AttemptState::Cooldown
+                        | AttemptState::Verifying
+                        | AttemptState::ReadyToMerge
+                        | AttemptState::Integrating
+                        | AttemptState::Cancelling
+                        | AttemptState::Recovering
+                )
+        });
+        if !has_live_attempt {
+            let prev_w_state = self.work_items.get(&wid).map(|w| w.state);
+            if let Some(prev_state) = prev_w_state {
+                if !matches!(
+                    prev_state,
+                    WorkState::Succeeded | WorkState::Failed | WorkState::Cancelled
+                ) {
+                    if let Some(w) = self.work_items.get_mut(&wid) {
+                        w.state = WorkState::Cancelled;
+                    }
+                    let e_ws = self.build_envelope(
+                        Principal::Human(decision.principal().to_string()),
+                        None,
+                        Some(wid),
+                        Some(attempt_id),
+                        1,
+                        2,
+                        now_ms,
+                        KernelDomainEvent::WorkStateChanged {
+                            from: prev_state,
+                            to: WorkState::Cancelled,
+                            winner_attempt_id: None,
+                        },
+                    );
+                    self.emit(e_ws)?;
+                }
+            }
+        }
         Ok(())
     }
 

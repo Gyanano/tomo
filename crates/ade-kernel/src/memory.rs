@@ -414,12 +414,9 @@ pub fn discover_local_skills_in_roots(
     out
 }
 
-/// Discovers installed local Agent Skills in priority order:
-/// 1. `~/.tomo/skills/*/SKILL.md` (`"tomo"`)
-/// 2. `~/.gemini/config/skills/*/SKILL.md` (`"gemini"`)
-/// 3. `~/.agents/skills/*/SKILL.md` (`"agents"`)
-/// 4. `~/.claude/skills/*/SKILL.md` (`"claude"`)
-pub fn discover_local_skills() -> Vec<DiscoveredSkill> {
+/// Discovers installed local Agent Skills in priority order, optionally prepending a
+/// Bot's own `<bot_workspace>/skills/*/SKILL.md` directory (`"bot"` source, highest priority).
+pub fn discover_local_skills_for_bot(bot_workspace_dir: Option<&Path>) -> Vec<DiscoveredSkill> {
     let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
         return Vec::new();
     };
@@ -427,13 +424,24 @@ pub fn discover_local_skills() -> Vec<DiscoveredSkill> {
     if !home.is_absolute() {
         return Vec::new();
     }
-    let roots = [
-        ("tomo", home.join(".tomo").join("skills")),
-        ("gemini", home.join(".gemini").join("config").join("skills")),
-        ("agents", home.join(".agents").join("skills")),
-        ("claude", home.join(".claude").join("skills")),
-    ];
+    let mut roots: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(ws) = bot_workspace_dir {
+        roots.push(("bot", ws.join("skills")));
+    }
+    roots.push(("tomo", home.join(".tomo").join("skills")));
+    roots.push(("gemini", home.join(".gemini").join("config").join("skills")));
+    roots.push(("agents", home.join(".agents").join("skills")));
+    roots.push(("claude", home.join(".claude").join("skills")));
     discover_local_skills_in_roots(&roots, &home)
+}
+
+/// Discovers installed local Agent Skills in priority order:
+/// 1. `~/.tomo/skills/*/SKILL.md` (`"tomo"`)
+/// 2. `~/.gemini/config/skills/*/SKILL.md` (`"gemini"`)
+/// 3. `~/.agents/skills/*/SKILL.md` (`"agents"`)
+/// 4. `~/.claude/skills/*/SKILL.md` (`"claude"`)
+pub fn discover_local_skills() -> Vec<DiscoveredSkill> {
+    discover_local_skills_for_bot(None)
 }
 
 /// Resolves enabled bot skills into a bounded `<enabled_skills>` prompt block (4 KiB/skill,
@@ -494,6 +502,899 @@ pub fn resolve_skills_prompt_and_writable_dirs(
 
 #[cfg(unix)]
 static MEMORY_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub const MAX_WORKSPACE_TEXT_BYTES: usize = 256 * 1024;
+pub const MAX_WORKSPACE_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_SOUL_PROMPT_CHARS: usize = 2048;
+pub const MAX_USER_PROMPT_CHARS: usize = 1024;
+pub const MAX_WORKSPACE_SEARCH_HITS: usize = 30;
+const MAX_WORKSPACE_LIST_FILES: usize = 200;
+
+const CORE_WORKSPACE_FILES: &[&str] = &["SOUL.md", "MEMORY.md", "USER.md"];
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceFileEntry {
+    pub rel_path: String,
+    /// `"core" | "memory" | "artifacts" | "skills"`
+    pub category: String,
+    pub name: String,
+    pub bytes: u64,
+    pub updated_at_ms: u64,
+    pub is_image: bool,
+    pub is_text: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceListing {
+    pub bot_id: String,
+    pub root_path: String,
+    pub files: Vec<BotWorkspaceFileEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceFileContent {
+    pub bot_id: String,
+    pub rel_path: String,
+    pub category: String,
+    pub name: String,
+    pub bytes: u64,
+    pub updated_at_ms: u64,
+    pub is_image: bool,
+    pub is_text: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceSearchHit {
+    pub rel_path: String,
+    pub category: String,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceSearchResult {
+    pub bot_id: String,
+    pub query: String,
+    pub hits: Vec<BotWorkspaceSearchHit>,
+}
+
+/// Returns a case-collision-safe workspace directory name for `bot_id` on macOS/Windows.
+/// Pure lowercase IDs keep `<bot_id>`; IDs with uppercase ASCII append `-h<fnv64>`.
+pub fn bot_workspace_dir_name(bot_id: &str) -> String {
+    if bot_id.bytes().any(|b| b.is_ascii_uppercase()) {
+        format!("{}-h{}", bot_id.to_ascii_lowercase(), fnv1a_64_hex(bot_id))
+    } else {
+        bot_id.to_string()
+    }
+}
+
+fn is_valid_workspace_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 96
+        && !seg.starts_with('.')
+        && seg != ".."
+        && !seg.contains("..")
+        && !seg
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\' | '\0'))
+}
+
+fn is_image_ext(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+}
+
+fn is_text_ext(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".md", ".txt", ".json", ".csv", ".log", ".rs", ".ts", ".tsx", ".js", ".jsx", ".py",
+        ".go", ".toml", ".yaml", ".yml", ".html", ".css", ".sql", ".sh",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn image_mime_for_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Validates a relative path inside a Bot's dedicated workspace.
+/// Returns `(category, normalized_rel_path)` or an error message.
+pub fn validate_workspace_rel_path(
+    raw: &str,
+    allow_write: bool,
+) -> Result<(&'static str, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 160 {
+        return Err("workspace file path must be 1..=160 characters".to_string());
+    }
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err("workspace file path must be a safe relative path".to_string());
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.iter().any(|p| !is_valid_workspace_segment(p)) {
+        return Err(format!("workspace file path '{trimmed}' contains invalid segment"));
+    }
+    match parts.as_slice() {
+        [name] if CORE_WORKSPACE_FILES.contains(name) => Ok(("core", (*name).to_string())),
+        ["memory", file] => {
+            if !file.to_ascii_lowercase().ends_with(".md") {
+                return Err("notes under memory/ must use .md extension".to_string());
+            }
+            Ok(("memory", format!("memory/{file}")))
+        }
+        ["artifacts", file] => {
+            if allow_write && !is_text_ext(file) {
+                return Err("only text/code/markdown artifacts can be written directly".to_string());
+            }
+            if !is_text_ext(file) && !is_image_ext(file) {
+                return Err("unsupported artifact file extension".to_string());
+            }
+            Ok(("artifacts", format!("artifacts/{file}")))
+        }
+        ["skills", skill, "SKILL.md"] if !allow_write => {
+            validate_skill_name(skill)?;
+            Ok(("skills", format!("skills/{skill}/SKILL.md")))
+        }
+        _ => Err(format!("path '{trimmed}' is outside allowed bot workspace areas")),
+    }
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut chars = input.trim().chars();
+    for _ in 0..max_chars {
+        match chars.next() {
+            Some(c) => out.push(c),
+            None => return out,
+        }
+    }
+    if chars.next().is_some() && max_chars > 1 {
+        out.pop();
+        out.push('…');
+    }
+    out
+}
+
+/// Builds the bounded prompt context block for a Bot's dedicated workspace (SOUL + MEMORY +
+/// USER + workspace paths).
+pub fn format_bot_context_prompt(
+    soul: &str,
+    memory: &str,
+    user_prefs: &str,
+    bot_home_path: Option<&Path>,
+) -> String {
+    let mut out = String::new();
+    let s = truncate_chars(soul, MAX_SOUL_PROMPT_CHARS);
+    if !s.is_empty() {
+        out.push_str("[Bot Soul]\n");
+        out.push_str(&s);
+        out.push_str("\n[/Bot Soul]\n\n");
+    }
+    out.push_str(&format_memory_prompt_block(memory));
+    let u = truncate_chars(user_prefs, MAX_USER_PROMPT_CHARS);
+    if !u.is_empty() {
+        out.push_str("[User Preferences]\n");
+        out.push_str(&u);
+        out.push_str("\n[/User Preferences]\n\n");
+    }
+    if let Some(home) = bot_home_path {
+        out.push_str(&format!(
+            "[Bot Workspace]\nYour dedicated workspace directory is `{}` ($TOMO_BOT_HOME).\nStore topical notes in `memory/<topic>.md`, deliverables/reports/images in `artifacts/`, and keep `MEMORY.md` concise.\n[/Bot Workspace]\n\n",
+            home.display()
+        ));
+    }
+    out
+}
+
+fn ensure_private_dir(path: &Path) -> Result<PathBuf, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symbolic link as directory '{}'",
+                path.display()
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(format!("path '{}' is not a directory", path.display()));
+        }
+    } else {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(path)
+            .map_err(|e| format!("failed to create directory '{}': {e}", path.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use nix::sys::stat::{fchmod, fstat, Mode};
+        use std::os::unix::fs::MetadataExt;
+        let dir_fd = crate::settings::open_verified_dir_fd(path)?;
+        fchmod(&dir_fd, Mode::from_bits_truncate(0o700))
+            .map_err(|e| format!("failed to chmod '{}' to 0700: {e}", path.display()))?;
+        let canon = std::fs::canonicalize(path)
+            .map_err(|e| format!("failed to canonicalize '{}': {e}", path.display()))?;
+        let canon_meta = std::fs::symlink_metadata(&canon)
+            .map_err(|e| format!("failed to stat '{}': {e}", canon.display()))?;
+        let st = fstat(&dir_fd)
+            .map_err(|e| format!("failed to fstat '{}': {e}", path.display()))?;
+        if canon_meta.file_type().is_symlink()
+            || st.st_dev as u64 != canon_meta.dev()
+            || st.st_ino as u64 != canon_meta.ino()
+        {
+            return Err(format!(
+                "directory identity mismatch during verification for '{}'",
+                path.display()
+            ));
+        }
+        Ok(canon)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::canonicalize(path)
+            .map_err(|e| format!("failed to canonicalize '{}': {e}", path.display()))
+    }
+}
+
+fn read_regular_bytes_capped(
+    dir_path: &Path,
+    file_name: &str,
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, u64)>, String> {
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::Mode;
+        let dir_fd = crate::settings::open_verified_dir_fd(dir_path)?;
+        let raw_fd = match openat(
+            &dir_fd,
+            file_name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::ENOENT) => return Ok(None),
+            Err(Errno::ELOOP) => {
+                return Err(format!("refusing to read symlinked file '{file_name}'"));
+            }
+            Err(e) => return Err(format!("failed to open '{file_name}': {e}")),
+        };
+        let file = File::from(raw_fd);
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("failed to stat '{file_name}': {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("refusing to read non-regular file '{file_name}'"));
+        }
+        if meta.len() > max_bytes as u64 {
+            return Err(format!("file '{file_name}' exceeds maximum size ({max_bytes} bytes)"));
+        }
+        let updated_at_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut buf = Vec::new();
+        file.take((max_bytes as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read '{file_name}': {e}"))?;
+        if buf.len() > max_bytes {
+            return Err(format!("file '{file_name}' exceeds maximum size ({max_bytes} bytes)"));
+        }
+        Ok(Some((buf, updated_at_ms)))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = dir_path.join(file_name);
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("failed to stat '{file_name}': {e}")),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("refusing to read non-regular file '{file_name}'"));
+        }
+        if meta.len() > max_bytes as u64 {
+            return Err(format!("file '{file_name}' exceeds maximum size ({max_bytes} bytes)"));
+        }
+        let updated_at_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut buf = Vec::new();
+        File::open(&path)
+            .map_err(|e| format!("failed to open '{file_name}': {e}"))?
+            .take((max_bytes as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed to read '{file_name}': {e}"))?;
+        if buf.len() > max_bytes {
+            return Err(format!("file '{file_name}' exceeds maximum size ({max_bytes} bytes)"));
+        }
+        Ok(Some((buf, updated_at_ms)))
+    }
+}
+
+fn write_regular_atomic(dir_path: &Path, file_name: &str, bytes: &[u8]) -> Result<(), String> {
+    let canon_dir = ensure_private_dir(dir_path)?;
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, renameat, AtFlags, OFlag};
+        use nix::sys::stat::{fchmod, fstatat, Mode, SFlag};
+        use nix::unistd::fsync;
+
+        let dir_fd = crate::settings::open_verified_dir_fd(&canon_dir)?;
+        match fstatat(&dir_fd, file_name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                let kind = SFlag::from_bits_truncate(st.st_mode);
+                if kind.contains(SFlag::S_IFLNK) || !kind.contains(SFlag::S_IFREG) {
+                    return Err(format!(
+                        "refusing to write through symlink or non-regular file '{file_name}'"
+                    ));
+                }
+            }
+            Err(Errno::ENOENT) => {}
+            Err(e) => return Err(format!("failed to inspect existing file '{file_name}': {e}")),
+        }
+
+        let seq = MEMORY_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+        let tmp_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|e| format!("failed to create temp file '{tmp_name}': {e}"))?;
+        let mut tmp_guard = crate::settings::OwnedTempFileGuard::new(&dir_fd, tmp_name.clone());
+        fchmod(&tmp_fd, Mode::from_bits_truncate(0o600))
+            .map_err(|e| format!("failed to chmod temp file '{tmp_name}': {e}"))?;
+        let mut f = File::from(tmp_fd);
+        f.write_all(bytes)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("failed to write temp file '{tmp_name}': {e}"))?;
+        drop(f);
+
+        renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name)
+            .map_err(|e| format!("failed to persist file '{file_name}': {e}"))?;
+        tmp_guard.disarm();
+        let _ = fsync(&dir_fd);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let target = canon_dir.join(file_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing to write through symlink '{file_name}'"));
+            }
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(&canon_dir)
+            .map_err(|e| format!("failed to create temp file: {e}"))?;
+        tmp.as_file_mut()
+            .write_all(bytes)
+            .and_then(|()| tmp.as_file_mut().sync_all())
+            .map_err(|e| format!("failed to write temp file: {e}"))?;
+        tmp.persist(&target)
+            .map_err(|e| format!("failed to persist file: {}", e.error))?;
+        Ok(())
+    }
+}
+
+/// Alma / Orca / OpenClaw-style dedicated workspace store for each digital-employee Bot.
+/// Layout: `<tomo_root>/bots/<safe_bot_key>/{SOUL.md, MEMORY.md, USER.md, memory/, artifacts/, skills/}`.
+/// Strictly externalized from all target repositories (`0700` dirs / `0600` files, `O_NOFOLLOW`).
+#[derive(Clone, Debug)]
+pub struct BotWorkspaceStore {
+    bots_root: PathBuf,
+    legacy_memory_dir: PathBuf,
+    settings_path: PathBuf,
+}
+
+impl BotWorkspaceStore {
+    pub fn from_settings_path(settings_path: &Path) -> Result<Self, String> {
+        let config_dir = settings_path.parent().ok_or_else(|| {
+            format!(
+                "settings path '{}' has no parent directory",
+                settings_path.display()
+            )
+        })?;
+        // If settings_path is `<tomo_root>/config/settings.json`, place bots at `<tomo_root>/bots/`.
+        let tomo_root = if config_dir.file_name().and_then(|n| n.to_str()) == Some("config") {
+            config_dir.parent().unwrap_or(config_dir)
+        } else {
+            config_dir
+        };
+        Ok(Self {
+            bots_root: tomo_root.join("bots"),
+            legacy_memory_dir: config_dir.join("memory"),
+            settings_path: settings_path.to_path_buf(),
+        })
+    }
+
+    pub fn bots_root(&self) -> &Path {
+        &self.bots_root
+    }
+
+    pub fn bot_dir(&self, bot_id: &str) -> PathBuf {
+        self.bots_root.join(bot_workspace_dir_name(bot_id))
+    }
+
+    pub fn ensure_safe_for_repo(&self, repo_path: &Path) -> Result<(), String> {
+        if settings_path_overlaps_repo(&self.settings_path, repo_path)
+            || settings_path_overlaps_repo(&self.bots_root, repo_path)
+        {
+            return Err(
+                "bot workspace directory overlaps target repository; refusing access".to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_bot_dirs_and_seed_unlocked(
+        &self,
+        bot_id: &str,
+        persona_prompt: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let _ = ensure_settings_config_dir(&self.settings_path)?;
+        let _ = ensure_private_dir(&self.bots_root)?;
+        let root = ensure_private_dir(&self.bot_dir(bot_id))?;
+        let _ = ensure_private_dir(&root.join("memory"))?;
+        let _ = ensure_private_dir(&root.join("artifacts"))?;
+        let _ = ensure_private_dir(&root.join("skills"))?;
+
+        // Transparent migration of legacy `<settings_dir>/memory/<file>` into `MEMORY.md`
+        let memory_file = root.join("MEMORY.md");
+        if std::fs::symlink_metadata(&memory_file).is_err() {
+            let legacy_name = bot_memory_file_name(bot_id);
+            if let Ok(Some((legacy_bytes, _))) =
+                read_regular_bytes_capped(&self.legacy_memory_dir, &legacy_name, MAX_BOT_MEMORY_BYTES)
+            {
+                if std::str::from_utf8(&legacy_bytes).is_ok() {
+                    let _ = write_regular_atomic(&root, "MEMORY.md", &legacy_bytes);
+                }
+            }
+        }
+
+        // Seed `SOUL.md` from `persona_prompt` ONLY if `SOUL.md` does not exist yet
+        if let Some(persona) = persona_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            let soul_file = root.join("SOUL.md");
+            if std::fs::symlink_metadata(&soul_file).is_err() {
+                let seed = format!("{persona}\n");
+                let _ = write_regular_atomic(&root, "SOUL.md", seed.as_bytes());
+            }
+        }
+
+        Ok(root)
+    }
+
+    pub fn ensure_workspace(
+        &self,
+        bot_id: &str,
+        persona_prompt: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        validate_bot_id(bot_id)?;
+        let lock = bot_memory_lock(bot_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_bot_dirs_and_seed_unlocked(bot_id, persona_prompt)
+    }
+
+    pub fn list_files(
+        &self,
+        bot_id: &str,
+        persona_prompt: Option<&str>,
+    ) -> Result<BotWorkspaceListing, String> {
+        validate_bot_id(bot_id)?;
+        let lock = bot_memory_lock(bot_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let root = self.ensure_bot_dirs_and_seed_unlocked(bot_id, persona_prompt)?;
+        let mut files: Vec<BotWorkspaceFileEntry> = Vec::new();
+
+        for name in CORE_WORKSPACE_FILES {
+            let p = root.join(name);
+            let (bytes, updated_at_ms) = match std::fs::symlink_metadata(&p) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_file() => (
+                    m.len(),
+                    m.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                ),
+                _ => (0, 0),
+            };
+            files.push(BotWorkspaceFileEntry {
+                rel_path: (*name).to_string(),
+                category: "core".to_string(),
+                name: (*name).to_string(),
+                bytes,
+                updated_at_ms,
+                is_image: false,
+                is_text: true,
+            });
+        }
+
+        for (cat, subdir) in [("memory", "memory"), ("artifacts", "artifacts")] {
+            if let Ok(entries) = std::fs::read_dir(root.join(subdir)) {
+                let mut rows: Vec<BotWorkspaceFileEntry> = Vec::new();
+                for ent in entries.filter_map(Result::ok) {
+                    let fname_os = ent.file_name();
+                    let Some(fname) = fname_os.to_str() else {
+                        continue;
+                    };
+                    if !is_valid_workspace_segment(fname) {
+                        continue;
+                    }
+                    let Ok(meta) = std::fs::symlink_metadata(ent.path()) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
+                    let is_img = cat == "artifacts" && is_image_ext(fname);
+                    let is_txt = if cat == "memory" {
+                        fname.to_ascii_lowercase().ends_with(".md")
+                    } else {
+                        is_text_ext(fname)
+                    };
+                    if !is_img && !is_txt {
+                        continue;
+                    }
+                    rows.push(BotWorkspaceFileEntry {
+                        rel_path: format!("{subdir}/{fname}"),
+                        category: cat.to_string(),
+                        name: fname.to_string(),
+                        bytes: meta.len(),
+                        updated_at_ms: meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0),
+                        is_image: is_img,
+                        is_text: is_txt,
+                    });
+                }
+                rows.sort_by(|a, b| {
+                    b.updated_at_ms
+                        .cmp(&a.updated_at_ms)
+                        .then_with(|| a.name.cmp(&b.name))
+                });
+                files.extend(rows);
+            }
+        }
+
+        if let Ok(entries) = std::fs::read_dir(root.join("skills")) {
+            let mut skill_rows: Vec<BotWorkspaceFileEntry> = Vec::new();
+            for ent in entries.filter_map(Result::ok) {
+                let sname_os = ent.file_name();
+                let Some(sname) = sname_os.to_str() else {
+                    continue;
+                };
+                if validate_skill_name(sname).is_err() {
+                    continue;
+                }
+                let skill_md = ent.path().join("SKILL.md");
+                let Ok(meta) = std::fs::symlink_metadata(&skill_md) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                skill_rows.push(BotWorkspaceFileEntry {
+                    rel_path: format!("skills/{sname}/SKILL.md"),
+                    category: "skills".to_string(),
+                    name: sname.to_string(),
+                    bytes: meta.len(),
+                    updated_at_ms: meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0),
+                    is_image: false,
+                    is_text: true,
+                });
+            }
+            skill_rows.sort_by(|a, b| a.name.cmp(&b.name));
+            files.extend(skill_rows);
+        }
+
+        files.truncate(MAX_WORKSPACE_LIST_FILES);
+        Ok(BotWorkspaceListing {
+            bot_id: bot_id.to_string(),
+            root_path: root.to_string_lossy().to_string(),
+            files,
+        })
+    }
+
+    pub fn read_file(
+        &self,
+        bot_id: &str,
+        raw_rel_path: &str,
+        persona_prompt: Option<&str>,
+    ) -> Result<BotWorkspaceFileContent, String> {
+        validate_bot_id(bot_id)?;
+        let (category, rel_path) = validate_workspace_rel_path(raw_rel_path, false)?;
+        let lock = bot_memory_lock(bot_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let root = self.ensure_bot_dirs_and_seed_unlocked(bot_id, persona_prompt)?;
+
+        let (parent_dir, file_name_owned) = {
+            let parts: Vec<&str> = rel_path.split('/').collect();
+            match parts.as_slice() {
+                [f] => (root.clone(), (*f).to_string()),
+                [d, f] => (root.join(d), (*f).to_string()),
+                [d1, d2, f] => (root.join(d1).join(d2), (*f).to_string()),
+                _ => return Err("invalid workspace path".to_string()),
+            }
+        };
+        let file_name = file_name_owned.as_str();
+
+        let is_img = category == "artifacts" && is_image_ext(file_name);
+        let max_bytes = if is_img {
+            MAX_WORKSPACE_IMAGE_BYTES
+        } else {
+            MAX_WORKSPACE_TEXT_BYTES
+        };
+
+        match read_regular_bytes_capped(&parent_dir, file_name, max_bytes)? {
+            None if category == "core" => Ok(BotWorkspaceFileContent {
+                bot_id: bot_id.to_string(),
+                rel_path: rel_path.clone(),
+                category: category.to_string(),
+                name: file_name.to_string(),
+                bytes: 0,
+                updated_at_ms: 0,
+                is_image: false,
+                is_text: true,
+                content: Some(String::new()),
+                data_url: None,
+            }),
+            None => Err(format!("workspace file '{rel_path}' not found")),
+            Some((bytes, updated_at_ms)) if is_img => {
+                let mime = image_mime_for_magic(&bytes)
+                    .ok_or_else(|| "artifact file does not match PNG/JPEG/WebP signature".to_string())?;
+                let data_url = format!("data:{mime};base64,{}", base64_encode(&bytes));
+                Ok(BotWorkspaceFileContent {
+                    bot_id: bot_id.to_string(),
+                    rel_path,
+                    category: category.to_string(),
+                    name: file_name.to_string(),
+                    bytes: bytes.len() as u64,
+                    updated_at_ms,
+                    is_image: true,
+                    is_text: false,
+                    content: None,
+                    data_url: Some(data_url),
+                })
+            }
+            Some((bytes, updated_at_ms)) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| format!("workspace file '{rel_path}' is not valid UTF-8"))?;
+                Ok(BotWorkspaceFileContent {
+                    bot_id: bot_id.to_string(),
+                    rel_path,
+                    category: category.to_string(),
+                    name: file_name.to_string(),
+                    bytes: text.len() as u64,
+                    updated_at_ms,
+                    is_image: false,
+                    is_text: true,
+                    content: Some(text),
+                    data_url: None,
+                })
+            }
+        }
+    }
+
+    pub fn write_text_file(
+        &self,
+        bot_id: &str,
+        raw_rel_path: &str,
+        content: &str,
+    ) -> Result<BotWorkspaceFileContent, String> {
+        validate_bot_id(bot_id)?;
+        let (category, rel_path) = validate_workspace_rel_path(raw_rel_path, true)?;
+        if content.contains('\0') {
+            return Err("workspace file content must not contain NUL bytes".to_string());
+        }
+        let max_bytes = if rel_path == "MEMORY.md" {
+            MAX_BOT_MEMORY_BYTES
+        } else {
+            MAX_WORKSPACE_TEXT_BYTES
+        };
+        if content.len() > max_bytes {
+            return Err(format!("workspace file exceeds maximum size ({max_bytes} bytes)"));
+        }
+
+        let lock = bot_memory_lock(bot_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let root = self.ensure_bot_dirs_and_seed_unlocked(bot_id, None)?;
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        let (parent_dir, file_name) = match parts.as_slice() {
+            [f] => (root.clone(), *f),
+            [d, f] => (root.join(d), *f),
+            _ => return Err("cannot write to this workspace path".to_string()),
+        };
+        write_regular_atomic(&parent_dir, file_name, content.as_bytes())?;
+        drop(_guard);
+        let _ = category;
+        self.read_file(bot_id, &rel_path, None)
+    }
+
+    pub fn delete_file(&self, bot_id: &str, raw_rel_path: &str) -> Result<String, String> {
+        validate_bot_id(bot_id)?;
+        let (category, rel_path) = validate_workspace_rel_path(raw_rel_path, false)?;
+        if category != "memory" && category != "artifacts" {
+            return Err("only files under memory/ and artifacts/ can be deleted".to_string());
+        }
+        let lock = bot_memory_lock(bot_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let root = self.ensure_bot_dirs_and_seed_unlocked(bot_id, None)?;
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        let [subdir, file_name] = parts.as_slice() else {
+            return Err("invalid deletable workspace path".to_string());
+        };
+        let parent_dir = root.join(subdir);
+        #[cfg(unix)]
+        {
+            use nix::errno::Errno;
+            use nix::unistd::{unlinkat, UnlinkatFlags};
+            let dir_fd = crate::settings::open_verified_dir_fd(&parent_dir)?;
+            match unlinkat(&dir_fd, *file_name, UnlinkatFlags::NoRemoveDir) {
+                Ok(()) => Ok(rel_path),
+                Err(Errno::ENOENT) => Err(format!("workspace file '{rel_path}' not found")),
+                Err(e) => Err(format!("failed to delete '{rel_path}': {e}")),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let target = parent_dir.join(file_name);
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("failed to delete '{rel_path}': {e}"))?;
+            Ok(rel_path)
+        }
+    }
+
+    pub fn append_daily_log(
+        &self,
+        bot_id: &str,
+        date_yyyy_mm_dd: &str,
+        entry_line: &str,
+    ) -> Result<(), String> {
+        validate_bot_id(bot_id)?;
+        if date_yyyy_mm_dd.len() != 10
+            || !date_yyyy_mm_dd
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'-')
+        {
+            return Err("invalid date format for daily log".to_string());
+        }
+        let trimmed = entry_line.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Ok(());
+        }
+        let file_name = format!("{date_yyyy_mm_dd}.md");
+        let lock = bot_memory_lock(bot_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let root = self.ensure_bot_dirs_and_seed_unlocked(bot_id, None)?;
+        let mem_dir = root.join("memory");
+        let existing = read_regular_bytes_capped(&mem_dir, &file_name, MAX_WORKSPACE_TEXT_BYTES)?
+            .and_then(|(b, _)| String::from_utf8(b).ok())
+            .unwrap_or_default();
+        let next = if existing.trim().is_empty() {
+            format!("# {date_yyyy_mm_dd}\n\n{trimmed}\n")
+        } else {
+            format!("{}\n{trimmed}\n", existing.trim_end())
+        };
+        let bounded = truncate_to_max_utf8_tail(&next, MAX_WORKSPACE_TEXT_BYTES);
+        write_regular_atomic(&mem_dir, &file_name, bounded.as_bytes())
+    }
+
+    pub fn search_files(
+        &self,
+        bot_id: &str,
+        query: &str,
+    ) -> Result<BotWorkspaceSearchResult, String> {
+        validate_bot_id(bot_id)?;
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(BotWorkspaceSearchResult {
+                bot_id: bot_id.to_string(),
+                query: String::new(),
+                hits: Vec::new(),
+            });
+        }
+        let q_lower = q.to_ascii_lowercase();
+        let listing = self.list_files(bot_id, None)?;
+        let mut hits: Vec<BotWorkspaceSearchHit> = Vec::new();
+        for entry in listing.files {
+            if hits.len() >= MAX_WORKSPACE_SEARCH_HITS {
+                break;
+            }
+            if !entry.is_text || (entry.category != "core" && entry.category != "memory") {
+                continue;
+            }
+            let Ok(fc) = self.read_file(bot_id, &entry.rel_path, None) else {
+                continue;
+            };
+            let Some(text) = fc.content else {
+                continue;
+            };
+            for (idx, line) in text.lines().enumerate() {
+                if line.to_ascii_lowercase().contains(&q_lower) {
+                    hits.push(BotWorkspaceSearchHit {
+                        rel_path: entry.rel_path.clone(),
+                        category: entry.category.clone(),
+                        line: idx + 1,
+                        snippet: truncate_chars(line, 140),
+                    });
+                    if hits.len() >= MAX_WORKSPACE_SEARCH_HITS {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(BotWorkspaceSearchResult {
+            bot_id: bot_id.to_string(),
+            query: q.to_string(),
+            hits,
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotMemoryRecord {
@@ -1214,5 +2115,63 @@ mod tests {
         );
         assert_eq!(n2.as_deref(), Some("ok"));
         assert!(w2.is_empty());
+    }
+
+    #[test]
+    fn bot_workspace_store_migrates_legacy_memory_and_enforces_boundaries() {
+        let tmp = TempDir::new().unwrap();
+        let settings_path = tmp.path().join("config").join("settings.json");
+
+        // Seed legacy memory
+        let legacy_store = BotMemoryStore::from_settings_path(&settings_path).unwrap();
+        legacy_store.write("bot-alpha", "legacy fact\n").unwrap();
+
+        let ws_store = BotWorkspaceStore::from_settings_path(&settings_path).unwrap();
+        assert_eq!(ws_store.bots_root(), tmp.path().join("bots"));
+
+        // Listing creates dirs, migrates legacy MEMORY.md, seeds SOUL.md
+        let listing = ws_store
+            .list_files("bot-alpha", Some("Be concise and strict."))
+            .unwrap();
+        assert!(listing.files.iter().any(|f| f.rel_path == "SOUL.md"));
+        assert!(listing.files.iter().any(|f| f.rel_path == "MEMORY.md"));
+        assert!(listing.files.iter().any(|f| f.rel_path == "USER.md"));
+
+        let mem = ws_store.read_file("bot-alpha", "MEMORY.md", None).unwrap();
+        assert_eq!(mem.content.as_deref(), Some("legacy fact\n"));
+        let soul = ws_store.read_file("bot-alpha", "SOUL.md", None).unwrap();
+        assert_eq!(soul.content.as_deref(), Some("Be concise and strict.\n"));
+
+        // Write note, append daily log, search across files
+        ws_store
+            .write_text_file("bot-alpha", "memory/arch-notes.md", "# Arch\nUse immutable WAL.\n")
+            .unwrap();
+        ws_store
+            .append_daily_log("bot-alpha", "2026-12-27", "- [12:00] Fixed Inbox Abort")
+            .unwrap();
+        let search = ws_store.search_files("bot-alpha", "immutable wal").unwrap();
+        assert_eq!(search.hits.len(), 1);
+        assert_eq!(search.hits[0].rel_path, "memory/arch-notes.md");
+
+        // Path traversal & core file deletion must fail
+        for bad in ["../config/settings.json", "/etc/passwd", "memory/evil.sh", "memory/.hidden.md", "skills/foo/run.sh"] {
+            assert!(validate_workspace_rel_path(bad, false).is_err(), "expected {bad} rejected");
+        }
+        assert!(ws_store.delete_file("bot-alpha", "SOUL.md").is_err());
+        assert!(ws_store.delete_file("bot-alpha", "MEMORY.md").is_err());
+        ws_store.delete_file("bot-alpha", "memory/arch-notes.md").unwrap();
+
+        // Case-only distinct IDs map to distinct directories
+        assert_ne!(
+            bot_workspace_dir_name("bot-alpha"),
+            bot_workspace_dir_name("Bot-Alpha")
+        );
+
+        // Prompt context builder includes all sections
+        let ctx = format_bot_context_prompt("Be concise.", "Prefers Rust.", "Chinese.", Some(Path::new("/tmp/b")));
+        assert!(ctx.contains("[Bot Soul]"));
+        assert!(ctx.contains("[Persistent Memory]"));
+        assert!(ctx.contains("[User Preferences]"));
+        assert!(ctx.contains("[Bot Workspace]"));
     }
 }

@@ -1,16 +1,38 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
+  ArrowsClockwise,
   Brain,
+  FileText,
+  FolderOpen,
   GitBranch,
   GearSix,
+  Image as ImageIcon,
+  MagnifyingGlass,
+  Plus,
   SpinnerGap,
+  Trash,
   Wrench,
   X,
 } from "@phosphor-icons/react";
-import { ApiError, fetchBotMemory, listSkills, saveBotMemory } from "@/lib/api";
+import {
+  ApiError,
+  deleteBotWorkspaceFile,
+  fetchBotMemory,
+  fetchBotWorkspace,
+  fetchBotWorkspaceFile,
+  listSkills,
+  openBotWorkspaceDir,
+  saveBotMemory,
+  saveBotWorkspaceFile,
+  searchBotWorkspace,
+} from "@/lib/api";
 import type {
   BotProfile,
+  BotWorkspaceFileContent,
+  BotWorkspaceFileEntry,
+  BotWorkspaceSearchHit,
   ChatGroup,
   ChatStateResponse,
   DiscoveredSkill,
@@ -30,6 +52,7 @@ import { InspectorDrawer } from "./InspectorDrawer";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
@@ -128,6 +151,19 @@ export function RightSidebar({
     );
   }, [activeBot, threads, views, settings]);
 
+  // Scope diff tab strictly to the active Bot when viewing a Bot DM
+  const scopedAttemptId = useMemo(() => {
+    if (!isBotDm || !activeBot) return attemptId;
+    if (
+      attemptId !== null &&
+      resolveBotForAttempt(views, settings, attemptId)?.id === activeBot.id
+    ) {
+      return attemptId;
+    }
+    const allIds = botThreads.flatMap((th) => th.attemptIds);
+    return allIds.length > 0 ? Math.max(...allIds) : null;
+  }, [isBotDm, activeBot, attemptId, views, settings, botThreads]);
+
   const attemptsList = useMemo(() => {
     const entries = Object.values(views?.diffs.attempts ?? {});
     return entries.sort((a, b) => b.attempt_id - a.attempt_id).slice(0, 12);
@@ -139,6 +175,7 @@ export function RightSidebar({
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [savingSkill, setSavingSkill] = useState<string | null>(null);
+  const [openingFolder, setOpeningFolder] = useState(false);
 
   useEffect(() => {
     if (activeTab !== "skills") return;
@@ -146,7 +183,7 @@ export function RightSidebar({
     let cancelled = false;
     setSkillsLoading(true);
     setSkillsError(null);
-    listSkills(controller.signal, token)
+    listSkills(controller.signal, token, activeBot?.id ?? null)
       .then((res) => {
         if (cancelled) return;
         setLocalSkills(res.skills ?? []);
@@ -167,7 +204,7 @@ export function RightSidebar({
       cancelled = true;
       controller.abort();
     };
-  }, [activeTab, token]);
+  }, [activeTab, token, activeBot?.id]);
 
   const skillQueueRef = useRef<Promise<void>>(Promise.resolve());
   const settingsRef = useRef(settings);
@@ -211,6 +248,20 @@ export function RightSidebar({
     await next;
   };
 
+  const handleOpenBotFolder = async () => {
+    if (!hasToken || !activeBot || openingFolder) return;
+    setOpeningFolder(true);
+    try {
+      await openBotWorkspaceDir(token, activeBot.id);
+    } catch (err) {
+      toast.error(t("rightSidebar.workspaceOpenFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setOpeningFolder(false);
+    }
+  };
+
   return (
     <aside
       data-testid="right-sidebar"
@@ -226,8 +277,18 @@ export function RightSidebar({
           <TabsList className="h-7 w-full justify-start gap-0.5 rounded-lg bg-muted/70 p-0.5">
             {(
               [
-                ["overview", "rightSidebar.overview"],
-                ["workspace", "rightSidebar.workspace"],
+                [
+                  "overview",
+                  isBotDm && activeBot
+                    ? "rightSidebar.botHome"
+                    : "rightSidebar.overview",
+                ],
+                [
+                  "workspace",
+                  isBotDm && activeBot
+                    ? "rightSidebar.botWorkspace"
+                    : "rightSidebar.workspace",
+                ],
                 ["skills", "rightSidebar.skills"],
                 ["diff", "rightSidebar.diff"],
               ] as const
@@ -259,9 +320,11 @@ export function RightSidebar({
           <InspectorDrawer
             embedded
             views={views}
-            attemptId={attemptId}
-            liveDiff={liveDiff}
-            liveDiffLoading={liveDiffLoading}
+            attemptId={scopedAttemptId}
+            liveDiff={scopedAttemptId === attemptId ? liveDiff : null}
+            liveDiffLoading={
+              scopedAttemptId === attemptId ? liveDiffLoading : false
+            }
             onClose={onClose}
           />
         </div>
@@ -295,21 +358,38 @@ export function RightSidebar({
                         {driverLabel(activeBot.driver)}
                       </Badge>
                       <Badge variant="neutral">{activeBot.sandbox_tier}</Badge>
+                      {activeBot.default_repo_path && (
+                        <Badge variant="info" className="max-w-full truncate">
+                          {basename(activeBot.default_repo_path)}
+                        </Badge>
+                      )}
                     </div>
                     {activeBot.persona_prompt && (
                       <p className="text-[11px] leading-relaxed text-fg-muted">
                         {activeBot.persona_prompt}
                       </p>
                     )}
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="w-full gap-1.5 text-xs"
-                      onClick={() => onOpenSettingsTab("team")}
-                    >
-                      <GearSix className="h-3.5 w-3.5" />
-                      {t("rightSidebar.editBot")}
-                    </Button>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full gap-1.5 text-xs"
+                        onClick={() => onOpenSettingsTab("team")}
+                      >
+                        <GearSix className="h-3.5 w-3.5" />
+                        {t("rightSidebar.editBot")}
+                      </Button>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="w-full gap-1.5 text-xs"
+                        disabled={!hasToken || openingFolder}
+                        onClick={() => void handleOpenBotFolder()}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        {t("rightSidebar.openBotFolder")}
+                      </Button>
+                    </div>
                   </Card>
 
                   <BotMemoryCard
@@ -465,72 +545,84 @@ export function RightSidebar({
             </div>
           )}
 
-          {activeTab === "workspace" && (
-            <div className="flex flex-col gap-3">
-              {views ? (
-                <Card className="flex flex-col gap-1.5 p-3">
-                  <div className="flex items-center gap-2">
-                    <GitBranch className="h-4 w-4 shrink-0 text-fg-subtle" />
-                    <span className="truncate text-xs font-semibold text-fg">
-                      {basename(views.repo_path)}
-                    </span>
-                    <Badge variant="neutral" className="ml-auto font-mono text-[10px]">
-                      {shortRef(views.default_target_ref)}
-                    </Badge>
-                  </div>
-                  <div className="break-all font-mono text-[10px] text-fg-subtle">
-                    {views.repo_path}
-                  </div>
-                </Card>
-              ) : (
-                <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
-                  {t("common.connecting")}
-                </div>
-              )}
-
-              <Separator />
-
-              <div className="flex flex-col gap-1.5">
-                <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                  {t("rightSidebar.activeTasks")}
-                </div>
-                {attemptsList.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
-                    {t("rightSidebar.noActiveTasks")}
-                  </div>
+          {activeTab === "workspace" &&
+            (isBotDm && activeBot ? (
+              <BotWorkspacePanel
+                key={activeBot.id}
+                bot={activeBot}
+                token={token}
+                hasToken={hasToken}
+                onOpenFolder={handleOpenBotFolder}
+              />
+            ) : (
+              <div className="flex flex-col gap-3">
+                {views ? (
+                  <Card className="flex flex-col gap-1.5 p-3">
+                    <div className="flex items-center gap-2">
+                      <GitBranch className="h-4 w-4 shrink-0 text-fg-subtle" />
+                      <span className="truncate text-xs font-semibold text-fg">
+                        {basename(views.repo_path)}
+                      </span>
+                      <Badge
+                        variant="neutral"
+                        className="ml-auto font-mono text-[10px]"
+                      >
+                        {shortRef(views.default_target_ref)}
+                      </Badge>
+                    </div>
+                    <div className="break-all font-mono text-[10px] text-fg-subtle">
+                      {views.repo_path}
+                    </div>
+                  </Card>
                 ) : (
-                  attemptsList.map((att) => (
-                    <Button
-                      key={att.attempt_id}
-                      variant="ghost"
-                      onClick={() => {
-                        if (att.work_item_id !== undefined) {
-                          onOpenWorkItem(att.work_item_id, att.attempt_id);
-                        }
-                        onTabChange("diff");
-                      }}
-                      className="h-auto w-full justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-left"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono text-[11px] font-medium text-fg">
-                            Attempt #{att.attempt_id}
-                          </span>
-                          <Badge variant="neutral" className="text-[9px]">
-                            {att.state}
-                          </Badge>
-                        </div>
-                        <div className="font-mono text-[10px] text-fg-subtle">
-                          #{att.work_item_id} · {att.changed_paths.length}f
-                        </div>
-                      </div>
-                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-                    </Button>
-                  ))
+                  <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
+                    {t("common.connecting")}
+                  </div>
                 )}
+
+                <Separator />
+
+                <div className="flex flex-col gap-1.5">
+                  <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                    {t("rightSidebar.activeTasks")}
+                  </div>
+                  {attemptsList.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
+                      {t("rightSidebar.noActiveTasks")}
+                    </div>
+                  ) : (
+                    attemptsList.map((att) => (
+                      <Button
+                        key={att.attempt_id}
+                        variant="ghost"
+                        onClick={() => {
+                          if (att.work_item_id !== undefined) {
+                            onOpenWorkItem(att.work_item_id, att.attempt_id);
+                          }
+                          onTabChange("diff");
+                        }}
+                        className="h-auto w-full justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-left"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-mono text-[11px] font-medium text-fg">
+                              Attempt #{att.attempt_id}
+                            </span>
+                            <Badge variant="neutral" className="text-[9px]">
+                              {att.state}
+                            </Badge>
+                          </div>
+                          <div className="font-mono text-[10px] text-fg-subtle">
+                            #{att.work_item_id} · {att.changed_paths.length}f
+                          </div>
+                        </div>
+                        <ArrowRight className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+                      </Button>
+                    ))
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            ))}
 
           {activeTab === "skills" && (
             <div className="flex flex-col gap-3">
@@ -611,7 +703,10 @@ export function RightSidebar({
                             <span className="truncate font-mono text-xs font-medium text-fg">
                               {skill.name}
                             </span>
-                            <Badge variant="neutral" className="text-[9px]">
+                            <Badge
+                              variant={skill.source === "bot" ? "info" : "neutral"}
+                              className="text-[9px]"
+                            >
                               {skill.source}
                             </Badge>
                           </div>
@@ -619,7 +714,10 @@ export function RightSidebar({
                             <Switch
                               checked={enabledForBot}
                               disabled={
-                                !hasToken || !settings || !onSaveSettings || isBusy
+                                !hasToken ||
+                                !settings ||
+                                !onSaveSettings ||
+                                isBusy
                               }
                               aria-label={skill.name}
                               onCheckedChange={(checked) =>
@@ -687,6 +785,469 @@ export function RightSidebar({
         </ScrollArea>
       )}
     </aside>
+  );
+}
+
+function BotWorkspacePanel({
+  bot,
+  token,
+  hasToken,
+  onOpenFolder,
+}: {
+  bot: BotProfile;
+  token: string | null;
+  hasToken: boolean;
+  onOpenFolder: () => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [files, setFiles] = useState<BotWorkspaceFileEntry[]>([]);
+  const [rootPath, setRootPath] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<BotWorkspaceSearchHit[] | null>(
+    null,
+  );
+  const [searching, setSearching] = useState(false);
+
+  const [activeFile, setActiveFile] = useState<BotWorkspaceFileContent | null>(
+    null,
+  );
+  const [fileLoading, setFileLoading] = useState(false);
+  const [editContent, setEditContent] = useState("");
+  const [savingFile, setSavingFile] = useState(false);
+  const [deletingFile, setDeletingFile] = useState(false);
+
+  const [creatingNote, setCreatingNote] = useState(false);
+  const [newNoteName, setNewNoteName] = useState("");
+  const botIdRef = useRef(bot.id);
+  botIdRef.current = bot.id;
+
+  const loadListing = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetchBotWorkspace(bot.id, token);
+      if (botIdRef.current !== bot.id) return;
+      setFiles(res.files ?? []);
+      setRootPath(res.root_path ?? "");
+    } catch (err) {
+      if (botIdRef.current !== bot.id) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (botIdRef.current === bot.id) setLoading(false);
+    }
+  }, [bot.id, token]);
+
+  useEffect(() => {
+    void loadListing();
+  }, [loadListing]);
+
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchHits(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      searchBotWorkspace(bot.id, q, token, controller.signal)
+        .then((res) => {
+          if (botIdRef.current !== bot.id) return;
+          setSearchHits(res.hits ?? []);
+        })
+        .catch(() => {
+          if (botIdRef.current === bot.id && !controller.signal.aborted) {
+            setSearchHits([]);
+          }
+        })
+        .finally(() => {
+          if (botIdRef.current === bot.id) setSearching(false);
+        });
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [bot.id, searchQuery, token]);
+
+  const openFile = async (relPath: string) => {
+    setFileLoading(true);
+    try {
+      const res = await fetchBotWorkspaceFile(bot.id, relPath, token);
+      if (botIdRef.current !== bot.id) return;
+      setActiveFile(res);
+      setEditContent(res.content ?? "");
+    } catch (err) {
+      toast.error(t("rightSidebar.memoryLoadFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (botIdRef.current === bot.id) setFileLoading(false);
+    }
+  };
+
+  const handleSaveFile = async () => {
+    if (!hasToken || !activeFile || !activeFile.is_text || savingFile) return;
+    if (activeFile.category === "skills") return;
+    setSavingFile(true);
+    try {
+      const res = await saveBotWorkspaceFile(
+        token,
+        bot.id,
+        activeFile.rel_path,
+        editContent,
+      );
+      if (botIdRef.current !== bot.id) return;
+      setActiveFile(res);
+      setEditContent(res.content ?? editContent);
+      toast.success(t("rightSidebar.memorySaved"));
+      void loadListing();
+    } catch (err) {
+      toast.error(t("rightSidebar.memorySaveFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (botIdRef.current === bot.id) setSavingFile(false);
+    }
+  };
+
+  const handleDeleteFile = async () => {
+    if (
+      !hasToken ||
+      !activeFile ||
+      (activeFile.category !== "memory" &&
+        activeFile.category !== "artifacts") ||
+      deletingFile
+    )
+      return;
+    setDeletingFile(true);
+    try {
+      await deleteBotWorkspaceFile(token, bot.id, activeFile.rel_path);
+      if (botIdRef.current !== bot.id) return;
+      setActiveFile(null);
+      setEditContent("");
+      toast.success(t("rightSidebar.noteDeleted"));
+      void loadListing();
+    } catch (err) {
+      toast.error(t("rightSidebar.memorySaveFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (botIdRef.current === bot.id) setDeletingFile(false);
+    }
+  };
+
+  const handleCreateNote = async () => {
+    if (!hasToken) return;
+    const raw = newNoteName
+      .trim()
+      .replace(/\.md$/i, "")
+      .replace(/[^a-zA-Z0-9._-\u4e00-\u9fa5]/g, "-");
+    if (!raw) return;
+    const relPath = `memory/${raw}.md`;
+    setSavingFile(true);
+    try {
+      const res = await saveBotWorkspaceFile(
+        token,
+        bot.id,
+        relPath,
+        `# ${raw}\n\n`,
+      );
+      if (botIdRef.current !== bot.id) return;
+      setNewNoteName("");
+      setCreatingNote(false);
+      setActiveFile(res);
+      setEditContent(res.content ?? "");
+      void loadListing();
+    } catch (err) {
+      toast.error(t("rightSidebar.memorySaveFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (botIdRef.current === bot.id) setSavingFile(false);
+    }
+  };
+
+  if (fileLoading) {
+    return (
+      <div className="flex items-center justify-center gap-2 py-8 text-xs text-fg-subtle">
+        <SpinnerGap className="h-4 w-4 animate-spin" />
+        {t("common.connecting")}
+      </div>
+    );
+  }
+
+  if (activeFile) {
+    const canEdit = activeFile.is_text && activeFile.category !== "skills";
+    const canDelete =
+      activeFile.category === "memory" || activeFile.category === "artifacts";
+    const isDirty = editContent !== (activeFile.content ?? "");
+    return (
+      <div
+        data-testid="bot-workspace-editor"
+        className="flex flex-col gap-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <Button
+            variant="ghost"
+            size="sm"
+            className="gap-1 px-1.5 text-xs"
+            onClick={() => setActiveFile(null)}
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            {t("rightSidebar.backToFiles")}
+          </Button>
+          {canDelete && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              disabled={!hasToken || deletingFile}
+              aria-label={t("common.delete")}
+              onClick={() => void handleDeleteFile()}
+            >
+              <Trash className="h-3.5 w-3.5 text-status-danger" />
+            </Button>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-2 px-0.5">
+          <span className="truncate font-mono text-[11px] font-medium text-fg">
+            {activeFile.rel_path}
+          </span>
+          <Badge variant="neutral" className="font-mono text-[9px]">
+            {t("rightSidebar.memoryBytes", { bytes: activeFile.bytes })}
+          </Badge>
+        </div>
+
+        {activeFile.is_image && activeFile.data_url ? (
+          <div className="overflow-hidden rounded-lg border border-border bg-bg-base p-2">
+            <img
+              src={activeFile.data_url}
+              alt={activeFile.name}
+              className="max-h-80 w-full rounded object-contain"
+            />
+          </div>
+        ) : (
+          <Textarea
+            rows={14}
+            value={editContent}
+            disabled={!hasToken || !canEdit || savingFile}
+            onChange={(e) => setEditContent(e.target.value)}
+            className="font-mono text-[11px] leading-relaxed"
+          />
+        )}
+
+        {canEdit && (
+          <div className="flex justify-end gap-2">
+            <Button
+              variant="default"
+              size="sm"
+              disabled={!hasToken || savingFile || !isDirty}
+              onClick={() => void handleSaveFile()}
+            >
+              {savingFile && <SpinnerGap className="h-3 w-3 animate-spin" />}
+              {t("rightSidebar.memorySave")}
+            </Button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const coreFiles = files.filter((f) => f.category === "core");
+  const memoryFiles = files.filter((f) => f.category === "memory");
+  const artifactFiles = files.filter((f) => f.category === "artifacts");
+
+  const renderFileRow = (file: BotWorkspaceFileEntry) => (
+    <Button
+      key={file.rel_path}
+      variant="ghost"
+      onClick={() => void openFile(file.rel_path)}
+      className="h-auto w-full justify-between gap-2 rounded-md border border-transparent px-2 py-1.5 text-left hover:border-border hover:bg-card"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        {file.is_image ? (
+          <ImageIcon className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+        ) : (
+          <FileText className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+        )}
+        <span className="truncate font-mono text-[11px] text-fg">
+          {file.name}
+        </span>
+      </div>
+      <span className="shrink-0 font-mono text-[9px] text-fg-subtle">
+        {file.bytes > 0 ? `${Math.max(1, Math.round(file.bytes / 1024))}K` : "0"}
+      </span>
+    </Button>
+  );
+
+  return (
+    <div data-testid="bot-workspace-panel" className="flex flex-col gap-3">
+      <Card className="flex flex-col gap-2 p-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <BotAvatar avatar={bot.avatar} size={20} label={bot.name} />
+            <span className="truncate text-xs font-semibold text-fg">
+              {bot.name}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="h-6 w-6"
+              disabled={!hasToken}
+              aria-label={t("rightSidebar.openBotFolder")}
+              onClick={() => void onOpenFolder()}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              className="h-6 w-6"
+              disabled={loading}
+              aria-label={t("common.refresh")}
+              onClick={() => void loadListing()}
+            >
+              <ArrowsClockwise
+                className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"}
+              />
+            </Button>
+          </div>
+        </div>
+        {rootPath && (
+          <div className="truncate font-mono text-[9px] text-fg-subtle">
+            {rootPath}
+          </div>
+        )}
+      </Card>
+
+      <div className="relative">
+        <MagnifyingGlass className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-fg-subtle" />
+        <Input
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder={t("rightSidebar.searchWorkspace")}
+          className="h-7 pl-8 text-[11px]"
+        />
+      </div>
+
+      {error && (
+        <div className="rounded-md border border-status-danger/30 bg-status-danger-soft px-2.5 py-2 text-[11px] text-status-danger">
+          {error}
+        </div>
+      )}
+
+      {searchHits !== null ? (
+        <div className="flex flex-col gap-1">
+          <div className="flex items-center justify-between px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+            <span>{t("rightSidebar.searchResults")}</span>
+            {searching && <SpinnerGap className="h-3 w-3 animate-spin" />}
+          </div>
+          {searchHits.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
+              {t("rightSidebar.noSearchHits")}
+            </div>
+          ) : (
+            searchHits.map((hit, idx) => (
+              <Button
+                key={`${hit.rel_path}:${hit.line}:${idx}`}
+                variant="ghost"
+                onClick={() => void openFile(hit.rel_path)}
+                className="h-auto w-full flex-col items-start gap-0.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-left"
+              >
+                <span className="font-mono text-[10px] font-medium text-fg">
+                  {hit.rel_path}:{hit.line}
+                </span>
+                <span className="line-clamp-2 w-full text-[10px] text-fg-muted">
+                  {hit.snippet}
+                </span>
+              </Button>
+            ))
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-col gap-1">
+            <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+              {t("rightSidebar.coreFiles")}
+            </div>
+            {coreFiles.map(renderFileRow)}
+          </div>
+
+          <Separator />
+
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between px-0.5">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                {t("rightSidebar.notesAndLogs")}
+              </span>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                className="h-5 w-5"
+                disabled={!hasToken}
+                aria-label={t("rightSidebar.newNote")}
+                onClick={() => setCreatingNote((v) => !v)}
+              >
+                <Plus className="h-3 w-3" />
+              </Button>
+            </div>
+            {creatingNote && (
+              <div className="flex items-center gap-1.5 pb-1">
+                <Input
+                  value={newNoteName}
+                  onChange={(e) => setNewNoteName(e.target.value)}
+                  placeholder={t("rightSidebar.newNotePlaceholder")}
+                  className="h-7 text-[11px]"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleCreateNote();
+                    }
+                  }}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 shrink-0 px-2 text-[11px]"
+                  disabled={!hasToken || !newNoteName.trim() || savingFile}
+                  onClick={() => void handleCreateNote()}
+                >
+                  {t("schedule.create")}
+                </Button>
+              </div>
+            )}
+            {memoryFiles.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-[11px] text-fg-subtle">
+                {t("rightSidebar.noNotes")}
+              </div>
+            ) : (
+              memoryFiles.map(renderFileRow)
+            )}
+          </div>
+
+          <Separator />
+
+          <div className="flex flex-col gap-1">
+            <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+              {t("rightSidebar.artifacts")}
+            </div>
+            {artifactFiles.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-[11px] text-fg-subtle">
+                {t("rightSidebar.noArtifacts")}
+              </div>
+            ) : (
+              artifactFiles.map(renderFileRow)
+            )}
+          </div>
+        </>
+      )}
+    </div>
   );
 }
 

@@ -215,29 +215,31 @@ export interface VerifyMergeResponse {
 export type ArbiterCommandBody =
   | {
       kind: "ApproveOneShot";
-      attempt_id?: number;
-      request_id?: number;
-      manifest_digest_hex?: string;
-      dedupe_key?: string;
+      attempt_id: number;
+      request_id: number;
+      expires_at_ms: number;
     }
   | {
       kind: "CommentAndReject";
-      attempt_id?: number;
-      request_id?: number;
+      attempt_id: number;
+      request_id: number;
       comment: string;
-      dedupe_key?: string;
+      fail_attempt: boolean;
     }
   | {
       kind: "Abort";
       attempt_id: number;
+      reason: string;
     }
   | {
       kind: "ReturnWorkspace";
       workspace_id: number;
+      human_id?: string;
     }
   | {
       kind: "TakeOverWorkspace";
       workspace_id: number;
+      human_id?: string;
     };
 
 export type AppView =
@@ -562,6 +564,50 @@ export interface BotMemoryResponse {
   content: string;
   updated_at_ms: number;
   bytes: number;
+}
+
+export type BotWorkspaceCategory = "core" | "memory" | "artifacts" | "skills";
+
+export interface BotWorkspaceFileEntry {
+  rel_path: string;
+  category: BotWorkspaceCategory;
+  name: string;
+  bytes: number;
+  updated_at_ms: number;
+  is_image: boolean;
+  is_text: boolean;
+}
+
+export interface BotWorkspaceListing {
+  bot_id: string;
+  root_path: string;
+  files: BotWorkspaceFileEntry[];
+}
+
+export interface BotWorkspaceFileContent {
+  bot_id: string;
+  rel_path: string;
+  category: BotWorkspaceCategory;
+  name: string;
+  bytes: number;
+  updated_at_ms: number;
+  is_image: boolean;
+  is_text: boolean;
+  content?: string | null;
+  data_url?: string | null;
+}
+
+export interface BotWorkspaceSearchHit {
+  rel_path: string;
+  category: BotWorkspaceCategory;
+  line: number;
+  snippet: string;
+}
+
+export interface BotWorkspaceSearchResult {
+  bot_id: string;
+  query: string;
+  hits: BotWorkspaceSearchHit[];
 }
 
 export interface UserSettings {

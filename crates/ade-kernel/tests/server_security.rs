@@ -3898,3 +3898,234 @@ async fn superagent_auto_binds_node_test_recipe_and_kanban_tracks_waiting_human(
 
     state.shutdown_gracefully(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn abort_clears_residual_inbox_and_bot_workspace_roundtrips() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
+    let port = 49311u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+    let host = format!("127.0.0.1:{port}");
+    let origin = format!("http://127.0.0.1:{port}");
+
+    // 1. Seed a task and raise a non-approval FlakyOrInfra escalation (request_id: None)
+    let (wid, aid) = {
+        let mut k = state.kernel.lock().await;
+        let target_ref = k.default_target_ref().clone();
+        let wid = k
+            .create_work_item(
+                "Timed out task",
+                target_ref,
+                ade_proto::TrustLevel::HumanAuthored,
+                vec![],
+                4,
+                10,
+            )
+            .unwrap();
+        let aid = k
+            .spawn_attempt(wid, None, ade_policy::CapSet::DEFAULT_LOCAL_SAFE, 11)
+            .unwrap();
+        let _ = k.start_attempt(aid, 12).unwrap();
+        let _ = k.escalate_attempt_to_human(
+            aid,
+            ade_proto::WaitReason::FlakyOrInfra,
+            "driver-timeout",
+            "Driver timed out before completing turn".into(),
+            13,
+        );
+        (wid, aid)
+    };
+
+    // Wait for projector pump to surface unresolved inbox item via /api/v1/query/views
+    let mut saw_unresolved = false;
+    for _ in 0..40 {
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, &host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        if vj["inbox"]["items"]
+            .as_object()
+            .is_some_and(|map| {
+                map.values()
+                    .any(|i| i["attention"]["attempt_id"] == aid.0 && i["resolved"] == false)
+            })
+        {
+            saw_unresolved = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(saw_unresolved, "expected unresolved inbox item for timeout escalation");
+
+    // Abort command with reason clears the residual inbox card and cancels orphaned WorkItem
+    let abort_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/command")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "Abort",
+                        "attempt_id": aid.0,
+                        "reason": "Dismissed residual timeout"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abort_resp.status(), StatusCode::OK);
+
+    let mut cleared = false;
+    for _ in 0..40 {
+        let v_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/query/views")
+                    .header(header::HOST, &host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let vj: serde_json::Value =
+            serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
+                .unwrap();
+        let unresolved = vj["inbox"]["items"].as_object().is_some_and(|map| {
+            map.values()
+                .any(|i| i["attention"]["attempt_id"] == aid.0 && i["resolved"] == false)
+        });
+        let cancelled = vj["kanban"]["columns"]["Cancelled"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|c| c["work_item_id"] == wid.0));
+        if !unresolved && cancelled {
+            cleared = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(cleared, "Abort must resolve residual inbox card and cancel orphaned WorkItem");
+
+    // 2. Bot Dedicated Workspace API roundtrip + path traversal rejection
+    let ws_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/bots/bot-mock/workspace")
+                .header(header::HOST, &host)
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ws_resp.status(), StatusCode::OK);
+    let ws_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(ws_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let files = ws_json["files"].as_array().unwrap();
+    assert!(files.iter().any(|f| f["rel_path"] == "SOUL.md"));
+    assert!(files.iter().any(|f| f["rel_path"] == "MEMORY.md"));
+
+    // Write note -> search -> delete
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/bots/bot-mock/workspace/file")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "path": "memory/design-notes.md",
+                        "content": "# Design\nDedicated employee desk works.\n"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    let search_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/bots/bot-mock/workspace/search?q=employee")
+                .header(header::HOST, &host)
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search_resp.status(), StatusCode::OK);
+    let search_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(search_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(search_json["hits"].as_array().unwrap().len(), 1);
+
+    let trav_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v1/bots/bot-mock/workspace/file?path=../config/settings.json")
+                .header(header::HOST, &host)
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trav_resp.status(), StatusCode::BAD_REQUEST);
+
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri("/api/v1/bots/bot-mock/workspace/file?path=memory/design-notes.md")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+
+    state.shutdown_gracefully(Duration::from_secs(2)).await;
+}

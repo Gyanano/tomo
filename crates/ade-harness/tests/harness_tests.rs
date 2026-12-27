@@ -569,6 +569,7 @@ fi
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        extra_env: BTreeMap::new(),
     };
 
     // Verify F-15: passing a Tier 0 sandbox for a NativeLightweight spec is rejected.
@@ -668,6 +669,7 @@ fi
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        extra_env: BTreeMap::new(),
     };
     let mut h2 = driver.start_live_turn(&turn2_spec).unwrap();
     let id2 = h2.driver_instance_id();
@@ -723,6 +725,7 @@ fi
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        extra_env: BTreeMap::new(),
     };
     let mut h3 = driver.start_live_turn(&turn3_spec).unwrap();
     let id3 = h3.driver_instance_id();
@@ -789,6 +792,7 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        extra_env: BTreeMap::new(),
     };
     let mut h1 = driver.start_live_turn(&spec_native).unwrap();
     let id1 = h1.driver_instance_id();
@@ -831,6 +835,7 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        extra_env: BTreeMap::new(),
     };
     let mut h2 = driver.start_live_turn(&spec_local).unwrap();
     let id2 = h2.driver_instance_id();
@@ -904,6 +909,7 @@ fn codex_args_and_rich_event_parser() {
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        extra_env: BTreeMap::new(),
     };
 
     // Fresh Tier 0 Coder -> --sandbox workspace-write + isolation flags
@@ -1025,6 +1031,7 @@ fn claude_args_tiers_and_multi_block_stream_parser() {
         keep_user_mcp: None,
         auto_system_proxy: None,
         proxy_env_overrides: BTreeMap::new(),
+        extra_env: BTreeMap::new(),
     };
 
     let t0 = build_claude_args_with_tier(&base_spec, SandboxTier::LocalTrusted);
@@ -1148,6 +1155,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"override 
         keep_user_mcp: Some(true),
         auto_system_proxy: Some(false),
         proxy_env_overrides: proxy_overrides,
+        extra_env: BTreeMap::new(),
     };
 
     let mut h = driver.start_live_turn(&spec).unwrap();

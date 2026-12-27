@@ -1,6 +1,9 @@
 import type {
   ArbiterCommandBody,
   BotMemoryResponse,
+  BotWorkspaceFileContent,
+  BotWorkspaceListing,
+  BotWorkspaceSearchResult,
   ChatAttachmentRef,
   ChatStateResponse,
   CloseProjectBody,
@@ -528,8 +531,92 @@ export function saveBotMemory(
 export function listSkills(
   signal?: AbortSignal,
   token?: string | null,
+  botId?: string | null,
 ): Promise<SkillsResponse> {
-  return getJson<SkillsResponse>("/api/v1/skills", signal, token, null);
+  const query =
+    botId && botId.trim().length > 0
+      ? `?bot_id=${encodeURIComponent(botId.trim())}`
+      : "";
+  return getJson<SkillsResponse>(`/api/v1/skills${query}`, signal, token, null);
+}
+
+export function fetchBotWorkspace(
+  botId: string,
+  token?: string | null,
+  signal?: AbortSignal,
+): Promise<BotWorkspaceListing> {
+  return getJson<BotWorkspaceListing>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/workspace`,
+    signal,
+    token,
+    null,
+  );
+}
+
+export function fetchBotWorkspaceFile(
+  botId: string,
+  path: string,
+  token?: string | null,
+  signal?: AbortSignal,
+): Promise<BotWorkspaceFileContent> {
+  return getJson<BotWorkspaceFileContent>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/workspace/file?path=${encodeURIComponent(path)}`,
+    signal,
+    token,
+    null,
+  );
+}
+
+export function saveBotWorkspaceFile(
+  token: string | null,
+  botId: string,
+  path: string,
+  content: string,
+): Promise<BotWorkspaceFileContent> {
+  return putJson<BotWorkspaceFileContent>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/workspace/file`,
+    token,
+    { path, content },
+    null,
+  );
+}
+
+export function deleteBotWorkspaceFile(
+  token: string | null,
+  botId: string,
+  path: string,
+): Promise<{ deleted: string }> {
+  return deleteJson<{ deleted: string }>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/workspace/file?path=${encodeURIComponent(path)}`,
+    token,
+    null,
+  );
+}
+
+export function searchBotWorkspace(
+  botId: string,
+  query: string,
+  token?: string | null,
+  signal?: AbortSignal,
+): Promise<BotWorkspaceSearchResult> {
+  return getJson<BotWorkspaceSearchResult>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/workspace/search?q=${encodeURIComponent(query)}`,
+    signal,
+    token,
+    null,
+  );
+}
+
+export function openBotWorkspaceDir(
+  token: string | null,
+  botId: string,
+): Promise<{ ok: boolean; path: string }> {
+  return postJson<{ ok: boolean; path: string }>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/workspace/open`,
+    token,
+    {},
+    null,
+  );
 }
 
 export async function uploadChatAttachment(

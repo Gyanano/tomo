@@ -42,8 +42,9 @@ use crate::chat::{
 };
 use crate::error::KernelError;
 use crate::memory::{
-    discover_local_skills, extract_memory_updates_from_text, format_memory_prompt_block,
-    resolve_skills_prompt_and_writable_dirs, validate_bot_id, BotMemoryRecord, BotMemoryStore,
+    discover_local_skills_for_bot, extract_memory_updates_from_text, format_bot_context_prompt,
+    resolve_skills_prompt_and_writable_dirs, validate_bot_id, BotMemoryRecord,
+    BotWorkspaceFileContent, BotWorkspaceListing, BotWorkspaceSearchResult, BotWorkspaceStore,
 };
 use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
 use crate::settings::{
@@ -2385,15 +2386,46 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 }
             }
             let mut extra_writable_paths = Vec::new();
+            let mut extra_env = BTreeMap::new();
             let mut prompt_preamble = String::new();
+            let mut resolved_bot_ws_dir: Option<PathBuf> = None;
             if let Some(ref bid) = launch.bot_id {
-                if let Ok(mem_store) = BotMemoryStore::from_settings_path(&state.settings_path) {
-                    if mem_store.ensure_safe_for_repo(&launch.auth_repo).is_ok() {
-                        if let Ok(rec) = mem_store.read(bid) {
-                            let block = format_memory_prompt_block(&rec.content);
-                            if !block.is_empty() {
-                                prompt_preamble.push_str(&block);
+                let persona_opt = settings_snap
+                    .bots
+                    .iter()
+                    .find(|b| b.id == *bid)
+                    .map(|b| b.persona_prompt.as_str());
+                if let Ok(ws_store) = BotWorkspaceStore::from_settings_path(&state.settings_path) {
+                    if ws_store.ensure_safe_for_repo(&launch.auth_repo).is_ok() {
+                        if let Ok(bot_dir) = ws_store.ensure_workspace(bid, persona_opt) {
+                            let soul = ws_store
+                                .read_file(bid, "SOUL.md", persona_opt)
+                                .ok()
+                                .and_then(|f| f.content)
+                                .unwrap_or_default();
+                            let mem = ws_store
+                                .read_file(bid, "MEMORY.md", None)
+                                .ok()
+                                .and_then(|f| f.content)
+                                .unwrap_or_default();
+                            let user_prefs = ws_store
+                                .read_file(bid, "USER.md", None)
+                                .ok()
+                                .and_then(|f| f.content)
+                                .unwrap_or_default();
+                            let ctx_block =
+                                format_bot_context_prompt(&soul, &mem, &user_prefs, Some(&bot_dir));
+                            if !ctx_block.is_empty() {
+                                prompt_preamble.push_str(&ctx_block);
                             }
+                            extra_env.insert(
+                                "TOMO_BOT_HOME".to_string(),
+                                bot_dir.to_string_lossy().to_string(),
+                            );
+                            if !extra_writable_paths.contains(&bot_dir) {
+                                extra_writable_paths.push(bot_dir.clone());
+                            }
+                            resolved_bot_ws_dir = Some(bot_dir);
                         }
                     }
                 }
@@ -2404,7 +2436,8 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                         if let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
                             let home_path = PathBuf::from(home_os);
                             if home_path.is_absolute() {
-                                let discovered = discover_local_skills();
+                                let discovered =
+                                    discover_local_skills_for_bot(resolved_bot_ws_dir.as_deref());
                                 let (skills_block, skill_dirs) =
                                     resolve_skills_prompt_and_writable_dirs(
                                         &bot_cfg.skills,
@@ -2453,6 +2486,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 keep_user_mcp,
                 auto_system_proxy,
                 proxy_env_overrides,
+                extra_env,
             };
 
             let pass_sandbox = match admitted_sandbox_opt.take() {
@@ -2822,33 +2856,73 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             }
         }
 
-        // F-15: Persist `<tomo_memory>...</tomo_memory>` ONLY on clean exit_code == Some(0),
-        // confirmed OS stop, and explicit typed assistant output (NEVER fallback to summary/stderr).
+        // F-15: Persist `<tomo_memory>...</tomo_memory>` and structured daily log entry ONLY on
+        // clean exit_code == Some(0) and confirmed OS stop (zero extra LLM token cost for logs).
         if !start_failed && !was_cancelled && final_exit_code == Some(0) && confirmed_stopped {
-            if let (Some(ref bid), Some(ref verbatim)) = (&launch.bot_id, &last_verbatim_output) {
-                let raw_notes = extract_memory_updates_from_text(verbatim);
-                let mut seen_notes = BTreeSet::new();
-                let notes: Vec<String> = raw_notes
-                    .into_iter()
-                    .filter(|n| seen_notes.insert(n.clone()))
-                    .collect();
-                if !notes.is_empty() {
-                    if let Ok(mem_store) = BotMemoryStore::from_settings_path(&state.settings_path)
-                    {
-                        if mem_store.ensure_safe_for_repo(&launch.auth_repo).is_ok() {
-                            let mut saved = 0usize;
-                            for note in notes {
-                                if mem_store.append(bid, &note).is_ok() {
-                                    saved += 1;
-                                }
+            if let Some(ref bid) = launch.bot_id {
+                if let Ok(ws_store) = BotWorkspaceStore::from_settings_path(&state.settings_path) {
+                    if ws_store.ensure_safe_for_repo(&launch.auth_repo).is_ok() {
+                        let (date_str, hhmm_str) = format_utc_date_hhmm(now_ms());
+                        let summary_line = final_summary
+                            .replace(['\r', '\n'], " ")
+                            .chars()
+                            .take(180)
+                            .collect::<String>();
+                        let log_entry = format!(
+                            "- [{hhmm_str} UTC] #{} ({}) {}",
+                            attempt_id.0,
+                            launch.driver_kind,
+                            if summary_line.is_empty() {
+                                "Turn completed"
+                            } else {
+                                summary_line.as_str()
                             }
-                            if saved > 0 {
-                                append_attempt_log(
-                                    &state,
-                                    attempt_id.0,
-                                    format!("[memory] saved {saved} note(s) for bot '{bid}'"),
-                                )
-                                .await;
+                        );
+                        let _ = ws_store.append_daily_log(bid, &date_str, &log_entry);
+
+                        if let Some(ref verbatim) = last_verbatim_output {
+                            let raw_notes = extract_memory_updates_from_text(verbatim);
+                            let mut seen_notes = BTreeSet::new();
+                            let notes: Vec<String> = raw_notes
+                                .into_iter()
+                                .filter(|n| seen_notes.insert(n.clone()))
+                                .collect();
+                            if !notes.is_empty() {
+                                let existing = ws_store
+                                    .read_file(bid, "MEMORY.md", None)
+                                    .ok()
+                                    .and_then(|f| f.content)
+                                    .unwrap_or_default();
+                                let mut combined = existing;
+                                let mut saved = 0usize;
+                                for note in notes {
+                                    if !note.trim().is_empty() {
+                                        if combined.trim().is_empty() {
+                                            combined = format!("{}\n", note.trim());
+                                        } else {
+                                            combined = format!(
+                                                "{}\n\n{}\n",
+                                                combined.trim_end(),
+                                                note.trim()
+                                            );
+                                        }
+                                        saved += 1;
+                                    }
+                                }
+                                if saved > 0
+                                    && ws_store
+                                        .write_text_file(bid, "MEMORY.md", &combined)
+                                        .is_ok()
+                                {
+                                    append_attempt_log(
+                                        &state,
+                                        attempt_id.0,
+                                        format!(
+                                            "[memory] saved {saved} note(s) for bot '{bid}'"
+                                        ),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }
@@ -4155,6 +4229,7 @@ async fn start_readonly_review_for_attempt_inner(
             keep_user_mcp,
             auto_system_proxy,
             proxy_env_overrides,
+            extra_env: BTreeMap::new(),
         };
 
         let handler_res = match reviewer_clone.as_str() {
@@ -5592,15 +5667,59 @@ pub struct AppendBotMemoryRequest {
     pub note: String,
 }
 
+/// Formats Unix epoch ms as `("YYYY-MM-DD", "HH:MM")` UTC using Hinnant's civil-from-days math.
+fn format_utc_date_hhmm(now_ms: u64) -> (String, String) {
+    let total_secs = (now_ms / 1000) as i64;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    (format!("{y:04}-{m:02}-{d:02}"), format!("{hour:02}:{minute:02}"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ListSkillsQuery {
+    #[serde(default)]
+    pub bot_id: Option<String>,
+}
+
 async fn list_skills(
     State(state): State<AppState>,
     headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<ListSkillsQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
-    let skills = tokio::task::spawn_blocking(discover_local_skills)
-        .await
-        .unwrap_or_default();
+    let bot_ws_dir = if let Some(bid) = q.bot_id.as_deref().filter(|s| !s.is_empty()) {
+        validate_bot_id(bid).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+        let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        store
+            .ensure_safe_for_repo(&auth_repo)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Some(store.bot_dir(bid))
+    } else {
+        None
+    };
+    let skills = tokio::task::spawn_blocking(move || {
+        discover_local_skills_for_bot(bot_ws_dir.as_deref())
+    })
+    .await
+    .unwrap_or_default();
     Ok(Json(serde_json::json!({ "skills": skills })))
 }
 
@@ -5613,15 +5732,22 @@ async fn bot_get_memory(
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
-    let store = BotMemoryStore::from_settings_path(&state.settings_path)
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     store
         .ensure_safe_for_repo(&auth_repo)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let rec = store
-        .read(&bot_id)
+    let fc = store
+        .read_file(&bot_id, "MEMORY.md", None)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(rec))
+    let content = fc.content.unwrap_or_default();
+    let bytes = content.len();
+    Ok(Json(BotMemoryRecord {
+        bot_id,
+        content,
+        updated_at_ms: fc.updated_at_ms,
+        bytes,
+    }))
 }
 
 async fn bot_put_memory(
@@ -5635,21 +5761,36 @@ async fn bot_put_memory(
     reject_if_shutting_down(&state)?;
     validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
-    let store = BotMemoryStore::from_settings_path(&state.settings_path)
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     store
         .ensure_safe_for_repo(&auth_repo)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let rec = store
-        .write_if_match(&bot_id, &req.content, req.expected_updated_at_ms)
-        .map_err(|(is_conflict, e)| {
-            if is_conflict {
-                (StatusCode::CONFLICT, e)
-            } else {
-                (StatusCode::BAD_REQUEST, e)
-            }
-        })?;
-    Ok(Json(rec))
+    if let Some(expected) = req.expected_updated_at_ms {
+        let cur = store
+            .read_file(&bot_id, "MEMORY.md", None)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        if cur.updated_at_ms != expected {
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "bot memory conflict: expected updated_at_ms={expected}, found {}",
+                    cur.updated_at_ms
+                ),
+            ));
+        }
+    }
+    let fc = store
+        .write_text_file(&bot_id, "MEMORY.md", &req.content)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let content = fc.content.unwrap_or_default();
+    let bytes = content.len();
+    Ok(Json(BotMemoryRecord {
+        bot_id,
+        content,
+        updated_at_ms: fc.updated_at_ms,
+        bytes,
+    }))
 }
 
 async fn bot_append_memory(
@@ -5662,16 +5803,232 @@ async fn bot_append_memory(
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     reject_if_shutting_down(&state)?;
     validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let trimmed = req.note.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "memory note must not be empty".to_string()));
+    }
     let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
-    let store = BotMemoryStore::from_settings_path(&state.settings_path)
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     store
         .ensure_safe_for_repo(&auth_repo)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let rec = store
-        .append(&bot_id, &req.note)
+    let cur = store
+        .read_file(&bot_id, "MEMORY.md", None)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .content
+        .unwrap_or_default();
+    let combined = if cur.trim().is_empty() {
+        format!("{trimmed}\n")
+    } else {
+        format!("{}\n\n{trimmed}\n", cur.trim_end())
+    };
+    let fc = store
+        .write_text_file(&bot_id, "MEMORY.md", &combined)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    Ok(Json(rec))
+    let content = fc.content.unwrap_or_default();
+    let bytes = content.len();
+    Ok(Json(BotMemoryRecord {
+        bot_id,
+        content,
+        updated_at_ms: fc.updated_at_ms,
+        bytes,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceFileQuery {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutWorkspaceFileRequest {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WorkspaceSearchQuery {
+    #[serde(default)]
+    pub q: String,
+}
+
+async fn bot_list_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+) -> Result<Json<BotWorkspaceListing>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let persona_opt = state
+        .settings
+        .read()
+        .await
+        .bots
+        .iter()
+        .find(|b| b.id == bot_id)
+        .map(|b| b.persona_prompt.clone());
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let listing = store
+        .list_files(&bot_id, persona_opt.as_deref())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(listing))
+}
+
+async fn bot_get_workspace_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<WorkspaceFileQuery>,
+) -> Result<Json<BotWorkspaceFileContent>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let persona_opt = state
+        .settings
+        .read()
+        .await
+        .bots
+        .iter()
+        .find(|b| b.id == bot_id)
+        .map(|b| b.persona_prompt.clone());
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let content = store
+        .read_file(&bot_id, &q.path, persona_opt.as_deref())
+        .map_err(|e| {
+            if e.contains("not found") {
+                (StatusCode::NOT_FOUND, e)
+            } else {
+                (StatusCode::BAD_REQUEST, e)
+            }
+        })?;
+    Ok(Json(content))
+}
+
+async fn bot_put_workspace_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+    Json(req): Json<PutWorkspaceFileRequest>,
+) -> Result<Json<BotWorkspaceFileContent>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let content = store
+        .write_text_file(&bot_id, &req.path, &req.content)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(content))
+}
+
+async fn bot_delete_workspace_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<WorkspaceFileQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let deleted = store.delete_file(&bot_id, &q.path).map_err(|e| {
+        if e.contains("not found") {
+            (StatusCode::NOT_FOUND, e)
+        } else {
+            (StatusCode::BAD_REQUEST, e)
+        }
+    })?;
+    Ok(Json(serde_json::json!({ "deleted": deleted })))
+}
+
+async fn bot_search_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<WorkspaceSearchQuery>,
+) -> Result<Json<BotWorkspaceSearchResult>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let res = store
+        .search_files(&bot_id, &q.q)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(res))
+}
+
+async fn bot_open_workspace(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let persona_opt = state
+        .settings
+        .read()
+        .await
+        .bots
+        .iter()
+        .find(|b| b.id == bot_id)
+        .map(|b| b.persona_prompt.clone());
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let root = store
+        .ensure_workspace(&bot_id, persona_opt.as_deref())
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    #[cfg(target_os = "macos")]
+    let opener = "open";
+    #[cfg(target_os = "windows")]
+    let opener = "explorer";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let opener = "xdg-open";
+
+    std::process::Command::new(opener)
+        .arg(&root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open workspace folder: {e}")))?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "path": root.to_string_lossy().to_string(),
+    })))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -6709,7 +7066,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Universal Agent Skills Discovery
         .route("/api/v1/skills", get(list_skills))
-        // Bot Persistent Memory Routes
+        // Bot Persistent Memory & Dedicated Workspace Routes
         .route(
             "/api/v1/bots/{bot_id}/memory",
             get(bot_get_memory).put(bot_put_memory),
@@ -6717,6 +7074,21 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/bots/{bot_id}/memory/append",
             post(bot_append_memory),
+        )
+        .route("/api/v1/bots/{bot_id}/workspace", get(bot_list_workspace))
+        .route(
+            "/api/v1/bots/{bot_id}/workspace/file",
+            get(bot_get_workspace_file)
+                .put(bot_put_workspace_file)
+                .delete(bot_delete_workspace_file),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/workspace/search",
+            get(bot_search_workspace),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/workspace/open",
+            post(bot_open_workspace),
         )
         .with_state(state);
 

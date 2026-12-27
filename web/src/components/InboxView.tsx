@@ -520,39 +520,44 @@ export function InboxView({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <ConfirmationActions className="pl-8 pt-2">
-                          {entry.attentionItem && (
-                            <>
-                              <ConfirmationAction
-                                variant="success"
-                                disabled={!hasToken || busyAction !== null}
-                                onClick={() => onApprove(entry.attentionItem!)}
-                                tooltip={readonlyTip}
-                              >
-                                <CheckCircle className="h-3.5 w-3.5" />
-                                {t("inbox.approveContinue")}
-                              </ConfirmationAction>
-                              <ConfirmationAction
-                                variant="danger"
-                                disabled={!hasToken || busyAction !== null}
-                                onClick={() =>
-                                  onOpenReject({
-                                    attemptId:
-                                      entry.attentionItem!.attention.attempt_id,
-                                    requestId:
-                                      entry.attentionItem!.attention.request_id,
-                                    dedupeKey:
-                                      entry.attentionItem!.attention.dedupe_key,
-                                    summary:
-                                      entry.attentionItem!.attention.summary,
-                                  })
-                                }
-                                tooltip={readonlyTip}
-                              >
-                                <XCircle className="h-3.5 w-3.5" />
-                                {t("inbox.sendBack")}
-                              </ConfirmationAction>
-                            </>
-                          )}
+                          {entry.attentionItem &&
+                            typeof entry.attentionItem.attention.request_id ===
+                              "number" && (
+                              <>
+                                <ConfirmationAction
+                                  variant="success"
+                                  disabled={!hasToken || busyAction !== null}
+                                  onClick={() => onApprove(entry.attentionItem!)}
+                                  tooltip={readonlyTip}
+                                >
+                                  <CheckCircle className="h-3.5 w-3.5" />
+                                  {t("inbox.approveContinue")}
+                                </ConfirmationAction>
+                                <ConfirmationAction
+                                  variant="danger"
+                                  disabled={!hasToken || busyAction !== null}
+                                  onClick={() =>
+                                    onOpenReject({
+                                      attemptId:
+                                        entry.attentionItem!.attention
+                                          .attempt_id,
+                                      requestId:
+                                        entry.attentionItem!.attention
+                                          .request_id,
+                                      dedupeKey:
+                                        entry.attentionItem!.attention
+                                          .dedupe_key,
+                                      summary:
+                                        entry.attentionItem!.attention.summary,
+                                    })
+                                  }
+                                  tooltip={readonlyTip}
+                                >
+                                  <XCircle className="h-3.5 w-3.5" />
+                                  {t("inbox.sendBack")}
+                                </ConfirmationAction>
+                              </>
+                            )}
 
                           {entry.canVerifyMerge &&
                             typeof entry.attemptId === "number" && (
@@ -569,16 +574,23 @@ export function InboxView({
                               </ConfirmationAction>
                             )}
 
-                          {entry.canAbort &&
+                          {(entry.canAbort ||
+                            (Boolean(entry.attentionItem) &&
+                              !entry.attentionItem!.resolved &&
+                              entry.category !== "done")) &&
                             typeof entry.attemptId === "number" && (
                               <ConfirmationAction
-                                variant="ghost"
+                                variant="danger"
                                 disabled={!hasToken || busyAction !== null}
                                 onClick={() => onAbort(entry.attemptId!)}
                                 tooltip={readonlyTip}
                               >
-                                <StopCircle className="h-3.5 w-3.5 text-status-danger" />
-                                {t("inbox.pauseAction")}
+                                <StopCircle className="h-3.5 w-3.5" />
+                                {entry.attentionItem &&
+                                typeof entry.attentionItem.attention
+                                  .request_id !== "number"
+                                  ? t("inbox.dismissAbort")
+                                  : t("inbox.pauseAction")}
                               </ConfirmationAction>
                             )}
 

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  ArrowLeft,
   ArrowUpRight,
   CalendarDots,
-  CaretDown,
+  PencilSimple,
   Play,
   Plus,
   SpinnerGap,
@@ -30,11 +31,6 @@ import { Alert, AlertDescription } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Card } from "./ui/card";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "./ui/collapsible";
 import { Input } from "./ui/input";
 import {
   Select,
@@ -47,9 +43,25 @@ import { Separator } from "./ui/separator";
 import { Skeleton } from "./ui/skeleton";
 import { Switch } from "./ui/switch";
 import { Textarea } from "./ui/textarea";
+import { ToggleGroup, ToggleGroupItem } from "./ui/toggle-group";
 import { toast } from "./ui/sonner";
 
 const NONE_VALUE = "__none__";
+const HOURS = Array.from({ length: 24 }, (_, i) => i);
+const MINUTES = [0, 5, 10, 15, 20, 30, 40, 45, 50, 55];
+const QUICK_TIMES = [
+  { label: "09:00", h: 9, m: 0 },
+  { label: "14:00", h: 14, m: 0 },
+  { label: "18:00", h: 18, m: 0 },
+  { label: "21:00", h: 21, m: 0 },
+];
+const QUICK_INTERVALS = [
+  { label: "15m", value: 15 },
+  { label: "30m", value: 30 },
+  { label: "1h", value: 60 },
+  { label: "6h", value: 360 },
+  { label: "24h", value: 1440 },
+];
 
 export function useSchedule(
   enabled = true,
@@ -124,19 +136,23 @@ export function ScheduleView({
   onOpenWorkItem?: (workItemId: number, repoPath?: string) => void;
 }) {
   const { t } = useI18n();
-  const [formOpen, setFormOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"list" | "create" | "edit">("list");
+  const [editingJob, setEditingJob] = useState<ScheduledJob | null>(null);
 
   useEffect(() => {
+    if (viewMode !== "list") return;
     const timer = window.setInterval(() => {
       void refresh();
     }, 15000);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, viewMode]);
+
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const [name, setName] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [enabledDraft, setEnabledDraft] = useState(true);
   const [botId, setBotId] = useState(NONE_VALUE);
   const [repoPath, setRepoPath] = useState(NONE_VALUE);
   const [kindMode, setKindMode] = useState<ScheduleKind["kind"]>("daily");
@@ -144,6 +160,42 @@ export function ScheduleView({
   const [minute, setMinute] = useState("0");
   const [weekday, setWeekday] = useState("1");
   const [everyMinutes, setEveryMinutes] = useState("60");
+
+  const openCreatePage = () => {
+    setEditingJob(null);
+    setName("");
+    setPrompt("");
+    setEnabledDraft(true);
+    setBotId(NONE_VALUE);
+    setRepoPath(NONE_VALUE);
+    setKindMode("daily");
+    setHour("9");
+    setMinute("0");
+    setWeekday("1");
+    setEveryMinutes("60");
+    setViewMode("create");
+  };
+
+  const openEditPage = (job: ScheduledJob) => {
+    setEditingJob(job);
+    setName(job.name);
+    setPrompt(job.prompt);
+    setEnabledDraft(job.enabled);
+    setBotId(job.bot_id ?? NONE_VALUE);
+    setRepoPath(job.repo_path ?? NONE_VALUE);
+    setKindMode(job.schedule_kind.kind);
+    if (job.schedule_kind.kind === "daily") {
+      setHour(String(job.schedule_kind.hour));
+      setMinute(String(job.schedule_kind.minute));
+    } else if (job.schedule_kind.kind === "weekly") {
+      setWeekday(String(job.schedule_kind.weekday));
+      setHour(String(job.schedule_kind.hour));
+      setMinute(String(job.schedule_kind.minute));
+    } else {
+      setEveryMinutes(String(job.schedule_kind.every_minutes));
+    }
+    setViewMode("edit");
+  };
 
   const weekdayLabel = (day: number) => {
     const map = [
@@ -167,6 +219,32 @@ export function ScheduleView({
       return t("schedule.weeklyAt", { day: weekdayLabel(kind.weekday), time });
     }
     return t("schedule.dailyAt", { time });
+  };
+
+  const buildScheduleKind = (): ScheduleKind => {
+    const parsedHour = Math.max(0, Math.min(23, Number.parseInt(hour, 10) || 0));
+    const parsedMinute = Math.max(
+      0,
+      Math.min(59, Number.parseInt(minute, 10) || 0),
+    );
+    const parsedWeekday = Math.max(
+      0,
+      Math.min(6, Number.parseInt(weekday, 10) || 0),
+    );
+    const parsedInterval = Math.max(
+      1,
+      Math.min(10080, Number.parseInt(everyMinutes, 10) || 60),
+    );
+    return kindMode === "weekly"
+      ? {
+          kind: "weekly",
+          weekday: parsedWeekday,
+          hour: parsedHour,
+          minute: parsedMinute,
+        }
+      : kindMode === "interval_minutes"
+        ? { kind: "interval_minutes", every_minutes: parsedInterval }
+        : { kind: "daily", hour: parsedHour, minute: parsedMinute };
   };
 
   const handleToggle = async (job: ScheduledJob, enabled: boolean) => {
@@ -224,6 +302,10 @@ export function ScheduleView({
       await deleteSchedule(token, job.id);
       setJobs((prev) => prev.filter((j) => j.id !== job.id));
       toast.success(t("schedule.deleted"), { description: job.name });
+      if (editingJob?.id === job.id) {
+        setEditingJob(null);
+        setViewMode("list");
+      }
     } catch (err) {
       toast.error(t("schedule.loadFailed"), {
         description: err instanceof Error ? err.message : String(err),
@@ -233,61 +315,380 @@ export function ScheduleView({
     }
   };
 
-  const handleCreate = async () => {
+  const handleSave = async () => {
     const trimmedName = name.trim();
     const trimmedPrompt = prompt.trim();
-    if (!hasToken || !trimmedName || !trimmedPrompt || creating) return;
+    if (!hasToken || !trimmedName || !trimmedPrompt || saving) return;
 
-    const parsedHour = Math.max(0, Math.min(23, Number.parseInt(hour, 10) || 0));
-    const parsedMinute = Math.max(
-      0,
-      Math.min(59, Number.parseInt(minute, 10) || 0),
-    );
-    const parsedWeekday = Math.max(
-      0,
-      Math.min(6, Number.parseInt(weekday, 10) || 0),
-    );
-    const parsedInterval = Math.max(
-      1,
-      Number.parseInt(everyMinutes, 10) || 60,
-    );
-
-    const schedule_kind: ScheduleKind =
-      kindMode === "weekly"
-        ? {
-            kind: "weekly",
-            weekday: parsedWeekday,
-            hour: parsedHour,
-            minute: parsedMinute,
-          }
-        : kindMode === "interval_minutes"
-          ? { kind: "interval_minutes", every_minutes: parsedInterval }
-          : { kind: "daily", hour: parsedHour, minute: parsedMinute };
-
-    setCreating(true);
+    const schedule_kind = buildScheduleKind();
+    setSaving(true);
     try {
-      const res = await createSchedule(token, {
-        name: trimmedName,
-        prompt: trimmedPrompt,
-        bot_id: botId === NONE_VALUE ? null : botId,
-        repo_path: repoPath === NONE_VALUE ? null : repoPath,
-        enabled: true,
-        schedule_kind,
-      });
-      setJobs((prev) => [res.job, ...prev]);
-      setName("");
-      setPrompt("");
-      setBotId(NONE_VALUE);
-      setRepoPath(NONE_VALUE);
-      setFormOpen(false);
+      if (viewMode === "edit" && editingJob) {
+        const res = await updateSchedule(token, editingJob.id, {
+          name: trimmedName,
+          prompt: trimmedPrompt,
+          bot_id: botId === NONE_VALUE ? null : botId,
+          repo_path: repoPath === NONE_VALUE ? null : repoPath,
+          enabled: enabledDraft,
+          schedule_kind,
+        });
+        setJobs((prev) =>
+          prev.map((j) => (j.id === editingJob.id ? res.job : j)),
+        );
+        toast.success(t("schedule.saved"));
+      } else {
+        const res = await createSchedule(token, {
+          name: trimmedName,
+          prompt: trimmedPrompt,
+          bot_id: botId === NONE_VALUE ? null : botId,
+          repo_path: repoPath === NONE_VALUE ? null : repoPath,
+          enabled: enabledDraft,
+          schedule_kind,
+        });
+        setJobs((prev) => [res.job, ...prev]);
+        toast.success(t("schedule.created"));
+      }
+      setEditingJob(null);
+      setViewMode("list");
     } catch (err) {
       toast.error(t("schedule.loadFailed"), {
         description: err instanceof Error ? err.message : String(err),
       });
     } finally {
-      setCreating(false);
+      setSaving(false);
     }
   };
+
+  // Dedicated configuration page (ChatGPT Tasks / Workbuddy style)
+  if (viewMode === "create" || viewMode === "edit") {
+    const liveSummary = formatKind(buildScheduleKind());
+    const minuteOptions = MINUTES.includes(Number.parseInt(minute, 10))
+      ? MINUTES
+      : [...MINUTES, Number.parseInt(minute, 10) || 0].sort((a, b) => a - b);
+
+    return (
+      <div
+        data-testid="schedule-config-page"
+        className="mx-auto w-full max-w-2xl overflow-y-auto p-5 sm:p-8"
+      >
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="gap-1.5 rounded-full px-2.5"
+              onClick={() => {
+                setEditingJob(null);
+                setViewMode("list");
+              }}
+            >
+              <ArrowLeft size={14} />
+              {t("schedule.backToList")}
+            </Button>
+            <Separator orientation="vertical" className="h-4" />
+            <h1 className="text-base font-semibold">
+              {viewMode === "edit" ? t("schedule.editTitle") : t("schedule.new")}
+            </h1>
+          </div>
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <span className="text-xs text-fg-muted">
+                {t("schedule.enabledLabel")}
+              </span>
+              <Switch
+                checked={enabledDraft}
+                disabled={!hasToken || saving}
+                onCheckedChange={setEnabledDraft}
+                aria-label={t("schedule.enabledLabel")}
+              />
+            </div>
+            {viewMode === "edit" && editingJob && (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={!hasToken || busyId === editingJob.id || saving}
+                aria-label={t("common.delete")}
+                onClick={() => void handleDelete(editingJob)}
+              >
+                <Trash size={14} className="text-status-danger" />
+              </Button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-4">
+          {/* Section 1: Task Definition */}
+          <Card className="flex flex-col gap-4 rounded-2xl p-5">
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-fg">
+                {t("schedule.name")}
+              </label>
+              <Input
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder={t("schedule.namePlaceholder")}
+                disabled={!hasToken || saving}
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-fg">
+                {t("schedule.prompt")}
+              </label>
+              <Textarea
+                rows={4}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                placeholder={t("schedule.promptPlaceholder")}
+                disabled={!hasToken || saving}
+                className="leading-relaxed"
+              />
+            </div>
+          </Card>
+
+          {/* Section 2: Frequency & Timing */}
+          <Card className="flex flex-col gap-4 rounded-2xl p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-fg">
+                {t("schedule.kind")}
+              </span>
+              <Badge variant="info" className="rounded-full px-2.5 py-0.5">
+                {liveSummary}
+              </Badge>
+            </div>
+
+            <ToggleGroup
+              type="single"
+              value={kindMode}
+              onValueChange={(v) => {
+                if (v === "daily" || v === "weekly" || v === "interval_minutes") {
+                  setKindMode(v);
+                }
+              }}
+              className="w-full justify-start"
+            >
+              <ToggleGroupItem value="daily" className="flex-1 text-xs">
+                {t("schedule.kindDaily")}
+              </ToggleGroupItem>
+              <ToggleGroupItem value="weekly" className="flex-1 text-xs">
+                {t("schedule.kindWeekly")}
+              </ToggleGroupItem>
+              <ToggleGroupItem
+                value="interval_minutes"
+                className="flex-1 text-xs"
+              >
+                {t("schedule.kindInterval")}
+              </ToggleGroupItem>
+            </ToggleGroup>
+
+            {kindMode === "weekly" && (
+              <div className="flex flex-col gap-2">
+                <span className="text-[11px] font-medium text-fg-muted">
+                  {t("schedule.weekday")}
+                </span>
+                <ToggleGroup
+                  type="single"
+                  value={weekday}
+                  onValueChange={(v) => {
+                    if (v) setWeekday(v);
+                  }}
+                  className="grid w-full grid-cols-7 gap-1"
+                >
+                  {[0, 1, 2, 3, 4, 5, 6].map((d) => (
+                    <ToggleGroupItem
+                      key={d}
+                      value={String(d)}
+                      className="text-[11px]"
+                    >
+                      {weekdayLabel(d)}
+                    </ToggleGroupItem>
+                  ))}
+                </ToggleGroup>
+              </div>
+            )}
+
+            {kindMode === "interval_minutes" ? (
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-wrap gap-1.5">
+                  {QUICK_INTERVALS.map((preset) => {
+                    const active = Number.parseInt(everyMinutes, 10) === preset.value;
+                    return (
+                      <Button
+                        key={preset.value}
+                        type="button"
+                        variant={active ? "default" : "outline"}
+                        size="sm"
+                        className="rounded-full"
+                        onClick={() => setEveryMinutes(String(preset.value))}
+                      >
+                        {preset.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+                <div className="flex max-w-[180px] flex-col gap-1.5">
+                  <label className="text-[11px] font-medium text-fg-muted">
+                    {t("schedule.everyMinutes")}
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={10080}
+                    value={everyMinutes}
+                    onChange={(e) => setEveryMinutes(e.target.value)}
+                    disabled={!hasToken || saving}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[11px] font-medium text-fg-muted">
+                      {t("schedule.hour")}
+                    </label>
+                    <Select
+                      value={String(Number.parseInt(hour, 10) || 0)}
+                      onValueChange={setHour}
+                      disabled={!hasToken || saving}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {HOURS.map((h) => (
+                          <SelectItem key={h} value={String(h)}>
+                            {pad2(h)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[11px] font-medium text-fg-muted">
+                      {t("schedule.minute")}
+                    </label>
+                    <Select
+                      value={String(Number.parseInt(minute, 10) || 0)}
+                      onValueChange={setMinute}
+                      disabled={!hasToken || saving}
+                    >
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {minuteOptions.map((m) => (
+                          <SelectItem key={m} value={String(m)}>
+                            {pad2(m)}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {QUICK_TIMES.map((preset) => {
+                    const active =
+                      Number.parseInt(hour, 10) === preset.h &&
+                      Number.parseInt(minute, 10) === preset.m;
+                    return (
+                      <Button
+                        key={preset.label}
+                        type="button"
+                        variant={active ? "default" : "outline"}
+                        size="sm"
+                        className="rounded-full font-mono"
+                        onClick={() => {
+                          setHour(String(preset.h));
+                          setMinute(String(preset.m));
+                        }}
+                      >
+                        {preset.label}
+                      </Button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </Card>
+
+          {/* Section 3: Execution Target */}
+          <Card className="grid grid-cols-1 gap-4 rounded-2xl p-5 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-fg">
+                {t("schedule.bot")}
+              </label>
+              <Select
+                value={botId}
+                onValueChange={setBotId}
+                disabled={!hasToken || saving}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE_VALUE}>
+                    {t("schedule.botDefault")}
+                  </SelectItem>
+                  {bots.map((b) => (
+                    <SelectItem key={b.id} value={b.id}>
+                      {b.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <label className="text-xs font-medium text-fg">
+                {t("schedule.repo")}
+              </label>
+              <Select
+                value={repoPath}
+                onValueChange={setRepoPath}
+                disabled={!hasToken || saving}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NONE_VALUE}>
+                    {t("schedule.repoDefault")}
+                  </SelectItem>
+                  {projects.map((p) => (
+                    <SelectItem key={p.repo_path} value={p.repo_path}>
+                      {p.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </Card>
+
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <Button
+              variant="ghost"
+              disabled={saving}
+              onClick={() => {
+                setEditingJob(null);
+                setViewMode("list");
+              }}
+            >
+              {t("common.cancel")}
+            </Button>
+            <Button
+              variant="default"
+              disabled={!hasToken || !name.trim() || !prompt.trim() || saving}
+              onClick={() => void handleSave()}
+            >
+              {saving && <SpinnerGap size={14} className="animate-spin" />}
+              {viewMode === "edit"
+                ? t("schedule.saveChanges")
+                : t("schedule.create")}
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto w-full max-w-3xl overflow-y-auto p-5 sm:p-8">
@@ -300,225 +701,17 @@ export function ScheduleView({
           variant="outline"
           size="sm"
           className="rounded-full"
+          data-testid="schedule-new-btn"
           disabled={!hasToken}
-          onClick={() => setFormOpen((o) => !o)}
+          onClick={openCreatePage}
         >
           <Plus size={14} />
           {t("schedule.new")}
         </Button>
       </div>
-      <p className="mb-5 mt-2 text-sm leading-relaxed text-muted-foreground">
+      <p className="mb-6 mt-2 text-sm leading-relaxed text-muted-foreground">
         {t("schedule.note")}
       </p>
-
-      <Collapsible open={formOpen} onOpenChange={setFormOpen} className="mb-5">
-        <Card className="rounded-2xl p-4">
-          <CollapsibleTrigger asChild>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="group w-full justify-between px-1 text-xs font-semibold"
-            >
-              <span className="flex items-center gap-1.5">
-                <Plus size={14} />
-                {t("schedule.new")}
-              </span>
-              <CaretDown
-                size={14}
-                className="transition-transform group-data-[state=open]:rotate-180"
-              />
-            </Button>
-          </CollapsibleTrigger>
-          <CollapsibleContent className="flex flex-col gap-3 pt-3 data-[state=closed]:hidden">
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="flex flex-col gap-1">
-                <label className="text-[11px] font-medium text-fg-muted">
-                  {t("schedule.name")}
-                </label>
-                <Input
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={t("schedule.namePlaceholder")}
-                  disabled={!hasToken || creating}
-                />
-              </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-[11px] font-medium text-fg-muted">
-                  {t("schedule.kind")}
-                </label>
-                <Select
-                  value={kindMode}
-                  onValueChange={(v) => setKindMode(v as ScheduleKind["kind"])}
-                  disabled={!hasToken || creating}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="daily">
-                      {t("schedule.kindDaily")}
-                    </SelectItem>
-                    <SelectItem value="weekly">
-                      {t("schedule.kindWeekly")}
-                    </SelectItem>
-                    <SelectItem value="interval_minutes">
-                      {t("schedule.kindInterval")}
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label className="text-[11px] font-medium text-fg-muted">
-                {t("schedule.prompt")}
-              </label>
-              <Textarea
-                rows={2}
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder={t("schedule.promptPlaceholder")}
-                disabled={!hasToken || creating}
-              />
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              {kindMode === "interval_minutes" ? (
-                <div className="flex flex-col gap-1">
-                  <label className="text-[11px] font-medium text-fg-muted">
-                    {t("schedule.everyMinutes")}
-                  </label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={10080}
-                    value={everyMinutes}
-                    onChange={(e) => setEveryMinutes(e.target.value)}
-                    disabled={!hasToken || creating}
-                  />
-                </div>
-              ) : (
-                <>
-                  {kindMode === "weekly" && (
-                    <div className="flex flex-col gap-1">
-                      <label className="text-[11px] font-medium text-fg-muted">
-                        {t("schedule.weekday")}
-                      </label>
-                      <Select
-                        value={weekday}
-                        onValueChange={setWeekday}
-                        disabled={!hasToken || creating}
-                      >
-                        <SelectTrigger>
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {[0, 1, 2, 3, 4, 5, 6].map((d) => (
-                            <SelectItem key={d} value={String(d)}>
-                              {weekdayLabel(d)}
-                            </SelectItem>
-                          ))}
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  )}
-                  <div className="flex flex-col gap-1">
-                    <label className="text-[11px] font-medium text-fg-muted">
-                      {t("schedule.hour")}
-                    </label>
-                    <Input
-                      type="number"
-                      min={0}
-                      max={23}
-                      value={hour}
-                      onChange={(e) => setHour(e.target.value)}
-                      disabled={!hasToken || creating}
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1">
-                    <label className="text-[11px] font-medium text-fg-muted">
-                      {t("schedule.minute")}
-                    </label>
-                    <Input
-                      type="number"
-                      min={0}
-                      max={59}
-                      value={minute}
-                      onChange={(e) => setMinute(e.target.value)}
-                      disabled={!hasToken || creating}
-                    />
-                  </div>
-                </>
-              )}
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="flex flex-col gap-1">
-                <label className="text-[11px] font-medium text-fg-muted">
-                  {t("schedule.bot")}
-                </label>
-                <Select
-                  value={botId}
-                  onValueChange={setBotId}
-                  disabled={!hasToken || creating}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={NONE_VALUE}>
-                      {t("schedule.botDefault")}
-                    </SelectItem>
-                    {bots.map((b) => (
-                      <SelectItem key={b.id} value={b.id}>
-                        {b.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="flex flex-col gap-1">
-                <label className="text-[11px] font-medium text-fg-muted">
-                  {t("schedule.repo")}
-                </label>
-                <Select
-                  value={repoPath}
-                  onValueChange={setRepoPath}
-                  disabled={!hasToken || creating}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value={NONE_VALUE}>
-                      {t("schedule.repoDefault")}
-                    </SelectItem>
-                    {projects.map((p) => (
-                      <SelectItem key={p.repo_path} value={p.repo_path}>
-                        {p.name}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-            </div>
-
-            <div className="flex justify-end">
-              <Button
-                variant="default"
-                size="sm"
-                disabled={
-                  !hasToken || !name.trim() || !prompt.trim() || creating
-                }
-                onClick={() => void handleCreate()}
-              >
-                {creating && <SpinnerGap size={13} className="animate-spin" />}
-                {t("schedule.create")}
-              </Button>
-            </div>
-          </CollapsibleContent>
-        </Card>
-      </Collapsible>
 
       {loading && jobs.length === 0 ? (
         <div className="flex flex-col gap-3" data-testid="schedule-loading">
@@ -571,11 +764,9 @@ export function ScheduleView({
                 data-testid={`schedule-job-${job.id}`}
               >
                 <div className="flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <h2 className="truncate text-sm font-semibold">
-                      {job.name}
-                    </h2>
-                  </div>
+                  <h2 className="min-w-0 truncate text-sm font-semibold">
+                    {job.name}
+                  </h2>
                   <Switch
                     aria-label={job.name}
                     checked={job.enabled}
@@ -635,6 +826,16 @@ export function ScheduleView({
                         <Play size={13} />
                       )}
                       {isBusy ? t("schedule.running") : t("schedule.runNow")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="rounded-full"
+                      disabled={!hasToken || isBusy}
+                      onClick={() => openEditPage(job)}
+                    >
+                      <PencilSimple size={13} />
+                      {t("schedule.edit")}
                     </Button>
                     {job.last_work_item_id !== null && onOpenWorkItem && (
                       <Button

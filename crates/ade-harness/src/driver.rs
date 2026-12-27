@@ -47,6 +47,8 @@ pub struct TurnStartSpec {
     pub keep_user_mcp: Option<bool>,
     pub auto_system_proxy: Option<bool>,
     pub proxy_env_overrides: BTreeMap<String, String>,
+    /// Extra non-secret allowlisted environment variables (e.g. `TOMO_BOT_HOME`).
+    pub extra_env: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1169,7 +1171,7 @@ fn build_turn_command_spec(
         program,
         args,
         cwd: spec.work_dir.clone(),
-        env_allowlist: BTreeMap::new(),
+        env_allowlist: spec.extra_env.clone(),
         network_allowed: true,
         writable_paths,
         denied_read_paths: spec.denied_read_paths.clone(),
@@ -1571,6 +1573,7 @@ impl HarnessDriver for ClaudeCodeDriver {
             keep_user_mcp: None,
             auto_system_proxy: None,
             proxy_env_overrides: BTreeMap::new(),
+            extra_env: BTreeMap::new(),
         };
         self.start_live_turn(&spec)
     }
@@ -1658,6 +1661,7 @@ impl HarnessDriver for CodexDriver {
             keep_user_mcp: None,
             auto_system_proxy: None,
             proxy_env_overrides: BTreeMap::new(),
+            extra_env: BTreeMap::new(),
         };
         self.start_live_turn(&spec)
     }
@@ -1935,6 +1939,7 @@ macro_rules! define_generic_cli_driver {
                     keep_user_mcp: None,
                     auto_system_proxy: None,
                     proxy_env_overrides: BTreeMap::new(),
+            extra_env: BTreeMap::new(),
                 };
                 self.start_live_turn(&spec)
             }
@@ -2103,6 +2108,7 @@ mod tests {
             keep_user_mcp: None,
             auto_system_proxy: None,
             proxy_env_overrides: BTreeMap::new(),
+            extra_env: BTreeMap::new(),
         }
     }
 
@@ -2406,6 +2412,7 @@ mod tests {
             keep_user_mcp: None,
             auto_system_proxy: None,
             proxy_env_overrides: BTreeMap::new(),
+            extra_env: BTreeMap::new(),
         };
 
         let g_args = build_gemini_args(&mk_spec(DriverRole::Coder, "gemini", "g-123"));

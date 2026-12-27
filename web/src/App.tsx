@@ -1217,10 +1217,14 @@ export function App() {
   );
 
   const handleAbort = useCallback(
-    async (attemptId: number) => {
+    async (attemptId: number, reason?: string) => {
       setBusyAction(`abort-${attemptId}`);
       try {
-        await sendCommand(token, { kind: "Abort", attempt_id: attemptId });
+        await sendCommand(token, {
+          kind: "Abort",
+          attempt_id: attemptId,
+          reason: reason?.trim() || "Aborted by user",
+        });
         toast.info(t("toast.abortSent", { id: attemptId }));
         await refreshViews();
       } catch (err) {
@@ -1237,14 +1241,18 @@ export function App() {
   const handleApprove = useCallback(
     async (item: InboxItem) => {
       const att = item.attention;
+      if (
+        typeof att.attempt_id !== "number" ||
+        typeof att.request_id !== "number"
+      )
+        return;
       setBusyAction(`approve-${att.dedupe_key}`);
       try {
         await sendCommand(token, {
           kind: "ApproveOneShot",
           attempt_id: att.attempt_id,
           request_id: att.request_id,
-          manifest_digest_hex: att.manifest_digest_hex,
-          dedupe_key: att.dedupe_key,
+          expires_at_ms: Date.now() + 15 * 60 * 1000,
         });
         toast.success(t("toast.approved"));
         await refreshViews();
@@ -1263,14 +1271,26 @@ export function App() {
     async (target: RejectTarget, comment: string) => {
       setBusyAction("reject");
       try {
-        await sendCommand(token, {
-          kind: "CommentAndReject",
-          attempt_id: target.attemptId,
-          request_id: target.requestId,
-          comment,
-          dedupe_key: target.dedupeKey,
-        });
-        toast.info(t("toast.rejected"));
+        if (
+          typeof target.attemptId === "number" &&
+          typeof target.requestId === "number"
+        ) {
+          await sendCommand(token, {
+            kind: "CommentAndReject",
+            attempt_id: target.attemptId,
+            request_id: target.requestId,
+            comment,
+            fail_attempt: false,
+          });
+          toast.info(t("toast.rejected"));
+        } else if (typeof target.attemptId === "number") {
+          await sendCommand(token, {
+            kind: "Abort",
+            attempt_id: target.attemptId,
+            reason: comment.trim() || "Dismissed from Inbox",
+          });
+          toast.info(t("toast.abortSent", { id: target.attemptId }));
+        }
         setRejectTarget(null);
         await refreshViews();
       } catch (err) {
