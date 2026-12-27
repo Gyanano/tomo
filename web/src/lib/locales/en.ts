@@ -597,6 +597,7 @@ export const en = {
   "chat.deleteGroup": "Delete group",
   "chat.pinChannel": "Pin",
   "chat.unpinChannel": "Unpin",
+  "chat.openBotWorkspace": "Open workspace",
   "chat.moveToCategory": "Move to category",
   "chat.noCategory": "None",
   "chat.autoDispatch": "Auto-dispatch",

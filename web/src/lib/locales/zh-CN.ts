@@ -573,6 +573,7 @@ export const zhCN: Messages = {
   "chat.deleteGroup": "删除群聊",
   "chat.pinChannel": "置顶",
   "chat.unpinChannel": "取消置顶",
+  "chat.openBotWorkspace": "查看工位",
   "chat.moveToCategory": "移动到分组",
   "chat.noCategory": "无分组",
   "chat.autoDispatch": "自动分发",

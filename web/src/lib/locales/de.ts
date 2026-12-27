@@ -600,6 +600,7 @@ export const de: Messages = {
   "chat.deleteGroup": "Gruppe loeschen",
   "chat.pinChannel": "Anpinnen",
   "chat.unpinChannel": "Loesen",
+  "chat.openBotWorkspace": "Arbeitsbereich öffnen",
   "chat.moveToCategory": "In Kategorie",
   "chat.noCategory": "Keine",
   "chat.autoDispatch": "Auto-Dispatch",

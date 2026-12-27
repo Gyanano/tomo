@@ -574,6 +574,7 @@ export const ko: Messages = {
   "chat.deleteGroup": "그룹 삭제",
   "chat.pinChannel": "고정",
   "chat.unpinChannel": "고정 해제",
+  "chat.openBotWorkspace": "워크스페이스 열기",
   "chat.moveToCategory": "카테고리 이동",
   "chat.noCategory": "없음",
   "chat.autoDispatch": "자동 분배",

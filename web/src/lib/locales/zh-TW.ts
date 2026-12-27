@@ -573,6 +573,7 @@ export const zhTW: Messages = {
   "chat.deleteGroup": "刪除群聊",
   "chat.pinChannel": "置頂",
   "chat.unpinChannel": "取消置頂",
+  "chat.openBotWorkspace": "查看工位",
   "chat.moveToCategory": "移動到分組",
   "chat.noCategory": "無分組",
   "chat.autoDispatch": "自動分發",

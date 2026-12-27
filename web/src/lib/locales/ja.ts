@@ -574,6 +574,7 @@ export const ja: Messages = {
   "chat.deleteGroup": "グループ削除",
   "chat.pinChannel": "ピン留め",
   "chat.unpinChannel": "ピン解除",
+  "chat.openBotWorkspace": "ワークスペースを開く",
   "chat.moveToCategory": "カテゴリ移動",
   "chat.noCategory": "なし",
   "chat.autoDispatch": "自動振り分け",

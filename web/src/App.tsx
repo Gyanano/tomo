@@ -1804,6 +1804,12 @@ export function App() {
       onOpenRepoPicker={() => void handlePickRepositoryFolder()}
       onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
       onCreateBot={() => openSettings("team")}
+      onEditBot={() => openSettings("team")}
+      onOpenBotWorkspace={(botId) => {
+        handleSelectChannel(`bot:${botId}`);
+        setRightSidebarTab("workspace");
+        setInspectorOpen(true);
+      }}
       onSelectChannel={handleSelectChannel}
       activeSessionWorkItemId={activeBotSessionId}
       onSelectChannelSession={handleSelectChannelSession}

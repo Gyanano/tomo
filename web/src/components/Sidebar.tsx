@@ -5,15 +5,16 @@ import {
   ArrowUp,
   CaretDown,
   Check,
-  DotsThree,
   FolderOpen,
   FolderPlus,
   GitBranch,
   Lock,
   MagnifyingGlass,
+  PencilSimple,
   Plus,
   PushPin,
   SidebarSimple,
+  SlidersHorizontal,
   SpinnerGap,
   Trash,
   UserPlus,
@@ -41,11 +42,19 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
-  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -103,6 +112,8 @@ interface SidebarProps {
   onOpenRepoPicker?: () => void;
   onRemoveRecentRepo?: (path: string) => void;
   onCreateBot?: () => void;
+  onEditBot?: (bot: BotProfile) => void;
+  onOpenBotWorkspace?: (botId: string) => void;
   onSelectChannel?: (channelId: string) => void;
   activeSessionWorkItemId?: number | null;
   onSelectChannelSession?: (channelId: string, workItemId: number | null) => void;
@@ -151,6 +162,8 @@ export function Sidebar({
   onOpenRepoPicker,
   onRemoveRecentRepo,
   onCreateBot,
+  onEditBot,
+  onOpenBotWorkspace,
   onSelectChannel,
   activeSessionWorkItemId = null,
   onSelectChannelSession,
@@ -609,133 +622,168 @@ export function Sidebar({
     return (
       <div key={group.id} className="flex flex-col gap-0.5">
         {lineBefore && renderDropLine()}
-        <div
-          data-testid={
-            pinnedCard ? `pinned-group-${group.id}` : `group-${group.id}`
-          }
-          data-dnd-item={pinnedCard ? undefined : cid}
-          data-dnd-item-cat={
-            pinnedCard ? undefined : (categoryId ?? "__uncat__")
-          }
-          onPointerDown={(e) =>
-            startPointerDrag(e, {
-              kind: "channel",
-              id: cid,
-              label: group.name,
-              pinned: isPinned,
-            })
-          }
-          className={cn(
-            "group/ch relative flex select-none items-center gap-2 border transition-colors",
-            pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
-            isDragging && "opacity-45",
-            selected
-              ? "border-transparent bg-sidebar-accent text-fg"
-              : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
-          )}
-        >
-          <Button
-            variant="ghost"
-            type="button"
-            onClick={() => {
-              if (suppressClickRef.current) return;
-              onSelectChannel?.(cid);
-            }}
-            className={cn(
-              "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-5",
-              pinnedCard ? "gap-2.5" : "gap-2",
-            )}
-          >
-            <GroupAvatarMosaic bots={members} size={pinnedCard ? 26 : 24} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-1.5">
-                <span
-                  className={cn(
-                    "truncate text-xs text-fg",
-                    pinnedCard ? "font-semibold" : "font-medium",
-                  )}
-                >
-                  {group.name}
-                </span>
-                {pinnedCard ? (
-                  <PushPin
-                    weight="fill"
-                    className="h-3 w-3 shrink-0 text-fg-subtle/70"
-                  />
-                ) : last ? (
-                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle">
-                    {formatRelativeTime(last.created_at_ms, t)}
-                  </span>
-                ) : null}
-              </div>
-              <div className="flex items-center gap-1.5 text-[10px] text-fg-subtle">
-                <span className="truncate">
-                  {last
-                    ? last.content
-                    : `${members.length} ${t("chat.groupsSection")}`}
-                </span>
-              </div>
-            </div>
-          </Button>
-
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
+        <ContextMenu>
+          <ContextMenuTrigger asChild>
+            <div
+              data-testid={
+                pinnedCard ? `pinned-group-${group.id}` : `group-${group.id}`
+              }
+              data-dnd-item={pinnedCard ? undefined : cid}
+              data-dnd-item-cat={
+                pinnedCard ? undefined : (categoryId ?? "__uncat__")
+              }
+              onPointerDown={(e) =>
+                startPointerDrag(e, {
+                  kind: "channel",
+                  id: cid,
+                  label: group.name,
+                  pinned: isPinned,
+                })
+              }
+              className={cn(
+                "group/ch relative flex select-none items-center gap-2 border transition-colors",
+                pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
+                isDragging && "opacity-45",
+                selected
+                  ? "border-transparent bg-sidebar-accent text-fg"
+                  : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
+              )}
+            >
               <Button
-                data-no-dnd
                 variant="ghost"
-                size="icon-sm"
-                disabled={chatOrgBusy}
-                className="absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2 opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100"
-                aria-label={group.name}
+                type="button"
+                onClick={() => {
+                  if (suppressClickRef.current) return;
+                  onSelectChannel?.(cid);
+                }}
+                className={cn(
+                  "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-7",
+                  pinnedCard ? "gap-2.5" : "gap-2",
+                )}
               >
-                <DotsThree className="h-4 w-4" weight="bold" />
+                <GroupAvatarMosaic bots={members} size={pinnedCard ? 26 : 24} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span
+                      className={cn(
+                        "truncate text-xs text-fg",
+                        pinnedCard ? "font-semibold" : "font-medium",
+                      )}
+                    >
+                      {group.name}
+                    </span>
+                    {!pinnedCard && last ? (
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle transition-opacity group-hover/ch:opacity-0">
+                        {formatRelativeTime(last.created_at_ms, t)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10px] text-fg-subtle">
+                    <span className="truncate">
+                      {last
+                        ? last.content
+                        : `${members.length} ${t("chat.groupsSection")}`}
+                    </span>
+                  </div>
+                </div>
               </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuItem onSelect={() => onTogglePinChannel?.(cid)}>
-                <PushPin className="h-3.5 w-3.5" />
-                {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={() => onEditGroup?.(group)}>
-                <UsersThree className="h-3.5 w-3.5" />
-                {t("chat.editGroup")}
-              </DropdownMenuItem>
-              {sortedCategories.length > 0 && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuLabel>
-                    {t("chat.moveToCategory")}
-                  </DropdownMenuLabel>
-                  <DropdownMenuItem
+
+              <Tip
+                label={isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+                side="right"
+              >
+                <Button
+                  data-no-dnd
+                  data-testid={`quick-pin-group-${group.id}`}
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={!canOrganize}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTogglePinChannel?.(cid);
+                  }}
+                  className={cn(
+                    "absolute right-1.5 top-1/2 h-6 w-6 -translate-y-1/2 text-fg-subtle transition-opacity hover:text-fg",
+                    isPinned
+                      ? "opacity-80 group-hover/ch:opacity-100"
+                      : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
+                  )}
+                  aria-label={
+                    isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")
+                  }
+                >
+                  <PushPin
+                    weight={isPinned ? "fill" : "regular"}
+                    className="h-3.5 w-3.5"
+                  />
+                </Button>
+              </Tip>
+            </div>
+          </ContextMenuTrigger>
+          <ContextMenuContent className="w-44">
+            <ContextMenuItem
+              disabled={!canOrganize}
+              onSelect={() => onTogglePinChannel?.(cid)}
+            >
+              <PushPin
+                weight={isPinned ? "fill" : "regular"}
+                className="h-3.5 w-3.5"
+              />
+              {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+            </ContextMenuItem>
+            <ContextMenuItem
+              disabled={!canOrganize}
+              onSelect={() => onEditGroup?.(group)}
+            >
+              <UsersThree className="h-3.5 w-3.5" />
+              {t("chat.editGroup")}
+            </ContextMenuItem>
+            {sortedCategories.length > 0 && (
+              <ContextMenuSub>
+                <ContextMenuSubTrigger disabled={!canOrganize}>
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  {t("chat.moveToCategory")}
+                </ContextMenuSubTrigger>
+                <ContextMenuSubContent>
+                  <ContextMenuItem
+                    disabled={!canOrganize}
                     onSelect={() =>
                       onMoveChannelToCategory?.(cid, null, isPinned)
                     }
                   >
                     {t("chat.noCategory")}
-                  </DropdownMenuItem>
+                    {!group.category_id && (
+                      <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
+                    )}
+                  </ContextMenuItem>
                   {sortedCategories.map((cat) => (
-                    <DropdownMenuItem
+                    <ContextMenuItem
                       key={cat.id}
+                      disabled={!canOrganize}
                       onSelect={() =>
                         onMoveChannelToCategory?.(cid, cat.id, isPinned)
                       }
                     >
-                      {cat.name}
-                    </DropdownMenuItem>
+                      <span className="truncate">{cat.name}</span>
+                      {group.category_id === cat.id && (
+                        <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
+                      )}
+                    </ContextMenuItem>
                   ))}
-                </>
-              )}
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onSelect={() => onDeleteGroup?.(group.id)}
-                className="text-status-danger focus:text-status-danger"
-              >
-                <Trash className="h-3.5 w-3.5" />
-                {t("chat.deleteGroup")}
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+            )}
+            <ContextMenuSeparator />
+            <ContextMenuItem
+              disabled={!canOrganize}
+              onSelect={() => onDeleteGroup?.(group.id)}
+              className="text-status-danger data-[highlighted]:text-status-danger"
+            >
+              <Trash className="h-3.5 w-3.5" />
+              {t("chat.deleteGroup")}
+            </ContextMenuItem>
+          </ContextMenuContent>
+        </ContextMenu>
         {lineAfter && renderDropLine()}
       </div>
     );
@@ -769,130 +817,169 @@ export function Sidebar({
     return (
       <div key={bot.id} className="flex flex-col gap-0.5">
         {lineBefore && renderDropLine()}
-        <div
-          data-testid={pinnedCard ? `pinned-bot-${bot.id}` : `bot-${bot.id}`}
-          data-dnd-item={pinnedCard ? undefined : cid}
-          data-dnd-item-cat={
-            pinnedCard ? undefined : (categoryId ?? "__uncat__")
-          }
-          onPointerDown={(e) =>
-            startPointerDrag(e, {
-              kind: "channel",
-              id: cid,
-              label: bot.name,
-              pinned: isPinned,
-            })
-          }
-          className={cn(
-            "group/ch relative flex select-none items-center gap-2 border transition-colors",
-            pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
-            isDragging && "opacity-45",
-            selected
-              ? "border-transparent bg-sidebar-accent text-fg"
-              : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
-          )}
-        >
-          <Button
-            variant="ghost"
-            type="button"
-            onClick={() => {
-              if (suppressClickRef.current) return;
-              onSelectChannel?.(cid);
-            }}
-            className={cn(
-              "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-5",
-              pinnedCard ? "gap-2.5" : "gap-2",
-            )}
-          >
-            <div className="relative shrink-0">
-              <BotAvatar avatar={bot.avatar} size={pinnedCard ? 26 : 24} />
-              {badgeCount > 0 && (
-                <span
-                  data-testid={`bot-badge-${bot.id}`}
-                  className={cn(
-                    "absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[9px] font-semibold leading-none ring-2 ring-bg-surface tabular-nums",
-                    attentionCount > 0
-                      ? "bg-status-warn text-black"
-                      : "bg-muted-foreground text-background",
-                  )}
-                >
-                  {badgeCount > 99 ? "99+" : badgeCount}
-                </span>
+        <ContextMenu>
+          <ContextMenuTrigger asChild>
+            <div
+              data-testid={pinnedCard ? `pinned-bot-${bot.id}` : `bot-${bot.id}`}
+              data-dnd-item={pinnedCard ? undefined : cid}
+              data-dnd-item-cat={
+                pinnedCard ? undefined : (categoryId ?? "__uncat__")
+              }
+              onPointerDown={(e) =>
+                startPointerDrag(e, {
+                  kind: "channel",
+                  id: cid,
+                  label: bot.name,
+                  pinned: isPinned,
+                })
+              }
+              className={cn(
+                "group/ch relative flex select-none items-center gap-2 border transition-colors",
+                pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
+                isDragging && "opacity-45",
+                selected
+                  ? "border-transparent bg-sidebar-accent text-fg"
+                  : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
               )}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-1.5">
-                <span
-                  className={cn(
-                    "truncate text-xs text-fg",
-                    pinnedCard ? "font-semibold" : "font-medium",
-                  )}
-                >
-                  {bot.name}
-                </span>
-                {pinnedCard ? (
-                  <PushPin
-                    weight="fill"
-                    className="h-3 w-3 shrink-0 text-fg-subtle/70"
-                  />
-                ) : last ? (
-                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle">
-                    {formatRelativeTime(last.created_at_ms, t)}
-                  </span>
-                ) : null}
-              </div>
-              <div className="truncate text-[10px] text-fg-subtle">
-                {last ? last.content : bot.role}
-              </div>
-            </div>
-          </Button>
-
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
+            >
               <Button
-                data-no-dnd
                 variant="ghost"
-                size="icon-sm"
-                disabled={chatOrgBusy}
-                className="absolute right-1 top-1/2 h-6 w-6 -translate-y-1/2 opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100"
-                aria-label={bot.name}
+                type="button"
+                onClick={() => {
+                  if (suppressClickRef.current) return;
+                  onSelectChannel?.(cid);
+                }}
+                className={cn(
+                  "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-7",
+                  pinnedCard ? "gap-2.5" : "gap-2",
+                )}
               >
-                <DotsThree className="h-4 w-4" weight="bold" />
+                <div className="relative shrink-0">
+                  <BotAvatar avatar={bot.avatar} size={pinnedCard ? 26 : 24} />
+                  {badgeCount > 0 && (
+                    <span
+                      data-testid={`bot-badge-${bot.id}`}
+                      className={cn(
+                        "absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[9px] font-semibold leading-none ring-2 ring-bg-surface tabular-nums",
+                        attentionCount > 0
+                          ? "bg-status-warn text-black"
+                          : "bg-muted-foreground text-background",
+                      )}
+                    >
+                      {badgeCount > 99 ? "99+" : badgeCount}
+                    </span>
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span
+                      className={cn(
+                        "truncate text-xs text-fg",
+                        pinnedCard ? "font-semibold" : "font-medium",
+                      )}
+                    >
+                      {bot.name}
+                    </span>
+                    {!pinnedCard && last ? (
+                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle transition-opacity group-hover/ch:opacity-0">
+                        {formatRelativeTime(last.created_at_ms, t)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="truncate text-[10px] text-fg-subtle">
+                    {last ? last.content : bot.role}
+                  </div>
+                </div>
               </Button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="w-44">
-              <DropdownMenuItem onSelect={() => onTogglePinChannel?.(cid)}>
-                <PushPin className="h-3.5 w-3.5" />
-                {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-              </DropdownMenuItem>
-              {sortedCategories.length > 0 && (
-                <>
-                  <DropdownMenuSeparator />
-                  <DropdownMenuLabel>
-                    {t("chat.moveToCategory")}
-                  </DropdownMenuLabel>
-                  <DropdownMenuItem
+
+              <Tip
+                label={isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+                side="right"
+              >
+                <Button
+                  data-no-dnd
+                  data-testid={`quick-pin-bot-${bot.id}`}
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={!canOrganize}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onTogglePinChannel?.(cid);
+                  }}
+                  className={cn(
+                    "absolute right-1.5 top-1/2 h-6 w-6 -translate-y-1/2 text-fg-subtle transition-opacity hover:text-fg",
+                    isPinned
+                      ? "opacity-80 group-hover/ch:opacity-100"
+                      : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
+                  )}
+                  aria-label={
+                    isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")
+                  }
+                >
+                  <PushPin
+                    weight={isPinned ? "fill" : "regular"}
+                    className="h-3.5 w-3.5"
+                  />
+                </Button>
+              </Tip>
+            </div>
+          </ContextMenuTrigger>
+          <ContextMenuContent className="w-44">
+            <ContextMenuItem
+              disabled={!canOrganize}
+              onSelect={() => onTogglePinChannel?.(cid)}
+            >
+              <PushPin
+                weight={isPinned ? "fill" : "regular"}
+                className="h-3.5 w-3.5"
+              />
+              {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={() => onOpenBotWorkspace?.(bot.id)}>
+              <FolderOpen className="h-3.5 w-3.5" />
+              {t("chat.openBotWorkspace")}
+            </ContextMenuItem>
+            <ContextMenuItem onSelect={() => onEditBot?.(bot)}>
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              {t("rightSidebar.editBot")}
+            </ContextMenuItem>
+            {sortedCategories.length > 0 && (
+              <ContextMenuSub>
+                <ContextMenuSubTrigger disabled={!canOrganize}>
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  {t("chat.moveToCategory")}
+                </ContextMenuSubTrigger>
+                <ContextMenuSubContent>
+                  <ContextMenuItem
+                    disabled={!canOrganize}
                     onSelect={() =>
                       onMoveChannelToCategory?.(cid, null, isPinned)
                     }
                   >
                     {t("chat.noCategory")}
-                  </DropdownMenuItem>
+                    {!botCatMap[bot.id] && (
+                      <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
+                    )}
+                  </ContextMenuItem>
                   {sortedCategories.map((cat) => (
-                    <DropdownMenuItem
+                    <ContextMenuItem
                       key={cat.id}
+                      disabled={!canOrganize}
                       onSelect={() =>
                         onMoveChannelToCategory?.(cid, cat.id, isPinned)
                       }
                     >
-                      {cat.name}
-                    </DropdownMenuItem>
+                      <span className="truncate">{cat.name}</span>
+                      {botCatMap[bot.id] === cat.id && (
+                        <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
+                      )}
+                    </ContextMenuItem>
                   ))}
-                </>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        </div>
+                </ContextMenuSubContent>
+              </ContextMenuSub>
+            )}
+          </ContextMenuContent>
+        </ContextMenu>
         {!pinnedCard && selected && (botThreadMap.get(bot.id)?.length ?? 0) > 0 && (
           <div className="ml-6 flex flex-col gap-0.5 border-l border-border/60 pl-2 pt-0.5">
             <Button
@@ -959,78 +1046,75 @@ export function Sidebar({
     const canMoveUp = index > 0;
     const canMoveDown = index < sortedCategories.length - 1;
     return (
-      <div
-        onPointerDown={(e) =>
-          startPointerDrag(e, {
-            kind: "category",
-            id: cat.id,
-            label: cat.name,
-            pinned: false,
-          })
-        }
-        className="group/cat flex select-none items-center justify-between gap-1 px-1.5"
-      >
-        <Button
-          variant="ghost"
-          type="button"
-          aria-expanded={!collapsed}
-          onClick={() => {
-            if (suppressClickRef.current) return;
-            onToggleCategoryCollapse?.(cat.id);
-          }}
-          className="h-auto justify-start whitespace-normal p-0 flex min-w-0 flex-1 items-center gap-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:text-fg-muted"
-        >
-          <CaretDown
-            className={cn(
-              "h-3 w-3 shrink-0 transition-transform duration-150",
-              collapsed && "-rotate-90",
-            )}
-          />
-          <span className="truncate">{cat.name}</span>
-          <span className="ml-1 font-mono font-normal">
-            {catGroups.length + catBots.length}
-          </span>
-        </Button>
-        <DropdownMenu>
-          <DropdownMenuTrigger asChild>
+      <ContextMenu>
+        <ContextMenuTrigger asChild>
+          <div
+            onPointerDown={(e) =>
+              startPointerDrag(e, {
+                kind: "category",
+                id: cat.id,
+                label: cat.name,
+                pinned: false,
+              })
+            }
+            className="group/cat flex select-none items-center justify-between gap-1 rounded px-1.5 hover:bg-bg-hover/50"
+          >
             <Button
-              data-no-dnd
               variant="ghost"
-              size="icon-sm"
-              className="h-5 w-5 opacity-0 group-hover/cat:opacity-100 focus-visible:opacity-100"
-              aria-label={cat.name}
+              type="button"
+              aria-expanded={!collapsed}
+              onClick={() => {
+                if (suppressClickRef.current) return;
+                onToggleCategoryCollapse?.(cat.id);
+              }}
+              className="h-auto justify-start whitespace-normal p-0 flex min-w-0 flex-1 items-center gap-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:bg-transparent hover:text-fg-muted"
             >
-              <DotsThree className="h-3.5 w-3.5" weight="bold" />
+              <CaretDown
+                className={cn(
+                  "h-3 w-3 shrink-0 transition-transform duration-150",
+                  collapsed && "-rotate-90",
+                )}
+              />
+              <span className="truncate">{cat.name}</span>
+              <span className="ml-1 font-mono font-normal">
+                {catGroups.length + catBots.length}
+              </span>
             </Button>
-          </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-36">
-            <DropdownMenuItem
-              disabled={!canMoveUp || !canOrganize}
-              onSelect={() => moveCategoryByOffset(cat.id, -1)}
-            >
-              <ArrowUp className="h-3.5 w-3.5" />
-              {t("chat.moveCategoryUp")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              disabled={!canMoveDown || !canOrganize}
-              onSelect={() => moveCategoryByOffset(cat.id, 1)}
-            >
-              <ArrowDown className="h-3.5 w-3.5" />
-              {t("chat.moveCategoryDown")}
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={() => onRenameCategory?.(cat)}>
-              {t("chat.renameCategory")}
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              onSelect={() => onDeleteCategory?.(cat.id)}
-              className="text-status-danger focus:text-status-danger"
-            >
-              {t("chat.deleteCategory")}
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenu>
-      </div>
+          </div>
+        </ContextMenuTrigger>
+        <ContextMenuContent className="w-40">
+          <ContextMenuItem
+            disabled={!canMoveUp || !canOrganize}
+            onSelect={() => moveCategoryByOffset(cat.id, -1)}
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+            {t("chat.moveCategoryUp")}
+          </ContextMenuItem>
+          <ContextMenuItem
+            disabled={!canMoveDown || !canOrganize}
+            onSelect={() => moveCategoryByOffset(cat.id, 1)}
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+            {t("chat.moveCategoryDown")}
+          </ContextMenuItem>
+          <ContextMenuSeparator />
+          <ContextMenuItem
+            disabled={!canOrganize}
+            onSelect={() => onRenameCategory?.(cat)}
+          >
+            <PencilSimple className="h-3.5 w-3.5" />
+            {t("chat.renameCategory")}
+          </ContextMenuItem>
+          <ContextMenuItem
+            disabled={!canOrganize}
+            onSelect={() => onDeleteCategory?.(cat.id)}
+            className="text-status-danger data-[highlighted]:text-status-danger"
+          >
+            <Trash className="h-3.5 w-3.5" />
+            {t("chat.deleteCategory")}
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
     );
   };
 
@@ -1040,22 +1124,49 @@ export function Sidebar({
     collapsed: boolean,
     onToggle: () => void,
   ) => (
-    <Button
-      variant="ghost"
-      type="button"
-      aria-expanded={!collapsed}
-      onClick={onToggle}
-      className="h-auto justify-start whitespace-normal p-0 flex w-full items-center gap-1 rounded px-1.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:bg-bg-hover/60 hover:text-fg-muted"
-    >
-      <CaretDown
-        className={cn(
-          "h-3 w-3 shrink-0 transition-transform duration-150",
-          collapsed && "-rotate-90",
-        )}
-      />
-      <span className="truncate">{label}</span>
-      <span className="ml-1 font-mono font-normal">{count}</span>
-    </Button>
+    <ContextMenu>
+      <ContextMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          type="button"
+          aria-expanded={!collapsed}
+          onClick={onToggle}
+          className="h-auto justify-start whitespace-normal p-0 flex w-full items-center gap-1 rounded px-1.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle hover:bg-bg-hover/60 hover:text-fg-muted"
+        >
+          <CaretDown
+            className={cn(
+              "h-3 w-3 shrink-0 transition-transform duration-150",
+              collapsed && "-rotate-90",
+            )}
+          />
+          <span className="truncate">{label}</span>
+          <span className="ml-1 font-mono font-normal">{count}</span>
+        </Button>
+      </ContextMenuTrigger>
+      <ContextMenuContent className="w-44">
+        <ContextMenuItem
+          disabled={!hasToken}
+          onSelect={() => onCreateBot?.()}
+        >
+          <UserPlus className="h-3.5 w-3.5" />
+          {t("sidebar.newMember")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={!canOrganize}
+          onSelect={() => onCreateGroup?.()}
+        >
+          <UsersThree className="h-3.5 w-3.5" />
+          {t("chat.newGroup")}
+        </ContextMenuItem>
+        <ContextMenuItem
+          disabled={!canOrganize}
+          onSelect={() => onCreateCategory?.()}
+        >
+          <FolderPlus className="h-3.5 w-3.5" />
+          {t("chat.newCategory")}
+        </ContextMenuItem>
+      </ContextMenuContent>
+    </ContextMenu>
   );
 
   const toggleSearch = () => {
