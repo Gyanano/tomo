@@ -413,6 +413,13 @@ impl Kernel {
         Ok(kernel)
     }
 
+    /// Replaces this kernel's heavy permit ledger with a daemon-wide shared ledger so
+    /// `--max-concurrency` bounds heavy operations across all mounted repositories (F-06 / T6).
+    pub fn with_shared_permits(mut self, permits: HeavyPermitLedger) -> Self {
+        self.permits = permits;
+        self
+    }
+
     fn hydrate_from_replayed_events(&mut self, events: Vec<EventEnvelope>) {
         // Track latest replayed workspace state so non-Absent workspaces are re-registered as Quarantined (F-06).
         let mut replayed_ws: BTreeMap<WorkspaceId, (RepoId, WorkspaceState, u64, Option<String>)> =

@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ade_kernel::server::{build_router, generate_session_token, spawn_projector_pump, AppState};
+use ade_kernel::multi_repo::{build_pool_router, RepoPool};
+use ade_kernel::scheduler::spawn_scheduler_loop;
+use ade_kernel::server::generate_session_token;
 use ade_kernel::settings::{
     default_settings_path, ensure_settings_config_dir, load_settings, settings_path_overlaps_repo,
 };
-use ade_kernel::{check_git_repo_readiness, ensure_git_repo_ready, Kernel, RepoReadiness};
-use ade_proto::RepoId;
-use ade_workspace::{CloneStrategy, WorkspaceLayout};
+use ade_kernel::{check_git_repo_readiness, ensure_git_repo_ready, RepoReadiness};
+use ade_workspace::WorkspaceLayout;
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
@@ -28,32 +29,36 @@ const KERNEL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
 const TOTAL_EXIT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-struct EmbeddedServerHandle {
-    app_state: AppState,
+struct EmbeddedDaemonHandle {
+    pool: RepoPool,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: tokio::task::JoinHandle<()>,
-    pump_task: tokio::task::JoinHandle<()>,
+    scheduler_task: tokio::task::JoinHandle<()>,
     base_url: String,
     token: String,
-    repo_path: String,
 }
 
-impl EmbeddedServerHandle {
-    fn to_active_backend(&self) -> ActiveBackend {
+impl EmbeddedDaemonHandle {
+    async fn to_active_backend(&self) -> ActiveBackend {
+        let repo_path = self.pool.active_repo_path().await;
         ActiveBackend {
             base_url: self.base_url.clone(),
             token: self.token.clone(),
-            repo_path: self.repo_path.clone(),
+            repo_path,
         }
     }
 
     async fn shutdown(mut self, total_budget: Duration) {
         let deadline = Instant::now() + total_budget;
 
-        // F-01: Stop admitting new kernel ops and drain/cancel all live coder, reviewer,
-        // verification, and merge tasks before closing the HTTP server and projector pump.
+        // Stop the resident cron scheduler first so no new jobs fire during shutdown.
+        self.scheduler_task.abort();
+        let _ = self.scheduler_task.await;
+
+        // F-01: Stop admitting new kernel ops across all mounted repos and drain/cancel all
+        // live coder, reviewer, verification, and merge tasks before closing the HTTP server.
         let kernel_budget = total_budget.min(KERNEL_SHUTDOWN_TIMEOUT);
-        self.app_state.shutdown_gracefully(kernel_budget).await;
+        self.pool.shutdown_all(kernel_budget).await;
 
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -69,23 +74,23 @@ impl EmbeddedServerHandle {
             self.server_task.abort();
             let _ = self.server_task.await;
         }
-
-        self.pump_task.abort();
-        let _ = self.pump_task.await;
     }
 
     fn force_abort_nonblocking(mut self) {
-        self.app_state.shutting_down.store(true, Ordering::SeqCst);
+        self.pool.force_abort_nonblocking();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        self.scheduler_task.abort();
         self.server_task.abort();
-        self.pump_task.abort();
     }
 }
 
 struct DesktopState {
-    server: Arc<Mutex<Option<EmbeddedServerHandle>>>,
+    server: Arc<Mutex<Option<EmbeddedDaemonHandle>>>,
+    /// Serializes initial daemon boot separately from `server` so `RunEvent::ExitRequested`
+    /// can always acquire `server` immediately without blocking behind slow repo init (F-04).
+    boot_lock: Arc<Mutex<()>>,
     recent_lock: Arc<std::sync::Mutex<()>>,
     is_exiting: Arc<AtomicBool>,
 }
@@ -692,8 +697,8 @@ async fn validate_repo_for_open(repo: PathBuf, auto_init: bool) -> Result<(), St
     .map_err(|e| format!("repository validation task failed: {e}"))?
 }
 
-async fn spawn_embedded_server(repo: PathBuf) -> Result<EmbeddedServerHandle, String> {
-    let (kernel, settings, settings_path, editor_bin, canonical_repo) =
+async fn spawn_embedded_daemon(repo: PathBuf) -> Result<EmbeddedDaemonHandle, String> {
+    let (settings, settings_path, editor_bin, canonical_repo) =
         tokio::task::spawn_blocking(move || {
             let layout = WorkspaceLayout::resolve(&repo, None, None, None)
                 .map_err(|e| format!("failed to resolve ~/.tomo workspace layout: {e}"))?;
@@ -706,31 +711,16 @@ async fn spawn_embedded_server(repo: PathBuf) -> Result<EmbeddedServerHandle, St
                 .map_err(|e| format!("failed to prepare config directory: {e}"))?;
 
             let settings = load_settings(&settings_path);
-            let max_concurrency = settings.max_concurrency.clamp(1, 8);
             let editor_bin = if !settings.editor.trim().is_empty() {
                 settings.editor.clone()
             } else {
                 "code".to_string()
             };
 
-            let kernel = Kernel::new_with_layout(
-                RepoId(1),
-                &layout,
-                CloneStrategy::CowLocalNoHardlinks,
-                max_concurrency,
-            )
-            .map_err(|e| format!("failed to initialize TOMO kernel: {e}"))?;
-
-            Ok::<_, String>((
-                kernel,
-                settings,
-                settings_path,
-                editor_bin,
-                layout.canonical_repo,
-            ))
+            Ok::<_, String>((settings, settings_path, editor_bin, layout.canonical_repo))
         })
         .await
-        .map_err(|e| format!("kernel initialization task failed: {e}"))??;
+        .map_err(|e| format!("daemon initialization task failed: {e}"))??;
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -741,8 +731,7 @@ async fn spawn_embedded_server(repo: PathBuf) -> Result<EmbeddedServerHandle, St
         .port();
     let token = generate_session_token();
 
-    let app_state = AppState::new_with_settings(
-        kernel,
+    let pool = RepoPool::new(
         token.clone(),
         port,
         editor_bin,
@@ -752,9 +741,13 @@ async fn spawn_embedded_server(repo: PathBuf) -> Result<EmbeddedServerHandle, St
     )
     .with_tauri_origin();
 
-    let pump_task = spawn_projector_pump(app_state.clone());
+    pool.open_or_mount(canonical_repo, false, true)
+        .await
+        .map_err(|(_, msg)| msg)?;
+
+    let scheduler_task = spawn_scheduler_loop(pool.clone());
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    let router = build_router(app_state.clone());
+    let router = build_pool_router(pool.clone());
     let server_task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
@@ -762,18 +755,17 @@ async fn spawn_embedded_server(repo: PathBuf) -> Result<EmbeddedServerHandle, St
             })
             .await
         {
-            tracing::error!("embedded ade-kernel server exited with error: {e}");
+            tracing::error!("embedded ade-kernel resident daemon exited with error: {e}");
         }
     });
 
-    Ok(EmbeddedServerHandle {
-        app_state,
+    Ok(EmbeddedDaemonHandle {
+        pool,
         shutdown_tx: Some(shutdown_tx),
         server_task,
-        pump_task,
+        scheduler_task,
         base_url: format!("http://127.0.0.1:{port}"),
         token,
-        repo_path: canonical_repo.to_string_lossy().to_string(),
     })
 }
 
@@ -801,7 +793,10 @@ async fn get_active_backend(
     state: State<'_, DesktopState>,
 ) -> Result<ActiveBackendResponse, String> {
     let guard = state.server.lock().await;
-    let active = guard.as_ref().map(EmbeddedServerHandle::to_active_backend);
+    let active = match guard.as_ref() {
+        Some(daemon) => Some(daemon.to_active_backend().await),
+        None => None,
+    };
     let recent_repos = match load_recent_repos(&state.recent_lock) {
         Ok(repos) => repos,
         Err(err) => {
@@ -830,16 +825,10 @@ async fn open_repository(
     }
     let repo = PathBuf::from(&path);
 
-    let mut guard = state.server.lock().await;
-    if state.is_exiting.load(Ordering::SeqCst) {
-        return Err("TOMO is shutting down".to_string());
-    }
-
-    // Validate readiness BEFORE touching any currently running server.
+    // F-04: Run slow Git validation and canonicalization BEFORE acquiring `state.server` so
+    // app exit shutdown never stalls behind slow repository initialization.
     validate_repo_for_open(repo.clone(), auto_init).await?;
 
-    // F-03: If the active server already serves the exact same canonical repository,
-    // return it directly without restarting.
     let canonical_target = tokio::task::spawn_blocking({
         let repo = repo.clone();
         move || fs::canonicalize(&repo)
@@ -847,44 +836,76 @@ async fn open_repository(
     .await
     .map_err(|e| format!("failed to canonicalize repository path: {e}"))?
     .map_err(|e| format!("failed to canonicalize repository '{}': {e}", repo.display()))?;
-    let canonical_str = canonical_target.to_string_lossy().to_string();
-
-    if let Some(active) = guard.as_ref() {
-        if active.repo_path == canonical_str {
-            let base_url = active.base_url.clone();
-            let token = active.token.clone();
-            let repo_path = active.repo_path.clone();
-            drop(guard);
-            let recent_repos = best_effort_record_recent_repo(&state.recent_lock, &repo_path);
-            return Ok(OpenRepoResponse {
-                base_url,
-                token,
-                repo_path,
-                recent_repos,
-            });
-        }
-    }
-
-    // F-03: Prepare and bind the NEW embedded server BEFORE shutting down the old one,
-    // so any kernel init or bind failure leaves the previously active repository untouched.
-    let new_handle = spawn_embedded_server(canonical_target).await?;
 
     if state.is_exiting.load(Ordering::SeqCst) {
-        drop(guard);
-        new_handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
         return Err("TOMO is shutting down".to_string());
     }
 
-    let base_url = new_handle.base_url.clone();
-    let token = new_handle.token.clone();
-    let repo_path = new_handle.repo_path.clone();
-    let previous = guard.replace(new_handle);
-
-    // Drain & shut down the replaced repository's kernel tasks cleanly while serialized.
-    if let Some(prev) = previous {
-        prev.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
+    // Fast path: if daemon is already booted, clone its RepoPool and release `state.server`
+    // before calling `open_or_mount` (which does blocking init without blocking exit).
+    let existing = {
+        let guard = state.server.lock().await;
+        guard
+            .as_ref()
+            .map(|d| (d.pool.clone(), d.base_url.clone(), d.token.clone()))
+    };
+    if let Some((pool, base_url, token)) = existing {
+        let opened = pool
+            .open_or_mount(canonical_target, auto_init, true)
+            .await
+            .map_err(|(_, msg)| msg)?;
+        let repo_path = opened.repo_path;
+        let recent_repos = best_effort_record_recent_repo(&state.recent_lock, &repo_path);
+        return Ok(OpenRepoResponse {
+            base_url,
+            token,
+            repo_path,
+            recent_repos,
+        });
     }
-    drop(guard);
+
+    // Serialize first-boot with `boot_lock` (NOT `state.server`) so exit can always inspect `server`.
+    let _boot_guard = state.boot_lock.lock().await;
+    if state.is_exiting.load(Ordering::SeqCst) {
+        return Err("TOMO is shutting down".to_string());
+    }
+    let existing_after_boot_lock = {
+        let guard = state.server.lock().await;
+        guard
+            .as_ref()
+            .map(|d| (d.pool.clone(), d.base_url.clone(), d.token.clone()))
+    };
+    if let Some((pool, base_url, token)) = existing_after_boot_lock {
+        let opened = pool
+            .open_or_mount(canonical_target, auto_init, true)
+            .await
+            .map_err(|(_, msg)| msg)?;
+        let repo_path = opened.repo_path;
+        let recent_repos = best_effort_record_recent_repo(&state.recent_lock, &repo_path);
+        return Ok(OpenRepoResponse {
+            base_url,
+            token,
+            repo_path,
+            recent_repos,
+        });
+    }
+
+    // First repository opens the resident daemon (ONE TcpListener + ONE RepoPool + ONE scheduler).
+    let new_handle = spawn_embedded_daemon(canonical_target).await?;
+
+    let (base_url, token, repo_path) = {
+        let mut guard = state.server.lock().await;
+        if state.is_exiting.load(Ordering::SeqCst) {
+            drop(guard);
+            new_handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
+            return Err("TOMO is shutting down".to_string());
+        }
+        let base_url = new_handle.base_url.clone();
+        let token = new_handle.token.clone();
+        let repo_path = new_handle.pool.active_repo_path().await;
+        *guard = Some(new_handle);
+        (base_url, token, repo_path)
+    };
 
     // F-03: Do not return Err after committing the new backend; warn and preserve frontend sync.
     let recent_repos = best_effort_record_recent_repo(&state.recent_lock, &repo_path);
@@ -920,7 +941,17 @@ async fn remove_recent_repo(
 ) -> Result<Vec<String>, String> {
     let active_repo = {
         let guard = state.server.lock().await;
-        guard.as_ref().map(|h| PathBuf::from(&h.repo_path))
+        match guard.as_ref() {
+            Some(daemon) => {
+                let active = daemon.pool.active_repo_path().await;
+                if active.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(active))
+                }
+            }
+            None => None,
+        }
     };
     remove_recent_repo_entry(&state.recent_lock, &path, active_repo.as_deref())
 }
@@ -1024,6 +1055,7 @@ fn build_native_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Men
 
 fn main() {
     let server_state = Arc::new(Mutex::new(None));
+    let boot_lock = Arc::new(Mutex::new(()));
     let recent_lock = Arc::new(std::sync::Mutex::new(()));
     let is_exiting = Arc::new(AtomicBool::new(false));
     let exit_started = Arc::new(AtomicBool::new(false));
@@ -1033,6 +1065,7 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState {
             server: server_state.clone(),
+            boot_lock: boot_lock.clone(),
             recent_lock: recent_lock.clone(),
             is_exiting: is_exiting.clone(),
         })
@@ -1056,6 +1089,7 @@ fn main() {
         })
         .setup({
             let server_state = server_state.clone();
+            let boot_lock = boot_lock.clone();
             let recent_lock = recent_lock.clone();
             let is_exiting = is_exiting.clone();
             move |_app| {
@@ -1067,12 +1101,13 @@ fn main() {
                     }
                 };
                 if let Some(most_recent) = recent.into_iter().next() {
-                    // Acquire the server mutex before spawning so an immediate frontend
-                    // `get_active_backend()` waits briefly for auto-start rather than racing.
-                    if let Ok(mut guard) = server_state.clone().try_lock_owned() {
+                    // Hold `boot_lock` (NOT `server_state`) so exit shutdown never blocks (F-04).
+                    if let Ok(_boot_guard) = boot_lock.clone().try_lock_owned() {
                         let repo = PathBuf::from(most_recent);
                         let is_exiting = is_exiting.clone();
+                        let server_state = server_state.clone();
                         tauri::async_runtime::spawn(async move {
+                            let _boot_guard = _boot_guard;
                             if is_exiting.load(Ordering::SeqCst) {
                                 return;
                             }
@@ -1085,10 +1120,11 @@ fn main() {
                             if !ready || is_exiting.load(Ordering::SeqCst) {
                                 return;
                             }
-                            match spawn_embedded_server(repo).await {
+                            match spawn_embedded_daemon(repo).await {
                                 Ok(handle) => {
+                                    let mut guard = server_state.lock().await;
                                     // F-06: Never publish a new server after exit has begun.
-                                    if is_exiting.load(Ordering::SeqCst) {
+                                    if is_exiting.load(Ordering::SeqCst) || guard.is_some() {
                                         drop(guard);
                                         handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
                                     } else {

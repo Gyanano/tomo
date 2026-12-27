@@ -1,18 +1,32 @@
 import type {
   ArbiterCommandBody,
+  BotMemoryResponse,
+  ChatAttachmentRef,
   ChatStateResponse,
+  CloseProjectBody,
   ConfirmChatResponse,
+  CreateScheduleBody,
   CreateTaskBody,
   CreateTaskResponse,
+  DeleteScheduleResponse,
   FollowUpResponse,
   LiveDiffResponse,
+  OpenProjectBody,
+  ProjectsResponse,
   RedetectResponse,
   ReviewResponse,
+  RunScheduleNowResponse,
   SaveSettingsResponse,
+  ScheduleJobResponse,
+  SchedulesResponse,
+  SelectProjectBody,
   SendChatMessageBody,
   SendChatMessageResponse,
   SettingsResponse,
+  SkillsResponse,
+  UnifiedInboxResponse,
   UpdateChatOrganizationBody,
+  UpdateScheduleBody,
   UserSettings,
   VerifyMergeResponse,
   ViewsSnapshot,
@@ -20,18 +34,41 @@ import type {
 
 let runtimeBaseUrl = "";
 let runtimeToken: string | null = null;
+let runtimeRepoPath: string | null = null;
 
 export function setApiRuntimeConfig(config: {
   baseUrl?: string | null;
   token?: string | null;
+  repoPath?: string | null;
 }): void {
   const rawBase = config.baseUrl?.trim() ?? "";
   runtimeBaseUrl = rawBase.replace(/\/+$/, "");
   if (config.token !== undefined) {
-    runtimeToken = config.token && config.token.trim().length > 0
-      ? config.token.trim()
-      : null;
+    runtimeToken =
+      config.token && config.token.trim().length > 0
+        ? config.token.trim()
+        : null;
   }
+  if (config.repoPath !== undefined) {
+    runtimeRepoPath =
+      config.repoPath && config.repoPath.trim().length > 0
+        ? config.repoPath.trim()
+        : null;
+  }
+}
+
+function applyRepoHeader(
+  headers: Record<string, string>,
+  repoPath?: string | null,
+): void {
+  const effective = repoPath !== undefined ? repoPath : runtimeRepoPath;
+  if (effective && effective.trim().length > 0) {
+    headers["X-TOMO-Repo"] = encodeURIComponent(effective.trim());
+  }
+}
+
+function resolveToken(token?: string | null): string | null {
+  return token !== undefined ? token : readArbiterToken();
 }
 
 export function resolveApiUrl(path: string): string {
@@ -89,11 +126,14 @@ async function getJson<T>(
   url: string,
   signal?: AbortSignal,
   token?: string | null,
+  repoPath?: string | null,
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
-  if (token) {
-    headers["X-ADE-Arbiter-Token"] = token;
+  const authToken = resolveToken(token);
+  if (authToken) {
+    headers["X-ADE-Arbiter-Token"] = authToken;
   }
+  applyRepoHeader(headers, repoPath);
   const res = await fetch(resolveApiUrl(url), {
     method: "GET",
     headers,
@@ -107,22 +147,27 @@ async function getJson<T>(
 }
 
 async function sendJson<T>(
-  method: "POST" | "PUT",
+  method: "POST" | "PUT" | "DELETE",
   url: string,
   token: string | null,
-  body: unknown,
+  body?: unknown,
+  repoPath?: string | null,
 ): Promise<T> {
   const headers: Record<string, string> = {
-    "Content-Type": "application/json",
     Accept: "application/json",
   };
-  if (token) {
-    headers["X-ADE-Arbiter-Token"] = token;
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
   }
+  const authToken = resolveToken(token);
+  if (authToken) {
+    headers["X-ADE-Arbiter-Token"] = authToken;
+  }
+  applyRepoHeader(headers, repoPath);
   const res = await fetch(resolveApiUrl(url), {
     method,
     headers,
-    body: JSON.stringify(body),
+    body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   if (!res.ok) {
     throw new ApiError(res.status, await parseError(res));
@@ -142,16 +187,26 @@ function postJson<T>(
   url: string,
   token: string | null,
   body: unknown,
+  repoPath?: string | null,
 ): Promise<T> {
-  return sendJson<T>("POST", url, token, body);
+  return sendJson<T>("POST", url, token, body, repoPath);
 }
 
 function putJson<T>(
   url: string,
   token: string | null,
   body: unknown,
+  repoPath?: string | null,
 ): Promise<T> {
-  return sendJson<T>("PUT", url, token, body);
+  return sendJson<T>("PUT", url, token, body, repoPath);
+}
+
+function deleteJson<T>(
+  url: string,
+  token: string | null,
+  repoPath?: string | null,
+): Promise<T> {
+  return sendJson<T>("DELETE", url, token, undefined, repoPath);
 }
 
 export function fetchViews(signal?: AbortSignal): Promise<ViewsSnapshot> {
@@ -291,11 +346,13 @@ export function sendChatMessage(
   token: string | null,
   channelId: string,
   body: SendChatMessageBody,
+  repoPath?: string | null,
 ): Promise<SendChatMessageResponse> {
   return postJson<SendChatMessageResponse>(
     `/api/v1/chat/channels/${encodeURIComponent(channelId)}/messages`,
     token,
     body,
+    repoPath !== undefined ? repoPath : body.repo_path,
   );
 }
 
@@ -337,13 +394,209 @@ export function updateChatOrganization(
   return putJson<ChatStateResponse>("/api/v1/chat/organization", token, body);
 }
 
-export function wsReadonlyUrl(): string {
+export function fetchProjects(
+  signal?: AbortSignal,
+  token?: string | null,
+): Promise<ProjectsResponse> {
+  return getJson<ProjectsResponse>("/api/v1/projects", signal, token, null);
+}
+
+export function openProject(
+  token: string | null,
+  body: OpenProjectBody,
+): Promise<Record<string, unknown>> {
+  return postJson<Record<string, unknown>>(
+    "/api/v1/projects/open",
+    token,
+    body,
+    null,
+  );
+}
+
+export function selectProject(
+  token: string | null,
+  body: SelectProjectBody,
+): Promise<Record<string, unknown>> {
+  return postJson<Record<string, unknown>>(
+    "/api/v1/projects/select",
+    token,
+    body,
+    null,
+  );
+}
+
+export function closeProject(
+  token: string | null,
+  body: CloseProjectBody,
+): Promise<Record<string, unknown>> {
+  return postJson<Record<string, unknown>>(
+    "/api/v1/projects/close",
+    token,
+    body,
+    null,
+  );
+}
+
+export function fetchUnifiedInbox(
+  signal?: AbortSignal,
+  token?: string | null,
+): Promise<UnifiedInboxResponse> {
+  return getJson<UnifiedInboxResponse>(
+    "/api/v1/query/inbox/unified",
+    signal,
+    token,
+    null,
+  );
+}
+
+export function fetchSchedules(
+  signal?: AbortSignal,
+  token?: string | null,
+): Promise<SchedulesResponse> {
+  return getJson<SchedulesResponse>("/api/v1/schedules", signal, token, null);
+}
+
+export function createSchedule(
+  token: string | null,
+  body: CreateScheduleBody,
+): Promise<ScheduleJobResponse> {
+  return postJson<ScheduleJobResponse>("/api/v1/schedules", token, body, null);
+}
+
+export function updateSchedule(
+  token: string | null,
+  id: string,
+  body: UpdateScheduleBody,
+): Promise<ScheduleJobResponse> {
+  return putJson<ScheduleJobResponse>(
+    `/api/v1/schedules/${encodeURIComponent(id)}`,
+    token,
+    body,
+    null,
+  );
+}
+
+export function deleteSchedule(
+  token: string | null,
+  id: string,
+): Promise<DeleteScheduleResponse> {
+  return deleteJson<DeleteScheduleResponse>(
+    `/api/v1/schedules/${encodeURIComponent(id)}`,
+    token,
+    null,
+  );
+}
+
+export function runScheduleNow(
+  token: string | null,
+  id: string,
+): Promise<RunScheduleNowResponse> {
+  return postJson<RunScheduleNowResponse>(
+    `/api/v1/schedules/${encodeURIComponent(id)}/run-now`,
+    token,
+    {},
+    null,
+  );
+}
+
+export function fetchBotMemory(
+  botId: string,
+  token?: string | null,
+  signal?: AbortSignal,
+): Promise<BotMemoryResponse> {
+  return getJson<BotMemoryResponse>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/memory`,
+    signal,
+    token,
+    null,
+  );
+}
+
+export function saveBotMemory(
+  token: string | null,
+  botId: string,
+  content: string,
+): Promise<BotMemoryResponse> {
+  return putJson<BotMemoryResponse>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/memory`,
+    token,
+    { content },
+    null,
+  );
+}
+
+export function listSkills(
+  signal?: AbortSignal,
+  token?: string | null,
+): Promise<SkillsResponse> {
+  return getJson<SkillsResponse>("/api/v1/skills", signal, token, null);
+}
+
+export async function uploadChatAttachment(
+  token: string | null,
+  file: File,
+  repoPath?: string | null,
+): Promise<ChatAttachmentRef> {
+  const headers: Record<string, string> = {
+    "Content-Type": file.type || "application/octet-stream",
+    "X-TOMO-Filename": encodeURIComponent(file.name || "attachment"),
+  };
+  const authToken = resolveToken(token);
+  if (authToken) {
+    headers["X-ADE-Arbiter-Token"] = authToken;
+  }
+  applyRepoHeader(headers, repoPath);
+  const res = await fetch(resolveApiUrl("/api/v1/chat/attachments"), {
+    method: "POST",
+    headers,
+    body: await file.arrayBuffer(),
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await parseError(res));
+  }
+  return (await res.json()) as ChatAttachmentRef;
+}
+
+export function chatAttachmentUrl(file: string): string {
+  return resolveApiUrl(`/api/v1/chat/attachments/${encodeURIComponent(file)}`);
+}
+
+export async function fetchChatAttachmentBlob(
+  url: string,
+  token?: string | null,
+  repoPath?: string | null,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  const authToken = resolveToken(token);
+  if (authToken) {
+    headers["X-ADE-Arbiter-Token"] = authToken;
+  }
+  applyRepoHeader(headers, repoPath);
+  const res = await fetch(resolveApiUrl(url), {
+    method: "GET",
+    headers,
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await parseError(res));
+  }
+  return res.blob();
+}
+
+export function wsReadonlyUrl(repoPath?: string | null): string {
+  const effective = repoPath !== undefined ? repoPath : runtimeRepoPath;
+  const query =
+    effective && effective.trim().length > 0
+      ? `?repo=${encodeURIComponent(effective.trim())}`
+      : "";
   if (runtimeBaseUrl) {
     const wsBase = runtimeBaseUrl
       .replace(/^https:/i, "wss:")
       .replace(/^http:/i, "ws:");
-    return `${wsBase}/ws/readonly`;
+    return `${wsBase}/ws/readonly${query}`;
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/ws/readonly`;
+  return `${proto}//${window.location.host}/ws/readonly${query}`;
 }

@@ -36,15 +36,19 @@ use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 
 use crate::chat::{
     attempt_allowed_in_channel, plan_dispatch, resolve_channel_candidates, validate_channel_id,
-    ActiveAttemptSummary, ChatMessage, ChatRole, ChatStateResponse, ChatStore, DispatchAction,
-    DispatchMode, DispatchPlanRecord, DispatchStepStatus, LlmPlannerConfig, PlanRequest,
-    RepoStatusSummary, MAX_CHAT_MESSAGE_BYTES,
+    ActiveAttemptSummary, ChatAttachmentRef, ChatMessage, ChatRole, ChatStateResponse, ChatStore,
+    DispatchAction, DispatchMode, DispatchPlanRecord, DispatchStepStatus, LlmPlannerConfig,
+    PlanRequest, RepoStatusSummary, MAX_CHAT_MESSAGE_BYTES,
 };
 use crate::error::KernelError;
+use crate::memory::{
+    discover_local_skills, extract_memory_updates_from_text, format_memory_prompt_block,
+    resolve_skills_prompt_and_writable_dirs, validate_bot_id, BotMemoryRecord, BotMemoryStore,
+};
 use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
 use crate::settings::{
-    canonical_settings_deny_paths, ensure_settings_config_dir, load_settings,
-    save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
+    canonical_settings_deny_paths, check_bot_repo_allowed, ensure_settings_config_dir,
+    load_settings, save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
     validate_verify_program, BotProfile, ChatCategory, ChatGroup, SaveSettingsOutcome,
     SuperAgentRouterMode, UserSettings,
 };
@@ -78,11 +82,13 @@ async fn tauri_cors_middleware(req: Request, next: Next) -> Response {
             );
             hdrs.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("Content-Type, X-ADE-Arbiter-Token"),
+                HeaderValue::from_static(
+                    "Content-Type, X-ADE-Arbiter-Token, X-TOMO-Repo, X-TOMO-Filename",
+                ),
             );
             hdrs.insert(
                 header::ACCESS_CONTROL_ALLOW_METHODS,
-                HeaderValue::from_static("GET, POST, PUT, OPTIONS"),
+                HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
             );
             hdrs.insert(header::VARY, HeaderValue::from_static("Origin"));
             return resp;
@@ -2102,6 +2108,7 @@ struct DriverTurnLaunch {
     prompt: String,
     last_diff_summary: Option<String>,
     driver_kind: String,
+    bot_id: Option<String>,
     resume: Option<SessionRef>,
     sandbox_tier: SandboxTier,
     sandbox_iso: ade_proto::IsolationCapabilities,
@@ -2329,6 +2336,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
         let mut saw_rate_limit_or_auth = false;
         let mut confirmed_stopped = true;
         let mut start_failed = false;
+        let mut last_verbatim_output: Option<String> = None;
 
         for attempt_pass in 0..2u8 {
             let pass_started = Instant::now();
@@ -2376,18 +2384,71 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                     denied_read_paths.push(p);
                 }
             }
+            let mut extra_writable_paths = Vec::new();
+            let mut prompt_preamble = String::new();
+            if let Some(ref bid) = launch.bot_id {
+                if let Ok(mem_store) = BotMemoryStore::from_settings_path(&state.settings_path) {
+                    if mem_store.ensure_safe_for_repo(&launch.auth_repo).is_ok() {
+                        if let Ok(rec) = mem_store.read(bid) {
+                            let block = format_memory_prompt_block(&rec.content);
+                            if !block.is_empty() {
+                                prompt_preamble.push_str(&block);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref bid) = launch.bot_id {
+                if let Some(bot_cfg) = settings_snap.bots.iter().find(|b| b.id == *bid) {
+                    if !bot_cfg.skills.is_empty() {
+                        if let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                            let home_path = PathBuf::from(home_os);
+                            if home_path.is_absolute() {
+                                let discovered = discover_local_skills();
+                                let (skills_block, skill_dirs) =
+                                    resolve_skills_prompt_and_writable_dirs(
+                                        &bot_cfg.skills,
+                                        &discovered,
+                                        &home_path,
+                                    );
+                                if !skills_block.is_empty() {
+                                    prompt_preamble.push_str(&skills_block);
+                                }
+                                for d in skill_dirs {
+                                    if !extra_writable_paths.contains(&d) {
+                                        extra_writable_paths.push(d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let mut staged_att_guard: Option<StagedAttachmentsGuard> = None;
+            let mut turn_prompt_body = current_prompt.clone();
+            if let Some((rewritten, guard)) =
+                stage_image_attachments_for_turn(&launch.state_dir, attempt_id.0, &turn_prompt_body)
+            {
+                turn_prompt_body = rewritten;
+                staged_att_guard = Some(guard);
+            }
+            let turn_prompt_with_preamble = if prompt_preamble.is_empty() {
+                turn_prompt_body
+            } else {
+                format!("{prompt_preamble}{turn_prompt_body}")
+            };
             let spec = TurnStartSpec {
                 attempt_id,
                 epoch: AttemptEpoch(1),
                 turn_id: TurnId(u64::from(turn_num)),
                 work_dir: launch.ws_path.clone(),
-                prompt: current_prompt.clone(),
+                prompt: turn_prompt_with_preamble,
                 role: DriverRole::Coder,
                 resume: current_resume.clone(),
                 sandbox_tier: launch.sandbox_tier,
                 kernel_port: Some(state.bound_port),
                 denied_read_paths,
-                extra_writable_paths: Vec::new(),
+                extra_writable_paths,
                 binary_override,
                 keep_user_mcp,
                 auto_system_proxy,
@@ -2558,6 +2619,10 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             confirmed_stopped = handler.is_process_stopped();
+            if let Some(verbatim) = handler.verbatim_assistant_output() {
+                last_verbatim_output = Some(verbatim);
+            }
+            drop(staged_att_guard);
 
             if let Some(sref) = handler.session_ref() {
                 let sid = sref.session_id.clone();
@@ -2757,6 +2822,40 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             }
         }
 
+        // F-15: Persist `<tomo_memory>...</tomo_memory>` ONLY on clean exit_code == Some(0),
+        // confirmed OS stop, and explicit typed assistant output (NEVER fallback to summary/stderr).
+        if !start_failed && !was_cancelled && final_exit_code == Some(0) && confirmed_stopped {
+            if let (Some(ref bid), Some(ref verbatim)) = (&launch.bot_id, &last_verbatim_output) {
+                let raw_notes = extract_memory_updates_from_text(verbatim);
+                let mut seen_notes = BTreeSet::new();
+                let notes: Vec<String> = raw_notes
+                    .into_iter()
+                    .filter(|n| seen_notes.insert(n.clone()))
+                    .collect();
+                if !notes.is_empty() {
+                    if let Ok(mem_store) = BotMemoryStore::from_settings_path(&state.settings_path)
+                    {
+                        if mem_store.ensure_safe_for_repo(&launch.auth_repo).is_ok() {
+                            let mut saved = 0usize;
+                            for note in notes {
+                                if mem_store.append(bid, &note).is_ok() {
+                                    saved += 1;
+                                }
+                            }
+                            if saved > 0 {
+                                append_attempt_log(
+                                    &state,
+                                    attempt_id.0,
+                                    format!("[memory] saved {saved} note(s) for bot '{bid}'"),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // F-03(B) & F-04(2): Release op state ONLY at the very end after WAL commits complete!
         if confirmed_stopped {
             if launch.auto_review
@@ -2822,11 +2921,41 @@ async fn launch_work_item_attempts(
     }
 
     let (state_dir, auth_repo, launched) = {
+        let settings_guard = state.settings.read().await;
         let mut k = state.kernel.lock().await;
+        // F-03: Re-check shutting_down inside kernel lock so close_repo cannot miss an admission.
+        reject_if_shutting_down(state)?;
         let state_dir = k.state_dir().to_path_buf();
         let auth_repo = k.authoritative_repo.clone();
         let mut launched = Vec::with_capacity(drivers.len());
         for (idx, (drv, sb)) in drivers.iter().zip(sandboxes).enumerate() {
+            let bot_opt = match bots.get(idx).and_then(|b| b.as_ref()) {
+                Some(orig_bot) => {
+                    // F-02: Hold settings read lock across kernel admission and verify LIVE bot
+                    // existence, enabled flag, and exact canonical repo allowlist.
+                    let live_bot = settings_guard
+                        .bots
+                        .iter()
+                        .find(|b| b.id == orig_bot.id)
+                        .cloned()
+                        .ok_or_else(|| {
+                            (
+                                StatusCode::FORBIDDEN,
+                                format!("bot '{}' no longer exists in settings", orig_bot.id),
+                            )
+                        })?;
+                    if !live_bot.enabled {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            format!("bot '{}' is disabled", live_bot.id),
+                        ));
+                    }
+                    check_bot_repo_allowed(&live_bot, &auth_repo)
+                        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+                    Some(live_bot)
+                }
+                None => None,
+            };
             let aid = k
                 .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, ts)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -2841,7 +2970,6 @@ async fn launch_work_item_attempts(
                     ops.insert(aid, AttemptOpState::Starting);
                 }
             }
-            let bot_opt = bots.get(idx).cloned().flatten();
             launched.push((aid, ws_id, ws_path, drv.clone(), bot_opt, sb));
         }
         (state_dir, auth_repo, launched)
@@ -2866,7 +2994,7 @@ async fn launch_work_item_attempts(
                     attempt_id: aid.0,
                     work_item_id: wid.0,
                     title: title.to_string(),
-                    prompt: prompt.to_string(),
+                    prompt: redact_attachment_excerpts_for_meta(prompt),
                     driver: drv.clone(),
                     sandbox_tier: sandbox_tier_label(admitted_tier).to_string(),
                     workspace_id: Some(ws_id.0),
@@ -2899,6 +3027,7 @@ async fn launch_work_item_attempts(
                 prompt: turn_prompt,
                 last_diff_summary: None,
                 driver_kind: drv,
+                bot_id: bot_opt.as_ref().map(|b| b.id.clone()),
                 resume: None,
                 sandbox_tier: admitted_tier,
                 sandbox_iso: admitted_iso.clone(),
@@ -2941,7 +3070,67 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
         ready
     };
 
-    for launch in ready {
+    let mut ready_iter = ready.into_iter();
+    while let Some(launch) = ready_iter.next() {
+        if state.shutting_down.load(Ordering::SeqCst) {
+            // F-03: Re-enqueue unlaunched drained items so a rejected non-forced close_repo
+            // never silently drops Runnable DAG work items.
+            let mut pending = state.pending_dag_launches.lock().await;
+            pending.push(launch);
+            pending.extend(ready_iter);
+            break;
+        }
+        // F-02: Re-resolve CURRENT bot definitions & allowlists before launching deferred DAG items.
+        let (live_bots_res, auth_repo) = {
+            let current_bots = state.settings.read().await.bots.clone();
+            let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+            let mut resolved = Vec::with_capacity(launch.bots.len());
+            let mut err_opt = None;
+            for maybe_bot in &launch.bots {
+                if let Some(old_bot) = maybe_bot {
+                    let Some(live_bot) = current_bots.iter().find(|b| b.id == old_bot.id).cloned()
+                    else {
+                        err_opt = Some(format!(
+                            "bot '{}' no longer exists in settings",
+                            old_bot.id
+                        ));
+                        break;
+                    };
+                    if !live_bot.enabled {
+                        err_opt = Some(format!("bot '{}' is disabled", live_bot.id));
+                        break;
+                    }
+                    if let Err(e) = check_bot_repo_allowed(&live_bot, &auth_repo) {
+                        err_opt = Some(e);
+                        break;
+                    }
+                    resolved.push(Some(live_bot));
+                } else {
+                    resolved.push(None);
+                }
+            }
+            (err_opt.map(Err).unwrap_or(Ok(resolved)), auth_repo)
+        };
+        let _ = auth_repo;
+        let live_bots = match live_bots_res {
+            Ok(b) => b,
+            Err(err) => {
+                let msg = format!(
+                    "Blocked auto-dispatch of unblocked WorkItem #{} ({:?}): {err}",
+                    launch.work_item_id.0, launch.title
+                );
+                eprintln!("[TOMO] {msg}");
+                let mut k = state.kernel.lock().await;
+                let _ = k.raise_work_item_attention(
+                    launch.work_item_id,
+                    WaitReason::FlakyOrInfra,
+                    format!("dag-dispatch-denied:{}", launch.work_item_id.0),
+                    msg,
+                    now_ms(),
+                );
+                continue;
+            }
+        };
         let ts = now_ms();
         match launch_work_item_attempts(
             state,
@@ -2949,7 +3138,7 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
             &launch.title,
             &launch.prompt,
             &launch.drivers,
-            &launch.bots,
+            &live_bots,
             launch.trust,
             launch.sandbox_tier,
             &launch.sandbox_iso,
@@ -3020,7 +3209,7 @@ async fn create_task_internal(
             for bid in &bot_ids {
                 let bot = configured_bots
                     .iter()
-                    .find(|b| b.id == *bid)
+                    .find(|b| b.id == bid.as_str())
                     .cloned()
                     .ok_or_else(|| (StatusCode::BAD_REQUEST, format!("unknown bot_id '{bid}'")))?;
                 // F-08: Reject disabled bots.
@@ -3030,6 +3219,10 @@ async fn create_task_internal(
                         format!("bot '{bid}' is disabled"),
                     ));
                 }
+                // F-02: Enforce BotProfile.allowed_repo_paths against authoritative repo.
+                let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+                check_bot_repo_allowed(&bot, &auth_repo)
+                    .map_err(|e| (StatusCode::FORBIDDEN, e))?;
                 resolved_bots.push(bot);
             }
             let drivers = if force_mock_driver {
@@ -3172,6 +3365,8 @@ async fn create_task_internal(
     let (wid, target_ref, was_blocked) = {
         let mut pending = state.pending_dag_launches.lock().await;
         let mut k = state.kernel.lock().await;
+        // F-03: Re-check shutting_down inside kernel lock so close_repo cannot miss new work items.
+        reject_if_shutting_down(state)?;
         let target_ref = k.default_target_ref().clone();
         let wid = k
             .create_work_item(
@@ -3308,6 +3503,26 @@ async fn followup_attempt_internal(
     // disconnect/Future cancellation can never drop `OpReserveGuard` mid-transition!
     tokio::spawn(async move {
         let existing_meta = state.attempt_meta.read().await.get(&attempt_id).cloned();
+        if let Some(ref bid) = existing_meta.as_ref().and_then(|m| m.bot_id.as_ref()) {
+            let bot_opt = state
+                .settings
+                .read()
+                .await
+                .bots
+                .iter()
+                .find(|b| b.id == bid.as_str())
+                .cloned();
+            // F-02: Fail closed if the bot no longer exists in settings or is disallowed on this repo.
+            let Some(bot) = bot_opt else {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("bot '{bid}' no longer exists in settings"),
+                ));
+            };
+            let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+            check_bot_repo_allowed(&bot, &auth_repo)
+                .map_err(|e| (StatusCode::FORBIDDEN, e))?;
+        }
         let driver_kind = match requested_driver {
             Some(d) => {
                 validate_driver_name(&d)?;
@@ -3400,6 +3615,8 @@ async fn followup_attempt_internal(
             verify_args,
         ) = {
             let mut k = state.kernel.lock().await;
+            // F-03: Re-check shutting_down inside kernel lock right before resuming follow-up.
+            reject_if_shutting_down(&state)?;
             let (ws_id, ws_path, session_ref, next_turn_id) = k
                 .resume_attempt_for_followup(&decision, aid, &prompt, ts)
                 .map_err(|e| match e {
@@ -3491,6 +3708,10 @@ async fn followup_attempt_internal(
         append_attempt_log(&state, attempt_id, format!("[user] {prompt}")).await;
 
         op_guard.disarm();
+        let preserved_bot_id = existing_meta
+            .as_ref()
+            .filter(|em| em.driver == driver_kind)
+            .and_then(|em| em.bot_id.clone());
         spawn_attempt_driver_task(
             state.clone(),
             DriverTurnLaunch {
@@ -3504,6 +3725,7 @@ async fn followup_attempt_internal(
                 prompt,
                 last_diff_summary,
                 driver_kind: driver_kind.clone(),
+                bot_id: preserved_bot_id,
                 resume: matched_resume,
                 sandbox_tier: admitted_tier,
                 sandbox_iso: admitted_iso,
@@ -3584,7 +3806,7 @@ async fn start_readonly_review_for_attempt_inner(
             let bot = settings_snap
                 .bots
                 .iter()
-                .find(|b| b.id == *bid)
+                .find(|b| b.id == bid.as_str())
                 .cloned()
                 .ok_or_else(|| {
                     (
@@ -4661,6 +4883,795 @@ pub struct PostChatMessageRequest {
     pub auto_dispatch: Option<bool>,
     #[serde(default)]
     pub force_mock: bool,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachmentRef>,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+}
+
+const MAX_CHAT_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_CHAT_ATTACHMENTS_PER_MSG: usize = 8;
+const MAX_ATTACHMENT_TEXT_EXCERPT_BYTES: usize = 8 * 1024;
+
+const ALLOWED_TEXT_ATTACHMENT_EXTS: &[(&str, &str)] = &[
+    ("txt", "text/plain; charset=utf-8"),
+    ("md", "text/markdown; charset=utf-8"),
+    ("json", "application/json; charset=utf-8"),
+    ("csv", "text/csv; charset=utf-8"),
+    ("log", "text/plain; charset=utf-8"),
+    ("rs", "text/plain; charset=utf-8"),
+    ("ts", "text/plain; charset=utf-8"),
+    ("tsx", "text/plain; charset=utf-8"),
+    ("js", "text/plain; charset=utf-8"),
+    ("jsx", "text/plain; charset=utf-8"),
+    ("py", "text/plain; charset=utf-8"),
+    ("go", "text/plain; charset=utf-8"),
+    ("toml", "text/plain; charset=utf-8"),
+    ("yaml", "text/plain; charset=utf-8"),
+    ("yml", "text/plain; charset=utf-8"),
+    ("html", "text/plain; charset=utf-8"),
+    ("css", "text/plain; charset=utf-8"),
+];
+
+fn lookup_allowed_text_mime(ext: &str) -> Option<&'static str> {
+    ALLOWED_TEXT_ATTACHMENT_EXTS
+        .iter()
+        .find(|(e, _)| *e == ext)
+        .map(|(_, mime)| *mime)
+}
+
+fn is_valid_attachment_file(file: &str) -> bool {
+    let Some((stem, ext)) = file.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "png" | "jpg" | "webp") && lookup_allowed_text_mime(ext).is_none() {
+        return false;
+    }
+    (16..=64).contains(&stem.len())
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn attachment_mime_for_file(file: &str) -> Option<(&'static str, bool)> {
+    let (_, ext) = file.rsplit_once('.')?;
+    match ext {
+        "png" => Some(("image/png", true)),
+        "jpg" => Some(("image/jpeg", true)),
+        "webp" => Some(("image/webp", true)),
+        other => lookup_allowed_text_mime(other).map(|m| (m, false)),
+    }
+}
+
+fn sanitize_attachment_display_name(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("attachment")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control() && *c != '\0')
+        .take(160)
+        .collect();
+    if cleaned.is_empty() {
+        "attachment".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn classify_chat_attachment(
+    filename: &str,
+    content_type_header: &str,
+    body: &[u8],
+) -> Result<(&'static str, &'static str, bool), String> {
+    if body.is_empty() {
+        return Err("attachment payload is empty".to_string());
+    }
+    if body.len() > MAX_CHAT_ATTACHMENT_BYTES {
+        return Err(format!(
+            "attachment exceeds maximum size of {MAX_CHAT_ATTACHMENT_BYTES} bytes"
+        ));
+    }
+
+    let ext = filename
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let ct_base = content_type_header
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let claims_image = ct_base.starts_with("image/")
+        || matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "bmp" | "ico" | "avif"
+        );
+
+    if claims_image {
+        let Some((real_ext, real_mime)) = sniff_avatar_image_format(body) else {
+            return Err(
+                "invalid or spoofed image attachment (only binary PNG, JPEG, or WebP matching magic bytes allowed)"
+                    .to_string(),
+            );
+        };
+        return Ok((real_ext, real_mime, true));
+    }
+
+    // Also accept sniffed PNG/JPEG/WebP even when Content-Type was application/octet-stream.
+    if let Some((real_ext, real_mime)) = sniff_avatar_image_format(body) {
+        if ct_base.is_empty() || ct_base == "application/octet-stream" {
+            return Ok((real_ext, real_mime, true));
+        }
+    }
+
+    let Some(text_mime) = lookup_allowed_text_mime(&ext) else {
+        return Err(format!(
+            "unsupported attachment type '.{ext}' (allowed: PNG/JPEG/WebP images or safe text/code files)"
+        ));
+    };
+    if body.contains(&0) {
+        return Err("text attachment must not contain NUL bytes".to_string());
+    }
+    if std::str::from_utf8(body).is_err() {
+        return Err("text attachment must be valid UTF-8".to_string());
+    }
+    let normalized_ext = ALLOWED_TEXT_ATTACHMENT_EXTS
+        .iter()
+        .find(|(e, _)| *e == ext)
+        .map(|(e, _)| *e)
+        .unwrap_or("txt");
+    Ok((normalized_ext, text_mime, false))
+}
+
+fn chat_attachments_dir(state_dir: &FsPath) -> Result<PathBuf, String> {
+    let dir = state_dir.join("attachments");
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing to use symlink or non-directory as attachments dir '{}'",
+                dir.display()
+            ));
+        }
+    } else {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(&dir)
+            .map_err(|e| format!("failed to create attachments dir '{}': {e}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use nix::sys::stat::{fchmod, Mode};
+        let dir_fd = crate::settings::open_verified_dir_fd(&dir)?;
+        let _ = fchmod(&dir_fd, Mode::from_bits_truncate(0o700));
+    }
+    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
+}
+
+static ATTACHMENT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn percent_decode_header(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn redact_attachment_excerpts_for_meta(prompt: &str) -> String {
+    if let Some(start) = prompt.find("\n\n[Attached Files]\n") {
+        let prefix = prompt[..start].trim_end();
+        format!("{prefix}\n\n[Attachments omitted from public metadata]")
+    } else {
+        prompt.to_string()
+    }
+}
+
+struct StagedAttachmentsGuard {
+    dir: PathBuf,
+}
+
+impl Drop for StagedAttachmentsGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(mut perms) = std::fs::metadata(&self.dir).map(|m| m.permissions()) {
+                perms.set_mode(0o700);
+                let _ = std::fs::set_permissions(&self.dir, perms);
+            }
+            if let Ok(entries) = std::fs::read_dir(&self.dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if let Ok(mut perms) = std::fs::metadata(&p).map(|m| m.permissions()) {
+                        perms.set_mode(0o600);
+                        let _ = std::fs::set_permissions(&p, perms);
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// F-20: Copies any verified image attachments referenced in `prompt` into a private read-only
+/// staging directory under `/private/tmp/tomo-att-<attempt_id>-<seq>/` so Seatbelt can keep
+/// `<state_dir>` completely denied while allowing agents to inspect attached images.
+fn stage_image_attachments_for_turn(
+    state_dir: &FsPath,
+    attempt_id: u64,
+    prompt: &str,
+) -> Option<(String, StagedAttachmentsGuard)> {
+    let att_dir = state_dir.join("attachments");
+    let canon_att_dir = std::fs::canonicalize(&att_dir).ok()?;
+    let prefix = format!("{}/", canon_att_dir.display());
+    if !prompt.contains(&prefix) {
+        return None;
+    }
+
+    let mut image_files = Vec::new();
+    let mut rest = prompt;
+    while let Some(idx) = rest.find(&prefix) {
+        let after = &rest[idx + prefix.len()..];
+        let end = after
+            .find(['`', '\n', '\r', ' ', '\t', ')', '"', '\''])
+            .unwrap_or(after.len());
+        let fname = &after[..end];
+        if is_valid_attachment_file(fname)
+            && matches!(attachment_mime_for_file(fname), Some((_, true)))
+            && !image_files.iter().any(|x: &String| x == fname)
+        {
+            image_files.push(fname.to_string());
+        }
+        rest = &after[end..];
+    }
+    if image_files.is_empty() {
+        return None;
+    }
+
+    let seq = ATTACHMENT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_tmp = if FsPath::new("/private/tmp").is_dir() {
+        PathBuf::from("/private/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let stage_dir = base_tmp.join(format!("tomo-att-{attempt_id}-{}-{seq}", std::process::id()));
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&stage_dir).ok()?;
+
+    let mut rewritten = prompt.to_string();
+    let mut staged_any = false;
+    for fname in image_files {
+        let Ok(bytes) = read_verified_attachment_bytes(&canon_att_dir, &fname) else {
+            continue;
+        };
+        let dst = stage_dir.join(&fname);
+        if std::fs::write(&dst, &bytes).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(mut perms) = std::fs::metadata(&dst).map(|m| m.permissions()) {
+                    perms.set_mode(0o444);
+                    let _ = std::fs::set_permissions(&dst, perms);
+                }
+            }
+            let old_path = format!("{}/{fname}", canon_att_dir.display());
+            let new_path = dst.to_string_lossy().to_string();
+            rewritten = rewritten.replace(&old_path, &new_path);
+            staged_any = true;
+        }
+    }
+    if !staged_any {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(mut perms) = std::fs::metadata(&stage_dir).map(|m| m.permissions()) {
+            perms.set_mode(0o555);
+            let _ = std::fs::set_permissions(&stage_dir, perms);
+        }
+    }
+    Some((rewritten, StagedAttachmentsGuard { dir: stage_dir }))
+}
+
+fn read_verified_attachment_bytes(dir: &FsPath, file: &str) -> Result<Vec<u8>, String> {
+    if !is_valid_attachment_file(file) {
+        return Err("invalid attachment filename".to_string());
+    }
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::{fstat, Mode, SFlag};
+        use std::io::Read;
+        let dir_fd = crate::settings::open_verified_dir_fd(dir)?;
+        let raw_fd = openat(
+            &dir_fd,
+            file,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| format!("attachment '{file}' not found"))?;
+        let st = fstat(&raw_fd).map_err(|_| "failed to stat attachment".to_string())?;
+        if !SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFREG)
+            || st.st_size < 0
+            || st.st_size as usize > MAX_CHAT_ATTACHMENT_BYTES
+        {
+            return Err("invalid attachment file".to_string());
+        }
+        let mut buf = Vec::with_capacity((st.st_size as usize).min(MAX_CHAT_ATTACHMENT_BYTES));
+        std::fs::File::from(raw_fd)
+            .take((MAX_CHAT_ATTACHMENT_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| "failed to read attachment".to_string())?;
+        if buf.len() > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err("attachment exceeds max size".to_string());
+        }
+        Ok(buf)
+    }
+    #[cfg(not(unix))]
+    {
+        let p = dir.join(file);
+        let meta = std::fs::symlink_metadata(&p)
+            .map_err(|_| format!("attachment '{file}' not found"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err("invalid attachment file".to_string());
+        }
+        std::fs::read(&p).map_err(|_| "failed to read attachment".to_string())
+    }
+}
+
+fn verify_attachment_metadata(state_dir: &FsPath, att: &ChatAttachmentRef) -> Result<ChatAttachmentRef, String> {
+    if !is_valid_attachment_file(&att.file) {
+        return Err(format!("invalid attachment file '{}'", att.file));
+    }
+    let Some((canonical_mime, is_image)) = attachment_mime_for_file(&att.file) else {
+        return Err(format!("unsupported attachment extension '{}'", att.file));
+    };
+    let dir = chat_attachments_dir(state_dir)?;
+    #[cfg(unix)]
+    let size = {
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::{fstat, Mode, SFlag};
+        let dir_fd = crate::settings::open_verified_dir_fd(&dir)?;
+        let raw_fd = openat(
+            &dir_fd,
+            att.file.as_str(),
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| format!("attachment '{}' does not exist", att.file))?;
+        let st = fstat(&raw_fd).map_err(|_| format!("failed to stat attachment '{}'", att.file))?;
+        if !SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFREG)
+            || st.st_size < 0
+            || st.st_size as usize > MAX_CHAT_ATTACHMENT_BYTES
+        {
+            return Err(format!("attachment '{}' is invalid", att.file));
+        }
+        st.st_size as u64
+    };
+    #[cfg(not(unix))]
+    let size = {
+        let meta = std::fs::symlink_metadata(dir.join(&att.file))
+            .map_err(|_| format!("attachment '{}' does not exist", att.file))?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err(format!("attachment '{}' is invalid", att.file));
+        }
+        meta.len()
+    };
+    let safe_name = sanitize_attachment_display_name(&att.filename);
+    let stem = att
+        .file
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(&att.file);
+    Ok(ChatAttachmentRef {
+        id: stem.to_string(),
+        url: format!("/api/v1/chat/attachments/{}", att.file),
+        file: att.file.clone(),
+        filename: safe_name,
+        mime_type: canonical_mime.to_string(),
+        bytes: size,
+        is_image,
+    })
+}
+
+fn format_attachments_prompt_block(
+    state_dir: &FsPath,
+    attachments: &[ChatAttachmentRef],
+) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let dir = match chat_attachments_dir(state_dir) {
+        Ok(d) => d,
+        Err(_) => return String::new(),
+    };
+    let mut out = String::from("\n\n[Attached Files]\n");
+    for att in attachments {
+        if !is_valid_attachment_file(&att.file) {
+            continue;
+        }
+        let path = dir.join(&att.file);
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        out.push_str(&format!(
+            "- {} ({}, {} bytes): `{}`\n",
+            att.filename,
+            att.mime_type,
+            att.bytes,
+            canon.display()
+        ));
+        if !att.is_image {
+            #[cfg(unix)]
+            let read_opt: Option<Vec<u8>> = {
+                use nix::fcntl::{openat, OFlag};
+                use nix::sys::stat::Mode;
+                use std::io::Read;
+                crate::settings::open_verified_dir_fd(&dir).ok().and_then(|dir_fd| {
+                    let fd = openat(
+                        &dir_fd,
+                        att.file.as_str(),
+                        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .ok()?;
+                    let mut buf = Vec::new();
+                    std::fs::File::from(fd)
+                        .take((MAX_ATTACHMENT_TEXT_EXCERPT_BYTES as u64) + 1)
+                        .read_to_end(&mut buf)
+                        .ok()?;
+                    Some(buf)
+                })
+            };
+            #[cfg(not(unix))]
+            let read_opt: Option<Vec<u8>> = {
+                use std::io::Read;
+                std::fs::File::open(&canon).ok().and_then(|f| {
+                    let mut buf = Vec::new();
+                    f.take((MAX_ATTACHMENT_TEXT_EXCERPT_BYTES as u64) + 1)
+                        .read_to_end(&mut buf)
+                        .ok()?;
+                    Some(buf)
+                })
+            };
+            if let Some(buf) = read_opt {
+                let truncated = buf.len() > MAX_ATTACHMENT_TEXT_EXCERPT_BYTES;
+                let slice = if truncated {
+                    &buf[..MAX_ATTACHMENT_TEXT_EXCERPT_BYTES]
+                } else {
+                    &buf[..]
+                };
+                let mut end = slice.len();
+                while end > 0 && std::str::from_utf8(&slice[..end]).is_err() {
+                    end -= 1;
+                }
+                if let Ok(excerpt) = std::str::from_utf8(&slice[..end]) {
+                    let nonce = format!(
+                        "{}-{}-{}",
+                        std::process::id(),
+                        now_ms(),
+                        ATTACHMENT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                    );
+                    out.push_str(&format!("<<<TOMO_ATT_{nonce}>>>\n"));
+                    out.push_str(excerpt);
+                    if !excerpt.ends_with('\n') {
+                        out.push('\n');
+                    }
+                    if truncated {
+                        out.push_str("... [truncated at 8 KiB]\n");
+                    }
+                    out.push_str(&format!("<<<END_TOMO_ATT_{nonce}>>>\n"));
+                }
+            }
+        }
+    }
+    out.push_str("[/Attached Files]\n");
+    out
+}
+
+async fn upload_chat_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ChatAttachmentRef>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+
+    let raw_filename = headers
+        .get("x-tomo-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("attachment.txt");
+    let decoded_filename = percent_decode_header(raw_filename);
+    let filename = sanitize_attachment_display_name(&decoded_filename);
+    let ct_header = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+
+    let (ext, mime_type, is_image) = classify_chat_attachment(&filename, ct_header, &body)
+        .map_err(|e| {
+            let code = if body.len() > MAX_CHAT_ATTACHMENT_BYTES {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (code, e)
+        })?;
+
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(Sha256::digest(&body));
+    let id = hash[..32].to_string();
+    let file_name = format!("{id}.{ext}");
+
+    let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
+    let dir = chat_attachments_dir(&state_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{openat, renameat, OFlag};
+        use nix::sys::stat::{fchmod, Mode};
+        use nix::unistd::fsync;
+        let dir_fd = crate::settings::open_verified_dir_fd(&dir).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to open attachments dir: {e}"),
+            )
+        })?;
+        let seq = ATTACHMENT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+        let raw_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to create temp attachment file: {e}"),
+            )
+        })?;
+        let mut tmp_guard = crate::settings::OwnedTempFileGuard::new(&dir_fd, tmp_name.clone());
+        let _ = fchmod(&raw_fd, Mode::from_bits_truncate(0o600));
+        let mut f = std::fs::File::from(raw_fd);
+        if let Err(e) = f.write_all(&body).and_then(|()| f.sync_all()) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to write attachment file: {e}"),
+            ));
+        }
+        drop(f);
+        if let Err(e) = renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name.as_str()) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to commit attachment file: {e}"),
+            ));
+        }
+        tmp_guard.disarm();
+        let _ = fsync(&dir_fd);
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::write(dir.join(&file_name), &body).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to save attachment file: {e}"),
+            )
+        })?;
+    }
+
+    Ok(Json(ChatAttachmentRef {
+        id,
+        url: format!("/api/v1/chat/attachments/{file_name}"),
+        file: file_name,
+        filename,
+        mime_type: mime_type.to_string(),
+        bytes: body.len() as u64,
+        is_image,
+    }))
+}
+
+async fn serve_chat_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(file): Path<String>,
+) -> Response {
+    if let Err((code, msg)) = verify_arbiter_request(&headers, &state) {
+        return (code, msg.to_string()).into_response();
+    }
+    if !is_valid_attachment_file(&file) {
+        return (StatusCode::BAD_REQUEST, "invalid attachment filename").into_response();
+    }
+    let Some((content_type, _is_image)) = attachment_mime_for_file(&file) else {
+        return (StatusCode::BAD_REQUEST, "unsupported attachment extension").into_response();
+    };
+    let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
+    let dir = match chat_attachments_dir(&state_dir) {
+        Ok(d) => d,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    #[cfg(unix)]
+    let bytes = {
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::{fstat, Mode, SFlag};
+        use std::io::Read;
+        let Ok(dir_fd) = crate::settings::open_verified_dir_fd(&dir) else {
+            return (StatusCode::NOT_FOUND, "attachment not found").into_response();
+        };
+        let Ok(raw_fd) = openat(
+            &dir_fd,
+            file.as_str(),
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return (StatusCode::NOT_FOUND, "attachment not found").into_response();
+        };
+        let Ok(st) = fstat(&raw_fd) else {
+            return (StatusCode::NOT_FOUND, "attachment not found").into_response();
+        };
+        if !SFlag::from_bits_truncate(st.st_mode).contains(SFlag::S_IFREG)
+            || st.st_size < 0
+            || st.st_size as usize > MAX_CHAT_ATTACHMENT_BYTES
+        {
+            return (StatusCode::BAD_REQUEST, "invalid attachment file").into_response();
+        }
+        let mut f = std::fs::File::from(raw_fd);
+        let mut buf = Vec::with_capacity((st.st_size as usize).min(MAX_CHAT_ATTACHMENT_BYTES));
+        if f.read_to_end(&mut buf).is_err() {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to read attachment",
+            )
+                .into_response();
+        }
+        buf
+    };
+    #[cfg(not(unix))]
+    let bytes = match std::fs::read(dir.join(&file)) {
+        Ok(b) if b.len() <= MAX_CHAT_ATTACHMENT_BYTES => b,
+        _ => return (StatusCode::NOT_FOUND, "attachment not found").into_response(),
+    };
+    let mut resp = bytes.into_response();
+    let hdrs = resp.headers_mut();
+    hdrs.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    hdrs.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    hdrs.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'"),
+    );
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
+    resp
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PutBotMemoryRequest {
+    pub content: String,
+    #[serde(default)]
+    pub expected_updated_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AppendBotMemoryRequest {
+    pub note: String,
+}
+
+async fn list_skills(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let skills = tokio::task::spawn_blocking(discover_local_skills)
+        .await
+        .unwrap_or_default();
+    Ok(Json(serde_json::json!({ "skills": skills })))
+}
+
+async fn bot_get_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+) -> Result<Json<BotMemoryRecord>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotMemoryStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let rec = store
+        .read(&bot_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(rec))
+}
+
+async fn bot_put_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+    Json(req): Json<PutBotMemoryRequest>,
+) -> Result<Json<BotMemoryRecord>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotMemoryStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let rec = store
+        .write_if_match(&bot_id, &req.content, req.expected_updated_at_ms)
+        .map_err(|(is_conflict, e)| {
+            if is_conflict {
+                (StatusCode::CONFLICT, e)
+            } else {
+                (StatusCode::BAD_REQUEST, e)
+            }
+        })?;
+    Ok(Json(rec))
+}
+
+async fn bot_append_memory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+    Json(req): Json<AppendBotMemoryRequest>,
+) -> Result<Json<BotMemoryRecord>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let store = BotMemoryStore::from_settings_path(&state.settings_path)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    store
+        .ensure_safe_for_repo(&auth_repo)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let rec = store
+        .append(&bot_id, &req.note)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(Json(rec))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4925,16 +5936,22 @@ async fn execute_dispatch_plan(
     let mut linked_wids: Vec<u64> = Vec::new();
     let mut linked_aids: Vec<u64> = Vec::new();
 
+    let auth_repo_for_acl = state.kernel.lock().await.authoritative_repo.clone();
     for step in &mut plan.steps {
-        if step.action != DispatchAction::DirectReply
-            && !live_candidates.iter().any(|b| b.id == step.bot_id)
-        {
-            step.status = DispatchStepStatus::Failed;
-            step.error = Some(format!(
-                "bot '{}' is no longer an enabled member of channel '{channel_id}'",
-                step.bot_id
-            ));
-            continue;
+        if step.action != DispatchAction::DirectReply {
+            let Some(bot_cfg) = live_candidates.iter().find(|b| b.id == step.bot_id) else {
+                step.status = DispatchStepStatus::Failed;
+                step.error = Some(format!(
+                    "bot '{}' is no longer an enabled member of channel '{channel_id}'",
+                    step.bot_id
+                ));
+                continue;
+            };
+            if let Err(acl_err) = check_bot_repo_allowed(bot_cfg, &auth_repo_for_acl) {
+                step.status = DispatchStepStatus::Failed;
+                step.error = Some(acl_err);
+                continue;
+            }
         }
 
         match step.action {
@@ -5183,14 +6200,56 @@ async fn chat_post_message(
 
     validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let content = req.content.trim().to_string();
-    if content.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "content must not be empty".to_string()));
+    if content.is_empty() && req.attachments.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "content must not be empty when no attachments are provided".to_string(),
+        ));
     }
     if content.len() > MAX_CHAT_MESSAGE_BYTES || content.contains('\0') {
         return Err((
             StatusCode::BAD_REQUEST,
             format!("content must be <= {MAX_CHAT_MESSAGE_BYTES} bytes without NUL bytes"),
         ));
+    }
+
+    if req.attachments.len() > MAX_CHAT_ATTACHMENTS_PER_MSG {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("too many attachments (max {MAX_CHAT_ATTACHMENTS_PER_MSG})"),
+        ));
+    }
+    let (state_dir, auth_repo) = {
+        let k = state.kernel.lock().await;
+        reject_if_shutting_down(&state)?;
+        (k.state_dir().to_path_buf(), k.authoritative_repo.clone())
+    };
+    // F-01: When `repo_path` is explicitly provided in the JSON body, enforce canonical match
+    // against this router's authoritative repository (fail closed with 409 on mismatch).
+    if let Some(ref raw_rp) = req.repo_path {
+        let trimmed = raw_rp.trim();
+        if !trimmed.is_empty() {
+            let req_canon = std::fs::canonicalize(trimmed)
+                .unwrap_or_else(|_| PathBuf::from(trimmed));
+            let auth_canon = std::fs::canonicalize(&auth_repo)
+                .unwrap_or_else(|_| auth_repo.clone());
+            if req_canon != auth_canon {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "request repo_path '{}' does not match target repository '{}'",
+                        req_canon.display(),
+                        auth_canon.display()
+                    ),
+                ));
+            }
+        }
+    }
+    let mut validated_attachments = Vec::with_capacity(req.attachments.len());
+    for att in &req.attachments {
+        let verified = verify_attachment_metadata(&state_dir, att)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        validated_attachments.push(verified);
     }
 
     let settings_snap = state.settings.read().await.clone();
@@ -5205,19 +6264,30 @@ async fn chat_post_message(
         .auto_dispatch
         .unwrap_or(settings_snap.superagent_auto_dispatch);
 
+    let stored_content = if content.is_empty() {
+        validated_attachments
+            .iter()
+            .map(|a| format!("[attachment: {}]", a.filename))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        content.clone()
+    };
+
     let user_message = {
         let mut store = state.chat_store.lock().await;
-        let msg = store.append_message(
+        let msg = store.append_message_with_attachments(
             channel_id.clone(),
             ChatRole::User,
             None,
             state.human_principal.clone(),
-            content.clone(),
+            stored_content.clone(),
             now_ms(),
             None,
             Vec::new(),
             Vec::new(),
             false,
+            validated_attachments.clone(),
         );
         store
             .save()
@@ -5227,9 +6297,17 @@ async fn chat_post_message(
 
     let installed_clis = state.installed_clis.read().await.clone();
     let repo_status = build_repo_status_summary(&state).await;
-    let (state_dir, auth_repo) = {
-        let k = state.kernel.lock().await;
-        (k.state_dir().to_path_buf(), k.authoritative_repo.clone())
+    let attachment_prompt_block =
+        format_attachments_prompt_block(&state_dir, &validated_attachments);
+    let planner_content = if attachment_prompt_block.is_empty() {
+        stored_content
+    } else {
+        let names = validated_attachments
+            .iter()
+            .map(|a| a.filename.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{stored_content}\n[Attachments: {names}]")
     };
     let planner_config = LlmPlannerConfig {
         state_dir: Some(state_dir),
@@ -5243,7 +6321,7 @@ async fn chat_post_message(
     };
     let plan_req = PlanRequest {
         channel_id: channel_id.clone(),
-        content,
+        content: planner_content,
         router_mode: effective_router_mode,
         force_mock: req.force_mock,
         bots: settings_snap.bots.clone(),
@@ -5255,6 +6333,13 @@ async fn chat_post_message(
     let mut plan_out = plan_dispatch(&plan_req)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if !attachment_prompt_block.is_empty() {
+        for step in &mut plan_out.plan.steps {
+            if step.action != DispatchAction::DirectReply {
+                step.prompt.push_str(&attachment_prompt_block);
+            }
+        }
+    }
 
     let (reply_role, reply_bot_id, reply_author) = if let Some(dm_bid) =
         channel_id.strip_prefix("bot:")
@@ -5613,11 +6698,155 @@ pub fn build_router(state: AppState) -> Router {
             post(chat_confirm_message),
         )
         .route("/api/v1/chat/organization", put(chat_update_organization))
+        .route(
+            "/api/v1/chat/attachments",
+            post(upload_chat_attachment)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_CHAT_ATTACHMENT_BYTES)),
+        )
+        .route(
+            "/api/v1/chat/attachments/{file}",
+            get(serve_chat_attachment),
+        )
+        // Universal Agent Skills Discovery
+        .route("/api/v1/skills", get(list_skills))
+        // Bot Persistent Memory Routes
+        .route(
+            "/api/v1/bots/{bot_id}/memory",
+            get(bot_get_memory).put(bot_put_memory),
+        )
+        .route(
+            "/api/v1/bots/{bot_id}/memory/append",
+            post(bot_append_memory),
+        )
         .with_state(state);
 
     if allow_tauri_origin {
         router.layer(middleware::from_fn(tauri_cors_middleware))
     } else {
         router
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_attachment_classification_enforces_magic_bytes_utf8_and_limits() {
+        // Valid PNG magic bytes
+        let png = b"\x89PNG\r\n\x1a\nfake-body";
+        assert_eq!(
+            classify_chat_attachment("shot.png", "image/png", png).unwrap(),
+            ("png", "image/png", true)
+        );
+        // Valid JPEG magic bytes
+        let jpg = b"\xff\xd8\xff\xe0fake";
+        assert_eq!(
+            classify_chat_attachment("photo.jpeg", "image/jpeg", jpg).unwrap(),
+            ("jpg", "image/jpeg", true)
+        );
+        // Valid WebP magic bytes
+        let webp = b"RIFF\x12\x34\x56\x78WEBPdata";
+        assert_eq!(
+            classify_chat_attachment("pic.webp", "image/webp", webp).unwrap(),
+            ("webp", "image/webp", true)
+        );
+        // Spoofed PNG / SVG / HTML-as-image must be rejected
+        assert!(classify_chat_attachment("spoof.png", "image/png", b"<html>hi</html>").is_err());
+        assert!(classify_chat_attachment("evil.svg", "image/svg+xml", b"<svg/>").is_err());
+        assert!(classify_chat_attachment("fake.txt", "image/png", b"plain text").is_err());
+
+        // Safe UTF-8 text/code files accepted
+        assert_eq!(
+            classify_chat_attachment("notes.md", "text/markdown", b"# Hello\n").unwrap(),
+            ("md", "text/markdown; charset=utf-8", false)
+        );
+        assert_eq!(
+            classify_chat_attachment("main.rs", "text/plain", b"fn main() {}\n").unwrap(),
+            ("rs", "text/plain; charset=utf-8", false)
+        );
+        // Invalid UTF-8 & NUL bytes rejected
+        assert!(classify_chat_attachment("bad.txt", "text/plain", &[0xff, 0xfe]).is_err());
+        assert!(classify_chat_attachment("nul.txt", "text/plain", b"abc\0def").is_err());
+        // Disallowed extension rejected
+        assert!(classify_chat_attachment("run.sh", "text/plain", b"echo hi").is_err());
+        // Empty payload rejected
+        assert!(classify_chat_attachment("empty.txt", "text/plain", b"").is_err());
+    }
+
+    #[test]
+    fn chat_attachment_filename_validation_and_excerpt_truncation() {
+        assert!(is_valid_attachment_file("0123456789abcdef0123456789abcdef.png"));
+        assert!(is_valid_attachment_file("0123456789abcdef.rs"));
+        assert!(!is_valid_attachment_file("../0123456789abcdef.png"));
+        assert!(!is_valid_attachment_file("short.png"));
+        assert!(!is_valid_attachment_file("0123456789abcdef.svg"));
+        assert!(!is_valid_attachment_file("0123456789abcdef.sh"));
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = chat_attachments_dir(tmp.path()).unwrap();
+        let fname = "0123456789abcdef0123456789abcdef.txt";
+        let big_text = "a".repeat(MAX_ATTACHMENT_TEXT_EXCERPT_BYTES + 2048);
+        std::fs::write(dir.join(fname), &big_text).unwrap();
+
+        let att = ChatAttachmentRef {
+            id: "0123456789abcdef0123456789abcdef".to_string(),
+            file: fname.to_string(),
+            filename: "big.txt".to_string(),
+            mime_type: "text/plain; charset=utf-8".to_string(),
+            bytes: big_text.len() as u64,
+            is_image: false,
+            url: format!("/api/v1/chat/attachments/{fname}"),
+        };
+        let block = format_attachments_prompt_block(tmp.path(), &[att]);
+        assert!(block.contains("[Attached Files]"));
+        assert!(block.contains("big.txt"));
+        assert!(block.contains("<<<TOMO_ATT_"));
+        assert!(block.contains("... [truncated at 8 KiB]"));
+
+        // F-19: Percent-decoded Unicode header filenames.
+        assert_eq!(
+            percent_decode_header("%E9%A1%B9%E7%9B%AE.md"),
+            "项目.md"
+        );
+        // F-20: Redact raw excerpts from AttemptRuntimeMeta.prompt.
+        let redacted = redact_attachment_excerpts_for_meta(&format!("Fix bug{block}"));
+        assert!(redacted.contains("Fix bug"));
+        assert!(!redacted.contains("aaaaaaaaaa"));
+        // F-20: Server-verified metadata overwrites spoofed client fields & rejects missing file.
+        let spoofed = ChatAttachmentRef {
+            id: "fake".to_string(),
+            file: fname.to_string(),
+            filename: "big.txt".to_string(),
+            mime_type: "image/png".to_string(),
+            bytes: 1,
+            is_image: true,
+            url: "/evil".to_string(),
+        };
+        let verified = verify_attachment_metadata(tmp.path(), &spoofed).unwrap();
+        assert_eq!(verified.bytes, big_text.len() as u64);
+        assert!(!verified.is_image);
+        assert_eq!(verified.mime_type, "text/plain; charset=utf-8");
+        assert_eq!(verified.url, format!("/api/v1/chat/attachments/{fname}"));
+        let mut missing = spoofed.clone();
+        missing.file = "fedcba9876543210fedcba9876543210.png".to_string();
+        assert!(verify_attachment_metadata(tmp.path(), &missing).is_err());
+
+        // F-20: Stage image attachment into private read-only tempdir and clean up on drop.
+        let img_name = "11112222333344445555666677778888.png";
+        let img_bytes = b"\x89PNG\r\n\x1a\nimg";
+        std::fs::write(dir.join(img_name), img_bytes).unwrap();
+        let img_abs = std::fs::canonicalize(dir.join(img_name)).unwrap();
+        let img_prompt = format!("Look at `{}`", img_abs.display());
+        let staged_dir_path;
+        {
+            let (rewritten, guard) =
+                stage_image_attachments_for_turn(tmp.path(), 99, &img_prompt).unwrap();
+            assert!(!rewritten.contains(&img_abs.to_string_lossy().to_string()));
+            assert!(rewritten.contains("tomo-att-99-"));
+            staged_dir_path = guard.dir.clone();
+            assert!(staged_dir_path.join(img_name).is_file());
+        }
+        assert!(!staged_dir_path.exists());
     }
 }

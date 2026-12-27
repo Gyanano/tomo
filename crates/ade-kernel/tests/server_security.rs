@@ -2196,14 +2196,14 @@ async fn tauri_origin_opt_in_accepts_tauri_cors_and_enforces_security() {
                 .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
                 .and_then(|v| v.to_str().ok()),
-            Some("Content-Type, X-ADE-Arbiter-Token")
+            Some("Content-Type, X-ADE-Arbiter-Token, X-TOMO-Repo, X-TOMO-Filename")
         );
         assert_eq!(
             preflight
                 .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_METHODS)
                 .and_then(|v| v.to_str().ok()),
-            Some("GET, POST, PUT, OPTIONS")
+            Some("GET, POST, PUT, DELETE, OPTIONS")
         );
         assert_eq!(
             preflight

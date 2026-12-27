@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
   ArrowRight,
@@ -7,14 +7,17 @@ import {
   CheckCircle,
   FlowArrow,
   GitMerge,
+  Paperclip,
   PencilSimple,
   SidebarSimple,
   SpinnerGap,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
+import { fetchChatAttachmentBlob, uploadChatAttachment } from "@/lib/api";
 import type {
   BotProfile,
+  ChatAttachmentRef,
   ChatGroup,
   ChatMessage,
   ChatStateResponse,
@@ -24,6 +27,7 @@ import type {
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
+import { toast } from "@/components/ui/sonner";
 import { useI18n } from "@/lib/i18n";
 import { getAvailableBots, resolveBotForAttempt } from "@/lib/bots";
 import {
@@ -120,6 +124,9 @@ function detectMentionTrigger(
   };
 }
 
+const MAX_ATTACHMENTS = 8;
+const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+
 interface ChatViewProps {
   drafts: Record<string, string>;
   setDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
@@ -127,12 +134,18 @@ interface ChatViewProps {
   chatState: ChatStateResponse | null;
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
+  token?: string | null;
+  repoPath?: string | null;
   hasToken: boolean;
   sendingChannels: Record<string, boolean>;
   confirmingIds: Record<number, boolean>;
   busyAction: string | null;
   chatOrgBusy?: boolean;
-  onSendMessage: (channelId: string, content: string) => Promise<boolean>;
+  onSendMessage: (
+    channelId: string,
+    content: string,
+    attachments?: ChatAttachmentRef[],
+  ) => Promise<boolean>;
   onConfirmDispatch: (messageId: number) => Promise<void>;
   onToggleAutoDispatch: (next: boolean) => void;
   onChangeRouterMode: (mode: SuperAgentRouterMode) => void;
@@ -155,6 +168,8 @@ export function ChatView({
   chatState,
   views,
   settings,
+  token = null,
+  repoPath = null,
   hasToken,
   sendingChannels,
   confirmingIds,
@@ -185,10 +200,21 @@ export function ChatView({
   const [channelMentions, setChannelMentions] = useState<
     Record<string, string[]>
   >({});
+  const [channelAttachments, setChannelAttachments] = useState<
+    Record<string, ChatAttachmentRef[]>
+  >({});
+  const [uploadingCounts, setUploadingCounts] = useState<
+    Record<string, number>
+  >({});
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mentionJustAcceptedRef = useRef(false);
 
   const draft = drafts[channelId] ?? "";
   const sending = Boolean(sendingChannels[channelId]);
+  const pendingAttachments = channelAttachments[channelId] ?? [];
+  const uploadingCount = uploadingCounts[channelId] ?? 0;
+  const isUploading = uploadingCount > 0;
 
   const setDraftForChannel = (
     cid: string,
@@ -289,25 +315,96 @@ export function ChatView({
     });
   };
 
+  const uploadAttachmentFiles = async (files: File[]) => {
+    if (!hasToken || files.length === 0) return;
+    const cid = channelId;
+    const currentTotal =
+      (channelAttachments[cid]?.length ?? 0) + (uploadingCounts[cid] ?? 0);
+    const remainingSlots = Math.max(0, MAX_ATTACHMENTS - currentTotal);
+    if (remainingSlots <= 0) {
+      toast.error(t("chat.attachmentTooMany"));
+      return;
+    }
+    const validFiles: File[] = [];
+    for (const file of files) {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        toast.error(t("chat.attachmentTooLarge"), { description: file.name });
+        continue;
+      }
+      if (validFiles.length >= remainingSlots) {
+        toast.error(t("chat.attachmentTooMany"));
+        break;
+      }
+      validFiles.push(file);
+    }
+    if (validFiles.length === 0) return;
+    setUploadingCounts((prev) => ({
+      ...prev,
+      [cid]: (prev[cid] ?? 0) + validFiles.length,
+    }));
+    await Promise.all(
+      validFiles.map(async (file) => {
+        try {
+          const ref = await uploadChatAttachment(token, file, repoPath);
+          setChannelAttachments((prev) => ({
+            ...prev,
+            [cid]: [...(prev[cid] ?? []), ref],
+          }));
+        } catch (err) {
+          toast.error(t("chat.attachmentUploadFailed"), {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          setUploadingCounts((prev) => ({
+            ...prev,
+            [cid]: Math.max(0, (prev[cid] ?? 1) - 1),
+          }));
+        }
+      }),
+    );
+  };
+
+  const removeAttachment = (attId: string) => {
+    const cid = channelId;
+    setChannelAttachments((prev) => ({
+      ...prev,
+      [cid]: (prev[cid] ?? []).filter((a) => a.id !== attId),
+    }));
+  };
+
   const handleSubmit = async () => {
     const cid = channelId;
     const rawText = (drafts[cid] ?? "").trim();
+    const attachments = channelAttachments[cid] ?? [];
     const chipBots = (channelMentions[cid] ?? [])
       .map((id) => botById.get(id))
       .filter((b): b is BotProfile => Boolean(b));
-    if (!rawText || !hasToken || sendingChannels[cid]) return;
+    if (
+      (!rawText && attachments.length === 0) ||
+      !hasToken ||
+      sendingChannels[cid] ||
+      (uploadingCounts[cid] ?? 0) > 0
+    )
+      return;
     const prefixTokens = chipBots
       .map((b) => `@${b.name}`)
       .filter((tok) => !rawText.includes(tok));
     const outgoing =
       prefixTokens.length > 0
-        ? `${prefixTokens.join(" ")} ${rawText}`
+        ? `${prefixTokens.join(" ")}${rawText ? ` ${rawText}` : ""}`
         : rawText;
     setMentionOpen(false);
     setMentionTrigger(null);
-    if (await onSendMessage(cid, outgoing)) {
+    if (
+      await onSendMessage(
+        cid,
+        outgoing,
+        attachments.length > 0 ? attachments : undefined,
+      )
+    ) {
       setDraftForChannel(cid, (current) => (current === draft ? "" : current));
       setChannelMentions((prev) => ({ ...prev, [cid]: [] }));
+      setChannelAttachments((prev) => ({ ...prev, [cid]: [] }));
     }
   };
 
@@ -614,6 +711,8 @@ export function ChatView({
                       views={views}
                       settings={settings}
                       botById={botById}
+                      token={token}
+                      repoPath={repoPath}
                       hasToken={hasToken}
                       confirming={Boolean(confirmingIds[msg.id])}
                       busyAction={busyAction}
@@ -678,6 +777,44 @@ export function ChatView({
           )}
 
           <PromptInput onSubmit={() => void handleSubmit()}>
+            {(pendingAttachments.length > 0 || isUploading) && (
+              <div
+                data-testid="chat-pending-attachments"
+                className="mb-1.5 flex flex-wrap items-center gap-1.5"
+              >
+                {pendingAttachments.map((att) => (
+                  <Badge
+                    key={att.id}
+                    variant="neutral"
+                    className="gap-1.5 rounded-full py-0.5 pl-2 pr-1 text-xs font-normal"
+                  >
+                    <Paperclip className="h-3 w-3 shrink-0" />
+                    <span className="max-w-[160px] truncate">
+                      {att.filename}
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      type="button"
+                      aria-label={`${t("chat.removeAttachment")} ${att.filename}`}
+                      onClick={() => removeAttachment(att.id)}
+                      className="h-4 w-4 rounded-full p-0 text-fg-subtle hover:bg-bg-hover hover:text-fg"
+                    >
+                      <X className="h-2.5 w-2.5" weight="bold" />
+                    </Button>
+                  </Badge>
+                ))}
+                {isUploading && (
+                  <Badge
+                    variant="info"
+                    className="gap-1 rounded-full px-2 py-0.5 text-[11px]"
+                  >
+                    <SpinnerGap className="h-3 w-3 animate-spin" />
+                    <span>{t("chat.uploadingAttachment")}</span>
+                  </Badge>
+                )}
+              </div>
+            )}
             {activeMentionBots.length > 0 && (
               <div
                 data-testid="mention-chips"
@@ -710,9 +847,31 @@ export function ChatView({
               ref={textareaRef}
               value={draft}
               onChange={(e) => {
-                const val = e.target.value;
+                let val = e.target.value;
+                if (mentionJustAcceptedRef.current) {
+                  mentionJustAcceptedRef.current = false;
+                  const pos = e.target.selectionStart ?? val.length;
+                  if (pos > 0 && val[pos - 1] === "\n") {
+                    val = val.slice(0, pos - 1) + val.slice(pos);
+                  }
+                }
                 setDraftForChannel(channelId, val);
                 syncMentionTrigger(val, e.target.selectionStart);
+              }}
+              onPaste={(e) => {
+                if (!hasToken) return;
+                const items = Array.from(e.clipboardData?.items ?? []);
+                const imageFiles: File[] = [];
+                for (const item of items) {
+                  if (item.kind === "file" && item.type.startsWith("image/")) {
+                    const f = item.getAsFile();
+                    if (f) imageFiles.push(f);
+                  }
+                }
+                if (imageFiles.length > 0) {
+                  e.preventDefault();
+                  void uploadAttachmentFiles(imageFiles);
+                }
               }}
               onClick={(e) => {
                 syncMentionTrigger(
@@ -752,7 +911,28 @@ export function ChatView({
                 if (mentionTrigger !== null && !e.nativeEvent.isComposing) {
                   if (e.key === "Escape") {
                     e.preventDefault();
+                    e.stopPropagation();
                     setMentionTrigger(null);
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === "Tab") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (filteredMentions.length > 0) {
+                      const picked =
+                        filteredMentions[
+                          Math.min(mentionIndex, filteredMentions.length - 1)
+                        ];
+                      if (picked) {
+                        mentionJustAcceptedRef.current = true;
+                        insertMentionFromTrigger(picked);
+                        requestAnimationFrame(() => {
+                          mentionJustAcceptedRef.current = false;
+                        });
+                      }
+                    } else if (e.key === "Enter") {
+                      setMentionTrigger(null);
+                    }
                     return;
                   }
                   if (filteredMentions.length > 0) {
@@ -772,15 +952,6 @@ export function ChatView({
                       );
                       return;
                     }
-                    if (e.key === "Enter" || e.key === "Tab") {
-                      e.preventDefault();
-                      const picked =
-                        filteredMentions[
-                          Math.min(mentionIndex, filteredMentions.length - 1)
-                        ];
-                      if (picked) insertMentionFromTrigger(picked);
-                      return;
-                    }
                   }
                 }
               }}
@@ -795,6 +966,36 @@ export function ChatView({
             />
             <PromptInputToolbar>
               <PromptInputTools className="shrink-0">
+                {/* shadcn-file-input */}
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const list = Array.from(e.target.files ?? []);
+                    e.target.value = "";
+                    if (list.length > 0) {
+                      void uploadAttachmentFiles(list);
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  className="h-8 w-8 rounded-full border border-border-strong"
+                  disabled={!hasToken || isUploading}
+                  aria-label={t("chat.attachFile")}
+                  title={t("chat.attachFile")}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  {isUploading ? (
+                    <SpinnerGap size={15} className="animate-spin" />
+                  ) : (
+                    <Paperclip size={15} />
+                  )}
+                </Button>
                 <Popover open={mentionOpen} onOpenChange={setMentionOpen}>
                   <PopoverTrigger asChild>
                     <Button
@@ -899,7 +1100,12 @@ export function ChatView({
               <PromptInputSubmit
                 status={sending ? "submitted" : "ready"}
                 locked={!hasToken}
-                disabled={!hasToken || !draft.trim() || sending}
+                disabled={
+                  !hasToken ||
+                  (!draft.trim() && pendingAttachments.length === 0) ||
+                  sending ||
+                  isUploading
+                }
                 ariaLabel={t("chat.send")}
               />
             </PromptInputToolbar>
@@ -917,6 +1123,8 @@ function ChatMessageRow({
   views,
   settings,
   botById,
+  token,
+  repoPath,
   hasToken,
   confirming,
   busyAction,
@@ -929,6 +1137,8 @@ function ChatMessageRow({
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
   botById: Map<string, BotProfile>;
+  token: string | null;
+  repoPath: string | null;
   hasToken: boolean;
   confirming: boolean;
   busyAction: string | null;
@@ -996,6 +1206,38 @@ function ChatMessageRow({
           from={isUser ? "user" : "assistant"}
           text={message.content}
         />
+        {message.attachments && message.attachments.length > 0 && (
+          <div
+            data-testid={`message-attachments-${message.id}`}
+            className={cn(
+              "flex flex-wrap gap-2",
+              isUser && "justify-end",
+            )}
+          >
+            {message.attachments.map((att) => {
+              if (att.is_image) {
+                return (
+                  <AuthenticatedAttachmentImage
+                    key={att.id}
+                    attachment={att}
+                    token={token}
+                    repoPath={repoPath}
+                  />
+                );
+              }
+              return (
+                <Badge
+                  key={att.id}
+                  variant="neutral"
+                  className="gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-normal"
+                >
+                  <Paperclip className="h-3 w-3 shrink-0" />
+                  <span className="max-w-[200px] truncate">{att.filename}</span>
+                </Badge>
+              );
+            })}
+          </div>
+        )}
         <MessageActions className="-mt-1 h-5">
           {isUser && (
             <span className="text-[10px] text-muted-foreground">{relTime}</span>
@@ -1035,6 +1277,91 @@ function ChatMessageRow({
         )}
       </div>
     </Message>
+  );
+}
+
+function AuthenticatedAttachmentImage({
+  attachment,
+  token,
+  repoPath,
+}: {
+  attachment: ChatAttachmentRef;
+  token: string | null;
+  repoPath: string | null;
+}) {
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let reader: FileReader | null = null;
+    let cancelled = false;
+    setDataUrl(null);
+    setFailed(false);
+    const url =
+      attachment.url ||
+      `/api/v1/chat/attachments/${encodeURIComponent(attachment.file)}`;
+    fetchChatAttachmentBlob(url, token, repoPath, controller.signal)
+      .then((blob) => {
+        if (cancelled) return;
+        const mime = (blob.type || attachment.mime_type || "").toLowerCase();
+        if (!mime.startsWith("image/") || mime.includes("svg")) {
+          setFailed(true);
+          return;
+        }
+        const safeBlob =
+          blob.type && blob.type.toLowerCase().startsWith("image/")
+            ? blob
+            : new Blob([blob], { type: mime });
+        reader = new FileReader();
+        reader.onload = () => {
+          if (cancelled) return;
+          if (
+            typeof reader?.result === "string" &&
+            reader.result.startsWith("data:image/")
+          ) {
+            setDataUrl(reader.result);
+          } else {
+            setFailed(true);
+          }
+        };
+        reader.onerror = () => {
+          if (!cancelled) setFailed(true);
+        };
+        reader.readAsDataURL(safeBlob);
+      })
+      .catch(() => {
+        if (!cancelled && !controller.signal.aborted) {
+          setFailed(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (reader && reader.readyState === FileReader.LOADING) {
+        reader.abort();
+      }
+    };
+  }, [attachment.file, attachment.url, attachment.mime_type, token, repoPath]);
+
+  if (failed || !dataUrl) {
+    return (
+      <Badge
+        variant="neutral"
+        className="gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-normal"
+      >
+        <Paperclip className="h-3 w-3 shrink-0" />
+        <span className="max-w-[200px] truncate">{attachment.filename}</span>
+      </Badge>
+    );
+  }
+
+  return (
+    <img
+      src={dataUrl}
+      alt={attachment.filename}
+      className="max-h-56 max-w-full rounded-xl border border-border object-contain"
+    />
   );
 }
 

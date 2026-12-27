@@ -73,6 +73,8 @@ pub const ALLOWED_BOT_DRIVERS: &[&str] = &[
 ];
 pub const MAX_WORKFLOWS: usize = 20;
 pub const MAX_BOTS: usize = 20;
+pub const MAX_ALLOWED_REPO_PATHS: usize = 16;
+pub const MAX_BOT_SKILLS: usize = 32;
 pub const MAX_CHAT_CATEGORIES: usize = 64;
 pub const MAX_CHAT_GROUPS: usize = 64;
 pub const MAX_PINNED_CHANNELS: usize = 64;
@@ -189,6 +191,12 @@ pub struct BotProfile {
     pub enabled: bool,
     #[serde(default)]
     pub builtin: bool,
+    #[serde(default)]
+    pub default_repo_path: Option<String>,
+    #[serde(default)]
+    pub allowed_repo_paths: Vec<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -416,6 +424,9 @@ pub fn default_bots() -> Vec<BotProfile> {
             persona_prompt: "Focus on clean architecture, invariants, edge cases, and minimal modular changes.".to_string(),
             enabled: true,
             builtin: true,
+            default_repo_path: None,
+            allowed_repo_paths: Vec::new(),
+            skills: Vec::new(),
         },
         BotProfile {
             id: "bot-codex".to_string(),
@@ -427,6 +438,9 @@ pub fn default_bots() -> Vec<BotProfile> {
             persona_prompt: "Prioritize backend correctness, concurrency safety, strict validation, and rigorous code review.".to_string(),
             enabled: true,
             builtin: true,
+            default_repo_path: None,
+            allowed_repo_paths: Vec::new(),
+            skills: Vec::new(),
         },
         BotProfile {
             id: "bot-ui".to_string(),
@@ -438,6 +452,9 @@ pub fn default_bots() -> Vec<BotProfile> {
             persona_prompt: "Craft minimalist, high-contrast, accessible UI with symmetric spacing and fluid physical motion.".to_string(),
             enabled: true,
             builtin: true,
+            default_repo_path: None,
+            allowed_repo_paths: Vec::new(),
+            skills: Vec::new(),
         },
         BotProfile {
             id: "bot-mock".to_string(),
@@ -449,6 +466,9 @@ pub fn default_bots() -> Vec<BotProfile> {
             persona_prompt: "Offline mock teammate for rapid workflow rehearsals and sandbox verification.".to_string(),
             enabled: true,
             builtin: true,
+            default_repo_path: None,
+            allowed_repo_paths: Vec::new(),
+            skills: Vec::new(),
         },
     ]
 }
@@ -527,6 +547,28 @@ impl UserSettings {
             bot.name = bot.name.trim().to_string();
             bot.role = bot.role.trim().to_string();
             bot.persona_prompt = bot.persona_prompt.trim().to_string();
+            bot.default_repo_path = bot
+                .default_repo_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let mut deduped_repos = Vec::with_capacity(bot.allowed_repo_paths.len());
+            for rp in &bot.allowed_repo_paths {
+                let r = rp.trim();
+                if !r.is_empty() && !deduped_repos.iter().any(|x| x == r) {
+                    deduped_repos.push(r.to_string());
+                }
+            }
+            bot.allowed_repo_paths = deduped_repos;
+            let mut deduped_skills = Vec::with_capacity(bot.skills.len());
+            for sk in &bot.skills {
+                let s = sk.trim();
+                if !s.is_empty() && !deduped_skills.iter().any(|x| x == s) {
+                    deduped_skills.push(s.to_string());
+                }
+            }
+            bot.skills = deduped_skills;
         }
         for cat in &mut copy.chat_categories {
             cat.id = cat.id.trim().to_string();
@@ -614,6 +656,31 @@ impl UserSettings {
             }
         }
         map
+    }
+}
+
+/// Enforces `BotProfile.allowed_repo_paths` against `canonical_repo` (F-02).
+/// An empty allowlist allows all mounted repositories; a non-empty allowlist requires an
+/// exact canonical path match (never conflates distinct paths on case-sensitive volumes).
+pub fn check_bot_repo_allowed(bot: &BotProfile, canonical_repo: &Path) -> Result<(), String> {
+    if bot.allowed_repo_paths.is_empty() {
+        return Ok(());
+    }
+    let target = std::fs::canonicalize(canonical_repo)
+        .unwrap_or_else(|_| canonical_repo.to_path_buf());
+    let allowed = bot.allowed_repo_paths.iter().any(|raw| {
+        let p = Path::new(raw.trim());
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        canon == target
+    });
+    if allowed {
+        Ok(())
+    } else {
+        Err(format!(
+            "bot '{}' is not permitted to run on repository '{}'",
+            bot.id,
+            target.display()
+        ))
     }
 }
 
@@ -1086,6 +1153,7 @@ pub fn validate_settings(
     }
 
     let mut seen_bot_ids = BTreeSet::new();
+    let mut seen_bot_ids_lower = BTreeSet::new();
     for bot in &settings.bots {
         if bot.id != bot.id.trim() {
             return Err(format!(
@@ -1094,19 +1162,15 @@ pub fn validate_settings(
             ));
         }
         let id = bot.id.as_str();
-        if id.is_empty() || id.len() > 64 {
-            return Err("bot id must be 1..=64 characters".to_string());
-        }
-        // F-18: Bot IDs appear inside `bot:<id>` channel IDs; forbid `:`, `/`, `\`, `..`, `.`.
-        if id.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '\0')
-        }) || id == "."
-            || id.contains("..")
-        {
-            return Err(format!("bot id '{id}' contains invalid characters"));
-        }
+        // F-17: Unified strict bot_id grammar shared with memory.rs (rejects leading `.`, `..`,
+        // delimiters, and case-only duplicates that collide on macOS/Windows filesystems).
+        crate::memory::validate_bot_id(id)
+            .map_err(|e| format!("bot id '{id}': {e}"))?;
         if !seen_bot_ids.insert(id.to_string()) {
             return Err(format!("duplicate bot id '{id}'"));
+        }
+        if !seen_bot_ids_lower.insert(id.to_ascii_lowercase()) {
+            return Err(format!("case-colliding duplicate bot id '{id}'"));
         }
         let name = bot.name.trim();
         if name.is_empty() || name.len() > 80 {
@@ -1145,6 +1209,42 @@ pub fn validate_settings(
             return Err(format!(
                 "bot '{id}' persona_prompt must be <= 8192 bytes without NUL bytes"
             ));
+        }
+        if let Some(ref repo) = bot.default_repo_path {
+            let trimmed = repo.trim();
+            if trimmed.is_empty()
+                || repo.chars().any(|c| c.is_control() || c == '\0')
+                || !Path::new(trimmed).is_absolute()
+            {
+                return Err(format!(
+                    "bot '{id}' default_repo_path '{repo}' must be a non-empty absolute path without control characters"
+                ));
+            }
+        }
+        if bot.allowed_repo_paths.len() > MAX_ALLOWED_REPO_PATHS {
+            return Err(format!(
+                "bot '{id}' allowed_repo_paths exceeds maximum ({MAX_ALLOWED_REPO_PATHS})"
+            ));
+        }
+        for repo in &bot.allowed_repo_paths {
+            let trimmed = repo.trim();
+            if trimmed.is_empty()
+                || repo.chars().any(|c| c.is_control() || c == '\0')
+                || !Path::new(trimmed).is_absolute()
+            {
+                return Err(format!(
+                    "bot '{id}' allowed_repo_paths entry '{repo}' must be a non-empty absolute path without control characters"
+                ));
+            }
+        }
+        if bot.skills.len() > MAX_BOT_SKILLS {
+            return Err(format!(
+                "bot '{id}' skills exceeds maximum ({MAX_BOT_SKILLS})"
+            ));
+        }
+        for sk in &bot.skills {
+            crate::memory::validate_skill_name(sk)
+                .map_err(|e| format!("bot '{id}' skill '{sk}': {e}"))?;
         }
     }
 
@@ -2150,10 +2250,87 @@ mod tests {
                     persona_prompt: String::new(),
                     enabled: true,
                     builtin: false,
+                    default_repo_path: None,
+                    allowed_repo_paths: Vec::new(),
+                    skills: Vec::new(),
                 })
                 .collect(),
             ..Default::default()
         };
         assert!(validate_settings(&too_many_bots, validate_verify_program).is_err());
+    }
+
+    #[test]
+    fn bot_skills_and_repo_binding_validation() {
+        let mut s = UserSettings::default();
+        s.bots[0].default_repo_path = Some("/Users/tester/repo".to_string());
+        s.bots[0].allowed_repo_paths = vec![
+            "/Users/tester/repo".to_string(),
+            "/Users/tester/other".to_string(),
+        ];
+        s.bots[0].skills = vec!["ego-browser".to_string(), "apple.design_1".to_string()];
+        assert!(validate_settings(&s, validate_verify_program).is_ok());
+
+        // Relative default_repo_path
+        let mut bad_repo = s.clone();
+        bad_repo.bots[0].default_repo_path = Some("relative/repo".to_string());
+        assert!(validate_settings(&bad_repo, validate_verify_program).is_err());
+
+        // Control char in allowed_repo_paths
+        let mut bad_ctrl = s.clone();
+        bad_ctrl.bots[0].allowed_repo_paths = vec!["/tmp/repo\nbad".to_string()];
+        assert!(validate_settings(&bad_ctrl, validate_verify_program).is_err());
+
+        // > 16 allowed_repo_paths
+        let mut too_many = s.clone();
+        too_many.bots[0].allowed_repo_paths = (0..17).map(|i| format!("/tmp/r{i}")).collect();
+        assert!(validate_settings(&too_many, validate_verify_program).is_err());
+
+        // Invalid skill names
+        for bad_skill in ["", "../evil", "a/b", "bad skill", "..", "."] {
+            let mut bs = s.clone();
+            bs.bots[0].skills = vec![bad_skill.to_string()];
+            assert!(
+                validate_settings(&bs, validate_verify_program).is_err(),
+                "expected skill {bad_skill:?} to be rejected"
+            );
+        }
+
+        // > 32 skills
+        let mut too_many_skills = s.clone();
+        too_many_skills.bots[0].skills = (0..33).map(|i| format!("skill-{i}")).collect();
+        assert!(validate_settings(&too_many_skills, validate_verify_program).is_err());
+
+        // Normalization dedups skills
+        let mut dup = s.clone();
+        dup.bots[0].skills = vec!["ego-browser".to_string(), " ego-browser ".to_string(), "".to_string()];
+        assert_eq!(dup.normalized().bots[0].skills, vec!["ego-browser"]);
+
+        // Backward compat: old settings.json omitting new fields deserializes with defaults
+        let old_json = r#"{"language":"en","theme":"dark"}"#;
+        let loaded: UserSettings = serde_json::from_str(old_json).unwrap();
+        assert_eq!(loaded.bots[0].default_repo_path, None);
+        assert!(loaded.bots[0].allowed_repo_paths.is_empty());
+        assert!(loaded.bots[0].skills.is_empty());
+
+        // F-02: check_bot_repo_allowed enforces canonical allowlist.
+        let tmp = TempDir::new().unwrap();
+        let allowed_dir = tmp.path().join("allowed");
+        let denied_dir = tmp.path().join("denied");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&denied_dir).unwrap();
+        let mut unrestricted = s.bots[0].clone();
+        unrestricted.allowed_repo_paths = Vec::new();
+        assert!(check_bot_repo_allowed(&unrestricted, &denied_dir).is_ok());
+
+        let mut restricted = s.bots[0].clone();
+        restricted.allowed_repo_paths = vec![allowed_dir.to_string_lossy().to_string()];
+        assert!(check_bot_repo_allowed(&restricted, &allowed_dir).is_ok());
+        assert!(check_bot_repo_allowed(&restricted, &denied_dir).is_err());
+
+        // F-17: Case-only duplicate bot IDs rejected.
+        let mut dup_case = UserSettings::default();
+        dup_case.bots[1].id = dup_case.bots[0].id.to_ascii_uppercase();
+        assert!(validate_settings(&dup_case, validate_verify_program).is_err());
     }
 }

@@ -16,6 +16,7 @@ import {
   SpinnerGap,
 } from "@phosphor-icons/react";
 import type {
+  ChatAttachmentRef,
   ChatCategory,
   ChatGroup,
   ChatStateResponse,
@@ -25,19 +26,24 @@ import type {
   KernelLocks,
   LanguageSetting,
   LiveDiffResponse,
+  ProjectSummary,
   ResolvedTheme,
   SuperAgentRouterMode,
   ThemeMode,
+  UnifiedInboxResponse,
   UpdateChatOrganizationBody,
   UserSettings,
   ViewsSnapshot,
   WsStatus,
 } from "@/lib/types";
 import {
+  ApiError,
   confirmChatDispatch,
   createTask,
   fetchLiveDiff,
+  fetchProjects,
   fetchSettings,
+  fetchUnifiedInbox,
   fetchViews,
   getChatState,
   openEditor,
@@ -45,6 +51,7 @@ import {
   redetectSettings,
   requestReview,
   saveSettings,
+  selectProject,
   sendChatMessage,
   sendCommand,
   sendFollowUp,
@@ -181,6 +188,10 @@ export function App() {
   const [settingsPath, setSettingsPath] = useState("~/.tomo/settings.json");
   const [settingsClis, setSettingsClis] = useState<string[] | null>(null);
   const [detectedEditors, setDetectedEditors] = useState<DetectedEditor[]>([]);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [unifiedInbox, setUnifiedInbox] = useState<UnifiedInboxResponse | null>(
+    null,
+  );
   const [kernelLocks, setKernelLocks] = useState<KernelLocks | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
@@ -231,7 +242,11 @@ export function App() {
     () => getIsDesktop() && !rail.autoHide,
   );
   const [drafts, setDrafts] = useState<Record<string, string>>({});
-  const schedule = useSchedule();
+  const schedule = useSchedule(
+    !isTauri || (desktopReady && activeRepoPath !== null),
+    backendEpoch,
+    token,
+  );
   const activity = useActivity(views, settings);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -248,8 +263,15 @@ export function App() {
   const chatReqEpochRef = useRef(0);
   const backendEpochRef = useRef(0);
   backendEpochRef.current = backendEpoch;
+  const activeBackendRef = useRef<{ baseUrl: string; token: string | null }>({
+    baseUrl: "",
+    token: null,
+  });
   const chatStateRef = useRef<ChatStateResponse | null>(null);
   chatStateRef.current = chatState;
+  const settingsRef = useRef<UserSettings | null>(null);
+  settingsRef.current = settings;
+  const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
   const orgQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const resolvedTheme: ResolvedTheme =
@@ -325,15 +347,21 @@ export function App() {
         if (cancelled) return;
         setRecentRepos(res.recent_repos ?? []);
         if (res.active) {
+          activeBackendRef.current = {
+            baseUrl: res.active.base_url,
+            token: res.active.token,
+          };
           setApiRuntimeConfig({
             baseUrl: res.active.base_url,
             token: res.active.token,
+            repoPath: res.active.repo_path,
           });
           setToken(res.active.token);
           setActiveRepoPath(res.active.repo_path);
           setBackendEpoch((e) => e + 1);
         } else {
-          setApiRuntimeConfig({ baseUrl: "", token: null });
+          activeBackendRef.current = { baseUrl: "", token: null };
+          setApiRuntimeConfig({ baseUrl: "", token: null, repoPath: null });
           setActiveRepoPath(null);
         }
         setDesktopReady(true);
@@ -350,56 +378,159 @@ export function App() {
     };
   }, [isTauri, t]);
 
+  const refreshProjects = useCallback(async () => {
+    if (!hasBackendConnection) return;
+    const repoEpoch = backendEpochRef.current;
+    try {
+      const data = await fetchProjects(undefined, token);
+      if (repoEpoch !== backendEpochRef.current) return;
+      setProjects(data.projects ?? []);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return;
+    }
+  }, [hasBackendConnection, token]);
+
+  const refreshUnifiedInbox = useCallback(async () => {
+    if (!hasBackendConnection) return;
+    const repoEpoch = backendEpochRef.current;
+    try {
+      const data = await fetchUnifiedInbox(undefined, token);
+      if (repoEpoch !== backendEpochRef.current) return;
+      setUnifiedInbox(data);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return;
+    }
+  }, [hasBackendConnection, token]);
+
+  const switchActiveRepo = useCallback(
+    (
+      repoPath: string,
+      opts?: {
+        baseUrl?: string;
+        nextToken?: string | null;
+        recent?: string[];
+        resetServerPrefs?: boolean;
+      },
+    ) => {
+      if (refreshTimerRef.current !== null) {
+        window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
+      }
+      const nextBase = opts?.baseUrl ?? activeBackendRef.current.baseUrl;
+      const nextToken =
+        opts?.nextToken !== undefined
+          ? opts.nextToken
+          : activeBackendRef.current.token;
+      activeBackendRef.current = { baseUrl: nextBase, token: nextToken };
+      setApiRuntimeConfig({
+        baseUrl: nextBase,
+        token: nextToken,
+        repoPath,
+      });
+      if (opts?.nextToken !== undefined) {
+        setToken(opts.nextToken);
+      }
+      if (opts?.recent) {
+        setRecentRepos(opts.recent);
+      }
+      setActiveRepoPath(repoPath);
+      setGitInitPath(null);
+
+      // Invalidate all in-flight reads and clear repo-scoped UI state cleanly.
+      hasAutoSelectedRef.current = false;
+      if (opts?.resetServerPrefs) {
+        hasAppliedServerPrefsRef.current = false;
+      }
+      lastCursorRef.current = -1;
+      setViews(null);
+      chatStateRef.current = null;
+      setChatState(null);
+      setDrafts({});
+      setActiveChannelId("superagent");
+      setActiveBotSessionId(null);
+      setLoadError(null);
+      setSelectedWorkItemId(null);
+      setSelectedAttemptId(null);
+      setComposing(true);
+      setComposerDeps([]);
+      setLiveDiff(null);
+      setBackendEpoch((e) => e + 1);
+    },
+    [],
+  );
+
   const handleOpenRepository = useCallback(
-    async (repoPath: string, autoInit = false) => {
-      if (!isTauri) return;
+    async (repoPath: string, autoInit = false): Promise<boolean> => {
+      if (!isTauri) return false;
       setOpeningRepoPath(repoPath);
       if (autoInit) setGitInitBusy(true);
       try {
         const res = await openRepository({ path: repoPath, autoInit });
-        setApiRuntimeConfig({ baseUrl: res.base_url, token: res.token });
-        setToken(res.token);
-        setActiveRepoPath(res.repo_path);
-        setRecentRepos(res.recent_repos ?? []);
-        setGitInitPath(null);
-
-        // Reset per-repo UI state cleanly.
-        hasAutoSelectedRef.current = false;
-        hasAppliedServerPrefsRef.current = false;
-        lastCursorRef.current = -1;
-        setViews(null);
-        chatStateRef.current = null;
-        setChatState(null);
-        setDrafts({});
-        setActiveChannelId("superagent");
-        setLoadError(null);
-        setSelectedWorkItemId(null);
-        setSelectedAttemptId(null);
-        setComposing(true);
-        setComposerDeps([]);
-        setActiveView("chat");
-        setLiveDiff(null);
-        setBackendEpoch((e) => e + 1);
+        const sameBackend =
+          activeBackendRef.current.baseUrl === res.base_url &&
+          activeBackendRef.current.token === res.token &&
+          res.base_url.length > 0;
+        if (sameBackend) {
+          try {
+            await selectProject(res.token, { repo_path: res.repo_path });
+          } catch (err) {
+            if (!(err instanceof ApiError && err.status === 404)) {
+              throw err;
+            }
+          }
+        }
+        switchActiveRepo(res.repo_path, {
+          baseUrl: res.base_url,
+          nextToken: res.token,
+          recent: res.recent_repos ?? [],
+          resetServerPrefs: !sameBackend,
+        });
+        if (!sameBackend) {
+          setActiveView("chat");
+        }
 
         toast.success(
           autoInit
             ? t("desktop.repoInitialized", { name: basename(res.repo_path) })
             : t("desktop.repoOpened", { name: basename(res.repo_path) }),
         );
+        return true;
       } catch (err) {
         if (!autoInit && isNeedsGitInitError(err) !== null) {
           setGitInitPath(repoPath);
-          return;
+          return false;
         }
         toast.error(t("desktop.repoOpenFailed"), {
           description: err instanceof Error ? err.message : String(err),
         });
+        return false;
       } finally {
         setOpeningRepoPath(null);
         setGitInitBusy(false);
       }
     },
-    [isTauri, t],
+    [isTauri, switchActiveRepo, t],
+  );
+
+  const handleSwitchRepo = useCallback(
+    async (repoPath: string): Promise<boolean> => {
+      if (projects.some((p) => p.repo_path === repoPath) && token) {
+        try {
+          await selectProject(token, { repo_path: repoPath });
+          switchActiveRepo(repoPath);
+          return true;
+        } catch (err) {
+          if (!(err instanceof ApiError && err.status === 404)) {
+            toast.error(t("desktop.repoOpenFailed"), {
+              description: err instanceof Error ? err.message : String(err),
+            });
+            return false;
+          }
+        }
+      }
+      return handleOpenRepository(repoPath, false);
+    },
+    [projects, token, switchActiveRepo, handleOpenRepository, t],
   );
 
   const handlePickRepositoryFolder = useCallback(async () => {
@@ -536,8 +667,10 @@ export function App() {
   // Fetch views snapshot.
   const refreshViews = useCallback(async () => {
     if (!hasBackendConnection) return;
+    const repoEpoch = backendEpochRef.current;
     try {
       const data = await fetchViews();
+      if (repoEpoch !== backendEpochRef.current) return;
       lastCursorRef.current = data.cursor;
       setViews(data);
       setLoadError(null);
@@ -553,6 +686,7 @@ export function App() {
         }
       }
     } catch (err) {
+      if (repoEpoch !== backendEpochRef.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       setLoadError(msg);
     }
@@ -572,6 +706,7 @@ export function App() {
     return () => {
       if (refreshTimerRef.current !== null) {
         window.clearTimeout(refreshTimerRef.current);
+        refreshTimerRef.current = null;
       }
     };
   }, [hasBackendConnection, backendEpoch, refreshViews]);
@@ -580,6 +715,12 @@ export function App() {
     if (!hasBackendConnection) return;
     void refreshSettings();
   }, [hasBackendConnection, backendEpoch, refreshSettings]);
+
+  useEffect(() => {
+    if (!hasBackendConnection) return;
+    void refreshProjects();
+    void refreshUnifiedInbox();
+  }, [hasBackendConnection, backendEpoch, refreshProjects, refreshUnifiedInbox]);
 
   const refreshChatState = useCallback(async () => {
     if (!hasBackendConnection) return;
@@ -617,7 +758,7 @@ export function App() {
       if (cancelled) return;
       setWsStatus("reconnecting");
       try {
-        ws = new WebSocket(wsReadonlyUrl());
+        ws = new WebSocket(wsReadonlyUrl(activeRepoPath));
       } catch {
         setWsStatus("offline");
         scheduleReconnect();
@@ -692,7 +833,13 @@ export function App() {
         ws.close();
       }
     };
-  }, [hasBackendConnection, backendEpoch, scheduleRefresh, refreshChatState]);
+  }, [
+    hasBackendConnection,
+    backendEpoch,
+    activeRepoPath,
+    scheduleRefresh,
+    refreshChatState,
+  ]);
 
   const threads = useMemo(() => buildThreadSummaries(views), [views]);
 
@@ -782,33 +929,80 @@ export function App() {
   const handleSaveSettings = useCallback(
     async (next: UserSettings) => {
       setSavingSettings(true);
-      try {
-        // F-07: Merge latest server-synced chat org fields so Settings Save never clobbers them.
-        const merged: UserSettings = chatState
-          ? {
-              ...next,
-              superagent_router_mode: chatState.superagent_router_mode,
-              superagent_auto_dispatch: chatState.superagent_auto_dispatch,
-              chat_categories: chatState.chat_categories,
-              chat_groups: chatState.chat_groups,
-              bot_category_map: chatState.bot_category_map,
-              pinned_channel_ids: chatState.pinned_channel_ids,
-            }
-          : next;
-        const res = await saveSettings(token, merged);
-        setSettings(res.settings);
-        setLanguageSetting(res.settings.language);
-        setThemeMode(res.settings.theme);
-        toast.success(t("settings.settingsSaved"));
-      } catch (err) {
-        toast.error(t("settings.settingsSaveFailed"), {
-          description: err instanceof Error ? err.message : String(err),
-        });
-      } finally {
-        setSavingSettings(false);
-      }
+      const run = async () => {
+        try {
+          // F-07: Merge latest server-synced chat org fields so Settings Save never clobbers them.
+          const latestChat = chatStateRef.current;
+          const merged: UserSettings = latestChat
+            ? {
+                ...next,
+                superagent_router_mode: latestChat.superagent_router_mode,
+                superagent_auto_dispatch: latestChat.superagent_auto_dispatch,
+                chat_categories: latestChat.chat_categories,
+                chat_groups: latestChat.chat_groups,
+                bot_category_map: latestChat.bot_category_map,
+                pinned_channel_ids: latestChat.pinned_channel_ids,
+              }
+            : next;
+          const res = await saveSettings(token, merged);
+          settingsRef.current = res.settings;
+          setSettings(res.settings);
+          setLanguageSetting(res.settings.language);
+          setThemeMode(res.settings.theme);
+          toast.success(t("settings.settingsSaved"));
+        } catch (err) {
+          toast.error(t("settings.settingsSaveFailed"), {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          setSavingSettings(false);
+        }
+      };
+      const queued = settingsQueueRef.current.then(run, run);
+      settingsQueueRef.current = queued;
+      await queued;
     },
-    [token, chatState, setLanguageSetting, t],
+    [token, setLanguageSetting, t],
+  );
+
+  const handleToggleBotSkill = useCallback(
+    async (botId: string, skillName: string, nextEnabled: boolean) => {
+      const run = async () => {
+        const latestSettings = settingsRef.current;
+        if (!latestSettings) return;
+        const currentBots =
+          latestSettings.bots && latestSettings.bots.length > 0
+            ? latestSettings.bots
+            : getAvailableBots(latestSettings);
+        const updatedBots = currentBots.map((b) => {
+          if (b.id !== botId) return b;
+          const set = new Set(b.skills ?? []);
+          if (nextEnabled) set.add(skillName);
+          else set.delete(skillName);
+          return { ...b, skills: Array.from(set) };
+        });
+        const latestChat = chatStateRef.current;
+        const merged: UserSettings = latestChat
+          ? {
+              ...latestSettings,
+              bots: updatedBots,
+              superagent_router_mode: latestChat.superagent_router_mode,
+              superagent_auto_dispatch: latestChat.superagent_auto_dispatch,
+              chat_categories: latestChat.chat_categories,
+              chat_groups: latestChat.chat_groups,
+              bot_category_map: latestChat.bot_category_map,
+              pinned_channel_ids: latestChat.pinned_channel_ids,
+            }
+          : { ...latestSettings, bots: updatedBots };
+        const res = await saveSettings(token, merged);
+        settingsRef.current = res.settings;
+        setSettings(res.settings);
+      };
+      const next = settingsQueueRef.current.then(run, run);
+      settingsQueueRef.current = next;
+      await next;
+    },
+    [token],
   );
 
   const handleRedetect = useCallback(async () => {
@@ -1181,16 +1375,50 @@ export function App() {
     [hasToken, token, t],
   );
 
+  const resolveChatTargetRepo = useCallback(
+    (channelId: string): string | null => {
+      if (channelId.startsWith("bot:")) {
+        const liveSettings = settingsRef.current ?? settings;
+        // F-01: When settings are not loaded yet, omit explicit repo headers so the
+        // server remains the single source of truth for bot.default_repo_path.
+        if (!liveSettings) return null;
+        const botId = channelId.slice(4);
+        const bot = getAvailableBots(liveSettings).find((b) => b.id === botId);
+        const defaultRepo = bot?.default_repo_path?.trim();
+        return defaultRepo || null;
+      }
+      return activeRepoPath;
+    },
+    [settings, activeRepoPath],
+  );
+
+  const activeChatTargetRepo = useMemo(
+    () => resolveChatTargetRepo(activeChannelId),
+    [resolveChatTargetRepo, activeChannelId],
+  );
+
   const handleSendChatMessage = useCallback(
-    async (channelId: string, content: string) => {
+    async (
+      channelId: string,
+      content: string,
+      attachments?: ChatAttachmentRef[],
+    ) => {
       if (!hasToken) return false;
+      const targetRepo = resolveChatTargetRepo(channelId);
       setSendingChannels((prev) => ({ ...prev, [channelId]: true }));
       try {
-        await sendChatMessage(token, channelId, {
-          content,
-          router_mode: chatState?.superagent_router_mode ?? "auto",
-          auto_dispatch: chatState?.superagent_auto_dispatch ?? false,
-        });
+        await sendChatMessage(
+          token,
+          channelId,
+          {
+            content,
+            router_mode: chatState?.superagent_router_mode ?? "auto",
+            auto_dispatch: chatState?.superagent_auto_dispatch ?? false,
+            attachments,
+            repo_path: targetRepo ?? undefined,
+          },
+          targetRepo,
+        );
         await Promise.all([refreshChatState(), refreshViews()]);
         return true;
       } catch (err) {
@@ -1202,7 +1430,15 @@ export function App() {
         setSendingChannels((prev) => ({ ...prev, [channelId]: false }));
       }
     },
-    [hasToken, token, chatState, refreshChatState, refreshViews, t],
+    [
+      hasToken,
+      token,
+      chatState,
+      resolveChatTargetRepo,
+      refreshChatState,
+      refreshViews,
+      t,
+    ],
   );
 
   const handleConfirmChatDispatch = useCallback(
@@ -1544,7 +1780,7 @@ export function App() {
       isTauri={isTauri}
       activeRepoPath={activeRepoPath}
       recentRepos={recentRepos}
-      onSwitchRepo={(p) => void handleOpenRepository(p, false)}
+      onSwitchRepo={(p) => void handleSwitchRepo(p)}
       onOpenRepoPicker={() => void handlePickRepositoryFolder()}
       onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
       onCreateBot={() => openSettings("team")}
@@ -1593,6 +1829,10 @@ export function App() {
       attemptId={effectiveAttemptId}
       liveDiff={liveDiff}
       liveDiffLoading={liveDiffLoading}
+      token={token}
+      hasToken={hasToken}
+      onSaveSettings={handleSaveSettings}
+      onToggleBotSkill={handleToggleBotSkill}
       onClose={() => setInspectorOpen(false)}
       onSelectChannel={handleSelectChannel}
       onOpenWorkItem={handleOpenWorkItemFromChat}
@@ -1733,7 +1973,23 @@ export function App() {
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           {activeView === "schedule" ? (
-            <ScheduleView {...schedule} onDraft={openDraft} />
+            <ScheduleView
+              {...schedule}
+              token={token}
+              hasToken={hasToken}
+              bots={getAvailableBots(settings)}
+              projects={projects}
+              onDraft={openDraft}
+              onOpenWorkItem={(wid, repo) => {
+                if (repo && repo !== activeRepoPath) {
+                  void handleSwitchRepo(repo).then((ok) => {
+                    if (ok) handleOpenWorkItemFromChat(wid);
+                  });
+                } else {
+                  handleOpenWorkItemFromChat(wid);
+                }
+              }}
+            />
           ) : !views && !loadError ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-xs text-fg-muted">
               <SpinnerGap className="h-4 w-4 animate-spin text-accent" />
@@ -1747,6 +2003,8 @@ export function App() {
               chatState={chatState}
               views={views}
               settings={settings}
+              token={token}
+              repoPath={activeChatTargetRepo}
               hasToken={hasToken}
               sendingChannels={sendingChannels}
               confirmingIds={confirmingIds}
@@ -2015,7 +2273,11 @@ export function App() {
                   setSidebarOpen((open) => !open);
                 else handleSelectView(view);
               }}
-              unread={activity.unreadCount}
+              unread={
+                projects.length > 1 && unifiedInbox
+                  ? Math.max(activity.unreadCount, unifiedInbox.total_waiting)
+                  : activity.unreadCount
+              }
               theme={resolvedTheme}
               onTheme={handleToggleTheme}
               onSettings={() => openSettings("general")}
@@ -2132,6 +2394,7 @@ export function App() {
               settingsPath={settingsPath}
               installedClis={installedClis}
               detectedEditors={detectedEditors}
+              projects={projects}
               kernelLocks={kernelLocks}
               saving={savingSettings}
               redetecting={redetecting}

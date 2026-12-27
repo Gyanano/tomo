@@ -262,20 +262,60 @@ pub fn detect_installed_clis() -> Vec<String> {
         .collect()
 }
 
+fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nbytes = needle.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let pos = start + rel;
+        let end = pos + nbytes.len();
+        let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
 fn classify_rate_limit_or_auth(msg: &str) -> Option<ActorEvent> {
     let lower = msg.to_lowercase();
-    if msg.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("rate-limit")
-        || lower.contains("rate_limit")
-    {
+    let is_rate_limit = has_word_boundary_match(&lower, "rate limit")
+        || has_word_boundary_match(&lower, "rate-limit")
+        || has_word_boundary_match(&lower, "rate_limit")
+        || has_word_boundary_match(&lower, "too many requests")
+        || has_word_boundary_match(&lower, "http 429")
+        || has_word_boundary_match(&lower, "status 429")
+        || lower.contains("status: 429")
+        || lower.contains("status=429")
+        || lower.contains("error 429")
+        || lower.contains("code 429")
+        || lower.trim() == "429";
+    if is_rate_limit {
         return Some(ActorEvent::RateLimitedOrOffline {
             reason: msg.chars().take(200).collect(),
             retry_after_ms: Some(5_000),
             auth_expired: false,
         });
     }
-    if msg.contains("401") || lower.contains("auth") {
+    let is_auth = has_word_boundary_match(&lower, "unauthorized")
+        || has_word_boundary_match(&lower, "http 401")
+        || has_word_boundary_match(&lower, "status 401")
+        || lower.contains("status: 401")
+        || lower.contains("status=401")
+        || lower.contains("error 401")
+        || lower.contains("code 401")
+        || lower.trim() == "401"
+        || lower.contains("authentication failed")
+        || lower.contains("auth expired")
+        || lower.contains("invalid_api_key")
+        || lower.contains("invalid api key")
+        || lower.contains("no api key found")
+        || lower.contains("missing api key")
+        || lower.contains("no models available")
+        || lower.contains("use /login");
+    if is_auth {
         return Some(ActorEvent::RateLimitedOrOffline {
             reason: msg.chars().take(200).collect(),
             retry_after_ms: None,
@@ -957,6 +997,12 @@ pub fn extract_verbatim_assistant_text(harness_name: &str, line: &str) -> Option
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         }
+        ("opencode", "text") => val
+            .pointer("/part/text")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
         _ => None,
     }
 }
@@ -1037,6 +1083,46 @@ impl Drop for LiveActorHandler {
     }
 }
 
+fn opencode_runtime_dirs(home: &Path) -> Vec<PathBuf> {
+    [
+        ".config/opencode",
+        ".local/share/opencode",
+        ".local/state/opencode",
+        ".cache/opencode",
+    ]
+    .into_iter()
+    .map(|rel| home.join(rel))
+    .collect()
+}
+
+fn is_safe_home_subdir(home: &Path, candidate: &Path) -> bool {
+    let Ok(canon_home) = std::fs::canonicalize(home) else {
+        return false;
+    };
+    let Ok(rel) = candidate.strip_prefix(home) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let mut cur = canon_home.clone();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        cur.push(seg);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return false;
+        }
+    }
+    std::fs::canonicalize(&cur)
+        .map(|canon| canon.starts_with(&canon_home) && canon != canon_home)
+        .unwrap_or(false)
+}
+
 fn build_turn_command_spec(
     program: String,
     args: Vec<String>,
@@ -1055,13 +1141,22 @@ fn build_turn_command_spec(
     if let Ok(home) = std::env::var("HOME") {
         let home_path = PathBuf::from(home);
         let config_dir = home_path.join(dot_config_dir);
-        if config_dir.exists() {
+        if config_dir.exists() && is_safe_home_subdir(&home_path, &config_dir) {
             writable_paths.push(config_dir);
         }
         if dot_config_dir == ".claude" {
             let claude_json = home_path.join(".claude.json");
-            if claude_json.exists() {
-                writable_paths.push(claude_json);
+            if let Ok(meta) = std::fs::symlink_metadata(&claude_json) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    writable_paths.push(claude_json);
+                }
+            }
+        }
+        if dot_config_dir == ".opencode" {
+            for p in opencode_runtime_dirs(&home_path) {
+                if is_safe_home_subdir(&home_path, &p) {
+                    writable_paths.push(p);
+                }
             }
         }
     }
@@ -1346,6 +1441,19 @@ fn spawn_live_turn(
                 .unwrap_or_default(),
             None => String::new(),
         };
+        if !cancelled && exit_code != Some(0) && !stderr_note.is_empty() {
+            if let Some(rl_ev) = classify_rate_limit_or_auth(&stderr_note) {
+                push_envelope(
+                    &events_bg,
+                    attempt_id,
+                    epoch,
+                    turn_id,
+                    driver_instance_id,
+                    &mut next_seq,
+                    rl_ev,
+                );
+            }
+        }
         let summary = if cancelled {
             "turn cancelled".to_string()
         } else if exit_code == Some(0) {
@@ -1575,21 +1683,30 @@ pub fn parse_generic_harness_json_line(line: &str) -> (Option<String>, Vec<Actor
         return (None, events);
     };
 
+    let ev_type = val
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
     let session_id = val
         .get("session_id")
         .or_else(|| val.get("sessionId"))
+        .or_else(|| val.get("sessionID"))
         .or_else(|| val.get("session").and_then(|s| s.get("id")))
+        .or_else(|| {
+            if ev_type == "session" {
+                val.get("id")
+            } else {
+                None
+            }
+        })
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
     let mut events = Vec::new();
-    let ev_type = val
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
 
     if ev_type.contains("error") {
         let msg = val
@@ -2329,5 +2446,79 @@ mod tests {
             err_evs.first(),
             Some(ActorEvent::RateLimitedOrOffline { auth_expired: false, .. })
         ));
+    }
+
+    #[test]
+    fn opencode_real_ndjson_and_pi_no_models_classification() {
+        // Real captured `opencode run --format json "Reply with exactly OK"` output under Seatbelt.
+        let oc_step_start = r#"{"type":"step_start","timestamp":1798369465705,"sessionID":"ses_d48d3bff9ffeMAkDJrlWlt7k9w","part":{"id":"prt_1","messageID":"msg_1","sessionID":"ses_d48d3bff9ffeMAkDJrlWlt7k9w","snapshot":"abc","type":"step-start"}}"#;
+        let (sid1, evs1) = parse_generic_harness_json_line(oc_step_start);
+        assert_eq!(sid1.as_deref(), Some("ses_d48d3bff9ffeMAkDJrlWlt7k9w"));
+        assert!(evs1.is_empty());
+
+        let oc_text = r#"{"type":"text","timestamp":1798369465757,"sessionID":"ses_d48d3bff9ffeMAkDJrlWlt7k9w","part":{"id":"prt_2","messageID":"msg_1","sessionID":"ses_d48d3bff9ffeMAkDJrlWlt7k9w","type":"text","text":"OK","time":{"start":1,"end":2}}}"#;
+        let (sid2, evs2) = parse_generic_harness_json_line(oc_text);
+        assert_eq!(sid2.as_deref(), Some("ses_d48d3bff9ffeMAkDJrlWlt7k9w"));
+        assert!(matches!(
+            evs2.first(),
+            Some(ActorEvent::ProgressUpdated { summary, .. }) if summary == "[assistant] OK"
+        ));
+        assert_eq!(
+            extract_verbatim_assistant_text("opencode", oc_text).as_deref(),
+            Some("OK")
+        );
+
+        let oc_finish = r#"{"type":"step_finish","timestamp":1798369465819,"sessionID":"ses_d48d3bff9ffeMAkDJrlWlt7k9w","part":{"id":"prt_3","reason":"stop","type":"step-finish","tokens":{"total":26098}}}"#;
+        let (sid3, evs3) = parse_generic_harness_json_line(oc_finish);
+        assert_eq!(sid3.as_deref(), Some("ses_d48d3bff9ffeMAkDJrlWlt7k9w"));
+        assert!(evs3.is_empty());
+
+        // Real captured `pi -p --mode json` session line & stderr auth/no-models message.
+        let pi_session = r#"{"type":"session","version":3,"id":"01a2b72c-86fd-7548-b796-88fd6425453a","timestamp":"2026-12-27T11:04:38.397Z","cwd":"/tmp/probe"}"#;
+        let (pi_sid, pi_evs) = parse_generic_harness_json_line(pi_session);
+        assert_eq!(
+            pi_sid.as_deref(),
+            Some("01a2b72c-86fd-7548-b796-88fd6425453a")
+        );
+        assert!(pi_evs.is_empty());
+
+        let pi_stderr = "Warning: No models available. Use /login to log into a provider via OAuth or API key.";
+        assert!(matches!(
+            classify_rate_limit_or_auth(pi_stderr),
+            Some(ActorEvent::RateLimitedOrOffline { auth_expired: true, .. })
+        ));
+        let pi_stderr2 = "No API key found for the selected model.";
+        assert!(matches!(
+            classify_rate_limit_or_auth(pi_stderr2),
+            Some(ActorEvent::RateLimitedOrOffline { auth_expired: true, .. })
+        ));
+
+        // F-22: Unrelated substrings ("author", "port 4010", "line 4291") must NOT misclassify.
+        assert!(classify_rate_limit_or_auth("updated author metadata on line 4010").is_none());
+        assert!(classify_rate_limit_or_auth("processed 4291 records successfully").is_none());
+        assert!(classify_rate_limit_or_auth("authorized request succeeded").is_none());
+        assert!(matches!(
+            classify_rate_limit_or_auth("HTTP 429 Too Many Requests"),
+            Some(ActorEvent::RateLimitedOrOffline { auth_expired: false, .. })
+        ));
+        assert!(matches!(
+            classify_rate_limit_or_auth("Error: 401 Unauthorized"),
+            Some(ActorEvent::RateLimitedOrOffline { auth_expired: true, .. })
+        ));
+    }
+
+    #[test]
+    fn opencode_runtime_dirs_cover_all_four_xdg_paths() {
+        let home = PathBuf::from("/Users/tester");
+        let dirs = opencode_runtime_dirs(&home);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/Users/tester/.config/opencode"),
+                PathBuf::from("/Users/tester/.local/share/opencode"),
+                PathBuf::from("/Users/tester/.local/state/opencode"),
+                PathBuf::from("/Users/tester/.cache/opencode"),
+            ]
+        );
     }
 }

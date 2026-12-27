@@ -25,6 +25,7 @@ import type {
   DriverChoice,
   KernelLocks,
   LanguageSetting,
+  ProjectSummary,
   ReviewDriverChoice,
   SandboxChoice,
   SuperAgentRouterMode,
@@ -190,6 +191,7 @@ interface SettingsDialogProps {
   settingsPath: string;
   installedClis: string[];
   detectedEditors: DetectedEditor[];
+  projects?: ProjectSummary[];
   kernelLocks: KernelLocks | null;
   saving: boolean;
   redetecting: boolean;
@@ -215,6 +217,7 @@ export function SettingsDialog({
   settingsPath,
   installedClis,
   detectedEditors,
+  projects = [],
   kernelLocks,
   saving,
   redetecting,
@@ -1805,6 +1808,55 @@ export function SettingsDialog({
                                         </SelectContent>
                                       </Select>
                                     </div>
+                                  </div>
+
+                                  <div className="flex flex-col gap-1">
+                                    <label className="text-[11px] font-medium text-fg-muted">
+                                      {t("settings.botDefaultRepo")}
+                                    </label>
+                                    <Select
+                                      value={
+                                        bot.default_repo_path &&
+                                        bot.default_repo_path.trim().length > 0
+                                          ? bot.default_repo_path
+                                          : "__none__"
+                                      }
+                                      onValueChange={(v) =>
+                                        updateBot(bot.id, {
+                                          default_repo_path:
+                                            v === "__none__" ? null : v,
+                                        })
+                                      }
+                                    >
+                                      <SelectTrigger>
+                                        <SelectValue />
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        <SelectItem value="__none__">
+                                          {t("settings.botDefaultRepoNone")}
+                                        </SelectItem>
+                                        {projects.map((proj) => (
+                                          <SelectItem
+                                            key={proj.repo_path}
+                                            value={proj.repo_path}
+                                          >
+                                            {proj.name}
+                                          </SelectItem>
+                                        ))}
+                                        {bot.default_repo_path &&
+                                          !projects.some(
+                                            (p) =>
+                                              p.repo_path ===
+                                              bot.default_repo_path,
+                                          ) && (
+                                            <SelectItem
+                                              value={bot.default_repo_path}
+                                            >
+                                              {bot.default_repo_path}
+                                            </SelectItem>
+                                          )}
+                                      </SelectContent>
+                                    </Select>
                                   </div>
 
                                   <div className="flex flex-col gap-1">

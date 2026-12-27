@@ -3,8 +3,13 @@ pub mod connector_client;
 pub mod credentials;
 pub mod error;
 pub mod merge_queue;
+pub mod memory;
 pub mod orchestrator;
 pub mod recovery;
+#[cfg(feature = "server")]
+pub mod multi_repo;
+#[cfg(feature = "server")]
+pub mod scheduler;
 #[cfg(feature = "server")]
 pub mod server;
 pub mod settings;

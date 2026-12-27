@@ -102,6 +102,17 @@ pub struct DispatchPlanRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatAttachmentRef {
+    pub id: String,
+    pub file: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub bytes: u64,
+    pub is_image: bool,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: u64,
     pub channel_id: String,
@@ -119,6 +130,8 @@ pub struct ChatMessage {
     pub linked_attempt_ids: Vec<u64>,
     #[serde(default)]
     pub pending_confirmation: bool,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachmentRef>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -251,7 +264,7 @@ impl ChatStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn append_message(
+    pub fn append_message_with_attachments(
         &mut self,
         channel_id: String,
         role: ChatRole,
@@ -263,6 +276,7 @@ impl ChatStore {
         linked_work_item_ids: Vec<u64>,
         linked_attempt_ids: Vec<u64>,
         pending_confirmation: bool,
+        attachments: Vec<ChatAttachmentRef>,
     ) -> ChatMessage {
         let id = self.data.next_message_id.max(1);
         self.data.next_message_id = id + 1;
@@ -278,6 +292,7 @@ impl ChatStore {
             linked_work_item_ids,
             linked_attempt_ids,
             pending_confirmation,
+            attachments,
         };
         self.data
             .messages
@@ -286,6 +301,35 @@ impl ChatStore {
             .push(msg.clone());
         self.enforce_fifo_limit();
         msg
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_message(
+        &mut self,
+        channel_id: String,
+        role: ChatRole,
+        bot_id: Option<String>,
+        author_name: String,
+        content: String,
+        created_at_ms: u64,
+        dispatch: Option<DispatchPlanRecord>,
+        linked_work_item_ids: Vec<u64>,
+        linked_attempt_ids: Vec<u64>,
+        pending_confirmation: bool,
+    ) -> ChatMessage {
+        self.append_message_with_attachments(
+            channel_id,
+            role,
+            bot_id,
+            author_name,
+            content,
+            created_at_ms,
+            dispatch,
+            linked_work_item_ids,
+            linked_attempt_ids,
+            pending_confirmation,
+            Vec::new(),
+        )
     }
 
     pub fn get_message(&self, message_id: u64) -> Option<&ChatMessage> {

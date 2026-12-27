@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ade_harness::{CommandSpec, SandboxProvider, SupervisedProcess};
@@ -299,9 +300,7 @@ impl VerificationRecipe {
     }
 }
 
-/// Supervisor-held heavy permit ledger (T6).
-/// Reserves >= 1 dedicated slot for merge-queue verification and releases ONLY on `ConfirmedStopped`.
-pub struct HeavyPermitLedger {
+struct HeavyPermitLedgerInner {
     max_permits: usize,
     merge_reserved: usize,
     next_id: u64,
@@ -309,46 +308,59 @@ pub struct HeavyPermitLedger {
     unknown_held: BTreeSet<u64>,
 }
 
+/// Supervisor-held heavy permit ledger (T6).
+/// Reserves >= 1 dedicated slot for merge-queue verification and releases ONLY on `ConfirmedStopped`.
+/// Cloning shares the same underlying ledger so multi-repository daemons enforce one daemon-wide cap.
+#[derive(Clone)]
+pub struct HeavyPermitLedger {
+    inner: Arc<Mutex<HeavyPermitLedgerInner>>,
+}
+
 impl HeavyPermitLedger {
     pub fn new(max_permits: usize, merge_reserved: usize) -> Self {
         let max_permits = max_permits.max(1);
         let merge_reserved = merge_reserved.min(max_permits);
         Self {
-            max_permits,
-            merge_reserved,
-            next_id: 1,
-            active: BTreeMap::new(),
-            unknown_held: BTreeSet::new(),
+            inner: Arc::new(Mutex::new(HeavyPermitLedgerInner {
+                max_permits,
+                merge_reserved,
+                next_id: 1,
+                active: BTreeMap::new(),
+                unknown_held: BTreeSet::new(),
+            })),
         }
     }
 
     pub fn in_use(&self) -> usize {
-        self.active.len() + self.unknown_held.len()
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.active.len() + g.unknown_held.len()
     }
 
     pub fn acquire(&mut self, attempt_id: AttemptId, is_merge: bool) -> Result<u64, KernelError> {
-        let used = self.in_use();
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let used = g.active.len() + g.unknown_held.len();
         let limit = if is_merge {
-            self.max_permits
+            g.max_permits
         } else {
-            self.max_permits.saturating_sub(self.merge_reserved)
+            g.max_permits.saturating_sub(g.merge_reserved)
         };
         if used >= limit {
             return Err(KernelError::HeavyPermitExhausted);
         }
-        let id = self.next_id;
-        self.next_id += 1;
-        self.active.insert(id, (attempt_id, HeavyPhase::Running, is_merge));
+        let id = g.next_id;
+        g.next_id += 1;
+        g.active.insert(id, (attempt_id, HeavyPhase::Running, is_merge));
         Ok(id)
     }
 
     /// Releases permit ONLY if OS process exit is confirmed stopped; otherwise holds conservatively as `Unknown`.
     pub fn finalize(&mut self, permit_id: u64, confirmed_stopped: bool) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if confirmed_stopped {
-            self.active.remove(&permit_id);
-            self.unknown_held.remove(&permit_id);
-        } else if self.active.remove(&permit_id).is_some() {
-            self.unknown_held.insert(permit_id);
+            g.active.remove(&permit_id);
+            g.unknown_held.remove(&permit_id);
+        } else if g.active.remove(&permit_id).is_some() {
+            g.unknown_held.insert(permit_id);
         }
     }
 }

@@ -92,6 +92,14 @@ const NETWORK_CLI_ENV_KEYS: &[&str] = &[
     "NODE_EXTRA_CA_CERTS",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
+    "OPENCODE_CONFIG_DIR",
+    "EGO_BROWSER_BIN",
 ];
 
 const PROXY_ENV_KEYS: &[&str] = &[
@@ -246,6 +254,44 @@ fn detect_macos_system_proxy() -> &'static BTreeMap<String, String> {
     })
 }
 
+fn augment_path_with_user_bins(
+    existing_path: Option<&str>,
+    home: Option<&str>,
+    dir_exists: impl Fn(&Path) -> bool,
+) -> Option<String> {
+    let mut parts: Vec<PathBuf> = existing_path
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| !d.as_os_str().is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(PathBuf::from("/opt/homebrew/bin"));
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        let hp = PathBuf::from(h);
+        if hp.is_absolute() {
+            candidates.push(hp.join(".local").join("bin"));
+        }
+    }
+
+    let mut changed = false;
+    for cand in candidates {
+        if cand.is_absolute() && dir_exists(&cand) && !parts.contains(&cand) {
+            parts.push(cand);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return existing_path.map(str::to_string);
+    }
+    std::env::join_paths(parts)
+        .ok()
+        .map(|s| s.to_string_lossy().to_string())
+}
+
 fn build_sanitized_env_inner(
     allowlist: &BTreeMap<String, String>,
     network_allowed: bool,
@@ -259,6 +305,18 @@ fn build_sanitized_env_inner(
     for key in SAFE_BASE_ENV_KEYS {
         if let Some(val) = host_env(key) {
             env.insert((*key).to_string(), val);
+        }
+    }
+    // Ensure GUI launches (e.g. macOS TOMO.app with minimal /usr/bin:/bin PATH) can resolve
+    // Homebrew and ~/.local/bin CLIs — ONLY when network_allowed == true so offline verification
+    // PATH stays identical to validate_verify_program() (F-09).
+    if network_allowed {
+        if let Some(augmented) = augment_path_with_user_bins(
+            env.get("PATH").map(String::as_str),
+            env.get("HOME").map(String::as_str),
+            |p| p.is_dir(),
+        ) {
+            env.insert("PATH".to_string(), augmented);
         }
     }
     if network_allowed {
@@ -480,15 +538,14 @@ impl MacOsSeatbeltSandbox {
             ));
         }
 
-        // Deny standard credential directories in canonical HOME.
+        // Deny read AND write to standard credential directories in canonical HOME (F-08).
         if let Ok(home) = std::env::var("HOME") {
             let home_real = canonicalize_existing_or_parent(Path::new(&home))?;
             for rel in [".ssh", ".aws", ".gnupg", ".config/gh"] {
                 let target = home_real.join(rel);
-                lines.push(format!(
-                    "(deny file-read* (subpath \"{}\"))",
-                    escape_sbpl_str(&target.to_string_lossy())
-                ));
+                let escaped = escape_sbpl_str(&target.to_string_lossy());
+                lines.push(format!("(deny file-read* (subpath \"{escaped}\"))"));
+                lines.push(format!("(deny file-write* (subpath \"{escaped}\"))"));
             }
         }
         for dp in &spec.denied_read_paths {
@@ -1049,11 +1106,85 @@ mod tests {
         assert_eq!(env.get("http_proxy").map(String::as_str), Some("http://127.0.0.1:7890"));
         assert_eq!(env.get("NO_PROXY").map(String::as_str), Some("localhost,127.0.0.1"));
         assert_eq!(env.get("no_proxy").map(String::as_str), Some("localhost,127.0.0.1"));
-        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        let path_val = env.get("PATH").map(String::as_str).expect("PATH must remain set");
+        assert!(path_val.starts_with("/usr/bin"), "unexpected PATH: {path_val}");
+        assert!(!path_val.contains("/evil/bin"), "override PATH leaked: {path_val}");
+        // F-09: network_allowed=false MUST NOT augment PATH with Homebrew / ~/.local/bin.
+        let offline_env = build_sanitized_env_inner(
+            &BTreeMap::new(),
+            false,
+            false,
+            &BTreeMap::new(),
+            true,
+            host,
+            BTreeMap::new,
+        );
+        assert_eq!(offline_env.get("PATH").map(String::as_str), Some("/usr/bin"));
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("OPENAI_API_KEY"));
         assert!(!env.contains_key("FOO_BAR"));
         assert!(!env.contains_key("HTTPS_PROXY"));
         assert!(!env.contains_key("ALL_PROXY"));
+    }
+
+    #[test]
+    fn augment_path_and_network_cli_env_keys_include_xdg_pi_opencode_ego() {
+        let augmented = augment_path_with_user_bins(
+            Some("/usr/bin:/bin"),
+            Some("/Users/tester"),
+            |p| {
+                p == Path::new("/opt/homebrew/bin")
+                    || p == Path::new("/Users/tester/.local/bin")
+            },
+        )
+        .expect("should produce augmented PATH");
+        assert_eq!(
+            augmented,
+            "/usr/bin:/bin:/opt/homebrew/bin:/Users/tester/.local/bin"
+        );
+
+        let unchanged = augment_path_with_user_bins(
+            Some("/usr/bin:/opt/homebrew/bin"),
+            Some("/Users/tester"),
+            |p| p == Path::new("/opt/homebrew/bin"),
+        );
+        assert_eq!(unchanged.as_deref(), Some("/usr/bin:/opt/homebrew/bin"));
+
+        let mut allowlist = BTreeMap::new();
+        allowlist.insert(
+            "EGO_BROWSER_BIN".to_string(),
+            "/Users/tester/.local/bin/ego-browser".to_string(),
+        );
+        let host = |k: &str| match k {
+            "XDG_CONFIG_HOME" => Some("/Users/tester/.config".to_string()),
+            "XDG_DATA_HOME" => Some("/Users/tester/.local/share".to_string()),
+            "XDG_STATE_HOME" => Some("/Users/tester/.local/state".to_string()),
+            "XDG_CACHE_HOME" => Some("/Users/tester/.cache".to_string()),
+            "PI_CODING_AGENT_DIR" => Some("/Users/tester/.pi/agent".to_string()),
+            "PI_CODING_AGENT_SESSION_DIR" => Some("/Users/tester/.pi/sessions".to_string()),
+            "OPENCODE_CONFIG_DIR" => Some("/Users/tester/.config/opencode".to_string()),
+            _ => None,
+        };
+        let env = build_sanitized_env_inner(
+            &allowlist,
+            true,
+            false,
+            &BTreeMap::new(),
+            true,
+            host,
+            BTreeMap::new,
+        );
+        for key in [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
+            "OPENCODE_CONFIG_DIR",
+            "EGO_BROWSER_BIN",
+        ] {
+            assert!(env.contains_key(key), "expected {key} in sanitized env");
+        }
     }
 }

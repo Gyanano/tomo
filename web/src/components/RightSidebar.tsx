@@ -1,15 +1,19 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
+  Brain,
   GitBranch,
   GearSix,
+  SpinnerGap,
   Wrench,
   X,
 } from "@phosphor-icons/react";
+import { ApiError, fetchBotMemory, listSkills, saveBotMemory } from "@/lib/api";
 import type {
   BotProfile,
   ChatGroup,
   ChatStateResponse,
+  DiscoveredSkill,
   LiveDiffResponse,
   UserSettings,
   ViewsSnapshot,
@@ -28,7 +32,10 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import { toast } from "@/components/ui/sonner";
 
 export type RightSidebarTab = "overview" | "workspace" | "skills" | "diff";
 
@@ -44,6 +51,14 @@ interface RightSidebarProps {
   attemptId: number | null;
   liveDiff: LiveDiffResponse | null;
   liveDiffLoading: boolean;
+  token?: string | null;
+  hasToken?: boolean;
+  onSaveSettings?: (next: UserSettings) => Promise<void>;
+  onToggleBotSkill?: (
+    botId: string,
+    skillName: string,
+    enabled: boolean,
+  ) => Promise<void>;
   onClose: () => void;
   onSelectChannel: (channelId: string) => void;
   onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
@@ -63,6 +78,10 @@ export function RightSidebar({
   attemptId,
   liveDiff,
   liveDiffLoading,
+  token = null,
+  hasToken = false,
+  onSaveSettings,
+  onToggleBotSkill,
   onClose,
   onSelectChannel,
   onOpenWorkItem,
@@ -115,6 +134,82 @@ export function RightSidebar({
   }, [views]);
 
   const workflows = settings?.workflows ?? [];
+
+  const [localSkills, setLocalSkills] = useState<DiscoveredSkill[]>([]);
+  const [skillsLoading, setSkillsLoading] = useState(false);
+  const [skillsError, setSkillsError] = useState<string | null>(null);
+  const [savingSkill, setSavingSkill] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (activeTab !== "skills") return;
+    const controller = new AbortController();
+    let cancelled = false;
+    setSkillsLoading(true);
+    setSkillsError(null);
+    listSkills(controller.signal, token)
+      .then((res) => {
+        if (cancelled) return;
+        setLocalSkills(res.skills ?? []);
+      })
+      .catch((err) => {
+        if (cancelled || controller.signal.aborted) return;
+        if (err instanceof ApiError && err.status === 404) {
+          setLocalSkills([]);
+          setSkillsError(null);
+        } else {
+          setSkillsError(err instanceof Error ? err.message : String(err));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setSkillsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeTab, token]);
+
+  const skillQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const handleToggleBotSkill = async (
+    skillName: string,
+    nextEnabled: boolean,
+  ) => {
+    if (!hasToken || !activeBot) return;
+    const botId = activeBot.id;
+    setSavingSkill(skillName);
+    const run = async () => {
+      try {
+        if (onToggleBotSkill) {
+          await onToggleBotSkill(botId, skillName, nextEnabled);
+          return;
+        }
+        const latest = settingsRef.current;
+        if (!latest || !onSaveSettings) return;
+        const currentBots =
+          latest.bots && latest.bots.length > 0 ? latest.bots : allBots;
+        const updatedBots = currentBots.map((b) => {
+          if (b.id !== botId) return b;
+          const set = new Set(b.skills ?? []);
+          if (nextEnabled) set.add(skillName);
+          else set.delete(skillName);
+          return { ...b, skills: Array.from(set) };
+        });
+        await onSaveSettings({ ...latest, bots: updatedBots });
+      } catch (err) {
+        toast.error(t("rightSidebar.skillSaveFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setSavingSkill((curr) => (curr === skillName ? null : curr));
+      }
+    };
+    const next = skillQueueRef.current.then(run, run);
+    skillQueueRef.current = next;
+    await next;
+  };
 
   return (
     <aside
@@ -216,6 +311,13 @@ export function RightSidebar({
                       {t("rightSidebar.editBot")}
                     </Button>
                   </Card>
+
+                  <BotMemoryCard
+                    key={activeBot.id}
+                    botId={activeBot.id}
+                    token={token}
+                    hasToken={hasToken}
+                  />
 
                   <div className="flex flex-col gap-1.5">
                     <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
@@ -437,7 +539,16 @@ export function RightSidebar({
                   CLI
                 </div>
                 <div className="flex flex-wrap gap-1.5">
-                  {(["claude", "codex"] as const).map((cli) => {
+                  {(
+                    [
+                      "claude",
+                      "codex",
+                      "gemini",
+                      "opencode",
+                      "pi",
+                      "cursor",
+                    ] as const
+                  ).map((cli) => {
                     const installed = installedClis.some(
                       (c) => c.toLowerCase() === cli,
                     );
@@ -452,6 +563,80 @@ export function RightSidebar({
                     );
                   })}
                 </div>
+              </div>
+
+              <Separator />
+
+              <div
+                data-testid="local-skills-section"
+                className="flex flex-col gap-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 px-0.5">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                    {t("rightSidebar.localSkills")}
+                  </span>
+                  {isBotDm && activeBot && (
+                    <span className="text-[10px] text-fg-subtle">
+                      {activeBot.name}
+                    </span>
+                  )}
+                </div>
+                {skillsLoading ? (
+                  <div className="flex items-center gap-2 rounded-lg border border-dashed border-border px-3 py-3 text-[11px] text-fg-subtle">
+                    <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+                    {t("common.connecting")}
+                  </div>
+                ) : skillsError ? (
+                  <div className="rounded-md border border-status-danger/30 bg-status-danger-soft px-2.5 py-2 text-[11px] text-status-danger">
+                    {t("rightSidebar.localSkillsLoadFailed")}: {skillsError}
+                  </div>
+                ) : localSkills.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
+                    {t("rightSidebar.noLocalSkills")}
+                  </div>
+                ) : (
+                  localSkills.map((skill) => {
+                    const enabledForBot = Boolean(
+                      activeBot?.skills?.includes(skill.name),
+                    );
+                    const isBusy = savingSkill === skill.name;
+                    return (
+                      <Card
+                        key={skill.name}
+                        data-testid={`skill-card-${skill.name}`}
+                        className="flex flex-col gap-1.5 p-2.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="truncate font-mono text-xs font-medium text-fg">
+                              {skill.name}
+                            </span>
+                            <Badge variant="neutral" className="text-[9px]">
+                              {skill.source}
+                            </Badge>
+                          </div>
+                          {isBotDm && activeBot && (
+                            <Switch
+                              checked={enabledForBot}
+                              disabled={
+                                !hasToken || !settings || !onSaveSettings || isBusy
+                              }
+                              aria-label={skill.name}
+                              onCheckedChange={(checked) =>
+                                void handleToggleBotSkill(skill.name, checked)
+                              }
+                            />
+                          )}
+                        </div>
+                        {skill.description && (
+                          <p className="line-clamp-2 text-[10px] leading-relaxed text-fg-muted">
+                            {skill.description}
+                          </p>
+                        )}
+                      </Card>
+                    );
+                  })
+                )}
               </div>
 
               <Separator />
@@ -502,5 +687,134 @@ export function RightSidebar({
         </ScrollArea>
       )}
     </aside>
+  );
+}
+
+function BotMemoryCard({
+  botId,
+  token,
+  hasToken,
+}: {
+  botId: string;
+  token: string | null;
+  hasToken: boolean;
+}) {
+  const { t } = useI18n();
+  const [content, setContent] = useState("");
+  const [baseline, setBaseline] = useState("");
+  const [bytes, setBytes] = useState(0);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [savedFlag, setSavedFlag] = useState(false);
+  const botIdRef = useRef(botId);
+  botIdRef.current = botId;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    setLoading(true);
+    setLoadError(null);
+    setSavedFlag(false);
+    fetchBotMemory(botId, token, controller.signal)
+      .then((res) => {
+        if (cancelled || botIdRef.current !== botId) return;
+        setContent(res.content ?? "");
+        setBaseline(res.content ?? "");
+        setBytes(res.bytes ?? 0);
+      })
+      .catch((err) => {
+        if (
+          cancelled ||
+          controller.signal.aborted ||
+          botIdRef.current !== botId
+        )
+          return;
+        setLoadError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled && botIdRef.current === botId) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [botId, token]);
+
+  const isDirty = content !== baseline;
+
+  const handleSave = async () => {
+    if (!hasToken || saving || loading || Boolean(loadError) || !isDirty)
+      return;
+    const targetBotId = botId;
+    setSaving(true);
+    setSavedFlag(false);
+    try {
+      const res = await saveBotMemory(token, targetBotId, content);
+      if (botIdRef.current !== targetBotId) return;
+      setContent(res.content ?? content);
+      setBaseline(res.content ?? content);
+      setBytes(res.bytes ?? content.length);
+      setSavedFlag(true);
+      toast.success(t("rightSidebar.memorySaved"));
+    } catch (err) {
+      if (botIdRef.current !== targetBotId) return;
+      toast.error(t("rightSidebar.memorySaveFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (botIdRef.current === targetBotId) setSaving(false);
+    }
+  };
+
+  return (
+    <Card data-testid="bot-memory-card" className="flex flex-col gap-2 p-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
+          <Brain className="h-3.5 w-3.5 text-fg-subtle" />
+          <span>{t("rightSidebar.memory")}</span>
+        </div>
+        <Badge variant="neutral" className="font-mono text-[9px]">
+          {t("rightSidebar.memoryBytes", { bytes })}
+        </Badge>
+      </div>
+      {loadError ? (
+        <div className="rounded-md border border-status-danger/30 bg-status-danger-soft px-2 py-1.5 text-[11px] text-status-danger">
+          {t("rightSidebar.memoryLoadFailed")}: {loadError}
+        </div>
+      ) : (
+        <Textarea
+          rows={4}
+          value={content}
+          disabled={loading || saving || !hasToken}
+          onChange={(e) => {
+            setContent(e.target.value);
+            if (savedFlag) setSavedFlag(false);
+          }}
+          placeholder={t("rightSidebar.memoryPlaceholder")}
+          className="text-[11px] leading-relaxed"
+        />
+      )}
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10px] text-fg-subtle">
+          {loading
+            ? t("common.connecting")
+            : savedFlag
+              ? t("rightSidebar.memorySaved")
+              : ""}
+        </span>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={
+            !hasToken || saving || loading || Boolean(loadError) || !isDirty
+          }
+          onClick={() => void handleSave()}
+        >
+          {saving && <SpinnerGap className="h-3 w-3 animate-spin" />}
+          {t("rightSidebar.memorySave")}
+        </Button>
+      </div>
+    </Card>
   );
 }

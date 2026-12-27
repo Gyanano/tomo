@@ -32,6 +32,9 @@ export interface BotProfile {
   persona_prompt: string;
   enabled: boolean;
   builtin?: boolean;
+  default_repo_path?: string | null;
+  allowed_repo_paths?: string[];
+  skills?: string[];
 }
 
 export interface AttemptMeta {
@@ -306,6 +309,16 @@ export interface DispatchPlanRecord {
   steps: DispatchStepRecord[];
 }
 
+export interface ChatAttachmentRef {
+  id: string;
+  file: string;
+  filename: string;
+  mime_type: string;
+  bytes: number;
+  is_image: boolean;
+  url: string;
+}
+
 export interface ChatMessage {
   id: number;
   channel_id: string;
@@ -318,6 +331,7 @@ export interface ChatMessage {
   linked_work_item_ids: number[];
   linked_attempt_ids: number[];
   pending_confirmation: boolean;
+  attachments?: ChatAttachmentRef[];
 }
 
 export interface ChatStateResponse {
@@ -335,6 +349,8 @@ export interface SendChatMessageBody {
   router_mode?: SuperAgentRouterMode;
   auto_dispatch?: boolean;
   force_mock?: boolean;
+  attachments?: ChatAttachmentRef[];
+  repo_path?: string;
 }
 
 export interface SendChatMessageResponse {
@@ -419,6 +435,133 @@ export interface KernelLocks {
   untrusted_min_sandbox: string;
   zero_verify_merge_forbidden: boolean;
   offline_verify_no_proxy: boolean;
+}
+
+export interface DiscoveredSkill {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+  runtime_writable_dirs: string[];
+}
+
+export interface SkillsResponse {
+  skills: DiscoveredSkill[];
+}
+
+export interface ProjectSummary {
+  repo_id: number;
+  repo_path: string;
+  name: string;
+  default_branch: string;
+  active: boolean;
+  running_workers: number;
+  waiting_human_count: number;
+  work_item_count: number;
+}
+
+export interface ProjectsResponse {
+  active_repo_path: string;
+  projects: ProjectSummary[];
+}
+
+export interface OpenProjectBody {
+  repo_path: string;
+  auto_init?: boolean;
+  set_active?: boolean;
+}
+
+export interface SelectProjectBody {
+  repo_path: string;
+}
+
+export interface CloseProjectBody {
+  repo_path: string;
+  force?: boolean;
+}
+
+export interface UnifiedInboxItem {
+  repo_id: number;
+  repo_path: string;
+  repo_name: string;
+  attempt_id: number;
+  work_item_id: number;
+  title: string;
+  bot_id?: string | null;
+  reason: string;
+  summary: string;
+  updated_at_ms: number;
+}
+
+export interface UnifiedInboxResponse {
+  total_waiting: number;
+  items: UnifiedInboxItem[];
+}
+
+export type ScheduleKind =
+  | { kind: "daily"; hour: number; minute: number }
+  | { kind: "weekly"; weekday: number; hour: number; minute: number }
+  | { kind: "interval_minutes"; every_minutes: number };
+
+export interface ScheduledJob {
+  id: string;
+  name: string;
+  enabled: boolean;
+  prompt: string;
+  bot_id: string | null;
+  repo_path: string | null;
+  schedule_kind: ScheduleKind;
+  last_run_at_ms: number | null;
+  last_run_status: string | null;
+  last_run_summary: string | null;
+  last_work_item_id: number | null;
+  last_repo_path?: string | null;
+  next_run_at_ms: number | null;
+  created_at_ms: number;
+}
+
+export interface SchedulesResponse {
+  jobs: ScheduledJob[];
+}
+
+export interface CreateScheduleBody {
+  name: string;
+  prompt: string;
+  bot_id?: string | null;
+  repo_path?: string | null;
+  enabled?: boolean;
+  schedule_kind: ScheduleKind;
+}
+
+export interface UpdateScheduleBody {
+  name?: string;
+  prompt?: string;
+  bot_id?: string | null;
+  repo_path?: string | null;
+  enabled?: boolean;
+  schedule_kind?: ScheduleKind;
+}
+
+export interface ScheduleJobResponse {
+  job: ScheduledJob;
+}
+
+export interface DeleteScheduleResponse {
+  deleted: string;
+}
+
+export interface RunScheduleNowResponse {
+  job: ScheduledJob;
+  work_item_id?: number | null;
+  message_id?: number | null;
+  status: string;
+}
+
+export interface BotMemoryResponse {
+  bot_id: string;
+  content: string;
+  updated_at_ms: number;
+  bytes: number;
 }
 
 export interface UserSettings {
