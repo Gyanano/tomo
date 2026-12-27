@@ -1,6 +1,7 @@
 import {
   fetchLogsTail,
   openLogsDir,
+  openSettingsDir,
   testApiProvider,
   testMcpServer,
   testTrackerProvider,
@@ -357,6 +358,7 @@ interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialTab?: SettingsTab;
+  initialModelsSubTab?: "cli" | "api";
   token: string | null;
   hasToken: boolean;
   settings: UserSettings | null;
@@ -390,10 +392,11 @@ export function SettingsDialog({
   open,
   onOpenChange,
   initialTab = "general",
+  initialModelsSubTab = "cli",
   token,
   hasToken,
   settings,
-  settingsPath,
+  settingsPath: _settingsPath,
   installedClis,
   readyApiProviders = [],
   apiProviderStatus = {},
@@ -423,6 +426,8 @@ export function SettingsDialog({
   const uploadEpoch = useRef(0);
   const wasOpenRef = useRef(false);
   const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [modelsSubTab, setModelsSubTab] = useState<"cli" | "api">(initialModelsSubTab);
+  const [pendingSandboxDowngrade, setPendingSandboxDowngrade] = useState(false);
   const [draft, setDraft] = useState<UserSettings>(() =>
     settings
       ? cloneSettings(settings)
@@ -632,6 +637,7 @@ export function SettingsDialog({
     if (wasOpenRef.current) return;
     wasOpenRef.current = true;
     setTab(initialTab);
+    setModelsSubTab(initialModelsSubTab);
     const base = settings
       ? cloneSettings(settings)
       : makeFallbackSettings(currentLanguage, currentTheme);
@@ -792,10 +798,17 @@ export function SettingsDialog({
   };
 
   const handleSave = async () => {
-    if (!hasToken || saving || uploading) return;
+    if (!hasToken || uploading) return;
     await onSave(normalizedDraft);
     setEditingWorkflowId(null);
     setEditingBotId(null);
+  };
+
+  const patchInstant = <K extends keyof UserSettings>(key: K, value: UserSettings[K]) => {
+    // Only merge the changed key into effectiveBaseline so unsaved card drafts (e.g. cleared API key) are NEVER flushed implicitly.
+    setDraft((prev) => ({ ...prev, [key]: value }));
+    if (!hasToken) return;
+    void onSave({ ...effectiveBaseline, [key]: value });
   };
 
   const handleAddWorkflow = () => {
@@ -1005,9 +1018,11 @@ export function SettingsDialog({
                   <div className="w-full min-[520px]:w-[210px]">
                     <Select
                       value={draft.language}
-                      onValueChange={(v) =>
-                        handleLanguageChange(v as LanguageSetting)
-                      }
+                      onValueChange={(v) => {
+                        const lang = v as LanguageSetting;
+                        handleLanguageChange(lang);
+                        if (hasToken) void onSave({ ...normalizedDraft, language: lang });
+                      }}
                     >
                       <SelectTrigger aria-label={t("settings.language")}>
                         <SelectValue />
@@ -1043,7 +1058,10 @@ export function SettingsDialog({
                         <Button variant="ghost"
                           key={mode}
                           type="button"
-                          onClick={() => handleThemeChange(mode)}
+                          onClick={() => {
+                            handleThemeChange(mode);
+                            if (hasToken) void onSave({ ...normalizedDraft, theme: mode });
+                          }}
                           className={cn(
                             "h-auto justify-start whitespace-normal p-0 press-scale relative rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap",
                             active
@@ -1063,6 +1081,67 @@ export function SettingsDialog({
                       );
                     })}
                   </div>
+                </SettingRow>
+
+                <SettingRow
+                  label={t("settings.uiScaleLabel")}
+                  description={t("settings.uiScaleDesc")}
+                >
+                  <div className="inline-flex items-center rounded-md border border-border bg-bg-base p-0.5">
+                    {([90, 100, 110, 125] as const).map((scale) => {
+                      const active = (draft.ui_scale ?? 100) === scale;
+                      return (
+                        <Button
+                          variant="ghost"
+                          key={scale}
+                          type="button"
+                          onClick={() => patchInstant("ui_scale", scale)}
+                          className={cn(
+                            "h-auto whitespace-nowrap px-2.5 py-1 text-xs font-medium tabular-nums",
+                            active
+                              ? "rounded border border-border-strong bg-bg-elevated text-fg"
+                              : "text-fg-muted hover:text-fg",
+                          )}
+                        >
+                          {scale}%
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </SettingRow>
+
+                <SettingRow
+                  label={t("settings.defaultProjectsRootLabel")}
+                  description={t("settings.defaultProjectsRootDesc")}
+                >
+                  <Input
+                    value={draft.default_projects_root ?? "~/TomoProjects"}
+                    disabled={!canEditServerFields}
+                    onChange={(e) =>
+                      updateDraft("default_projects_root", e.target.value)
+                    }
+                    onBlur={() => {
+                      if (
+                        canEditServerFields &&
+                        (draft.default_projects_root ?? "") !==
+                          (effectiveBaseline.default_projects_root ?? "")
+                      ) {
+                        void onSave(normalizedDraft);
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && canEditServerFields) {
+                        void onSave(normalizedDraft);
+                      } else if (e.key === "Escape") {
+                        updateDraft(
+                          "default_projects_root",
+                          effectiveBaseline.default_projects_root ?? "~/TomoProjects",
+                        );
+                      }
+                    }}
+                    className="h-8 w-full min-[520px]:w-[220px] font-mono text-[11px]"
+                    placeholder="~/TomoProjects"
+                  />
                 </SettingRow>
 
                 <div className="flex flex-col gap-2 border-t border-border pt-5">
@@ -1125,7 +1204,7 @@ export function SettingsDialog({
                     checked={draft.auto_open_diff}
                     disabled={!canEditServerFields}
                     onCheckedChange={(checked) =>
-                      updateDraft("auto_open_diff", checked)
+                      patchInstant("auto_open_diff", checked)
                     }
                     aria-label={t("settings.autoOpenDiff")}
                   />
@@ -1140,7 +1219,7 @@ export function SettingsDialog({
                       value={String(draft.context_compaction_threshold ?? 75)}
                       disabled={!canEditServerFields || draft.auto_compact_enabled === false}
                       onValueChange={(v) =>
-                        updateDraft("context_compaction_threshold", Number(v))
+                        patchInstant("context_compaction_threshold", Number(v))
                       }
                     >
                       <SelectTrigger className="h-8 w-[88px] text-xs">
@@ -1156,7 +1235,7 @@ export function SettingsDialog({
                       checked={draft.auto_compact_enabled !== false}
                       disabled={!canEditServerFields}
                       onCheckedChange={(checked) =>
-                        updateDraft("auto_compact_enabled", checked)
+                        patchInstant("auto_compact_enabled", checked)
                       }
                       aria-label={t("settings.autoCompactLabel")}
                     />
@@ -1193,6 +1272,20 @@ export function SettingsDialog({
                         {t("settings.openLogsFolder")}
                       </Button>
                     </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-3">
+                    <span className="text-xs text-fg-muted">
+                      {t("settings.configFileLabel")}
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={!hasToken}
+                      onClick={() => void openSettingsDir(token)}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      {t("settings.revealInFinder")}
+                    </Button>
                   </div>
                   {onReplayOnboarding && (
                     <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-3">
@@ -1381,28 +1474,50 @@ export function SettingsDialog({
                           />
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2.5">
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            disabled={!hasToken || testingMcpId === srv.id}
-                            onClick={() => void handleTestMcp(srv)}
-                          >
-                            {testingMcpId === srv.id
-                              ? t("settings.apiTesting")
-                              : t("settings.mcpTestBtn")}
-                          </Button>
-                          {testRes && (
-                            <Badge
-                              variant={testRes.ok ? "ok" : "warn"}
-                              className="max-w-[320px] truncate text-[10px]"
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={!hasToken || testingMcpId === srv.id}
+                              onClick={() => void handleTestMcp(srv)}
                             >
-                              {testRes.ok
-                                ? t("settings.mcpToolsFound", {
-                                    count: testRes.tools.length,
-                                  })
-                                : testRes.message}
-                            </Badge>
+                              {testingMcpId === srv.id
+                                ? t("settings.apiTesting")
+                                : t("settings.mcpTestBtn")}
+                            </Button>
+                            {testRes && (
+                              <Badge
+                                variant={testRes.ok ? "ok" : "warn"}
+                                className="max-w-[320px] truncate text-[10px]"
+                              >
+                                {testRes.ok
+                                  ? t("settings.mcpToolsFound", {
+                                      count: testRes.tools.length,
+                                    })
+                                  : testRes.message}
+                              </Badge>
+                            )}
+                          </div>
+                          {isDirty && (
+                            <div className="flex items-center gap-1.5">
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                disabled={saving || uploading}
+                                onClick={handleReset}
+                              >
+                                {t("settings.reset")}
+                              </Button>
+                              <Button
+                                variant="default"
+                                size="sm"
+                                disabled={!hasToken || saving || uploading}
+                                onClick={() => void handleSave()}
+                              >
+                                {saving ? t("settings.saving") : t("settings.save")}
+                              </Button>
+                            </div>
                           )}
                         </div>
                       </Card>
@@ -1541,24 +1656,36 @@ export function SettingsDialog({
                         className="h-8 font-mono text-[11px]"
                       />
                     </div>
-                    <div className="flex items-center gap-2 border-t border-border/60 pt-3">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={!hasToken || testingTracker === "linear"}
-                        onClick={() => void handleTestTracker("linear")}
-                      >
-                        {testingTracker === "linear"
-                          ? t("settings.apiTesting")
-                          : t("settings.apiTestConnection")}
-                      </Button>
-                      {trackerTestRes.linear && (
-                        <Badge
-                          variant={trackerTestRes.linear.ok ? "ok" : "warn"}
-                          className="max-w-[280px] truncate text-[10px]"
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={!hasToken || testingTracker === "linear"}
+                          onClick={() => void handleTestTracker("linear")}
                         >
-                          {trackerTestRes.linear.message}
-                        </Badge>
+                          {testingTracker === "linear"
+                            ? t("settings.apiTesting")
+                            : t("settings.apiTestConnection")}
+                        </Button>
+                        {trackerTestRes.linear && (
+                          <Badge
+                            variant={trackerTestRes.linear.ok ? "ok" : "warn"}
+                            className="max-w-[280px] truncate text-[10px]"
+                          >
+                            {trackerTestRes.linear.message}
+                          </Badge>
+                        )}
+                      </div>
+                      {isDirty && (
+                        <div className="flex items-center gap-1.5">
+                          <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
+                            {t("settings.reset")}
+                          </Button>
+                          <Button variant="default" size="sm" disabled={!hasToken || saving} onClick={() => void handleSave()}>
+                            {saving ? t("settings.saving") : t("settings.save")}
+                          </Button>
+                        </div>
                       )}
                     </div>
                   </Card>
@@ -1639,24 +1766,36 @@ export function SettingsDialog({
                         className="h-8 font-mono text-[11px]"
                       />
                     </div>
-                    <div className="flex items-center gap-2 border-t border-border/60 pt-3">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={!hasToken || testingTracker === "github"}
-                        onClick={() => void handleTestTracker("github")}
-                      >
-                        {testingTracker === "github"
-                          ? t("settings.apiTesting")
-                          : t("settings.apiTestConnection")}
-                      </Button>
-                      {trackerTestRes.github && (
-                        <Badge
-                          variant={trackerTestRes.github.ok ? "ok" : "warn"}
-                          className="max-w-[280px] truncate text-[10px]"
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={!hasToken || testingTracker === "github"}
+                          onClick={() => void handleTestTracker("github")}
                         >
-                          {trackerTestRes.github.message}
-                        </Badge>
+                          {testingTracker === "github"
+                            ? t("settings.apiTesting")
+                            : t("settings.apiTestConnection")}
+                        </Button>
+                        {trackerTestRes.github && (
+                          <Badge
+                            variant={trackerTestRes.github.ok ? "ok" : "warn"}
+                            className="max-w-[280px] truncate text-[10px]"
+                          >
+                            {trackerTestRes.github.message}
+                          </Badge>
+                        )}
+                      </div>
+                      {isDirty && (
+                        <div className="flex items-center gap-1.5">
+                          <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
+                            {t("settings.reset")}
+                          </Button>
+                          <Button variant="default" size="sm" disabled={!hasToken || saving} onClick={() => void handleSave()}>
+                            {saving ? t("settings.saving") : t("settings.save")}
+                          </Button>
+                        </div>
                       )}
                     </div>
                   </Card>
@@ -1755,19 +1894,14 @@ export function SettingsDialog({
                   </div>
                 </div>
 
-                {/* Split Direct API vs CLI Harnesses (Mobbin-informed: Braintrust scannable strip + Adaline inline card) */}
-                <Tabs defaultValue="api" className="flex flex-col gap-3">
+                {/* Split CLI Harnesses (default first) vs Direct API */}
+                <Tabs
+                  value={modelsSubTab}
+                  onValueChange={(v) => setModelsSubTab(v as "cli" | "api")}
+                  className="flex flex-col gap-3"
+                >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <TabsList>
-                      <TabsTrigger value="api" data-testid="tab-direct-api">
-                        <span>{t("settings.tabDirectApi")}</span>
-                        <Badge variant="neutral" className="font-mono text-[9px] px-1 py-0">
-                          {t("settings.apiReadyCount", {
-                            ready: readyApiCount,
-                            total: API_VENDORS.length,
-                          })}
-                        </Badge>
-                      </TabsTrigger>
                       <TabsTrigger value="cli" data-testid="tab-cli-harnesses">
                         <span>{t("settings.tabCliHarnesses")}</span>
                         <Badge variant="neutral" className="font-mono text-[9px] px-1 py-0">
@@ -1776,6 +1910,15 @@ export function SettingsDialog({
                               cliSet.has(p.id),
                             ).length,
                             total: PROVIDER_CARDS.length,
+                          })}
+                        </Badge>
+                      </TabsTrigger>
+                      <TabsTrigger value="api" data-testid="tab-direct-api">
+                        <span>{t("settings.tabDirectApi")}</span>
+                        <Badge variant="neutral" className="font-mono text-[9px] px-1 py-0">
+                          {t("settings.apiReadyCount", {
+                            ready: readyApiCount,
+                            total: API_VENDORS.length,
                           })}
                         </Badge>
                       </TabsTrigger>
@@ -2134,9 +2277,20 @@ export function SettingsDialog({
                                 </Badge>
                               )}
                             </div>
-                            <span className="text-[10px] text-fg-subtle">
-                              {t("settings.apiSecurityNote")}
-                            </span>
+                            {isDirty ? (
+                              <div className="flex items-center gap-1.5">
+                                <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
+                                  {t("settings.reset")}
+                                </Button>
+                                <Button variant="default" size="sm" disabled={!hasToken || saving} onClick={() => void handleSave()}>
+                                  {saving ? t("settings.saving") : t("settings.save")}
+                                </Button>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] text-fg-subtle">
+                                {t("settings.apiSecurityNote")}
+                              </span>
+                            )}
                           </div>
                         </Card>
                       );
@@ -2243,7 +2397,7 @@ export function SettingsDialog({
                                 checked={mcpVal}
                                 disabled={!canEditServerFields}
                                 onCheckedChange={(checked) =>
-                                  updateDraft(provider.mcpKey, checked)
+                                  patchInstant(provider.mcpKey, checked)
                                 }
                                 aria-label={`${provider.name} ${t("settings.providerKeepMcp")}`}
                               />
@@ -2267,7 +2421,7 @@ export function SettingsDialog({
                     checked={draft.auto_system_proxy}
                     disabled={!canEditServerFields}
                     onCheckedChange={(checked) =>
-                      updateDraft("auto_system_proxy", checked)
+                      patchInstant("auto_system_proxy", checked)
                     }
                     aria-label={t("settings.autoSystemProxy")}
                   />
@@ -2368,9 +2522,17 @@ export function SettingsDialog({
                     <Select
                       value={draft.default_sandbox_tier}
                       disabled={!canEditServerFields}
-                      onValueChange={(v) =>
-                        updateDraft("default_sandbox_tier", v as SandboxChoice)
-                      }
+                      onValueChange={(v) => {
+                        const nextTier = v as SandboxChoice;
+                        if (
+                          draft.default_sandbox_tier === "native" &&
+                          nextTier === "local"
+                        ) {
+                          setPendingSandboxDowngrade(true);
+                          return;
+                        }
+                        patchInstant("default_sandbox_tier", nextTier);
+                      }}
                     >
                       <SelectTrigger aria-label={t("settings.defaultSandbox")}>
                         <SelectValue />
@@ -2801,13 +2963,22 @@ export function SettingsDialog({
                                 </div>
                               </div>
 
-                              <div className="flex justify-end">
+                              <div className="flex items-center justify-end gap-1.5">
+                                {isDirty && (
+                                  <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
+                                    {t("settings.reset")}
+                                  </Button>
+                                )}
                                 <Button
-                                  variant="secondary"
+                                  variant={isDirty ? "default" : "secondary"}
                                   size="sm"
-                                  onClick={() => setEditingWorkflowId(null)}
+                                  disabled={saving}
+                                  onClick={() => {
+                                    if (isDirty) void handleSave();
+                                    else setEditingWorkflowId(null);
+                                  }}
                                 >
-                                  {t("settings.wfDone")}
+                                  {isDirty ? t("settings.save") : t("settings.wfDone")}
                                 </Button>
                               </div>
                             </div>
@@ -3226,13 +3397,22 @@ export function SettingsDialog({
                                     />
                                   </div>
 
-                                  <div className="flex justify-end">
+                                  <div className="flex items-center justify-end gap-1.5">
+                                    {isDirty && (
+                                      <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
+                                        {t("settings.reset")}
+                                      </Button>
+                                    )}
                                     <Button
-                                      variant="secondary"
+                                      variant={isDirty ? "default" : "secondary"}
                                       size="sm"
-                                      onClick={() => setEditingBotId(null)}
+                                      disabled={saving || uploading}
+                                      onClick={() => {
+                                        if (isDirty) void handleSave();
+                                        else setEditingBotId(null);
+                                      }}
                                     >
-                                      {t("settings.wfDone")}
+                                      {isDirty ? t("settings.save") : t("settings.wfDone")}
                                     </Button>
                                   </div>
                                 </div>
@@ -3252,45 +3432,35 @@ export function SettingsDialog({
           </div>
         </div>
 
-        {/* Bottom action bar — appears ONLY when there are unsaved changes */}
-        {isDirty && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-bg-base/80 px-5 py-3 shrink-0">
-            <div className="flex min-w-0 flex-col gap-0.5">
-              <span className="text-[11px] font-medium text-status-warn">
-                {t("settings.unsaved")}
-              </span>
-              {settingsPath && (
-                <span
-                  className="truncate max-w-[300px] font-mono text-[10px] text-fg-subtle"
-                  title={settingsPath}
-                >
-                  {t("settings.pathLabel", { path: settingsPath })}
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2 shrink-0">
-              <Button
-                variant="ghost"
-                size="sm"
-                disabled={saving || uploading}
-                onClick={handleReset}
-              >
-                {t("settings.reset")}
-              </Button>
-              <Button
-                variant="default"
-                size="sm"
-                disabled={!hasToken || saving || uploading}
-                onClick={() => void handleSave()}
-              >
-                {saving ? t("settings.saving") : t("settings.save")}
-              </Button>
-            </div>
-          </div>
-        )}
+        {/* Per-card inline Save/Undo replaces the global bottom bar (Fable 5.2 Ruling B). */}
       </DialogContent>
     </Dialog>
+
+    <AlertDialog
+      open={pendingSandboxDowngrade}
+      onOpenChange={setPendingSandboxDowngrade}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>{t("settings.sandboxDowngradeTitle")}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("settings.sandboxLocalHonest")}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+          <Button
+            variant="danger"
+            onClick={() => {
+              setPendingSandboxDowngrade(false);
+              patchInstant("default_sandbox_tier", "local");
+            }}
+          >
+            {t("settings.sandboxDowngradeConfirm")}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
 
     <AlertDialog open={confirmDiscardOpen} onOpenChange={setConfirmDiscardOpen}>
       <AlertDialogContent>

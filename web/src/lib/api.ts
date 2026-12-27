@@ -807,3 +807,46 @@ export function searchGlobal(
     null,
   );
 }
+
+export function openSettingsDir(
+  token: string | null,
+): Promise<{ ok: boolean; dir: string }> {
+  return postJson<{ ok: boolean; dir: string }>(
+    "/api/v1/arbiter/settings/open-dir",
+    token,
+    {},
+    null,
+  );
+}
+
+export function gcWorkItemWorkspaces(
+  token: string | null,
+  workItemId: number,
+  repoPath: string | null,
+): Promise<{ ok: boolean; reclaimed: number; skipped: string[] }> {
+  return postJson<{ ok: boolean; reclaimed: number; skipped: string[] }>(
+    `/api/v1/arbiter/work-items/${workItemId}/gc`,
+    token,
+    {},
+    repoPath,
+  );
+}
+
+export function createProject(
+  token: string | null,
+  name: string,
+  setActive = true,
+): Promise<{
+  ok: boolean;
+  name: string;
+  repo_path: string;
+  active_repo_path: string;
+  projects: import("./types").ProjectSummary[];
+}> {
+  return postJson(
+    "/api/v1/projects/create",
+    token,
+    { name, set_active: setActive },
+    null,
+  );
+}

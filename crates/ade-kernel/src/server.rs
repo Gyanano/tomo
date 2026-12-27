@@ -2187,6 +2187,83 @@ async fn get_logs_tail(
     })))
 }
 
+async fn open_settings_dir(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let dir = state
+        .settings_path
+        .parent()
+        .map(FsPath::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "macos")]
+    let cmd_res = std::process::Command::new("/usr/bin/open").arg(&dir).spawn();
+    #[cfg(target_os = "linux")]
+    let cmd_res = std::process::Command::new("xdg-open").arg(&dir).spawn();
+    #[cfg(target_os = "windows")]
+    let cmd_res = std::process::Command::new("explorer").arg(&dir).spawn();
+    match cmd_res {
+        Ok(_) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "dir": dir.to_string_lossy().to_string(),
+        }))),
+        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open settings dir: {e}"))),
+    }
+}
+
+async fn gc_work_item_workspaces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(work_item_id): Path<u64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let target_wi = WorkItemId(work_item_id);
+    let ws_candidates: Vec<(u64, WorkspaceId, bool)> = {
+        let k = state.kernel.lock().await;
+        let ops = state.attempt_ops.lock().unwrap();
+        k.attempts
+            .values()
+            .filter(|a| a.work_item_id == target_wi)
+            .filter_map(|a| {
+                let ws_id = a.workspace_id?;
+                let op_state = ops.get(&a.id).copied().unwrap_or(AttemptOpState::Idle);
+                let is_stopped = op_state == AttemptOpState::Idle
+                    && !matches!(a.state, AttemptState::Executing | AttemptState::Verifying);
+                Some((a.id.0, ws_id, is_stopped))
+            })
+            .collect()
+    };
+    if ws_candidates.is_empty() {
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "reclaimed": 0,
+            "skipped": Vec::<String>::new(),
+        })));
+    }
+    let mut reclaimed = 0usize;
+    let mut skipped = Vec::new();
+    let mut k = state.kernel.lock().await;
+    for (aid, ws_id, is_stopped) in ws_candidates {
+        if !is_stopped {
+            skipped.push(format!("attempt #{aid}: still active"));
+            continue;
+        }
+        match k.safe_gc_workspace(ws_id, true, now_ms()) {
+            Ok(_) => reclaimed += 1,
+            Err(e) => skipped.push(format!("attempt #{aid}: {e}")),
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "reclaimed": reclaimed,
+        "skipped": skipped,
+    })))
+}
+
 async fn open_logs_dir(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -6916,6 +6993,52 @@ async fn execute_dispatch_plan(
             DispatchAction::DirectReply => {
                 step.status = DispatchStepStatus::Dispatched;
             }
+            DispatchAction::CreateProject => {
+                // Enforce bot repo allowlist before creating directories outside authorized repos.
+                if let Some(bot_cfg) = settings_snap.bots.iter().find(|b| b.id == step.bot_id) {
+                    if !bot_cfg.allowed_repo_paths.is_empty() {
+                        step.status = DispatchStepStatus::Failed;
+                        step.error = Some(format!(
+                            "bot '{}' has repository allowlist restrictions; cannot create a new project outside allowlist",
+                            bot_cfg.name
+                        ));
+                        continue;
+                    }
+                }
+                let proj_name = step
+                    .project_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("new-project");
+                match crate::multi_repo::create_project_directory_safe(
+                    &settings_snap.default_projects_root,
+                    proj_name,
+                ) {
+                    Ok((dir_name, target_dir)) => {
+                        match ade_workspace::run_safe_git(
+                            &target_dir,
+                            ade_proto::GitOpClass::WorktreeLocal,
+                            &["init", "-b", "main"],
+                        ) {
+                            Ok(_) => {
+                                step.status = DispatchStepStatus::Dispatched;
+                                step.project_name = Some(dir_name);
+                                step.created_project_path =
+                                    Some(target_dir.to_string_lossy().to_string());
+                                step.error = None;
+                            }
+                            Err(git_err) => {
+                                step.status = DispatchStepStatus::Failed;
+                                step.error = Some(format!("git init failed: {git_err}"));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        step.status = DispatchStepStatus::Failed;
+                        step.error = Some(err);
+                    }
+                }
+            }
             DispatchAction::FollowupAttempt => {
                 let Some(target_aid) = step.target_attempt_id else {
                     step.status = DispatchStepStatus::Failed;
@@ -7102,6 +7225,9 @@ fn summarize_dispatch_reply(
         .iter()
         .map(|s| match s.status {
             DispatchStepStatus::Dispatched => {
+                if let Some(ref p) = s.created_project_path {
+                    return format!("• [{}] {} -> {}", s.bot_name, s.title, p);
+                }
                 let ref_tag = match (s.work_item_id, s.attempt_id) {
                     (Some(wid), Some(aid)) => format!("任务 #{wid} / Attempt #{aid}"),
                     (Some(wid), None) => format!("任务 #{wid}（等待前置合并后自动启动）"),
@@ -7658,6 +7784,8 @@ pub fn build_router(state: AppState) -> Router {
             get(arbiter_get_settings).put(update_settings),
         )
         .route("/api/v1/arbiter/settings/redetect", post(redetect_settings))
+        .route("/api/v1/arbiter/settings/open-dir", post(open_settings_dir))
+        .route("/api/v1/arbiter/work-items/{work_item_id}/gc", post(gc_work_item_workspaces))
         .route("/api/v1/arbiter/providers/test", post(test_api_provider))
         .route("/api/v1/arbiter/mcp/test", post(test_mcp_server))
         .route("/api/v1/arbiter/trackers/issues", get(list_tracker_issues))

@@ -269,7 +269,8 @@ export type RouterEngine = "llm" | "rule";
 export type DispatchAction =
   | "direct_reply"
   | "followup_attempt"
-  | "create_work_item";
+  | "create_work_item"
+  | "create_project";
 
 export type DispatchStepStatus = "pending" | "dispatched" | "failed";
 
@@ -302,6 +303,8 @@ export interface DispatchStepRecord {
   target_attempt_id: number | null;
   work_item_id: number | null;
   attempt_id: number | null;
+  project_name?: string | null;
+  created_project_path?: string | null;
   status: DispatchStepStatus;
   error: string | null;
 }
@@ -812,6 +815,8 @@ export interface UserSettings {
   mcp_servers?: McpServerEntry[];
   auto_compact_enabled?: boolean;
   context_compaction_threshold?: number;
+  ui_scale?: 90 | 100 | 110 | 125;
+  default_projects_root?: string;
   api_providers?: ApiProvidersSettings;
   trackers?: TrackerIntegrationsSettings;
   auto_system_proxy: boolean;

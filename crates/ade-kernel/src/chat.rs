@@ -57,6 +57,7 @@ pub enum DispatchAction {
     DirectReply,
     FollowupAttempt,
     CreateWorkItem,
+    CreateProject,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +85,10 @@ pub struct DispatchStepRecord {
     pub work_item_id: Option<u64>,
     #[serde(default)]
     pub attempt_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_project_path: Option<String>,
     pub status: DispatchStepStatus,
     #[serde(default)]
     pub error: Option<String>,
@@ -1415,9 +1420,15 @@ pub fn validate_dispatch_plan(
             }
         }
         DispatchMode::SingleTicket => {
-            if plan.steps.len() != 1 || plan.steps[0].action != DispatchAction::CreateWorkItem {
+            if plan.steps.len() != 1
+                || !matches!(
+                    plan.steps[0].action,
+                    DispatchAction::CreateWorkItem | DispatchAction::CreateProject
+                )
+            {
                 return Err(
-                    "single_ticket mode must contain exactly 1 create_work_item step".to_string(),
+                    "single_ticket mode must contain exactly 1 create_work_item or create_project step"
+                        .to_string(),
                 );
             }
             if !plan.steps[0].depends_on_steps.is_empty() {
@@ -1433,7 +1444,9 @@ pub fn validate_dispatch_plan(
                 .iter()
                 .any(|s| s.action != DispatchAction::CreateWorkItem)
             {
-                return Err("split_dag steps must all use create_work_item action".to_string());
+                return Err(
+                    "split_dag steps must all use create_work_item action (create_project must be standalone)".to_string(),
+                );
             }
         }
     }
@@ -1492,6 +1505,69 @@ pub fn validate_dispatch_plan(
     Ok(())
 }
 
+/// Detects explicit "start a brand-new project" intent and extracts a safe folder name.
+pub fn detect_new_project_intent(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let neg_cues = [
+        "不要新建",
+        "别新建",
+        "不要新开",
+        "别新开",
+        "不需要新建",
+        "不用新建",
+        "不要创建新项目",
+        "do not create",
+        "don't create",
+        "not create a new project",
+        "no new project",
+    ];
+    if neg_cues.iter().any(|n| trimmed.contains(n) || lower.contains(n)) {
+        return None;
+    }
+    let zh_cues = [
+        "新建一个项目",
+        "新建项目",
+        "新开一个项目",
+        "新开项目",
+        "创建新项目",
+        "创建一个新项目",
+        "从零做一个",
+        "从零开始做",
+    ];
+    let en_cues = [
+        "create a new project",
+        "new project called",
+        "start a new project",
+        "start a new app",
+        "build a brand new",
+    ];
+    let matched_zh = zh_cues.iter().find_map(|c| trimmed.find(c).map(|i| &trimmed[i + c.len()..]));
+    let matched_en = en_cues.iter().find_map(|c| lower.find(c).map(|i| &trimmed[i + c.len()..]));
+    let tail = matched_zh.or(matched_en)?;
+    let cleaned = tail
+        .trim_start_matches([':', '：', '，', ',', ' ', '「', '『', '"', '\''])
+        .trim_start_matches("叫")
+        .trim_start_matches("名为")
+        .trim_start_matches("called")
+        .trim_start_matches("named")
+        .trim();
+    let token: String = cleaned
+        .chars()
+        .take_while(|c| !matches!(c, '，' | ',' | '。' | '.' | '\n' | '；' | ';' | '」' | '』' | '"' | '\''))
+        .take(32)
+        .collect();
+    let candidate = token.trim();
+    if candidate.is_empty() {
+        Some("new-project".to_string())
+    } else {
+        Some(candidate.to_string())
+    }
+}
+
 /// Deterministic rule-based SuperAgent router & denoiser.
 pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
     let candidates = resolve_channel_candidates(&req.channel_id, &req.bots, &req.groups)?;
@@ -1538,6 +1614,42 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
         return Ok(PlanOutput {
             plan,
             direct_reply_text: Some(reply),
+        });
+    }
+
+    // 1.5 CreateProject: explicit new-project intent creates a fresh git folder before kickoff
+    if let Some(proj_name) = detect_new_project_intent(&denoised) {
+        let chosen_bot = mentioned
+            .first()
+            .unwrap_or_else(|| pick_bot_by_affinity(&denoised, &candidates));
+        let step0 = DispatchStepRecord {
+            step_index: 0,
+            bot_id: chosen_bot.id.clone(),
+            bot_name: chosen_bot.name.clone(),
+            driver: effective_driver(chosen_bot),
+            action: DispatchAction::CreateProject,
+            title: truncate_chars(&format!("Create project: {proj_name}"), 72),
+            prompt: denoised.clone(),
+            depends_on_steps: Vec::new(),
+            target_attempt_id: None,
+            work_item_id: None,
+            attempt_id: None,
+            project_name: Some(proj_name.clone()),
+            created_project_path: None,
+            status: DispatchStepStatus::Pending,
+            error: None,
+        };
+        let plan = DispatchPlanRecord {
+            mode: DispatchMode::SingleTicket,
+            router_engine: RouterEngine::Rule,
+            denoised_summary: summary,
+            rationale: format!("Detected new-project intent; create directory '{proj_name}' with git init -b main."),
+            fallback_reason: None,
+            steps: vec![step0],
+        };
+        return Ok(PlanOutput {
+            plan,
+            direct_reply_text: None,
         });
     }
 
@@ -1608,6 +1720,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 work_item_id: Some(target.work_item_id),
                 attempt_id: Some(target.attempt_id),
                 status: DispatchStepStatus::Pending,
+                project_name: None,
+                created_project_path: None,
                 error: None,
             };
             let plan = DispatchPlanRecord {
@@ -1661,6 +1775,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                     work_item_id: None,
                     attempt_id: None,
                     status: DispatchStepStatus::Pending,
+                    project_name: None,
+                    created_project_path: None,
                     error: None,
                 }
             })
@@ -1704,6 +1820,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                     work_item_id: None,
                     attempt_id: None,
                     status: DispatchStepStatus::Pending,
+                    project_name: None,
+                    created_project_path: None,
                     error: None,
                 }
             })
@@ -1739,6 +1857,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 work_item_id: None,
                 attempt_id: None,
                 status: DispatchStepStatus::Pending,
+                project_name: None,
+                created_project_path: None,
                 error: None,
             },
             DispatchStepRecord {
@@ -1754,6 +1874,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 work_item_id: None,
                 attempt_id: None,
                 status: DispatchStepStatus::Pending,
+                project_name: None,
+                created_project_path: None,
                 error: None,
             },
         ];
@@ -1791,6 +1913,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 work_item_id: None,
                 attempt_id: None,
                 status: DispatchStepStatus::Pending,
+                project_name: None,
+                created_project_path: None,
                 error: None,
             },
             DispatchStepRecord {
@@ -1808,6 +1932,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 work_item_id: None,
                 attempt_id: None,
                 status: DispatchStepStatus::Pending,
+                project_name: None,
+                created_project_path: None,
                 error: None,
             },
         ];
@@ -1843,6 +1969,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
         work_item_id: None,
         attempt_id: None,
         status: DispatchStepStatus::Pending,
+        project_name: None,
+        created_project_path: None,
         error: None,
     };
     let plan = DispatchPlanRecord {
@@ -1885,6 +2013,8 @@ struct LlmStepPayload {
     depends_on_steps: Vec<usize>,
     #[serde(default)]
     target_attempt_id: Option<u64>,
+    #[serde(default)]
+    project_name: Option<String>,
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
@@ -1940,6 +2070,8 @@ pub fn parse_and_validate_llm_plan(
             } else {
                 None
             },
+            project_name: s.project_name,
+            created_project_path: None,
             status: DispatchStepStatus::Pending,
             error: None,
         });

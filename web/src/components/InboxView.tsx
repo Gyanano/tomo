@@ -5,15 +5,24 @@ import {
   CheckCircle,
   Checks,
   Clock,
+  EyeSlash,
   GitMerge,
   MagnifyingGlass,
   StopCircle,
+  Trash,
   WarningCircle,
   X,
   XCircle,
 } from "@phosphor-icons/react";
 import type { InboxItem, UserSettings, ViewsSnapshot } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
+import { usePreferences } from "@/lib/preferences";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
 import {
   formatBotLabel,
   getAvailableBots,
@@ -252,12 +261,45 @@ export function InboxView({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [dismissedPrefs, setDismissedPrefs] = usePreferences<{ keys: string }>(
+    "tomo.inbox.dismissed.v1",
+    { keys: "[]" },
+  );
+  const dismissedKeys = useMemo<string[]>(() => {
+    try {
+      const parsed = JSON.parse(dismissedPrefs.keys);
+      return Array.isArray(parsed) ? parsed.filter((k) => typeof k === "string") : [];
+    } catch {
+      return [];
+    }
+  }, [dismissedPrefs.keys]);
+  const setDismissedKeys = (updater: (prev: string[]) => string[]) => {
+    setDismissedPrefs({ keys: JSON.stringify(updater(dismissedKeys)) });
+  };
+  const dismissedSet = useMemo(() => new Set(dismissedKeys), [dismissedKeys]);
 
   const availableBots = useMemo(() => getAvailableBots(settings), [settings]);
+
+  const canDismissEntry = (entry: ActivityEntry) =>
+    !entry.attentionItem?.attention.blocking && entry.category !== "decision";
+
+  const clearableKeys = useMemo(
+    () =>
+      entries
+        .filter(
+          (e) =>
+            (e.category === "done" || e.category === "issue") &&
+            canDismissEntry(e) &&
+            !dismissedSet.has(e.key),
+        )
+        .map((e) => e.key),
+    [entries, dismissedSet],
+  );
 
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return entries.filter((entry) => {
+      if (canDismissEntry(entry) && dismissedSet.has(entry.key)) return false;
       if (botFilter !== "all" && entry.bot.id !== botFilter) return false;
       if (unreadOnly && !entry.isUnread) return false;
       if (statusFilter !== "all" && entry.category !== statusFilter) {
@@ -270,7 +312,7 @@ export function InboxView({
       }
       return true;
     });
-  }, [entries, botFilter, unreadOnly, statusFilter, searchQuery]);
+  }, [entries, dismissedSet, botFilter, unreadOnly, statusFilter, searchQuery]);
 
   const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
 
@@ -287,6 +329,21 @@ export function InboxView({
               {filteredEntries.length}
             </span>
           </div>
+          {clearableKeys.length > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() =>
+                setDismissedKeys((prev) =>
+                  Array.from(new Set([...prev, ...clearableKeys])),
+                )
+              }
+              className="gap-1 text-[11px] text-fg-muted hover:text-fg"
+            >
+              <Trash className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">{t("inbox.clearCompleted")}</span>
+            </Button>
+          )}
           <Tip label={t("inbox.markAllRead")}>
             <Button
               variant="ghost"
@@ -328,29 +385,6 @@ export function InboxView({
             </Select>
           </div>
 
-          <Button
-            variant="ghost"
-            type="button"
-            aria-pressed={unreadOnly}
-            onClick={() => setUnreadOnly((p) => !p)}
-            className={cn(
-              "h-auto justify-start whitespace-normal p-0 press-scale inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium whitespace-nowrap",
-              unreadOnly
-                ? "border-accent/50 bg-accent-soft text-accent"
-                : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
-            )}
-          >
-            {unreadOnly && (
-              <span className="h-1.5 w-1.5 rounded-full bg-accent" />
-            )}
-            <span>{t("inbox.unreadOnly")}</span>
-            {unreadCount > 0 && (
-              <span className="font-mono text-[10px] opacity-80">
-                {unreadCount}
-              </span>
-            )}
-          </Button>
-
           <div className="w-[124px]">
             <Select
               value={statusFilter}
@@ -375,7 +409,29 @@ export function InboxView({
             </Select>
           </div>
 
-          <div className="ml-auto flex items-center gap-1">
+          <div className="ml-auto flex items-center gap-1.5">
+            <Button
+              variant="ghost"
+              type="button"
+              aria-pressed={unreadOnly}
+              onClick={() => setUnreadOnly((p) => !p)}
+              className={cn(
+                "h-auto justify-start whitespace-normal p-0 press-scale inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium whitespace-nowrap",
+                unreadOnly
+                  ? "border-accent/50 bg-accent-soft text-accent"
+                  : "border-border bg-bg-elevated text-fg-muted hover:border-border-strong hover:text-fg",
+              )}
+            >
+              {unreadOnly && (
+                <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+              )}
+              <span>{t("inbox.unreadOnly")}</span>
+              {unreadCount > 0 && (
+                <span className="font-mono text-[10px] opacity-80">
+                  {unreadCount}
+                </span>
+              )}
+            </Button>
             <Tip label={t("inbox.searchToggle")}>
               <Button
                 variant={searchOpen ? "secondary" : "ghost"}
@@ -436,7 +492,7 @@ export function InboxView({
               const relTime = formatRelativeTime(entry.tsMs, t);
               const refNum = entry.workItemId ?? entry.attemptId;
 
-              return (
+              const card = (
                 <motion.div
                   key={entry.key}
                   layout="position"
@@ -616,6 +672,25 @@ export function InboxView({
                     )}
                   </AnimatePresence>
                 </motion.div>
+              );
+
+              if (!canDismissEntry(entry)) return card;
+              return (
+                <ContextMenu key={entry.key}>
+                  <ContextMenuTrigger asChild>{card}</ContextMenuTrigger>
+                  <ContextMenuContent>
+                    <ContextMenuItem
+                      onSelect={() =>
+                        setDismissedKeys((prev) =>
+                          prev.includes(entry.key) ? prev : [...prev, entry.key],
+                        )
+                      }
+                    >
+                      <EyeSlash className="h-3.5 w-3.5" />
+                      {t("inbox.hideEntry")}
+                    </ContextMenuItem>
+                  </ContextMenuContent>
+                </ContextMenu>
               );
             })
           )}

@@ -515,6 +515,16 @@ fn default_compact_threshold() -> u8 {
     75
 }
 
+fn default_ui_scale() -> u16 {
+    100
+}
+
+fn default_projects_root() -> String {
+    "~/TomoProjects".to_string()
+}
+
+pub const ALLOWED_UI_SCALES: &[u16] = &[90, 100, 110, 125];
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
@@ -544,6 +554,10 @@ pub struct UserSettings {
     pub auto_compact_enabled: bool,
     #[serde(default = "default_compact_threshold")]
     pub context_compaction_threshold: u8,
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: u16,
+    #[serde(default = "default_projects_root")]
+    pub default_projects_root: String,
     #[serde(default)]
     pub api_providers: ApiProvidersSettings,
     #[serde(default)]
@@ -739,6 +753,8 @@ impl Default for UserSettings {
             mcp_servers: Vec::new(),
             auto_compact_enabled: true,
             context_compaction_threshold: 75,
+            ui_scale: 100,
+            default_projects_root: default_projects_root(),
             api_providers: ApiProvidersSettings::default(),
             trackers: TrackerIntegrationsSettings::default(),
             auto_system_proxy: true,
@@ -1587,6 +1603,16 @@ pub fn validate_settings(
             "invalid context_compaction_threshold {} (expected 50..=95)",
             settings.context_compaction_threshold
         ));
+    }
+    if !ALLOWED_UI_SCALES.contains(&settings.ui_scale) {
+        return Err(format!(
+            "invalid ui_scale {} (expected one of: 90, 100, 110, 125)",
+            settings.ui_scale
+        ));
+    }
+    let root_trim = settings.default_projects_root.trim();
+    if root_trim.len() > 512 || root_trim.chars().any(|c| c.is_control() || c == '\0') {
+        return Err("default_projects_root must be <= 512 chars without control characters".into());
     }
     if settings.mcp_servers.len() > MAX_MCP_SERVERS {
         return Err(format!(

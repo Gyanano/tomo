@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion } from "motion/react";
 import {
+  Archive,
   ArrowRight,
   Plus,
   CaretDown,
@@ -12,12 +13,21 @@ import {
   Paperclip,
   PencilSimple,
   Play,
+  PlugCharging,
+  Sparkle,
   SpinnerGap,
   Trash,
+  UploadSimple,
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import { fetchChatAttachmentBlob, uploadChatAttachment } from "@/lib/api";
+import {
+  fetchChatAttachmentBlob,
+  gcWorkItemWorkspaces,
+  listSkills,
+  uploadChatAttachment,
+} from "@/lib/api";
+import { usePreferences } from "@/lib/preferences";
 import type {
   BotProfile,
   ChatAttachmentRef,
@@ -25,6 +35,7 @@ import type {
   ChatMessage,
   ChatStateResponse,
   DispatchPlanRecord,
+  DiscoveredSkill,
   InboxItem,
   SuperAgentRouterMode,
   UserSettings,
@@ -68,6 +79,18 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import {
   Popover,
   PopoverContent,
   PopoverTrigger,
@@ -108,7 +131,9 @@ import {
   PromptInputToolbar,
   PromptInputTools,
   encodeAttachmentToken,
+  encodeMcpToken,
   encodeMentionToken,
+  encodeSkillToken,
   expandComposerTokens,
   extractAttachmentTokenIds,
   stripAttachmentTokens,
@@ -246,6 +271,26 @@ export function ChatView({
   // Per-channel draft & inline token state (F-20) so switching channels never leaks state.
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [slashQuery, setSlashQuery] = useState<string | null>(null);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [skillsCatalog, setSkillsCatalog] = useState<DiscoveredSkill[]>([]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const dragCounterRef = useRef(0);
+  const [archivedPrefs, setArchivedPrefs] = usePreferences<{ ids: string }>(
+    "tomo.archived_work_items.v1",
+    { ids: "[]" },
+  );
+  const archivedWorkItems = useMemo<number[]>(() => {
+    try {
+      const parsed = JSON.parse(archivedPrefs.ids);
+      return Array.isArray(parsed) ? parsed.filter((n) => typeof n === "number") : [];
+    } catch {
+      return [];
+    }
+  }, [archivedPrefs.ids]);
+  const setArchivedWorkItems = (updater: (prev: number[]) => number[]) => {
+    setArchivedPrefs({ ids: JSON.stringify(updater(archivedWorkItems)) });
+  };
   const [mentionIndex, setMentionIndex] = useState(0);
   const [channelAttachments, setChannelAttachments] = useState<
     Record<string, PendingComposerAttachment[]>
@@ -402,6 +447,21 @@ export function ChatView({
         removable: true,
       };
     }
+    if (kind === "skill") {
+      return {
+        label: `/${id}`,
+        tone: "skill",
+        removable: true,
+      };
+    }
+    if (kind === "mcp") {
+      const srv = settings?.mcp_servers?.find((s) => s.id === id);
+      return {
+        label: `/${srv?.name ?? id}`,
+        tone: "mcp",
+        removable: true,
+      };
+    }
     const att = pendingAttachments.find((a) => a.ref.id === id);
     if (!att) {
       return { label: id.slice(0, 8), tone: "file", removable: true };
@@ -445,9 +505,7 @@ export function ChatView({
     setChannelAttachments((prev) => {
       const list = prev[channelId];
       if (!list || list.length === 0) return prev;
-      const filtered = list.filter(
-        (a) => a.kind !== "file" || presentIds.has(a.ref.id),
-      );
+      const filtered = list.filter((a) => presentIds.has(a.ref.id));
       if (filtered.length === list.length) return prev;
       return { ...prev, [channelId]: filtered };
     });
@@ -557,6 +615,12 @@ export function ChatView({
         const bot = botById.get(id);
         return `@${bot?.name ?? id}`;
       }
+      if (kind === "skill") {
+        return `[skill: ${id}]`;
+      }
+      if (kind === "mcp") {
+        return `[mcp: ${id}]`;
+      }
       const att = attachments.find((a) => a.ref.id === id);
       return att ? `[${attachmentLabel(att)}]` : "";
     }).trim();
@@ -608,10 +672,213 @@ export function ChatView({
     setMentionOpen(false);
   };
 
-  const insertMention = (bot: BotProfile) => {
-    editorRef.current?.insertTokenAtCaret(encodeMentionToken(bot.id));
-    setMentionOpen(false);
-    setMentionQuery(null);
+  useEffect(() => {
+    if (slashQuery === null || !hasToken) return;
+    let cancelled = false;
+    void listSkills(undefined, token, activeBot?.id ?? null)
+      .then((res) => {
+        if (!cancelled) setSkillsCatalog(res.skills ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setSkillsCatalog([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [slashQuery, hasToken, token, activeBot?.id]);
+
+  const botSupportsMcpInjection = useMemo(() => {
+    const drv = activeBot?.driver ?? settings?.default_driver ?? "claude";
+    return (
+      drv === "claude" ||
+      drv === "openai_api" ||
+      drv === "anthropic_api" ||
+      drv === "gemini_api" ||
+      drv === "deepseek_api"
+    );
+  }, [activeBot?.driver, settings?.default_driver]);
+
+  const slashItems = useMemo(() => {
+    if (slashQuery === null) return [];
+    const q = slashQuery.trim().toLowerCase();
+    const out: Array<{
+      key: string;
+      kind: "skill" | "mcp";
+      id: string;
+      label: string;
+      subtitle: string;
+      disabled: boolean;
+      badge?: string;
+    }> = [];
+    for (const sk of skillsCatalog) {
+      if (
+        q &&
+        !sk.name.toLowerCase().includes(q) &&
+        !sk.description.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      const isEnabledOnBot = Boolean(
+        activeBot?.skills?.includes(sk.name),
+      );
+      out.push({
+        key: `skill:${sk.name}`,
+        kind: "skill",
+        id: sk.name,
+        label: `/${sk.name}`,
+        subtitle: sk.description || sk.source,
+        disabled: false,
+        badge: isEnabledOnBot ? undefined : t("chat.slashPromptOnly"),
+      });
+    }
+    for (const srv of settings?.mcp_servers ?? []) {
+      if (!srv.enabled) continue;
+      if (
+        q &&
+        !srv.id.toLowerCase().includes(q) &&
+        !srv.name.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      out.push({
+        key: `mcp:${srv.id}`,
+        kind: "mcp",
+        id: srv.id,
+        label: `/${srv.name}`,
+        subtitle: botSupportsMcpInjection
+          ? srv.transport
+          : t("chat.slashMcpUnsupported"),
+        disabled: !botSupportsMcpInjection,
+        badge: "MCP",
+      });
+    }
+    return out;
+  }, [slashQuery, skillsCatalog, settings?.mcp_servers, activeBot?.skills, botSupportsMcpInjection, t]);
+
+  const insertSlashItem = (item: (typeof slashItems)[number]) => {
+    if (item.disabled) return;
+    const encoded =
+      item.kind === "skill"
+        ? encodeSkillToken(item.id)
+        : encodeMcpToken(item.id);
+    editorRef.current?.replaceSlashTriggerWithToken(encoded);
+    setSlashQuery(null);
+  };
+
+  const handleArchiveWorkItem = (wid: number) => {
+    setArchivedWorkItems((prev) =>
+      prev.includes(wid) ? prev : [...prev, wid],
+    );
+    if (activeSessionWorkItemId === wid && onSelectSession) {
+      onSelectSession(null);
+    }
+    toast.success(t("chat.workItemArchived", { id: wid }));
+  };
+
+  const handleUnarchiveWorkItem = (wid: number) => {
+    setArchivedWorkItems((prev) => prev.filter((id) => id !== wid));
+  };
+
+  const handleGcWorkItem = async (wid: number) => {
+    if (!hasToken) return;
+    try {
+      const res = await gcWorkItemWorkspaces(token, wid, repoPath);
+      if (res.reclaimed > 0) {
+        toast.success(
+          t("chat.gcReclaimed", { id: wid, count: res.reclaimed }),
+        );
+      } else {
+        toast.info(
+          res.skipped[0] || t("chat.gcNothing", { id: wid }),
+        );
+      }
+    } catch (err) {
+      toast.error(t("chat.gcFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const archivedSet = useMemo(
+    () => new Set(archivedWorkItems),
+    [archivedWorkItems],
+  );
+  const visibleBotThreads = useMemo(() => {
+    return botThreads.filter((th) => {
+      const isRun = th.isRunning || th.isReviewing;
+      const isAttn = th.group === "attention" || th.needsAttention;
+      const isSelected = activeSessionWorkItemId === th.workItemId;
+      if (isRun || isAttn || isSelected) return true;
+      if (archivedSet.has(th.workItemId)) return false;
+      return true;
+    });
+  }, [botThreads, archivedSet, activeSessionWorkItemId]);
+  const primaryBotThreads = useMemo(
+    () =>
+      visibleBotThreads.filter(
+        (th, idx) =>
+          idx < 3 ||
+          th.workItemId === activeSessionWorkItemId ||
+          th.isRunning ||
+          th.isReviewing ||
+          th.group === "attention" ||
+          th.needsAttention,
+      ),
+    [visibleBotThreads, activeSessionWorkItemId],
+  );
+  const overflowBotThreads = useMemo(() => {
+    const primaryIds = new Set(primaryBotThreads.map((t) => t.workItemId));
+    return botThreads.filter((th) => !primaryIds.has(th.workItemId));
+  }, [botThreads, primaryBotThreads]);
+
+  const handleDragEnter = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    dragCounterRef.current += 1;
+    setIsDraggingFiles(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.types?.includes("Files")) return;
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setIsDraggingFiles(false);
+    }
+  };
+
+  const handleDropFiles = (e: React.DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current = 0;
+    setIsDraggingFiles(false);
+    if (!hasToken || sending || isUploading || !e.dataTransfer?.files?.length) return;
+    const files: File[] = [];
+    const items = Array.from(e.dataTransfer.items ?? []);
+    if (items.length > 0) {
+      for (const item of items) {
+        const entry = (
+          item as DataTransferItem & {
+            webkitGetAsEntry?: () => { isDirectory?: boolean } | null;
+          }
+        ).webkitGetAsEntry?.();
+        if (entry?.isDirectory) {
+          toast.error(t("chat.dropFolderRejected"));
+          continue;
+        }
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    } else {
+      files.push(...Array.from(e.dataTransfer.files));
+    }
+    if (files.length > 0) {
+      void uploadAttachmentFiles(files);
+    }
   };
 
   const placeholder = isSuperAgent
@@ -627,7 +894,21 @@ export function ChatView({
   ];
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col bg-bg-base">
+    <div
+      className="relative flex h-full min-h-0 flex-1 flex-col bg-bg-base"
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDropFiles}
+    >
+      {isDraggingFiles && (
+        <div className="pointer-events-none absolute inset-3 z-50 flex items-center justify-center rounded-2xl border-2 border-dashed border-accent bg-bg-base/85 backdrop-blur-xs">
+          <div className="flex items-center gap-2 text-sm font-medium text-fg">
+            <UploadSimple className="h-5 w-5 text-accent" />
+            <span>{t("chat.dropFilesOverlay")}</span>
+          </div>
+        </div>
+      )}
       {/* Header */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-4">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -737,7 +1018,7 @@ export function ChatView({
         )}
       </header>
 
-      {/* Per-Bot Session / Worker Tab Switcher */}
+      {/* Per-Bot Session / Worker Tab Switcher (collapsible + ContextMenu archive/GC) */}
       {isBotDm && botThreads.length > 0 && onSelectSession && (
         <div
           data-testid="bot-session-tabs"
@@ -752,48 +1033,107 @@ export function ChatView({
           >
             {t("chat.mainChat")}
           </Button>
-          {botThreads.map((th) => {
+          {primaryBotThreads.map((th) => {
             const isSelected = activeSessionWorkItemId === th.workItemId;
             const isAttn = th.group === "attention" || th.needsAttention;
             const isRun = th.isRunning || th.isReviewing;
             return (
-              <Button
-                key={th.workItemId}
-                variant={isSelected ? "secondary" : "ghost"}
-                size="sm"
-                data-testid={`bot-session-tab-${th.workItemId}`}
-                onClick={() => onSelectSession(th.workItemId)}
-                className="h-7 max-w-[220px] shrink-0 gap-1.5 rounded-full px-2.5 text-[11px]"
-              >
-                {isRun ? (
-                  <SpinnerGap className="h-3 w-3 shrink-0 animate-spin text-fg-muted" />
-                ) : (
-                  <span
-                    className={cn(
-                      "h-1.5 w-1.5 shrink-0 rounded-full",
-                      isAttn
-                        ? "bg-status-warn"
-                        : th.group === "completed"
-                          ? "bg-status-ok"
-                          : "bg-accent",
-                    )}
-                  />
-                )}
-                <span className="font-mono text-[10px] text-fg-subtle">
-                  #{th.workItemId}
-                </span>
-                <span className="truncate">{th.title}</span>
-                {th.attemptIds.length > 1 && (
-                  <Badge
-                    variant="neutral"
-                    className="h-4 px-1 py-0 font-mono text-[9px]"
+              <ContextMenu key={th.workItemId}>
+                <ContextMenuTrigger asChild>
+                  <Button
+                    variant={isSelected ? "secondary" : "ghost"}
+                    size="sm"
+                    data-testid={`bot-session-tab-${th.workItemId}`}
+                    onClick={() => onSelectSession(th.workItemId)}
+                    className="h-7 max-w-[220px] shrink-0 gap-1.5 rounded-full px-2.5 text-[11px]"
                   >
-                    {th.attemptIds.length}w
-                  </Badge>
-                )}
-              </Button>
+                    {isRun ? (
+                      <SpinnerGap className="h-3 w-3 shrink-0 animate-spin text-fg-muted" />
+                    ) : (
+                      <span
+                        className={cn(
+                          "h-1.5 w-1.5 shrink-0 rounded-full",
+                          isAttn
+                            ? "bg-status-warn"
+                            : th.group === "completed"
+                              ? "bg-status-ok"
+                              : "bg-accent",
+                        )}
+                      />
+                    )}
+                    <span className="font-mono text-[10px] text-fg-subtle">
+                      #{th.workItemId}
+                    </span>
+                    <span className="truncate">{th.title}</span>
+                    {th.attemptIds.length > 1 && (
+                      <Badge
+                        variant="neutral"
+                        className="h-4 px-1 py-0 font-mono text-[9px]"
+                      >
+                        {th.attemptIds.length}w
+                      </Badge>
+                    )}
+                  </Button>
+                </ContextMenuTrigger>
+                <ContextMenuContent>
+                  <ContextMenuItem
+                    disabled={isRun}
+                    onSelect={() => handleArchiveWorkItem(th.workItemId)}
+                  >
+                    <Archive className="h-3.5 w-3.5" />
+                    {t("chat.archiveWorkItem")}
+                  </ContextMenuItem>
+                  <ContextMenuItem
+                    disabled={isRun || !hasToken}
+                    onSelect={() => void handleGcWorkItem(th.workItemId)}
+                  >
+                    <Trash className="h-3.5 w-3.5" />
+                    {t("chat.reclaimWorktree")}
+                  </ContextMenuItem>
+                </ContextMenuContent>
+              </ContextMenu>
             );
           })}
+          {overflowBotThreads.length > 0 && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 shrink-0 gap-1 rounded-full px-2.5 text-[11px] text-fg-muted"
+                >
+                  <span>
+                    {t("chat.moreSessions", { count: overflowBotThreads.length })}
+                  </span>
+                  <CaretDown className="h-3 w-3" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start" className="w-64">
+                {overflowBotThreads.map((th) => {
+                  const isArchived = archivedSet.has(th.workItemId);
+                  return (
+                    <DropdownMenuItem
+                      key={th.workItemId}
+                      onSelect={() => {
+                        if (isArchived) handleUnarchiveWorkItem(th.workItemId);
+                        onSelectSession(th.workItemId);
+                      }}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span className="truncate">
+                        #{th.workItemId} {th.title}
+                      </span>
+                      {isArchived && (
+                        <Badge variant="neutral" className="text-[9px]">
+                          {t("chat.archivedTag")}
+                        </Badge>
+                      )}
+                    </DropdownMenuItem>
+                  );
+                })}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
       )}
 
@@ -944,6 +1284,55 @@ export function ChatView({
       {/* Omni-Composer */}
       <div className="shrink-0 px-3 pb-5 pt-2 sm:px-6">
         <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-2">
+          {slashQuery !== null && (
+            <div
+              data-testid="slash-picker"
+              className="absolute bottom-full left-0 z-40 mb-2 w-80 overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-lg"
+            >
+              <ScrollArea className="max-h-56" viewportClassName="[&>div]:!block">
+                {slashItems.length === 0 ? (
+                  <div className="px-2.5 py-2 text-[11px] text-fg-subtle">
+                    {t("chat.slashEmpty")}
+                  </div>
+                ) : (
+                  slashItems.map((item, idx) => (
+                    <Button
+                      key={item.key}
+                      variant="ghost"
+                      type="button"
+                      disabled={item.disabled}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => insertSlashItem(item)}
+                      className={cn(
+                        "h-auto flex w-full items-center justify-start gap-2 whitespace-normal rounded-md px-2 py-1.5 text-left text-xs",
+                        idx === slashIndex
+                          ? "bg-sidebar-accent text-fg"
+                          : "text-fg hover:bg-bg-hover",
+                      )}
+                    >
+                      {item.kind === "mcp" ? (
+                        <PlugCharging className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                      ) : (
+                        <Sparkle className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{item.label}</div>
+                        <div className="truncate text-[10px] text-fg-subtle">
+                          {item.subtitle}
+                        </div>
+                      </div>
+                      {item.badge && (
+                        <Badge variant="neutral" className="shrink-0 text-[9px]">
+                          {item.badge}
+                        </Badge>
+                      )}
+                    </Button>
+                  ))
+                )}
+              </ScrollArea>
+            </div>
+          )}
+
           {mentionQuery !== null && (
             <div
               data-testid="mention-picker"
@@ -1089,13 +1478,52 @@ export function ChatView({
               resolveToken={resolveComposerToken}
               onClickToken={handleClickInlineToken}
               onPasteFiles={(files) => {
-                if (hasToken) void uploadAttachmentFiles(files);
+                if (hasToken && !sending) void uploadAttachmentFiles(files);
               }}
               onMentionTriggerChange={(trig) => {
                 setMentionQuery(trig ? trig.query : null);
                 if (trig) setMentionIndex(0);
               }}
+              onSlashTriggerChange={(trig) => {
+                setSlashQuery(trig ? trig.query : null);
+                if (trig) setSlashIndex(0);
+              }}
               onKeyDown={(e) => {
+                if (slashQuery !== null && !e.nativeEvent.isComposing) {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSlashQuery(null);
+                    return;
+                  }
+                  if (e.key === "Enter" || e.key === "Tab") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const picked =
+                      slashItems[Math.min(slashIndex, slashItems.length - 1)];
+                    if (picked && !picked.disabled) {
+                      insertSlashItem(picked);
+                    } else if (e.key === "Enter") {
+                      setSlashQuery(null);
+                    }
+                    return;
+                  }
+                  if (slashItems.length > 0) {
+                    if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      setSlashIndex((prev) => (prev + 1) % slashItems.length);
+                      return;
+                    }
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      setSlashIndex(
+                        (prev) =>
+                          (prev - 1 + slashItems.length) % slashItems.length,
+                      );
+                      return;
+                    }
+                  }
+                }
                 if (mentionQuery !== null && !e.nativeEvent.isComposing) {
                   if (e.key === "Escape") {
                     e.preventDefault();
@@ -1164,22 +1592,6 @@ export function ChatView({
                     }
                   }}
                 />
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  className="h-8 w-8 rounded-full border border-border-strong"
-                  disabled={!hasToken || isUploading}
-                  aria-label={t("chat.attachFile")}
-                  title={t("chat.attachFile")}
-                  onClick={() => fileInputRef.current?.click()}
-                >
-                  {isUploading ? (
-                    <SpinnerGap size={15} className="animate-spin" />
-                  ) : (
-                    <Paperclip size={15} />
-                  )}
-                </Button>
                 <Popover open={mentionOpen} onOpenChange={setMentionOpen}>
                   <PopoverTrigger asChild>
                     <Button
@@ -1187,11 +1599,15 @@ export function ChatView({
                       variant="ghost"
                       size="icon-sm"
                       className="h-8 w-8 rounded-full border border-border-strong"
-                      disabled={!hasToken}
-                      aria-label={t("chat.mentionButton")}
-                      title={t("chat.mentionButton")}
+                      disabled={!hasToken || isUploading}
+                      aria-label={t("chat.addMenu")}
+                      title={t("chat.addMenu")}
                     >
-                      <Plus size={16} />
+                      {isUploading ? (
+                        <SpinnerGap size={15} className="animate-spin" />
+                      ) : (
+                        <Plus size={16} />
+                      )}
                     </Button>
                   </PopoverTrigger>
                   <PopoverContent
@@ -1199,35 +1615,48 @@ export function ChatView({
                     side="top"
                     className="max-h-[50vh] w-64 overflow-y-auto rounded-xl p-1.5"
                   >
-                    {mentionCandidates.map((bot) => (
-                      <Button
-                        variant="ghost"
-                        key={bot.id}
-                        type="button"
-                        onClick={() => insertMention(bot)}
-                        className="h-auto justify-start whitespace-normal p-0 press-scale flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-fg hover:bg-bg-hover"
-                      >
-                        <BotAvatar avatar={bot.avatar} size={20} />
-                        <span className="font-medium">{bot.name}</span>
-                        <span className="ml-auto truncate text-[10px] text-fg-subtle">
-                          {bot.role}
-                        </span>
-                      </Button>
-                    ))}
+                    <Button
+                      variant="ghost"
+                      type="button"
+                      onClick={() => {
+                        setMentionOpen(false);
+                        fileInputRef.current?.click();
+                      }}
+                      className="flex h-auto w-full items-center justify-start gap-2 rounded-md px-2 py-1.5 text-left text-xs text-fg hover:bg-bg-hover"
+                    >
+                      <UploadSimple className="h-3.5 w-3.5 text-fg-muted" />
+                      <span>{t("chat.attachFile")}</span>
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      type="button"
+                      onClick={() => {
+                        setMentionOpen(false);
+                        setSlashQuery("");
+                        setSlashIndex(0);
+                      }}
+                      className="flex h-auto w-full items-center justify-start gap-2 rounded-md px-2 py-1.5 text-left text-xs text-fg hover:bg-bg-hover"
+                    >
+                      <Sparkle className="h-3.5 w-3.5 text-fg-muted" />
+                      <span>{t("chat.slashMenuEntry")}</span>
+                    </Button>
                     {messages.length === 0 && !draft.trim() && (
-                      <Suggestions className="flex-col items-stretch">
-                        {starterSuggestions.map((s) => (
-                          <Suggestion
-                            key={s}
-                            suggestion={s}
-                            className="h-auto justify-start whitespace-normal rounded-lg border-transparent py-2 text-left"
-                            onClick={(val) => {
-                              setDraftForChannel(channelId, val);
-                              setMentionOpen(false);
-                            }}
-                          />
-                        ))}
-                      </Suggestions>
+                      <>
+                        <div className="my-1 border-t border-border/60" />
+                        <Suggestions className="flex-col items-stretch">
+                          {starterSuggestions.map((s) => (
+                            <Suggestion
+                              key={s}
+                              suggestion={s}
+                              className="h-auto justify-start whitespace-normal rounded-lg border-transparent py-2 text-left"
+                              onClick={(val) => {
+                                setDraftForChannel(channelId, val);
+                                setMentionOpen(false);
+                              }}
+                            />
+                          ))}
+                        </Suggestions>
+                      </>
                     )}
                   </PopoverContent>
                 </Popover>
@@ -1766,7 +2195,7 @@ function DispatchPlanCard({
             )}
           </div>
           {steps.length > 0 && (
-            <ChainOfThought defaultOpen>
+            <ChainOfThought defaultOpen={pendingConfirmation}>
               <ChainOfThoughtHeader>
                 <span>{t("ai.cotHeader", { count: steps.length })}</span>
               </ChainOfThoughtHeader>

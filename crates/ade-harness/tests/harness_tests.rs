@@ -248,10 +248,18 @@ async fn supervised_process_tree_kills_child_and_grandchild() {
     let state = proc.terminate_and_confirm(Duration::from_millis(200)).await;
     assert_eq!(state, ProcessState::Stopped);
 
-    // Confirm grandchild is truly dead
+    // Confirm grandchild is truly dead (allow brief macOS kernel async reap window).
     use nix::sys::signal::kill;
     use nix::unistd::Pid;
-    assert!(kill(Pid::from_raw(gc_pid), None).is_err(), "grandchild pid {gc_pid} survived!");
+    let mut dead = false;
+    for _ in 0..25 {
+        if kill(Pid::from_raw(gc_pid), None).is_err() {
+            dead = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(dead, "grandchild pid {gc_pid} survived!");
 }
 
 #[test]

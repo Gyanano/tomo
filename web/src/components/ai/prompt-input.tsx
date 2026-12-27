@@ -22,23 +22,24 @@ import { Button } from "@/components/ui/button";
 
 export type PromptSubmitStatus = "ready" | "submitted" | "streaming" | "error";
 
-export type ComposerTokenKind = "mention" | "att";
+export type ComposerTokenKind = "mention" | "att" | "skill" | "mcp";
 
 export interface ComposerTokenMeta {
   label: string;
   clickable?: boolean;
   removable?: boolean;
-  tone?: "mention" | "image" | "video" | "file";
+  tone?: "mention" | "image" | "video" | "file" | "skill" | "mcp";
 }
 
 export interface PromptInputRichEditorHandle {
   focus: () => void;
   insertTokenAtCaret: (tokenStr: string) => void;
   replaceMentionTriggerWithToken: (tokenStr: string) => void;
+  replaceSlashTriggerWithToken: (tokenStr: string) => void;
 }
 
-const TOKEN_RE = /\[\[tomo-(mention|att):([^\]]+)\]\]/g;
-const SINGLE_TOKEN_RE = /^\[\[tomo-(mention|att):([^\]]+)\]\]$/;
+const TOKEN_RE = /\[\[tomo-(mention|att|skill|mcp):([^\]]+)\]\]/g;
+const SINGLE_TOKEN_RE = /^\[\[tomo-(mention|att|skill|mcp):([^\]]+)\]\]$/;
 
 export function encodeMentionToken(botId: string): string {
   return `[[tomo-mention:${botId}]]`;
@@ -46,6 +47,14 @@ export function encodeMentionToken(botId: string): string {
 
 export function encodeAttachmentToken(attId: string): string {
   return `[[tomo-att:${attId}]]`;
+}
+
+export function encodeSkillToken(skillName: string): string {
+  return `[[tomo-skill:${skillName}]]`;
+}
+
+export function encodeMcpToken(mcpId: string): string {
+  return `[[tomo-mcp:${mcpId}]]`;
 }
 
 export function extractAttachmentTokenIds(text: string): Set<string> {
@@ -79,7 +88,6 @@ function createTokenElement(
   id: string,
   meta: ComposerTokenMeta,
   onClickToken?: (kind: ComposerTokenKind, id: string) => void,
-  onRemoveToken?: (el: HTMLSpanElement) => void,
 ): HTMLSpanElement {
   const pill = document.createElement("span");
   pill.setAttribute("contenteditable", "false");
@@ -90,11 +98,13 @@ function createTokenElement(
   const toneClass =
     meta.tone === "mention"
       ? "border-border-strong bg-bg-elevated text-fg"
-      : meta.tone === "image"
-        ? "border-status-info/40 bg-status-info-soft text-fg"
-        : meta.tone === "video"
-          ? "border-status-warn/40 bg-status-warn-soft text-fg"
-          : "border-border-strong bg-bg-elevated text-fg-muted";
+      : meta.tone === "skill" || meta.tone === "mcp"
+        ? "border-accent/40 bg-accent-soft text-fg"
+        : meta.tone === "image"
+          ? "border-status-info/40 bg-status-info-soft text-fg"
+          : meta.tone === "video"
+            ? "border-status-warn/40 bg-status-warn-soft text-fg"
+            : "border-border-strong bg-bg-elevated text-fg-muted";
 
   pill.className = cn(
     "mx-0.5 inline-flex select-none items-center gap-1 rounded-full border px-2 py-0.5 align-middle text-xs font-medium leading-tight transition-colors",
@@ -114,32 +124,10 @@ function createTokenElement(
       e.preventDefault();
     });
     pill.addEventListener("click", (e) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest("[data-token-remove='true']")) return;
       e.preventDefault();
       e.stopPropagation();
       onClickToken(kind, id);
     });
-  }
-
-  if (meta.removable !== false && onRemoveToken) {
-    const rm = document.createElement("span");
-    rm.dataset.tokenRemove = "true";
-    rm.setAttribute("role", "button");
-    rm.setAttribute("aria-label", `Remove ${meta.label}`);
-    rm.className =
-      "inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full text-[11px] leading-none text-fg-subtle hover:bg-bg-hover hover:text-fg";
-    rm.textContent = "×";
-    rm.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-    });
-    rm.addEventListener("click", (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      onRemoveToken(pill);
-    });
-    pill.appendChild(rm);
   }
 
   return pill;
@@ -182,7 +170,13 @@ function placeCaretAfterNode(node: Node) {
   const sel = window.getSelection();
   if (!sel) return;
   const range = document.createRange();
-  range.setStartAfter(node);
+  // In macOS WKWebView, placing the caret INSIDE a text node avoids jumping to offset 0.
+  if (node.nodeType === Node.TEXT_NODE) {
+    const len = node.textContent?.length ?? 0;
+    range.setStart(node, len);
+  } else {
+    range.setStartAfter(node);
+  }
   range.collapse(true);
   sel.removeAllRanges();
   sel.addRange(range);
@@ -221,6 +215,30 @@ function detectInlineMentionAtSelection(
   return { node: textNode, startOffset: atIdx, endOffset: offset, query };
 }
 
+function detectInlineSlashAtSelection(
+  root: HTMLElement,
+): { node: Text; startOffset: number; endOffset: number; query: string } | null {
+  const sel = window.getSelection();
+  if (!sel || !sel.isCollapsed || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer)) return null;
+  if (range.startContainer.nodeType !== Node.TEXT_NODE) return null;
+
+  const textNode = range.startContainer as Text;
+  const offset = range.startOffset;
+  const before = (textNode.textContent ?? "").slice(0, offset);
+  const slashIdx = before.lastIndexOf("/");
+  if (slashIdx === -1) return null;
+  const prevChar = slashIdx > 0 ? before[slashIdx - 1] : null;
+  if (prevChar !== null && !/[\s\u00a0]/.test(prevChar)) {
+    return null;
+  }
+  const query = before.slice(slashIdx + 1);
+  // Auto-close on path-like input such as `/Users/...`.
+  if (/[\s\n\u00a0/]/.test(query)) return null;
+  return { node: textNode, startOffset: slashIdx, endOffset: offset, query };
+}
+
 export interface PromptInputRichEditorProps {
   value: string;
   onChange: (next: string) => void;
@@ -230,8 +248,10 @@ export interface PromptInputRichEditorProps {
   tokenVersion?: number;
   resolveToken: (kind: ComposerTokenKind, id: string) => ComposerTokenMeta;
   onClickToken?: (kind: ComposerTokenKind, id: string) => void;
+  onTokensRemoved?: (removed: Array<{ kind: ComposerTokenKind; id: string }>) => void;
   onPasteFiles?: (files: File[]) => void;
   onMentionTriggerChange?: (trigger: { query: string } | null) => void;
+  onSlashTriggerChange?: (trigger: { query: string } | null) => void;
   onKeyDown?: (e: KeyboardEvent<HTMLDivElement>) => void;
   onBlur?: () => void;
   onSubmitShortcut?: () => void;
@@ -251,8 +271,10 @@ export const PromptInputRichEditor = forwardRef<
     tokenVersion = 0,
     resolveToken,
     onClickToken,
+    onTokensRemoved,
     onPasteFiles,
     onMentionTriggerChange,
+    onSlashTriggerChange,
     onKeyDown,
     onBlur,
     onSubmitShortcut,
@@ -284,19 +306,32 @@ export const PromptInputRichEditor = forwardRef<
     (tokenEl: HTMLSpanElement) => {
       const parent = tokenEl.parentNode;
       if (!parent) return;
+      const removedKind = tokenEl.dataset.tokenKind as ComposerTokenKind | undefined;
+      const removedId = tokenEl.dataset.tokenId;
       const next = tokenEl.nextSibling;
       const prev = tokenEl.previousSibling;
       parent.removeChild(tokenEl);
-      if (next && next.nodeType === Node.TEXT_NODE && (next.textContent ?? "").startsWith(" ")) {
+      if (
+        next &&
+        next.nodeType === Node.TEXT_NODE &&
+        /^[\s\u00a0]/.test(next.textContent ?? "")
+      ) {
         const text = next.textContent ?? "";
-        if (!prev || prev.nodeType !== Node.TEXT_NODE || (prev.textContent ?? "").endsWith(" ")) {
+        if (
+          !prev ||
+          prev.nodeType !== Node.TEXT_NODE ||
+          /[\s\u00a0]$/.test(prev.textContent ?? "")
+        ) {
           next.textContent = text.slice(1);
         }
+      }
+      if (removedKind && removedId) {
+        onTokensRemoved?.([{ kind: removedKind, id: removedId }]);
       }
       emitChangeFromDom();
       editorRef.current?.focus();
     },
-    [emitChangeFromDom],
+    [emitChangeFromDom, onTokensRemoved],
   );
 
   const renderDomFromValue = useCallback(
@@ -326,7 +361,6 @@ export const PromptInputRichEditor = forwardRef<
             id,
             meta,
             (k, tid) => onClickTokenRef.current?.(k, tid),
-            handleRemoveTokenEl,
           ),
         );
         lastIdx = m.index + m[0].length;
@@ -357,9 +391,16 @@ export const PromptInputRichEditor = forwardRef<
   const syncTrigger = useCallback(() => {
     const el = editorRef.current;
     if (!el || isComposingRef.current) return;
-    const trig = detectInlineMentionAtSelection(el);
-    onMentionTriggerChange?.(trig ? { query: trig.query } : null);
-  }, [onMentionTriggerChange]);
+    const mentionTrig = detectInlineMentionAtSelection(el);
+    if (mentionTrig) {
+      onMentionTriggerChange?.({ query: mentionTrig.query });
+      onSlashTriggerChange?.(null);
+      return;
+    }
+    onMentionTriggerChange?.(null);
+    const slashTrig = detectInlineSlashAtSelection(el);
+    onSlashTriggerChange?.(slashTrig ? { query: slashTrig.query } : null);
+  }, [onMentionTriggerChange, onSlashTriggerChange]);
 
   useEffect(() => {
     const el = editorRef.current;
@@ -391,9 +432,8 @@ export const PromptInputRichEditor = forwardRef<
         id,
         meta,
         (k, tid) => onClickTokenRef.current?.(k, tid),
-        handleRemoveTokenEl,
       );
-      const spacer = document.createTextNode(" ");
+      const spacer = document.createTextNode("\u00a0");
 
       el.focus();
       const sel = window.getSelection();
@@ -455,8 +495,23 @@ export const PromptInputRichEditor = forwardRef<
         insertTokenString(tokenStr, savedRangeRef.current);
         onMentionTriggerChange?.(null);
       },
+      replaceSlashTriggerWithToken: (tokenStr: string) => {
+        const el = editorRef.current;
+        if (!el) return;
+        const trig = detectInlineSlashAtSelection(el);
+        if (trig) {
+          const r = document.createRange();
+          r.setStart(trig.node, trig.startOffset);
+          r.setEnd(trig.node, trig.endOffset);
+          insertTokenString(tokenStr, r);
+          onSlashTriggerChange?.(null);
+          return;
+        }
+        insertTokenString(tokenStr, savedRangeRef.current);
+        onSlashTriggerChange?.(null);
+      },
     }),
-    [insertTokenString, onMentionTriggerChange],
+    [insertTokenString, onMentionTriggerChange, onSlashTriggerChange],
   );
 
   const tryRemoveAdjacentToken = (dir: "back" | "forward"): boolean => {
@@ -469,8 +524,17 @@ export const PromptInputRichEditor = forwardRef<
     let candidate: Node | null = null;
     if (range.startContainer.nodeType === Node.TEXT_NODE) {
       const textNode = range.startContainer as Text;
-      const len = textNode.textContent?.length ?? 0;
+      const text = textNode.textContent ?? "";
+      const len = text.length;
       if (dir === "back" && range.startOffset === 0) {
+        candidate = textNode.previousSibling;
+      } else if (
+        dir === "back" &&
+        range.startOffset === 1 &&
+        /^[\s\u00a0]$/.test(text.slice(0, 1)) &&
+        textNode.previousSibling?.nodeType === Node.ELEMENT_NODE &&
+        (textNode.previousSibling as HTMLElement).dataset.tokenKind
+      ) {
         candidate = textNode.previousSibling;
       } else if (dir === "forward" && range.startOffset === len) {
         candidate = textNode.nextSibling;
@@ -618,6 +682,7 @@ export const PromptInputRichEditor = forwardRef<
         onBlur={() => {
           saveSelection();
           onMentionTriggerChange?.(null);
+          onSlashTriggerChange?.(null);
           onBlur?.();
         }}
         className={cn(

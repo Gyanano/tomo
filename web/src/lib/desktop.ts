@@ -87,6 +87,25 @@ export async function sendDesktopNotification(
   }
 }
 
+export async function setWebviewZoom(factor: number): Promise<void> {
+  const clamped = Number.isFinite(factor)
+    ? Math.min(1.25, Math.max(0.9, factor))
+    : 1;
+  if (isTauriRuntime()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("set_webview_zoom", { factor: clamped });
+      return;
+    } catch {
+      // Fall back to CSS zoom below if webview API unavailable.
+    }
+  }
+  if (typeof document !== "undefined") {
+    (document.documentElement.style as CSSStyleDeclaration & { zoom?: string }).zoom =
+      clamped === 1 ? "" : String(clamped);
+  }
+}
+
 export async function listenDesktopMenuEvents(
   handlers: DesktopMenuHandlers,
 ): Promise<() => void> {

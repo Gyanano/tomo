@@ -1377,6 +1377,132 @@ async fn list_projects(
     }))
 }
 
+/// Expands a leading `~` or `~/` using `HOME` and resolves the default projects root.
+pub fn resolve_projects_root(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    let effective = if trimmed.is_empty() {
+        "~/TomoProjects"
+    } else {
+        trimmed
+    };
+    if let Some(rest) = effective.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+        return Ok(PathBuf::from(home).join(rest));
+    }
+    if effective == "~" {
+        let home = std::env::var_os("HOME")
+            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+        return Ok(PathBuf::from(home).join("TomoProjects"));
+    }
+    let p = PathBuf::from(effective);
+    if !p.is_absolute() {
+        return Err("default_projects_root must be an absolute path or start with ~/".into());
+    }
+    Ok(p)
+}
+
+/// Sanitizes a human project name into a single safe directory segment (letters, digits, `-`, `_`).
+pub fn sanitize_project_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+            prev_dash = ch == '-';
+        } else if (ch.is_whitespace() || ch == '.') && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.chars().count() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_']).to_string();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "new-project".to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Creates a brand-new project directory strictly under `root_raw`, auto-suffixing on collisions
+/// (`-2`, `-3`, ...), rejecting any symlinked ancestor component, and NEVER overwriting existing dirs.
+pub fn create_project_directory_safe(root_raw: &str, name: &str) -> Result<(String, PathBuf), String> {
+    let root = resolve_projects_root(root_raw)?;
+    // Reject symlinked components anywhere along `root` (prevents ~/link/projects escape).
+    let mut cur = PathBuf::new();
+    for comp in root.components() {
+        cur.push(comp);
+        if matches!(comp, std::path::Component::RootDir) {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to create project through symlink '{}'",
+                    cur.display()
+                ));
+            }
+        }
+    }
+    std::fs::create_dir_all(&root)
+        .map_err(|e| format!("failed to create projects root '{}': {e}", root.display()))?;
+    let slug = sanitize_project_slug(name);
+    for idx in 1..=99u32 {
+        let dir_name = if idx == 1 {
+            slug.clone()
+        } else {
+            format!("{slug}-{idx}")
+        };
+        let candidate = root.join(&dir_name);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        std::fs::create_dir(&candidate)
+            .map_err(|e| format!("failed to create project dir '{}': {e}", candidate.display()))?;
+        return Ok((dir_name, candidate));
+    }
+    Err(format!("too many existing projects matching '{slug}'"))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateProjectRequest {
+    name: String,
+    #[serde(default = "default_true")]
+    set_active: bool,
+}
+
+async fn create_project(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Json(req): Json<CreateProjectRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_pool_arbiter_request(&headers, &pool)?;
+    let root_raw = crate::settings::load_settings(&pool.settings_path).default_projects_root;
+    let (dir_name, target_dir) = create_project_directory_safe(&root_raw, &req.name)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // Initialize child git repo FIRST so open_or_mount never touches an enclosing parent repo.
+    ade_workspace::run_safe_git(
+        &target_dir,
+        ade_proto::GitOpClass::WorktreeLocal,
+        &["init", "-b", "main"],
+    )
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("git init failed: {e}")))?;
+    let opened = pool
+        .open_or_mount(target_dir.clone(), false, req.set_active)
+        .await?;
+    let (active_repo_path, projects) = pool.list_project_summaries().await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "name": dir_name,
+        "repo_path": target_dir.to_string_lossy().to_string(),
+        "opened": opened,
+        "active_repo_path": active_repo_path,
+        "projects": projects,
+    })))
+}
+
 async fn open_project(
     State(pool): State<RepoPool>,
     headers: HeaderMap,
@@ -1662,6 +1788,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
     let router = Router::new()
         // Multi-Repo Project Management & Unified Inbox
         .route("/api/v1/projects", get(list_projects))
+        .route("/api/v1/projects/create", post(create_project))
         .route("/api/v1/projects/open", post(open_project))
         .route("/api/v1/projects/select", post(select_project))
         .route("/api/v1/projects/close", post(close_project))

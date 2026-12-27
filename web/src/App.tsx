@@ -77,6 +77,7 @@ import {
   removeRecentRepo,
   sendDesktopNotification,
   setDockBadge,
+  setWebviewZoom,
 } from "@/lib/desktop";
 import { LANG_STORAGE_KEY, isLanguageSetting, useI18n, type TranslationKey } from "@/lib/i18n";
 import { getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider } from "@/lib/bots";
@@ -228,6 +229,10 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTab>("general");
+  const [settingsModelsSubTab, setSettingsModelsSubTab] = useState<
+    "cli" | "api"
+  >("cli");
+  const [activePluginId, setActivePluginId] = useState<string>(plugins[0].id);
   const [activeBotModal, setActiveBotModal] = useState<
     "create" | "templates" | null
   >(null);
@@ -235,11 +240,15 @@ export function App() {
     useState<Partial<BotProfile> | null>(null);
   const [rightSidebarTab, setRightSidebarTab] =
     useState<RightSidebarTab>("overview");
-  const openSettings = useCallback((tab: SettingsTab = "general") => {
-    setActiveBotModal(null);
-    setSettingsInitialTab(tab);
-    setSettingsOpen(true);
-  }, []);
+  const openSettings = useCallback(
+    (tab: SettingsTab = "general", modelsSubTab: "cli" | "api" = "cli") => {
+      setActiveBotModal(null);
+      setSettingsInitialTab(tab);
+      setSettingsModelsSubTab(modelsSubTab);
+      setSettingsOpen(true);
+    },
+    [],
+  );
   const openCreateBotModal = useCallback(
     (seed?: Partial<BotProfile> | null) => {
       setSettingsOpen(false);
@@ -997,6 +1006,27 @@ export function App() {
     views?.cursor,
   ]);
 
+  // Apply global UI scale (90% / 100% / 110% / 125%) via Tauri webview zoom (fallback CSS zoom).
+  useEffect(() => {
+    const scale = settings?.ui_scale ?? 100;
+    void setWebviewZoom(scale / 100);
+  }, [settings?.ui_scale]);
+
+  // Prevent dropping files outside the composer from navigating the webview away.
+  useEffect(() => {
+    const preventNav = (e: DragEvent) => {
+      if (e.dataTransfer?.types?.includes("Files")) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("dragover", preventNav);
+    window.addEventListener("drop", preventNav);
+    return () => {
+      window.removeEventListener("dragover", preventNav);
+      window.removeEventListener("drop", preventNav);
+    };
+  }, []);
+
   const hasToken = Boolean(token);
 
   const blockingAttentionItems = useMemo(
@@ -1084,7 +1114,6 @@ export function App() {
           }
           setLanguageSetting(res.settings.language);
           setThemeMode(res.settings.theme);
-          toast.success(t("settings.settingsSaved"));
         } catch (err) {
           toast.error(t("settings.settingsSaveFailed"), {
             description: err instanceof Error ? err.message : String(err),
@@ -1956,7 +1985,9 @@ export function App() {
     setSidebarOpen(isDesktop && !rail.autoHide);
   };
 
-  const Plugin = plugins[0].component;
+  const activePlugin =
+    plugins.find((p) => p.id === activePluginId) ?? plugins[0];
+  const Plugin = activePlugin.component;
   const sidebarElement = (
     <Sidebar
       key={activeView === "chat" ? "channels" : "queue"}
@@ -2571,17 +2602,43 @@ export function App() {
             />
             {/* Keep locally imported comparisons in memory until the repository changes. */}
             <Activity
-              key={backendEpoch}
+              key={`${backendEpoch}-${activePlugin.id}`}
               mode={activeView === "plugins" ? "visible" : "hidden"}
             >
-              <Plugin
-                isDesktop={isDesktop}
-                isTauri={isTauri}
-                panelOpen={sidebarOpen}
-                setPanelOpen={setSidebarOpen}
-                autoHide={rail.autoHide}
-                onDispatch={(brief) => openDraft(brief, true)}
-              />
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {plugins.length > 1 && (
+                  <div className="flex h-9 shrink-0 items-center border-b border-border/60 bg-bg-surface px-3">
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-xs">
+                          <activePlugin.icon className="h-3.5 w-3.5" />
+                          <span>{t(activePlugin.nameKey)}</span>
+                          <CaretDown className="h-3 w-3 text-fg-muted" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="start">
+                        {plugins.map((p) => (
+                          <DropdownMenuItem
+                            key={p.id}
+                            onSelect={() => setActivePluginId(p.id)}
+                          >
+                            <p.icon className="h-3.5 w-3.5" />
+                            <span>{t(p.nameKey)}</span>
+                          </DropdownMenuItem>
+                        ))}
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  </div>
+                )}
+                <Plugin
+                  isDesktop={isDesktop}
+                  isTauri={isTauri}
+                  panelOpen={sidebarOpen}
+                  setPanelOpen={setSidebarOpen}
+                  autoHide={rail.autoHide}
+                  onDispatch={(brief) => openDraft(brief, true)}
+                />
+              </div>
             </Activity>
             {activeView === "plugins" ? null : isDesktop ? (
               <ResizablePanelGroup className="flex-1" orientation="horizontal">
@@ -2689,6 +2746,7 @@ export function App() {
               token={token}
               open={settingsOpen}
               initialTab={settingsInitialTab}
+              initialModelsSubTab={settingsModelsSubTab}
               onOpenChange={setSettingsOpen}
               hasToken={hasToken}
               settings={settings}

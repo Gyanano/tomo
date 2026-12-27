@@ -1237,6 +1237,18 @@ fn build_native_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Men
 }
 
 #[tauri::command]
+fn set_webview_zoom(window: tauri::WebviewWindow, factor: f64) -> Result<(), String> {
+    let clamped = if factor.is_finite() {
+        factor.clamp(0.9, 1.25)
+    } else {
+        1.0
+    };
+    window
+        .set_zoom(clamped)
+        .map_err(|e| format!("set_zoom failed: {e}"))
+}
+
+#[tauri::command]
 fn set_dock_badge(window: tauri::WebviewWindow, count: u32) -> Result<(), String> {
     let badge = if count == 0 { None } else { Some(count as i64) };
     window
@@ -1337,6 +1349,7 @@ fn main() {
             pick_repository_folder,
             remove_recent_repo,
             set_dock_badge,
+            set_webview_zoom,
             send_desktop_notification
         ])
         .build(tauri::generate_context!())

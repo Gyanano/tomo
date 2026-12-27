@@ -4,7 +4,6 @@ import {
   ArrowCounterClockwise,
   ArrowLeft,
   ArrowRight,
-  CaretDown,
   CheckCircle,
   FolderOpen,
   GearSix,
@@ -19,11 +18,6 @@ import { getInstalledRealProviders } from "@/lib/bots";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { Tip } from "@/components/ui/tooltip";
 
 interface WelcomeViewProps {
@@ -150,8 +144,6 @@ interface OnboardingViewProps {
   onOpenModelsSettings: () => void;
 }
 
-const IMPORT_SOURCES = ["Orca", "T3 Code", "Claude Code", "Codex", "Alma"];
-
 /** 2-step Agent Team Onboarding (1280x720 zero-scroll, 4-beat ~6s replayable micro-animation). */
 export function OnboardingView({
   installedClis,
@@ -162,7 +154,6 @@ export function OnboardingView({
   const { t } = useI18n();
   const [step, setStep] = useState<1 | 2>(1);
   const [beat, setBeat] = useState<number>(0);
-  const [importOpen, setImportOpen] = useState(false);
 
   const readyProviders = getInstalledRealProviders(
     installedClis,
@@ -364,43 +355,6 @@ export function OnboardingView({
                 <ArrowRight className="h-4 w-4" />
               </Button>
             </Card>
-
-            <Collapsible open={importOpen} onOpenChange={setImportOpen}>
-              <Card className="overflow-hidden border-border bg-bg-base/50">
-                <CollapsibleTrigger asChild>
-                  <Button
-                    variant="ghost"
-                    className="flex h-auto w-full items-center justify-between gap-3 rounded-none px-5 py-3.5 text-left"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-fg">
-                          {t("onboarding.importTitle")}
-                        </span>
-                        <Badge variant="neutral" className="text-[10px]">
-                          {t("onboarding.comingSoon")}
-                        </Badge>
-                      </div>
-                      <div className="mt-0.5 truncate text-[11px] text-fg-subtle">
-                        {IMPORT_SOURCES.join(" · ")}
-                      </div>
-                    </div>
-                    <CaretDown
-                      className={
-                        importOpen
-                          ? "h-4 w-4 shrink-0 rotate-180 text-fg-muted transition-transform"
-                          : "h-4 w-4 shrink-0 text-fg-muted transition-transform"
-                      }
-                    />
-                  </Button>
-                </CollapsibleTrigger>
-                <CollapsibleContent>
-                  <div className="border-t border-border px-5 py-3 text-xs leading-relaxed text-fg-muted">
-                    {t("onboarding.importPlaceholderDesc")}
-                  </div>
-                </CollapsibleContent>
-              </Card>
-            </Collapsible>
 
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg-base/40 px-4 py-2.5 text-xs">
               {readyProviders.length > 0 ? (
