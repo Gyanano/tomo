@@ -177,7 +177,7 @@ function Comparison({ item, curtain }: { item: Suggestion; curtain: boolean }) {
 
 export function UiReviewWorkbench({
   isDesktop,
-  isTauri,
+  isTauri: _isTauri,
   panelOpen,
   setPanelOpen,
   autoHide,
@@ -420,7 +420,6 @@ export function UiReviewWorkbench({
   );
   return (
     <div className="flex min-w-0 flex-1 flex-col">
-      {isTauri && <div className="h-9 shrink-0" data-tauri-drag-region />}
       {isDesktop ? (
         <ResizablePanelGroup orientation="horizontal" className="flex-1">
           {panelOpen && (

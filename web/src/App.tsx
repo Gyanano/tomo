@@ -73,7 +73,7 @@ import {
   getPrimaryAttemptId,
   isTerminalState,
 } from "@/lib/selectors";
-import { basename, cn } from "@/lib/utils";
+import { basename } from "@/lib/utils";
 import { TooltipProvider, Tip } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -98,6 +98,7 @@ import {
 } from "@/components/ui/sheet";
 import { Toaster, toast } from "@/components/ui/sonner";
 import { Sidebar } from "@/components/Sidebar";
+import { TomoLogo } from "@/components/TomoLogo";
 import { WelcomeView } from "@/components/WelcomeView";
 import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
@@ -183,6 +184,13 @@ export function App() {
   const [detectedEditors, setDetectedEditors] = useState<DetectedEditor[]>([]);
   const [kernelLocks, setKernelLocks] = useState<KernelLocks | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<
+    "general" | "team"
+  >("general");
+  const openSettings = useCallback((tab: "general" | "team" = "general") => {
+    setSettingsInitialTab(tab);
+    setSettingsOpen(true);
+  }, []);
   const [savingSettings, setSavingSettings] = useState(false);
   const [redetecting, setRedetecting] = useState(false);
 
@@ -1362,16 +1370,48 @@ export function App() {
     [handleUpdateChatOrg],
   );
 
-  const handleMoveChannelToCategory = useCallback(
-    (channelId: string, categoryId: string | null) => {
+  const handleReorderCategories = useCallback(
+    (orderedCategoryIds: string[]) => {
       void handleUpdateChatOrg((latest) => {
         if (!latest) return null;
+        const byId = new Map(latest.chat_categories.map((c) => [c.id, c]));
+        const reordered: ChatCategory[] = [];
+        for (const id of orderedCategoryIds) {
+          const cat = byId.get(id);
+          if (cat) {
+            reordered.push(cat);
+            byId.delete(id);
+          }
+        }
+        for (const leftover of byId.values()) reordered.push(leftover);
+        return {
+          chat_categories: reordered.map((c, idx) => ({ ...c, order: idx })),
+        };
+      });
+    },
+    [handleUpdateChatOrg],
+  );
+
+  const handleMoveChannelToCategory = useCallback(
+    (channelId: string, categoryId: string | null, unpin = false) => {
+      void handleUpdateChatOrg((latest) => {
+        if (!latest) return null;
+        const nextPins = unpin
+          ? latest.pinned_channel_ids.filter((id) => id !== channelId)
+          : latest.pinned_channel_ids;
         if (channelId.startsWith("group:")) {
           const gid = channelId.slice(6);
           return {
             chat_groups: latest.chat_groups.map((g) =>
-              g.id === gid ? { ...g, category_id: categoryId } : g,
+              g.id === gid
+                ? {
+                    ...g,
+                    category_id: categoryId,
+                    ...(unpin ? { pinned: false } : {}),
+                  }
+                : g,
             ),
+            ...(unpin ? { pinned_channel_ids: nextPins } : {}),
           };
         }
         if (channelId.startsWith("bot:")) {
@@ -1382,7 +1422,10 @@ export function App() {
           } else {
             delete nextBotMap[bid];
           }
-          return { bot_category_map: nextBotMap };
+          return {
+            bot_category_map: nextBotMap,
+            ...(unpin ? { pinned_channel_ids: nextPins } : {}),
+          };
         }
         return null;
       });
@@ -1420,6 +1463,12 @@ export function App() {
       composing={composing}
       threads={threads}
       isTauri={isTauri}
+      activeRepoPath={activeRepoPath}
+      recentRepos={recentRepos}
+      onSwitchRepo={(p) => void handleOpenRepository(p, false)}
+      onOpenRepoPicker={() => void handlePickRepositoryFolder()}
+      onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
+      onCreateBot={() => openSettings("team")}
       onSelectChannel={handleSelectChannel}
       onCreateGroup={() => {
         setEditingGroup(null);
@@ -1440,6 +1489,7 @@ export function App() {
       }}
       onDeleteCategory={handleDeleteCategory}
       onToggleCategoryCollapse={handleToggleCategoryCollapse}
+      onReorderCategories={handleReorderCategories}
       onTogglePinChannel={handleTogglePinChannel}
       onMoveChannelToCategory={handleMoveChannelToCategory}
       chatOrgBusy={chatOrgBusy}
@@ -1478,24 +1528,9 @@ export function App() {
       }}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg-base"
     >
-      {/* Subtle macOS drag strip when sidebar is visible on desktop */}
-      {isTauri && sidebarOpen && isDesktop && (
-        <div
-          data-tauri-drag-region
-          className="h-9 w-full shrink-0"
-          aria-hidden="true"
-        />
-      )}
-
       {/* Compact top utility bar when sidebar is collapsed */}
       {!sidebarOpen && (
-        <div
-          data-tauri-drag-region={isTauri ? "" : undefined}
-          className={cn(
-            "flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg-surface px-3",
-            isTauri && "pl-[76px]",
-          )}
-        >
+        <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg-surface px-3">
           <div className="flex items-center gap-1.5" data-no-drag>
             <Tip label={t("sidebar.expand")}>
               <Button
@@ -1779,7 +1814,22 @@ export function App() {
             <Toaster theme={resolvedTheme} />
           </div>
         ) : (
-          <div className="flex h-full w-full overflow-hidden bg-bg-base text-fg">
+          <div className="flex h-full w-full flex-col overflow-hidden bg-bg-base text-fg">
+            {isTauri && (
+              <header
+                data-tauri-drag-region
+                data-testid="macos-titlebar"
+                className="flex h-9 w-full shrink-0 select-none items-center justify-between border-b border-border/60 bg-bg-surface/95 pl-[78px] pr-3"
+              >
+                <div className="flex items-center gap-2 pointer-events-none">
+                  <TomoLogo size={16} />
+                  <span className="text-xs font-medium tracking-tight text-fg/85">
+                    TOMO
+                  </span>
+                </div>
+              </header>
+            )}
+            <div className="flex min-h-0 flex-1 overflow-hidden">
             <IconRail
               view={activeView}
               prefs={rail}
@@ -1796,7 +1846,7 @@ export function App() {
               unread={activity.unreadCount}
               theme={resolvedTheme}
               onTheme={handleToggleTheme}
-              onSettings={() => setSettingsOpen(true)}
+              onSettings={() => openSettings("general")}
               desktop={isTauri}
               repos={recentRepos}
               onOpen={() => void handlePickRepositoryFolder()}
@@ -1882,6 +1932,7 @@ export function App() {
                 </Sheet>
               </>
             )}
+            </div>
 
             <CommandPalette
               open={paletteOpen}
@@ -1896,7 +1947,7 @@ export function App() {
               onSelectThread={handleSelectThread}
               onNewThread={() => handleNewThread([])}
               onToggleInspector={() => setInspectorOpen((p) => !p)}
-              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenSettings={() => openSettings("general")}
               onToggleTheme={handleToggleTheme}
               onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
               onReview={(aid) => void handleReview(aid)}
@@ -1906,6 +1957,7 @@ export function App() {
             <SettingsDialog
               token={token}
               open={settingsOpen}
+              initialTab={settingsInitialTab}
               onOpenChange={setSettingsOpen}
               hasToken={hasToken}
               settings={settings}

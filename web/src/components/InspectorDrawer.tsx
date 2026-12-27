@@ -49,7 +49,7 @@ export function InspectorDrawer({
   attemptId,
   liveDiff,
   liveDiffLoading,
-  isTauri = false,
+  isTauri: _isTauri = false,
   onClose,
 }: InspectorDrawerProps) {
   const { t } = useI18n();
@@ -116,14 +116,7 @@ export function InspectorDrawer({
 
   return (
     <Artifact>
-      {isTauri && (
-        <div
-          data-tauri-drag-region
-          className="h-8 w-full shrink-0"
-          aria-hidden="true"
-        />
-      )}
-      <ArtifactHeader dragRegion={isTauri}>
+      <ArtifactHeader>
         <div className="flex min-w-0 items-center gap-2">
           <GitDiff className="h-4 w-4 shrink-0 text-fg-muted" />
           <div className="flex min-w-0 flex-col">

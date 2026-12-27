@@ -61,7 +61,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 
-type SettingsTab =
+export type SettingsTab =
   | "general"
   | "models"
   | "network"
@@ -123,6 +123,7 @@ function cloneSettings(s: UserSettings): UserSettings {
 interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  initialTab?: SettingsTab;
   token: string | null;
   hasToken: boolean;
   settings: UserSettings | null;
@@ -147,6 +148,7 @@ interface SettingsDialogProps {
 export function SettingsDialog({
   open,
   onOpenChange,
+  initialTab = "general",
   token,
   hasToken,
   settings,
@@ -171,7 +173,8 @@ export function SettingsDialog({
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const uploadEpoch = useRef(0);
-  const [tab, setTab] = useState<SettingsTab>("general");
+  const wasOpenRef = useRef(false);
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [draft, setDraft] = useState<UserSettings>(() =>
     settings
       ? cloneSettings(settings)
@@ -191,7 +194,14 @@ export function SettingsDialog({
   useEffect(() => {
     uploadEpoch.current++;
     setUploading(false);
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (!wasOpenRef.current) {
+      wasOpenRef.current = true;
+      setTab(initialTab);
+    }
     const base = settings
       ? cloneSettings(settings)
       : makeFallbackSettings(currentLanguage, currentTheme);
@@ -210,7 +220,7 @@ export function SettingsDialog({
       argsMap[wf.id] = formatArgs(wf.verify_args);
     }
     setWfArgsDraft(argsMap);
-  }, [open, settings]);
+  }, [open, settings, initialTab]);
 
   const effectiveBaseline = useMemo<UserSettings>(() => {
     return settings ?? makeFallbackSettings(currentLanguage, currentTheme);

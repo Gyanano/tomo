@@ -89,9 +89,6 @@ export function IconRail({
       aria-label={t("sidebar.primaryViews")}
       className="w-12"
     >
-      {desktop && (
-        <div className="h-9 w-full shrink-0" data-tauri-drag-region />
-      )}
       <SidebarHeader className="px-0 py-3">
         <Button
           variant="ghost"
