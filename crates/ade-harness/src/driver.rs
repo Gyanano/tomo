@@ -13,6 +13,7 @@ use tokio::sync::oneshot;
 
 const MAX_LIVE_EVENT_QUEUE: usize = 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
+pub const MAX_VERBATIM_ASSISTANT_BYTES: usize = 32 * 1024;
 
 static NEXT_DRIVER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -66,6 +67,11 @@ pub trait ActorHandler: Send {
     /// Returns the globally unique physical driver instance ID assigned to this turn handler.
     fn driver_instance_id(&self) -> u64 {
         0
+    }
+    /// Returns bounded verbatim assistant output captured during this turn (up to
+    /// `MAX_VERBATIM_ASSISTANT_BYTES`, without 240-char display truncation — F-23).
+    fn verbatim_assistant_output(&self) -> Option<String> {
+        None
     }
 }
 
@@ -891,10 +897,85 @@ pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<St
     build_codex_args_inner(spec, outer_tier, keep_user_config)
 }
 
+/// Extracts untruncated assistant text from a single Claude/Codex NDJSON line for structured
+/// read-only planner consumers (F-23), preserving full JSON payloads without 240-char truncation.
+pub fn extract_verbatim_assistant_text(harness_name: &str, line: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    match (harness_name, ev_type) {
+        ("claude-code", "assistant") => {
+            if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                let mut parts = Vec::new();
+                for block in blocks {
+                    if block.get("type").and_then(|s| s.as_str()) == Some("text") {
+                        if let Some(t) = block.get("text").and_then(|s| s.as_str()) {
+                            let trimmed = t.trim();
+                            if !trimmed.is_empty() {
+                                parts.push(trimmed);
+                            }
+                        }
+                    }
+                }
+                if !parts.is_empty() {
+                    return Some(parts.join("\n"));
+                }
+            }
+            val.pointer("/message/content")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+        ("claude-code", "result") => {
+            if val.get("is_error").and_then(|b| b.as_bool()).unwrap_or(false) {
+                return None;
+            }
+            val.get("result")
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+        ("codex", "item.completed") => {
+            let item = val.get("item")?;
+            if item.get("type").and_then(|s| s.as_str()) != Some("agent_message") {
+                return None;
+            }
+            item.get("text")
+                .and_then(|s| s.as_str())
+                .or_else(|| item.get("message").and_then(|s| s.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
+fn append_bounded_verbatim(buf: &mut String, chunk: &str) {
+    if chunk.is_empty() || buf.len() >= MAX_VERBATIM_ASSISTANT_BYTES {
+        return;
+    }
+    if !buf.is_empty() && buf.len() + 1 < MAX_VERBATIM_ASSISTANT_BYTES {
+        buf.push('\n');
+    }
+    let remaining = MAX_VERBATIM_ASSISTANT_BYTES.saturating_sub(buf.len());
+    if chunk.len() <= remaining {
+        buf.push_str(chunk);
+    } else {
+        let mut end = remaining;
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&chunk[..end]);
+    }
+}
+
 struct LiveActorHandler {
     driver_instance_id: u64,
     events: Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
     session_ref: Arc<Mutex<Option<SessionRef>>>,
+    verbatim_assistant: Arc<Mutex<String>>,
     process_stopped: Arc<AtomicBool>,
     cancel_tx: Option<oneshot::Sender<()>>,
     queued_steers: Vec<(u64, String)>,
@@ -927,6 +1008,15 @@ impl ActorHandler for LiveActorHandler {
 
     fn driver_instance_id(&self) -> u64 {
         self.driver_instance_id
+    }
+
+    fn verbatim_assistant_output(&self) -> Option<String> {
+        let guard = self.verbatim_assistant.lock().ok()?;
+        if guard.is_empty() {
+            None
+        } else {
+            Some(guard.clone())
+        }
     }
 }
 
@@ -1080,11 +1170,13 @@ fn spawn_live_turn(
 
     let events = Arc::new(Mutex::new(VecDeque::new()));
     let session_ref = Arc::new(Mutex::new(spec.resume.clone()));
+    let verbatim_assistant = Arc::new(Mutex::new(String::new()));
     let process_stopped = Arc::new(AtomicBool::new(false));
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
 
     let events_bg = Arc::clone(&events);
     let session_bg = Arc::clone(&session_ref);
+    let verbatim_bg = Arc::clone(&verbatim_assistant);
     let stopped_bg = Arc::clone(&process_stopped);
     let attempt_id = spec.attempt_id;
     let epoch = spec.epoch;
@@ -1128,6 +1220,13 @@ fn spawn_live_turn(
                 line_res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
                     match line_res {
                         Ok(Some(line)) => {
+                            if let Some(raw_text) =
+                                extract_verbatim_assistant_text(harness_name, &line)
+                            {
+                                if let Ok(mut buf) = verbatim_bg.lock() {
+                                    append_bounded_verbatim(&mut buf, &raw_text);
+                                }
+                            }
                             let (maybe_sid, parsed_events) = parser(&line);
                             if let Some(sid) = maybe_sid {
                                 // Validate SessionRef immutability & safe format (F-11):
@@ -1266,6 +1365,7 @@ fn spawn_live_turn(
         driver_instance_id,
         events,
         session_ref,
+        verbatim_assistant,
         process_stopped,
         cancel_tx: Some(cancel_tx),
         queued_steers: Vec::new(),
@@ -1813,5 +1913,40 @@ mod tests {
             .is_err(),
             "symlink resolving to non-UTF-8 executable path must fail instead of lossy conversion"
         );
+    }
+
+    #[test]
+    fn extract_verbatim_assistant_text_preserves_full_json_beyond_240_chars() {
+        let long_json = serde_json::json!({
+            "mode": "split_dag",
+            "denoised_summary": "Implement full-stack chat dispatch and embedded work item cards",
+            "rationale": "Cross-domain backend and frontend feature requires ordered DAG stages so UI builds against frozen API contract.",
+            "steps": [
+                {"bot_id": "bot-arch", "action": "create_work_item", "title": "Backend API", "prompt": "Build /api/v1/chat endpoints with dirfd persistence", "depends_on_steps": []},
+                {"bot_id": "bot-ui", "action": "create_work_item", "title": "Frontend Chat", "prompt": "Build ChatView and GroupDialog", "depends_on_steps": [0]}
+            ]
+        })
+        .to_string();
+        assert!(long_json.len() > 350);
+
+        let claude_line = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": long_json }] }
+        })
+        .to_string();
+        let extracted_claude = extract_verbatim_assistant_text("claude-code", &claude_line)
+            .expect("claude verbatim text must be extracted");
+        assert_eq!(extracted_claude, long_json);
+        assert!(extracted_claude.ends_with('}'));
+
+        let codex_line = serde_json::json!({
+            "type": "item.completed",
+            "item": { "type": "agent_message", "text": long_json }
+        })
+        .to_string();
+        let extracted_codex = extract_verbatim_assistant_text("codex", &codex_line)
+            .expect("codex verbatim text must be extracted");
+        assert_eq!(extracted_codex, long_json);
+        assert!(extracted_codex.ends_with('}'));
     }
 }

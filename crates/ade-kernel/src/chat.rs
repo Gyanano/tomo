@@ -1,0 +1,2336 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ade_harness::sandbox::select_sandbox_strict;
+use ade_harness::{ClaudeCodeDriver, CodexDriver, DriverRole, TurnStartSpec};
+use ade_proto::{ActorEvent, AttemptEpoch, AttemptId, SandboxTier, TurnId};
+use serde::{Deserialize, Serialize};
+use tracing::warn;
+
+use crate::settings::{
+    canonical_settings_deny_paths, ensure_settings_config_dir, BotProfile, ChatCategory, ChatGroup,
+    SuperAgentRouterMode,
+};
+
+pub const MAX_CHAT_STORE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_CHAT_MESSAGES_TOTAL: usize = 500;
+pub const MAX_CHAT_MESSAGE_BYTES: usize = 16 * 1024;
+pub const MAX_DISPATCH_STEPS: usize = 4;
+pub const MAX_TRACKED_WORK_ITEMS: usize = 500;
+pub const MAX_NOTIFIED_EVENTS: usize = 1000;
+
+#[cfg(unix)]
+static CHAT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    User,
+    Superagent,
+    Bot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchMode {
+    DirectReply,
+    MergeFollowup,
+    SingleTicket,
+    SplitDag,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterEngine {
+    Llm,
+    Rule,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchAction {
+    DirectReply,
+    FollowupAttempt,
+    CreateWorkItem,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchStepStatus {
+    Pending,
+    Dispatched,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchStepRecord {
+    pub step_index: usize,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub driver: String,
+    pub action: DispatchAction,
+    pub title: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub depends_on_steps: Vec<usize>,
+    #[serde(default)]
+    pub target_attempt_id: Option<u64>,
+    #[serde(default)]
+    pub work_item_id: Option<u64>,
+    #[serde(default)]
+    pub attempt_id: Option<u64>,
+    pub status: DispatchStepStatus,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchPlanRecord {
+    pub mode: DispatchMode,
+    pub router_engine: RouterEngine,
+    pub denoised_summary: String,
+    pub rationale: String,
+    #[serde(default)]
+    pub steps: Vec<DispatchStepRecord>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: u64,
+    pub channel_id: String,
+    pub role: ChatRole,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+    pub author_name: String,
+    pub content: String,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub dispatch: Option<DispatchPlanRecord>,
+    #[serde(default)]
+    pub linked_work_item_ids: Vec<u64>,
+    #[serde(default)]
+    pub linked_attempt_ids: Vec<u64>,
+    #[serde(default)]
+    pub pending_confirmation: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatStateResponse {
+    pub superagent_router_mode: SuperAgentRouterMode,
+    pub superagent_auto_dispatch: bool,
+    pub chat_categories: Vec<ChatCategory>,
+    pub chat_groups: Vec<ChatGroup>,
+    pub bot_category_map: BTreeMap<String, String>,
+    pub pinned_channel_ids: Vec<String>,
+    pub messages: BTreeMap<String, Vec<ChatMessage>>,
+}
+
+/// Validates channel IDs strictly: `"superagent"`, `"group:<id>"`, or `"bot:<id>"`.
+/// Rejects path traversal, unknown prefixes, NUL/control characters, and whitespace.
+pub fn validate_channel_id(channel_id: &str) -> Result<(), String> {
+    if channel_id.is_empty() || channel_id.len() > 128 {
+        return Err("channel_id must be 1..=128 characters".to_string());
+    }
+    if channel_id
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '\0'))
+        || channel_id.contains("..")
+    {
+        return Err(format!("channel_id '{channel_id}' contains forbidden characters"));
+    }
+    if channel_id == "superagent" {
+        return Ok(());
+    }
+    let rest = if let Some(r) = channel_id.strip_prefix("group:") {
+        r
+    } else if let Some(r) = channel_id.strip_prefix("bot:") {
+        r
+    } else {
+        return Err(format!(
+            "channel_id '{channel_id}' must be 'superagent', 'group:<id>', or 'bot:<id>'"
+        ));
+    };
+    if rest.is_empty() || rest.len() > 64 || rest == "." || rest == ".." || rest.contains(':') {
+        return Err(format!("channel_id '{channel_id}' has invalid target id"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ChatStoreData {
+    #[serde(default)]
+    next_message_id: u64,
+    #[serde(default)]
+    messages: BTreeMap<String, Vec<ChatMessage>>,
+    #[serde(default)]
+    work_item_channels: BTreeMap<u64, String>,
+    /// Bounded set of already-notified monotonic kernel `event_id`s (F-09 / F-11).
+    #[serde(default)]
+    notified_event_ids: BTreeSet<u64>,
+}
+
+/// Per-repo persistent IM chat store backed by `<state_dir>/chat.json` using hardened
+/// `O_NOFOLLOW` `dir_fd` atomic persistence (2 MiB cap, FIFO trim to 500 messages while
+/// protecting unconfirmed/in-flight plan messages, and bounded auxiliary maps).
+#[derive(Clone, Debug)]
+pub struct ChatStore {
+    path: PathBuf,
+    data: ChatStoreData,
+}
+
+impl ChatStore {
+    pub fn load(path: PathBuf) -> Self {
+        let data = load_chat_data(&path);
+        let mut store = Self { path, data };
+        if store.data.next_message_id == 0 {
+            let max_id = store
+                .data
+                .messages
+                .values()
+                .flat_map(|v| v.iter().map(|m| m.id))
+                .max()
+                .unwrap_or(0);
+            store.data.next_message_id = max_id + 1;
+        }
+        store.prune_aux_maps();
+        store.enforce_fifo_limit();
+        store
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn messages(&self) -> &BTreeMap<String, Vec<ChatMessage>> {
+        &self.data.messages
+    }
+
+    pub fn work_item_channel(&self, work_item_id: u64) -> Option<&str> {
+        self.data
+            .work_item_channels
+            .get(&work_item_id)
+            .map(String::as_str)
+    }
+
+    pub fn work_item_channels(&self) -> &BTreeMap<u64, String> {
+        &self.data.work_item_channels
+    }
+
+    pub fn register_work_item_channel(&mut self, work_item_id: u64, channel_id: String) {
+        self.data
+            .work_item_channels
+            .insert(work_item_id, channel_id);
+        self.prune_aux_maps();
+    }
+
+    /// Marks monotonic kernel `event_id` as notified; returns `true` iff this event had not yet
+    /// been notified (F-11: ensures multi-round follow-ups still notify while replays dedup).
+    pub fn mark_event_notified(&mut self, event_id: u64) -> bool {
+        if !self.data.notified_event_ids.insert(event_id) {
+            return false;
+        }
+        self.prune_aux_maps();
+        true
+    }
+
+    /// F-09: Bound auxiliary maps so `chat.json` never grows unbounded toward the 2 MiB cap.
+    fn prune_aux_maps(&mut self) {
+        while self.data.work_item_channels.len() > MAX_TRACKED_WORK_ITEMS {
+            self.data.work_item_channels.pop_first();
+        }
+        while self.data.notified_event_ids.len() > MAX_NOTIFIED_EVENTS {
+            self.data.notified_event_ids.pop_first();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_message(
+        &mut self,
+        channel_id: String,
+        role: ChatRole,
+        bot_id: Option<String>,
+        author_name: String,
+        content: String,
+        created_at_ms: u64,
+        dispatch: Option<DispatchPlanRecord>,
+        linked_work_item_ids: Vec<u64>,
+        linked_attempt_ids: Vec<u64>,
+        pending_confirmation: bool,
+    ) -> ChatMessage {
+        let id = self.data.next_message_id.max(1);
+        self.data.next_message_id = id + 1;
+        let msg = ChatMessage {
+            id,
+            channel_id: channel_id.clone(),
+            role,
+            bot_id,
+            author_name,
+            content,
+            created_at_ms,
+            dispatch,
+            linked_work_item_ids,
+            linked_attempt_ids,
+            pending_confirmation,
+        };
+        self.data
+            .messages
+            .entry(channel_id)
+            .or_default()
+            .push(msg.clone());
+        self.enforce_fifo_limit();
+        msg
+    }
+
+    pub fn get_message(&self, message_id: u64) -> Option<&ChatMessage> {
+        self.data
+            .messages
+            .values()
+            .flat_map(|v| v.iter())
+            .find(|m| m.id == message_id)
+    }
+
+    pub fn get_message_mut(&mut self, message_id: u64) -> Option<&mut ChatMessage> {
+        self.data
+            .messages
+            .values_mut()
+            .flat_map(|v| v.iter_mut())
+            .find(|m| m.id == message_id)
+    }
+
+    pub fn remove_message(&mut self, channel_id: &str, message_id: u64) -> Option<ChatMessage> {
+        let list = self.data.messages.get_mut(channel_id)?;
+        let pos = list.iter().position(|m| m.id == message_id)?;
+        let removed = list.remove(pos);
+        if list.is_empty() {
+            self.data.messages.remove(channel_id);
+        }
+        Some(removed)
+    }
+
+    pub fn total_messages(&self) -> usize {
+        self.data.messages.values().map(Vec::len).sum()
+    }
+
+    /// F-06: Drop the oldest evictable non-pending message. NEVER evict `pending_confirmation`
+    /// messages — returns `false` if no non-pending message exists.
+    fn drop_oldest_message(&mut self) -> bool {
+        let target = self
+            .data
+            .messages
+            .iter()
+            .filter_map(|(ch, list)| {
+                list.iter()
+                    .enumerate()
+                    .find(|(_, m)| !m.pending_confirmation)
+                    .map(|(idx, m)| (m.id, ch.clone(), idx))
+            })
+            .min_by_key(|(id, _, _)| *id)
+            .map(|(_, ch, idx)| (ch, idx));
+
+        let Some((ch, idx)) = target else {
+            return false;
+        };
+        if let Some(list) = self.data.messages.get_mut(&ch) {
+            if idx < list.len() {
+                list.remove(idx);
+            }
+            if list.is_empty() {
+                self.data.messages.remove(&ch);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn enforce_fifo_limit(&mut self) {
+        while self.total_messages() > MAX_CHAT_MESSAGES_TOTAL {
+            if !self.drop_oldest_message() {
+                break;
+            }
+        }
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.prune_aux_maps();
+        self.enforce_fifo_limit();
+        if self.total_messages() > MAX_CHAT_MESSAGES_TOTAL {
+            return Err(format!(
+                "chat store cannot evict pending confirmations (exceeded {MAX_CHAT_MESSAGES_TOTAL} pending messages)"
+            ));
+        }
+        let mut payload = serde_json::to_vec_pretty(&self.data)
+            .map_err(|e| format!("failed to serialize chat store: {e}"))?;
+        payload.push(b'\n');
+
+        // Trim oldest non-pending messages if serialized store exceeds 2 MiB budget.
+        while (payload.len() as u64) > MAX_CHAT_STORE_BYTES && self.drop_oldest_message() {
+            payload = serde_json::to_vec_pretty(&self.data)
+                .map_err(|e| format!("failed to serialize chat store: {e}"))?;
+            payload.push(b'\n');
+        }
+        if (payload.len() as u64) > MAX_CHAT_STORE_BYTES {
+            return Err(format!(
+                "chat store exceeds maximum allowed size ({MAX_CHAT_STORE_BYTES} bytes) and remaining messages are pending confirmation"
+            ));
+        }
+
+        save_chat_bytes_atomic(&self.path, &payload)
+    }
+}
+
+fn load_chat_data(path: &Path) -> ChatStoreData {
+    let Some(parent) = path.parent() else {
+        return ChatStoreData::default();
+    };
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return ChatStoreData::default();
+    };
+
+    #[cfg(unix)]
+    let file = {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, OFlag};
+        use nix::sys::stat::Mode;
+
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                warn!(path = %path.display(), "refusing to read chat store from symlink/non-dir parent");
+                return ChatStoreData::default();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return ChatStoreData::default();
+            }
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "failed to stat chat store parent");
+                return ChatStoreData::default();
+            }
+            Ok(_) => {}
+        }
+
+        let dir_fd = match crate::settings::open_verified_dir_fd(parent) {
+            Ok(fd) => fd,
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "chat store parent dirfd verification failed");
+                return ChatStoreData::default();
+            }
+        };
+
+        match openat(
+            &dir_fd,
+            file_name,
+            OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => File::from(fd),
+            Err(Errno::ENOENT) => return ChatStoreData::default(),
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to open chat store via dirfd openat");
+                return ChatStoreData::default();
+            }
+        }
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let _ = (parent, file_name);
+        match File::open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ChatStoreData::default();
+            }
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "failed to open chat store");
+                return ChatStoreData::default();
+            }
+        }
+    };
+
+    match file.metadata() {
+        Ok(m) if m.is_file() => {}
+        _ => {
+            warn!(path = %path.display(), "chat store path is not a regular file");
+            return ChatStoreData::default();
+        }
+    }
+
+    let mut buf = Vec::new();
+    if let Err(err) = file.take(MAX_CHAT_STORE_BYTES + 1).read_to_end(&mut buf) {
+        warn!(path = %path.display(), error = %err, "failed to read chat store");
+        return ChatStoreData::default();
+    }
+    if (buf.len() as u64) > MAX_CHAT_STORE_BYTES {
+        warn!(path = %path.display(), "chat store exceeds 2 MiB cap; falling back to empty");
+        return ChatStoreData::default();
+    }
+    match serde_json::from_slice::<ChatStoreData>(&buf) {
+        Ok(mut parsed) => {
+            parsed
+                .messages
+                .retain(|ch, _| validate_channel_id(ch).is_ok());
+            parsed
+        }
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "corrupt chat store JSON; falling back to empty");
+            ChatStoreData::default()
+        }
+    }
+}
+
+fn save_chat_bytes_atomic(path: &Path, payload: &[u8]) -> Result<(), String> {
+    let _parent = path
+        .parent()
+        .ok_or_else(|| format!("chat path '{}' has no parent directory", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| {
+            !n.is_empty() && *n != "." && *n != ".." && !n.contains('/') && !n.contains('\\')
+        })
+        .ok_or_else(|| format!("chat path '{}' has invalid filename", path.display()))?;
+
+    let canon_dir = ensure_settings_config_dir(path)?;
+
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{openat, renameat, AtFlags, OFlag};
+        use nix::sys::stat::{fchmod, fstatat, Mode, SFlag};
+        use nix::unistd::fsync;
+
+        let dir_fd = crate::settings::open_verified_dir_fd(&canon_dir)?;
+
+        match fstatat(&dir_fd, file_name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                let kind = SFlag::from_bits_truncate(st.st_mode);
+                if kind.contains(SFlag::S_IFLNK) || !kind.contains(SFlag::S_IFREG) {
+                    return Err(format!(
+                        "refusing to write chat store through symlink or non-regular file '{}'",
+                        path.display()
+                    ));
+                }
+            }
+            Err(Errno::ENOENT) => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect existing chat store '{}': {e}",
+                    path.display()
+                ));
+            }
+        }
+
+        let seq = CHAT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+        let tmp_fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(|e| format!("failed to create temp chat file '{tmp_name}': {e}"))?;
+        let mut tmp_guard = crate::settings::OwnedTempFileGuard::new(&dir_fd, tmp_name.clone());
+
+        fchmod(&tmp_fd, Mode::from_bits_truncate(0o600))
+            .map_err(|e| format!("failed to chmod temp chat file '{tmp_name}': {e}"))?;
+
+        let mut tmp_file = File::from(tmp_fd);
+        tmp_file
+            .write_all(payload)
+            .map_err(|e| format!("failed to write temp chat file: {e}"))?;
+        tmp_file
+            .sync_all()
+            .map_err(|e| format!("failed to sync temp chat file: {e}"))?;
+        drop(tmp_file);
+
+        renameat(&dir_fd, tmp_name.as_str(), &dir_fd, file_name)
+            .map_err(|e| format!("failed to persist chat store '{}': {e}", path.display()))?;
+        tmp_guard.disarm();
+
+        fsync(&dir_fd).map_err(|e| {
+            format!(
+                "failed to fsync chat store directory '{}': {e}",
+                canon_dir.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = file_name;
+        let mut tmp = tempfile::NamedTempFile::new_in(&canon_dir)
+            .map_err(|e| format!("failed to create temp chat file: {e}"))?;
+        tmp.as_file_mut()
+            .write_all(payload)
+            .map_err(|e| format!("failed to write temp chat file: {e}"))?;
+        tmp.as_file_mut()
+            .sync_all()
+            .map_err(|e| format!("failed to sync temp chat file: {e}"))?;
+        tmp.persist(path)
+            .map_err(|e| format!("failed to persist chat store: {}", e.error))?;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// SuperAgent Denoising & Smart Hybrid Routing
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct ActiveAttemptSummary {
+    pub attempt_id: u64,
+    pub work_item_id: u64,
+    pub title: String,
+    pub state: String,
+    pub bot_id: Option<String>,
+    pub driver: String,
+    pub origin_channel_id: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RepoStatusSummary {
+    pub repo_name: String,
+    pub active_count: usize,
+    pub waiting_count: usize,
+    pub succeeded_count: usize,
+    pub failed_count: usize,
+    pub recent_active: Vec<ActiveAttemptSummary>,
+}
+
+/// Sandboxed read-only harness configuration for Hybrid LLM planning (F-04).
+#[derive(Clone, Debug, Default)]
+pub struct LlmPlannerConfig {
+    pub state_dir: Option<PathBuf>,
+    pub auth_repo: Option<PathBuf>,
+    pub settings_path: Option<PathBuf>,
+    pub kernel_port: Option<u16>,
+    pub claude_bin: String,
+    pub codex_bin: String,
+    pub auto_system_proxy: bool,
+    pub proxy_env_overrides: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanRequest {
+    pub channel_id: String,
+    pub content: String,
+    pub router_mode: SuperAgentRouterMode,
+    pub force_mock: bool,
+    pub bots: Vec<BotProfile>,
+    pub groups: Vec<ChatGroup>,
+    pub installed_clis: Vec<String>,
+    pub repo_status: RepoStatusSummary,
+    pub planner_config: LlmPlannerConfig,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanOutput {
+    pub plan: DispatchPlanRecord,
+    pub direct_reply_text: Option<String>,
+}
+
+/// Resolves enabled candidate Bots scoped strictly to `channel_id`.
+pub fn resolve_channel_candidates(
+    channel_id: &str,
+    bots: &[BotProfile],
+    groups: &[ChatGroup],
+) -> Result<Vec<BotProfile>, String> {
+    validate_channel_id(channel_id)?;
+    if channel_id == "superagent" {
+        let enabled: Vec<BotProfile> = bots.iter().filter(|b| b.enabled).cloned().collect();
+        if enabled.is_empty() {
+            return Err("no enabled bots configured".to_string());
+        }
+        return Ok(enabled);
+    }
+    if let Some(gid) = channel_id.strip_prefix("group:") {
+        let grp = groups
+            .iter()
+            .find(|g| g.id == gid)
+            .ok_or_else(|| format!("unknown chat group '{gid}'"))?;
+        let enabled: Vec<BotProfile> = grp
+            .member_bot_ids
+            .iter()
+            .filter_map(|mid| bots.iter().find(|b| b.id == *mid && b.enabled).cloned())
+            .collect();
+        if enabled.is_empty() {
+            return Err(format!("chat group '{gid}' has no enabled member bots"));
+        }
+        return Ok(enabled);
+    }
+    if let Some(bid) = channel_id.strip_prefix("bot:") {
+        let bot = bots
+            .iter()
+            .find(|b| b.id == bid)
+            .cloned()
+            .ok_or_else(|| format!("unknown bot '{bid}'"))?;
+        if !bot.enabled {
+            return Err(format!("bot '{bid}' is disabled"));
+        }
+        return Ok(vec![bot]);
+    }
+    Err(format!("unsupported channel_id '{channel_id}'"))
+}
+
+/// F-03: Verifies a follow-up `target_attempt` is strictly owned by `step_bot_id` and permitted
+/// inside `channel_id` (prevents cross-channel / cross-group / cross-bot follow-up hijacking).
+pub fn attempt_allowed_in_channel(
+    channel_id: &str,
+    attempt: &ActiveAttemptSummary,
+    candidates: &[BotProfile],
+    step_bot_id: &str,
+) -> bool {
+    if !candidates.iter().any(|b| b.id == step_bot_id) {
+        return false;
+    }
+    if let Some(ref owner_bot) = attempt.bot_id {
+        if owner_bot != step_bot_id || !candidates.iter().any(|b| b.id == *owner_bot) {
+            return false;
+        }
+    }
+    if let Some(dm_bid) = channel_id.strip_prefix("bot:") {
+        let same_or_unmapped = attempt.origin_channel_id.is_none()
+            || attempt.origin_channel_id.as_deref() == Some(channel_id);
+        return attempt.bot_id.as_deref() == Some(dm_bid)
+            && step_bot_id == dm_bid
+            && same_or_unmapped;
+    }
+    if channel_id.starts_with("group:") {
+        let same_channel = attempt.origin_channel_id.as_deref() == Some(channel_id);
+        let owned_by_member = attempt
+            .bot_id
+            .as_deref()
+            .is_some_and(|bid| bid == step_bot_id && candidates.iter().any(|b| b.id == bid));
+        return same_channel && owned_by_member;
+    }
+    true
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+fn mention_right_boundary_ok(text: &str, end_byte: usize) -> bool {
+    match text[end_byte..].chars().next() {
+        None => true,
+        Some(next_ch) => !is_word_char(next_ch),
+    }
+}
+
+fn mention_left_boundary_ok(text: &str, start_byte: usize) -> bool {
+    match text[..start_byte].chars().next_back() {
+        None => true,
+        Some(prev_ch) => !is_word_char(prev_ch),
+    }
+}
+
+fn find_mention_outside_code(text: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut in_fence = false;
+    let mut in_inline = false;
+    let bytes = text.as_bytes();
+    let needle_lower = needle.to_ascii_lowercase();
+    let needle_len = needle.len();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if text[i..].starts_with("```") {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            i += 1;
+            continue;
+        }
+        if !in_fence
+            && !in_inline
+            && text.is_char_boundary(i)
+            && i + needle_len <= bytes.len()
+            && text.is_char_boundary(i + needle_len)
+        {
+            let slice = &text[i..i + needle_len];
+            let matched = if needle.is_ascii() {
+                slice.eq_ignore_ascii_case(&needle_lower)
+            } else {
+                slice == needle
+            };
+            if matched
+                && mention_left_boundary_ok(text, i)
+                && mention_right_boundary_ok(text, i + needle_len)
+            {
+                return Some(i);
+            }
+        }
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    None
+}
+
+fn remove_mention_outside_code(text: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_fence = false;
+    let mut in_inline = false;
+    let bytes = text.as_bytes();
+    let needle_lower = needle.to_ascii_lowercase();
+    let needle_len = needle.len();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if text[i..].starts_with("```") {
+            in_fence = !in_fence;
+            out.push_str("```");
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_fence
+            && !in_inline
+            && text.is_char_boundary(i)
+            && i + needle_len <= bytes.len()
+            && text.is_char_boundary(i + needle_len)
+        {
+            let slice = &text[i..i + needle_len];
+            let matched = if needle.is_ascii() {
+                slice.eq_ignore_ascii_case(&needle_lower)
+            } else {
+                slice == needle
+            };
+            if matched
+                && mention_left_boundary_ok(text, i)
+                && mention_right_boundary_ok(text, i + needle_len)
+            {
+                i += needle_len;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Collapses extra whitespace outside inline `` `...` `` spans on a single non-fenced line (F-19).
+fn collapse_line_preserving_inline_code(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_code = false;
+    let mut prev_space = false;
+    for ch in line.trim().chars() {
+        if ch == '`' {
+            in_code = !in_code;
+            prev_space = false;
+            out.push(ch);
+            continue;
+        }
+        if in_code {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            prev_space = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Extracts `@BotName` / `@bot-id` mentions matching `candidates` in order of appearance
+/// (deduplicated, respecting code spans & word boundaries — F-19) and strips conversational
+/// filler while preserving technical paths, inline code, fenced code blocks, and requirements.
+pub fn denoise_user_message(raw: &str, candidates: &[BotProfile]) -> (Vec<BotProfile>, String) {
+    let mut mentioned_ids: Vec<String> = Vec::new();
+    let mut mention_positions: Vec<(usize, String)> = Vec::new();
+
+    for bot in candidates {
+        for needle in [format!("@{}", bot.id), format!("@{}", bot.name)] {
+            if let Some(pos) = find_mention_outside_code(raw, &needle) {
+                mention_positions.push((pos, bot.id.clone()));
+            }
+        }
+    }
+    mention_positions.sort_by_key(|(pos, _)| *pos);
+    for (_, bid) in mention_positions {
+        if !mentioned_ids.contains(&bid) {
+            mentioned_ids.push(bid);
+        }
+    }
+    let mentioned: Vec<BotProfile> = mentioned_ids
+        .iter()
+        .filter_map(|id| candidates.iter().find(|b| b.id == *id).cloned())
+        .collect();
+
+    // Remove matched @mentions outside code spans while preserving technical tokens/paths.
+    let mut cleaned = raw.trim().to_string();
+    for bot in &mentioned {
+        for needle in [format!("@{}", bot.id), format!("@{}", bot.name)] {
+            cleaned = remove_mention_outside_code(&cleaned, &needle);
+        }
+    }
+
+    // Strip leading conversational filler phrases (iteratively, never touching fenced code).
+    const LEADING_FILLERS: &[&str] = &[
+        "嗯，",
+        "嗯,",
+        "那个，",
+        "那个,",
+        "麻烦帮我",
+        "麻烦",
+        "请问",
+        "可以帮我",
+        "能不能帮我",
+        "能不能",
+        "帮我",
+        "请帮我",
+        "请",
+        "嘿，",
+        "嘿,",
+        "嗨，",
+        "嗨,",
+        "hey,",
+        "hey ",
+        "hi,",
+        "hi ",
+        "hello,",
+        "hello ",
+        "please ",
+        "could you please ",
+        "could you ",
+        "can you please ",
+        "can you ",
+        "um,",
+        "uh,",
+        "just ",
+    ];
+    loop {
+        if cleaned.trim_start().starts_with("```") {
+            break;
+        }
+        let trimmed = cleaned
+            .trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, ',' | '，' | ':' | '：')
+            })
+            .to_string();
+        let lower = trimmed.to_ascii_lowercase();
+        let mut stripped = None;
+        for filler in LEADING_FILLERS {
+            if lower.starts_with(filler) {
+                let candidate = trimmed[filler.len()..].trim();
+                if !candidate.is_empty() {
+                    stripped = Some(candidate.to_string());
+                }
+                break;
+            }
+        }
+        if let Some(next) = stripped {
+            cleaned = next;
+        } else {
+            cleaned = trimmed;
+            break;
+        }
+    }
+
+    // Preserve fenced code blocks verbatim; collapse spaces outside inline code on prose lines.
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence = false;
+    for line in cleaned.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            out_lines.push(line.to_string());
+            continue;
+        }
+        if in_fence {
+            out_lines.push(line.to_string());
+        } else {
+            let collapsed = collapse_line_preserving_inline_code(line);
+            if !collapsed.is_empty() {
+                out_lines.push(collapsed);
+            }
+        }
+    }
+    let denoised = if out_lines.is_empty() {
+        raw.trim().to_string()
+    } else {
+        out_lines.join("\n")
+    };
+    (mentioned, denoised)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let single_line = s.lines().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+fn pick_bot_by_affinity<'a>(text: &str, candidates: &'a [BotProfile]) -> &'a BotProfile {
+    let lower = text.to_ascii_lowercase();
+    let is_ui = [
+        "ui", "css", "tailwind", "react", "tsx", "frontend", "layout", "theme", "button",
+        "sidebar", "modal", "dialog", "animation", "motion", "shadcn", "前端", "界面", "样式",
+        "组件", "布局", "动效", "页面", "交互", "图标", "配色",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw) || text.contains(kw));
+    let is_review_or_backend = [
+        "review", "audit", "test", "unit test", "integration", "api", "endpoint", "sql",
+        "sqlite", "database", "backend", "concurrency", "security", "cors", "wal", "后端",
+        "接口", "审查", "严审", "测试", "单测", "数据库", "安全", "并发",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw) || text.contains(kw));
+    let is_arch = [
+        "arch", "design", "spec", "kernel", "protocol", "refactor", "pipeline", "dag", "架构",
+        "设计", "内核", "协议", "重构", "规划",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw) || text.contains(kw));
+
+    if is_ui {
+        if let Some(b) = candidates.iter().find(|b| {
+            b.id.contains("ui")
+                || b.role.contains("界面")
+                || b.role.to_ascii_lowercase().contains("ui")
+                || b.role.to_ascii_lowercase().contains("front")
+        }) {
+            return b;
+        }
+    }
+    if is_review_or_backend {
+        if let Some(b) = candidates.iter().find(|b| {
+            b.id.contains("codex")
+                || b.role.contains("后端")
+                || b.role.contains("审")
+                || b.driver == "codex"
+        }) {
+            return b;
+        }
+    }
+    if is_arch {
+        if let Some(b) = candidates.iter().find(|b| {
+            b.id.contains("arch")
+                || b.role.contains("架构")
+                || b.role.to_ascii_lowercase().contains("arch")
+        }) {
+            return b;
+        }
+    }
+    candidates
+        .iter()
+        .find(|b| b.driver != "mock")
+        .unwrap_or(&candidates[0])
+}
+
+fn has_imperative_build_verb(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const CN_VERBS: &[&str] = &[
+        "实现", "开发", "新增", "添加", "修改", "修复", "重构", "优化", "编写", "创建", "删除",
+        "集成", "拆分", "接入", "升级", "补测", "改造", "加上", "改成", "修一下", "写一个",
+        "做一个", "做个", "写个", "加个",
+    ];
+    const EN_VERBS: &[&str] = &[
+        "implement",
+        "build",
+        "create",
+        "add ",
+        "fix ",
+        "refactor",
+        "update ",
+        "write ",
+        "delete ",
+        "remove ",
+        "migrate",
+        "integrate",
+        "optimize",
+        "wire ",
+    ];
+    CN_VERBS.iter().any(|v| text.contains(v)) || EN_VERBS.iter().any(|v| lower.contains(v))
+}
+
+fn is_direct_reply_cue(text: &str) -> bool {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let has_question = trimmed.ends_with('?')
+        || trimmed.ends_with('？')
+        || [
+            "进度", "状态", "怎么样", "什么情况", "解释", "说明", "有哪些", "怎么用", "你好",
+            "在吗", "hi", "hello", "hey", "status", "progress", "explain", "how does", "what is",
+            "why ", "summary", "who are",
+        ]
+        .iter()
+        .any(|kw| {
+            if kw.is_ascii() {
+                lower == *kw
+                    || lower.starts_with(&format!("{kw} "))
+                    || lower.starts_with(&format!("{kw}?"))
+                    || lower.contains(&format!(" {kw}"))
+            } else {
+                trimmed.contains(kw)
+            }
+        });
+    has_question && !has_imperative_build_verb(trimmed) && !is_followup_cue(trimmed)
+}
+
+fn is_followup_cue(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const CUES: &[&str] = &[
+        "继续",
+        "顺便",
+        "补充",
+        "再改",
+        "再加",
+        "修一下刚才",
+        "改一下刚才",
+        "接着",
+        "上一个",
+        "刚才那个",
+        "follow up",
+        "followup",
+        "follow-up",
+        "also fix",
+        "also add",
+        "continue ",
+        "tweak ",
+        "adjust that",
+    ];
+    CUES.iter()
+        .any(|c| if c.is_ascii() { lower.contains(c) } else { text.contains(c) })
+}
+
+fn extract_list_items(text: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let t = line.trim();
+        let stripped = if let Some(rest) = t.strip_prefix("- ") {
+            Some(rest)
+        } else if let Some(rest) = t.strip_prefix("* ") {
+            Some(rest)
+        } else if let Some(rest) = t.strip_prefix("• ") {
+            Some(rest)
+        } else {
+            let mut chars = t.chars();
+            let first = chars.next();
+            let second = chars.next();
+            if first.is_some_and(|c| c.is_ascii_digit())
+                && matches!(second, Some('.' | ')' | '、'))
+            {
+                let byte_len = first.unwrap().len_utf8() + second.unwrap().len_utf8();
+                Some(t[byte_len..].trim())
+            } else {
+                None
+            }
+        };
+        if let Some(body) = stripped {
+            if !body.trim().is_empty() {
+                items.push(body.trim().to_string());
+            }
+        }
+    }
+    items
+}
+
+fn try_split_sequential_clauses(text: &str) -> Option<(String, String)> {
+    for (p1, p2) in [("先", "再"), ("首先", "然后"), ("先", "然后")] {
+        if let Some(i1) = text.find(p1) {
+            let after_p1 = &text[i1 + p1.len()..];
+            if let Some(rel2) = after_p1.find(p2) {
+                let first = after_p1[..rel2]
+                    .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'));
+                let second = after_p1[rel2 + p2.len()..]
+                    .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'));
+                if first.chars().count() >= 3 && second.chars().count() >= 3 {
+                    return Some((first.to_string(), second.to_string()));
+                }
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    if let Some(i1) = lower.find("first ") {
+        let after1 = &lower[i1 + 6..];
+        if let Some(rel2) = after1.find(" then ") {
+            let first = text[i1 + 6..i1 + 6 + rel2]
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
+            let second = text[i1 + 6 + rel2 + 6..]
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';'));
+            if first.len() >= 4 && second.len() >= 4 {
+                return Some((first.to_string(), second.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn is_cross_domain_fullstack(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let has_backend = ["后端", "接口", "api", "backend", "server", "kernel", "rust", "数据库"]
+        .iter()
+        .any(|kw| if kw.is_ascii() { lower.contains(kw) } else { text.contains(kw) });
+    let has_frontend = ["前端", "界面", "页面", "组件", "ui", "frontend", "react", "css"]
+        .iter()
+        .any(|kw| if kw.is_ascii() { lower.contains(kw) } else { text.contains(kw) });
+    has_backend && has_frontend
+}
+
+/// Validates a `DispatchPlanRecord` strictly (F-03 / F-05):
+/// - Bounded step count (`<= MAX_DISPATCH_STEPS`)
+/// - Exact `mode <-> action` consistency
+/// - Strictly backward topological DAG order (`dep < step_index`, acyclic by construction)
+/// - Every `bot_id` in `candidates`
+/// - Every `FollowupAttempt` target bound to an eligible attempt allowed in `channel_id` & owned
+///   by `step.bot_id` (with matching `work_item_id`)
+pub fn validate_dispatch_plan(
+    channel_id: &str,
+    plan: &DispatchPlanRecord,
+    candidates: &[BotProfile],
+    recent_active: &[ActiveAttemptSummary],
+) -> Result<(), String> {
+    if plan.steps.len() > MAX_DISPATCH_STEPS {
+        return Err(format!(
+            "dispatch plan exceeds maximum {MAX_DISPATCH_STEPS} steps (got {})",
+            plan.steps.len()
+        ));
+    }
+
+    match plan.mode {
+        DispatchMode::DirectReply => {
+            if plan
+                .steps
+                .iter()
+                .any(|s| s.action != DispatchAction::DirectReply)
+            {
+                return Err("direct_reply mode cannot contain mutating dispatch steps".to_string());
+            }
+        }
+        DispatchMode::MergeFollowup => {
+            if plan.steps.len() != 1 || plan.steps[0].action != DispatchAction::FollowupAttempt {
+                return Err(
+                    "merge_followup mode must contain exactly 1 followup_attempt step".to_string(),
+                );
+            }
+            if !plan.steps[0].depends_on_steps.is_empty() {
+                return Err("merge_followup step cannot declare depends_on_steps".to_string());
+            }
+        }
+        DispatchMode::SingleTicket => {
+            if plan.steps.len() != 1 || plan.steps[0].action != DispatchAction::CreateWorkItem {
+                return Err(
+                    "single_ticket mode must contain exactly 1 create_work_item step".to_string(),
+                );
+            }
+            if !plan.steps[0].depends_on_steps.is_empty() {
+                return Err("single_ticket step cannot declare depends_on_steps".to_string());
+            }
+        }
+        DispatchMode::SplitDag => {
+            if plan.steps.len() < 2 {
+                return Err("split_dag plan requires at least 2 steps".to_string());
+            }
+            if plan
+                .steps
+                .iter()
+                .any(|s| s.action != DispatchAction::CreateWorkItem)
+            {
+                return Err("split_dag steps must all use create_work_item action".to_string());
+            }
+        }
+    }
+
+    let candidate_ids: BTreeSet<&str> = candidates.iter().map(|b| b.id.as_str()).collect();
+    for (idx, step) in plan.steps.iter().enumerate() {
+        if step.step_index != idx {
+            return Err(format!(
+                "step_index mismatch at position {idx}: got {}",
+                step.step_index
+            ));
+        }
+        if !candidate_ids.contains(step.bot_id.as_str()) {
+            return Err(format!(
+                "step {idx} references bot '{}' outside channel scope",
+                step.bot_id
+            ));
+        }
+        if step.action != DispatchAction::DirectReply
+            && (step.title.trim().is_empty() || step.prompt.trim().is_empty())
+        {
+            return Err(format!("step {idx} must have non-empty title and prompt"));
+        }
+        if step.action == DispatchAction::FollowupAttempt {
+            let Some(aid) = step.target_attempt_id else {
+                return Err(format!("step {idx} followup_attempt missing target_attempt_id"));
+            };
+            let Some(target) = recent_active.iter().find(|a| a.attempt_id == aid) else {
+                return Err(format!(
+                    "step {idx} target_attempt_id {aid} is not a follow-up-eligible attempt"
+                ));
+            };
+            if !attempt_allowed_in_channel(channel_id, target, candidates, &step.bot_id) {
+                return Err(format!(
+                    "step {idx} target_attempt_id {aid} is not owned by bot '{}' within channel '{channel_id}'",
+                    step.bot_id
+                ));
+            }
+            if step.work_item_id != Some(target.work_item_id) {
+                return Err(format!(
+                    "step {idx} work_item_id {:?} does not match target attempt work_item_id {}",
+                    step.work_item_id, target.work_item_id
+                ));
+            }
+        }
+        // F-05: Enforce strictly backward topological DAG order (`dep < idx`), which guarantees
+        // acyclicity AND ensures sequential execution always resolves upstream work_item_ids!
+        for &dep in &step.depends_on_steps {
+            if dep >= idx {
+                return Err(format!(
+                    "step {idx} depends on step {dep} (DAG edges must strictly point backward: dep < step_index)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic rule-based SuperAgent router & denoiser.
+pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
+    let candidates = resolve_channel_candidates(&req.channel_id, &req.bots, &req.groups)?;
+    let (mentioned, denoised) = denoise_user_message(&req.content, &candidates);
+    let summary = truncate_chars(&denoised, 120);
+
+    let effective_driver = |bot: &BotProfile| -> String {
+        if req.force_mock {
+            "mock".to_string()
+        } else {
+            bot.driver.clone()
+        }
+    };
+
+    // 1. DirectReply: pure question / status / greeting without imperative build verbs
+    if is_direct_reply_cue(&denoised) {
+        let roster: Vec<String> = candidates
+            .iter()
+            .map(|b| format!("{}({})", b.name, b.role))
+            .collect();
+        let st = &req.repo_status;
+        let reply = format!(
+            "当前仓库 `{}` 状态：进行中 {} 个、等待确认 {} 个、已完成 {} 个、失败 {} 个。本频道可用成员：{}。如需直接派发实现任务，请告诉我具体改动目标。",
+            if st.repo_name.is_empty() {
+                "workspace"
+            } else {
+                st.repo_name.as_str()
+            },
+            st.active_count,
+            st.waiting_count,
+            st.succeeded_count,
+            st.failed_count,
+            roster.join("、")
+        );
+        let plan = DispatchPlanRecord {
+            mode: DispatchMode::DirectReply,
+            router_engine: RouterEngine::Rule,
+            denoised_summary: summary,
+            rationale: "识别为状态查询/咨询类对话，直接汇总实时进展，无需创建隔离工作树。"
+                .to_string(),
+            steps: Vec::new(),
+        };
+        return Ok(PlanOutput {
+            plan,
+            direct_reply_text: Some(reply),
+        });
+    }
+
+    // 2. MergeFollowup: follow-up/tweak cue matching an eligible attempt strictly inside channel/bot scope (F-03 / F-10)
+    if is_followup_cue(&denoised) {
+        let dm_bot_id = req.channel_id.strip_prefix("bot:");
+        let mut sorted_active = req.repo_status.recent_active.clone();
+        sorted_active.sort_by(|a, b| {
+            let a_wait = a.state == "WaitingHuman";
+            let b_wait = b.state == "WaitingHuman";
+            b_wait
+                .cmp(&a_wait)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+        });
+
+        // Resolve the bound owner bot for each candidate attempt, filtering strictly by channel scope!
+        let resolve_target_bot = |attempt: &ActiveAttemptSummary| -> Option<&BotProfile> {
+            let bot = if let Some(ref owner_id) = attempt.bot_id {
+                candidates.iter().find(|b| b.id == *owner_id)?
+            } else if let Some(mb) = mentioned.first() {
+                candidates.iter().find(|b| b.id == mb.id)?
+            } else {
+                pick_bot_by_affinity(&denoised, &candidates)
+            };
+            if attempt_allowed_in_channel(&req.channel_id, attempt, &candidates, &bot.id) {
+                Some(bot)
+            } else {
+                None
+            }
+        };
+
+        let eligible: Vec<(&ActiveAttemptSummary, &BotProfile)> = sorted_active
+            .iter()
+            .filter_map(|a| resolve_target_bot(a).map(|b| (a, b)))
+            .collect();
+
+        let matched = mentioned
+            .first()
+            .and_then(|mb| eligible.iter().find(|(_, b)| b.id == mb.id).copied())
+            .or_else(|| {
+                eligible
+                    .iter()
+                    .find(|(a, _)| a.origin_channel_id.as_deref() == Some(req.channel_id.as_str()))
+                    .copied()
+            })
+            .or_else(|| {
+                dm_bot_id.and_then(|bid| eligible.iter().find(|(_, b)| b.id == bid).copied())
+            })
+            .or_else(|| {
+                if req.channel_id == "superagent" {
+                    eligible.first().copied()
+                } else {
+                    None
+                }
+            });
+
+        if let Some((target, bot)) = matched {
+            let step = DispatchStepRecord {
+                step_index: 0,
+                bot_id: bot.id.clone(),
+                bot_name: bot.name.clone(),
+                driver: effective_driver(bot),
+                action: DispatchAction::FollowupAttempt,
+                title: format!("跟进 #{}", target.attempt_id),
+                prompt: denoised.clone(),
+                depends_on_steps: Vec::new(),
+                target_attempt_id: Some(target.attempt_id),
+                work_item_id: Some(target.work_item_id),
+                attempt_id: Some(target.attempt_id),
+                status: DispatchStepStatus::Pending,
+                error: None,
+            };
+            let plan = DispatchPlanRecord {
+                mode: DispatchMode::MergeFollowup,
+                router_engine: RouterEngine::Rule,
+                denoised_summary: summary,
+                rationale: format!(
+                    "识别为对进行中任务「{}」(Attempt #{}) 的补充跟进，复用原隔离工作树继续迭代。",
+                    target.title, target.attempt_id
+                ),
+                steps: vec![step],
+            };
+            validate_dispatch_plan(&req.channel_id, &plan, &candidates, &req.repo_status.recent_active)?;
+            return Ok(PlanOutput {
+                plan,
+                direct_reply_text: None,
+            });
+        }
+    }
+
+    // 3. SplitDag: multi-part, sequential, cross-domain, or 2+ distinct @mentions
+    let list_items = extract_list_items(&denoised);
+    let seq_clauses = try_split_sequential_clauses(&denoised);
+    let is_parallel_cue = denoised.contains("同时")
+        || denoised.to_ascii_lowercase().contains("in parallel")
+        || denoised.to_ascii_lowercase().contains("simultaneously");
+
+    if mentioned.len() >= 2 {
+        let capped: Vec<&BotProfile> = mentioned.iter().take(MAX_DISPATCH_STEPS).collect();
+        let sequential = seq_clauses.is_some() || (!is_parallel_cue && denoised.contains("然后"));
+        let steps: Vec<DispatchStepRecord> = capped
+            .iter()
+            .enumerate()
+            .map(|(idx, bot)| {
+                let deps = if sequential && idx > 0 {
+                    vec![idx - 1]
+                } else {
+                    Vec::new()
+                };
+                DispatchStepRecord {
+                    step_index: idx,
+                    bot_id: bot.id.clone(),
+                    bot_name: bot.name.clone(),
+                    driver: effective_driver(bot),
+                    action: DispatchAction::CreateWorkItem,
+                    title: truncate_chars(&format!("[{}] {}", bot.role, denoised), 72),
+                    prompt: format!("[协作子任务 - {} ({})]\n{}", bot.name, bot.role, denoised),
+                    depends_on_steps: deps,
+                    target_attempt_id: None,
+                    work_item_id: None,
+                    attempt_id: None,
+                    status: DispatchStepStatus::Pending,
+                    error: None,
+                }
+            })
+            .collect();
+        let plan = DispatchPlanRecord {
+            mode: DispatchMode::SplitDag,
+            router_engine: RouterEngine::Rule,
+            denoised_summary: summary,
+            rationale: format!("检测到 {} 位成员协同指令，拆分为多工单并行/依赖执行。", steps.len()),
+            steps,
+        };
+        return Ok(PlanOutput {
+            plan,
+            direct_reply_text: None,
+        });
+    }
+
+    if list_items.len() >= 2 {
+        let steps: Vec<DispatchStepRecord> = list_items
+            .iter()
+            .take(MAX_DISPATCH_STEPS)
+            .enumerate()
+            .map(|(idx, item)| {
+                let bot = pick_bot_by_affinity(item, &candidates);
+                let deps = if !is_parallel_cue && idx > 0 {
+                    vec![idx - 1]
+                } else {
+                    Vec::new()
+                };
+                DispatchStepRecord {
+                    step_index: idx,
+                    bot_id: bot.id.clone(),
+                    bot_name: bot.name.clone(),
+                    driver: effective_driver(bot),
+                    action: DispatchAction::CreateWorkItem,
+                    title: truncate_chars(item, 72),
+                    prompt: item.clone(),
+                    depends_on_steps: deps,
+                    target_attempt_id: None,
+                    work_item_id: None,
+                    attempt_id: None,
+                    status: DispatchStepStatus::Pending,
+                    error: None,
+                }
+            })
+            .collect();
+        let plan = DispatchPlanRecord {
+            mode: DispatchMode::SplitDag,
+            router_engine: RouterEngine::Rule,
+            denoised_summary: summary,
+            rationale: format!("识别为 {} 项有序子需求，自动编排为 DAG 依赖流水线。", steps.len()),
+            steps,
+        };
+        return Ok(PlanOutput {
+            plan,
+            direct_reply_text: None,
+        });
+    }
+
+    if let Some((first_part, second_part)) = seq_clauses {
+        let bot1 = pick_bot_by_affinity(&first_part, &candidates);
+        let bot2 = pick_bot_by_affinity(&second_part, &candidates);
+        let steps = vec![
+            DispatchStepRecord {
+                step_index: 0,
+                bot_id: bot1.id.clone(),
+                bot_name: bot1.name.clone(),
+                driver: effective_driver(bot1),
+                action: DispatchAction::CreateWorkItem,
+                title: truncate_chars(&first_part, 72),
+                prompt: format!("[阶段 1] {first_part}\n\n完整上下文：\n{denoised}"),
+                depends_on_steps: Vec::new(),
+                target_attempt_id: None,
+                work_item_id: None,
+                attempt_id: None,
+                status: DispatchStepStatus::Pending,
+                error: None,
+            },
+            DispatchStepRecord {
+                step_index: 1,
+                bot_id: bot2.id.clone(),
+                bot_name: bot2.name.clone(),
+                driver: effective_driver(bot2),
+                action: DispatchAction::CreateWorkItem,
+                title: truncate_chars(&second_part, 72),
+                prompt: format!("[阶段 2] {second_part}\n\n完整上下文：\n{denoised}"),
+                depends_on_steps: vec![0],
+                target_attempt_id: None,
+                work_item_id: None,
+                attempt_id: None,
+                status: DispatchStepStatus::Pending,
+                error: None,
+            },
+        ];
+        let plan = DispatchPlanRecord {
+            mode: DispatchMode::SplitDag,
+            router_engine: RouterEngine::Rule,
+            denoised_summary: summary,
+            rationale: "识别为先后顺序依赖需求，拆分为两阶段 DAG 工单（阶段 1 合并后自动触发阶段 2）。"
+                .to_string(),
+            steps,
+        };
+        return Ok(PlanOutput {
+            plan,
+            direct_reply_text: None,
+        });
+    }
+
+    if is_cross_domain_fullstack(&denoised) {
+        let backend_bot = pick_bot_by_affinity("后端 API kernel", &candidates);
+        let ui_bot = pick_bot_by_affinity("前端 UI 界面组件", &candidates);
+        let steps = vec![
+            DispatchStepRecord {
+                step_index: 0,
+                bot_id: backend_bot.id.clone(),
+                bot_name: backend_bot.name.clone(),
+                driver: effective_driver(backend_bot),
+                action: DispatchAction::CreateWorkItem,
+                title: truncate_chars(&format!("[后端] {denoised}"), 72),
+                prompt: format!(
+                    "[Stage 1: 后端/接口] 先完成后端数据结构、接口与校验测试。\n\n{denoised}"
+                ),
+                depends_on_steps: Vec::new(),
+                target_attempt_id: None,
+                work_item_id: None,
+                attempt_id: None,
+                status: DispatchStepStatus::Pending,
+                error: None,
+            },
+            DispatchStepRecord {
+                step_index: 1,
+                bot_id: ui_bot.id.clone(),
+                bot_name: ui_bot.name.clone(),
+                driver: effective_driver(ui_bot),
+                action: DispatchAction::CreateWorkItem,
+                title: truncate_chars(&format!("[前端] {denoised}"), 72),
+                prompt: format!(
+                    "[Stage 2: 前端/UI] 基于已合并的后端契约完成界面交互与联调。\n\n{denoised}"
+                ),
+                depends_on_steps: vec![0],
+                target_attempt_id: None,
+                work_item_id: None,
+                attempt_id: None,
+                status: DispatchStepStatus::Pending,
+                error: None,
+            },
+        ];
+        let plan = DispatchPlanRecord {
+            mode: DispatchMode::SplitDag,
+            router_engine: RouterEngine::Rule,
+            denoised_summary: summary,
+            rationale: "识别为跨前后端全栈任务，自动拆分为后端先行 + 前端依赖的 2 阶段 DAG。"
+                .to_string(),
+            steps,
+        };
+        return Ok(PlanOutput {
+            plan,
+            direct_reply_text: None,
+        });
+    }
+
+    // 4. SingleTicket: focused single request
+    let chosen_bot = mentioned
+        .first()
+        .unwrap_or_else(|| pick_bot_by_affinity(&denoised, &candidates));
+    let step = DispatchStepRecord {
+        step_index: 0,
+        bot_id: chosen_bot.id.clone(),
+        bot_name: chosen_bot.name.clone(),
+        driver: effective_driver(chosen_bot),
+        action: DispatchAction::CreateWorkItem,
+        title: truncate_chars(&denoised, 72),
+        prompt: denoised,
+        depends_on_steps: Vec::new(),
+        target_attempt_id: None,
+        work_item_id: None,
+        attempt_id: None,
+        status: DispatchStepStatus::Pending,
+        error: None,
+    };
+    let plan = DispatchPlanRecord {
+        mode: DispatchMode::SingleTicket,
+        router_engine: RouterEngine::Rule,
+        denoised_summary: summary,
+        rationale: format!(
+            "聚焦单一交付目标，按专业分工路由给 {}（{}）在独立工作树执行。",
+            chosen_bot.name, chosen_bot.role
+        ),
+        steps: vec![step],
+    };
+    Ok(PlanOutput {
+        plan,
+        direct_reply_text: None,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LlmPlanPayload {
+    mode: DispatchMode,
+    denoised_summary: String,
+    rationale: String,
+    #[serde(default)]
+    direct_reply: Option<String>,
+    #[serde(default)]
+    steps: Vec<LlmStepPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LlmStepPayload {
+    bot_id: String,
+    action: DispatchAction,
+    title: String,
+    prompt: String,
+    #[serde(default)]
+    depends_on_steps: Vec<usize>,
+    #[serde(default)]
+    target_attempt_id: Option<u64>,
+}
+
+fn extract_json_object(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end > start {
+        Some(&trimmed[start..=end])
+    } else {
+        None
+    }
+}
+
+/// Strictly parses & validates an LLM JSON plan response against channel scope, eligible
+/// attempts, and DAG invariants (F-03 / F-05).
+pub fn parse_and_validate_llm_plan(
+    raw_output: &str,
+    channel_id: &str,
+    candidates: &[BotProfile],
+    recent_active: &[ActiveAttemptSummary],
+) -> Result<PlanOutput, String> {
+    let json_slice =
+        extract_json_object(raw_output).ok_or_else(|| "no JSON object found in LLM output".to_string())?;
+    let parsed: LlmPlanPayload =
+        serde_json::from_str(json_slice).map_err(|e| format!("strict LLM plan JSON parse failed: {e}"))?;
+
+    let mut steps = Vec::with_capacity(parsed.steps.len());
+    for (idx, s) in parsed.steps.into_iter().enumerate() {
+        let bot = candidates
+            .iter()
+            .find(|b| b.id == s.bot_id)
+            .ok_or_else(|| format!("LLM step {idx} referenced unknown/out-of-scope bot '{}'", s.bot_id))?;
+        let resolved_work_item_id = if s.action == DispatchAction::FollowupAttempt {
+            s.target_attempt_id
+                .and_then(|aid| recent_active.iter().find(|a| a.attempt_id == aid))
+                .map(|a| a.work_item_id)
+        } else {
+            None
+        };
+        steps.push(DispatchStepRecord {
+            step_index: idx,
+            bot_id: bot.id.clone(),
+            bot_name: bot.name.clone(),
+            driver: bot.driver.clone(),
+            action: s.action,
+            title: truncate_chars(s.title.trim(), 72),
+            prompt: s.prompt.trim().to_string(),
+            depends_on_steps: s.depends_on_steps,
+            target_attempt_id: s.target_attempt_id,
+            work_item_id: resolved_work_item_id,
+            attempt_id: if s.action == DispatchAction::FollowupAttempt {
+                s.target_attempt_id
+            } else {
+                None
+            },
+            status: DispatchStepStatus::Pending,
+            error: None,
+        });
+    }
+
+    let plan = DispatchPlanRecord {
+        mode: parsed.mode,
+        router_engine: RouterEngine::Llm,
+        denoised_summary: truncate_chars(parsed.denoised_summary.trim(), 160),
+        rationale: truncate_chars(parsed.rationale.trim(), 240),
+        steps,
+    };
+    validate_dispatch_plan(channel_id, &plan, candidates, recent_active)?;
+    Ok(PlanOutput {
+        plan,
+        direct_reply_text: parsed.direct_reply.filter(|s| !s.trim().is_empty()),
+    })
+}
+
+/// F-04: Runs the Hybrid LLM planner strictly through `ade-harness` (`ClaudeCodeDriver` /
+/// `CodexDriver` with `DriverRole::ReviewerReadOnly`, `select_sandbox_strict(NativeLightweight)`,
+/// empty read-only `TempDir`, `keep_user_mcp: Some(false)`, denied config/state/repo paths, and
+/// clean sanitized env) — NEVER raw `tokio::process::Command`!
+async fn try_llm_plan_dispatch(
+    req: &PlanRequest,
+    candidates: &[BotProfile],
+) -> Option<PlanOutput> {
+    if cfg!(test) || req.force_mock || req.router_mode != SuperAgentRouterMode::Auto {
+        return None;
+    }
+    let planner_cli = if req.installed_clis.iter().any(|c| c == "claude") {
+        "claude"
+    } else if req.installed_clis.iter().any(|c| c == "codex") {
+        "codex"
+    } else {
+        return None;
+    };
+
+    // Fail-closed to rule router if Tier 1 native read-only sandbox is unavailable.
+    let sandbox = select_sandbox_strict(SandboxTier::NativeLightweight).ok()?;
+    let sandbox_iso = sandbox.capabilities();
+    let scratch_dir = tempfile::TempDir::new().ok()?;
+
+    let mut denied_read_paths = Vec::new();
+    if let Some(ref sd) = req.planner_config.state_dir {
+        denied_read_paths.push(sd.clone());
+    }
+    if let Some(ref ar) = req.planner_config.auth_repo {
+        denied_read_paths.push(ar.clone());
+    }
+    if let Some(ref sp) = req.planner_config.settings_path {
+        let _ = ensure_settings_config_dir(sp);
+        for p in canonical_settings_deny_paths(sp) {
+            if !denied_read_paths.contains(&p) {
+                denied_read_paths.push(p);
+            }
+        }
+    }
+
+    let binary_override = match planner_cli {
+        "claude" => {
+            let trimmed = req.planner_config.claude_bin.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        "codex" => {
+            let trimmed = req.planner_config.codex_bin.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        _ => None,
+    };
+
+    let roster_json = serde_json::to_string(
+        &candidates
+            .iter()
+            .map(|b| {
+                serde_json::json!({
+                    "id": b.id,
+                    "name": b.name,
+                    "role": b.role,
+                    "driver": b.driver
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .ok()?;
+    let active_json = serde_json::to_string(
+        &req.repo_status
+            .recent_active
+            .iter()
+            .filter(|a| match a.bot_id.as_deref() {
+                Some(bid) => attempt_allowed_in_channel(&req.channel_id, a, candidates, bid),
+                None => {
+                    !req.channel_id.starts_with("bot:")
+                        && (!req.channel_id.starts_with("group:")
+                            || a.origin_channel_id.as_deref() == Some(req.channel_id.as_str()))
+                }
+            })
+            .take(8)
+            .map(|a| {
+                serde_json::json!({
+                    "attempt_id": a.attempt_id,
+                    "work_item_id": a.work_item_id,
+                    "title": a.title,
+                    "state": a.state,
+                    "bot_id": a.bot_id,
+                    "origin_channel_id": a.origin_channel_id
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .ok()?;
+
+    let prompt = format!(
+        "You are TOMO SuperAgent router. Output ONLY a single valid JSON object (no markdown fences, \
+         no extra keys) matching {{\"mode\":\"direct_reply|merge_followup|single_ticket|split_dag\",\
+         \"denoised_summary\":\"...\",\"rationale\":\"...\",\"direct_reply\":null|\"...\",\
+         \"steps\":[{{\"bot_id\":\"...\",\"action\":\"direct_reply|followup_attempt|create_work_item\",\
+         \"title\":\"...\",\"prompt\":\"...\",\"depends_on_steps\":[],\"target_attempt_id\":null|123}}]}}.\n\
+         Rules: max 4 steps; for split_dag every dep in depends_on_steps must satisfy dep < step_index; \
+         bot_id MUST be from candidates; for merge_followup target_attempt_id MUST belong to that bot.\n\
+         Channel: {}\nCandidates: {}\nEligible attempts: {}\nUser message: {}",
+        req.channel_id, roster_json, active_json, req.content
+    );
+
+    let spec = TurnStartSpec {
+        attempt_id: AttemptId(0),
+        epoch: AttemptEpoch(0),
+        turn_id: TurnId(0),
+        work_dir: scratch_dir.path().to_path_buf(),
+        prompt,
+        role: DriverRole::ReviewerReadOnly,
+        resume: None,
+        sandbox_tier: SandboxTier::NativeLightweight,
+        kernel_port: req.planner_config.kernel_port,
+        denied_read_paths,
+        extra_writable_paths: Vec::new(),
+        binary_override,
+        keep_user_mcp: Some(false),
+        auto_system_proxy: Some(req.planner_config.auto_system_proxy),
+        proxy_env_overrides: req.planner_config.proxy_env_overrides.clone(),
+    };
+
+    let mut handler = match planner_cli {
+        "claude" => ClaudeCodeDriver::new(sandbox_iso)
+            .start_live_turn_with_sandbox(&spec, sandbox)
+            .ok()?,
+        "codex" => CodexDriver::new(sandbox_iso)
+            .start_live_turn_with_sandbox(&spec, sandbox)
+            .ok()?,
+        _ => return None,
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut assistant_chunks: Vec<String> = Vec::new();
+    let mut final_summary: Option<String> = None;
+    let mut exit_ok = false;
+
+    while Instant::now() < deadline {
+        let mut terminated = false;
+        while let Some(ev) = handler.poll_domain_event() {
+            match ev.payload {
+                ActorEvent::ProgressUpdated { summary, .. } => {
+                    if let Some(rest) = summary.trim().strip_prefix("[assistant]") {
+                        assistant_chunks.push(rest.trim().to_string());
+                    }
+                }
+                ActorEvent::TurnTerminated {
+                    exit_code, summary, ..
+                } => {
+                    exit_ok = exit_code == Some(0);
+                    if !summary.trim().is_empty() {
+                        final_summary = Some(summary);
+                    }
+                    terminated = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if terminated {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    if !handler.is_process_stopped() {
+        let _ = handler.cancel_turn();
+        for _ in 0..20 {
+            if handler.is_process_stopped() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    if !exit_ok {
+        return None;
+    }
+
+    // F-23: Prefer bounded verbatim assistant output (up to 32 KiB, untruncated) so JSON plans
+    // longer than 240 chars never lose their closing `}` via display excerpt truncation!
+    let combined = handler
+        .verbatim_assistant_output()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if !assistant_chunks.is_empty() {
+                assistant_chunks.join("\n")
+            } else {
+                final_summary.unwrap_or_default()
+            }
+        });
+
+    parse_and_validate_llm_plan(
+        &combined,
+        &req.channel_id,
+        candidates,
+        &req.repo_status.recent_active,
+    )
+    .ok()
+}
+
+/// Smart Hybrid SuperAgent planner: attempts short-timeout sandboxed read-only LLM routing when
+/// `router_mode == Auto && !force_mock` with an available CLI, falling back seamlessly to the
+/// deterministic rule router on any error/timeout or when `RuleOnly`/`force_mock`.
+pub async fn plan_dispatch(req: &PlanRequest) -> Result<PlanOutput, String> {
+    let candidates = resolve_channel_candidates(&req.channel_id, &req.bots, &req.groups)?;
+    if let Some(llm_out) = try_llm_plan_dispatch(req, &candidates).await {
+        return Ok(llm_out);
+    }
+    plan_dispatch_rule(req)
+}
+
+pub fn now_ms_chat() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::{default_bots, default_chat_groups};
+    use tempfile::TempDir;
+
+    fn sample_req(channel_id: &str, content: &str) -> PlanRequest {
+        PlanRequest {
+            channel_id: channel_id.to_string(),
+            content: content.to_string(),
+            router_mode: SuperAgentRouterMode::RuleOnly,
+            force_mock: true,
+            bots: default_bots(),
+            groups: default_chat_groups(),
+            installed_clis: Vec::new(),
+            repo_status: RepoStatusSummary {
+                repo_name: "Tomo".to_string(),
+                active_count: 1,
+                waiting_count: 1,
+                succeeded_count: 2,
+                failed_count: 0,
+                recent_active: vec![ActiveAttemptSummary {
+                    attempt_id: 42,
+                    work_item_id: 7,
+                    title: "Fix sidebar contrast".to_string(),
+                    state: "WaitingHuman".to_string(),
+                    bot_id: Some("bot-ui".to_string()),
+                    driver: "claude".to_string(),
+                    origin_channel_id: Some("superagent".to_string()),
+                    updated_at_ms: 1000,
+                }],
+            },
+            planner_config: LlmPlannerConfig::default(),
+        }
+    }
+
+    #[test]
+    fn channel_id_validation_rejects_traversal_and_bad_prefixes() {
+        assert!(validate_channel_id("superagent").is_ok());
+        assert!(validate_channel_id("group:grp-delivery").is_ok());
+        assert!(validate_channel_id("bot:bot-arch").is_ok());
+
+        for bad in [
+            "",
+            "dm:bot-arch",
+            "group:",
+            "bot:",
+            "group:../etc",
+            "bot:a/b",
+            "bot:a\\b",
+            "bot:a:b",
+            "superagent\n",
+            "bot:bad id",
+        ] {
+            assert!(
+                validate_channel_id(bad).is_err(),
+                "expected channel_id '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn denoiser_preserves_code_blocks_and_word_boundaries() {
+        let bots = default_bots();
+        let (mentioned, cleaned) = denoise_user_message(
+            "嗯，麻烦帮我 @小艺 优化 `web/src/components/Sidebar.tsx` 的 `@bot-ui` 样式\n```ts\n  const x =   1;\n```",
+            &bots,
+        );
+        assert_eq!(mentioned.len(), 1);
+        assert_eq!(mentioned[0].id, "bot-ui");
+        assert!(cleaned.contains("`web/src/components/Sidebar.tsx`"));
+        assert!(cleaned.contains("`@bot-ui`"), "inline code must be preserved verbatim");
+        assert!(
+            cleaned.contains("  const x =   1;"),
+            "fenced code indentation/spacing must be preserved verbatim"
+        );
+        assert!(!cleaned.starts_with("嗯"));
+        assert!(!cleaned.contains("@小艺"));
+
+        // Word-boundary check: @bot-ui-v2 must NOT match @bot-ui, and @小艺术 must NOT match @小艺
+        let (mentioned_wb, _) = denoise_user_message("检查 @bot-ui-v2 和 @小艺术 兼容性", &bots);
+        assert!(mentioned_wb.is_empty());
+    }
+
+    #[test]
+    fn rule_router_covers_all_four_dispatch_modes_and_enforces_f03_binding() {
+        // 1. DirectReply
+        let direct = plan_dispatch_rule(&sample_req("superagent", "现在进度怎么样？")).unwrap();
+        assert_eq!(direct.plan.mode, DispatchMode::DirectReply);
+        assert_eq!(direct.plan.router_engine, RouterEngine::Rule);
+        assert!(direct.plan.steps.is_empty());
+        assert!(direct
+            .direct_reply_text
+            .as_deref()
+            .unwrap()
+            .contains("Tomo"));
+
+        // 2. MergeFollowup (owned by bot-ui)
+        let followup = plan_dispatch_rule(&sample_req(
+            "superagent",
+            "继续修一下刚才的焦点环对比度并补充 hover 状态",
+        ))
+        .unwrap();
+        assert_eq!(followup.plan.mode, DispatchMode::MergeFollowup);
+        assert_eq!(followup.plan.steps.len(), 1);
+        assert_eq!(followup.plan.steps[0].action, DispatchAction::FollowupAttempt);
+        assert_eq!(followup.plan.steps[0].target_attempt_id, Some(42));
+        assert_eq!(followup.plan.steps[0].work_item_id, Some(7));
+        assert_eq!(followup.plan.steps[0].bot_id, "bot-ui");
+
+        // F-03: In bot:bot-arch DM, follow-up cue MUST NOT hijack bot-ui's attempt #42!
+        let dm_arch = plan_dispatch_rule(&sample_req(
+            "bot:bot-arch",
+            "继续修一下刚才的焦点环对比度",
+        ))
+        .unwrap();
+        assert_eq!(
+            dm_arch.plan.mode,
+            DispatchMode::SingleTicket,
+            "bot:bot-arch DM must NOT hijack bot-ui's attempt #42"
+        );
+        assert_eq!(dm_arch.plan.steps[0].bot_id, "bot-arch");
+
+        // F-03: Shared bot (bot-ui) in Group B MUST NOT hijack Group A's attempt #42!
+        let mut cross_group_req = sample_req("group:grp-b", "继续修一下刚才的焦点环对比度");
+        cross_group_req.repo_status.recent_active[0].origin_channel_id =
+            Some("group:grp-a".to_string());
+        cross_group_req.groups.push(ChatGroup {
+            id: "grp-b".to_string(),
+            name: "Group B".to_string(),
+            description: String::new(),
+            member_bot_ids: vec!["bot-ui".to_string()],
+            category_id: Some("cat-groups".to_string()),
+            pinned: false,
+            created_at_ms: 0,
+        });
+        let cross_group = plan_dispatch_rule(&cross_group_req).unwrap();
+        assert_eq!(
+            cross_group.plan.mode,
+            DispatchMode::SingleTicket,
+            "group:grp-b must NOT hijack group:grp-a's attempt even via shared bot-ui"
+        );
+
+        // 3. SingleTicket
+        let single = plan_dispatch_rule(&sample_req(
+            "superagent",
+            "实现一个新的 React 按钮组件并调整 CSS 间距",
+        ))
+        .unwrap();
+        assert_eq!(single.plan.mode, DispatchMode::SingleTicket);
+        assert_eq!(single.plan.steps.len(), 1);
+        assert_eq!(single.plan.steps[0].bot_id, "bot-ui");
+        assert_eq!(single.plan.steps[0].driver, "mock");
+
+        // 4. SplitDag (sequential + multi-mention)
+        let dag_seq = plan_dispatch_rule(&sample_req(
+            "superagent",
+            "先实现后端 /api/v1/chat 接口，再实现前端聊天抽屉组件",
+        ))
+        .unwrap();
+        assert_eq!(dag_seq.plan.mode, DispatchMode::SplitDag);
+        assert_eq!(dag_seq.plan.steps.len(), 2);
+        assert!(dag_seq.plan.steps[0].depends_on_steps.is_empty());
+        assert_eq!(dag_seq.plan.steps[1].depends_on_steps, vec![0]);
+
+        let dag_mentions = plan_dispatch_rule(&sample_req(
+            "group:grp-delivery",
+            "@阿克 @小艺 同时优化架构接口和界面组件",
+        ))
+        .unwrap();
+        assert_eq!(dag_mentions.plan.mode, DispatchMode::SplitDag);
+        assert_eq!(dag_mentions.plan.steps.len(), 2);
+        assert_eq!(dag_mentions.plan.steps[0].bot_id, "bot-arch");
+        assert_eq!(dag_mentions.plan.steps[1].bot_id, "bot-ui");
+        assert!(dag_mentions.plan.steps[1].depends_on_steps.is_empty());
+    }
+
+    #[test]
+    fn strict_llm_plan_validator_rejects_unknown_fields_bad_order_mode_mismatch_and_hijack() {
+        let bots = default_bots();
+        let active = vec![ActiveAttemptSummary {
+            attempt_id: 42,
+            work_item_id: 7,
+            title: "UI fix".to_string(),
+            state: "WaitingHuman".to_string(),
+            bot_id: Some("bot-ui".to_string()),
+            driver: "claude".to_string(),
+            origin_channel_id: Some("superagent".to_string()),
+            updated_at_ms: 1000,
+        }];
+
+        // Unknown field rejected (#[serde(deny_unknown_fields)])
+        let unknown_field = r#"{"mode":"direct_reply","denoised_summary":"q","rationale":"r","extra":1,"steps":[]}"#;
+        assert!(parse_and_validate_llm_plan(unknown_field, "superagent", &bots, &active).is_err());
+
+        // Forward DAG dependency (step 0 depends on step 1) rejected
+        let forward_dep = r#"{
+            "mode":"split_dag",
+            "denoised_summary":"s",
+            "rationale":"r",
+            "steps":[
+                {"bot_id":"bot-arch","action":"create_work_item","title":"A","prompt":"A","depends_on_steps":[1]},
+                {"bot_id":"bot-ui","action":"create_work_item","title":"B","prompt":"B","depends_on_steps":[]}
+            ]
+        }"#;
+        assert!(parse_and_validate_llm_plan(forward_dep, "superagent", &bots, &active).is_err());
+
+        // Mode <-> action contradiction rejected (direct_reply with create_work_item)
+        let mismatch = r#"{
+            "mode":"direct_reply",
+            "denoised_summary":"s",
+            "rationale":"r",
+            "steps":[{"bot_id":"bot-arch","action":"create_work_item","title":"A","prompt":"A"}]
+        }"#;
+        assert!(parse_and_validate_llm_plan(mismatch, "superagent", &bots, &active).is_err());
+
+        // Cross-bot follow-up hijack rejected (bot-arch trying to follow up bot-ui's attempt 42)
+        let hijack = r#"{
+            "mode":"merge_followup",
+            "denoised_summary":"s",
+            "rationale":"r",
+            "steps":[{"bot_id":"bot-arch","action":"followup_attempt","title":"F","prompt":"F","target_attempt_id":42}]
+        }"#;
+        assert!(parse_and_validate_llm_plan(hijack, "superagent", &bots, &active).is_err());
+
+        // Valid owner-bound follow-up succeeds and populates work_item_id = Some(7)
+        let valid_followup = r#"{
+            "mode":"merge_followup",
+            "denoised_summary":"s",
+            "rationale":"r",
+            "steps":[{"bot_id":"bot-ui","action":"followup_attempt","title":"F","prompt":"F","target_attempt_id":42}]
+        }"#;
+        let ok = parse_and_validate_llm_plan(valid_followup, "superagent", &bots, &active).unwrap();
+        assert_eq!(ok.plan.steps[0].work_item_id, Some(7));
+    }
+
+    #[test]
+    fn chat_store_persists_atomically_protects_pending_fifo_bounds_aux_maps_and_refuses_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let chat_path = state_dir.join("chat.json");
+
+        let mut store = ChatStore::load(chat_path.clone());
+        // Message #1 is pending_confirmation -> MUST NOT be evicted by FIFO trim!
+        let pending_msg = store.append_message(
+            "superagent".to_string(),
+            ChatRole::Superagent,
+            None,
+            "SuperAgent".to_string(),
+            "pending-plan".to_string(),
+            900,
+            None,
+            Vec::new(),
+            Vec::new(),
+            true,
+        );
+        for i in 0..510u64 {
+            store.append_message(
+                "superagent".to_string(),
+                ChatRole::User,
+                None,
+                "You".to_string(),
+                format!("msg-{i}"),
+                1000 + i,
+                None,
+                Vec::new(),
+                Vec::new(),
+                false,
+            );
+        }
+        assert_eq!(store.total_messages(), MAX_CHAT_MESSAGES_TOTAL);
+        assert!(
+            store.get_message(pending_msg.id).is_some(),
+            "FIFO trim must protect pending_confirmation messages"
+        );
+
+        // F-09: Bound auxiliary maps cleanly
+        for wid in 1..=520u64 {
+            store.register_work_item_channel(wid, "group:grp-delivery".to_string());
+        }
+        assert_eq!(store.work_item_channels().len(), MAX_TRACKED_WORK_ITEMS);
+        assert!(store.work_item_channel(1).is_none());
+        assert_eq!(store.work_item_channel(520), Some("group:grp-delivery"));
+
+        for eid in 1..=1020u64 {
+            assert!(store.mark_event_notified(eid));
+        }
+        assert!(!store.mark_event_notified(1020));
+        store.save().unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&chat_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let reloaded = ChatStore::load(chat_path.clone());
+        assert_eq!(reloaded.total_messages(), MAX_CHAT_MESSAGES_TOTAL);
+        assert!(reloaded.get_message(pending_msg.id).is_some());
+        assert_eq!(reloaded.work_item_channel(520), Some("group:grp-delivery"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_chat = state_dir.join("sym-chat.json");
+            symlink(&chat_path, &sym_chat).unwrap();
+            let loaded_sym = ChatStore::load(sym_chat.clone());
+            assert_eq!(loaded_sym.total_messages(), 0);
+            let mut writer = ChatStore::load(sym_chat);
+            writer.append_message(
+                "superagent".to_string(),
+                ChatRole::User,
+                None,
+                "You".to_string(),
+                "nope".to_string(),
+                1,
+                None,
+                Vec::new(),
+                Vec::new(),
+                false,
+            );
+            assert!(writer.save().is_err(), "save MUST refuse symlink target");
+        }
+    }
+}

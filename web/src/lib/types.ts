@@ -230,7 +230,125 @@ export type ArbiterCommandBody =
       workspace_id: number;
     };
 
-export type AppView = "threads" | "inbox" | "board" | "dag" | "timeline";
+export type AppView =
+  | "chat"
+  | "threads"
+  | "inbox"
+  | "board"
+  | "dag"
+  | "timeline";
+
+export type SuperAgentRouterMode = "auto" | "rule_only";
+
+export type ChatRole = "user" | "superagent" | "bot";
+
+export type DispatchMode =
+  | "direct_reply"
+  | "merge_followup"
+  | "single_ticket"
+  | "split_dag";
+
+export type RouterEngine = "llm" | "rule";
+
+export type DispatchAction =
+  | "direct_reply"
+  | "followup_attempt"
+  | "create_work_item";
+
+export type DispatchStepStatus = "pending" | "dispatched" | "failed";
+
+export interface ChatCategory {
+  id: string;
+  name: string;
+  order: number;
+  collapsed: boolean;
+}
+
+export interface ChatGroup {
+  id: string;
+  name: string;
+  description: string;
+  member_bot_ids: string[];
+  category_id: string | null;
+  pinned: boolean;
+  created_at_ms: number;
+}
+
+export interface DispatchStepRecord {
+  step_index: number;
+  bot_id: string;
+  bot_name: string;
+  driver: string;
+  action: DispatchAction;
+  title: string;
+  prompt: string;
+  depends_on_steps: number[];
+  target_attempt_id: number | null;
+  work_item_id: number | null;
+  attempt_id: number | null;
+  status: DispatchStepStatus;
+  error: string | null;
+}
+
+export interface DispatchPlanRecord {
+  mode: DispatchMode;
+  router_engine: RouterEngine;
+  denoised_summary: string;
+  rationale: string;
+  steps: DispatchStepRecord[];
+}
+
+export interface ChatMessage {
+  id: number;
+  channel_id: string;
+  role: ChatRole;
+  bot_id: string | null;
+  author_name: string;
+  content: string;
+  created_at_ms: number;
+  dispatch: DispatchPlanRecord | null;
+  linked_work_item_ids: number[];
+  linked_attempt_ids: number[];
+  pending_confirmation: boolean;
+}
+
+export interface ChatStateResponse {
+  superagent_router_mode: SuperAgentRouterMode;
+  superagent_auto_dispatch: boolean;
+  chat_categories: ChatCategory[];
+  chat_groups: ChatGroup[];
+  bot_category_map: Record<string, string>;
+  pinned_channel_ids: string[];
+  messages: Record<string, ChatMessage[]>;
+}
+
+export interface SendChatMessageBody {
+  content: string;
+  router_mode?: SuperAgentRouterMode;
+  auto_dispatch?: boolean;
+  force_mock?: boolean;
+}
+
+export interface SendChatMessageResponse {
+  ok: boolean;
+  user_message: ChatMessage;
+  reply_messages: ChatMessage[];
+}
+
+export interface ConfirmChatResponse {
+  ok: boolean;
+  message: ChatMessage;
+  reply_messages: ChatMessage[];
+}
+
+export interface UpdateChatOrganizationBody {
+  chat_categories?: ChatCategory[];
+  chat_groups?: ChatGroup[];
+  bot_category_map?: Record<string, string>;
+  pinned_channel_ids?: string[];
+  superagent_router_mode?: SuperAgentRouterMode;
+  superagent_auto_dispatch?: boolean;
+}
 export type WsStatus = "connected" | "reconnecting" | "offline";
 export type ThemeMode = "dark" | "light" | "system";
 export type ResolvedTheme = "dark" | "light";
@@ -300,6 +418,12 @@ export interface UserSettings {
   default_verify_args: string[];
   workflows: WorkflowPreset[];
   bots?: BotProfile[];
+  superagent_router_mode?: SuperAgentRouterMode;
+  superagent_auto_dispatch?: boolean;
+  chat_categories?: ChatCategory[];
+  chat_groups?: ChatGroup[];
+  bot_category_map?: Record<string, string>;
+  pinned_channel_ids?: string[];
 }
 
 export interface SettingsResponse {

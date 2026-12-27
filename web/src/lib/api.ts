@@ -1,5 +1,7 @@
 import type {
   ArbiterCommandBody,
+  ChatStateResponse,
+  ConfirmChatResponse,
   CreateTaskBody,
   CreateTaskResponse,
   FollowUpResponse,
@@ -7,7 +9,10 @@ import type {
   RedetectResponse,
   ReviewResponse,
   SaveSettingsResponse,
+  SendChatMessageBody,
+  SendChatMessageResponse,
   SettingsResponse,
+  UpdateChatOrganizationBody,
   UserSettings,
   VerifyMergeResponse,
   ViewsSnapshot,
@@ -273,6 +278,43 @@ export function openEditor(
     token,
     { workspace_id: workspaceId, mode },
   );
+}
+
+export function getChatState(
+  token?: string | null,
+  signal?: AbortSignal,
+): Promise<ChatStateResponse> {
+  return getJson<ChatStateResponse>("/api/v1/chat/state", signal, token);
+}
+
+export function sendChatMessage(
+  token: string | null,
+  channelId: string,
+  body: SendChatMessageBody,
+): Promise<SendChatMessageResponse> {
+  return postJson<SendChatMessageResponse>(
+    `/api/v1/chat/channels/${encodeURIComponent(channelId)}/messages`,
+    token,
+    body,
+  );
+}
+
+export function confirmChatDispatch(
+  token: string | null,
+  messageId: number,
+): Promise<ConfirmChatResponse> {
+  return postJson<ConfirmChatResponse>(
+    `/api/v1/chat/messages/${encodeURIComponent(String(messageId))}/confirm`,
+    token,
+    {},
+  );
+}
+
+export function updateChatOrganization(
+  token: string | null,
+  body: UpdateChatOrganizationBody,
+): Promise<ChatStateResponse> {
+  return putJson<ChatStateResponse>("/api/v1/chat/organization", token, body);
 }
 
 export function wsReadonlyUrl(): string {

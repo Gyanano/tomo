@@ -24,6 +24,7 @@ import type {
   LanguageSetting,
   ReviewDriverChoice,
   SandboxChoice,
+  SuperAgentRouterMode,
   ThemeMode,
   UserSettings,
   WorkflowMode,
@@ -129,6 +130,10 @@ interface SettingsDialogProps {
   redetecting: boolean;
   currentLanguage: LanguageSetting;
   currentTheme: ThemeMode;
+  superagentAutoDispatch?: boolean;
+  superagentRouterMode?: SuperAgentRouterMode;
+  onSuperagentAutoDispatchChange?: (next: boolean) => void;
+  onSuperagentRouterModeChange?: (mode: SuperAgentRouterMode) => void;
   onLiveLanguageChange: (lang: LanguageSetting) => void;
   onLiveThemeChange: (theme: ThemeMode) => void;
   onSave: (next: UserSettings) => Promise<void>;
@@ -148,6 +153,10 @@ export function SettingsDialog({
   redetecting,
   currentLanguage,
   currentTheme,
+  superagentAutoDispatch = false,
+  superagentRouterMode = "auto",
+  onSuperagentAutoDispatchChange,
+  onSuperagentRouterModeChange,
   onLiveLanguageChange,
   onLiveThemeChange,
   onSave,
@@ -591,6 +600,53 @@ export function SettingsDialog({
                     aria-label={t("settings.autoOpenDiff")}
                   />
                 </SettingRow>
+
+                <div className="flex flex-col gap-4 border-t border-border pt-5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-fg-subtle">
+                    {t("chat.settingsTitle")}
+                  </div>
+                  <SettingRow
+                    label={t("chat.autoDispatch")}
+                    description={t("chat.settingsAutoDesc")}
+                  >
+                    <Switch
+                      checked={superagentAutoDispatch}
+                      disabled={!canEditServerFields}
+                      onCheckedChange={(checked) =>
+                        onSuperagentAutoDispatchChange?.(checked)
+                      }
+                      aria-label={t("chat.autoDispatch")}
+                    />
+                  </SettingRow>
+                  <SettingRow
+                    label={t("chat.settingsRouterMode")}
+                    description={t("chat.settingsRouterDesc")}
+                  >
+                    <div className="inline-flex items-center rounded-md border border-border bg-bg-base p-0.5 text-xs">
+                      {(["auto", "rule_only"] as const).map((mode) => {
+                        const active = superagentRouterMode === mode;
+                        return (
+                          <button
+                            key={mode}
+                            type="button"
+                            disabled={!canEditServerFields}
+                            onClick={() => onSuperagentRouterModeChange?.(mode)}
+                            className={cn(
+                              "press-scale rounded px-2.5 py-1 font-medium whitespace-nowrap disabled:opacity-45",
+                              active
+                                ? "border border-border-strong bg-bg-elevated text-fg"
+                                : "border border-transparent text-fg-muted hover:text-fg",
+                            )}
+                          >
+                            {mode === "auto"
+                              ? t("chat.routerHybrid")
+                              : t("chat.routerRule")}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </SettingRow>
+                </div>
               </div>
             )}
 

@@ -34,6 +34,9 @@ pub const ALLOWED_BOT_AVATARS: &[&str] = &[
 pub const ALLOWED_BOT_DRIVERS: &[&str] = &["claude", "codex", "mock"];
 pub const MAX_WORKFLOWS: usize = 20;
 pub const MAX_BOTS: usize = 20;
+pub const MAX_CHAT_CATEGORIES: usize = 64;
+pub const MAX_CHAT_GROUPS: usize = 64;
+pub const MAX_PINNED_CHANNELS: usize = 64;
 pub const MAX_SETTINGS_BYTES: u64 = 128 * 1024;
 
 const FORBIDDEN_VERIFY_PROGRAMS: &[&str] = &[
@@ -73,7 +76,7 @@ const FORBIDDEN_VERIFY_PROGRAMS: &[&str] = &[
 ];
 
 #[cfg(unix)]
-struct OwnedTempFileGuard<'a> {
+pub(crate) struct OwnedTempFileGuard<'a> {
     dir_fd: &'a std::os::fd::OwnedFd,
     name: String,
     armed: bool,
@@ -81,7 +84,7 @@ struct OwnedTempFileGuard<'a> {
 
 #[cfg(unix)]
 impl<'a> OwnedTempFileGuard<'a> {
-    fn new(dir_fd: &'a std::os::fd::OwnedFd, name: String) -> Self {
+    pub(crate) fn new(dir_fd: &'a std::os::fd::OwnedFd, name: String) -> Self {
         Self {
             dir_fd,
             name,
@@ -89,7 +92,7 @@ impl<'a> OwnedTempFileGuard<'a> {
         }
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -149,6 +152,84 @@ pub struct BotProfile {
     pub builtin: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SuperAgentRouterMode {
+    #[default]
+    Auto,
+    RuleOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatCategory {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub order: u32,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub member_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub category_id: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_chat_categories() -> Vec<ChatCategory> {
+    vec![
+        ChatCategory {
+            id: "cat-groups".to_string(),
+            name: "项目群组".to_string(),
+            order: 0,
+            collapsed: false,
+        },
+        ChatCategory {
+            id: "cat-bots".to_string(),
+            name: "团队成员".to_string(),
+            order: 1,
+            collapsed: false,
+        },
+    ]
+}
+
+pub fn default_chat_groups() -> Vec<ChatGroup> {
+    vec![ChatGroup {
+        id: "grp-delivery".to_string(),
+        name: "全栈交付群".to_string(),
+        description: "架构、后端与界面多角色协作交付群组".to_string(),
+        member_bot_ids: vec![
+            "bot-arch".to_string(),
+            "bot-codex".to_string(),
+            "bot-ui".to_string(),
+        ],
+        category_id: Some("cat-groups".to_string()),
+        pinned: false,
+        created_at_ms: 0,
+    }]
+}
+
+pub fn default_bot_category_map() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for id in ["bot-arch", "bot-codex", "bot-ui", "bot-mock"] {
+        map.insert(id.to_string(), "cat-bots".to_string());
+    }
+    map
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
@@ -174,6 +255,18 @@ pub struct UserSettings {
     pub workflows: Vec<WorkflowPreset>,
     #[serde(default = "default_bots")]
     pub bots: Vec<BotProfile>,
+    #[serde(default)]
+    pub superagent_router_mode: SuperAgentRouterMode,
+    #[serde(default = "default_true")]
+    pub superagent_auto_dispatch: bool,
+    #[serde(default = "default_chat_categories")]
+    pub chat_categories: Vec<ChatCategory>,
+    #[serde(default = "default_chat_groups")]
+    pub chat_groups: Vec<ChatGroup>,
+    #[serde(default = "default_bot_category_map")]
+    pub bot_category_map: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pinned_channel_ids: Vec<String>,
 }
 
 fn default_editor_command() -> String {
@@ -337,6 +430,12 @@ impl Default for UserSettings {
             default_verify_args: Vec::new(),
             workflows: default_workflows(),
             bots: default_bots(),
+            superagent_router_mode: SuperAgentRouterMode::Auto,
+            superagent_auto_dispatch: true,
+            chat_categories: default_chat_categories(),
+            chat_groups: default_chat_groups(),
+            bot_category_map: default_bot_category_map(),
+            pinned_channel_ids: Vec::new(),
         }
     }
 }
@@ -363,8 +462,9 @@ pub fn redact_proxy_url(raw: &str) -> String {
 }
 
 impl UserSettings {
-    /// Returns a normalized copy with trimmed `BotProfile` text fields (`id`, `name`, `role`,
-    /// `persona_prompt`) so validated and persisted data stay strictly consistent (F-10).
+    /// Returns a normalized copy with trimmed `BotProfile`, `ChatCategory`, `ChatGroup`,
+    /// `bot_category_map`, and `pinned_channel_ids` text fields so validated and persisted data
+    /// stay strictly consistent (F-10).
     pub fn normalized(&self) -> Self {
         let mut copy = self.clone();
         for bot in &mut copy.bots {
@@ -373,17 +473,73 @@ impl UserSettings {
             bot.role = bot.role.trim().to_string();
             bot.persona_prompt = bot.persona_prompt.trim().to_string();
         }
+        for cat in &mut copy.chat_categories {
+            cat.id = cat.id.trim().to_string();
+            cat.name = cat.name.trim().to_string();
+        }
+        for grp in &mut copy.chat_groups {
+            grp.id = grp.id.trim().to_string();
+            grp.name = grp.name.trim().to_string();
+            grp.description = grp.description.trim().to_string();
+            let mut deduped_members = Vec::with_capacity(grp.member_bot_ids.len());
+            for mid in &grp.member_bot_ids {
+                let m = mid.trim();
+                if !m.is_empty() && !deduped_members.iter().any(|x| x == m) {
+                    deduped_members.push(m.to_string());
+                }
+            }
+            grp.member_bot_ids = deduped_members;
+            grp.category_id = grp
+                .category_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        let valid_bot_ids: BTreeSet<&str> = copy.bots.iter().map(|b| b.id.as_str()).collect();
+        let valid_cat_ids: BTreeSet<&str> =
+            copy.chat_categories.iter().map(|c| c.id.as_str()).collect();
+        let mut cleaned_map = BTreeMap::new();
+        for (k, v) in &copy.bot_category_map {
+            let kt = k.trim();
+            let vt = v.trim();
+            if !kt.is_empty()
+                && !vt.is_empty()
+                && valid_bot_ids.contains(kt)
+                && valid_cat_ids.contains(vt)
+            {
+                cleaned_map.insert(kt.to_string(), vt.to_string());
+            }
+        }
+        copy.bot_category_map = cleaned_map;
+
+        let mut cleaned_pins = Vec::with_capacity(copy.pinned_channel_ids.len());
+        for ch in &copy.pinned_channel_ids {
+            let ct = ch.trim();
+            if !ct.is_empty() && !cleaned_pins.iter().any(|x| x == ct) {
+                cleaned_pins.push(ct.to_string());
+            }
+        }
+        copy.pinned_channel_ids = cleaned_pins;
         copy
     }
 
-    /// Returns a redacted copy safe for unauthenticated read-only query endpoints (F-01):
-    /// masks proxy URL userinfo credentials (`user:pass@`) so local unauthenticated callers
-    /// can never read embedded proxy passwords.
+    /// Returns a redacted copy safe for unauthenticated read-only query endpoints (F-01 / F-15):
+    /// masks proxy URL userinfo credentials (`user:pass@`), strips private bot `persona_prompt`s,
+    /// and omits private chat organization metadata (served exclusively on authenticated
+    /// `/api/v1/chat/state` & `/api/v1/arbiter/settings`).
     pub fn redacted_for_public(&self) -> Self {
         let mut copy = self.clone();
         copy.http_proxy = redact_proxy_url(&self.http_proxy);
         copy.https_proxy = redact_proxy_url(&self.https_proxy);
         copy.all_proxy = redact_proxy_url(&self.all_proxy);
+        for bot in &mut copy.bots {
+            bot.persona_prompt.clear();
+        }
+        copy.chat_categories.clear();
+        copy.chat_groups.clear();
+        copy.bot_category_map.clear();
+        copy.pinned_channel_ids.clear();
         copy
     }
 
@@ -882,7 +1038,12 @@ pub fn validate_settings(
         if id.is_empty() || id.len() > 64 {
             return Err("bot id must be 1..=64 characters".to_string());
         }
-        if id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        // F-18: Bot IDs appear inside `bot:<id>` channel IDs; forbid `:`, `/`, `\`, `..`, `.`.
+        if id.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '\0')
+        }) || id == "."
+            || id.contains("..")
+        {
             return Err(format!("bot id '{id}' contains invalid characters"));
         }
         if !seen_bot_ids.insert(id.to_string()) {
@@ -925,6 +1086,162 @@ pub fn validate_settings(
             return Err(format!(
                 "bot '{id}' persona_prompt must be <= 8192 bytes without NUL bytes"
             ));
+        }
+    }
+
+    // Chat categories validation
+    if settings.chat_categories.len() > MAX_CHAT_CATEGORIES {
+        return Err(format!(
+            "too many chat_categories ({}); maximum allowed is {MAX_CHAT_CATEGORIES}",
+            settings.chat_categories.len()
+        ));
+    }
+    let mut seen_category_ids = BTreeSet::new();
+    for cat in &settings.chat_categories {
+        if cat.id != cat.id.trim() {
+            return Err(format!(
+                "chat category id '{}' must not have leading or trailing whitespace",
+                cat.id
+            ));
+        }
+        let cid = cat.id.as_str();
+        if cid.is_empty() || cid.len() > 64 {
+            return Err("chat category id must be 1..=64 characters".to_string());
+        }
+        if cid.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '\0')
+        }) || cid == "."
+            || cid.contains("..")
+        {
+            return Err(format!("chat category id '{cid}' contains invalid characters"));
+        }
+        if !seen_category_ids.insert(cid.to_string()) {
+            return Err(format!("duplicate chat category id '{cid}'"));
+        }
+        let cname = cat.name.trim();
+        if cname.is_empty() || cname.len() > 120 {
+            return Err(format!(
+                "chat category '{cid}' name must be 1..=120 characters"
+            ));
+        }
+        if cat.name.chars().any(|c| c.is_control() || c == '\0') {
+            return Err(format!(
+                "chat category '{cid}' name contains control characters"
+            ));
+        }
+    }
+
+    // Chat groups validation
+    if settings.chat_groups.len() > MAX_CHAT_GROUPS {
+        return Err(format!(
+            "too many chat_groups ({}); maximum allowed is {MAX_CHAT_GROUPS}",
+            settings.chat_groups.len()
+        ));
+    }
+    let mut seen_group_ids = BTreeSet::new();
+    for grp in &settings.chat_groups {
+        if grp.id != grp.id.trim() {
+            return Err(format!(
+                "chat group id '{}' must not have leading or trailing whitespace",
+                grp.id
+            ));
+        }
+        let gid = grp.id.as_str();
+        if gid.is_empty() || gid.len() > 64 {
+            return Err("chat group id must be 1..=64 characters".to_string());
+        }
+        if gid.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '\0')
+        }) || gid == "."
+            || gid.contains("..")
+        {
+            return Err(format!("chat group id '{gid}' contains invalid characters"));
+        }
+        if !seen_group_ids.insert(gid.to_string()) {
+            return Err(format!("duplicate chat group id '{gid}'"));
+        }
+        let gname = grp.name.trim();
+        if gname.is_empty() || gname.len() > 120 {
+            return Err(format!(
+                "chat group '{gid}' name must be 1..=120 characters"
+            ));
+        }
+        if grp.name.chars().any(|c| c.is_control() || c == '\0') {
+            return Err(format!(
+                "chat group '{gid}' name contains control characters"
+            ));
+        }
+        if grp.description.len() > 512
+            || grp.description.chars().any(|c| c.is_control() || c == '\0')
+        {
+            return Err(format!(
+                "chat group '{gid}' description must be <= 512 bytes without control characters"
+            ));
+        }
+        if grp.member_bot_ids.is_empty() {
+            return Err(format!(
+                "chat group '{gid}' must include at least one member bot"
+            ));
+        }
+        for mid in &grp.member_bot_ids {
+            let trimmed = mid.trim();
+            if !seen_bot_ids.contains(trimmed) {
+                return Err(format!(
+                    "chat group '{gid}' references unknown bot id '{mid}'"
+                ));
+            }
+        }
+        if let Some(ref cid) = grp.category_id {
+            let trimmed = cid.trim();
+            if !trimmed.is_empty() && !seen_category_ids.contains(trimmed) {
+                return Err(format!(
+                    "chat group '{gid}' references unknown category id '{cid}'"
+                ));
+            }
+        }
+    }
+
+    // bot_category_map validation (F-18: unconditionally verify both bot & category refs)
+    for (bid, cid) in &settings.bot_category_map {
+        if bid.chars().any(|c| c.is_control() || c == '\0')
+            || cid.chars().any(|c| c.is_control() || c == '\0')
+        {
+            return Err("bot_category_map contains invalid control characters".to_string());
+        }
+        if !seen_bot_ids.contains(bid.trim()) {
+            return Err(format!(
+                "bot_category_map references unknown bot id '{bid}'"
+            ));
+        }
+        if !seen_category_ids.contains(cid.trim()) {
+            return Err(format!(
+                "bot_category_map references unknown category id '{cid}'"
+            ));
+        }
+    }
+
+    // pinned_channel_ids validation (F-18: validate channel format AND target ref integrity)
+    if settings.pinned_channel_ids.len() > MAX_PINNED_CHANNELS {
+        return Err(format!(
+            "too many pinned_channel_ids ({}); maximum allowed is {MAX_PINNED_CHANNELS}",
+            settings.pinned_channel_ids.len()
+        ));
+    }
+    for ch in &settings.pinned_channel_ids {
+        crate::chat::validate_channel_id(ch)
+            .map_err(|e| format!("invalid pinned channel '{ch}': {e}"))?;
+        if let Some(gid) = ch.strip_prefix("group:") {
+            if !seen_group_ids.contains(gid) {
+                return Err(format!(
+                    "pinned channel '{ch}' references unknown chat group '{gid}'"
+                ));
+            }
+        } else if let Some(bid) = ch.strip_prefix("bot:") {
+            if !seen_bot_ids.contains(bid) {
+                return Err(format!(
+                    "pinned channel '{ch}' references unknown bot '{bid}'"
+                ));
+            }
         }
     }
 
@@ -1102,8 +1419,8 @@ pub fn load_settings(path: &Path) -> UserSettings {
         return UserSettings::default();
     }
 
-    let parsed: UserSettings = match serde_json::from_slice(&buf) {
-        Ok(s) => s,
+    let raw_value: serde_json::Value = match serde_json::from_slice(&buf) {
+        Ok(v) => v,
         Err(err) => {
             warn!(
                 path = %path.display(),
@@ -1113,6 +1430,114 @@ pub fn load_settings(path: &Path) -> UserSettings {
             return UserSettings::default();
         }
     };
+    let mut parsed: UserSettings = match serde_json::from_value(raw_value.clone()) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to deserialize settings JSON; falling back to defaults"
+            );
+            return UserSettings::default();
+        }
+    };
+    // F-08 / F-18: Migrate legacy bot/category/group IDs containing delimiters (`:`, `/`, `\`,
+    // `..`) so older settings.json files are never wiped to defaults during load.
+    let sanitize_legacy_id = |raw: &str| -> String {
+        let replaced: String = raw
+            .trim()
+            .chars()
+            .map(|c| {
+                if c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '\0') {
+                    '-'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let no_dotdot = replaced.replace("..", "-");
+        if no_dotdot.is_empty() || no_dotdot == "." {
+            "migrated".to_string()
+        } else {
+            no_dotdot.chars().take(64).collect()
+        }
+    };
+    let mut bot_id_remap: BTreeMap<String, String> = BTreeMap::new();
+    let mut used_bot_ids: BTreeSet<String> = BTreeSet::new();
+    for bot in &mut parsed.bots {
+        let orig = bot.id.trim().to_string();
+        let mut candidate = sanitize_legacy_id(&orig);
+        if candidate != orig {
+            let base = candidate.clone();
+            let mut n = 2usize;
+            while used_bot_ids.contains(&candidate) {
+                let suffix = format!("-{n}");
+                candidate = format!(
+                    "{}{}",
+                    base.chars().take(64 - suffix.len()).collect::<String>(),
+                    suffix
+                );
+                n += 1;
+            }
+            bot_id_remap.insert(orig, candidate.clone());
+            bot.id = candidate;
+        }
+        used_bot_ids.insert(bot.id.clone());
+    }
+    if !bot_id_remap.is_empty() {
+        for grp in &mut parsed.chat_groups {
+            for mid in &mut grp.member_bot_ids {
+                if let Some(mapped) = bot_id_remap.get(mid.trim()) {
+                    *mid = mapped.clone();
+                }
+            }
+        }
+        let mut remapped_cats = BTreeMap::new();
+        for (bid, cid) in std::mem::take(&mut parsed.bot_category_map) {
+            let new_bid = bot_id_remap
+                .get(bid.trim())
+                .cloned()
+                .unwrap_or_else(|| bid.clone());
+            remapped_cats.insert(new_bid, cid);
+        }
+        parsed.bot_category_map = remapped_cats;
+        parsed.pinned_channel_ids = parsed
+            .pinned_channel_ids
+            .into_iter()
+            .map(|ch| {
+                if let Some(rest) = ch.strip_prefix("bot:") {
+                    if let Some(mapped) = bot_id_remap.get(rest.trim()) {
+                        return format!("bot:{mapped}");
+                    }
+                }
+                ch
+            })
+            .collect();
+    }
+
+    // F-08: Legacy settings migration — when an older settings.json had custom `bots` and no
+    // `chat_groups` field yet, filter default `grp-delivery` members against actual loaded bots
+    // (dropping the default group if none match) instead of failing validation and resetting all
+    // user settings!
+    if raw_value.get("chat_groups").is_none() {
+        let loaded_bot_ids: BTreeSet<String> =
+            parsed.bots.iter().map(|b| b.id.trim().to_string()).collect();
+        let loaded_cat_ids: BTreeSet<String> = parsed
+            .chat_categories
+            .iter()
+            .map(|c| c.id.trim().to_string())
+            .collect();
+        parsed.chat_groups.retain_mut(|grp| {
+            grp.member_bot_ids
+                .retain(|mid| loaded_bot_ids.contains(mid.trim()));
+            if let Some(ref cid) = grp.category_id {
+                if !loaded_cat_ids.contains(cid.trim()) {
+                    grp.category_id = None;
+                }
+            }
+            !grp.member_bot_ids.is_empty()
+        });
+    }
     let normalized = parsed.normalized();
     if let Err(err) = validate_settings(&normalized, validate_verify_program) {
         warn!(
@@ -1126,7 +1551,7 @@ pub fn load_settings(path: &Path) -> UserSettings {
 }
 
 #[cfg(unix)]
-fn open_verified_dir_fd(dir: &Path) -> Result<std::os::fd::OwnedFd, String> {
+pub(crate) fn open_verified_dir_fd(dir: &Path) -> Result<std::os::fd::OwnedFd, String> {
     use nix::fcntl::{open, openat, OFlag};
     use nix::sys::stat::{fstat, Mode, SFlag};
 

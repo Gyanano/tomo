@@ -12,6 +12,9 @@ import {
 } from "@phosphor-icons/react";
 import type {
   AppView,
+  ChatCategory,
+  ChatGroup,
+  ChatStateResponse,
   CreateTaskBody,
   DetectedEditor,
   InboxItem,
@@ -19,24 +22,30 @@ import type {
   LanguageSetting,
   LiveDiffResponse,
   ResolvedTheme,
+  SuperAgentRouterMode,
   ThemeMode,
+  UpdateChatOrganizationBody,
   UserSettings,
   ViewsSnapshot,
   WsStatus,
 } from "@/lib/types";
 import {
+  confirmChatDispatch,
   createTask,
   fetchLiveDiff,
   fetchSettings,
   fetchViews,
+  getChatState,
   openEditor,
   readArbiterToken,
   redetectSettings,
   requestReview,
   saveSettings,
+  sendChatMessage,
   sendCommand,
   sendFollowUp,
   setApiRuntimeConfig,
+  updateChatOrganization,
   verifyAndMerge,
   wsReadonlyUrl,
 } from "@/lib/api";
@@ -50,6 +59,7 @@ import {
   removeRecentRepo,
 } from "@/lib/desktop";
 import { LANG_STORAGE_KEY, isLanguageSetting, useI18n } from "@/lib/i18n";
+import { getAvailableBots } from "@/lib/bots";
 import { VIEW_TRANSITION } from "@/lib/motion";
 import {
   buildThreadSummaries,
@@ -87,6 +97,8 @@ import { Toaster, toast } from "@/components/ui/sonner";
 import { Sidebar } from "@/components/Sidebar";
 import { TomoLogo } from "@/components/TomoLogo";
 import { WelcomeView } from "@/components/WelcomeView";
+import { ChatView } from "@/components/ChatView";
+import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
 import { Composer } from "@/components/Composer";
 import { ThreadView } from "@/components/ThreadView";
 import { InspectorDrawer } from "@/components/InspectorDrawer";
@@ -162,7 +174,22 @@ export function App() {
   const [savingSettings, setSavingSettings] = useState(false);
   const [redetecting, setRedetecting] = useState(false);
 
-  const [activeView, setActiveView] = useState<AppView>("threads");
+  const [activeView, setActiveView] = useState<AppView>("chat");
+  const [chatState, setChatState] = useState<ChatStateResponse | null>(null);
+  const [activeChannelId, setActiveChannelId] = useState<string>("superagent");
+  const [sendingChannels, setSendingChannels] = useState<
+    Record<string, boolean>
+  >({});
+  const [confirmingIds, setConfirmingIds] = useState<Record<number, boolean>>(
+    {},
+  );
+  const [chatOrgBusy, setChatOrgBusy] = useState(false);
+  const [groupDialogOpen, setGroupDialogOpen] = useState(false);
+  const [editingGroup, setEditingGroup] = useState<ChatGroup | null>(null);
+  const [categoryDialogOpen, setCategoryDialogOpen] = useState(false);
+  const [editingCategory, setEditingCategory] = useState<ChatCategory | null>(
+    null,
+  );
   const [selectedWorkItemId, setSelectedWorkItemId] = useState<number | null>(
     null,
   );
@@ -187,6 +214,12 @@ export function App() {
   const lastCursorRef = useRef<number>(-1);
   const hasAutoSelectedRef = useRef(false);
   const hasAppliedServerPrefsRef = useRef(false);
+  const chatReqEpochRef = useRef(0);
+  const backendEpochRef = useRef(0);
+  backendEpochRef.current = backendEpoch;
+  const chatStateRef = useRef<ChatStateResponse | null>(null);
+  chatStateRef.current = chatState;
+  const orgQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const resolvedTheme: ResolvedTheme =
     themeMode === "system" ? systemTheme : themeMode;
@@ -303,12 +336,15 @@ export function App() {
         hasAppliedServerPrefsRef.current = false;
         lastCursorRef.current = -1;
         setViews(null);
+        chatStateRef.current = null;
+        setChatState(null);
+        setActiveChannelId("superagent");
         setLoadError(null);
         setSelectedWorkItemId(null);
         setSelectedAttemptId(null);
         setComposing(true);
         setComposerDeps([]);
-        setActiveView("threads");
+        setActiveView("chat");
         setLiveDiff(null);
         setBackendEpoch((e) => e + 1);
 
@@ -512,6 +548,30 @@ export function App() {
     void refreshSettings();
   }, [hasBackendConnection, backendEpoch, refreshSettings]);
 
+  const refreshChatState = useCallback(async () => {
+    if (!hasBackendConnection) return;
+    const reqEpoch = ++chatReqEpochRef.current;
+    const repoEpoch = backendEpochRef.current;
+    try {
+      const data = await getChatState(token);
+      if (
+        reqEpoch < chatReqEpochRef.current ||
+        repoEpoch !== backendEpochRef.current
+      ) {
+        return;
+      }
+      chatStateRef.current = data;
+      setChatState(data);
+    } catch {
+      // Non-fatal: chat retries on next WS event or manual action.
+    }
+  }, [hasBackendConnection, token]);
+
+  useEffect(() => {
+    if (!hasBackendConnection) return;
+    void refreshChatState();
+  }, [hasBackendConnection, backendEpoch, refreshChatState]);
+
   // WebSocket /ws/readonly with exponential backoff (1s -> 2s -> 5s).
   useEffect(() => {
     if (!hasBackendConnection) return;
@@ -536,12 +596,17 @@ export function App() {
         retryAttempt = 0;
         setWsStatus("connected");
         scheduleRefresh();
+        void refreshChatState();
       };
 
       ws.onmessage = (ev) => {
         if (cancelled) return;
         try {
           const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === "chat_updated" || msg.kind === "chat_updated") {
+            void refreshChatState();
+            return;
+          }
           if (msg.kind === "log_update") {
             scheduleRefresh();
             return;
@@ -594,7 +659,7 @@ export function App() {
         ws.close();
       }
     };
-  }, [hasBackendConnection, backendEpoch, scheduleRefresh]);
+  }, [hasBackendConnection, backendEpoch, scheduleRefresh, refreshChatState]);
 
   const threads = useMemo(() => buildThreadSummaries(views), [views]);
   const pendingItems = useMemo(() => getPendingAttentionItems(views), [views]);
@@ -686,7 +751,19 @@ export function App() {
     async (next: UserSettings) => {
       setSavingSettings(true);
       try {
-        const res = await saveSettings(token, next);
+        // F-07: Merge latest server-synced chat org fields so Settings Save never clobbers them.
+        const merged: UserSettings = chatState
+          ? {
+              ...next,
+              superagent_router_mode: chatState.superagent_router_mode,
+              superagent_auto_dispatch: chatState.superagent_auto_dispatch,
+              chat_categories: chatState.chat_categories,
+              chat_groups: chatState.chat_groups,
+              bot_category_map: chatState.bot_category_map,
+              pinned_channel_ids: chatState.pinned_channel_ids,
+            }
+          : next;
+        const res = await saveSettings(token, merged);
         setSettings(res.settings);
         setLanguageSetting(res.settings.language);
         setThemeMode(res.settings.theme);
@@ -699,7 +776,7 @@ export function App() {
         setSavingSettings(false);
       }
     },
-    [token, setLanguageSetting, t],
+    [token, chatState, setLanguageSetting, t],
   );
 
   const handleRedetect = useCallback(async () => {
@@ -1012,10 +1089,278 @@ export function App() {
     [setLanguageSetting],
   );
 
+  const handleUpdateChatOrg = useCallback(
+    (
+      patchOrUpdater:
+        | UpdateChatOrganizationBody
+        | ((latest: ChatStateResponse | null) => UpdateChatOrganizationBody | null),
+    ): Promise<boolean> => {
+      if (!hasToken) return Promise.resolve(false);
+      const repoEpoch = backendEpochRef.current;
+      return new Promise<boolean>((resolve) => {
+        orgQueueRef.current = orgQueueRef.current.then(async () => {
+          if (repoEpoch !== backendEpochRef.current) {
+            resolve(false);
+            return;
+          }
+          const patch =
+            typeof patchOrUpdater === "function"
+              ? patchOrUpdater(chatStateRef.current)
+              : patchOrUpdater;
+          if (!patch) {
+            resolve(false);
+            return;
+          }
+          setChatOrgBusy(true);
+          // F-12: Reserve monotonic request epoch before PUT so slower responses cannot overwrite newer GET snapshots.
+          const reqEpoch = ++chatReqEpochRef.current;
+          try {
+            const next = await updateChatOrganization(token, patch);
+            if (
+              repoEpoch === backendEpochRef.current &&
+              reqEpoch >= chatReqEpochRef.current
+            ) {
+              chatStateRef.current = next;
+              setChatState(next);
+            }
+            resolve(true);
+          } catch (err) {
+            toast.error(t("chat.orgSaveFailed"), {
+              description: err instanceof Error ? err.message : String(err),
+            });
+            resolve(false);
+          } finally {
+            setChatOrgBusy(false);
+          }
+        });
+      });
+    },
+    [hasToken, token, t],
+  );
+
+  const handleSendChatMessage = useCallback(
+    async (channelId: string, content: string) => {
+      if (!hasToken) return;
+      setSendingChannels((prev) => ({ ...prev, [channelId]: true }));
+      try {
+        await sendChatMessage(token, channelId, {
+          content,
+          router_mode: chatState?.superagent_router_mode ?? "auto",
+          auto_dispatch: chatState?.superagent_auto_dispatch ?? false,
+        });
+        await Promise.all([refreshChatState(), refreshViews()]);
+      } catch (err) {
+        toast.error(t("chat.sendFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setSendingChannels((prev) => ({ ...prev, [channelId]: false }));
+      }
+    },
+    [hasToken, token, chatState, refreshChatState, refreshViews, t],
+  );
+
+  const handleConfirmChatDispatch = useCallback(
+    async (messageId: number) => {
+      if (!hasToken) return;
+      setConfirmingIds((prev) => ({ ...prev, [messageId]: true }));
+      try {
+        await confirmChatDispatch(token, messageId);
+        await Promise.all([refreshChatState(), refreshViews()]);
+      } catch (err) {
+        toast.error(t("chat.confirmFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setConfirmingIds((prev) => ({ ...prev, [messageId]: false }));
+      }
+    },
+    [hasToken, token, refreshChatState, refreshViews, t],
+  );
+
+  const handleSelectChannel = useCallback((channelId: string) => {
+    setActiveChannelId(channelId);
+    setActiveView("chat");
+    if (!getIsDesktop()) setSidebarOpen(false);
+  }, []);
+
+  const handleOpenWorkItemFromChat = useCallback(
+    (workItemId: number, attemptId?: number) => {
+      setSelectedWorkItemId(workItemId);
+      setSelectedAttemptId(
+        attemptId ?? getPrimaryAttemptId(views, workItemId),
+      );
+      setComposing(false);
+      setActiveView("threads");
+      if (window.innerWidth >= 1100) {
+        setInspectorOpen(true);
+      }
+      if (!getIsDesktop()) setSidebarOpen(false);
+    },
+    [views],
+  );
+
+  const handleSaveGroup = useCallback(
+    async (group: ChatGroup, pinned: boolean): Promise<boolean> => {
+      const cid = `group:${group.id}`;
+      let wasNew = false;
+      const ok = await handleUpdateChatOrg((latest) => {
+        if (!latest) return null;
+        const existing = latest.chat_groups;
+        const exists = existing.some((g) => g.id === group.id);
+        wasNew = !exists;
+        const nextGroups = exists
+          ? existing.map((g) => (g.id === group.id ? group : g))
+          : [...existing, group];
+        const existingPins = latest.pinned_channel_ids;
+        const nextPins = pinned
+          ? Array.from(new Set([...existingPins, cid]))
+          : existingPins.filter((id) => id !== cid);
+        return {
+          chat_groups: nextGroups,
+          pinned_channel_ids: nextPins,
+        };
+      });
+      if (ok && wasNew) {
+        setActiveChannelId(cid);
+        setActiveView("chat");
+      }
+      return ok;
+    },
+    [handleUpdateChatOrg],
+  );
+
+  const handleDeleteGroup = useCallback(
+    async (groupId: string) => {
+      const cid = `group:${groupId}`;
+      const ok = await handleUpdateChatOrg((latest) => {
+        if (!latest) return null;
+        return {
+          chat_groups: latest.chat_groups.filter((g) => g.id !== groupId),
+          pinned_channel_ids: latest.pinned_channel_ids.filter(
+            (id) => id !== cid,
+          ),
+        };
+      });
+      if (ok && activeChannelId === cid) {
+        setActiveChannelId("superagent");
+      }
+    },
+    [activeChannelId, handleUpdateChatOrg],
+  );
+
+  const handleSaveCategory = useCallback(
+    async (category: ChatCategory): Promise<boolean> => {
+      return handleUpdateChatOrg((latest) => {
+        if (!latest) return null;
+        const existing = latest.chat_categories;
+        const exists = existing.some((c) => c.id === category.id);
+        return {
+          chat_categories: exists
+            ? existing.map((c) => (c.id === category.id ? category : c))
+            : [...existing, category],
+        };
+      });
+    },
+    [handleUpdateChatOrg],
+  );
+
+  const handleDeleteCategory = useCallback(
+    async (categoryId: string) => {
+      await handleUpdateChatOrg((latest) => {
+        if (!latest) return null;
+        const nextCats = latest.chat_categories.filter(
+          (c) => c.id !== categoryId,
+        );
+        const nextGroups = latest.chat_groups.map((g) =>
+          g.category_id === categoryId ? { ...g, category_id: null } : g,
+        );
+        const nextBotMap = { ...latest.bot_category_map };
+        for (const [k, v] of Object.entries(nextBotMap)) {
+          if (v === categoryId) delete nextBotMap[k];
+        }
+        return {
+          chat_categories: nextCats,
+          chat_groups: nextGroups,
+          bot_category_map: nextBotMap,
+        };
+      });
+    },
+    [handleUpdateChatOrg],
+  );
+
+  const handleToggleCategoryCollapse = useCallback(
+    (categoryId: string) => {
+      void handleUpdateChatOrg((latest) => {
+        if (!latest) return null;
+        return {
+          chat_categories: latest.chat_categories.map((c) =>
+            c.id === categoryId ? { ...c, collapsed: !c.collapsed } : c,
+          ),
+        };
+      });
+    },
+    [handleUpdateChatOrg],
+  );
+
+  const handleTogglePinChannel = useCallback(
+    (channelId: string) => {
+      void handleUpdateChatOrg((latest) => {
+        if (!latest) return null;
+        const existing = latest.pinned_channel_ids;
+        const nextPins = existing.includes(channelId)
+          ? existing.filter((id) => id !== channelId)
+          : [...existing, channelId];
+        if (channelId.startsWith("group:")) {
+          const gid = channelId.slice(6);
+          const nowPinned = nextPins.includes(channelId);
+          return {
+            chat_groups: latest.chat_groups.map((g) =>
+              g.id === gid ? { ...g, pinned: nowPinned } : g,
+            ),
+            pinned_channel_ids: nextPins,
+          };
+        }
+        return { pinned_channel_ids: nextPins };
+      });
+    },
+    [handleUpdateChatOrg],
+  );
+
+  const handleMoveChannelToCategory = useCallback(
+    (channelId: string, categoryId: string | null) => {
+      void handleUpdateChatOrg((latest) => {
+        if (!latest) return null;
+        if (channelId.startsWith("group:")) {
+          const gid = channelId.slice(6);
+          return {
+            chat_groups: latest.chat_groups.map((g) =>
+              g.id === gid ? { ...g, category_id: categoryId } : g,
+            ),
+          };
+        }
+        if (channelId.startsWith("bot:")) {
+          const bid = channelId.slice(4);
+          const nextBotMap = { ...(latest?.bot_category_map ?? {}) };
+          if (categoryId) {
+            nextBotMap[bid] = categoryId;
+          } else {
+            delete nextBotMap[bid];
+          }
+          return { bot_category_map: nextBotMap };
+        }
+        return null;
+      });
+    },
+    [handleUpdateChatOrg],
+  );
+
   const sidebarElement = (
     <Sidebar
       views={views}
       settings={settings}
+      chatState={chatState}
+      activeChannelId={activeChannelId}
       installedClis={installedClis}
       wsStatus={wsStatus}
       hasToken={hasToken}
@@ -1032,6 +1377,29 @@ export function App() {
       onOpenRepoPicker={() => void handlePickRepositoryFolder()}
       onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
       onSelectView={handleSelectView}
+      onSelectChannel={handleSelectChannel}
+      onCreateGroup={() => {
+        setEditingGroup(null);
+        setGroupDialogOpen(true);
+      }}
+      onEditGroup={(group) => {
+        setEditingGroup(group);
+        setGroupDialogOpen(true);
+      }}
+      onDeleteGroup={handleDeleteGroup}
+      onCreateCategory={() => {
+        setEditingCategory(null);
+        setCategoryDialogOpen(true);
+      }}
+      onRenameCategory={(cat) => {
+        setEditingCategory(cat);
+        setCategoryDialogOpen(true);
+      }}
+      onDeleteCategory={handleDeleteCategory}
+      onToggleCategoryCollapse={handleToggleCategoryCollapse}
+      onTogglePinChannel={handleTogglePinChannel}
+      onMoveChannelToCategory={handleMoveChannelToCategory}
+      chatOrgBusy={chatOrgBusy}
       onNewThread={() => handleNewThread([])}
       onSelectThread={handleSelectThread}
       onToggleTheme={handleToggleTheme}
@@ -1052,14 +1420,17 @@ export function App() {
     />
   );
 
+  // F-20: Keep <ChatView /> mounted across channel switches so per-channel drafts survive.
   const activeContentKey =
     !views && !loadError
       ? "loading"
-      : activeView === "threads"
-        ? composing || selectedWorkItemId === null
-          ? "composer"
-          : `thread-${selectedWorkItemId}`
-        : activeView;
+      : activeView === "chat"
+        ? "chat"
+        : activeView === "threads"
+          ? composing || selectedWorkItemId === null
+            ? "composer"
+            : `thread-${selectedWorkItemId}`
+          : activeView;
 
   const mainContentElement = (
     <main className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg-base">
@@ -1188,6 +1559,33 @@ export function App() {
               <SpinnerGap className="h-4 w-4 animate-spin text-accent" />
               {t("common.connecting")}
             </div>
+          ) : activeView === "chat" ? (
+            <ChatView
+              channelId={activeChannelId}
+              chatState={chatState}
+              views={views}
+              settings={settings}
+              hasToken={hasToken}
+              sendingChannels={sendingChannels}
+              confirmingIds={confirmingIds}
+              busyAction={busyAction}
+              chatOrgBusy={chatOrgBusy}
+              onSendMessage={handleSendChatMessage}
+              onConfirmDispatch={handleConfirmChatDispatch}
+              onToggleAutoDispatch={(next) =>
+                void handleUpdateChatOrg({ superagent_auto_dispatch: next })
+              }
+              onChangeRouterMode={(mode) =>
+                void handleUpdateChatOrg({ superagent_router_mode: mode })
+              }
+              onEditGroup={(group) => {
+                setEditingGroup(group);
+                setGroupDialogOpen(true);
+              }}
+              onOpenWorkItem={handleOpenWorkItemFromChat}
+              onApprove={(item) => void handleApprove(item)}
+              onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+            />
           ) : activeView === "threads" ? (
             composing || selectedWorkItemId === null ? (
               <Composer
@@ -1430,10 +1828,51 @@ export function App() {
               redetecting={redetecting}
               currentLanguage={languageSetting}
               currentTheme={themeMode}
+              superagentAutoDispatch={
+                chatState?.superagent_auto_dispatch ?? false
+              }
+              superagentRouterMode={
+                chatState?.superagent_router_mode ?? "auto"
+              }
+              onSuperagentAutoDispatchChange={(next) =>
+                void handleUpdateChatOrg({ superagent_auto_dispatch: next })
+              }
+              onSuperagentRouterModeChange={(mode: SuperAgentRouterMode) =>
+                void handleUpdateChatOrg({ superagent_router_mode: mode })
+              }
               onLiveLanguageChange={handleLiveLanguageChange}
               onLiveThemeChange={setThemeMode}
               onSave={handleSaveSettings}
               onRedetect={handleRedetect}
+            />
+
+            <GroupDialog
+              open={groupDialogOpen}
+              onOpenChange={setGroupDialogOpen}
+              initial={editingGroup}
+              bots={getAvailableBots(settings)}
+              categories={chatState?.chat_categories ?? []}
+              initialPinned={
+                editingGroup
+                  ? (chatState?.pinned_channel_ids ?? []).includes(
+                      `group:${editingGroup.id}`,
+                    )
+                  : false
+              }
+              onSave={handleSaveGroup}
+            />
+
+            <CategoryDialog
+              open={categoryDialogOpen}
+              onOpenChange={setCategoryDialogOpen}
+              initial={editingCategory}
+              nextOrder={
+                (chatState?.chat_categories ?? []).reduce(
+                  (m, c) => Math.max(m, c.order),
+                  -1,
+                ) + 1
+              }
+              onSave={handleSaveCategory}
             />
 
             <RejectDialog

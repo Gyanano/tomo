@@ -18,9 +18,9 @@ use ade_projector::{
     ProjectionError, TimelineSwimlaneProjector, ViewProjector,
 };
 use ade_proto::{
-    ActorEvent, AttemptEpoch, AttemptId, AttemptState, EventEnvelope, KernelCommand, Principal,
-    SandboxTier, SessionRef, TrustLevel, TurnId, VerifyOutcome, WaitReason, WorkItemId, WorkState,
-    WorkspaceId, WorkspaceState,
+    ActorEvent, AttemptEpoch, AttemptId, AttemptState, EventEnvelope, KernelCommand,
+    KernelDomainEvent, Principal, SandboxTier, SessionRef, TrustLevel, TurnId, VerifyOutcome,
+    WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
 };
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -28,17 +28,24 @@ use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{oneshot, watch, Mutex, RwLock};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 
+use crate::chat::{
+    attempt_allowed_in_channel, plan_dispatch, resolve_channel_candidates, validate_channel_id,
+    ActiveAttemptSummary, ChatMessage, ChatRole, ChatStateResponse, ChatStore, DispatchAction,
+    DispatchMode, DispatchPlanRecord, DispatchStepStatus, LlmPlannerConfig, PlanRequest,
+    RepoStatusSummary, MAX_CHAT_MESSAGE_BYTES,
+};
 use crate::error::KernelError;
 use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
 use crate::settings::{
     canonical_settings_deny_paths, ensure_settings_config_dir, load_settings,
     save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
-    validate_verify_program, BotProfile, SaveSettingsOutcome, UserSettings,
+    validate_verify_program, BotProfile, ChatCategory, ChatGroup, SaveSettingsOutcome,
+    SuperAgentRouterMode, UserSettings,
 };
 use crate::verify::VerificationRecipe;
 
@@ -400,6 +407,9 @@ pub struct AppState {
     pub settings: Arc<RwLock<UserSettings>>,
     pub settings_write_lock: Arc<Mutex<()>>,
     pub settings_path: PathBuf,
+    pub chat_store: Arc<Mutex<ChatStore>>,
+    pub chat_events: broadcast::Sender<String>,
+    pub in_flight_confirms: Arc<std::sync::Mutex<BTreeSet<u64>>>,
     pub cli_overrides: CliOverrides,
     pub next_log_seq: Arc<AtomicU64>,
     pub log_version: Arc<AtomicU64>,
@@ -451,6 +461,9 @@ impl AppState {
                 "failed to eagerly create settings config directory"
             );
         }
+        let chat_path = kernel.state_dir().join("chat.json");
+        let chat_store = ChatStore::load(chat_path);
+        let (chat_events, _) = broadcast::channel(128);
         Self {
             kernel: Arc::new(Mutex::new(kernel)),
             views: Arc::new(RwLock::new(ProjectedViews::new())),
@@ -471,6 +484,9 @@ impl AppState {
             settings: Arc::new(RwLock::new(settings)),
             settings_write_lock: Arc::new(Mutex::new(())),
             settings_path,
+            chat_store: Arc::new(Mutex::new(chat_store)),
+            chat_events,
+            in_flight_confirms: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             cli_overrides: CliOverrides::default(),
             next_log_seq: Arc::new(AtomicU64::new(1)),
             log_version: Arc::new(AtomicU64::new(0)),
@@ -1110,6 +1126,94 @@ async fn apply_event_or_resync(state: &AppState, ev: &EventEnvelope) {
     }
 }
 
+async fn notify_chat_channel_for_event(state: &AppState, ev: &EventEnvelope) {
+    let (wid, aid_opt, summary) = match &ev.payload {
+        KernelDomainEvent::AttentionRaised { attention } => {
+            let Some(wid) = attention.work_item_id.or(ev.work_item_id) else {
+                return;
+            };
+            (
+                wid.0,
+                attention.attempt_id.or(ev.attempt_id).map(|a| a.0),
+                format!("需要你的确认（任务 #{}）：{}", wid.0, attention.summary),
+            )
+        }
+        KernelDomainEvent::MergeCasCommitted { .. } => {
+            let Some(wid) = ev.work_item_id else {
+                return;
+            };
+            (
+                wid.0,
+                ev.attempt_id.map(|a| a.0),
+                format!("任务 #{} 已通过校验并成功合并到目标分支。", wid.0),
+            )
+        }
+        KernelDomainEvent::WorkStateChanged {
+            to: WorkState::Failed,
+            ..
+        }
+        | KernelDomainEvent::AttemptStateChanged {
+            to: AttemptState::Failed,
+            ..
+        } => {
+            let Some(wid) = ev.work_item_id else {
+                return;
+            };
+            (
+                wid.0,
+                ev.attempt_id.map(|a| a.0),
+                format!("任务 #{} 执行失败，请查看运行日志或直接回复跟进修复。", wid.0),
+            )
+        }
+        _ => return,
+    };
+
+    let (role, bot_id, author_name) = if let Some(aid) = aid_opt {
+        let meta_map = state.attempt_meta.read().await;
+        if let Some(m) = meta_map.get(&aid) {
+            if let (Some(bid), Some(bname)) = (&m.bot_id, &m.bot_name) {
+                (ChatRole::Bot, Some(bid.clone()), bname.clone())
+            } else {
+                (ChatRole::Superagent, None, "SuperAgent".to_string())
+            }
+        } else {
+            (ChatRole::Superagent, None, "SuperAgent".to_string())
+        }
+    } else {
+        (ChatRole::Superagent, None, "SuperAgent".to_string())
+    };
+
+    let notified_channel = {
+        let mut store = state.chat_store.lock().await;
+        let Some(channel_id) = store.work_item_channel(wid).map(str::to_string) else {
+            return;
+        };
+        // F-11: Dedup by monotonic kernel event_id so later follow-up rounds still notify while
+        // projector replays / lagged resyncs never emit duplicate messages.
+        if !store.mark_event_notified(ev.event_id) {
+            return;
+        }
+        let linked_attempts = aid_opt.into_iter().collect();
+        store.append_message(
+            channel_id.clone(),
+            role,
+            bot_id,
+            author_name,
+            summary,
+            now_ms(),
+            None,
+            vec![wid],
+            linked_attempts,
+            false,
+        );
+        if let Err(err) = store.save() {
+            tracing::warn!(error = %err, "failed to persist chat notification");
+        }
+        channel_id
+    };
+    let _ = state.chat_events.send(notified_channel);
+}
+
 pub fn spawn_projector_pump(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (mut rx, initial) = {
@@ -1119,10 +1223,19 @@ pub fn spawn_projector_pump(state: AppState) -> tokio::task::JoinHandle<()> {
         *state.views.write().await = ProjectedViews::rebuild_from(&initial);
         loop {
             match rx.recv().await {
-                Ok(ev) => apply_event_or_resync(&state, &ev).await,
+                Ok(ev) => {
+                    apply_event_or_resync(&state, &ev).await;
+                    notify_chat_channel_for_event(&state, &ev).await;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let full = state.kernel.lock().await.event_log().to_vec();
                     *state.views.write().await = ProjectedViews::rebuild_from(&full);
+                    // F-11: Replay missed notifications matching the 1024-entry broadcast window
+                    // (event_id dedup guarantees zero duplicates).
+                    let tail_start = full.len().saturating_sub(1024);
+                    for ev in &full[tail_start..] {
+                        notify_chat_channel_for_event(&state, ev).await;
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -1304,16 +1417,64 @@ async fn arbiter_get_settings(
 async fn update_settings(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<UserSettings>,
+    Json(raw_val): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
 
+    let has_router_mode = raw_val.get("superagent_router_mode").is_some();
+    let has_auto_dispatch = raw_val.get("superagent_auto_dispatch").is_some();
+    let req: UserSettings = serde_json::from_value(raw_val)
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid settings JSON: {e}")))?;
+
     tokio::spawn(async move {
         let _write_guard = state.settings_write_lock.lock().await;
 
-        // F-10: Normalize bot text fields before validating, persisting, and publishing.
-        let req = req.normalized();
+        // F-07: Preserve newer Chat organization state (`chat_categories`, `chat_groups`,
+        // `bot_category_map`, `pinned_channel_ids`) managed via `/api/v1/chat/organization` —
+        // and preserve `superagent_router_mode` / `superagent_auto_dispatch` when omitted from
+        // the incoming payload — so full Settings PUT never clobbers newer chat edits!
+        let existing = state.settings.read().await.clone();
+        let mut merged = req;
+        merged.chat_categories = existing.chat_categories;
+        merged.chat_groups = existing.chat_groups;
+        merged.bot_category_map = existing.bot_category_map;
+        merged.pinned_channel_ids = existing.pinned_channel_ids;
+        if !has_router_mode {
+            merged.superagent_router_mode = existing.superagent_router_mode;
+        }
+        if !has_auto_dispatch {
+            merged.superagent_auto_dispatch = existing.superagent_auto_dispatch;
+        }
+
+        // Prune any preserved group/pin references to bots that were removed in `merged.bots`.
+        let next_bot_ids: BTreeSet<String> = merged
+            .bots
+            .iter()
+            .map(|b| b.id.trim().to_string())
+            .collect();
+        merged.chat_groups.retain_mut(|grp| {
+            grp.member_bot_ids
+                .retain(|mid| next_bot_ids.contains(mid.trim()));
+            !grp.member_bot_ids.is_empty()
+        });
+        let next_group_ids: BTreeSet<String> = merged
+            .chat_groups
+            .iter()
+            .map(|g| g.id.trim().to_string())
+            .collect();
+        merged.pinned_channel_ids.retain(|ch| {
+            if let Some(gid) = ch.strip_prefix("group:") {
+                next_group_ids.contains(gid)
+            } else if let Some(bid) = ch.strip_prefix("bot:") {
+                next_bot_ids.contains(bid)
+            } else {
+                true
+            }
+        });
+
+        // F-10: Normalize bot & chat text fields before validating, persisting, and publishing.
+        let req = merged.normalized();
         validate_settings(&req, validate_verify_program)
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
@@ -1509,36 +1670,55 @@ async fn handle_ws_readonly(mut socket: WebSocket, state: AppState) {
     let mut last_sent_cursor = 0u64;
     let mut last_sent_log_ver = 0u64;
     let mut interval = tokio::time::interval(Duration::from_millis(80));
+    let mut chat_rx = state.chat_events.subscribe();
     loop {
-        interval.tick().await;
-        let (cursor, inbox_pending) = {
-            let views = state.views.read().await;
-            let (c, inbox) = views.inbox.snapshot();
-            (c, inbox.items.values().filter(|i| !i.resolved).count())
-        };
-        let log_ver = state.log_version.load(Ordering::SeqCst);
-        if cursor > last_sent_cursor {
-            let msg = serde_json::json!({
-                "projector_version": ArbiterInboxProjector::PROJECTOR_VERSION,
-                "from_cursor_exclusive": last_sent_cursor,
-                "to_cursor_inclusive": cursor,
-                "inbox_pending": inbox_pending,
-            });
-            if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
-                break;
+        tokio::select! {
+            chat_ev = chat_rx.recv() => {
+                match chat_ev {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // F-15: Do NOT emit raw private channel/group/bot IDs on unauthenticated
+                        // `/ws/readonly`; emit a minimal wake signal so authenticated UI refreshes.
+                        let msg = serde_json::json!({
+                            "type": "chat_updated",
+                        });
+                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
             }
-            last_sent_cursor = cursor;
-            last_sent_log_ver = log_ver;
-        } else if last_sent_cursor > 0 && log_ver > last_sent_log_ver {
-            let msg = serde_json::json!({
-                "kind": "log_update",
-                "log_version": log_ver,
-                "to_cursor_inclusive": cursor,
-            });
-            if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
-                break;
+            _ = interval.tick() => {
+                let (cursor, inbox_pending) = {
+                    let views = state.views.read().await;
+                    let (c, inbox) = views.inbox.snapshot();
+                    (c, inbox.items.values().filter(|i| !i.resolved).count())
+                };
+                let log_ver = state.log_version.load(Ordering::SeqCst);
+                if cursor > last_sent_cursor {
+                    let msg = serde_json::json!({
+                        "projector_version": ArbiterInboxProjector::PROJECTOR_VERSION,
+                        "from_cursor_exclusive": last_sent_cursor,
+                        "to_cursor_inclusive": cursor,
+                        "inbox_pending": inbox_pending,
+                    });
+                    if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                        break;
+                    }
+                    last_sent_cursor = cursor;
+                    last_sent_log_ver = log_ver;
+                } else if last_sent_cursor > 0 && log_ver > last_sent_log_ver {
+                    let msg = serde_json::json!({
+                        "kind": "log_update",
+                        "log_version": log_ver,
+                        "to_cursor_inclusive": cursor,
+                    });
+                    if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                        break;
+                    }
+                    last_sent_log_ver = log_ver;
+                }
             }
-            last_sent_log_ver = log_ver;
         }
     }
 }
@@ -2541,14 +2721,21 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
     }
 }
 
-async fn create_task(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CreateTaskRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    reject_if_shutting_down(&state)?;
+struct CreateTaskOutcome {
+    status: &'static str,
+    work_item_id: u64,
+    attempt_ids: Vec<u64>,
+    target_ref: String,
+    sandbox_tier: SandboxTier,
+}
+
+async fn create_task_internal(
+    state: &AppState,
+    req: CreateTaskRequest,
+    force_mock_driver: bool,
+    origin_channel_id: Option<&str>,
+) -> Result<CreateTaskOutcome, (StatusCode, String)> {
+    reject_if_shutting_down(state)?;
 
     let title = req.title.trim().to_string();
     if title.is_empty() {
@@ -2580,73 +2767,77 @@ async fn create_task(
                 }
                 resolved_bots.push(bot);
             }
-            let drivers = match req.drivers {
-                Some(list) => {
-                    if list.is_empty() {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            "drivers must not be empty".to_string(),
-                        ));
-                    }
-                    if list.len() != resolved_bots.len() {
-                        return Err((
-                            StatusCode::BAD_REQUEST,
-                            "drivers and bot_ids must have the same length".to_string(),
-                        ));
-                    }
-                    // F-08: Reject conflicting explicit drivers when bot_ids are specified.
-                    for (drv, bot) in list.iter().zip(&resolved_bots) {
-                        validate_driver_name(drv)?;
-                        if drv != &bot.driver {
+            let drivers = if force_mock_driver {
+                vec!["mock".to_string(); resolved_bots.len()]
+            } else {
+                match req.drivers {
+                    Some(list) => {
+                        if list.is_empty() {
                             return Err((
                                 StatusCode::BAD_REQUEST,
-                                format!(
-                                    "driver '{drv}' conflicts with bot '{}' driver '{}'",
-                                    bot.id, bot.driver
-                                ),
+                                "drivers must not be empty".to_string(),
                             ));
                         }
-                    }
-                    // F-08: In heterogeneous Compare mode, allow singular `driver` only when it is
-                    // omitted or agrees with `drivers[0]`. Reject genuinely conflicting singular
-                    // values (e.g. `driver: "mock"` alongside `drivers: ["claude", "codex"]`).
-                    if let Some(ref explicit_drv) = req.driver {
-                        validate_driver_name(explicit_drv)?;
-                        if explicit_drv != &list[0] {
+                        if list.len() != resolved_bots.len() {
                             return Err((
                                 StatusCode::BAD_REQUEST,
-                                format!(
-                                    "driver '{explicit_drv}' conflicts with primary drivers[0] '{}'",
-                                    list[0]
-                                ),
+                                "drivers and bot_ids must have the same length".to_string(),
                             ));
                         }
-                    }
-                    list
-                }
-                None => {
-                    // F-08: Without explicit `drivers`, a singular `driver` must agree with every
-                    // selected bot.
-                    if let Some(ref explicit_drv) = req.driver {
-                        validate_driver_name(explicit_drv)?;
-                        for bot in &resolved_bots {
-                            if explicit_drv != &bot.driver {
+                        // F-08: Reject conflicting explicit drivers when bot_ids are specified.
+                        for (drv, bot) in list.iter().zip(&resolved_bots) {
+                            validate_driver_name(drv)?;
+                            if drv != &bot.driver {
                                 return Err((
                                     StatusCode::BAD_REQUEST,
                                     format!(
-                                        "driver '{explicit_drv}' conflicts with bot '{}' driver '{}'",
+                                        "driver '{drv}' conflicts with bot '{}' driver '{}'",
                                         bot.id, bot.driver
                                     ),
                                 ));
                             }
                         }
+                        // F-08: In heterogeneous Compare mode, allow singular `driver` only when it is
+                        // omitted or agrees with `drivers[0]`. Reject genuinely conflicting singular
+                        // values (e.g. `driver: "mock"` alongside `drivers: ["claude", "codex"]`).
+                        if let Some(ref explicit_drv) = req.driver {
+                            validate_driver_name(explicit_drv)?;
+                            if explicit_drv != &list[0] {
+                                return Err((
+                                    StatusCode::BAD_REQUEST,
+                                    format!(
+                                        "driver '{explicit_drv}' conflicts with primary drivers[0] '{}'",
+                                        list[0]
+                                    ),
+                                ));
+                            }
+                        }
+                        list
                     }
-                    let mut derived = Vec::with_capacity(resolved_bots.len());
-                    for bot in &resolved_bots {
-                        validate_driver_name(&bot.driver)?;
-                        derived.push(bot.driver.clone());
+                    None => {
+                        // F-08: Without explicit `drivers`, a singular `driver` must agree with every
+                        // selected bot.
+                        if let Some(ref explicit_drv) = req.driver {
+                            validate_driver_name(explicit_drv)?;
+                            for bot in &resolved_bots {
+                                if explicit_drv != &bot.driver {
+                                    return Err((
+                                        StatusCode::BAD_REQUEST,
+                                        format!(
+                                            "driver '{explicit_drv}' conflicts with bot '{}' driver '{}'",
+                                            bot.id, bot.driver
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        let mut derived = Vec::with_capacity(resolved_bots.len());
+                        for bot in &resolved_bots {
+                            validate_driver_name(&bot.driver)?;
+                            derived.push(bot.driver.clone());
+                        }
+                        derived
                     }
-                    derived
                 }
             };
             (drivers, resolved_bots.into_iter().map(Some).collect())
@@ -2663,10 +2854,18 @@ async fn create_task(
                     for drv in &list {
                         validate_driver_name(drv)?;
                     }
-                    list
+                    if force_mock_driver {
+                        vec!["mock".to_string(); list.len()]
+                    } else {
+                        list
+                    }
                 }
                 None => {
-                    let drv = req.driver.unwrap_or_else(|| "mock".to_string());
+                    let drv = if force_mock_driver {
+                        "mock".to_string()
+                    } else {
+                        req.driver.unwrap_or_else(|| "mock".to_string())
+                    };
                     validate_driver_name(&drv)?;
                     if !(1..=3).contains(&req.best_of_n) {
                         return Err((
@@ -2723,6 +2922,16 @@ async fn create_task(
             k.set_work_item_recipe(wid, recipe)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         }
+        // F-11: Register work_item_id -> origin_channel_id BEFORE releasing `kernel` lock (for
+        // BOTH runnable and blocked DAG items) so neither fast drivers nor DAG auto-dispatch can
+        // emit notifications before the channel mapping exists!
+        if let Some(ch) = origin_channel_id {
+            let mut store = state.chat_store.lock().await;
+            store.register_work_item_channel(wid.0, ch.to_string());
+            if let Err(err) = store.save() {
+                tracing::warn!(error = %err, "failed to persist work_item_channel mapping");
+            }
+        }
         let w_state = k
             .work_items
             .get(&wid)
@@ -2753,18 +2962,17 @@ async fn create_task(
             "[TOMO] Task #{} queued as DAG-blocked: {:?} | drivers={:?} | sandbox={:?}",
             wid.0, title, driver_list, admitted_tier
         );
-        return Ok(Json(serde_json::json!({
-            "ok": true,
-            "status": "blocked",
-            "work_item_id": wid.0,
-            "attempt_ids": Vec::<u64>::new(),
-            "target_ref": target_ref.0,
-            "sandbox_tier": admitted_tier,
-        })));
+        return Ok(CreateTaskOutcome {
+            status: "blocked",
+            work_item_id: wid.0,
+            attempt_ids: Vec::new(),
+            target_ref: target_ref.0,
+            sandbox_tier: admitted_tier,
+        });
     }
 
     let attempt_ids = launch_work_item_attempts(
-        &state,
+        state,
         wid,
         &title,
         &req.prompt,
@@ -2785,27 +2993,48 @@ async fn create_task(
         wid.0, title, driver_list, admitted_tier, attempt_ids
     );
 
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "status": "running",
-        "work_item_id": wid.0,
-        "attempt_ids": attempt_ids,
-        "target_ref": target_ref.0,
-        "sandbox_tier": admitted_tier,
-    })))
+    Ok(CreateTaskOutcome {
+        status: "running",
+        work_item_id: wid.0,
+        attempt_ids,
+        target_ref: target_ref.0,
+        sandbox_tier: admitted_tier,
+    })
 }
 
-async fn followup_attempt(
+async fn create_task(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(attempt_id): Path<u64>,
-    Json(req): Json<FollowUpRequest>,
+    Json(req): Json<CreateTaskRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let outcome = create_task_internal(&state, req, false, None).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "status": outcome.status,
+        "work_item_id": outcome.work_item_id,
+        "attempt_ids": outcome.attempt_ids,
+        "target_ref": outcome.target_ref,
+        "sandbox_tier": outcome.sandbox_tier,
+    })))
+}
+
+struct FollowUpOutcome {
+    attempt_id: u64,
+    turn_id: u32,
+    driver: String,
+}
+
+async fn followup_attempt_internal(
+    state: AppState,
+    attempt_id: u64,
+    prompt: String,
+    requested_driver: Option<String>,
+) -> Result<FollowUpOutcome, (StatusCode, String)> {
     reject_if_shutting_down(&state)?;
 
-    let prompt = req.prompt.trim().to_string();
+    let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "prompt must not be empty".to_string()));
     }
@@ -2814,7 +3043,7 @@ async fn followup_attempt(
     // disconnect/Future cancellation can never drop `OpReserveGuard` mid-transition!
     tokio::spawn(async move {
         let existing_meta = state.attempt_meta.read().await.get(&attempt_id).cloned();
-        let driver_kind = match req.driver {
+        let driver_kind = match requested_driver {
             Some(d) => {
                 validate_driver_name(&d)?;
                 d
@@ -3019,12 +3248,11 @@ async fn followup_attempt(
         )
         .await;
 
-        Ok(Json(serde_json::json!({
-            "ok": true,
-            "attempt_id": attempt_id,
-            "turn_id": next_turn_id,
-            "driver": driver_kind,
-        })))
+        Ok(FollowUpOutcome {
+            attempt_id,
+            turn_id: next_turn_id,
+            driver: driver_kind,
+        })
     })
     .await
     .map_err(|e| {
@@ -3033,6 +3261,23 @@ async fn followup_attempt(
             format!("followup task failed: {e}"),
         )
     })?
+}
+
+async fn followup_attempt(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(attempt_id): Path<u64>,
+    Json(req): Json<FollowUpRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let outcome = followup_attempt_internal(state, attempt_id, req.prompt, req.driver).await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "attempt_id": outcome.attempt_id,
+        "turn_id": outcome.turn_id,
+        "driver": outcome.driver,
+    })))
 }
 
 async fn start_readonly_review_for_attempt(
@@ -4130,6 +4375,817 @@ async fn open_editor(
     }
 }
 
+// ============================================================================
+// Wave 2: Authenticated IM Chat / SuperAgent Denoising & Dispatch Routes
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct PostChatMessageRequest {
+    pub content: String,
+    #[serde(default)]
+    pub router_mode: Option<SuperAgentRouterMode>,
+    #[serde(default)]
+    pub auto_dispatch: Option<bool>,
+    #[serde(default)]
+    pub force_mock: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ConfirmChatMessageRequest {
+    #[serde(default)]
+    pub force_mock: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateChatOrganizationRequest {
+    #[serde(default)]
+    pub chat_categories: Option<Vec<ChatCategory>>,
+    #[serde(default)]
+    pub chat_groups: Option<Vec<ChatGroup>>,
+    #[serde(default)]
+    pub bot_category_map: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub pinned_channel_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub superagent_router_mode: Option<SuperAgentRouterMode>,
+    #[serde(default)]
+    pub superagent_auto_dispatch: Option<bool>,
+}
+
+async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
+    let settings = state.settings.read().await.clone();
+    let messages = state.chat_store.lock().await.messages().clone();
+    ChatStateResponse {
+        superagent_router_mode: settings.superagent_router_mode,
+        superagent_auto_dispatch: settings.superagent_auto_dispatch,
+        chat_categories: settings.chat_categories,
+        chat_groups: settings.chat_groups,
+        bot_category_map: settings.bot_category_map,
+        pinned_channel_ids: settings.pinned_channel_ids,
+        messages,
+    }
+}
+
+async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
+    let work_item_channels = state.chat_store.lock().await.work_item_channels().clone();
+    let attempt_meta = state.attempt_meta.read().await.clone();
+    let k = state.kernel.lock().await;
+
+    let repo_name = k
+        .authoritative_repo
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("workspace")
+        .to_string();
+
+    let mut active_count = 0usize;
+    let mut waiting_count = 0usize;
+    let mut succeeded_count = 0usize;
+    let mut failed_count = 0usize;
+    for w in k.work_items.values() {
+        match w.state {
+            WorkState::Succeeded => succeeded_count += 1,
+            WorkState::Failed | WorkState::Cancelled => failed_count += 1,
+            WorkState::Blocked
+            | WorkState::Runnable
+            | WorkState::Running
+            | WorkState::WaitingHuman
+            | WorkState::IntegrationPending => active_count += 1,
+        }
+    }
+
+    let mut recent_active = Vec::new();
+    for (aid, a) in &k.attempts {
+        if a.state == AttemptState::WaitingHuman {
+            waiting_count += 1;
+        }
+        // F-10: Only advertise attempts strictly eligible for Kernel `resume_attempt_for_followup`
+        // (matching `orchestrator.rs:2450`: WaitingHuman | Cooldown | Failed, within turn/wall
+        // budgets, and parent WorkItem in Runnable | Running | WaitingHuman — NEVER Executing!).
+        if !matches!(
+            a.state,
+            AttemptState::WaitingHuman | AttemptState::Cooldown | AttemptState::Failed
+        ) {
+            continue;
+        }
+        if a.turns_used >= a.max_turns || a.active_wall_ms >= a.active_wall_timeout_ms {
+            continue;
+        }
+        let Some(w) = k.work_items.get(&a.work_item_id) else {
+            continue;
+        };
+        if !matches!(
+            w.state,
+            WorkState::Runnable | WorkState::Running | WorkState::WaitingHuman
+        ) {
+            continue;
+        }
+        let state_label = match a.state {
+            AttemptState::WaitingHuman => "WaitingHuman",
+            AttemptState::Cooldown => "Cooldown",
+            AttemptState::Failed => "Failed",
+            _ => continue,
+        };
+        let meta = attempt_meta.get(&aid.0);
+        recent_active.push(ActiveAttemptSummary {
+            attempt_id: aid.0,
+            work_item_id: a.work_item_id.0,
+            title: w.title.clone(),
+            state: state_label.to_string(),
+            bot_id: meta.and_then(|m| m.bot_id.clone()),
+            driver: meta
+                .map(|m| m.driver.clone())
+                .unwrap_or_else(|| "mock".to_string()),
+            origin_channel_id: work_item_channels.get(&a.work_item_id.0).cloned(),
+            updated_at_ms: meta.map(|m| m.updated_at_ms).unwrap_or(0),
+        });
+    }
+
+    RepoStatusSummary {
+        repo_name,
+        active_count,
+        waiting_count,
+        succeeded_count,
+        failed_count,
+        recent_active,
+    }
+}
+
+fn default_chat_sandbox_tier(bot_tier: &str, force_mock: bool) -> String {
+    if force_mock && !cfg!(target_os = "macos") {
+        "local".to_string()
+    } else if matches!(bot_tier, "native" | "local") {
+        bot_tier.to_string()
+    } else {
+        "native".to_string()
+    }
+}
+
+async fn execute_dispatch_plan(
+    state: &AppState,
+    channel_id: &str,
+    plan: &mut DispatchPlanRecord,
+    force_mock: bool,
+) -> (Vec<u64>, Vec<u64>) {
+    let settings_snap = state.settings.read().await.clone();
+    // F-03: Re-resolve current channel candidates live (guards both initial dispatch AND /confirm
+    // against group membership changes or newly disabled bots!).
+    let live_candidates = match resolve_channel_candidates(
+        channel_id,
+        &settings_snap.bots,
+        &settings_snap.chat_groups,
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            for step in &mut plan.steps {
+                if step.action != DispatchAction::DirectReply {
+                    step.status = DispatchStepStatus::Failed;
+                    step.error = Some(err.clone());
+                }
+            }
+            return (Vec::new(), Vec::new());
+        }
+    };
+
+    let default_verify = if !settings_snap.default_verify_program.trim().is_empty() {
+        Some(VerifyRecipeInput {
+            program: settings_snap.default_verify_program.trim().to_string(),
+            args: settings_snap.default_verify_args.clone(),
+            min_test_count: None,
+            baseline_rerun_on_failure: false,
+        })
+    } else {
+        None
+    };
+
+    let mut step_work_items: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut linked_wids: Vec<u64> = Vec::new();
+    let mut linked_aids: Vec<u64> = Vec::new();
+
+    for step in &mut plan.steps {
+        if step.action != DispatchAction::DirectReply
+            && !live_candidates.iter().any(|b| b.id == step.bot_id)
+        {
+            step.status = DispatchStepStatus::Failed;
+            step.error = Some(format!(
+                "bot '{}' is no longer an enabled member of channel '{channel_id}'",
+                step.bot_id
+            ));
+            continue;
+        }
+
+        match step.action {
+            DispatchAction::DirectReply => {
+                step.status = DispatchStepStatus::Dispatched;
+            }
+            DispatchAction::FollowupAttempt => {
+                let Some(target_aid) = step.target_attempt_id else {
+                    step.status = DispatchStepStatus::Failed;
+                    step.error = Some("missing target_attempt_id".to_string());
+                    continue;
+                };
+                // F-03 & F-10: Re-verify live attempt ownership, channel scope, and follow-up
+                // eligibility right before executing (blocks cross-bot hijack & stale /confirm!).
+                let live_summary = build_repo_status_summary(state)
+                    .await
+                    .recent_active
+                    .into_iter()
+                    .find(|a| a.attempt_id == target_aid);
+                let Some(live_attempt) = live_summary else {
+                    step.status = DispatchStepStatus::Failed;
+                    step.error = Some(format!(
+                        "attempt #{target_aid} is not currently eligible for follow-up"
+                    ));
+                    continue;
+                };
+                if !attempt_allowed_in_channel(
+                    channel_id,
+                    &live_attempt,
+                    &live_candidates,
+                    &step.bot_id,
+                ) {
+                    step.status = DispatchStepStatus::Failed;
+                    step.error = Some(format!(
+                        "attempt #{target_aid} is not owned by bot '{}' within channel '{channel_id}'",
+                        step.bot_id
+                    ));
+                    continue;
+                }
+                step.work_item_id = Some(live_attempt.work_item_id);
+
+                // F-03 & F-11: Only bind origin channel if unmapped; NEVER overwrite an existing
+                // group's channel ownership when SuperAgent follows up an attempt!
+                {
+                    let mut store = state.chat_store.lock().await;
+                    if store.work_item_channel(live_attempt.work_item_id).is_none() {
+                        store.register_work_item_channel(
+                            live_attempt.work_item_id,
+                            channel_id.to_string(),
+                        );
+                    }
+                }
+
+                let drv_opt = if force_mock {
+                    Some("mock".to_string())
+                } else {
+                    Some(step.driver.clone())
+                };
+                match followup_attempt_internal(
+                    state.clone(),
+                    target_aid,
+                    step.prompt.clone(),
+                    drv_opt,
+                )
+                .await
+                {
+                    Ok(out) => {
+                        step.status = DispatchStepStatus::Dispatched;
+                        step.attempt_id = Some(out.attempt_id);
+                        step.error = None;
+                        if !linked_aids.contains(&out.attempt_id) {
+                            linked_aids.push(out.attempt_id);
+                        }
+                        if !linked_wids.contains(&live_attempt.work_item_id) {
+                            linked_wids.push(live_attempt.work_item_id);
+                        }
+                    }
+                    Err((_, err)) => {
+                        step.status = DispatchStepStatus::Failed;
+                        step.error = Some(err);
+                    }
+                }
+            }
+            DispatchAction::CreateWorkItem => {
+                let mut deps = Vec::with_capacity(step.depends_on_steps.len());
+                let mut missing_dep = None;
+                for &dep_idx in &step.depends_on_steps {
+                    if let Some(&dep_wid) = step_work_items.get(&dep_idx) {
+                        deps.push(dep_wid);
+                    } else {
+                        missing_dep = Some(dep_idx);
+                        break;
+                    }
+                }
+                if let Some(dep_idx) = missing_dep {
+                    step.status = DispatchStepStatus::Failed;
+                    step.error = Some(format!(
+                        "upstream step {dep_idx} did not produce a work item"
+                    ));
+                    continue;
+                }
+
+                let bot_tier = settings_snap
+                    .bots
+                    .iter()
+                    .find(|b| b.id == step.bot_id)
+                    .map(|b| b.sandbox_tier.as_str())
+                    .unwrap_or(&settings_snap.default_sandbox_tier);
+                let req = CreateTaskRequest {
+                    title: step.title.clone(),
+                    prompt: step.prompt.clone(),
+                    driver: None,
+                    drivers: None,
+                    bot_ids: Some(vec![step.bot_id.clone()]),
+                    best_of_n: 1,
+                    sandbox_tier: default_chat_sandbox_tier(bot_tier, force_mock),
+                    depends_on: deps,
+                    verify_recipe: default_verify.clone(),
+                    trust: None,
+                    auto_review: false,
+                };
+                match create_task_internal(state, req, force_mock, Some(channel_id)).await {
+                    Ok(out) => {
+                        step.status = DispatchStepStatus::Dispatched;
+                        step.work_item_id = Some(out.work_item_id);
+                        step.attempt_id = out.attempt_ids.first().copied();
+                        step.error = None;
+                        step_work_items.insert(step.step_index, out.work_item_id);
+                        if !linked_wids.contains(&out.work_item_id) {
+                            linked_wids.push(out.work_item_id);
+                        }
+                        for aid in out.attempt_ids {
+                            if !linked_aids.contains(&aid) {
+                                linked_aids.push(aid);
+                            }
+                        }
+                    }
+                    Err((_, err)) => {
+                        step.status = DispatchStepStatus::Failed;
+                        step.error = Some(err);
+                    }
+                }
+            }
+        }
+    }
+
+    (linked_wids, linked_aids)
+}
+
+fn summarize_dispatch_reply(
+    plan: &DispatchPlanRecord,
+    pending_confirmation: bool,
+    direct_reply: Option<String>,
+) -> String {
+    if let Some(reply) = direct_reply {
+        return reply;
+    }
+    if pending_confirmation {
+        let lines: Vec<String> = plan
+            .steps
+            .iter()
+            .map(|s| {
+                let dep_note = if s.depends_on_steps.is_empty() {
+                    String::new()
+                } else {
+                    format!("（依赖步骤 {:?}）", s.depends_on_steps)
+                };
+                format!("{}. [{}] {}{}", s.step_index + 1, s.bot_name, s.title, dep_note)
+            })
+            .collect();
+        return format!(
+            "已去噪整理为执行计划（待你确认后派发）：\n{}\n\n路由说明：{}",
+            lines.join("\n"),
+            plan.rationale
+        );
+    }
+
+    let ok_count = plan
+        .steps
+        .iter()
+        .filter(|s| s.status == DispatchStepStatus::Dispatched)
+        .count();
+    let fail_count = plan
+        .steps
+        .iter()
+        .filter(|s| s.status == DispatchStepStatus::Failed)
+        .count();
+    let lines: Vec<String> = plan
+        .steps
+        .iter()
+        .map(|s| match s.status {
+            DispatchStepStatus::Dispatched => {
+                let ref_tag = match (s.work_item_id, s.attempt_id) {
+                    (Some(wid), Some(aid)) => format!("任务 #{wid} / Attempt #{aid}"),
+                    (Some(wid), None) => format!("任务 #{wid}（等待前置合并后自动启动）"),
+                    (None, Some(aid)) => format!("Attempt #{aid}"),
+                    (None, None) => "已处理".to_string(),
+                };
+                format!("• [{}] {} -> {}", s.bot_name, s.title, ref_tag)
+            }
+            DispatchStepStatus::Failed => format!(
+                "• [{}] {} -> 派发失败：{}",
+                s.bot_name,
+                s.title,
+                s.error.as_deref().unwrap_or("unknown error")
+            ),
+            DispatchStepStatus::Pending => format!("• [{}] {} -> 待派发", s.bot_name, s.title),
+        })
+        .collect();
+    if fail_count == 0 {
+        format!(
+            "已自动去噪并派发 {} 项任务：\n{}",
+            ok_count,
+            lines.join("\n")
+        )
+    } else {
+        format!(
+            "派发完成（成功 {}，失败 {}）：\n{}",
+            ok_count,
+            fail_count,
+            lines.join("\n")
+        )
+    }
+}
+
+async fn chat_get_state(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<ChatStateResponse>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    // F-17: Reject with 503 during graceful shutdown so clients don't read stale repo state.
+    reject_if_shutting_down(&state)?;
+    Ok(Json(build_chat_state_response(&state).await))
+}
+
+async fn chat_post_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(req): Json<PostChatMessageRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+
+    validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let content = req.content.trim().to_string();
+    if content.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "content must not be empty".to_string()));
+    }
+    if content.len() > MAX_CHAT_MESSAGE_BYTES || content.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("content must be <= {MAX_CHAT_MESSAGE_BYTES} bytes without NUL bytes"),
+        ));
+    }
+
+    let settings_snap = state.settings.read().await.clone();
+    let candidates =
+        resolve_channel_candidates(&channel_id, &settings_snap.bots, &settings_snap.chat_groups)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let effective_router_mode = req
+        .router_mode
+        .unwrap_or(settings_snap.superagent_router_mode);
+    let effective_auto_dispatch = req
+        .auto_dispatch
+        .unwrap_or(settings_snap.superagent_auto_dispatch);
+
+    let user_message = {
+        let mut store = state.chat_store.lock().await;
+        let msg = store.append_message(
+            channel_id.clone(),
+            ChatRole::User,
+            None,
+            state.human_principal.clone(),
+            content.clone(),
+            now_ms(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        store
+            .save()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        msg
+    };
+
+    let installed_clis = state.installed_clis.read().await.clone();
+    let repo_status = build_repo_status_summary(&state).await;
+    let (state_dir, auth_repo) = {
+        let k = state.kernel.lock().await;
+        (k.state_dir().to_path_buf(), k.authoritative_repo.clone())
+    };
+    let planner_config = LlmPlannerConfig {
+        state_dir: Some(state_dir),
+        auth_repo: Some(auth_repo),
+        settings_path: Some(state.settings_path.clone()),
+        kernel_port: Some(state.bound_port),
+        claude_bin: settings_snap.claude_bin.clone(),
+        codex_bin: settings_snap.codex_bin.clone(),
+        auto_system_proxy: settings_snap.auto_system_proxy,
+        proxy_env_overrides: settings_snap.proxy_env_overrides(),
+    };
+    let plan_req = PlanRequest {
+        channel_id: channel_id.clone(),
+        content,
+        router_mode: effective_router_mode,
+        force_mock: req.force_mock,
+        bots: settings_snap.bots.clone(),
+        groups: settings_snap.chat_groups.clone(),
+        installed_clis,
+        repo_status,
+        planner_config,
+    };
+    let mut plan_out = plan_dispatch(&plan_req)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    let (reply_role, reply_bot_id, reply_author) = if let Some(dm_bid) =
+        channel_id.strip_prefix("bot:")
+    {
+        let bot = candidates
+            .iter()
+            .find(|b| b.id == dm_bid)
+            .unwrap_or(&candidates[0]);
+        (ChatRole::Bot, Some(bot.id.clone()), bot.name.clone())
+    } else {
+        (ChatRole::Superagent, None, "SuperAgent".to_string())
+    };
+
+    let (pending_confirmation, linked_wids, linked_aids) =
+        if plan_out.plan.mode == DispatchMode::DirectReply {
+            (false, Vec::new(), Vec::new())
+        } else if !effective_auto_dispatch {
+            (true, Vec::new(), Vec::new())
+        } else {
+            let (wids, aids) =
+                execute_dispatch_plan(&state, &channel_id, &mut plan_out.plan, req.force_mock)
+                    .await;
+            (false, wids, aids)
+        };
+
+    let reply_text = summarize_dispatch_reply(
+        &plan_out.plan,
+        pending_confirmation,
+        plan_out.direct_reply_text,
+    );
+
+    let reply_msg: ChatMessage = {
+        let mut store = state.chat_store.lock().await;
+        let msg = store.append_message(
+            channel_id.clone(),
+            reply_role,
+            reply_bot_id,
+            reply_author,
+            reply_text,
+            now_ms(),
+            Some(plan_out.plan),
+            linked_wids,
+            linked_aids,
+            pending_confirmation,
+        );
+        store
+            .save()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        msg
+    };
+
+    let _ = state.chat_events.send(channel_id);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "user_message": user_message,
+        "reply_messages": vec![reply_msg],
+    })))
+}
+
+async fn chat_confirm_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(message_id): Path<u64>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+
+    let req: ConfirmChatMessageRequest = if body.is_empty() {
+        ConfirmChatMessageRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
+    };
+
+    // F-06: Crash-safe & race-safe confirmation claim.
+    // Acquire an in-memory in-flight slot so concurrent `/confirm` calls get 409 immediately,
+    // while keeping `pending_confirmation = true` on disk until dispatch completes so a crash or
+    // I/O failure mid-dispatch never permanently bricks confirmation!
+    {
+        let mut inflight = state.in_flight_confirms.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "in_flight_confirms lock poisoned".to_string(),
+            )
+        })?;
+        if !inflight.insert(message_id) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("chat message {message_id} confirmation is already in progress"),
+            ));
+        }
+    }
+    struct InFlightConfirmGuard {
+        set: Arc<std::sync::Mutex<BTreeSet<u64>>>,
+        id: u64,
+    }
+    impl Drop for InFlightConfirmGuard {
+        fn drop(&mut self) {
+            if let Ok(mut guard) = self.set.lock() {
+                guard.remove(&self.id);
+            }
+        }
+    }
+    let _confirm_guard = InFlightConfirmGuard {
+        set: state.in_flight_confirms.clone(),
+        id: message_id,
+    };
+
+    // F-06: Two-phase crash-safe & concurrency-safe confirmation:
+    // Phase 1: Check preconditions and persist `pending_confirmation = false` BEFORE launching
+    // any WorkItem so a crash mid/post-dispatch can NEVER duplicate WorkItems on restart; if
+    // Phase 1 save fails, restore ONLY this message's fields (never overwrite concurrent changes
+    // to other messages!).
+    let (channel_id, mut plan, reply_role, reply_bot_id, reply_author) = {
+        let mut store = state.chat_store.lock().await;
+        let (ch, plan, role, bid, author) = {
+            let Some(msg) = store.get_message_mut(message_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    format!("chat message {message_id} not found"),
+                ));
+            };
+            if !msg.pending_confirmation {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("chat message {message_id} is not pending confirmation"),
+                ));
+            }
+            let Some(plan) = msg.dispatch.clone() else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("chat message {message_id} has no dispatch plan"),
+                ));
+            };
+            msg.pending_confirmation = false;
+            (
+                msg.channel_id.clone(),
+                plan,
+                msg.role,
+                msg.bot_id.clone(),
+                msg.author_name.clone(),
+            )
+        };
+        if let Err(err) = store.save() {
+            if let Some(msg) = store.get_message_mut(message_id) {
+                msg.pending_confirmation = true;
+            }
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, err));
+        }
+        (ch, plan, role, bid, author)
+    };
+
+    let effective_force_mock = req.force_mock
+        || plan
+            .steps
+            .iter()
+            .all(|s| s.driver == "mock" && !plan.steps.is_empty());
+    let (linked_wids, linked_aids) =
+        execute_dispatch_plan(&state, &channel_id, &mut plan, effective_force_mock).await;
+    let summary_text = summarize_dispatch_reply(&plan, false, None);
+
+    // Phase 2: Persist final dispatch results; on save error, roll back ONLY message `message_id`
+    // and remove the newly appended reply message so concurrent confirmations on other messages
+    // are NEVER clobbered!
+    let (updated_msg, reply_msg) = {
+        let mut store = state.chat_store.lock().await;
+        let prev_msg = store
+            .get_message(message_id)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("chat message {message_id} not found"),
+                )
+            })?;
+        let updated = {
+            let msg = store.get_message_mut(message_id).ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    format!("chat message {message_id} not found"),
+                )
+            })?;
+            msg.dispatch = Some(plan.clone());
+            msg.linked_work_item_ids = linked_wids.clone();
+            msg.linked_attempt_ids = linked_aids.clone();
+            msg.pending_confirmation = false;
+            msg.clone()
+        };
+        let reply = store.append_message(
+            channel_id.clone(),
+            reply_role,
+            reply_bot_id,
+            reply_author,
+            summary_text,
+            now_ms(),
+            Some(plan),
+            linked_wids,
+            linked_aids,
+            false,
+        );
+        if let Err(err) = store.save() {
+            let _ = store.remove_message(&channel_id, reply.id);
+            if let Some(msg) = store.get_message_mut(message_id) {
+                *msg = prev_msg;
+            }
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, err));
+        }
+        (updated, reply)
+    };
+
+    let _ = state.chat_events.send(channel_id);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "message": updated_msg,
+        "reply_messages": vec![reply_msg],
+    })))
+}
+
+async fn chat_update_organization(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateChatOrganizationRequest>,
+) -> Result<Json<ChatStateResponse>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    reject_if_shutting_down(&state)?;
+
+    tokio::spawn(async move {
+        let _write_guard = state.settings_write_lock.lock().await;
+
+        let mut next = state.settings.read().await.clone();
+        if let Some(cats) = req.chat_categories {
+            next.chat_categories = cats;
+        }
+        if let Some(groups) = req.chat_groups {
+            next.chat_groups = groups;
+        }
+        if let Some(map) = req.bot_category_map {
+            next.bot_category_map = map;
+        }
+        if let Some(pins) = req.pinned_channel_ids {
+            next.pinned_channel_ids = pins;
+        }
+        if let Some(mode) = req.superagent_router_mode {
+            next.superagent_router_mode = mode;
+        }
+        if let Some(auto_disp) = req.superagent_auto_dispatch {
+            next.superagent_auto_dispatch = auto_disp;
+        }
+
+        let next = next.normalized();
+        validate_settings(&next, validate_verify_program)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+        let canonical_repo = state.kernel.lock().await.authoritative_repo.clone();
+        if settings_path_overlaps_repo(&state.settings_path, &canonical_repo) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "settings_path overlaps target repository; refusing write".to_string(),
+            ));
+        }
+
+        let path = state.settings_path.clone();
+        let to_save = next.clone();
+        let save_outcome = tokio::task::spawn_blocking(move || {
+            save_settings_atomic_detailed(&path, &to_save)
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("chat organization save task failed: {e}"),
+            )
+        })?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+        if let SaveSettingsOutcome::SavedWithoutDirSync(sync_err) = save_outcome {
+            tracing::warn!(error = %sync_err, "chat organization persisted on disk but parent dir sync failed");
+        }
+        *state.settings.write().await = next;
+        let _ = state.chat_events.send("superagent".to_string());
+        Ok(Json(build_chat_state_response(&state).await))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("chat organization update task failed: {e}"),
+        )
+    })?
+}
+
 pub fn build_router(state: AppState) -> Router {
     let allow_tauri_origin = state.allow_tauri_origin;
     let router = Router::new()
@@ -4168,6 +5224,17 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/arbiter/command", post(arbiter_command))
         .route("/api/v1/arbiter/open-editor", post(open_editor))
+        // Wave 2: Authenticated IM Chat / SuperAgent Routes
+        .route("/api/v1/chat/state", get(chat_get_state))
+        .route(
+            "/api/v1/chat/channels/{channel_id}/messages",
+            post(chat_post_message),
+        )
+        .route(
+            "/api/v1/chat/messages/{message_id}/confirm",
+            post(chat_confirm_message),
+        )
+        .route("/api/v1/chat/organization", put(chat_update_organization))
         .with_state(state);
 
     if allow_tauri_origin {

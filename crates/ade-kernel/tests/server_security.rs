@@ -3010,3 +3010,603 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
         );
     }
 }
+
+#[tokio::test]
+async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("target-repo");
+    let tomo_home = tmp.path().join("tomo-home");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4).unwrap();
+    let port = 49320u16;
+    let token = generate_session_token();
+    let settings_path = tomo_home.join("config").join("settings.json");
+    let initial_settings = ade_kernel::load_settings(&settings_path);
+    let state = AppState::new_with_settings(
+        kernel,
+        token.clone(),
+        port,
+        "echo".into(),
+        "alice".into(),
+        initial_settings,
+        settings_path.clone(),
+    );
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+
+    // 1. All 4 /api/v1/chat/* routes MUST enforce token (401) & Origin (403)
+    for (method, uri, body) in [
+        ("GET", "/api/v1/chat/state", ""),
+        (
+            "POST",
+            "/api/v1/chat/channels/superagent/messages",
+            r#"{"content":"hello"}"#,
+        ),
+        ("POST", "/api/v1/chat/messages/1/confirm", "{}"),
+        ("PUT", "/api/v1/chat/organization", "{}"),
+    ] {
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri} must reject missing token with 401"
+        );
+
+        let bad_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, format!("127.0.0.1:{port}"))
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header("x-ade-arbiter-token", &token)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_origin.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {uri} must reject forged origin with 403"
+        );
+    }
+
+    // 2. PUT /api/v1/chat/organization validates & persists custom categories/groups/pins
+    let bad_org = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/chat/organization")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "chat_groups": [{
+                            "id": "grp-empty",
+                            "name": "Empty",
+                            "description": "",
+                            "member_bot_ids": [],
+                            "category_id": "cat-groups",
+                            "pinned": false,
+                            "created_at_ms": 0
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_org.status(), StatusCode::BAD_REQUEST);
+
+    let ok_org = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/chat/organization")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "superagent_router_mode": "rule_only",
+                        "superagent_auto_dispatch": true,
+                        "chat_categories": [
+                            { "id": "cat-groups", "name": "项目群组", "order": 0, "collapsed": false },
+                            { "id": "cat-bots", "name": "团队成员", "order": 1, "collapsed": false },
+                            { "id": "cat-core", "name": "核心研发", "order": 2, "collapsed": false }
+                        ],
+                        "chat_groups": [
+                            {
+                                "id": "grp-delivery",
+                                "name": "全栈交付群",
+                                "description": "架构、后端与界面交付",
+                                "member_bot_ids": ["bot-arch", "bot-codex", "bot-ui"],
+                                "category_id": "cat-groups",
+                                "pinned": false,
+                                "created_at_ms": 1
+                            },
+                            {
+                                "id": "grp-core",
+                                "name": "核心攻关组",
+                                "description": "架构+后端联合",
+                                "member_bot_ids": ["bot-arch", "bot-codex"],
+                                "category_id": "cat-core",
+                                "pinned": true,
+                                "created_at_ms": 2
+                            }
+                        ],
+                        "pinned_channel_ids": ["superagent", "group:grp-core"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_org.status(), StatusCode::OK);
+    let org_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(ok_org.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(org_json["superagent_router_mode"], "rule_only");
+    assert_eq!(org_json["chat_categories"].as_array().unwrap().len(), 3);
+    assert_eq!(org_json["chat_groups"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        org_json["pinned_channel_ids"],
+        serde_json::json!(["superagent", "group:grp-core"])
+    );
+
+    // 3. DirectReply: status question creates ZERO kernel work items
+    let direct_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/superagent/messages")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "现在项目进度怎么样？",
+                        "force_mock": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(direct_resp.status(), StatusCode::OK);
+    let direct_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(direct_resp.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        direct_json["reply_messages"][0]["dispatch"]["mode"],
+        "direct_reply"
+    );
+    assert!(
+        state.kernel.lock().await.work_items.is_empty(),
+        "direct_reply MUST NOT create any kernel WorkItems"
+    );
+
+    // 4. SingleTicket (`force_mock: true`): dispatches 1 real WorkItem + Attempt routed to bot-ui
+    let single_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/superagent/messages")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "嗯，麻烦帮我实现一个新的 React 按钮组件并优化 CSS 间距",
+                        "force_mock": true,
+                        "auto_dispatch": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(single_resp.status(), StatusCode::OK);
+    let single_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(single_resp.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let single_reply = &single_json["reply_messages"][0];
+    assert_eq!(single_reply["dispatch"]["mode"], "single_ticket");
+    assert_eq!(single_reply["dispatch"]["steps"][0]["bot_id"], "bot-ui");
+    assert_eq!(single_reply["dispatch"]["steps"][0]["status"], "dispatched");
+    let single_aid = single_reply["linked_attempt_ids"][0].as_u64().unwrap();
+    let single_wid = single_reply["linked_work_item_ids"][0].as_u64().unwrap();
+
+    // Poll until mock attempt settles into WaitingHuman + Idle
+    let mut single_settled = false;
+    for _ in 0..60 {
+        let is_idle = state
+            .attempt_ops
+            .lock()
+            .unwrap()
+            .get(&ade_proto::AttemptId(single_aid))
+            .copied()
+            == Some(ade_kernel::server::AttemptOpState::Idle);
+        let is_waiting = state
+            .kernel
+            .lock()
+            .await
+            .attempts
+            .get(&ade_proto::AttemptId(single_aid))
+            .map(|a| a.state == ade_proto::AttemptState::WaitingHuman)
+            .unwrap_or(false);
+        if is_idle && is_waiting {
+            single_settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(single_settled, "single_ticket mock attempt did not settle");
+
+    // 5. MergeFollowup: follow-up cue reuses existing attempt instead of spawning a new WorkItem
+    let wi_count_before_followup = state.kernel.lock().await.work_items.len();
+    let followup_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/superagent/messages")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "继续顺便补充按钮 hover 状态和键盘焦点环",
+                        "force_mock": true,
+                        "auto_dispatch": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(followup_resp.status(), StatusCode::OK);
+    let followup_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(followup_resp.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let f_reply = &followup_json["reply_messages"][0];
+    assert_eq!(f_reply["dispatch"]["mode"], "merge_followup");
+    assert_eq!(f_reply["dispatch"]["steps"][0]["action"], "followup_attempt");
+    assert_eq!(
+        f_reply["dispatch"]["steps"][0]["target_attempt_id"],
+        single_aid
+    );
+    assert_eq!(f_reply["dispatch"]["steps"][0]["status"], "dispatched");
+    assert_eq!(
+        state.kernel.lock().await.work_items.len(),
+        wi_count_before_followup,
+        "merge_followup MUST reuse existing WorkItem/Attempt"
+    );
+
+    // 6. SplitDag (`force_mock: true`): creates 2 real Kernel WorkItems with real `depends_on` edge!
+    let dag_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/group:grp-delivery/messages")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "先实现后端 /api/v1/chat 接口，再实现前端聊天界面组件",
+                        "force_mock": true,
+                        "auto_dispatch": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dag_resp.status(), StatusCode::OK);
+    let dag_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(dag_resp.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let dag_reply = &dag_json["reply_messages"][0];
+    assert_eq!(dag_reply["dispatch"]["mode"], "split_dag");
+    let steps = dag_reply["dispatch"]["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["status"], "dispatched");
+    assert_eq!(steps[1]["status"], "dispatched");
+    assert_eq!(steps[1]["depends_on_steps"], serde_json::json!([0]));
+    let wid_a = steps[0]["work_item_id"].as_u64().unwrap();
+    let wid_b = steps[1]["work_item_id"].as_u64().unwrap();
+    {
+        let k = state.kernel.lock().await;
+        let wb = k
+            .work_items
+            .get(&ade_proto::WorkItemId(wid_b))
+            .expect("downstream DAG WorkItem must exist");
+        assert_eq!(wb.dependencies, vec![ade_proto::WorkItemId(wid_a)]);
+        assert_eq!(wb.state, ade_proto::WorkState::Blocked);
+    }
+
+    // 7. Pending confirmation (`auto_dispatch: false`) + POST /api/v1/chat/messages/{id}/confirm
+    let wi_count_before_pending = state.kernel.lock().await.work_items.len();
+    let pending_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/bot:bot-arch/messages")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "重构内核协议状态机注释",
+                        "auto_dispatch": false,
+                        "force_mock": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending_resp.status(), StatusCode::OK);
+    let pending_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(pending_resp.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let pending_msg = &pending_json["reply_messages"][0];
+    assert_eq!(pending_msg["pending_confirmation"], true);
+    assert_eq!(pending_msg["dispatch"]["steps"][0]["status"], "pending");
+    assert_eq!(
+        state.kernel.lock().await.work_items.len(),
+        wi_count_before_pending,
+        "pending_confirmation must NOT create WorkItems before /confirm"
+    );
+    let pending_msg_id = pending_msg["id"].as_u64().unwrap();
+
+    let confirm_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/chat/messages/{pending_msg_id}/confirm"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "force_mock": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirm_resp.status(), StatusCode::OK);
+    let confirm_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(confirm_resp.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(confirm_json["message"]["pending_confirmation"], false);
+    assert_eq!(
+        confirm_json["message"]["dispatch"]["steps"][0]["status"],
+        "dispatched"
+    );
+    assert_eq!(
+        state.kernel.lock().await.work_items.len(),
+        wi_count_before_pending + 1
+    );
+
+    // Double-confirm MUST return 409 Conflict
+    let double_confirm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/chat/messages/{pending_msg_id}/confirm"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(double_confirm.status(), StatusCode::CONFLICT);
+
+    // 8. GET /api/v1/chat/state reflects persisted channels & zero pollution inside target repo
+    let state_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chat/state")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(state_resp.status(), StatusCode::OK);
+    let state_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(state_resp.into_body(), 512 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert!(state_json["messages"]["superagent"].is_array());
+    assert!(state_json["messages"]["group:grp-delivery"].is_array());
+    assert!(state_json["messages"]["bot:bot-arch"].is_array());
+    assert!(layout.state_dir.join("chat.json").is_file());
+    assert!(!repo.join(".tomo").exists());
+    assert!(!repo.join(".ade").exists());
+    assert!(!repo.join("chat.json").exists());
+
+    // 9. F-15: Public GET /api/v1/query/settings MUST redact chat-private organization metadata
+    let pub_settings_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/query/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pub_settings_resp.status(), StatusCode::OK);
+    let pub_settings_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(pub_settings_resp.into_body(), 256 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(pub_settings_json["settings"]["chat_groups"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(pub_settings_json["settings"]["chat_categories"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(pub_settings_json["settings"]["pinned_channel_ids"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // F-15: Bot persona_prompt MUST also be redacted from unauthenticated public /query/settings!
+    for bot in pub_settings_json["settings"]["bots"].as_array().unwrap() {
+        assert_eq!(
+            bot["persona_prompt"].as_str().unwrap(),
+            "",
+            "public /query/settings must redact persona_prompt"
+        );
+    }
+
+    // 10. F-07: Full PUT /api/v1/arbiter/settings preserves Chat org state from /chat/organization
+    let mut stale_settings_payload = pub_settings_json["settings"].clone();
+    stale_settings_payload["theme"] = serde_json::json!("light");
+    let put_settings_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/arbiter/settings")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(stale_settings_payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_settings_resp.status(), StatusCode::OK);
+    let after_put_chat = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chat/state")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let after_put_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(after_put_chat.into_body(), 512 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        after_put_json["chat_groups"].as_array().unwrap().len(),
+        2,
+        "full PUT /arbiter/settings MUST preserve chat_groups from /chat/organization"
+    );
+
+    // 11. F-08: Legacy settings.json with custom bots and no `chat_groups` migrates cleanly
+    let legacy_dir = tmp.path().join("legacy-config").join("config");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_path = legacy_dir.join("settings.json");
+    fs::write(
+        &legacy_path,
+        serde_json::json!({
+            "language": "ja",
+            "bots": [{
+                "id": "bot-custom",
+                "name": "Custom",
+                "role": "Dev",
+                "avatar": "otter-sky",
+                "driver": "mock",
+                "sandbox_tier": "native",
+                "persona_prompt": "",
+                "enabled": true,
+                "builtin": false
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let migrated = ade_kernel::load_settings(&legacy_path);
+    assert_eq!(
+        migrated.language, "ja",
+        "legacy settings with custom bots MUST migrate cleanly instead of resetting to defaults"
+    );
+    assert!(migrated.chat_groups.is_empty());
+
+    // 12. F-17: GET /api/v1/chat/state MUST reject with 503 during shutdown
+    state.shutdown_gracefully(Duration::from_secs(2)).await;
+    let shutdown_chat = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/chat/state")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(shutdown_chat.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _ = single_wid;
+}

@@ -1,3 +1,4 @@
+pub mod chat;
 pub mod connector_client;
 pub mod credentials;
 pub mod error;
@@ -23,12 +24,22 @@ pub use orchestrator::{
     PreparedVerification, ResumeStrategy, WorkItemRecord,
 };
 pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, RevalidatedRuntimeState};
+pub use chat::{
+    attempt_allowed_in_channel, denoise_user_message, parse_and_validate_llm_plan, plan_dispatch,
+    plan_dispatch_rule, resolve_channel_candidates, validate_channel_id, validate_dispatch_plan,
+    ActiveAttemptSummary, ChatMessage, ChatRole, ChatStateResponse, ChatStore, DispatchAction,
+    DispatchMode, DispatchPlanRecord, DispatchStepRecord, DispatchStepStatus, LlmPlannerConfig,
+    PlanOutput, PlanRequest, RepoStatusSummary, RouterEngine, MAX_CHAT_MESSAGES_TOTAL,
+    MAX_CHAT_STORE_BYTES, MAX_NOTIFIED_EVENTS, MAX_TRACKED_WORK_ITEMS,
+};
 pub use settings::{
-    canonical_settings_deny_paths, default_bots, default_settings_path, default_workflows,
-    ensure_settings_config_dir, load_settings, redact_proxy_url, save_settings_atomic,
-    save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
-    validate_verify_program, BotProfile, SaveSettingsOutcome, UserSettings, WorkflowPreset,
-    ALLOWED_BOT_AVATARS, ALLOWED_BOT_DRIVERS, MAX_BOTS, MAX_SETTINGS_BYTES,
+    canonical_settings_deny_paths, default_bot_category_map, default_bots, default_chat_categories,
+    default_chat_groups, default_settings_path, default_workflows, ensure_settings_config_dir,
+    load_settings, redact_proxy_url, save_settings_atomic, save_settings_atomic_detailed,
+    settings_path_overlaps_repo, validate_settings, validate_verify_program, BotProfile,
+    ChatCategory, ChatGroup, SaveSettingsOutcome, SuperAgentRouterMode, UserSettings,
+    WorkflowPreset, ALLOWED_BOT_AVATARS, ALLOWED_BOT_DRIVERS, MAX_BOTS, MAX_CHAT_CATEGORIES,
+    MAX_CHAT_GROUPS, MAX_PINNED_CHANNELS, MAX_SETTINGS_BYTES,
 };
 pub use trace_emitter::export_wal_events_to_jsonl;
 pub use verify::{

@@ -1,3 +1,4 @@
+import { useId } from "react";
 import { cn } from "@/lib/utils";
 
 interface TomoLogoProps {
@@ -7,13 +8,18 @@ interface TomoLogoProps {
 }
 
 /**
- * Monochrome inline SVG brand mark: a unified geometric "T" lead bot with twin
- * pill eyes sheltering two cute companion mini-bots under its wings.
+ * Monochrome inline SVG brand mark ("Opus 2B · Friendly Soft Rounded"):
+ * a dead-straight 14.04° forward-sprinting "T" character with cohesive soft
+ * rounded corners, slanted capsule eyes, and a 3-prong left velocity wake.
+ * Uses React `useId()` for collision-free SVG defs across multiple instances.
  * Zero <img> tags to honor strict img-src 'none' CSP.
  */
 export function TomoLogo({ size = 28, className }: TomoLogoProps) {
-  const showMiniEyes = size > 28;
-  const radius = size >= 44 ? "rounded-2xl" : size >= 28 ? "rounded-lg" : "rounded-md";
+  const uid = useId().replace(/:/g, "");
+  const gradId = `tomo2b-mark-${uid}`;
+  const maskId = `tomo2b-eyes-${uid}`;
+  const radius =
+    size >= 44 ? "rounded-2xl" : size >= 28 ? "rounded-lg" : "rounded-md";
 
   return (
     <span
@@ -27,32 +33,59 @@ export function TomoLogo({ size = 28, className }: TomoLogoProps) {
       )}
     >
       <svg
-        viewBox="0 0 64 64"
-        width={Math.round(size * 0.8)}
-        height={Math.round(size * 0.8)}
+        viewBox="64 64 384 384"
+        width={Math.round(size * 0.88)}
+        height={Math.round(size * 0.88)}
         aria-hidden="true"
         focusable="false"
       >
-        {/* Single unified geometric "T" silhouette with smooth concave shoulder fillets */}
+        <defs>
+          <linearGradient
+            id={gradId}
+            gradientUnits="userSpaceOnUse"
+            x1="94"
+            y1="0"
+            x2="413"
+            y2="0"
+          >
+            <stop offset="0" stopColor="#FAFAFA" stopOpacity="0.42" />
+            <stop offset="0.4" stopColor="#FAFAFA" stopOpacity="1" />
+            <stop offset="1" stopColor="#FAFAFA" stopOpacity="1" />
+          </linearGradient>
+          <mask
+            id={maskId}
+            maskUnits="userSpaceOnUse"
+            x="0"
+            y="0"
+            width="512"
+            height="512"
+          >
+            <rect width="512" height="512" fill="#fff" />
+            <rect
+              x="283"
+              y="158"
+              width="32"
+              height="58"
+              rx="16"
+              fill="#000"
+              transform="rotate(14.04 299 187)"
+            />
+            <rect
+              x="340"
+              y="158"
+              width="32"
+              height="58"
+              rx="16"
+              fill="#000"
+              transform="rotate(14.04 356 187)"
+            />
+          </mask>
+        </defs>
         <path
-          d="M 16.5 13 H 47.5 A 8.5 8.5 0 0 1 56 21.5 V 22.5 A 8.5 8.5 0 0 1 47.5 31 H 43 A 4 4 0 0 0 39 35 V 44.5 A 7 7 0 0 1 32 51.5 A 7 7 0 0 1 25 44.5 V 35 A 4 4 0 0 0 21 31 H 16.5 A 8.5 8.5 0 0 1 8 22.5 V 21.5 A 8.5 8.5 0 0 1 16.5 13 Z"
-          fill="currentColor"
+          fill={`url(#${gradId})`}
+          mask={`url(#${maskId})`}
+          d="M162 132 L384.14 132 A28 28 0 0 1 411.3 166.79 L397.8 220.79 A28 28 0 0 1 370.64 242 L355.18 242 A22 22 0 0 0 333.83 258.67 L307.3 364.79 A28 28 0 0 1 280.14 386 L239.86 386 A28 28 0 0 1 212.7 351.21 L233.17 269.34 A22 22 0 0 0 211.82 242 L138 242 A10 10 0 0 1 136.99 222.05 L211.71 214.46 A7 7 0 0 0 211.23 200.5 L103.67 196.99 A10 10 0 0 1 103.7 177 L221.21 173.5 A7 7 0 0 0 221.87 159.55 L160.76 151.92 A10 10 0 0 1 162 132 Z"
         />
-        {/* Cute wide-set pill eyes */}
-        <rect x="20.2" y="18.2" width="5" height="7.6" rx="2.5" fill="#0a0a0a" />
-        <rect x="38.8" y="18.2" width="5" height="7.6" rx="2.5" fill="#0a0a0a" />
-
-        {/* Companion mini-bots tucked symmetrically under T wings */}
-        <rect x="9.5" y="39" width="11.5" height="10" rx="5" fill="currentColor" />
-        <rect x="43" y="39" width="11.5" height="10" rx="5" fill="currentColor" />
-        {showMiniEyes && (
-          <>
-            <circle cx="13.4" cy="44" r="1.15" fill="#0a0a0a" />
-            <circle cx="17.1" cy="44" r="1.15" fill="#0a0a0a" />
-            <circle cx="46.9" cy="44" r="1.15" fill="#0a0a0a" />
-            <circle cx="50.6" cy="44" r="1.15" fill="#0a0a0a" />
-          </>
-        )}
       </svg>
     </span>
   );
