@@ -8956,6 +8956,15 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
 async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
     let work_item_channels = state.chat_store.lock().await.work_item_channels().clone();
     let attempt_meta = state.attempt_meta.read().await.clone();
+    let attempt_outputs = state.attempt_outputs.read().await.clone();
+    let bot_names: BTreeMap<String, String> = state
+        .settings
+        .read()
+        .await
+        .bots
+        .iter()
+        .map(|b| (b.id.clone(), b.name.clone()))
+        .collect();
     let k = state.kernel.lock().await;
 
     let repo_name = k
@@ -8969,6 +8978,7 @@ async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
     let mut waiting_count = 0usize;
     let mut succeeded_count = 0usize;
     let mut failed_count = 0usize;
+    let mut recent_outcomes: Vec<crate::chat::TaskOutcomeCard> = Vec::new();
     for w in k.work_items.values() {
         match w.state {
             WorkState::Succeeded => succeeded_count += 1,
@@ -8979,7 +8989,88 @@ async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
             | WorkState::WaitingHuman
             | WorkState::IntegrationPending => active_count += 1,
         }
+        if matches!(
+            w.state,
+            WorkState::Succeeded | WorkState::Failed | WorkState::Cancelled
+        ) {
+            let chosen_aid = w.winner_attempt_id.or_else(|| {
+                k.attempts
+                    .values()
+                    .filter(|a| a.work_item_id == w.id)
+                    .map(|a| a.id)
+                    .max_by_key(|id| id.0)
+            });
+            let (mut changed_files, mut summary, bot_id, updated_at_ms) =
+                if let Some(aid) = chosen_aid {
+                    let out = attempt_outputs.get(&aid.0);
+                    let meta = attempt_meta.get(&aid.0);
+                    let files = out
+                        .map(|o| o.changed_files.iter().take(6).cloned().collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    let sum = out
+                        .and_then(|o| {
+                            o.last_output_excerpt
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    (!o.diff_summary.trim().is_empty())
+                                        .then_some(o.diff_summary.as_str())
+                                })
+                        })
+                        .map(|s| s.chars().take(180).collect::<String>())
+                        .unwrap_or_default();
+                    (
+                        files,
+                        sum,
+                        meta.and_then(|m| m.bot_id.clone()),
+                        meta.map(|m| m.updated_at_ms).unwrap_or(0),
+                    )
+                } else {
+                    (Vec::new(), String::new(), None, 0)
+                };
+            if changed_files.is_empty() {
+                if let Some(aid) = chosen_aid {
+                    for ev in k.event_log().iter().rev() {
+                        if ev.attempt_id != Some(aid) {
+                            continue;
+                        }
+                        if let ade_proto::KernelDomainEvent::DiffUpdated {
+                            changed_paths,
+                            diff_summary,
+                            ..
+                        } = &ev.payload
+                        {
+                            changed_files = changed_paths.iter().take(6).cloned().collect();
+                            if summary.is_empty() && !diff_summary.trim().is_empty() {
+                                summary = diff_summary.chars().take(180).collect();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            let bot_name = bot_id
+                .as_ref()
+                .and_then(|id| bot_names.get(id).cloned());
+            recent_outcomes.push(crate::chat::TaskOutcomeCard {
+                work_item_id: w.id.0,
+                title: w.title.clone(),
+                state: format!("{:?}", w.state),
+                bot_id,
+                bot_name,
+                changed_files,
+                summary,
+                origin_channel_id: work_item_channels.get(&w.id.0).cloned(),
+                updated_at_ms,
+            });
+        }
     }
+    recent_outcomes.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| b.work_item_id.cmp(&a.work_item_id))
+    });
+    recent_outcomes.truncate(8);
 
     let mut recent_active = Vec::new();
     for (aid, a) in &k.attempts {
@@ -9035,6 +9126,7 @@ async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
         succeeded_count,
         failed_count,
         recent_active,
+        recent_outcomes,
     }
 }
 
@@ -10779,44 +10871,112 @@ async fn chat_post_message(
         format_attachments_prompt_block(&state_dir, &validated_attachments);
     let attachment_pointer_block =
         format_attachment_pointer_block(&state_dir, &validated_attachments);
-    let mut channel_summary_block = String::new();
-    if settings_snap.auto_compact_enabled {
-        let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings_snap, &channel_id);
+    let mut rolling_summary: Option<String> = None;
+    let (recent_turns, recent_doc_ids) = {
         let mut store = state.chat_store.lock().await;
         let ch_msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
-        let existing_sum = store.channel_summary(&channel_id).cloned();
-        if let Some(new_sum) = compact_channel_messages(
-            &ch_msgs,
-            existing_sum.as_ref(),
-            DEFAULT_KEEP_RECENT_MESSAGES,
-            &drv,
-            &mdl,
-            settings_snap.context_compaction_threshold,
-            false,
-            soft,
-        ) {
-            channel_summary_block = format!(
-                "\n[Earlier conversation summary]\n{}\n",
-                new_sum.summary
-            );
-            store.set_channel_summary(channel_id.clone(), new_sum);
-            let _ = store.save();
-        } else if let Some(prev) = existing_sum {
-            channel_summary_block = format!(
-                "\n[Earlier conversation summary]\n{}\n",
-                prev.summary
-            );
+        if settings_snap.auto_compact_enabled {
+            let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings_snap, &channel_id);
+            let existing_sum = store.channel_summary(&channel_id).cloned();
+            if let Some(new_sum) = compact_channel_messages(
+                &ch_msgs,
+                existing_sum.as_ref(),
+                DEFAULT_KEEP_RECENT_MESSAGES,
+                &drv,
+                &mdl,
+                settings_snap.context_compaction_threshold,
+                false,
+                soft,
+            ) {
+                rolling_summary = Some(new_sum.summary.chars().take(1_200).collect());
+                store.set_channel_summary(channel_id.clone(), new_sum);
+                let _ = store.save();
+            } else if let Some(prev) = existing_sum {
+                rolling_summary = Some(prev.summary.chars().take(1_200).collect());
+            }
+        } else if let Some(prev) = store.channel_summary(&channel_id) {
+            rolling_summary = Some(prev.summary.chars().take(1_200).collect());
         }
-    }
+        let prior: Vec<&ChatMessage> = ch_msgs
+            .iter()
+            .filter(|m| m.id != user_message.id)
+            .collect();
+        let start = prior.len().saturating_sub(8);
+        let mut ids = std::collections::HashSet::new();
+        let mut turns = Vec::new();
+        for m in &prior[start..] {
+            ids.insert(format!("chat:{}", m.id));
+            let role = match m.role {
+                ChatRole::User => "user",
+                ChatRole::Bot => "bot",
+                ChatRole::Superagent => "superagent",
+            };
+            turns.push(crate::chat::RecentTurnEntry {
+                message_id: m.id,
+                role: role.to_string(),
+                author_name: m.author_name.clone(),
+                content: m.content.chars().take(360).collect(),
+                created_at_ms: m.created_at_ms,
+            });
+        }
+        (turns, ids)
+    };
+
+    // On-demand recall from the existing SQLite FTS5 SearchIndex, strictly scoped by channel.
+    sync_search_index_if_stale(&state).await;
+    let current_doc_id = format!("chat:{}", user_message.id);
+    let candidate_bot_ids: std::collections::HashSet<&str> =
+        candidates.iter().map(|b| b.id.as_str()).collect();
+    let recalled_memories: Vec<crate::chat::RecalledMemoryItem> = {
+        let idx = state.search_index.lock().await;
+        idx.recall_relevant(&stored_content, 12)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|hit| hit.doc_id != current_doc_id && !recent_doc_ids.contains(&hit.doc_id))
+            .filter(|hit| {
+                if channel_id == "superagent" {
+                    true
+                } else if let Some(dm_bid) = channel_id.strip_prefix("bot:") {
+                    hit.kind == "work_item"
+                        || hit.channel_id.as_deref() == Some(channel_id.as_str())
+                        || hit.bot_id.as_deref() == Some(dm_bid)
+                } else {
+                    hit.kind == "work_item"
+                        || hit.channel_id.as_deref() == Some(channel_id.as_str())
+                        || hit
+                            .bot_id
+                            .as_deref()
+                            .is_some_and(|bid| candidate_bot_ids.contains(bid))
+                }
+            })
+            .take(5)
+            .map(|hit| crate::chat::RecalledMemoryItem {
+                doc_id: hit.doc_id,
+                kind: hit.kind,
+                title: hit.title,
+                snippet: hit.snippet,
+                channel_id: hit.channel_id,
+                work_item_id: hit.work_item_id,
+            })
+            .collect()
+    };
+    let memory_context = crate::chat::RouterMemoryContext {
+        rolling_summary,
+        recent_turns,
+        recalled_memories,
+    };
+
+    // Keep planner_content strictly equal to the current user message so rule routing is never
+    // polluted by stale @mentions from earlier turns.
     let planner_content = if attachment_prompt_block.is_empty() {
-        format!("{channel_summary_block}{stored_content}")
+        stored_content.clone()
     } else {
         let names = validated_attachments
             .iter()
             .map(|a| a.filename.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{channel_summary_block}{stored_content}\n[Attachments: {names}]")
+        format!("{stored_content}\n[Attachments: {names}]")
     };
     let planner_config = LlmPlannerConfig {
         state_dir: Some(state_dir),
@@ -10838,6 +10998,7 @@ async fn chat_post_message(
         installed_clis,
         repo_status,
         planner_config,
+        memory_context,
     };
     let mut plan_out = plan_dispatch(&plan_req)
         .await
@@ -11656,20 +11817,73 @@ async fn sync_search_index_if_stale(state: &AppState) {
             }
         }
     }
-    // 2. Work items from kernel snapshot.
+    // 2. Work items from kernel snapshot enriched with bot, changed files, and outcome summary.
     {
+        let attempt_meta = state.attempt_meta.read().await.clone();
+        let attempt_outputs = state.attempt_outputs.read().await.clone();
+        let bot_names: BTreeMap<String, String> = state
+            .settings
+            .read()
+            .await
+            .bots
+            .iter()
+            .map(|b| (b.id.clone(), b.name.clone()))
+            .collect();
         let k = state.kernel.lock().await;
         for wi in k.work_items.values() {
+            let chosen_aid = wi.winner_attempt_id.or_else(|| {
+                k.attempts
+                    .values()
+                    .filter(|a| a.work_item_id == wi.id)
+                    .map(|a| a.id)
+                    .max_by_key(|id| id.0)
+            });
+            let mut body_parts = vec![wi.title.clone(), format!("state:{:?}", wi.state)];
+            let mut bot_id = String::new();
+            let mut updated_at_ms = now;
+            if let Some(aid) = chosen_aid {
+                if let Some(meta) = attempt_meta.get(&aid.0) {
+                    if let Some(ref bid) = meta.bot_id {
+                        bot_id = bid.clone();
+                        if let Some(bname) = bot_names.get(bid) {
+                            body_parts.push(bname.clone());
+                        }
+                    }
+                    if meta.updated_at_ms > 0 {
+                        updated_at_ms = meta.updated_at_ms;
+                    }
+                }
+                if let Some(out) = attempt_outputs.get(&aid.0) {
+                    if !out.changed_files.is_empty() {
+                        body_parts.push(format!(
+                            "files: {}",
+                            out.changed_files
+                                .iter()
+                                .take(8)
+                                .map(String::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ));
+                    }
+                    if let Some(ref exc) = out.last_output_excerpt {
+                        if !exc.trim().is_empty() {
+                            body_parts.push(exc.chars().take(400).collect());
+                        }
+                    } else if !out.diff_summary.trim().is_empty() {
+                        body_parts.push(out.diff_summary.chars().take(400).collect());
+                    }
+                }
+            }
             docs.push(SearchDocument {
                 doc_id: format!("wi:{}", wi.id.0),
                 kind: "work_item".into(),
-                bot_id: String::new(),
+                bot_id,
                 channel_id: String::new(),
                 work_item_id: Some(wi.id.0),
                 title: format!("#{} {}", wi.id.0, wi.title),
-                body: wi.title.clone(),
+                body: body_parts.join(" | "),
                 source_path: String::new(),
-                updated_at_ms: now,
+                updated_at_ms,
             });
         }
     }

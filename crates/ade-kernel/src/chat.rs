@@ -948,6 +948,45 @@ pub struct ActiveAttemptSummary {
     pub updated_at_ms: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskOutcomeCard {
+    pub work_item_id: u64,
+    pub title: String,
+    pub state: String,
+    pub bot_id: Option<String>,
+    pub bot_name: Option<String>,
+    pub changed_files: Vec<String>,
+    pub summary: String,
+    pub origin_channel_id: Option<String>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecentTurnEntry {
+    pub message_id: u64,
+    pub role: String,
+    pub author_name: String,
+    pub content: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecalledMemoryItem {
+    pub doc_id: String,
+    pub kind: String,
+    pub title: String,
+    pub snippet: String,
+    pub channel_id: Option<String>,
+    pub work_item_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RouterMemoryContext {
+    pub rolling_summary: Option<String>,
+    pub recent_turns: Vec<RecentTurnEntry>,
+    pub recalled_memories: Vec<RecalledMemoryItem>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RepoStatusSummary {
     pub repo_name: String,
@@ -956,6 +995,7 @@ pub struct RepoStatusSummary {
     pub succeeded_count: usize,
     pub failed_count: usize,
     pub recent_active: Vec<ActiveAttemptSummary>,
+    pub recent_outcomes: Vec<TaskOutcomeCard>,
 }
 
 /// Sandboxed read-only harness configuration for Hybrid LLM planning (F-04).
@@ -982,6 +1022,7 @@ pub struct PlanRequest {
     pub installed_clis: Vec<String>,
     pub repo_status: RepoStatusSummary,
     pub planner_config: LlmPlannerConfig,
+    pub memory_context: RouterMemoryContext,
 }
 
 #[derive(Clone, Debug)]
@@ -1031,6 +1072,166 @@ pub fn resolve_channel_candidates(
         return Ok(vec![bot]);
     }
     Err(format!("unsupported channel_id '{channel_id}'"))
+}
+
+pub fn outcome_allowed_in_channel(
+    channel_id: &str,
+    outcome: &TaskOutcomeCard,
+    candidates: &[BotProfile],
+) -> bool {
+    if channel_id == "superagent" {
+        return true;
+    }
+    if let Some(dm_bid) = channel_id.strip_prefix("bot:") {
+        return outcome.bot_id.as_deref() == Some(dm_bid);
+    }
+    if channel_id.starts_with("group:") {
+        return outcome.origin_channel_id.as_deref() == Some(channel_id)
+            || outcome
+                .bot_id
+                .as_deref()
+                .is_some_and(|bid| candidates.iter().any(|b| b.id == bid));
+    }
+    false
+}
+
+/// Formats bounded 3-layer router memory (total <= 6,000 chars) so SuperAgent remains
+/// continuous across turns and tasks while staying well inside the lightweight router budget.
+pub fn format_router_memory_block(
+    channel_id: &str,
+    mem: &RouterMemoryContext,
+    outcomes: &[TaskOutcomeCard],
+    candidates: &[BotProfile],
+) -> String {
+    const MAX_TOTAL_CHARS: usize = 6_000;
+    const MAX_RECENT_CHARS: usize = 2_800;
+    const MAX_OUTCOMES_CHARS: usize = 1_600;
+    const MAX_RECALLED_CHARS: usize = 1_000;
+    const MAX_SUMMARY_CHARS: usize = 1_200;
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    let push_section = |sec: String, sections: &mut Vec<String>, used: &mut usize| {
+        if sec.is_empty() || *used >= MAX_TOTAL_CHARS {
+            return;
+        }
+        let remaining = MAX_TOTAL_CHARS - *used;
+        let clipped = if sec.chars().count() <= remaining {
+            sec
+        } else {
+            truncate_chars(&sec, remaining.saturating_sub(1))
+        };
+        *used += clipped.chars().count();
+        sections.push(clipped);
+    };
+
+    // Priority 1: Working memory (recent verbatim turns).
+    if !mem.recent_turns.is_empty() {
+        let mut buf = String::from("[Recent conversation]\n");
+        let start = mem.recent_turns.len().saturating_sub(8);
+        for turn in &mem.recent_turns[start..] {
+            let single = turn.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            if single.is_empty() {
+                continue;
+            }
+            let author = if turn.author_name.trim().is_empty() {
+                turn.role.as_str()
+            } else {
+                turn.author_name.trim()
+            };
+            let line = format!("- [{author}] {}\n", truncate_chars(&single, 360));
+            if buf.chars().count() + line.chars().count() > MAX_RECENT_CHARS {
+                break;
+            }
+            buf.push_str(&line);
+        }
+        if buf.lines().count() > 1 {
+            push_section(buf, &mut sections, &mut used);
+        }
+    }
+
+    // Priority 2: Task outcome ledger (scoped to current channel).
+    let scoped_outcomes: Vec<&TaskOutcomeCard> = outcomes
+        .iter()
+        .filter(|o| outcome_allowed_in_channel(channel_id, o, candidates))
+        .take(8)
+        .collect();
+    if !scoped_outcomes.is_empty() {
+        let mut buf = String::from("[Recent task outcomes]\n");
+        for o in scoped_outcomes {
+            let bot_label = o
+                .bot_name
+                .as_deref()
+                .or(o.bot_id.as_deref())
+                .unwrap_or("agent");
+            let files = if o.changed_files.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " | files: {}",
+                    o.changed_files
+                        .iter()
+                        .take(6)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            let sum = o.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            let sum_part = if sum.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", truncate_chars(&sum, 180))
+            };
+            let line = format!(
+                "- #{} [{}] ({bot_label}) {}{files}{sum_part}\n",
+                o.work_item_id, o.state, o.title
+            );
+            if buf.chars().count() + line.chars().count() > MAX_OUTCOMES_CHARS {
+                break;
+            }
+            buf.push_str(&line);
+        }
+        if buf.lines().count() > 1 {
+            push_section(buf, &mut sections, &mut used);
+        }
+    }
+
+    // Priority 3: On-demand recalled memory snippets.
+    if !mem.recalled_memories.is_empty() {
+        let mut buf = String::from("[Recalled memory]\n");
+        for item in mem.recalled_memories.iter().take(5) {
+            let snip = item.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = format!(
+                "- [{}] {}: {}\n",
+                item.kind,
+                truncate_chars(&item.title, 72),
+                truncate_chars(&snip, 140)
+            );
+            if buf.chars().count() + line.chars().count() > MAX_RECALLED_CHARS {
+                break;
+            }
+            buf.push_str(&line);
+        }
+        if buf.lines().count() > 1 {
+            push_section(buf, &mut sections, &mut used);
+        }
+    }
+
+    // Priority 4: Rolling earlier summary.
+    if let Some(ref s) = mem.rolling_summary {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let buf = format!(
+                "[Earlier conversation summary]\n{}\n",
+                truncate_chars(trimmed, MAX_SUMMARY_CHARS)
+            );
+            push_section(buf, &mut sections, &mut used);
+        }
+    }
+
+    sections.join("\n")
 }
 
 /// F-03: Verifies a follow-up `target_attempt` is strictly owned by `step_bot_id` and permitted
@@ -1946,8 +2147,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             .map(|b| format!("{}({})", b.name, b.role))
             .collect();
         let st = &req.repo_status;
-        let reply = format!(
-            "当前仓库 `{}` 状态：进行中 {} 个、等待确认 {} 个、已完成 {} 个、失败 {} 个。本频道可用成员：{}。如需直接派发实现任务，请告诉我具体改动目标。",
+        let mut reply = format!(
+            "当前仓库 `{}` 状态：进行中 {} 个、等待确认 {} 个、已完成 {} 个、失败 {} 个。本频道可用成员：{}。",
             if st.repo_name.is_empty() {
                 "workspace"
             } else {
@@ -1959,6 +2160,49 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             st.failed_count,
             roster.join("、")
         );
+        let top_outcomes: Vec<&TaskOutcomeCard> = st
+            .recent_outcomes
+            .iter()
+            .filter(|o| outcome_allowed_in_channel(&req.channel_id, o, &candidates))
+            .take(3)
+            .collect();
+        if !top_outcomes.is_empty() {
+            reply.push_str("\n\n近期结案任务：");
+            for o in top_outcomes {
+                let bot_label = o
+                    .bot_name
+                    .as_deref()
+                    .or(o.bot_id.as_deref())
+                    .unwrap_or("Bot");
+                let files_note = if o.changed_files.is_empty() {
+                    String::new()
+                } else {
+                    let preview = o
+                        .changed_files
+                        .iter()
+                        .take(3)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("（改动 {} 个文件：{preview}）", o.changed_files.len())
+                };
+                reply.push_str(&format!(
+                    "\n- #{} [{}] {bot_label} · {}{files_note}",
+                    o.work_item_id, o.state, o.title
+                ));
+            }
+        }
+        if !req.memory_context.recalled_memories.is_empty() {
+            reply.push_str("\n\n相关记忆：");
+            for item in req.memory_context.recalled_memories.iter().take(2) {
+                reply.push_str(&format!(
+                    "\n- {}：{}",
+                    truncate_chars(&item.title, 48),
+                    truncate_chars(&item.snippet, 100)
+                ));
+            }
+        }
+        reply.push_str("\n如需直接派发实现任务，请告诉我具体改动目标。");
         let plan = DispatchPlanRecord {
             mode: DispatchMode::DirectReply,
             router_engine: RouterEngine::Rule,
@@ -2606,6 +2850,17 @@ async fn try_llm_plan_dispatch(
     )
     .map_err(|e| format!("serialize_active_failed: {e}"))?;
 
+    let memory_block = format_router_memory_block(
+        &req.channel_id,
+        &req.memory_context,
+        &req.repo_status.recent_outcomes,
+        candidates,
+    );
+    let memory_section = if memory_block.is_empty() {
+        String::new()
+    } else {
+        format!("{memory_block}\n")
+    };
     let prompt = format!(
         "You are TOMO SuperAgent router. Output ONLY a single valid JSON object (no markdown fences, \
          no extra keys) matching {{\"mode\":\"direct_reply|merge_followup|single_ticket|split_dag\",\
@@ -2614,9 +2869,11 @@ async fn try_llm_plan_dispatch(
          \"title\":\"...\",\"prompt\":\"...\",\"depends_on_steps\":[],\"best_of_n\":1,\"target_attempt_id\":null|123}}]}}.\n\
          Rules: max 4 steps; for split_dag every dep in depends_on_steps must satisfy dep < step_index; \
          set best_of_n to 2 or 3 ONLY for create_work_item when user asks to compare multiple options/approaches/brainstorm; \
-         bot_id MUST be from candidates; for merge_followup target_attempt_id MUST belong to that bot.\n\
-         Channel: {}\nCandidates: {}\nEligible attempts: {}\nUser message: {}",
-        req.channel_id, roster_json, active_json, req.content
+         bot_id MUST be from candidates; for merge_followup target_attempt_id MUST belong to that bot; \
+         answer follow-up/progress/history questions directly via mode=\"direct_reply\" using [Recent conversation], [Recent task outcomes], and [Recalled memory]; \
+         when dispatching single_ticket or split_dag, distill necessary prior decisions from memory into a self-contained step.prompt because downstream workers do not inherit channel history.\n\
+         Channel: {}\nCandidates: {}\nEligible attempts: {}\n{}User message: {}",
+        req.channel_id, roster_json, active_json, memory_section, req.content
     );
 
     let spec = TurnStartSpec {
@@ -2786,8 +3043,10 @@ mod tests {
                     origin_channel_id: Some("superagent".to_string()),
                     updated_at_ms: 1000,
                 }],
+                recent_outcomes: Vec::new(),
             },
             planner_config: LlmPlannerConfig::default(),
+            memory_context: RouterMemoryContext::default(),
         }
     }
 
@@ -3141,5 +3400,90 @@ mod tests {
         assert!(store.work_item_handoff(1).is_none());
         let last = store.work_item_handoff(MAX_TRACKED_HANDOFFS as u64 + 10).unwrap();
         assert!(last.len() <= MAX_HANDOFF_BYTES);
+    }
+
+    #[test]
+    fn router_memory_block_caps_length_isolates_dm_and_prevents_stale_mention_hijack() {
+        let bots = default_bots();
+        let outcomes = vec![
+            TaskOutcomeCard {
+                work_item_id: 10,
+                title: "Refactor auth token".into(),
+                state: "Succeeded".into(),
+                bot_id: Some("bot-arch".into()),
+                bot_name: Some("阿克".into()),
+                changed_files: vec!["src/auth.rs".into(), "src/jwt.rs".into()],
+                summary: "Added expiry guard".into(),
+                origin_channel_id: Some("superagent".into()),
+                updated_at_ms: 2000,
+            },
+            TaskOutcomeCard {
+                work_item_id: 11,
+                title: "Polish button styles".into(),
+                state: "Succeeded".into(),
+                bot_id: Some("bot-ui".into()),
+                bot_name: Some("小艺".into()),
+                changed_files: vec!["web/src/App.tsx".into()],
+                summary: "Updated spacing".into(),
+                origin_channel_id: Some("bot:bot-ui".into()),
+                updated_at_ms: 2100,
+            },
+        ];
+        let mem = RouterMemoryContext {
+            rolling_summary: Some("Earlier decision: keep API backwards compatible".into()),
+            recent_turns: vec![RecentTurnEntry {
+                message_id: 1,
+                role: "user".into(),
+                author_name: "alice".into(),
+                content: "@小艺 please inspect UI contrast".into(),
+                created_at_ms: 500,
+            }],
+            recalled_memories: vec![RecalledMemoryItem {
+                doc_id: "chat:5".into(),
+                kind: "chat_message".into(),
+                title: "superagent · alice".into(),
+                snippet: "Auth middleware should retry once on 401".into(),
+                channel_id: Some("superagent".into()),
+                work_item_id: None,
+            }],
+        };
+
+        let dm_block = format_router_memory_block("bot:bot-arch", &mem, &outcomes, &bots);
+        assert!(dm_block.contains("[Recent conversation]"));
+        assert!(dm_block.contains("[Recent task outcomes]"));
+        assert!(dm_block.contains("Refactor auth token"));
+        assert!(!dm_block.contains("Polish button styles"));
+        assert!(dm_block.contains("[Recalled memory]"));
+        assert!(dm_block.contains("[Earlier conversation summary]"));
+        assert!(dm_block.chars().count() <= 6_000);
+
+        // Hard cap holds even with oversized turns and summaries.
+        let huge_mem = RouterMemoryContext {
+            rolling_summary: Some("S".repeat(5_000)),
+            recent_turns: (1..=12)
+                .map(|i| RecentTurnEntry {
+                    message_id: i,
+                    role: "user".into(),
+                    author_name: "alice".into(),
+                    content: "X".repeat(900),
+                    created_at_ms: i * 100,
+                })
+                .collect(),
+            recalled_memories: Vec::new(),
+        };
+        let capped = format_router_memory_block("superagent", &huge_mem, &outcomes, &bots);
+        assert!(capped.chars().count() <= 6_000);
+
+        // Stale @小艺 inside recent_turns must NOT hijack current status query,
+        // and status reply surfaces recent task outcomes + recalled memory.
+        let mut req = sample_req("superagent", "现在进度怎么样？");
+        req.repo_status.recent_outcomes = outcomes;
+        req.memory_context = mem;
+        let out = plan_dispatch_rule(&req).unwrap();
+        assert_eq!(out.plan.mode, DispatchMode::DirectReply);
+        let reply = out.direct_reply_text.unwrap();
+        assert!(reply.contains("Refactor auth token"));
+        assert!(reply.contains("src/auth.rs"));
+        assert!(reply.contains("Auth middleware should retry once on 401"));
     }
 }
