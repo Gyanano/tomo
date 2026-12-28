@@ -648,12 +648,28 @@ export function Sidebar({
     (b) => !pinnedSet.has(`bot:${b.id}`),
   );
 
+  const defaultGroupsCategoryId =
+    sortedCategories.find((c) => c.id === "cat-groups")?.id ?? null;
+  const defaultBotsCategoryId =
+    sortedCategories.find((c) => c.id === "cat-bots")?.id ?? null;
+  const validCategoryIds = new Set(sortedCategories.map((c) => c.id));
+  const resolveGroupCategoryId = (raw: string | null | undefined) => {
+    if (raw && validCategoryIds.has(raw)) return raw;
+    return defaultGroupsCategoryId;
+  };
+  const resolveBotCategoryId = (botId: string) => {
+    const raw = botCatMap[botId];
+    if (raw && validCategoryIds.has(raw)) return raw;
+    return defaultBotsCategoryId;
+  };
+
   const isSuperagentPinned = pinnedSet.has("superagent");
   const superagentCategoryId = botCatMap.superagent ?? null;
+  const effectiveSuperagentCategoryId = !isSuperagentPinned
+    ? resolveBotCategoryId("superagent")
+    : superagentCategoryId;
   const superagentInValidCategory =
-    !isSuperagentPinned &&
-    superagentCategoryId !== null &&
-    sortedCategories.some((c) => c.id === superagentCategoryId);
+    !isSuperagentPinned && effectiveSuperagentCategoryId !== null;
   const superagentVisible =
     !q ||
     `${t("chat.superagentTitle")} superagent tomobot 总控`
@@ -661,18 +677,17 @@ export function Sidebar({
       .includes(q);
   const showSuperagentPinned = isSuperagentPinned && superagentVisible;
   const showSuperagentInCategory = (catId: string) =>
-    superagentVisible && superagentInValidCategory && superagentCategoryId === catId;
+    superagentVisible &&
+    superagentInValidCategory &&
+    effectiveSuperagentCategoryId === catId;
   const showSuperagentUncat =
     superagentVisible && !isSuperagentPinned && !superagentInValidCategory;
 
   const uncatGroups = unpinnedGroups.filter(
-    (g) =>
-      !g.category_id || !sortedCategories.some((c) => c.id === g.category_id),
+    (g) => resolveGroupCategoryId(g.category_id) === null,
   );
   const uncatBots = unpinnedBots.filter(
-    (b) =>
-      !botCatMap[b.id] ||
-      !sortedCategories.some((c) => c.id === botCatMap[b.id]),
+    (b) => resolveBotCategoryId(b.id) === null,
   );
 
   const moveCategoryByOffset = (categoryId: string, delta: -1 | 1) => {
@@ -1466,10 +1481,10 @@ export function Sidebar({
               {/* Custom Categories (pointer-draggable reorder + drop target, strictly in-place) */}
               {sortedCategories.map((cat, idx) => {
                 const catGroups = unpinnedGroups.filter(
-                  (g) => g.category_id === cat.id,
+                  (g) => resolveGroupCategoryId(g.category_id) === cat.id,
                 );
                 const catBots = unpinnedBots.filter(
-                  (b) => botCatMap[b.id] === cat.id,
+                  (b) => resolveBotCategoryId(b.id) === cat.id,
                 );
                 const isCatDragging =
                   activeDrag?.kind === "category" && activeDrag.id === cat.id;
@@ -1513,7 +1528,7 @@ export function Sidebar({
                 );
               })}
 
-              {/* Uncategorized Groups */}
+              {/* Uncategorized Groups (only shown if default category was deleted) */}
               {uncatGroups.length > 0 && (
                 <div
                   data-dnd-uncat="true"
@@ -1525,7 +1540,7 @@ export function Sidebar({
                   )}
                 >
                   {renderSectionHeader(
-                    t("chat.groupsSection"),
+                    t("chat.uncategorizedSection"),
                     uncatGroups.length,
                     groupsCollapsed,
                     () => setGroupsCollapsed((prev) => !prev),
@@ -1535,7 +1550,7 @@ export function Sidebar({
                 </div>
               )}
 
-              {/* Uncategorized Bot DMs */}
+              {/* Uncategorized Bot DMs (only shown if default category was deleted) */}
               {(uncatBots.length > 0 || showSuperagentUncat) && (
                 <div
                   data-dnd-uncat="true"
@@ -1547,7 +1562,7 @@ export function Sidebar({
                   )}
                 >
                   {renderSectionHeader(
-                    t("chat.botsSection"),
+                    t("chat.uncategorizedSection"),
                     uncatBots.length + (showSuperagentUncat ? 1 : 0),
                     botsCollapsed,
                     () => setBotsCollapsed((prev) => !prev),

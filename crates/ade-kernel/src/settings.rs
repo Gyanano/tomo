@@ -1993,6 +1993,7 @@ pub fn validate_settings(
         ));
     }
     let mut seen_category_ids = BTreeSet::new();
+    let mut seen_category_names = BTreeSet::new();
     for cat in &settings.chat_categories {
         if cat.id != cat.id.trim() {
             return Err(format!(
@@ -2024,6 +2025,9 @@ pub fn validate_settings(
             return Err(format!(
                 "chat category '{cid}' name contains control characters"
             ));
+        }
+        if !seen_category_names.insert(cname.to_lowercase()) {
+            return Err(format!("duplicate chat category name '{cname}'"));
         }
     }
 
@@ -3291,5 +3295,37 @@ mod tests {
         let loaded = load_settings(&path);
         assert_eq!(loaded.language, "fr");
         assert!(loaded.default_verify_program.is_empty());
+    }
+
+    #[test]
+    fn duplicate_chat_category_names_are_rejected_case_insensitively() {
+        let mut s = UserSettings::default();
+        s.chat_categories.push(ChatCategory {
+            id: "cat-custom".to_string(),
+            name: "  团队成员  ".to_string(),
+            order: 2,
+            collapsed: false,
+        });
+        assert!(validate_settings(&s, validate_verify_program)
+            .unwrap_err()
+            .contains("duplicate chat category name"));
+
+        s.chat_categories = vec![
+            ChatCategory {
+                id: "cat-a".to_string(),
+                name: "Research".to_string(),
+                order: 0,
+                collapsed: false,
+            },
+            ChatCategory {
+                id: "cat-b".to_string(),
+                name: "research".to_string(),
+                order: 1,
+                collapsed: false,
+            },
+        ];
+        assert!(validate_settings(&s, validate_verify_program)
+            .unwrap_err()
+            .contains("duplicate chat category name"));
     }
 }

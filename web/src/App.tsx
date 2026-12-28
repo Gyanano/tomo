@@ -3462,6 +3462,7 @@ export function App() {
               open={categoryDialogOpen}
               onOpenChange={setCategoryDialogOpen}
               initial={editingCategory}
+              existingCategories={chatState?.chat_categories ?? []}
               nextOrder={
                 (chatState?.chat_categories ?? []).reduce(
                   (m, c) => Math.max(m, c.order),

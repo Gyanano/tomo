@@ -306,12 +306,14 @@ export function CategoryDialog({
   open,
   onOpenChange,
   initial,
+  existingCategories = [],
   nextOrder = 0,
   onSave,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initial: ChatCategory | null;
+  existingCategories?: ChatCategory[];
   nextOrder?: number;
   onSave: (category: ChatCategory) => Promise<boolean>;
 }) {
@@ -325,14 +327,29 @@ export function CategoryDialog({
     setSaving(false);
   }, [open, initial]);
 
-  const canSave = name.trim().length > 0 && !saving;
+  const trimmedName = name.trim();
+  const isDuplicate =
+    trimmedName.length > 0 &&
+    existingCategories.some((c) => {
+      if (initial && c.id === initial.id) return false;
+      const needle = trimmedName.toLowerCase();
+      if (c.name.trim().toLowerCase() === needle) return true;
+      if (c.id === "cat-groups" && t("chat.groupsSection").trim().toLowerCase() === needle) {
+        return true;
+      }
+      if (c.id === "cat-bots" && t("chat.botsSection").trim().toLowerCase() === needle) {
+        return true;
+      }
+      return false;
+    });
+  const canSave = trimmedName.length > 0 && !isDuplicate && !saving;
 
   const handleSubmit = async () => {
     if (!canSave) return;
     setSaving(true);
     const ok = await onSave({
       id: initial?.id ?? `cat-${Date.now().toString(36)}`,
-      name: name.trim(),
+      name: trimmedName,
       order: initial?.order ?? nextOrder,
       collapsed: initial?.collapsed ?? false,
     });
@@ -366,10 +383,16 @@ export function CategoryDialog({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder={t("chat.catNamePlaceholder")}
+            className={isDuplicate ? "border-status-danger" : undefined}
             onKeyDown={(e) => {
               if (e.key === "Enter" && canSave) void handleSubmit();
             }}
           />
+          {isDuplicate && (
+            <span className="text-[11px] text-status-danger">
+              {t("chat.catNameDuplicate")}
+            </span>
+          )}
         </div>
 
         <DialogFooter>

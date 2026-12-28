@@ -686,7 +686,7 @@ export const PromptInputRichEditor = forwardRef<
           onBlur?.();
         }}
         className={cn(
-          "max-h-[168px] min-h-[50px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-0 py-0.5 text-sm leading-relaxed text-fg outline-none thin-scroll",
+          "max-h-[168px] min-h-[50px] w-full overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-0 py-0.5 text-sm leading-relaxed text-fg outline-none thin-scroll",
           disabled && "cursor-not-allowed opacity-50",
           className,
         )}
@@ -737,7 +737,9 @@ export const PromptInputTextarea = forwardRef<
     const el = innerRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(168, Math.max(36, el.scrollHeight))}px`;
+    const nextHeight = Math.min(168, Math.max(50, el.scrollHeight));
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = el.scrollHeight > 168 ? "auto" : "hidden";
   }, [value]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -763,7 +765,7 @@ export const PromptInputTextarea = forwardRef<
       rows={1}
       onKeyDown={handleKeyDown}
       className={cn(
-        "max-h-[168px] min-h-[50px] w-full resize-none bg-transparent px-0 py-0.5 text-sm leading-relaxed text-fg placeholder:text-fg-subtle outline-none disabled:cursor-not-allowed disabled:opacity-50 thin-scroll",
+        "max-h-[168px] min-h-[50px] w-full resize-none overflow-x-hidden overflow-y-hidden bg-transparent px-0 py-0.5 text-sm leading-relaxed text-fg placeholder:text-fg-subtle outline-none disabled:cursor-not-allowed disabled:opacity-50 thin-scroll",
         className,
       )}
       {...props}

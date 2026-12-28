@@ -1188,4 +1188,6 @@ export const zhCN: Messages = {
   "sidebar.taskDelete": "删除任务记录",
   "sidebar.taskDeleted": "已删除任务 #{id}",
   "sidebar.taskDeleteFailed": "删除任务 #{id} 失败",
+  "chat.catNameDuplicate": "已存在同名分组，请换一个名称。",
+  "chat.uncategorizedSection": "未分组",
 };

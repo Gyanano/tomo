@@ -1215,4 +1215,6 @@ export const fr: Messages = {
   "sidebar.taskDelete": "Supprimer la tâche",
   "sidebar.taskDeleted": "Tâche #{id} supprimée",
   "sidebar.taskDeleteFailed": "Échec de la suppression de #{id}",
+  "chat.catNameDuplicate": "Une catégorie portant ce nom existe déjà.",
+  "chat.uncategorizedSection": "Non classé",
 };

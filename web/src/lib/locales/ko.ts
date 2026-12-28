@@ -1189,4 +1189,6 @@ export const ko: Messages = {
   "sidebar.taskDelete": "작업 기록 삭제",
   "sidebar.taskDeleted": "작업 #{id} 삭제됨",
   "sidebar.taskDeleteFailed": "작업 #{id} 삭제 실패",
+  "chat.catNameDuplicate": "같은 이름의 그룹이 이미 있습니다.",
+  "chat.uncategorizedSection": "미분류",
 };

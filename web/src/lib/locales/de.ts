@@ -1215,4 +1215,6 @@ export const de: Messages = {
   "sidebar.taskDelete": "Aufgabeneintrag löschen",
   "sidebar.taskDeleted": "Aufgabe #{id} entfernt",
   "sidebar.taskDeleteFailed": "Aufgabe #{id} konnte nicht gelöscht werden",
+  "chat.catNameDuplicate": "Eine Kategorie mit diesem Namen existiert bereits.",
+  "chat.uncategorizedSection": "Nicht zugeordnet",
 };

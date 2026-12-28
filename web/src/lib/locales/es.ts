@@ -1215,4 +1215,6 @@ export const es: Messages = {
   "sidebar.taskDelete": "Eliminar registro",
   "sidebar.taskDeleted": "Tarea #{id} eliminada",
   "sidebar.taskDeleteFailed": "Error al eliminar tarea #{id}",
+  "chat.catNameDuplicate": "Ya existe una categoría con este nombre.",
+  "chat.uncategorizedSection": "Sin grupo",
 };

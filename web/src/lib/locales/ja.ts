@@ -1189,4 +1189,6 @@ export const ja: Messages = {
   "sidebar.taskDelete": "タスク記録を削除",
   "sidebar.taskDeleted": "タスク #{id} を削除しました",
   "sidebar.taskDeleteFailed": "タスク #{id} の削除に失敗しました",
+  "chat.catNameDuplicate": "同じ名前のカテゴリが既に存在します。",
+  "chat.uncategorizedSection": "未分類",
 };

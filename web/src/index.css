@@ -436,6 +436,12 @@
   height: 8px;
 }
 
+/* Textareas wrap lines horizontally; suppress phantom horizontal scrollbars in WKWebView. */
+textarea.thin-scroll::-webkit-scrollbar:horizontal {
+  display: none;
+  height: 0;
+}
+
 .thin-scroll::-webkit-scrollbar-track {
   background: transparent;
 }

@@ -1212,6 +1212,8 @@ export const en = {
   "sidebar.taskDelete": "Delete task record",
   "sidebar.taskDeleted": "Task #{id} removed",
   "sidebar.taskDeleteFailed": "Failed to delete task #{id}",
+  "chat.catNameDuplicate": "A category with this name already exists.",
+  "chat.uncategorizedSection": "Ungrouped",
 } as const;
 
 export type TranslationKey = keyof typeof en;

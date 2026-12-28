@@ -1188,4 +1188,6 @@ export const zhTW: Messages = {
   "sidebar.taskDelete": "刪除任務記錄",
   "sidebar.taskDeleted": "已刪除任務 #{id}",
   "sidebar.taskDeleteFailed": "刪除任務 #{id} 失敗",
+  "chat.catNameDuplicate": "已存在同名分組，請換一個名稱。",
+  "chat.uncategorizedSection": "未分組",
 };
