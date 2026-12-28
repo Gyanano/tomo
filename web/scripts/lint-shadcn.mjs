@@ -172,6 +172,24 @@ for (const file of files) {
   });
 }
 
+// 3. Ensure only a single @radix-ui/react-dismissable-layer version exists in pnpm-lock.yaml
+const lockPath = path.join(webRoot, "pnpm-lock.yaml");
+if (fs.existsSync(lockPath)) {
+  const lockContent = fs.readFileSync(lockPath, "utf8");
+  const versions = new Set(
+    [
+      ...lockContent.matchAll(
+        /['"]?@radix-ui\/react-dismissable-layer@(\d+\.\d+\.\d+)/g,
+      ),
+    ].map((m) => m[1]),
+  );
+  if (versions.size > 1) {
+    errors.push(
+      `[radix-dedupe] pnpm-lock.yaml contains multiple @radix-ui/react-dismissable-layer versions (${[...versions].join(", ")}); duplicate singletons leak body { pointer-events: none } and break mouse clicks`,
+    );
+  }
+}
+
 if (errors.length > 0) {
   console.error(`lint:shadcn FAILED (${errors.length} violation(s)):`);
   for (const e of errors) console.error("  " + e);

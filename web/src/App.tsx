@@ -1027,6 +1027,53 @@ export function App() {
     };
   }, []);
 
+  // Self-heal leaked `body { pointer-events: none }` if any Radix layer unmounts out of order.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const OPEN_MODAL_SELECTOR =
+      '[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"], [role="menu"][data-state="open"], [role="listbox"][data-state="open"]';
+    const hasOpenModal = () =>
+      document.querySelector(OPEN_MODAL_SELECTOR) !== null;
+    const healNow = () => {
+      if (document.body.style.pointerEvents === "none" && !hasOpenModal()) {
+        document.body.style.pointerEvents = "";
+      }
+    };
+
+    let timer: number | null = null;
+    const clearTimer = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+    };
+
+    const observer = new MutationObserver(() => {
+      if (document.body.style.pointerEvents === "none" && !hasOpenModal()) {
+        if (timer === null) {
+          timer = window.setTimeout(() => {
+            timer = null;
+            healNow();
+          }, 220);
+        }
+      } else {
+        clearTimer();
+      }
+    });
+    observer.observe(document.body, {
+      attributes: true,
+      attributeFilter: ["style"],
+      childList: true,
+    });
+
+    document.addEventListener("pointerdown", healNow, true);
+    return () => {
+      observer.disconnect();
+      clearTimer();
+      document.removeEventListener("pointerdown", healNow, true);
+    };
+  }, []);
+
   const hasToken = Boolean(token);
 
   const blockingAttentionItems = useMemo(
