@@ -226,6 +226,60 @@ function checkProtocolContracts() {
   return tsVariants.size;
 }
 
+function parseContextPrefixes(relPath, declRe, rowRe) {
+  const full = path.join(repoRoot, relPath);
+  if (!fs.existsSync(full)) {
+    errors.push(`[context-prefixes] missing ${relPath}`);
+    return null;
+  }
+  const src = fs.readFileSync(full, "utf8");
+  const decl = declRe.exec(src);
+  const endIdx = decl ? src.indexOf("];", decl.index + decl[0].length) : -1;
+  if (!decl || endIdx === -1) {
+    errors.push(`[context-prefixes] could not locate MODEL_CONTEXT_PREFIXES in ${relPath}`);
+    return null;
+  }
+  const body = src
+    .slice(decl.index + decl[0].length, endIdx)
+    .replace(/\/\/.*$/gm, "");
+  const rows = [...body.matchAll(rowRe)].map(
+    (m) => `"${m[1]}" = ${Number(m[2].replaceAll("_", ""))}`,
+  );
+  // A row the pattern cannot read must fail instead of dropping out of the comparison.
+  const quotedCount = (body.match(/"/g) ?? []).length / 2;
+  if (rows.length === 0 || rows.length !== quotedCount) {
+    errors.push(
+      `[context-prefixes] parsed ${rows.length} of ${quotedCount} MODEL_CONTEXT_PREFIXES rows in ${relPath}`,
+    );
+    return null;
+  }
+  return rows;
+}
+
+function checkModelContextPrefixes() {
+  const rustRel = "crates/ade-kernel/src/context_budget.rs";
+  const tsRel = "web/src/lib/models.ts";
+  const rust = parseContextPrefixes(
+    rustRel,
+    /pub\s+const\s+MODEL_CONTEXT_PREFIXES\s*:[^=]*=\s*&\[/,
+    /\(\s*"([^"]+)"\s*,\s*([\d_]+)\s*,?\s*\)/g,
+  );
+  const ts = parseContextPrefixes(
+    tsRel,
+    /export\s+const\s+MODEL_CONTEXT_PREFIXES\s*:[^=]*=\s*\[/,
+    /\[\s*"([^"]+)"\s*,\s*([\d_]+)\s*,?\s*\]/g,
+  );
+  if (!rust || !ts) return 0;
+  for (let i = 0; i < Math.max(rust.length, ts.length); i += 1) {
+    if (rust[i] !== ts[i]) {
+      errors.push(
+        `[context-prefixes] row ${i + 1} differs: ${rustRel} has ${rust[i] ?? "(no row)"}, ${tsRel} has ${ts[i] ?? "(no row)"}`,
+      );
+    }
+  }
+  return rust.length;
+}
+
 function checkTauriCsp() {
   const confPath = path.join(repoRoot, "desktop/src-tauri/tauri.conf.json");
   if (!fs.existsSync(confPath)) {
@@ -314,6 +368,7 @@ function checkEmbeddedAssets() {
 
 checkCrateBoundaries();
 const checkedVariants = checkProtocolContracts();
+const checkedPrefixes = checkModelContextPrefixes();
 checkTauriCsp();
 checkEmbeddedAssets();
 
@@ -324,5 +379,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `lint:contracts PASSED (6 crates acyclic, ${checkedVariants} KernelCommand TS variants synced, CSP strict, dist assets present)`,
+  `lint:contracts PASSED (6 crates acyclic, ${checkedVariants} KernelCommand TS variants synced, ${checkedPrefixes} model context prefixes synced, CSP strict, dist assets present)`,
 );

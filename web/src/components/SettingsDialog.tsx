@@ -25,8 +25,6 @@ import {
   FileText,
   FlowArrow,
   FolderOpen,
-  Globe,
-  LinkSimple,
   Lock,
   MagnifyingGlass,
   PencilSimple,
@@ -59,7 +57,6 @@ import {
   type ReasoningEffort,
   type ReviewDriverChoice,
   type SandboxChoice,
-  type SuperAgentRouterMode,
   type ThemeMode,
   type TrackerIntegrationsSettings,
   type TrackerProviderId,
@@ -72,6 +69,7 @@ import {
 } from "@/lib/types";
 import {
   SUPPORTED_LOCALES,
+  type TranslationKey,
   translateDriver,
   useI18n,
 } from "@/lib/i18n";
@@ -110,6 +108,18 @@ import { Switch } from "@/components/ui/switch";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
+import {
+  Accordion,
+  AccordionContent,
+  AccordionItem,
+  AccordionTrigger,
+} from "@/components/ui/accordion";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Slider } from "@/components/ui/slider";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -420,6 +430,9 @@ const API_VENDORS: ReadonlyArray<{
     envVar: "ANTHROPIC_API_KEY",
     defaultModel: "claude-sonnet-4-6",
     models: [
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
       "claude-opus-4-6",
       "claude-sonnet-4-6",
       "claude-haiku-4-5",
@@ -443,7 +456,7 @@ const API_VENDORS: ReadonlyArray<{
     name: "DeepSeek",
     envVar: "DEEPSEEK_API_KEY",
     defaultModel: "deepseek-reasoner",
-    models: ["deepseek-reasoner", "deepseek-chat"],
+    models: ["deepseek-v4-flash", "deepseek-reasoner", "deepseek-chat"],
   },
 ];
 
@@ -541,17 +554,64 @@ const PROVIDER_CARDS = [
   },
 ] as const;
 
-export type SettingsTab =
+type SettingsPane =
   | "general"
+  | "team"
   | "models"
-  | "mcp"
-  | "trackers"
-  | "network"
-  | "sandbox"
   | "workflows"
-  | "team";
+  | "integrations"
+  | "runtime";
+
+type IntegrationsTab = "mcp" | "trackers";
+
+/** Panes plus the former tab IDs, which open the pane that absorbed them. */
+export type SettingsTab =
+  | SettingsPane
+  | IntegrationsTab
+  | "network"
+  | "sandbox";
+
+function resolveSettingsPane(tab: SettingsTab): SettingsPane {
+  if (tab === "mcp" || tab === "trackers") return "integrations";
+  if (tab === "network" || tab === "sandbox") return "runtime";
+  return tab;
+}
+
+function resolveIntegrationsTab(tab: SettingsTab): IntegrationsTab {
+  return tab === "trackers" ? "trackers" : "mcp";
+}
 
 const CUSTOM_EDITOR_VALUE = "__custom__";
+
+const TOGGLE_ITEM_CLASS =
+  "data-[state=on]:border-border-strong data-[state=on]:bg-bg-elevated data-[state=on]:text-fg";
+
+const COMPACT_THRESHOLDS = [60, 75, 85];
+
+/** Same bounds the kernel applies to the auto-compact threshold and the context limit. */
+const MIN_COMPACT_THRESHOLD = 50;
+const MAX_COMPACT_THRESHOLD = 95;
+const MIN_CONTEXT_LIMIT = 8_000;
+
+function formatVerifyCommand(program: string, args: string[]): string {
+  return program || args.length > 0 ? formatArgs([program, ...args]) : "";
+}
+
+function parseVerifyCommand(raw: string): { program: string; args: string[] } {
+  const [program = "", ...args] = parseArgs(raw);
+  return { program, args };
+}
+
+function workflowCommandTexts(
+  workflows: WorkflowPreset[],
+): Record<string, string> {
+  return Object.fromEntries(
+    workflows.map((wf) => [
+      wf.id,
+      formatVerifyCommand(wf.verify_program, wf.verify_args),
+    ]),
+  );
+}
 
 const DEFAULT_KERNEL_LOCKS: KernelLocks = {
   untrusted_min_sandbox: "native",
@@ -643,10 +703,6 @@ interface SettingsDialogProps {
   redetecting: boolean;
   currentLanguage: LanguageSetting;
   currentTheme: ThemeMode;
-  superagentAutoDispatch?: boolean;
-  superagentRouterMode?: SuperAgentRouterMode;
-  onSuperagentAutoDispatchChange?: (next: boolean) => void;
-  onSuperagentRouterModeChange?: (mode: SuperAgentRouterMode) => void;
   onLiveLanguageChange: (lang: LanguageSetting) => void;
   onLiveThemeChange: (theme: ThemeMode) => void;
   onSave: (next: UserSettings) => Promise<boolean | void>;
@@ -678,10 +734,6 @@ export function SettingsDialog({
   redetecting,
   currentLanguage,
   currentTheme,
-  superagentAutoDispatch = false,
-  superagentRouterMode = "auto",
-  onSuperagentAutoDispatchChange,
-  onSuperagentRouterModeChange,
   onLiveLanguageChange,
   onLiveThemeChange,
   onSave,
@@ -694,16 +746,33 @@ export function SettingsDialog({
   const uploadEpoch = useRef(0);
   const wasOpenRef = useRef(false);
   const pendingSyncAfterSaveRef = useRef(false);
-  const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [tab, setTab] = useState<SettingsPane>(() =>
+    resolveSettingsPane(initialTab),
+  );
+  const [integrationsTab, setIntegrationsTab] = useState<IntegrationsTab>(() =>
+    resolveIntegrationsTab(initialTab),
+  );
   const [modelsSubTab, setModelsSubTab] = useState<"cli" | "api">(initialModelsSubTab);
-  const [pendingSandboxDowngrade, setPendingSandboxDowngrade] = useState(false);
+  const [pendingSandboxDowngrade, setPendingSandboxDowngrade] = useState<
+    { target: "default" } | { target: "bot"; botId: string } | null
+  >(null);
+  const [pendingDeleteBot, setPendingDeleteBot] = useState<{
+    id: string;
+    name: string;
+  } | null>(null);
+  const [openMcpIds, setOpenMcpIds] = useState<string[]>([]);
+  // Keys whose immediate save is still in flight; they must not flash the save bar.
+  const [instantKeys, setInstantKeys] = useState<Array<keyof UserSettings>>([]);
   const [draft, setDraft] = useState<UserSettings>(() =>
     settings
       ? cloneSettings(settings)
       : makeFallbackSettings(currentLanguage, currentTheme),
   );
-  const [verifyArgsText, setVerifyArgsText] = useState(() =>
-    formatArgs(settings?.default_verify_args ?? []),
+  const [verifyCommandText, setVerifyCommandText] = useState(() =>
+    formatVerifyCommand(
+      settings?.default_verify_program ?? "",
+      settings?.default_verify_args ?? [],
+    ),
   );
   const [useCustomEditor, setUseCustomEditor] = useState(false);
   const [editingWorkflowId, setEditingWorkflowId] = useState<string | null>(
@@ -713,7 +782,9 @@ export function SettingsDialog({
   const [avatarEditingBotId, setAvatarEditingBotId] = useState<string | null>(
     null,
   );
-  const [wfArgsDraft, setWfArgsDraft] = useState<Record<string, string>>({});
+  const [wfCommandDraft, setWfCommandDraft] = useState<Record<string, string>>(
+    {},
+  );
   const [selectedVendor, setSelectedVendor] = useState<ApiVendorId>("openai");
   const [showKeyMap, setShowKeyMap] = useState<Record<string, boolean>>({});
   const [customModelMode, setCustomModelMode] = useState<
@@ -777,6 +848,7 @@ export function SettingsDialog({
       ...prev,
       mcp_servers: [...(prev.mcp_servers ?? []), next],
     }));
+    setOpenMcpIds((prev) => [...prev, id]);
   };
 
   const handleDeleteMcpServer = (id: string) => {
@@ -978,6 +1050,22 @@ export function SettingsDialog({
   const handleTestTracker = (provider: TrackerProviderId) =>
     runTrackerVerify(provider);
 
+  const verifyTrackerKeyOnBlur = (
+    provider: TrackerProviderId,
+    value: string,
+  ) => {
+    const raw = value.trim();
+    if (!hasToken || raw === "" || raw === API_KEY_CLEAR_SENTINEL) return;
+    const st = trackerVerifyState[provider];
+    if (
+      st.checkedKey === raw &&
+      (st.status === "valid" || st.status === "checking")
+    ) {
+      return;
+    }
+    void runTrackerVerify(provider, raw);
+  };
+
   const isTrackerKeyBlocked = (provider: TrackerProviderId): boolean => {
     const raw = (
       provider === "linear" ? trackers.linear.api_key : trackers.github.token
@@ -1019,15 +1107,21 @@ export function SettingsDialog({
     }
     if (wasOpenRef.current) return;
     wasOpenRef.current = true;
-    setTab(initialTab);
+    setTab(resolveSettingsPane(initialTab));
+    setIntegrationsTab(resolveIntegrationsTab(initialTab));
     setModelsSubTab(initialModelsSubTab);
+    setOpenMcpIds([]);
+    setPendingDeleteBot(null);
+    setPendingSandboxDowngrade(null);
     const base = settings
       ? cloneSettings(settings)
       : makeFallbackSettings(currentLanguage, currentTheme);
     base.language = currentLanguage;
     base.theme = currentTheme;
     setDraft(base);
-    setVerifyArgsText(formatArgs(base.default_verify_args));
+    setVerifyCommandText(
+      formatVerifyCommand(base.default_verify_program, base.default_verify_args),
+    );
     const matchesDetected = detectedEditors.some(
       (ed) => ed.command === base.editor,
     );
@@ -1038,11 +1132,7 @@ export function SettingsDialog({
     setShowKeyMap({});
     setTestResults({});
     setTrackerTestRes({});
-    const argsMap: Record<string, string> = {};
-    for (const wf of base.workflows) {
-      argsMap[wf.id] = formatArgs(wf.verify_args);
-    }
-    setWfArgsDraft(argsMap);
+    setWfCommandDraft(workflowCommandTexts(base.workflows));
     trackerVerifySeqRef.current = { linear: 0, github: 0 };
     githubAutoLoadedRef.current = false;
     setTrackerVerifyState({
@@ -1062,17 +1152,21 @@ export function SettingsDialog({
     base.language = currentLanguage;
     base.theme = currentTheme;
     setDraft(base);
-    setVerifyArgsText(formatArgs(base.default_verify_args));
-    const argsMap: Record<string, string> = {};
-    for (const wf of base.workflows) {
-      argsMap[wf.id] = formatArgs(wf.verify_args);
-    }
-    setWfArgsDraft(argsMap);
+    setVerifyCommandText(
+      formatVerifyCommand(base.default_verify_program, base.default_verify_args),
+    );
+    setWfCommandDraft(workflowCommandTexts(base.workflows));
   }, [open, settings, currentLanguage, currentTheme]);
 
   // Auto-verify GitHub token after 2.5s of idle (since GitHub needs repo discovery).
   useEffect(() => {
-    if (!open || tab !== "trackers" || selectedTracker !== "github" || !hasToken) {
+    if (
+      !open ||
+      tab !== "integrations" ||
+      integrationsTab !== "trackers" ||
+      selectedTracker !== "github" ||
+      !hasToken
+    ) {
       return;
     }
     const raw = trackers.github.token.trim();
@@ -1103,6 +1197,7 @@ export function SettingsDialog({
   }, [
     open,
     tab,
+    integrationsTab,
     selectedTracker,
     trackers.github.token,
     hasToken,
@@ -1114,24 +1209,36 @@ export function SettingsDialog({
   }, [settings, currentLanguage, currentTheme]);
 
   const normalizedDraft = useMemo<UserSettings>(() => {
+    const defaultVerify = parseVerifyCommand(verifyCommandText);
     return {
       ...draft,
-      default_verify_args: parseArgs(verifyArgsText),
-      workflows: draft.workflows.map((wf) => ({
-        ...wf,
-        verify_args:
-          wfArgsDraft[wf.id] !== undefined
-            ? parseArgs(wfArgsDraft[wf.id])
-            : wf.verify_args,
-      })),
+      default_verify_program: defaultVerify.program,
+      default_verify_args: defaultVerify.args,
+      workflows: draft.workflows.map((wf) => {
+        const text = wfCommandDraft[wf.id];
+        if (text === undefined) return wf;
+        const verify = parseVerifyCommand(text);
+        return {
+          ...wf,
+          verify_program: verify.program,
+          verify_args: verify.args,
+        };
+      }),
     };
-  }, [draft, verifyArgsText, wfArgsDraft]);
+  }, [draft, verifyCommandText, wfCommandDraft]);
 
   const isDirty = useMemo(() => {
-    return (
-      JSON.stringify(normalizedDraft) !== JSON.stringify(effectiveBaseline)
+    const keys = new Set([
+      ...Object.keys(normalizedDraft),
+      ...Object.keys(effectiveBaseline),
+    ]) as Set<keyof UserSettings>;
+    return Array.from(keys).some(
+      (key) =>
+        !instantKeys.includes(key) &&
+        JSON.stringify(normalizedDraft[key]) !==
+          JSON.stringify(effectiveBaseline[key]),
     );
-  }, [normalizedDraft, effectiveBaseline]);
+  }, [normalizedDraft, effectiveBaseline, instantKeys]);
 
   const cliSet = useMemo(
     () => new Set(installedClis.map((c) => c.toLowerCase())),
@@ -1199,6 +1306,14 @@ export function SettingsDialog({
 
   const locks = kernelLocks ?? DEFAULT_KERNEL_LOCKS;
 
+  const compactThreshold = Math.min(
+    MAX_COMPACT_THRESHOLD,
+    Math.max(MIN_COMPACT_THRESHOLD, draft.context_compaction_threshold ?? 75),
+  );
+  const compactThresholdOptions = COMPACT_THRESHOLDS.includes(compactThreshold)
+    ? COMPACT_THRESHOLDS
+    : [...COMPACT_THRESHOLDS, compactThreshold].sort((a, b) => a - b);
+
   const updateDraft = <K extends keyof UserSettings>(
     key: K,
     value: UserSettings[K],
@@ -1207,13 +1322,13 @@ export function SettingsDialog({
   };
 
   const handleLanguageChange = (value: LanguageSetting) => {
-    updateDraft("language", value);
     onLiveLanguageChange(value);
+    void patchInstant("language", value);
   };
 
   const handleThemeChange = (value: ThemeMode) => {
-    updateDraft("theme", value);
     onLiveThemeChange(value);
+    void patchInstant("theme", value);
   };
 
   const handleEditorSelect = (value: string) => {
@@ -1228,16 +1343,14 @@ export function SettingsDialog({
   const handleReset = () => {
     const base = cloneSettings(effectiveBaseline);
     setDraft(base);
-    setVerifyArgsText(formatArgs(base.default_verify_args));
+    setVerifyCommandText(
+      formatVerifyCommand(base.default_verify_program, base.default_verify_args),
+    );
     const matchesDetected = detectedEditors.some(
       (ed) => ed.command === base.editor,
     );
     setUseCustomEditor(detectedEditors.length === 0 || !matchesDetected);
-    const argsMap: Record<string, string> = {};
-    for (const wf of base.workflows) {
-      argsMap[wf.id] = formatArgs(wf.verify_args);
-    }
-    setWfArgsDraft(argsMap);
+    setWfCommandDraft(workflowCommandTexts(base.workflows));
     onLiveLanguageChange(base.language);
     onLiveThemeChange(base.theme);
     setEditingWorkflowId(null);
@@ -1252,31 +1365,44 @@ export function SettingsDialog({
     setTrackerTestRes({});
   };
 
-  const handleSave = async () => {
-    if (!hasToken || uploading) return;
+  /** Resolves to true only when the draft was persisted. */
+  const handleSave = async (): Promise<boolean> => {
+    if (!hasToken || uploading) return false;
     if (anyTrackerKeyBlocked) {
       toast.error(t("settings.trackerVerifyRequired"));
-      return;
+      return false;
     }
     if (anyBotModelInvalid) {
       toast.error(t("settings.settingsSaveFailed"));
-      return;
+      return false;
     }
     pendingSyncAfterSaveRef.current = true;
     const ok = await onSave(normalizedDraft);
     if (ok === false) {
       pendingSyncAfterSaveRef.current = false;
-      return;
+      return false;
     }
     setEditingWorkflowId(null);
     setEditingBotId(null);
+    return true;
   };
 
-  const patchInstant = <K extends keyof UserSettings>(key: K, value: UserSettings[K]) => {
-    // Only merge the changed key into effectiveBaseline so unsaved card drafts (e.g. cleared API key) are NEVER flushed implicitly.
+  const patchInstant = async <K extends keyof UserSettings>(
+    key: K,
+    value: UserSettings[K],
+  ) => {
+    // Only merge the changed key into effectiveBaseline so other unsaved drafts (e.g. cleared API key) are NEVER flushed implicitly.
     setDraft((prev) => ({ ...prev, [key]: value }));
     if (!hasToken) return;
-    void onSave({ ...effectiveBaseline, [key]: value });
+    setInstantKeys((prev) => [...prev, key]);
+    try {
+      await onSave({ ...effectiveBaseline, [key]: value });
+    } finally {
+      setInstantKeys((prev) => {
+        const at = prev.indexOf(key);
+        return prev.filter((_, i) => i !== at);
+      });
+    }
   };
 
   const handleAddWorkflow = () => {
@@ -1297,7 +1423,7 @@ export function SettingsDialog({
       verify_args: [],
     };
     setDraft((prev) => ({ ...prev, workflows: [...prev.workflows, next] }));
-    setWfArgsDraft((prev) => ({ ...prev, [id]: "" }));
+    setWfCommandDraft((prev) => ({ ...prev, [id]: "" }));
     setEditingWorkflowId(id);
   };
 
@@ -1318,7 +1444,7 @@ export function SettingsDialog({
       ...prev,
       workflows: prev.workflows.filter((wf) => wf.id !== id),
     }));
-    setWfArgsDraft((prev) => {
+    setWfCommandDraft((prev) => {
       const copy = { ...prev };
       delete copy[id];
       return copy;
@@ -1371,19 +1497,47 @@ export function SettingsDialog({
     }
   };
 
-  const navItems: Array<{
-    id: SettingsTab;
+  const navGroups: Array<{
+    id: string;
     label: string;
-    icon: typeof SlidersHorizontal;
+    items: Array<{
+      id: SettingsPane;
+      label: string;
+      icon: typeof SlidersHorizontal;
+    }>;
   }> = [
-    { id: "general", label: t("settings.tabGeneral"), icon: SlidersHorizontal },
-    { id: "models", label: t("settings.tabModels"), icon: Cpu },
-    { id: "mcp", label: t("settings.tabMcp"), icon: PlugCharging },
-    { id: "trackers", label: t("settings.tabTrackers"), icon: LinkSimple },
-    { id: "network", label: t("settings.tabNetwork"), icon: Globe },
-    { id: "sandbox", label: t("settings.tabSandbox"), icon: ShieldCheck },
-    { id: "workflows", label: t("settings.tabWorkflows"), icon: FlowArrow },
-    { id: "team", label: t("settings.tabTeam"), icon: Users },
+    {
+      id: "app",
+      label: t("settings.groupApp"),
+      items: [
+        {
+          id: "general",
+          label: t("settings.tabGeneral"),
+          icon: SlidersHorizontal,
+        },
+      ],
+    },
+    {
+      id: "ai",
+      label: t("settings.groupAi"),
+      items: [
+        { id: "team", label: t("settings.tabTeam"), icon: Users },
+        { id: "models", label: t("settings.tabModels"), icon: Cpu },
+        { id: "workflows", label: t("settings.tabWorkflows"), icon: FlowArrow },
+      ],
+    },
+    {
+      id: "connect",
+      label: t("settings.groupConnect"),
+      items: [
+        {
+          id: "integrations",
+          label: t("settings.tabIntegrations"),
+          icon: PlugCharging,
+        },
+        { id: "runtime", label: t("settings.tabRuntime"), icon: ShieldCheck },
+      ],
+    },
   ];
 
   const editorSelectValue = useCustomEditor
@@ -1403,11 +1557,6 @@ export function SettingsDialog({
     onOpenChange(nextOpen);
   };
 
-  void superagentAutoDispatch;
-  void superagentRouterMode;
-  void onSuperagentAutoDispatchChange;
-  void onSuperagentRouterModeChange;
-
   return (
     <>
     <Dialog open={open} onOpenChange={handleRequestOpenChange}>
@@ -1417,7 +1566,7 @@ export function SettingsDialog({
           <DialogTitle className="text-[15px] font-semibold text-fg pr-0">
             {t("settings.title")}
           </DialogTitle>
-          <DialogDescription className="text-xs text-fg-muted">
+          <DialogDescription className="sr-only">
             {t("settings.description")}
           </DialogDescription>
         </div>
@@ -1438,36 +1587,57 @@ export function SettingsDialog({
             aria-label={t("settings.title")}
             className="flex shrink-0 flex-row gap-1 overflow-x-auto border-b border-border bg-bg-base/50 px-3 py-2 min-[720px]:w-[216px] min-[720px]:flex-col min-[720px]:overflow-x-visible min-[720px]:overflow-y-auto min-[720px]:border-b-0 min-[720px]:border-r min-[720px]:p-3 thin-scroll"
           >
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const active = tab === item.id;
-              return (
-                <Button variant="ghost"
-                  key={item.id}
-                  type="button"
-                  onClick={() => setTab(item.id)}
-                  className={cn(
-                    "h-auto justify-start whitespace-normal p-0 press-scale relative flex h-8 shrink-0 items-center gap-2 rounded-md border px-2.5 text-left text-xs font-medium whitespace-nowrap min-[720px]:w-full",
-                    active
-                      ? "border-transparent text-fg"
-                      : "border-transparent text-fg-muted hover:bg-bg-hover/70 hover:text-fg",
-                  )}
-                >
-                  {active && (
-                    <motion.span
-                      layoutId="settings-tab-active"
-                      transition={SPRING_SMOOTH}
-                      className="absolute inset-0 rounded-md border border-border-strong bg-bg-elevated"
-                    />
-                  )}
-                  <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
-                  <span className="relative z-10 truncate">{item.label}</span>
-                </Button>
-              );
-            })}
+            {navGroups.map((group, groupIndex) => (
+              <div
+                key={group.id}
+                role="group"
+                aria-label={group.label}
+                className="flex shrink-0 flex-row gap-1 min-[720px]:flex-col"
+              >
+                {groupIndex > 0 && (
+                  <Separator className="my-1.5 hidden min-[720px]:block" />
+                )}
+                <div className="hidden px-2.5 pb-0.5 text-[10px] font-medium text-fg-subtle min-[720px]:block">
+                  {group.label}
+                </div>
+                {group.items.map((item) => {
+                  const Icon = item.icon;
+                  const active = tab === item.id;
+                  return (
+                    <Button
+                      variant="ghost"
+                      key={item.id}
+                      type="button"
+                      data-testid={`settings-tab-${item.id}`}
+                      aria-current={active ? "page" : undefined}
+                      onClick={() => setTab(item.id)}
+                      className={cn(
+                        "press-scale relative flex h-8 shrink-0 items-center justify-start gap-2 whitespace-nowrap rounded-md border border-transparent px-2.5 text-left text-xs font-medium min-[720px]:w-full",
+                        active
+                          ? "text-fg"
+                          : "text-fg-muted hover:bg-bg-hover/70 hover:text-fg",
+                      )}
+                    >
+                      {active && (
+                        <motion.span
+                          layoutId="settings-tab-active"
+                          transition={SPRING_SMOOTH}
+                          className="absolute inset-0 rounded-md border border-border-strong bg-bg-elevated"
+                        />
+                      )}
+                      <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                      <span className="relative z-10 truncate">
+                        {item.label}
+                      </span>
+                    </Button>
+                  );
+                })}
+              </div>
+            ))}
           </nav>
 
-          {/* Right scrollable pane */}
+          {/* Right pane: scrollable content above the unified save bar */}
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <div className="min-h-0 min-w-0 flex-1 overflow-y-auto thin-scroll p-5">
             <AnimatePresence mode="wait" initial={false}>
             <motion.div
@@ -1486,11 +1656,9 @@ export function SettingsDialog({
                   <div className="w-full min-[520px]:w-[210px]">
                     <Select
                       value={draft.language}
-                      onValueChange={(v) => {
-                        const lang = v as LanguageSetting;
-                        handleLanguageChange(lang);
-                        if (hasToken) void onSave({ ...normalizedDraft, language: lang });
-                      }}
+                      onValueChange={(v) =>
+                        handleLanguageChange(v as LanguageSetting)
+                      }
                     >
                       <SelectTrigger aria-label={t("settings.language")}>
                         <SelectValue />
@@ -1513,69 +1681,58 @@ export function SettingsDialog({
                   label={t("settings.theme")}
                   description={t("settings.themeDesc")}
                 >
-                  <div className="inline-flex items-center rounded-md border border-border bg-bg-base p-0.5">
+                  <ToggleGroup
+                    type="single"
+                    value={draft.theme}
+                    onValueChange={(v) => {
+                      if (v) handleThemeChange(v as ThemeMode);
+                    }}
+                    aria-label={t("settings.theme")}
+                  >
                     {(
                       [
                         ["dark", t("settings.themeDark")],
                         ["light", t("settings.themeLight")],
                         ["system", t("settings.themeSystem")],
                       ] as const
-                    ).map(([mode, label]) => {
-                      const active = draft.theme === mode;
-                      return (
-                        <Button variant="ghost"
-                          key={mode}
-                          type="button"
-                          onClick={() => {
-                            handleThemeChange(mode);
-                            if (hasToken) void onSave({ ...normalizedDraft, theme: mode });
-                          }}
-                          className={cn(
-                            "h-auto justify-start whitespace-normal p-0 press-scale relative rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap",
-                            active
-                              ? "text-fg"
-                              : "text-fg-muted hover:text-fg",
-                          )}
-                        >
-                          {active && (
-                            <motion.span
-                              layoutId="theme-pill-active"
-                              transition={SPRING_SMOOTH}
-                              className="absolute inset-0 rounded border border-border-strong bg-bg-elevated"
-                            />
-                          )}
-                          <span className="relative z-10">{label}</span>
-                        </Button>
-                      );
-                    })}
-                  </div>
+                    ).map(([mode, label]) => (
+                      <ToggleGroupItem
+                        key={mode}
+                        value={mode}
+                        className={TOGGLE_ITEM_CLASS}
+                      >
+                        {label}
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
                 </SettingRow>
 
                 <SettingRow
                   label={t("settings.uiScaleLabel")}
                   description={t("settings.uiScaleDesc")}
                 >
-                  <div className="inline-flex items-center rounded-md border border-border bg-bg-base p-0.5">
-                    {([90, 100, 110, 125] as const).map((scale) => {
-                      const active = (draft.ui_scale ?? 100) === scale;
-                      return (
-                        <Button
-                          variant="ghost"
-                          key={scale}
-                          type="button"
-                          onClick={() => patchInstant("ui_scale", scale)}
-                          className={cn(
-                            "h-auto whitespace-nowrap px-2.5 py-1 text-xs font-medium tabular-nums",
-                            active
-                              ? "rounded border border-border-strong bg-bg-elevated text-fg"
-                              : "text-fg-muted hover:text-fg",
-                          )}
-                        >
-                          {scale}%
-                        </Button>
+                  <ToggleGroup
+                    type="single"
+                    value={String(draft.ui_scale ?? 100)}
+                    onValueChange={(v) => {
+                      if (!v) return;
+                      void patchInstant(
+                        "ui_scale",
+                        Number(v) as UserSettings["ui_scale"],
                       );
-                    })}
-                  </div>
+                    }}
+                    aria-label={t("settings.uiScaleLabel")}
+                  >
+                    {[90, 100, 110, 125].map((scale) => (
+                      <ToggleGroupItem
+                        key={scale}
+                        value={String(scale)}
+                        className={cn("tabular-nums", TOGGLE_ITEM_CLASS)}
+                      >
+                        {scale}%
+                      </ToggleGroupItem>
+                    ))}
+                  </ToggleGroup>
                 </SettingRow>
 
                 <SettingRow
@@ -1588,25 +1745,6 @@ export function SettingsDialog({
                     onChange={(e) =>
                       updateDraft("default_projects_root", e.target.value)
                     }
-                    onBlur={() => {
-                      if (
-                        canEditServerFields &&
-                        (draft.default_projects_root ?? "") !==
-                          (effectiveBaseline.default_projects_root ?? "")
-                      ) {
-                        void onSave(normalizedDraft);
-                      }
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && canEditServerFields) {
-                        void onSave(normalizedDraft);
-                      } else if (e.key === "Escape") {
-                        updateDraft(
-                          "default_projects_root",
-                          effectiveBaseline.default_projects_root ?? "~/TomoProjects",
-                        );
-                      }
-                    }}
                     className="h-8 w-full min-[520px]:w-[220px] font-mono text-[11px]"
                     placeholder="~/TomoProjects"
                   />
@@ -1644,23 +1782,22 @@ export function SettingsDialog({
                       </Select>
                     </div>
                   </div>
-                  {(useCustomEditor ||
-                    !detectedEditors.some(
-                      (ed) => ed.command === draft.editor,
-                    )) && (
-                    <Input
-                      value={draft.editor}
-                      disabled={!canEditServerFields}
-                      onChange={(e) => updateDraft("editor", e.target.value)}
-                      placeholder={t("settings.editorCustomPlaceholder")}
-                      className="font-mono"
-                    />
+                  {editorSelectValue === CUSTOM_EDITOR_VALUE && (
+                    <>
+                      <Input
+                        value={draft.editor}
+                        disabled={!canEditServerFields}
+                        onChange={(e) => updateDraft("editor", e.target.value)}
+                        placeholder={t("settings.editorCustomPlaceholder")}
+                        className="font-mono"
+                      />
+                      <div className="font-mono text-[10px] text-fg-subtle break-all">
+                        {t("settings.editorActiveCommand", {
+                          cmd: draft.editor || "-",
+                        })}
+                      </div>
+                    </>
                   )}
-                  <div className="font-mono text-[10px] text-fg-subtle break-all">
-                    {t("settings.editorActiveCommand", {
-                      cmd: draft.editor || "-",
-                    })}
-                  </div>
                 </div>
 
                 <SettingRow
@@ -1676,38 +1813,6 @@ export function SettingsDialog({
                     }
                     aria-label={t("settings.autoOpenDiff")}
                   />
-                </SettingRow>
-
-                <SettingRow
-                  label={t("settings.autoCompactLabel")}
-                  description={t("settings.autoCompactDesc")}
-                >
-                  <div className="flex items-center gap-2">
-                    <Select
-                      value={String(draft.context_compaction_threshold ?? 75)}
-                      disabled={!canEditServerFields || draft.auto_compact_enabled === false}
-                      onValueChange={(v) =>
-                        patchInstant("context_compaction_threshold", Number(v))
-                      }
-                    >
-                      <SelectTrigger className="h-8 w-[88px] text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="60">60%</SelectItem>
-                        <SelectItem value="75">75%</SelectItem>
-                        <SelectItem value="85">85%</SelectItem>
-                      </SelectContent>
-                    </Select>
-                    <Switch
-                      checked={draft.auto_compact_enabled !== false}
-                      disabled={!canEditServerFields}
-                      onCheckedChange={(checked) =>
-                        patchInstant("auto_compact_enabled", checked)
-                      }
-                      aria-label={t("settings.autoCompactLabel")}
-                    />
-                  </div>
                 </SettingRow>
 
                 <div className="flex flex-col gap-3 border-t border-border pt-5">
@@ -1776,8 +1881,27 @@ export function SettingsDialog({
               </div>
             )}
 
-            {tab === "mcp" && (
-              <div className="flex flex-col gap-4">
+            {tab === "integrations" && (
+              <Tabs
+                value={integrationsTab}
+                onValueChange={(v) => setIntegrationsTab(v as IntegrationsTab)}
+                className="flex flex-col gap-4"
+              >
+                <TabsList className="self-start">
+                  <TabsTrigger value="mcp" data-testid="tab-integrations-mcp">
+                    {t("settings.tabMcp")}
+                  </TabsTrigger>
+                  <TabsTrigger
+                    value="trackers"
+                    data-testid="tab-integrations-trackers"
+                  >
+                    {t("settings.tabTrackers")}
+                  </TabsTrigger>
+                </TabsList>
+              <TabsContent
+                value="mcp"
+                className="mt-0 flex flex-col gap-4 data-[state=inactive]:hidden"
+              >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <p className="max-w-md text-xs leading-relaxed text-fg-muted">
                     {t("settings.mcpDesc")}
@@ -1797,47 +1921,73 @@ export function SettingsDialog({
                     {t("settings.mcpEmpty")}
                   </Card>
                 ) : (
-                  mcpList.map((srv) => {
+                  <Accordion
+                    type="multiple"
+                    value={openMcpIds}
+                    onValueChange={setOpenMcpIds}
+                    className="flex flex-col gap-2.5"
+                  >
+                  {mcpList.map((srv) => {
                     const testRes = mcpTestRes[srv.id];
                     const envText = Object.entries(srv.env ?? {})
                       .map(([k, v]) => `${k}=${v}`)
                       .join("\n");
                     return (
-                      <Card key={srv.id} className="flex flex-col gap-3 p-4">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <Input
-                              value={srv.name}
-                              disabled={!canEditServerFields}
-                              onChange={(e) =>
-                                updateMcpServer(srv.id, { name: e.target.value })
-                              }
-                              className="h-8 w-40 text-xs font-medium"
-                              placeholder={t("settings.mcpNamePlaceholder")}
-                            />
-                            <Badge variant="neutral" className="font-mono text-[10px]">
-                              {srv.id}
-                            </Badge>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <Switch
-                              checked={srv.enabled}
-                              disabled={!canEditServerFields}
-                              onCheckedChange={(checked) =>
-                                updateMcpServer(srv.id, { enabled: checked })
-                              }
-                              aria-label={srv.name}
-                            />
-                            <Button
-                              variant="ghost"
-                              size="icon-sm"
-                              disabled={!canEditServerFields}
-                              aria-label={t("common.delete")}
-                              onClick={() => handleDeleteMcpServer(srv.id)}
+                      <AccordionItem
+                        key={srv.id}
+                        value={srv.id}
+                        className="relative rounded-lg bg-card"
+                      >
+                        <AccordionTrigger className="h-11 min-w-0 pl-4 pr-14">
+                          <span className="flex min-w-0 flex-1 items-center gap-2">
+                            <span className="truncate font-semibold">
+                              {srv.name || t("settings.mcpNamePlaceholder")}
+                            </span>
+                            <Badge
+                              variant="neutral"
+                              className="shrink-0 text-[10px]"
                             >
-                              <Trash className="h-3.5 w-3.5" />
-                            </Button>
-                          </div>
+                              {srv.transport === "stdio" ? "stdio" : "HTTP / SSE"}
+                            </Badge>
+                            {testRes && (
+                              <Badge
+                                variant={testRes.ok ? "ok" : "warn"}
+                                className="shrink-0 text-[10px]"
+                              >
+                                {testRes.ok
+                                  ? t("settings.mcpToolsFound", {
+                                      count: testRes.tools.length,
+                                    })
+                                  : t("settings.apiTestFailed")}
+                              </Badge>
+                            )}
+                          </span>
+                        </AccordionTrigger>
+                        {/* Sibling of the trigger, so toggling never expands the row. */}
+                        <div className="absolute right-3 top-0 flex h-11 items-center">
+                          <Switch
+                            checked={srv.enabled}
+                            disabled={!canEditServerFields}
+                            onCheckedChange={(checked) =>
+                              updateMcpServer(srv.id, { enabled: checked })
+                            }
+                            aria-label={srv.name}
+                          />
+                        </div>
+                        <AccordionContent className="flex flex-col gap-3 border-t border-border p-4">
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[11px] text-fg-muted">
+                            {t("settings.mcpNamePlaceholder")}
+                          </span>
+                          <Input
+                            value={srv.name}
+                            disabled={!canEditServerFields}
+                            onChange={(e) =>
+                              updateMcpServer(srv.id, { name: e.target.value })
+                            }
+                            className="h-8 text-xs"
+                            aria-label={t("settings.mcpNamePlaceholder")}
+                          />
                         </div>
 
                         <div className="grid grid-cols-1 gap-2 min-[540px]:grid-cols-3">
@@ -1911,7 +2061,7 @@ export function SettingsDialog({
                                     url: e.target.value,
                                   })
                                 }
-                                placeholder="mcp.example.com/mcp"
+                                placeholder={t("settings.mcpUrlPlaceholder")}
                                 className="h-8 font-mono text-[11px]"
                               />
                             </div>
@@ -1967,89 +2117,69 @@ export function SettingsDialog({
                               </Badge>
                             )}
                           </div>
-                          <div className="flex items-center gap-1.5">
-                            {isDirty && (
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                disabled={saving || uploading}
-                                onClick={handleReset}
-                              >
-                                {t("settings.reset")}
-                              </Button>
-                            )}
-                            <Button
-                              variant={isDirty ? "default" : "secondary"}
-                              size="sm"
-                              disabled={!hasToken || saving || uploading || !isDirty}
-                              onClick={() => void handleSave()}
-                            >
-                              {saving ? t("settings.saving") : t("settings.save")}
-                            </Button>
-                          </div>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            disabled={!canEditServerFields}
+                            aria-label={t("common.delete")}
+                            onClick={() => handleDeleteMcpServer(srv.id)}
+                          >
+                            <Trash className="h-3.5 w-3.5 text-status-danger" />
+                          </Button>
                         </div>
-                      </Card>
+                        </AccordionContent>
+                      </AccordionItem>
                     );
-                  })
+                  })}
+                  </Accordion>
                 )}
-              </div>
-            )}
+              </TabsContent>
 
-            {tab === "trackers" && (
-              <div className="flex flex-col gap-4">
+              <TabsContent
+                value="trackers"
+                className="mt-0 flex flex-col gap-4 data-[state=inactive]:hidden"
+              >
                 <p className="text-xs leading-relaxed text-fg-muted">
                   {t("settings.trackersDesc")}
                 </p>
-                <div className="grid grid-cols-2 gap-2">
-                  {(["linear", "github"] as const).map((prov) => {
-                    const st = trackerStatus[prov];
-                    const active = selectedTracker === prov;
-                    const enabled =
-                      prov === "linear"
-                        ? trackers.linear.enabled
-                        : trackers.github.enabled;
-                    const label = prov === "linear" ? "Linear" : "GitHub Issues";
-                    return (
-                      <Button
-                        key={prov}
-                        type="button"
-                        variant="outline"
-                        onClick={() => setSelectedTracker(prov)}
-                        className={cn(
-                          "flex h-auto flex-col items-start gap-1 rounded-lg p-3 text-left",
-                          active
-                            ? "border-border-strong bg-bg-elevated ring-1 ring-ring/40"
-                            : "border-border bg-bg-base/40",
-                        )}
-                      >
-                        <div className="flex w-full items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-fg">
-                            {label}
-                          </span>
+                <Tabs
+                  value={selectedTracker}
+                  onValueChange={(v) =>
+                    setSelectedTracker(v as TrackerProviderId)
+                  }
+                  className="flex flex-col gap-3"
+                >
+                  <TabsList className="self-start">
+                    {(["linear", "github"] as const).map((prov) => {
+                      const ready = trackerStatus[prov]?.ready;
+                      const enabled = trackers[prov].enabled;
+                      return (
+                        <TabsTrigger key={prov} value={prov}>
                           <span
+                            aria-hidden
                             className={cn(
-                              "h-2 w-2 rounded-full",
-                              st?.ready
+                              "h-2 w-2 shrink-0 rounded-full",
+                              ready
                                 ? "bg-status-ok"
                                 : enabled
                                   ? "bg-status-warn"
                                   : "bg-border-strong",
                             )}
                           />
-                        </div>
-                        <span className="text-[10px] font-normal text-fg-muted">
-                          {st?.ready
-                            ? t("settings.apiStatusReady")
-                            : enabled
-                              ? t("settings.apiStatusMissing")
-                              : t("settings.apiStatusDisabled")}
-                        </span>
-                      </Button>
-                    );
-                  })}
-                </div>
+                          <span>{prov === "linear" ? "Linear" : "GitHub"}</span>
+                          <span className="sr-only">
+                            {ready
+                              ? t("settings.apiStatusReady")
+                              : enabled
+                                ? t("settings.apiStatusMissing")
+                                : t("settings.apiStatusDisabled")}
+                          </span>
+                        </TabsTrigger>
+                      );
+                    })}
+                  </TabsList>
 
-                {selectedTracker === "linear" ? (
+                  <TabsContent value="linear" className="mt-0">
                   <Card className="flex flex-col gap-3.5 border-border bg-card p-4">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -2099,6 +2229,12 @@ export function SettingsDialog({
                           onChange={(e) =>
                             updateTracker("linear", { api_key: e.target.value })
                           }
+                          onBlur={() =>
+                            verifyTrackerKeyOnBlur(
+                              "linear",
+                              trackers.linear.api_key,
+                            )
+                          }
                           placeholder={
                             trackerStatus.linear?.key_hint
                               ? t("settings.apiKeySavedHint", {
@@ -2146,7 +2282,7 @@ export function SettingsDialog({
                           t("settings.linearTeamsAllSelected", { count })
                         }
                         countSummaryLabel={(first, more) =>
-                          t("settings.githubReposCount", { first, more })
+                          t("settings.scopeCount", { first, more })
                         }
                         emptyLabel={t("settings.scopeEmpty")}
                         selectAllLabel={t("settings.scopeSelectAll")}
@@ -2196,24 +2332,10 @@ export function SettingsDialog({
                           </span>
                         ) : null}
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        {isDirty && (
-                          <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
-                            {t("settings.reset")}
-                          </Button>
-                        )}
-                        <Button
-                          variant={isDirty && !linearKeyBlocked ? "default" : "secondary"}
-                          size="sm"
-                          disabled={!hasToken || saving || !isDirty || linearKeyBlocked}
-                          onClick={() => void handleSave()}
-                        >
-                          {saving ? t("settings.saving") : t("settings.save")}
-                        </Button>
-                      </div>
                     </div>
                   </Card>
-                ) : (
+                  </TabsContent>
+                  <TabsContent value="github" className="mt-0">
                   <Card className="flex flex-col gap-3.5 border-border bg-card p-4">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
@@ -2263,22 +2385,12 @@ export function SettingsDialog({
                           onChange={(e) =>
                             updateTracker("github", { token: e.target.value })
                           }
-                          onBlur={() => {
-                            const raw = trackers.github.token.trim();
-                            const st = trackerVerifyState.github;
-                            if (
-                              hasToken &&
-                              raw !== "" &&
-                              raw !== API_KEY_CLEAR_SENTINEL &&
-                              !(
-                                st.checkedKey === raw &&
-                                (st.status === "valid" ||
-                                  st.status === "checking")
-                              )
-                            ) {
-                              void runTrackerVerify("github", raw);
-                            }
-                          }}
+                          onBlur={() =>
+                            verifyTrackerKeyOnBlur(
+                              "github",
+                              trackers.github.token,
+                            )
+                          }
                           placeholder={
                             trackerStatus.github?.key_hint
                               ? t("settings.apiKeySavedHint", {
@@ -2390,25 +2502,12 @@ export function SettingsDialog({
                           </span>
                         ) : null}
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        {isDirty && (
-                          <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
-                            {t("settings.reset")}
-                          </Button>
-                        )}
-                        <Button
-                          variant={isDirty && !githubKeyBlocked ? "default" : "secondary"}
-                          size="sm"
-                          disabled={!hasToken || saving || !isDirty || githubKeyBlocked}
-                          onClick={() => void handleSave()}
-                        >
-                          {saving ? t("settings.saving") : t("settings.save")}
-                        </Button>
-                      </div>
                     </div>
                   </Card>
-                )}
-              </div>
+                  </TabsContent>
+                </Tabs>
+              </TabsContent>
+              </Tabs>
             )}
 
             {tab === "models" && (
@@ -2476,6 +2575,54 @@ export function SettingsDialog({
                       {t("settings.defaultReviewDriverDesc")}
                     </p>
                   </div>
+                </div>
+
+                <div className="flex flex-col gap-3 rounded-lg border border-border bg-bg-base/50 p-3.5">
+                  <div className="text-xs font-semibold text-fg">
+                    {t("settings.contextSection")}
+                  </div>
+                  <SettingRow
+                    label={t("settings.autoCompactLabel")}
+                    description={t("settings.autoCompactDesc")}
+                  >
+                    <div className="flex items-center gap-2">
+                      <Switch
+                        checked={draft.auto_compact_enabled !== false}
+                        disabled={!canEditServerFields}
+                        onCheckedChange={(checked) =>
+                          patchInstant("auto_compact_enabled", checked)
+                        }
+                        aria-label={t("settings.autoCompactLabel")}
+                      />
+                      <Select
+                        value={String(compactThreshold)}
+                        disabled={
+                          !canEditServerFields ||
+                          draft.auto_compact_enabled === false
+                        }
+                        onValueChange={(v) =>
+                          patchInstant(
+                            "context_compaction_threshold",
+                            Number(v),
+                          )
+                        }
+                      >
+                        <SelectTrigger
+                          className="h-8 w-[190px] text-xs"
+                          aria-label={t("settings.contextSection")}
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {compactThresholdOptions.map((pct) => (
+                            <SelectItem key={pct} value={String(pct)}>
+                              {t("settings.compactAtOption", { pct })}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </SettingRow>
                 </div>
 
                 {/* Split CLI Harnesses (default first) vs Direct API */}
@@ -2808,25 +2955,31 @@ export function SettingsDialog({
                             </div>
                           </div>
 
-                          <div className="flex flex-col gap-1.5">
-                            <label className="text-[11px] font-medium text-fg-muted">
-                              {t("settings.apiBaseUrlLabel")}
-                            </label>
-                            <Input
-                              disabled={!canEditServerFields}
-                              value={cfg.base_url}
-                              onChange={(e) =>
-                                updateApiVendor(vendor.id, {
-                                  base_url: e.target.value,
-                                })
-                              }
-                              placeholder={
-                                st?.default_base_url ||
-                                t("settings.apiBaseUrlLabel")
-                              }
-                              className="h-8 font-mono text-[11px]"
-                            />
-                          </div>
+                          <CollapsibleSection
+                            key={vendor.id}
+                            label={t("settings.advanced")}
+                            defaultOpen={cfg.base_url.trim().length > 0}
+                          >
+                            <div className="flex flex-col gap-1.5">
+                              <label className="text-[11px] font-medium text-fg-muted">
+                                {t("settings.apiBaseUrlLabel")}
+                              </label>
+                              <Input
+                                disabled={!canEditServerFields}
+                                value={cfg.base_url}
+                                onChange={(e) =>
+                                  updateApiVendor(vendor.id, {
+                                    base_url: e.target.value,
+                                  })
+                                }
+                                placeholder={
+                                  st?.default_base_url ||
+                                  t("settings.apiBaseUrlLabel")
+                                }
+                                className="h-8 font-mono text-[11px]"
+                              />
+                            </div>
+                          </CollapsibleSection>
 
                           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
                             <div className="flex min-w-0 items-center gap-2">
@@ -2861,26 +3014,9 @@ export function SettingsDialog({
                                 </Badge>
                               )}
                             </div>
-                            <div className="flex items-center gap-2">
-                              {!isDirty && (
-                                <span className="text-[10px] text-fg-subtle">
-                                  {t("settings.apiSecurityNote")}
-                                </span>
-                              )}
-                              {isDirty && (
-                                <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
-                                  {t("settings.reset")}
-                                </Button>
-                              )}
-                              <Button
-                                variant={isDirty ? "default" : "secondary"}
-                                size="sm"
-                                disabled={!hasToken || saving || !isDirty}
-                                onClick={() => void handleSave()}
-                              >
-                                {saving ? t("settings.saving") : t("settings.save")}
-                              </Button>
-                            </div>
+                            <span className="text-[10px] text-fg-subtle">
+                              {t("settings.apiSecurityNote")}
+                            </span>
                           </div>
                         </Card>
                       );
@@ -2888,23 +3024,7 @@ export function SettingsDialog({
                   </TabsContent>
 
                   <TabsContent value="cli" className="mt-0 flex flex-col gap-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="text-xs font-semibold text-fg">
-                          {t("settings.providersTitle")}
-                        </span>
-                        <Badge
-                          variant="neutral"
-                          className="font-mono text-[10px]"
-                        >
-                          {t("settings.providersDetected", {
-                            ready: PROVIDER_CARDS.filter((p) =>
-                              cliSet.has(p.id),
-                            ).length,
-                            total: PROVIDER_CARDS.length,
-                          })}
-                        </Badge>
-                      </div>
+                    <div className="flex justify-end">
                       <Button
                         variant="outline"
                         size="sm"
@@ -2976,18 +3096,6 @@ export function SettingsDialog({
                               </Badge>
                             </div>
 
-                            <Input
-                              id={`settings-${provider.id}-bin`}
-                              value={binVal}
-                              disabled={!canEditServerFields}
-                              onChange={(e) =>
-                                updateDraft(provider.binKey, e.target.value)
-                              }
-                              placeholder={t("settings.providerPathPlaceholder", {
-                                bin: provider.defaultBin,
-                              })}
-                              className="h-8 font-mono text-[11px]"
-                            />
                             {pathLabel && (
                               <Tip label={pathLabel}>
                                 <div className="truncate text-[10px] text-fg-subtle">
@@ -2995,10 +3103,29 @@ export function SettingsDialog({
                                 </div>
                               </Tip>
                             )}
+                            <CollapsibleSection
+                              label={t("settings.customPath")}
+                              defaultOpen={binVal.trim().length > 0}
+                            >
+                              <Input
+                                id={`settings-${provider.id}-bin`}
+                                value={binVal}
+                                disabled={!canEditServerFields}
+                                onChange={(e) =>
+                                  updateDraft(provider.binKey, e.target.value)
+                                }
+                                placeholder={t(
+                                  "settings.providerPathPlaceholder",
+                                  { bin: provider.defaultBin },
+                                )}
+                                aria-label={`${providerName} ${t("settings.customPath")}`}
+                                className="h-8 font-mono text-[11px]"
+                              />
+                            </CollapsibleSection>
 
                             {provider.supportsKeepMcp && (
                               <div className="flex items-center justify-between gap-2 pt-0.5">
-                                <span className="truncate text-[11px] text-fg-muted">
+                                <span className="text-[11px] leading-snug text-fg-muted">
                                   {t("settings.providerKeepMcp")}
                                 </span>
                                 <Switch
@@ -3020,114 +3147,17 @@ export function SettingsDialog({
               </div>
             )}
 
-            {tab === "network" && (
+            {tab === "runtime" && (
               <div className="flex flex-col gap-5">
-                <SettingRow
-                  label={t("settings.autoSystemProxy")}
-                  description={t("settings.autoSystemProxyDesc")}
-                >
-                  <Switch
-                    checked={draft.auto_system_proxy}
-                    disabled={!canEditServerFields}
-                    onCheckedChange={(checked) =>
-                      patchInstant("auto_system_proxy", checked)
-                    }
-                    aria-label={t("settings.autoSystemProxy")}
-                  />
-                </SettingRow>
-
-                <div className="grid grid-cols-1 gap-3 border-t border-border pt-5 min-[520px]:grid-cols-2">
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="settings-http-proxy"
-                      className="font-mono text-[11px] font-medium text-fg-muted"
-                    >
-                      {t("settings.httpProxy")}
-                    </label>
-                    <Input
-                      id="settings-http-proxy"
-                      value={draft.http_proxy}
-                      disabled={!canEditServerFields}
-                      onChange={(e) =>
-                        updateDraft("http_proxy", e.target.value)
-                      }
-                      placeholder={t("settings.proxyPlaceholder")}
-                      className="font-mono"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="settings-https-proxy"
-                      className="font-mono text-[11px] font-medium text-fg-muted"
-                    >
-                      {t("settings.httpsProxy")}
-                    </label>
-                    <Input
-                      id="settings-https-proxy"
-                      value={draft.https_proxy}
-                      disabled={!canEditServerFields}
-                      onChange={(e) =>
-                        updateDraft("https_proxy", e.target.value)
-                      }
-                      placeholder={t("settings.proxyPlaceholder")}
-                      className="font-mono"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="settings-all-proxy"
-                      className="font-mono text-[11px] font-medium text-fg-muted"
-                    >
-                      {t("settings.allProxy")}
-                    </label>
-                    <Input
-                      id="settings-all-proxy"
-                      value={draft.all_proxy}
-                      disabled={!canEditServerFields}
-                      onChange={(e) => updateDraft("all_proxy", e.target.value)}
-                      placeholder="socks5h://127.0.0.1:7890"
-                      className="font-mono"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="settings-no-proxy"
-                      className="font-mono text-[11px] font-medium text-fg-muted"
-                    >
-                      {t("settings.noProxy")}
-                    </label>
-                    <Input
-                      id="settings-no-proxy"
-                      value={draft.no_proxy}
-                      disabled={!canEditServerFields}
-                      onChange={(e) => updateDraft("no_proxy", e.target.value)}
-                      placeholder={t("settings.noProxyPlaceholder")}
-                      className="font-mono"
-                    />
-                  </div>
+                <div className="text-sm font-semibold text-fg">
+                  {t("settings.tabSandbox")}
                 </div>
-
-                <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-bg-base/50 p-3 text-[11px] font-mono text-fg-muted">
-                  <div>CLI: {effectiveCliProxy}</div>
-                  <div>API: {effectiveApiProxy}</div>
-                </div>
-
-                <div className="flex items-start gap-2.5 rounded-lg border border-status-ok/30 bg-status-ok-soft p-3 text-xs text-status-ok">
-                  <ShieldCheck className="h-4 w-4 shrink-0 mt-0.5" />
-                  <span className="leading-relaxed">
-                    {t("settings.offlineProxyNote")}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {tab === "sandbox" && (
-              <div className="flex flex-col gap-5">
+                <div className="flex flex-col gap-2">
                 <SettingRow
                   label={t("settings.defaultSandbox")}
                   description={t("settings.defaultSandboxDesc")}
                 >
-                  <div className="w-full min-[520px]:w-[160px]">
+                  <div className="w-full min-[520px]:w-[230px]">
                     <Select
                       value={draft.default_sandbox_tier}
                       disabled={!canEditServerFields}
@@ -3137,10 +3167,10 @@ export function SettingsDialog({
                           draft.default_sandbox_tier === "native" &&
                           nextTier === "local"
                         ) {
-                          setPendingSandboxDowngrade(true);
+                          setPendingSandboxDowngrade({ target: "default" });
                           return;
                         }
-                        patchInstant("default_sandbox_tier", nextTier);
+                        void patchInstant("default_sandbox_tier", nextTier);
                       }}
                     >
                       <SelectTrigger aria-label={t("settings.defaultSandbox")}>
@@ -3148,109 +3178,69 @@ export function SettingsDialog({
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="native">
-                          {t("settings.sandboxNativeHonest")}
+                          {t("settings.sandboxNativeShort")}
                         </SelectItem>
                         <SelectItem value="local">
-                          {t("settings.sandboxLocalHonest")}
+                          {t("settings.sandboxLocalShort")}
                         </SelectItem>
                       </SelectContent>
                     </Select>
                   </div>
                 </SettingRow>
+                <p className="text-[11px] leading-relaxed text-fg-muted">
+                  {draft.default_sandbox_tier === "local"
+                    ? t("settings.sandboxLocalHonest")
+                    : t("settings.sandboxNativeHonest")}
+                </p>
+                </div>
 
                 <SettingRow
                   label={t("settings.maxConcurrency")}
                   description={t("settings.maxConcurrencyDesc")}
                 >
-                  <div className="flex items-center gap-2">
-                    <Button
-                      variant="outline"
-                      size="icon-sm"
-                      disabled={
-                        !canEditServerFields || draft.max_concurrency <= 1
-                      }
-                      onClick={() =>
-                        updateDraft(
-                          "max_concurrency",
-                          Math.max(1, draft.max_concurrency - 1),
-                        )
-                      }
-                      aria-label="-"
-                    >
-                      -
-                    </Button>
-                    <Input
-                      type="number"
+                  <div className="flex w-full items-center gap-3 min-[520px]:w-[230px]">
+                    <Slider
                       min={1}
                       max={8}
-                      value={draft.max_concurrency}
+                      step={1}
+                      value={[draft.max_concurrency]}
                       disabled={!canEditServerFields}
-                      onChange={(e) => {
-                        const num = parseInt(e.target.value, 10);
-                        if (Number.isFinite(num)) {
-                          updateDraft(
-                            "max_concurrency",
-                            Math.min(8, Math.max(1, num)),
-                          );
-                        }
-                      }}
-                      className="w-16 text-center font-mono"
+                      onValueChange={([next]) =>
+                        updateDraft("max_concurrency", next)
+                      }
                       aria-label={t("settings.maxConcurrency")}
                     />
-                    <Button
-                      variant="outline"
-                      size="icon-sm"
-                      disabled={
-                        !canEditServerFields || draft.max_concurrency >= 8
-                      }
-                      onClick={() =>
-                        updateDraft(
-                          "max_concurrency",
-                          Math.min(8, draft.max_concurrency + 1),
-                        )
-                      }
-                      aria-label="+"
+                    <Badge
+                      variant="neutral"
+                      className="min-w-7 shrink-0 justify-center font-mono tabular-nums"
                     >
-                      +
-                    </Button>
+                      {draft.max_concurrency}
+                    </Badge>
                   </div>
                 </SettingRow>
 
-                <div className="grid grid-cols-1 gap-3 border-t border-border pt-5 min-[520px]:grid-cols-2">
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="settings-verify-program"
-                      className="text-xs font-medium text-fg"
-                    >
-                      {t("settings.defaultVerifyProgram")}
-                    </label>
-                    <Input
-                      id="settings-verify-program"
-                      value={draft.default_verify_program}
-                      disabled={!canEditServerFields}
-                      onChange={(e) =>
-                        updateDraft("default_verify_program", e.target.value)
-                      }
-                      placeholder={t("settings.verifyProgramPlaceholder")}
-                      className="font-mono"
-                    />
-                  </div>
-                  <div className="flex flex-col gap-1.5">
-                    <label
-                      htmlFor="settings-verify-args"
-                      className="text-xs font-medium text-fg"
-                    >
-                      {t("settings.defaultVerifyArgs")}
-                    </label>
-                    <Input
-                      id="settings-verify-args"
-                      value={verifyArgsText}
-                      disabled={!canEditServerFields}
-                      onChange={(e) => setVerifyArgsText(e.target.value)}
-                      placeholder={t("settings.verifyArgsPlaceholder")}
-                      className="font-mono"
-                    />
-                  </div>
+                <div className="flex flex-col gap-1.5 border-t border-border pt-5">
+                  <label
+                    htmlFor="settings-verify-command"
+                    className="text-xs font-medium text-fg"
+                  >
+                    {t("settings.defaultVerifyCommand")}
+                  </label>
+                  <Input
+                    id="settings-verify-command"
+                    value={verifyCommandText}
+                    disabled={!canEditServerFields}
+                    onChange={(e) => setVerifyCommandText(e.target.value)}
+                    placeholder={t("settings.verifyCommandPlaceholder")}
+                    aria-describedby="settings-verify-command-desc"
+                    className="font-mono"
+                  />
+                  <p
+                    id="settings-verify-command-desc"
+                    className="text-[11px] text-fg-muted"
+                  >
+                    {t("settings.defaultVerifyCommandDesc")}
+                  </p>
                 </div>
 
                 {/* Read-only Kernel Safety Locks */}
@@ -3266,13 +3256,10 @@ export function SettingsDialog({
                   </div>
                   <div className="mt-1 flex flex-col gap-1.5">
                     <LockLine
-                      label={t("settings.lockUntrusted", {
-                        tier:
-                          locks.untrusted_min_sandbox.toLowerCase() === "native"
-                            ? "Native"
-                            : locks.untrusted_min_sandbox,
-                      })}
-                      active
+                      label={t("settings.lockUntrusted")}
+                      active={
+                        locks.untrusted_min_sandbox.toLowerCase() === "native"
+                      }
                     />
                     <LockLine
                       label={t("settings.lockZeroVerify")}
@@ -3283,6 +3270,50 @@ export function SettingsDialog({
                       active={locks.offline_verify_no_proxy}
                     />
                   </div>
+                </div>
+
+                <Separator />
+
+                <div className="text-sm font-semibold text-fg">
+                  {t("settings.tabNetwork")}
+                </div>
+                <SettingRow
+                  label={t("settings.autoSystemProxy")}
+                  description={t("settings.autoSystemProxyDesc")}
+                >
+                  <Switch
+                    checked={draft.auto_system_proxy}
+                    disabled={!canEditServerFields}
+                    onCheckedChange={(checked) =>
+                      patchInstant("auto_system_proxy", checked)
+                    }
+                    aria-label={t("settings.autoSystemProxy")}
+                  />
+                </SettingRow>
+                {draft.auto_system_proxy ? (
+                  <CollapsibleSection
+                    label={t("settings.manualProxy")}
+                    defaultOpen={PROXY_FIELDS.some(
+                      (field) => draft[field.key].trim().length > 0,
+                    )}
+                  >
+                    <ProxyFields
+                      draft={draft}
+                      disabled={!canEditServerFields}
+                      onChange={updateDraft}
+                    />
+                  </CollapsibleSection>
+                ) : (
+                  <ProxyFields
+                    draft={draft}
+                    disabled={!canEditServerFields}
+                    onChange={updateDraft}
+                  />
+                )}
+
+                <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-bg-base/50 p-3 text-[11px] font-mono text-fg-muted">
+                  <div>CLI: {effectiveCliProxy}</div>
+                  <div>API: {effectiveApiProxy}</div>
                 </div>
               </div>
             )}
@@ -3305,9 +3336,9 @@ export function SettingsDialog({
                 </div>
 
                 {draft.workflows.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-border bg-bg-base/50 p-6 text-center text-xs text-fg-subtle">
+                  <Card className="p-5 text-center text-xs text-fg-muted">
                     {t("settings.noWorkflows")}
-                  </div>
+                  </Card>
                 ) : (
                   <div className="flex flex-col gap-2.5">
                     {draft.workflows.map((wf) => {
@@ -3545,61 +3576,24 @@ export function SettingsDialog({
                                 </div>
                               )}
 
-                              <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
-                                <div className="flex flex-col gap-1">
-                                  <label className="text-[11px] font-medium text-fg-muted">
-                                    {t("settings.wfVerifyProgram")}
-                                  </label>
-                                  <Input
-                                    value={wf.verify_program}
-                                    onChange={(e) =>
-                                      updateWorkflow(wf.id, {
-                                        verify_program: e.target.value,
-                                      })
-                                    }
-                                    placeholder={t(
-                                      "settings.verifyProgramPlaceholder",
-                                    )}
-                                    className="font-mono"
-                                  />
-                                </div>
-                                <div className="flex flex-col gap-1">
-                                  <label className="text-[11px] font-medium text-fg-muted">
-                                    {t("settings.wfVerifyArgs")}
-                                  </label>
-                                  <Input
-                                    value={wfArgsDraft[wf.id] ?? ""}
-                                    onChange={(e) =>
-                                      setWfArgsDraft((prev) => ({
-                                        ...prev,
-                                        [wf.id]: e.target.value,
-                                      }))
-                                    }
-                                    placeholder={t(
-                                      "settings.verifyArgsPlaceholder",
-                                    )}
-                                    className="font-mono"
-                                  />
-                                </div>
-                              </div>
-
-                              <div className="flex items-center justify-end gap-1.5">
-                                {isDirty && (
-                                  <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
-                                    {t("settings.reset")}
-                                  </Button>
-                                )}
-                                <Button
-                                  variant={isDirty ? "default" : "secondary"}
-                                  size="sm"
-                                  disabled={saving}
-                                  onClick={() => {
-                                    if (isDirty) void handleSave();
-                                    else setEditingWorkflowId(null);
-                                  }}
-                                >
-                                  {isDirty ? t("settings.save") : t("settings.wfDone")}
-                                </Button>
+                              <div className="flex flex-col gap-1">
+                                <label className="text-[11px] font-medium text-fg-muted">
+                                  {t("settings.defaultVerifyCommand")}
+                                </label>
+                                <Input
+                                  value={wfCommandDraft[wf.id] ?? ""}
+                                  onChange={(e) =>
+                                    setWfCommandDraft((prev) => ({
+                                      ...prev,
+                                      [wf.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={t(
+                                    "settings.verifyCommandPlaceholder",
+                                  )}
+                                  aria-label={t("settings.defaultVerifyCommand")}
+                                  className="font-mono"
+                                />
                               </div>
                             </div>
                             </motion.div>
@@ -3683,9 +3677,9 @@ export function SettingsDialog({
                 )}
 
                 {draftBots.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-border bg-bg-base/50 p-6 text-center text-xs text-fg-subtle">
+                  <Card className="p-5 text-center text-xs text-fg-muted">
                     {t("settings.noBots")}
-                  </div>
+                  </Card>
                 ) : (
                   <div className="flex flex-col gap-2.5">
                     {draftBots.map((bot) => {
@@ -3765,7 +3759,12 @@ export function SettingsDialog({
                                 variant="ghost"
                                 size="icon-sm"
                                 disabled={!canEditServerFields}
-                                onClick={() => deleteBot(bot.id)}
+                                onClick={() =>
+                                  setPendingDeleteBot({
+                                    id: bot.id,
+                                    name: bot.name,
+                                  })
+                                }
                                 aria-label={t("common.delete")}
                               >
                                 <Trash className="h-3.5 w-3.5 text-status-danger" />
@@ -3861,21 +3860,32 @@ export function SettingsDialog({
                                       </label>
                                       <Select
                                         value={bot.sandbox_tier}
-                                        onValueChange={(v) =>
+                                        onValueChange={(v) => {
+                                          const nextTier = v as SandboxChoice;
+                                          if (
+                                            nextTier === "local" &&
+                                            bot.sandbox_tier !== "local"
+                                          ) {
+                                            setPendingSandboxDowngrade({
+                                              target: "bot",
+                                              botId: bot.id,
+                                            });
+                                            return;
+                                          }
                                           updateBot(bot.id, {
-                                            sandbox_tier: v as SandboxChoice,
-                                          })
-                                        }
+                                            sandbox_tier: nextTier,
+                                          });
+                                        }}
                                       >
                                         <SelectTrigger>
                                           <SelectValue />
                                         </SelectTrigger>
                                         <SelectContent>
                                           <SelectItem value="native">
-                                            {t("composer.sandboxNative")}
+                                            {t("settings.sandboxNativeShort")}
                                           </SelectItem>
                                           <SelectItem value="local">
-                                            {t("composer.sandboxLocal")}
+                                            {t("settings.sandboxLocalShort")}
                                           </SelectItem>
                                         </SelectContent>
                                       </Select>
@@ -3902,24 +3912,35 @@ export function SettingsDialog({
                                         bot.driver,
                                         effectiveModel,
                                       );
-                                    const allowedSoftOpts =
+                                    // A saved limit at or above the model window has no effect.
+                                    const savedLimit =
+                                      bot.soft_context_budget &&
+                                      bot.soft_context_budget < physicalWindow
+                                        ? bot.soft_context_budget
+                                        : null;
+                                    const limitOptions: number[] =
                                       SOFT_CONTEXT_BUDGET_OPTIONS.filter(
                                         (n) => n < physicalWindow,
                                       );
-                                    const softSelectValue =
-                                      bot.soft_context_budget &&
-                                      bot.soft_context_budget < physicalWindow
-                                        ? String(bot.soft_context_budget)
-                                        : "__auto__";
+                                    if (
+                                      savedLimit !== null &&
+                                      !limitOptions.includes(savedLimit)
+                                    ) {
+                                      limitOptions.push(savedLimit);
+                                    }
+                                    const effectiveLimit =
+                                      savedLimit === null
+                                        ? physicalWindow
+                                        : Math.max(savedLimit, MIN_CONTEXT_LIMIT);
                                     const showEffort =
                                       driverSupportsReasoningEffort(bot.driver);
                                     return (
+                                      <>
                                       <div
                                         className={cn(
                                           "grid grid-cols-1 gap-3",
-                                          showEffort
-                                            ? "min-[520px]:grid-cols-3"
-                                            : "min-[520px]:grid-cols-2",
+                                          showEffort &&
+                                            "min-[520px]:grid-cols-2",
                                         )}
                                       >
                                         <div className="flex flex-col gap-1">
@@ -3992,12 +4013,17 @@ export function SettingsDialog({
                                             </Select>
                                           </div>
                                         )}
+                                      </div>
                                         <div className="flex flex-col gap-1">
                                           <label className="text-[11px] font-medium text-fg-muted">
                                             {t("settings.botSoftContextBudget")}
                                           </label>
                                           <Select
-                                            value={softSelectValue}
+                                            value={
+                                              savedLimit === null
+                                                ? "__auto__"
+                                                : String(savedLimit)
+                                            }
                                             onValueChange={(v) =>
                                               updateBot(bot.id, {
                                                 soft_context_budget:
@@ -4022,7 +4048,7 @@ export function SettingsDialog({
                                                   },
                                                 )}
                                               </SelectItem>
-                                              {allowedSoftOpts.map((n) => (
+                                              {limitOptions.map((n) => (
                                                 <SelectItem
                                                   key={n}
                                                   value={String(n)}
@@ -4032,8 +4058,20 @@ export function SettingsDialog({
                                               ))}
                                             </SelectContent>
                                           </Select>
+                                          <p className="text-[11px] leading-relaxed text-fg-muted">
+                                            {draft.auto_compact_enabled === false
+                                              ? t("settings.botSoftContextHintOff")
+                                              : t("settings.botSoftContextHint", {
+                                                  pct: compactThreshold,
+                                                  at: formatContextK(
+                                                    (effectiveLimit *
+                                                      compactThreshold) /
+                                                      100,
+                                                  ),
+                                                })}
+                                          </p>
                                         </div>
-                                      </div>
+                                      </>
                                     );
                                   })()}
 
@@ -4103,29 +4141,6 @@ export function SettingsDialog({
                                       )}
                                     />
                                   </div>
-
-                                  <div className="flex items-center justify-end gap-1.5">
-                                    {isDirty && (
-                                      <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
-                                        {t("settings.reset")}
-                                      </Button>
-                                    )}
-                                    <Button
-                                      variant={isDirty ? "default" : "secondary"}
-                                      size="sm"
-                                      disabled={
-                                        saving ||
-                                        uploading ||
-                                        (isDirty && anyBotModelInvalid)
-                                      }
-                                      onClick={() => {
-                                        if (isDirty) void handleSave();
-                                        else setEditingBotId(null);
-                                      }}
-                                    >
-                                      {isDirty ? t("settings.save") : t("settings.wfDone")}
-                                    </Button>
-                                  </div>
                                 </div>
                               </motion.div>
                             )}
@@ -4141,15 +4156,95 @@ export function SettingsDialog({
             </motion.div>
             </AnimatePresence>
           </div>
-        </div>
 
-        {/* Per-card inline Save/Undo replaces the global bottom bar (Fable 5.2 Ruling B). */}
+          {/* One save bar for every pane, shown only while the draft differs from saved settings. */}
+          {isDirty && (
+            <div
+              data-testid="settings-save-bar"
+              className="flex shrink-0 items-center justify-between gap-3 border-t border-border bg-bg-surface px-5 py-2.5"
+            >
+              <span
+                role="status"
+                className="flex min-w-0 items-center gap-2 text-[11px] text-fg-muted"
+              >
+                <span
+                  aria-hidden
+                  className="h-1.5 w-1.5 shrink-0 rounded-full bg-status-warn"
+                />
+                <span className="truncate">
+                  {anyTrackerKeyBlocked
+                    ? t("settings.trackerVerifyRequired")
+                    : t("settings.unsaved")}
+                </span>
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  disabled={saving || uploading}
+                  onClick={handleReset}
+                >
+                  {t("settings.reset")}
+                </Button>
+                <Button
+                  type="button"
+                  variant="default"
+                  size="sm"
+                  disabled={
+                    !hasToken ||
+                    saving ||
+                    uploading ||
+                    anyTrackerKeyBlocked ||
+                    anyBotModelInvalid
+                  }
+                  onClick={() => void handleSave()}
+                >
+                  {saving ? t("settings.saving") : t("settings.save")}
+                </Button>
+              </div>
+            </div>
+          )}
+          </div>
+        </div>
       </DialogContent>
     </Dialog>
 
     <AlertDialog
-      open={pendingSandboxDowngrade}
-      onOpenChange={setPendingSandboxDowngrade}
+      open={pendingDeleteBot !== null}
+      onOpenChange={(next) => {
+        if (!next) setPendingDeleteBot(null);
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>
+            {t("settings.deleteBotTitle", { name: pendingDeleteBot?.name ?? "" })}
+          </AlertDialogTitle>
+          <AlertDialogDescription>
+            {t("settings.deleteBotDesc")}
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+          <Button
+            variant="danger"
+            onClick={() => {
+              if (pendingDeleteBot) deleteBot(pendingDeleteBot.id);
+              setPendingDeleteBot(null);
+            }}
+          >
+            {t("settings.deleteBotConfirm")}
+          </Button>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+
+    <AlertDialog
+      open={pendingSandboxDowngrade !== null}
+      onOpenChange={(next) => {
+        if (!next) setPendingSandboxDowngrade(null);
+      }}
     >
       <AlertDialogContent>
         <AlertDialogHeader>
@@ -4163,8 +4258,14 @@ export function SettingsDialog({
           <Button
             variant="danger"
             onClick={() => {
-              setPendingSandboxDowngrade(false);
-              patchInstant("default_sandbox_tier", "local");
+              if (pendingSandboxDowngrade?.target === "bot") {
+                updateBot(pendingSandboxDowngrade.botId, {
+                  sandbox_tier: "local",
+                });
+              } else if (pendingSandboxDowngrade) {
+                void patchInstant("default_sandbox_tier", "local");
+              }
+              setPendingSandboxDowngrade(null);
             }}
           >
             {t("settings.sandboxDowngradeConfirm")}
@@ -4212,9 +4313,11 @@ export function SettingsDialog({
                 return;
               }
               const act = pendingAction;
-              await handleSave();
+              const saved = await handleSave();
               setConfirmDiscardOpen(false);
               setPendingAction(null);
+              // Keep the dialog and its draft when the save failed.
+              if (!saved) return;
               onOpenChange(false);
               if (act === "createBot") onRequestCreateBot?.();
             }}
@@ -4285,6 +4388,92 @@ function SettingRow({
   );
 }
 
+function CollapsibleSection({
+  label,
+  defaultOpen = false,
+  children,
+}: {
+  label: string;
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <Collapsible open={open} onOpenChange={setOpen}>
+      <CollapsibleTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="-ml-1.5 h-7 gap-1 px-1.5 text-[11px] font-normal text-fg-muted hover:text-fg"
+        >
+          <CaretDown
+            className={cn(
+              "h-3 w-3 transition-transform duration-150",
+              !open && "-rotate-90",
+            )}
+          />
+          {label}
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="pt-1.5">{children}</CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+type ProxyKey = "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy";
+
+const PROXY_FIELDS: ReadonlyArray<{
+  key: ProxyKey;
+  id: string;
+  labelKey: TranslationKey;
+}> = [
+  { key: "http_proxy", id: "settings-http-proxy", labelKey: "settings.httpProxy" },
+  { key: "https_proxy", id: "settings-https-proxy", labelKey: "settings.httpsProxy" },
+  { key: "all_proxy", id: "settings-all-proxy", labelKey: "settings.allProxy" },
+  { key: "no_proxy", id: "settings-no-proxy", labelKey: "settings.noProxy" },
+];
+
+function ProxyFields({
+  draft,
+  disabled,
+  onChange,
+}: {
+  draft: UserSettings;
+  disabled: boolean;
+  onChange: (key: ProxyKey, value: string) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
+      {PROXY_FIELDS.map((field) => (
+        <div key={field.key} className="flex flex-col gap-1.5">
+          <label
+            htmlFor={field.id}
+            className="font-mono text-[11px] font-medium text-fg-muted"
+          >
+            {t(field.labelKey)}
+          </label>
+          <Input
+            id={field.id}
+            value={draft[field.key]}
+            disabled={disabled}
+            onChange={(e) => onChange(field.key, e.target.value)}
+            placeholder={
+              field.key === "all_proxy"
+                ? "socks5h://127.0.0.1:7890"
+                : field.key === "no_proxy"
+                  ? t("settings.noProxyPlaceholder")
+                  : t("settings.proxyPlaceholder")
+            }
+            className="font-mono"
+          />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function LockLine({ label, active }: { label: string; active: boolean }) {
   return (
     <div className="flex items-center gap-2 text-[11px] text-fg">
@@ -4294,7 +4483,7 @@ function LockLine({ label, active }: { label: string; active: boolean }) {
           active ? "text-status-ok" : "text-fg-subtle",
         )}
       />
-      <span className="font-mono">{label}</span>
+      <span>{label}</span>
     </div>
   );
 }

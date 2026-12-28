@@ -14,6 +14,7 @@ import {
   formatContextK,
   getDriverModelPresets,
   isValidModelIdInput,
+  resolveModelContextWindow,
 } from "@/lib/models";
 import { cn } from "@/lib/utils";
 
@@ -111,11 +112,9 @@ export function BotModelPicker({
           {presets.map((p) => (
             <SelectItem key={p.value} value={p.value}>
               <span className="font-mono text-[11px]">{p.label}</span>
-              {p.contextK ? (
-                <span className="ml-1.5 text-[10px] text-fg-subtle">
-                  {formatContextK(p.contextK * 1000)}
-                </span>
-              ) : null}
+              <span className="ml-1.5 text-[10px] text-fg-subtle">
+                {formatContextK(resolveModelContextWindow(driver, p.value))}
+              </span>
             </SelectItem>
           ))}
           <SelectItem value={CUSTOM_MODEL_VALUE}>

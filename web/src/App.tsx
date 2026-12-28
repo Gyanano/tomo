@@ -32,7 +32,6 @@ import type {
   LiveDiffResponse,
   ProjectSummary,
   ResolvedTheme,
-  SuperAgentRouterMode,
   ThemeMode,
   TrackerProviderId,
   TrackerStatus,
@@ -96,8 +95,10 @@ import type { BotRolePreset } from "@/lib/avatar-kit";
 import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
 import { VIEW_TRANSITION } from "@/lib/motion";
 import { isNoCodeAttempt } from "@/lib/mergeReadiness";
+import { stripAttentionPrefix } from "@/lib/noise";
 import {
   buildThreadSummaries,
+  classifyAttention,
   getAttemptDiff,
   getAttemptDriverState,
   getAttemptEvents,
@@ -1217,17 +1218,14 @@ export function App() {
   const pendingHumanCount = useMemo(() => {
     const workItemIds = new Set(threads.map((th) => th.workItemId));
     const attemptIds = new Set(threads.flatMap((th) => th.attemptIds));
-    const orphans = getPendingAttentionItems(views).filter(
-      ({ attention }) =>
-        !(
-          attention.work_item_id !== undefined &&
-          workItemIds.has(attention.work_item_id)
-        ) &&
-        !(
-          attention.attempt_id !== undefined &&
-          attemptIds.has(attention.attempt_id)
-        ),
-    );
+    const orphans = getPendingAttentionItems(views).filter((item) => {
+      const { work_item_id, attempt_id } = item.attention;
+      return (
+        classifyAttention(views, item) !== "result" &&
+        !(work_item_id !== undefined && workItemIds.has(work_item_id)) &&
+        !(attempt_id !== undefined && attemptIds.has(attempt_id))
+      );
+    });
     return threads.filter((th) => th.needsAttention).length + orphans.length;
   }, [threads, views]);
   const runningThreadCount = useMemo(
@@ -1259,7 +1257,8 @@ export function App() {
       const first = newlyAdded[0];
       const body =
         newlyAdded.length === 1
-          ? stripMarkdown(first.attention.summary) || t("inbox.needsDecision")
+          ? stripMarkdown(stripAttentionPrefix(first.attention.summary)) ||
+            t("inbox.needsDecision")
           : t("desktop.blockingNotificationMany", {
               count: newlyAdded.length,
             });
@@ -3015,15 +3014,25 @@ export function App() {
             <DagView
               views={views}
               settings={settings}
+              chatState={chatState}
+              hasToken={hasToken}
+              busyAction={busyAction}
               onOpenAttempt={handleOpenAttempt}
               onSelectThread={handleSelectThread}
               onAddDependentTask={(parentId) => handleNewThread([parentId])}
+              onJumpToChat={handleSelectChannel}
+              onApprove={(item) => void handleApprove(item)}
+              onOpenVerifyMerge={openVerifyMerge}
+              onAdoptDecision={handleAdoptDecision}
             />
           ) : (
             <TimelineView
               views={views}
               settings={settings}
+              chatState={chatState}
               onOpenAttempt={handleOpenAttempt}
+              onSelectThread={handleSelectThread}
+              onJumpToChat={handleSelectChannel}
             />
           )}
         </motion.div>
@@ -3360,16 +3369,6 @@ export function App() {
               redetecting={redetecting}
               currentLanguage={languageSetting}
               currentTheme={themeMode}
-              superagentAutoDispatch={
-                chatState?.superagent_auto_dispatch ?? false
-              }
-              superagentRouterMode={chatState?.superagent_router_mode ?? "auto"}
-              onSuperagentAutoDispatchChange={(next) =>
-                void handleUpdateChatOrg({ superagent_auto_dispatch: next })
-              }
-              onSuperagentRouterModeChange={(mode: SuperAgentRouterMode) =>
-                void handleUpdateChatOrg({ superagent_router_mode: mode })
-              }
               onLiveLanguageChange={handleLiveLanguageChange}
               onLiveThemeChange={setThemeMode}
               onSave={handleSaveSettings}

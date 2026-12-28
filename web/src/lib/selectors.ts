@@ -18,9 +18,65 @@ export interface ThreadSummary {
   drivers: string[];
   isRunning: boolean;
   isReviewing: boolean;
+  /** True only when `attentionKind` is `decision`. */
   needsAttention: boolean;
+  attentionKind: "decision" | "result" | null;
   changedFilesCount: number;
   group: "attention" | "active" | "completed";
+}
+
+export type AttentionClass = "permission" | "review" | "result" | "incident";
+
+/** True once a candidate commit exists and it changes no files. */
+export function isNoCodeAttempt(
+  diff?: {
+    candidate_oid?: string | null;
+    changed_paths?: string[];
+  } | null,
+): boolean {
+  return (
+    Boolean(diff?.candidate_oid) && (diff?.changed_paths?.length ?? 0) === 0
+  );
+}
+
+/** Separates delivered answers (`result`) from items that need a human decision. */
+export function classifyAttention(
+  views: ViewsSnapshot | null,
+  item: InboxItem,
+): AttentionClass {
+  const att = item.attention;
+  if (typeof att.request_id === "number" || Boolean(att.manifest_digest_hex)) {
+    return "permission";
+  }
+  if (att.dedupe_key.startsWith("review-ready:")) {
+    const diff =
+      typeof att.attempt_id === "number"
+        ? getAttemptDiff(views, att.attempt_id)
+        : null;
+    if ((diff?.changed_paths.length ?? 0) > 0) return "review";
+    if (isNoCodeAttempt(diff)) return "result";
+  }
+  return "incident";
+}
+
+/** The first visible task that is blocked and depends on this one. */
+export function getBlockedDependentId(
+  views: ViewsSnapshot | null,
+  workItemId: number,
+): number | null {
+  if (!views) return null;
+  const hidden = getHiddenWorkItemSet(views);
+  const dependent = Object.values(views.dag.nodes)
+    .sort((a, b) => a.work_item_id - b.work_item_id)
+    .find(
+      (n) =>
+        n.dependencies.includes(workItemId) &&
+        !hidden.has(n.work_item_id) &&
+        normalizeLifecycleState(
+          views.diffs.work_items[String(n.work_item_id)]?.state ?? n.state,
+        ) === "blocked",
+    );
+  return dependent?.work_item_id ?? null;
 }
 
 export function isTerminalState(state: string): boolean {
@@ -49,6 +105,46 @@ export function normalizeLifecycleState(raw: string): string {
   return raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
 }
 
+/** True once the work item is terminal or a winning attempt was chosen. */
+export function isWorkItemSettled(
+  views: ViewsSnapshot | null,
+  workItemId: number,
+  state?: string,
+): boolean {
+  const key = String(workItemId);
+  const wi = views?.diffs.work_items[key];
+  return (
+    isTerminalState(state ?? wi?.state ?? views?.dag.nodes[key]?.state ?? "") ||
+    typeof wi?.winner_attempt_id === "number"
+  );
+}
+
+/** Mirrors the kernel's `is_abortable`: a failed attempt stays abortable while its task is open. */
+export function isAttemptAbortable(
+  views: ViewsSnapshot | null,
+  attemptId: number,
+): boolean {
+  if (!views) return false;
+  const diff = views.diffs.attempts[String(attemptId)];
+  const node = Object.values(views.dag.nodes).find((n) =>
+    n.attempts.some((a) => a.attempt_id === attemptId),
+  );
+  const state =
+    diff?.state ??
+    node?.attempts.find((a) => a.attempt_id === attemptId)?.state;
+  if (state === undefined) return false;
+  const workItemId =
+    diff?.work_item_id ??
+    node?.work_item_id ??
+    views.attempt_meta?.[String(attemptId)]?.work_item_id;
+  if (workItemId !== undefined && isWorkItemSettled(views, workItemId)) {
+    return false;
+  }
+  return (
+    !isTerminalState(state) || normalizeLifecycleState(state) === "failed"
+  );
+}
+
 /**
  * Computes a single consistent display state for a WorkItem across Board,
  * Task Flow, Timeline, and Thread headers so a settled attempt never leaves
@@ -65,6 +161,8 @@ export function resolveEffectiveWorkItemState(
     fallbackState ||
     "Unknown";
   if (!views) return wiState;
+  // A finished or adopted work item never downgrades to an attempt's leftover state.
+  if (isWorkItemSettled(views, workItemId, wiState)) return wiState;
 
   const attemptIds = getAttemptIdsForWorkItem(views, workItemId);
   if (attemptIds.length === 0) return wiState;
@@ -212,6 +310,29 @@ export function getAttemptPendingAttention(
   );
 }
 
+/** Open inbox items per visible, unsettled work item. Blocking items come first. */
+export function getOpenAttentionByWorkItem(
+  views: ViewsSnapshot | null,
+): Map<number, InboxItem[]> {
+  const out = new Map<number, InboxItem[]>();
+  if (!views) return out;
+  const hidden = getHiddenWorkItemSet(views);
+  for (const item of getPendingAttentionItems(views)) {
+    const { work_item_id, attempt_id } = item.attention;
+    const wid =
+      work_item_id ??
+      (typeof attempt_id === "number"
+        ? views.diffs.attempts[String(attempt_id)]?.work_item_id
+        : undefined);
+    if (typeof wid !== "number" || hidden.has(wid)) continue;
+    if (isWorkItemSettled(views, wid)) continue;
+    const list = out.get(wid);
+    if (list) list.push(item);
+    else out.set(wid, [item]);
+  }
+  return out;
+}
+
 export function getAttemptWorkspaceId(
   views: ViewsSnapshot | null,
   attemptId: number,
@@ -258,16 +379,6 @@ export function buildThreadSummaries(
 
   const hidden = getHiddenWorkItemSet(views);
   const pendingItems = getPendingAttentionItems(views);
-  const attentionWorkItems = new Set<number>();
-  const attentionAttempts = new Set<number>();
-  for (const item of pendingItems) {
-    if (typeof item.attention.work_item_id === "number") {
-      attentionWorkItems.add(item.attention.work_item_id);
-    }
-    if (typeof item.attention.attempt_id === "number") {
-      attentionAttempts.add(item.attention.attempt_id);
-    }
-  }
 
   const workItemIds = new Set<number>();
   for (const wi of Object.values(views.diffs.work_items)) {
@@ -297,7 +408,16 @@ export function buildThreadSummaries(
     let isRunning = false;
     let isReviewing = false;
     let changedFilesCount = 0;
-    let hasAttemptAttention = false;
+    const items = pendingItems.filter(
+      ({ attention }) =>
+        attention.work_item_id === wiId ||
+        (typeof attention.attempt_id === "number" &&
+          attemptIds.includes(attention.attempt_id)),
+    );
+    const isResult = (item: InboxItem) =>
+      classifyAttention(views, item) === "result";
+    let hasDecision = items.some((item) => !isResult(item));
+    let hasResult = items.some(isResult);
 
     for (const aid of attemptIds) {
       driverSet.add(getAttemptDriver(views, aid));
@@ -307,24 +427,37 @@ export function buildThreadSummaries(
       if (isAttemptReviewing(views, aid)) {
         isReviewing = true;
       }
-      if (attentionAttempts.has(aid)) {
-        hasAttemptAttention = true;
-      }
       const ad = views.diffs.attempts[String(aid)];
       if (ad) {
         changedFilesCount = Math.max(changedFilesCount, ad.changed_paths.length);
-        if (ad.state.toLowerCase().includes("waitinghuman")) {
-          hasAttemptAttention = true;
+        if (
+          ad.state.toLowerCase().includes("waitinghuman") &&
+          !items.some((item) => item.attention.attempt_id === aid)
+        ) {
+          if (isNoCodeAttempt(ad)) hasResult = true;
+          else hasDecision = true;
         }
       }
     }
+    if (
+      !hasDecision &&
+      !hasResult &&
+      state.toLowerCase().includes("waitinghuman")
+    ) {
+      hasDecision = true;
+    }
 
     const wiTerminal = isTerminalState(state);
-    const needsAttention =
-      !wiTerminal &&
-      (attentionWorkItems.has(wiId) ||
-        hasAttemptAttention ||
-        state.toLowerCase().includes("waitinghuman"));
+    let attentionKind: ThreadSummary["attentionKind"] = null;
+    if (!wiTerminal) {
+      if (hasDecision) attentionKind = "decision";
+      else if (hasResult) {
+        // A delivered answer needs a decision only while another task waits for it.
+        attentionKind =
+          getBlockedDependentId(views, wiId) !== null ? "decision" : "result";
+      }
+    }
+    const needsAttention = attentionKind === "decision";
 
     const tone = stateTone(state);
     let group: ThreadSummary["group"] = "active";
@@ -345,6 +478,7 @@ export function buildThreadSummaries(
       isRunning,
       isReviewing,
       needsAttention,
+      attentionKind,
       changedFilesCount,
       group,
     });

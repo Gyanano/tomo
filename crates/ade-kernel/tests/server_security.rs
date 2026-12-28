@@ -5230,10 +5230,10 @@ async fn r2_02_partial_over_budget_dag_step_stays_failed_and_is_not_dispatched()
                     step_index: 1,
                     bot_id: "bot-arch".to_string(),
                     bot_name: "阿克".to_string(),
-                    driver: "deepseek_api".to_string(),
+                    driver: "mock".to_string(),
                     action: DispatchAction::CreateWorkItem,
                     title: "Oversized step".to_string(),
-                    prompt: "a".repeat(420_000),
+                    prompt: "a".repeat(560_000),
                     depends_on_steps: vec![],
                     best_of_n: 1,
                     candidate_drivers: vec![],
@@ -5302,7 +5302,7 @@ async fn r2_02_partial_over_budget_dag_step_stays_failed_and_is_not_dispatched()
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body_json: serde_json::Value =
-        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        serde_json::from_slice(&to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap()).unwrap();
     let steps = body_json["message"]["dispatch"]["steps"]
         .as_array()
         .expect("steps array");

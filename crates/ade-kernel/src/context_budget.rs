@@ -71,41 +71,54 @@ pub fn estimate_tokens(text: &str) -> u64 {
     (ascii_tok + non_ascii_tok).max(1)
 }
 
-/// Returns a realistic physical context window size (in tokens) for the given driver/model pair.
+/// Context windows (in tokens) by model ID prefix. The first match wins, so a longer prefix must
+/// precede any shorter prefix it extends.
+pub const MODEL_CONTEXT_PREFIXES: &[(&str, u64)] = &[
+    ("claude-haiku-4", 200_000),
+    ("claude-", 1_000_000),
+    ("gpt-5.4-mini", 400_000),
+    ("gpt-6", 1_000_000),
+    ("gpt-5", 1_000_000),
+    ("gpt-4.1", 1_000_000),
+    ("astra", 1_000_000),
+    ("o3", 200_000),
+    ("o4", 200_000),
+    ("gemini", 1_000_000),
+    ("deepseek", 1_000_000),
+];
+
+/// Codex CLI default window. `CodexDriver` never passes `model_context_window`, so larger API
+/// windows are not reachable through the CLI.
+pub const CODEX_CLI_CONTEXT_WINDOW: u64 = 272_000;
+
+/// Returns the physical context window size (in tokens) for the given driver/model pair.
 pub fn model_context_window(driver: &str, model: &str) -> u64 {
     let d = driver.trim().to_ascii_lowercase();
     let m = model.trim().to_ascii_lowercase();
-    // Prefer explicit model ID hints first.
-    if m.contains("gemini") || m.contains("gpt-4.1") {
-        return 1_000_000;
+    // Strip any `vendor/` prefix, e.g. `anthropic/claude-sonnet-4-6`.
+    let bare = m.rsplit('/').next().unwrap_or_default();
+    let is_codex = d.contains("codex");
+    let known = MODEL_CONTEXT_PREFIXES
+        .iter()
+        .find(|(prefix, _)| bare.starts_with(prefix))
+        .map(|(_, window)| *window);
+    if let Some(window) = known {
+        return if is_codex {
+            window.min(CODEX_CLI_CONTEXT_WINDOW)
+        } else {
+            window
+        };
     }
-    if m.contains("deepseek") {
-        return 128_000;
+    // Driver defaults apply when the model is empty or unrecognized.
+    if d == "agy" || d.contains("gemini") || d.contains("deepseek") {
+        1_000_000
+    } else if is_codex {
+        CODEX_CLI_CONTEXT_WINDOW
+    } else if d.contains("claude") || d.contains("anthropic") || d.contains("openai") {
+        200_000
+    } else {
+        128_000
     }
-    if m.contains("claude")
-        || m.contains("gpt-5")
-        || m.contains("gpt-6")
-        || m.contains("astra")
-        || m.contains("o3")
-        || m.contains("o4")
-    {
-        return 200_000;
-    }
-    // Fall back to driver defaults when no explicit model override is set.
-    if d.contains("gemini") || d == "agy" {
-        return 1_000_000;
-    }
-    if d.contains("deepseek") {
-        return 128_000;
-    }
-    if d.contains("claude")
-        || d.contains("anthropic")
-        || d.contains("codex")
-        || d.contains("openai")
-    {
-        return 200_000;
-    }
-    128_000
 }
 
 fn effective_context_window(
@@ -396,7 +409,7 @@ mod tests {
         assert_eq!(router.budget_kind, "router");
         assert_eq!(router.context_window, SUPERAGENT_ROUTER_SOFT_BUDGET);
 
-        // Soft cap cannot exceed physical model window (200k for claude).
+        // Soft cap cannot exceed the physical model window (1M for claude-sonnet-4-6).
         let clamped_up = compute_channel_budget(
             "bot:arch",
             &msgs,
@@ -405,10 +418,10 @@ mod tests {
             "claude",
             "claude-sonnet-4-6",
             75,
-            Some(1_000_000),
+            Some(2_000_000),
         );
-        assert_eq!(clamped_up.context_window, 200_000);
-        assert_eq!(clamped_up.soft_context_budget, Some(200_000));
+        assert_eq!(clamped_up.context_window, 1_000_000);
+        assert_eq!(clamped_up.soft_context_budget, Some(1_000_000));
 
         // Downward soft cap works cleanly.
         let clamped_down = compute_channel_budget(
@@ -424,12 +437,7 @@ mod tests {
         assert_eq!(clamped_down.context_window, 64_000);
         assert_eq!(clamped_down.soft_context_budget, Some(64_000));
 
-        // Model-specific window detection.
-        assert_eq!(model_context_window("codex", "gpt-4.1"), 1_000_000);
-        assert_eq!(model_context_window("openai_api", "deepseek-chat"), 128_000);
-        assert_eq!(model_context_window("codex", "gpt-6.3-astra"), 200_000);
-
-        // SuperAgent compacts against its 12k router budget rather than default_driver's 200k.
+        // SuperAgent compacts against its 12k router budget rather than the driver's window.
         let router_msgs: Vec<ChatMessage> = (1..=12)
             .map(|i| mk_msg(i, "user", &"a".repeat(3800)))
             .collect();
@@ -445,6 +453,48 @@ mod tests {
             None,
         );
         assert!(router_compacted.is_some());
+    }
+
+    #[test]
+    fn model_context_window_uses_model_prefix_then_driver_default() {
+        for (driver, model, expected) in [
+            ("claude", "claude-opus-5-6", 1_000_000),
+            ("claude", "claude-haiku-5-5", 1_000_000),
+            ("claude", "claude-haiku-4-5", 200_000),
+            ("pi", "anthropic/claude-sonnet-4-6", 1_000_000),
+            ("openai_api", "gpt-5.4-mini", 400_000),
+            ("openai_api", "gpt-6.3-astra", 1_000_000),
+            ("openai_api", "gpt-4.1", 1_000_000),
+            ("openai_api", "deepseek-chat", 1_000_000),
+            // Codex CLI caps every model at its own default window.
+            ("codex", "gpt-6.3-astra", 272_000),
+            ("codex", "gpt-4.1", 272_000),
+            ("codex", "o3", 200_000),
+            ("codex", "", 272_000),
+            ("agy", "", 1_000_000),
+            ("claude", "", 200_000),
+            ("openai_api", "", 200_000),
+            ("deepseek_api", "", 1_000_000),
+            ("mock", "", 128_000),
+        ] {
+            assert_eq!(
+                model_context_window(driver, model),
+                expected,
+                "{driver}/{model}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_context_prefixes_are_ordered_most_specific_first() {
+        for (i, (earlier, _)) in MODEL_CONTEXT_PREFIXES.iter().enumerate() {
+            for (later, _) in &MODEL_CONTEXT_PREFIXES[i + 1..] {
+                assert!(
+                    !later.starts_with(earlier),
+                    "{later} is shadowed by {earlier}"
+                );
+            }
+        }
     }
 
     #[test]

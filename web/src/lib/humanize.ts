@@ -1,4 +1,5 @@
 import type { TranslateFn } from "./i18n";
+import type { AttentionClass } from "./selectors";
 
 export const ACTIVITY_READ_STORAGE_KEY = "tomo.activity.read";
 
@@ -147,11 +148,17 @@ export function humanizeAttemptSummary(
 export function humanizeAttentionReason(
   t: TranslateFn,
   reason: string,
+  attentionClass?: AttentionClass,
 ): string {
+  if (attentionClass === "review") return t("human.attentionReviewReady");
+  if (attentionClass === "result") return t("human.attentionResult");
   const key = normalizeEnumKey(reason);
   switch (key) {
     case "approval":
-      return t("human.attentionApproval");
+      // The kernel also uses `Approval` for items that ask for no permission.
+      return attentionClass === "incident"
+        ? t("human.needsDecision")
+        : t("human.attentionApproval");
     case "clarification":
       return t("human.clarification");
     case "dependencyfailure":

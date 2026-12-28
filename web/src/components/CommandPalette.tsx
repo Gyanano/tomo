@@ -28,7 +28,7 @@ import type {
 } from "@/lib/types";
 import type { WorkspaceView } from "@/components/IconRail";
 import type { PluginDescriptor } from "@/plugins/registry";
-import type { ThreadSummary } from "@/lib/selectors";
+import { isAttemptAbortable, type ThreadSummary } from "@/lib/selectors";
 import { useI18n } from "@/lib/i18n";
 import { stripMarkdown } from "@/lib/markdown";
 import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
@@ -276,12 +276,14 @@ export function CommandPalette({
                   <CheckCircle className="h-3.5 w-3.5 text-accent" />
                   {t("palette.crossReview", { id: selectedAttemptId })}
                 </CommandItem>
-                <CommandItem
-                  onSelect={() => run(() => onAbort(selectedAttemptId))}
-                >
-                  <StopCircle className="h-3.5 w-3.5 text-status-danger" />
-                  {t("palette.abort", { id: selectedAttemptId })}
-                </CommandItem>
+                {isAttemptAbortable(views ?? null, selectedAttemptId) && (
+                  <CommandItem
+                    onSelect={() => run(() => onAbort(selectedAttemptId))}
+                  >
+                    <StopCircle className="h-3.5 w-3.5 text-status-danger" />
+                    {t("palette.abort", { id: selectedAttemptId })}
+                  </CommandItem>
+                )}
               </CommandGroup>
             )}
 

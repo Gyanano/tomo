@@ -43,6 +43,7 @@ import type {
 import {
   getAttemptDiff,
   getAttemptWorkspaceId,
+  isAttemptAbortable,
   isTerminalState,
   type ThreadSummary,
 } from "@/lib/selectors";
@@ -185,9 +186,10 @@ interface PendingConfirm {
   onConfirm: () => void;
 }
 
+/** Counted independently: one channel can have running work and work that waits for a human. */
 interface ChannelCounts {
   attention: number;
-  active: number;
+  running: number;
 }
 
 interface ChannelRow {
@@ -213,7 +215,7 @@ interface ChannelRow {
 
 const DRAG_THRESHOLD_PX = 5;
 const PREVIEW_SOURCE_CHARS = 400;
-const NO_COUNTS: ChannelCounts = { attention: 0, active: 0 };
+const NO_COUNTS: ChannelCounts = { attention: 0, running: 0 };
 
 function previewText(content: string): string {
   return stripMarkdown(content.slice(0, PREVIEW_SOURCE_CHARS))
@@ -330,8 +332,8 @@ export function Sidebar({
     }
     for (const th of threads) {
       const isAttn = th.group === "attention" || th.needsAttention;
-      const isAct = th.group === "active" || th.isRunning || th.isReviewing;
-      if (!isAttn && !isAct) continue;
+      const isRun = th.isRunning || th.isReviewing;
+      if (!isAttn && !isRun) continue;
       const cids = new Set<string>([
         "superagent",
         ...(groupsByWorkItem.get(th.workItemId) ?? []),
@@ -342,12 +344,29 @@ export function Sidebar({
       for (const cid of cids) {
         const cur = counts.get(cid) ?? { ...NO_COUNTS };
         if (isAttn) cur.attention += 1;
-        else cur.active += 1;
+        if (isRun) cur.running += 1;
         counts.set(cid, cur);
       }
     }
+    const awaitingConfirm =
+      Object.values(chatState?.messages ?? {})
+        .flat()
+        .filter((msg) => msg.pending_confirmation).length +
+      (chatState?.bot_proposals ?? []).filter((p) => !p.confirmed).length;
+    if (awaitingConfirm > 0) {
+      const cur = counts.get("superagent") ?? { ...NO_COUNTS };
+      cur.attention += awaitingConfirm;
+      counts.set("superagent", cur);
+    }
     return counts;
-  }, [threads, views, settings, chatState?.chat_groups, chatState?.messages]);
+  }, [
+    threads,
+    views,
+    settings,
+    chatState?.chat_groups,
+    chatState?.messages,
+    chatState?.bot_proposals,
+  ]);
 
   const grouped = {
     attention: threads.filter((th) => th.group === "attention"),
@@ -715,7 +734,13 @@ export function Sidebar({
     const { cid, isPinned, counts } = row;
     const selected = activeView === "chat" && activeChannelId === cid;
     const last = lastMessageFor(cid);
-    const badgeCount = counts.attention > 0 ? counts.attention : counts.active;
+    const badgeCount = counts.attention;
+    const [dotClass, dotLabel] =
+      counts.running > 0
+        ? ["bg-status-ok", t("sidebar.channelRunning")]
+        : counts.attention > 0
+          ? ["bg-status-warn", t("sidebar.channelAttention")]
+          : ["bg-fg-subtle/50", t("sidebar.channelIdle")];
     const pinLabel = isPinned ? t("chat.unpinChannel") : t("chat.pinChannel");
     const isDragging = activeDrag?.kind === "channel" && activeDrag.id === cid;
     const dropPosition =
@@ -770,16 +795,20 @@ export function Sidebar({
                   {badgeCount > 0 && (
                     <span
                       data-testid={row.badgeTestId}
-                      className={cn(
-                        "absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[9px] font-semibold leading-none ring-2 ring-bg-surface tabular-nums",
-                        counts.attention > 0
-                          ? "bg-status-warn text-black"
-                          : "bg-muted-foreground text-background",
-                      )}
+                      className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-status-warn px-1 font-mono text-[9px] font-semibold leading-none text-black ring-2 ring-bg-surface tabular-nums"
                     >
                       {badgeCount > 99 ? "99+" : badgeCount}
                     </span>
                   )}
+                  <span
+                    role="img"
+                    aria-label={dotLabel}
+                    title={dotLabel}
+                    className={cn(
+                      "absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-bg-surface",
+                      dotClass,
+                    )}
+                  />
                 </div>
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-1.5">
@@ -1790,9 +1819,13 @@ function ThreadGroup({
             const targetTerminal = targetDiff
               ? isClosedState(targetDiff.state)
               : thread.group === "completed";
-            const isTaskOpen = !isClosedState(thread.state);
+            const isTaskOpen =
+              !isClosedState(thread.state) &&
+              typeof thread.winnerAttemptId !== "number";
             const canAbort =
-              thread.isRunning || thread.isReviewing || isTaskOpen;
+              isTaskOpen &&
+              targetAttemptId !== null &&
+              isAttemptAbortable(views, targetAttemptId);
             const workspaceId =
               targetAttemptId !== null
                 ? getAttemptWorkspaceId(views, targetAttemptId)
@@ -1891,7 +1924,7 @@ function ThreadGroup({
                   )}
                   {targetAttemptId !== null && onCancelTask && (
                     <ContextMenuItem
-                      disabled={!hasToken || !canAbort}
+                      disabled={!hasToken || !isTaskOpen}
                       onSelect={() => onCancelTask(thread.workItemId)}
                     >
                       <Prohibit className="h-3.5 w-3.5" />

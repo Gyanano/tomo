@@ -82,6 +82,23 @@ impl ViewProjector for TimelineSwimlaneProjector {
                 self.lanes.entry(aid.0).or_default().push(entry.clone());
                 TimelineSwimlaneDelta { entry }
             }),
+            KernelDomainEvent::NonCodeDecisionAdopted {
+                winner_attempt_id, ..
+            } => {
+                let entry = TimelineEntry {
+                    seq_id: event.seq_id,
+                    timestamp_ms: event.timestamp_ms,
+                    attempt_id: *winner_attempt_id,
+                    from: AttemptState::WaitingHuman,
+                    to: AttemptState::Integrated,
+                    reason: None,
+                };
+                self.lanes
+                    .entry(winner_attempt_id.0)
+                    .or_default()
+                    .push(entry.clone());
+                Some(TimelineSwimlaneDelta { entry })
+            }
             _ => None,
         };
 

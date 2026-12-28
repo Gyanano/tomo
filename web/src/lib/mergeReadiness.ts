@@ -3,8 +3,11 @@ import {
   getAttemptDiff,
   getAttemptPendingAttention,
   isAttemptReviewing,
+  isNoCodeAttempt,
 } from "./selectors";
 import type { ViewsSnapshot } from "./types";
+
+export { isNoCodeAttempt };
 
 export interface MergeReadinessResult {
   /** The kernel would accept a verify-merge request now. Callers still gate on the token. */
@@ -23,18 +26,6 @@ export interface MergeReadinessInput {
   isReviewing?: boolean;
   hasPendingApproval?: boolean;
   isNoCode?: boolean;
-}
-
-/** True once a candidate commit exists and it changes no files. */
-export function isNoCodeAttempt(
-  diff?: {
-    candidate_oid?: string | null;
-    changed_paths?: string[];
-  } | null,
-): boolean {
-  return (
-    Boolean(diff?.candidate_oid) && (diff?.changed_paths?.length ?? 0) === 0
-  );
 }
 
 function normalizeState(raw?: string | null): string {

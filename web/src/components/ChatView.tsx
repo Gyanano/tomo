@@ -58,6 +58,7 @@ import {
 } from "@/lib/humanize";
 import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import {
+  classifyAttention,
   getAttemptDiff,
   getAttemptDriverState,
   getAttemptIdsForWorkItem,
@@ -2802,6 +2803,7 @@ function LinkedWorkItemCard({
   const approvableAttention =
     pendingAttention.find(
       (item) =>
+        classifyAttention(views, item) !== "result" &&
         item.attention.blocking &&
         item.attention.request_id !== undefined &&
         item.attention.request_id !== null,
@@ -2915,7 +2917,7 @@ function LinkedWorkItemCard({
           ) : isRunning ? (
             <SpinnerGap className="h-3.5 w-3.5 shrink-0 animate-spin text-fg-muted" />
           ) : null}
-          <span>{spoken.text}</span>
+          <span>{canAdopt ? t("inbox.resultReady") : spoken.text}</span>
         </span>
         {diff && diff.changed_paths.length > 0 && (
           <span className="font-mono text-[10px] text-fg-subtle">
@@ -2954,7 +2956,7 @@ function LinkedWorkItemCard({
           )}
           {canAdopt && activeAid !== undefined && (
             <ConfirmationAction
-              variant="success"
+              variant="outline"
               disabled={!hasToken || busyAction !== null || adopting}
               onClick={() => void handleAdopt(activeAid)}
             >

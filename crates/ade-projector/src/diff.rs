@@ -184,6 +184,26 @@ impl ViewProjector for DiffArtifactProjector {
                     Some(DiffArtifactDelta::AttemptUpdated(Box::new(v.clone())))
                 })
             }
+            KernelDomainEvent::ChildReturned {
+                child_attempt_id, ..
+            } => self.state.attempts.get_mut(&child_attempt_id.0).map(|v| {
+                v.state = AttemptState::Returned;
+                DiffArtifactDelta::AttemptUpdated(Box::new(v.clone()))
+            }),
+            KernelDomainEvent::ParentResumedFromChildren {
+                parent_attempt_id, ..
+            } => self.state.attempts.get_mut(&parent_attempt_id.0).map(|v| {
+                v.state = AttemptState::Executing;
+                DiffArtifactDelta::AttemptUpdated(Box::new(v.clone()))
+            }),
+            KernelDomainEvent::NonCodeDecisionAdopted {
+                winner_attempt_id, ..
+            } => self.state.attempts.get_mut(&winner_attempt_id.0).map(|v| {
+                v.state = AttemptState::Integrated;
+                v.pending_manifest = None;
+                v.pending_protected_paths.clear();
+                DiffArtifactDelta::AttemptUpdated(Box::new(v.clone()))
+            }),
             KernelDomainEvent::ArtifactPublished { artifact_ref, .. } => {
                 upsert_artifact_list(&mut self.state.artifacts, artifact_ref.clone());
                 Some(DiffArtifactDelta::ArtifactAdded(artifact_ref.clone()))

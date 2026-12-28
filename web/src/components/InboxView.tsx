@@ -38,11 +38,14 @@ import {
   writeActivityReadKeys,
 } from "@/lib/humanize";
 import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
+import { stripAttentionPrefix } from "@/lib/noise";
 import {
+  classifyAttention,
   getAttemptDriverState,
   getAttemptEvents,
   getAttemptMeta,
   getPendingAttentionItems,
+  isAttemptAbortable,
   isAttemptReviewing,
 } from "@/lib/selectors";
 import { COLLAPSE_TRANSITION, VIEW_TRANSITION } from "@/lib/motion";
@@ -76,7 +79,8 @@ interface ActivityEntry {
   bot: ResolvedBot;
   title: string;
   summary: string;
-  category: "decision" | "working" | "issue" | "done";
+  /** `result` is a delivered answer. It stays in the feed but asks for no decision. */
+  category: "decision" | "result" | "working" | "issue" | "done";
   attentionItem?: InboxItem;
   /** Markdown shown when the card is expanded. */
   body?: string;
@@ -84,6 +88,11 @@ interface ActivityEntry {
   canAdopt?: boolean;
   canAbort?: boolean;
   isUnread: boolean;
+}
+
+/** Open items that need a decision stay on top and expanded. */
+function isPinnedEntry(entry: ActivityEntry): boolean {
+  return Boolean(entry.attentionItem) && entry.category !== "result";
 }
 
 export function useActivity(
@@ -119,11 +128,17 @@ export function useActivity(
         typeof attemptId === "number"
           ? resolveBotForAttempt(views, settings, attemptId)
           : resolveBotForAttempt(views, settings, 0, "claude");
+      const attentionClass = classifyAttention(views, item);
+      const summary =
+        attentionClass === "result"
+          ? t("inbox.resultReady")
+          : humanizeAttentionReason(t, att.reason, attentionClass);
+      const body = stripAttentionPrefix(att.summary);
       const wiTitle =
         att.work_item_id !== undefined
           ? views.diffs.work_items[String(att.work_item_id)]?.title ||
             t("thread.workItemFallback", { id: att.work_item_id })
-          : stripMarkdown(att.summary);
+          : stripMarkdown(body) || summary;
       const readiness =
         typeof attemptId === "number"
           ? getAttemptMergeReadiness(views, attemptId)
@@ -136,13 +151,14 @@ export function useActivity(
         attemptId,
         bot,
         title: wiTitle,
-        summary: humanizeAttentionReason(t, att.reason),
-        category: "decision",
+        summary,
+        category: attentionClass === "result" ? "result" : "decision",
         attentionItem: item,
-        body: att.summary,
+        body,
         canVerifyMerge: readiness?.canVerifyMerge,
         canAdopt: readiness?.canAdopt,
-        canAbort: typeof attemptId === "number",
+        canAbort:
+          typeof attemptId === "number" && isAttemptAbortable(views, attemptId),
         isUnread: !readKeys.has(key),
       });
     }
@@ -201,14 +217,16 @@ export function useActivity(
         category: humanized.category,
         canVerifyMerge: readiness.canVerifyMerge,
         canAdopt: readiness.canAdopt,
-        canAbort: isRunning || isReviewing,
+        canAbort:
+          (isRunning || isReviewing) &&
+          isAttemptAbortable(views, att.attempt_id),
         isUnread: !readKeys.has(key),
       });
     }
 
     return list.sort((a, b) => {
-      if (a.attentionItem && !b.attentionItem) return -1;
-      if (!a.attentionItem && b.attentionItem) return 1;
+      const pinnedA = isPinnedEntry(a);
+      if (pinnedA !== isPinnedEntry(b)) return pinnedA ? -1 : 1;
       return b.tsMs - a.tsMs || (b.attemptId ?? 0) - (a.attemptId ?? 0);
     });
   }, [views, settings, readKeys, t]);
@@ -504,7 +522,7 @@ export function InboxView({
           ) : (
             filteredEntries.map((entry) => {
               const selected =
-                selectedKey === entry.key || Boolean(entry.attentionItem);
+                selectedKey === entry.key || isPinnedEntry(entry);
               const relTime = formatRelativeTime(entry.tsMs, t);
               const refNum = entry.workItemId ?? entry.attemptId;
 
@@ -519,7 +537,7 @@ export function InboxView({
                     "group relative flex flex-col gap-2 rounded-xl border px-4 py-4 transition-colors",
                     selectedKey === entry.key
                       ? "border-border-strong bg-bg-elevated/80"
-                      : entry.attentionItem
+                      : isPinnedEntry(entry)
                         ? "border-border bg-card hover:bg-secondary"
                         : "border-transparent hover:bg-bg-surface",
                   )}
@@ -631,8 +649,7 @@ export function InboxView({
                                       dedupeKey:
                                         entry.attentionItem!.attention
                                           .dedupe_key,
-                                      summary:
-                                        entry.attentionItem!.attention.summary,
+                                      summary: entry.body ?? "",
                                     })
                                   }
                                   tooltip={readonlyTip}
@@ -666,7 +683,7 @@ export function InboxView({
                             onAdoptDecision &&
                             typeof entry.attemptId === "number" && (
                               <ConfirmationAction
-                                variant="success"
+                                variant="outline"
                                 disabled={!hasToken || busyAction !== null}
                                 onClick={() =>
                                   void onAdoptDecision(entry.attemptId!)
@@ -680,10 +697,7 @@ export function InboxView({
                               </ConfirmationAction>
                             )}
 
-                          {(entry.canAbort ||
-                            (Boolean(entry.attentionItem) &&
-                              !entry.attentionItem!.resolved &&
-                              entry.category !== "done")) &&
+                          {entry.canAbort &&
                             typeof entry.attemptId === "number" && (
                               <ConfirmationAction
                                 variant="danger"
@@ -692,11 +706,13 @@ export function InboxView({
                                 tooltip={readonlyTip}
                               >
                                 <StopCircle className="h-3.5 w-3.5" />
-                                {entry.attentionItem &&
-                                typeof entry.attentionItem.attention
-                                  .request_id !== "number"
-                                  ? t("inbox.dismissAbort")
-                                  : t("inbox.pauseAction")}
+                                {entry.category === "result"
+                                  ? t("thread.discardResult")
+                                  : entry.attentionItem &&
+                                      typeof entry.attentionItem.attention
+                                        .request_id !== "number"
+                                    ? t("inbox.dismissAbort")
+                                    : t("inbox.pauseAction")}
                               </ConfirmationAction>
                             )}
 
@@ -758,6 +774,9 @@ function CategoryIcon({ category }: { category: ActivityEntry["category"] }) {
         weight="fill"
       />
     );
+  }
+  if (category === "result") {
+    return <CheckCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-subtle" />;
   }
   if (category === "decision") {
     return (

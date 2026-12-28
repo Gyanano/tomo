@@ -1106,7 +1106,9 @@ fn pi_message_text(val: &serde_json::Value) -> Option<String> {
 /// read-only planner consumers (F-23), preserving full JSON payloads without 240-char truncation.
 pub fn extract_verbatim_assistant_text(harness_name: &str, line: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    let ev_type = val.get("type").and_then(|v| v.as_str())?;
+    let ev_type = non_empty_str(val.get("type")).or_else(|| {
+        non_empty_str(val.get("event")).filter(|_| harness_name == "agy")
+    })?;
     match (harness_name, ev_type) {
         ("claude-code", "assistant") => {
             if let Some(blocks) = val.pointer("/message/content").and_then(|v| v.as_array()) {
@@ -1160,12 +1162,15 @@ pub fn extract_verbatim_assistant_text(harness_name: &str, line: &str) -> Option
             .filter(|s| !s.is_empty())
             .map(str::to_string),
         // The terminal `result` carries the complete reply; `step_update` only streams deltas.
-        ("agy", "result") => val
-            .get("response")
-            .and_then(|s| s.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        ("agy", "result") => {
+            let payload = agy_event_payload(&val, ev_type);
+            if agy_result_failed(payload) || agy_result_failed(&val) {
+                return None;
+            }
+            non_empty_str(payload.get("response"))
+                .or_else(|| non_empty_str(val.get("response")))
+                .map(str::to_string)
+        }
         ("pi", "message_end") => pi_message_text(&val),
         _ => None,
     }
@@ -1898,6 +1903,23 @@ fn non_empty_str(val: Option<&serde_json::Value>) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+/// Real `agy` lines wrap the payload under the event name (`{"event":"result","result":{..}}`);
+/// flat `{"type":..}` lines are their own payload.
+fn agy_event_payload<'a>(val: &'a serde_json::Value, ev_type: &str) -> &'a serde_json::Value {
+    if non_empty_str(val.get("type")).is_some() {
+        return val;
+    }
+    val.get(ev_type).filter(|v| v.is_object()).unwrap_or(val)
+}
+
+fn agy_result_failed(val: &serde_json::Value) -> bool {
+    val.get("is_error").and_then(|b| b.as_bool()).unwrap_or(false)
+        || non_empty_str(val.get("status")).is_some_and(|s| {
+            let s = s.to_ascii_lowercase();
+            s.contains("error") || s.contains("fail")
+        })
+}
+
 /// Picks the most descriptive argument of a tool call, falling back to compact JSON.
 fn summarize_generic_tool_input(input: Option<&serde_json::Value>) -> Option<String> {
     let input = input?;
@@ -2121,14 +2143,7 @@ impl GenericStreamParser {
     /// `agy` terminal `result` event.
     fn push_agy_result(&mut self, val: &serde_json::Value, events: &mut Vec<ActorEvent>) {
         self.flush_pending(events);
-        let failed = val
-            .get("is_error")
-            .and_then(|b| b.as_bool())
-            .unwrap_or(false)
-            || non_empty_str(val.get("status")).is_some_and(|s| {
-                let s = s.to_ascii_lowercase();
-                s.contains("error") || s.contains("fail")
-            });
+        let failed = agy_result_failed(val);
         let response = non_empty_str(val.get("response"))
             .or_else(|| non_empty_str(val.get("result")))
             .unwrap_or("");
@@ -2273,14 +2288,17 @@ impl GenericStreamParser {
             // Plain-text banners and progress bars are not assistant output.
             return (None, classify_rate_limit_or_auth(trimmed).into_iter().collect());
         };
-        let ev_type = non_empty_str(val.get("type"))
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let raw_type = non_empty_str(val.get("type"))
+            .or_else(|| non_empty_str(val.get("event")))
+            .unwrap_or("");
+        let payload = agy_event_payload(&val, raw_type);
+        let ev_type = raw_type.to_ascii_lowercase();
         let session_id = [
             val.get("session_id"),
             val.get("sessionId"),
             val.get("sessionID"),
             val.get("conversation_id"),
+            payload.get("conversation_id"),
             val.pointer("/session/id"),
             val.get("id").filter(|_| ev_type == "session"),
         ]
@@ -2289,7 +2307,7 @@ impl GenericStreamParser {
         .map(str::to_string);
 
         let mut events = Vec::new();
-        self.push_value(&ev_type, &val, trimmed, &mut events);
+        self.push_value(&ev_type, payload, trimmed, &mut events);
         (session_id, events)
     }
 
@@ -3354,6 +3372,41 @@ mod tests {
         );
         assert!(matches!(
             failed.as_slice(),
+            [ActorEvent::TurnTerminated { exit_code: Some(1), summary, .. }]
+                if summary == "model not found"
+        ));
+    }
+
+    #[test]
+    fn agy_wrapped_event_stream_extracts_text_and_session() {
+        const SID: &str = "62f5f545-7a5e-4678-847b-30308f689a3d";
+        let init = r#"{"event":"init","conversation_id":"62f5f545-7a5e-4678-847b-30308f689a3d","init":{"cwd":"/tmp","tools":["run_command"]}}"#;
+        let active = r#"{"event":"step_update","step_update":{"conversation_id":"62f5f545-7a5e-4678-847b-30308f689a3d","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"HELLO_PROBE"}}"#;
+        let result = r#"{"event":"result","result":{"conversation_id":"62f5f545-7a5e-4678-847b-30308f689a3d","status":"SUCCESS","response":"HELLO_PROBE\n","duration_seconds":4.92,"num_turns":1,"usage":{"input_tokens":29875,"output_tokens":93}}}"#;
+        let out = run_stream(&[
+            init,
+            r#"{"event":"step_update","step_update":{"conversation_id":"62f5f545-7a5e-4678-847b-30308f689a3d","step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+            active,
+            r#"{"event":"step_update","step_update":{"conversation_id":"62f5f545-7a5e-4678-847b-30308f689a3d","step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"\n","duration_seconds":3.46,"usage":{"input_tokens":29875,"output_tokens":93,"thinking_tokens":89}}}"#,
+            result,
+        ]);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert_eq!(out[0].trim_end(), "[assistant] HELLO_PROBE");
+        assert!(out[1].contains("TurnTerminated"));
+        assert!(out[1].contains("HELLO_PROBE (in=29875, out=93)"));
+
+        for line in [init, active, result] {
+            assert_eq!(parse_generic_harness_json_line(line).0.as_deref(), Some(SID));
+        }
+        assert_eq!(
+            extract_verbatim_assistant_text("agy", result).as_deref(),
+            Some("HELLO_PROBE")
+        );
+
+        let failed = r#"{"event":"result","result":{"status":"ERROR","response":"partial","error":"model not found"}}"#;
+        assert_eq!(extract_verbatim_assistant_text("agy", failed), None);
+        assert!(matches!(
+            parse_generic_harness_json_line(failed).1.as_slice(),
             [ActorEvent::TurnTerminated { exit_code: Some(1), summary, .. }]
                 if summary == "model not found"
         ));

@@ -226,11 +226,16 @@ export function fallbackBotForDriver(
     return toResolved(pick);
   }
   if (d === "mock") {
-    const pick =
-      list.find((b) => b.id === "bot-mock") ??
-      list.find((b) => b.driver === "mock") ??
-      DEFAULT_BOTS[3];
-    return toResolved(pick);
+    const pick = list.find((b) => b.driver === "mock");
+    if (pick) return toResolved(pick);
+    // The built-in mock bot is retired, but older attempts still reference its driver.
+    return {
+      id: "retired-mock",
+      name: "Mock",
+      role: "Agent",
+      avatar: "avatar-mock",
+      driver: "mock",
+    };
   }
   const pick =
     list.find((b) => b.id === "bot-arch") ??

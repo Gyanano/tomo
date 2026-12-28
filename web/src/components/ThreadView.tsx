@@ -5,9 +5,9 @@ import {
   ChatText,
   CheckCircle,
   Code,
+  DotsThree,
   GitDiff,
   GitMerge,
-  Info,
   ShieldCheck,
   ShieldWarning,
   SpinnerGap,
@@ -31,9 +31,16 @@ import {
   resolveBotForAttempt,
   resolveReviewerBot,
 } from "@/lib/bots";
-import { humanizeTimelineState } from "@/lib/humanize";
+import { humanizeAttentionReason, humanizeTimelineState } from "@/lib/humanize";
 import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import {
+  isLifecycleNoise,
+  isStreamNoise,
+  isTechnicalLine,
+  stripAttentionPrefix,
+} from "@/lib/noise";
+import {
+  classifyAttention,
   getAttemptDiff,
   getAttemptDriver,
   getAttemptDriverState,
@@ -42,8 +49,12 @@ import {
   getAttemptMeta,
   getAttemptPendingAttention,
   getAttemptWorkspaceId,
+  getBlockedDependentId,
+  isAttemptAbortable,
   isAttemptReviewing,
+  isNoCodeAttempt,
   isTerminalState,
+  type AttentionClass,
 } from "@/lib/selectors";
 import { LIVE_EVENT_TRANSITION, SPRING_SMOOTH } from "@/lib/motion";
 import { cn, formatClock, formatElapsed, stateTone } from "@/lib/utils";
@@ -279,17 +290,26 @@ export function ThreadView({
     dagNode?.attempts.find((a) => a.attempt_id === activeAttemptId)?.state ??
     "";
   const isAttemptTerminal = isTerminalState(attemptState);
+  const isWorkTerminal =
+    isTerminalState(wiState) || typeof wiDiff?.winner_attempt_id === "number";
+  const isEffectivelyTerminal = isAttemptTerminal || isWorkTerminal;
+  const canAbortActive =
+    activeAttemptId !== null && isAttemptAbortable(views, activeAttemptId);
   const isAttemptSettled = SETTLED_ATTEMPT_STATES.has(
     normalizeState(attemptState),
   );
-  const isRunning = driverState === "Running" && !isAttemptTerminal;
+  const isRunning = driverState === "Running" && !isEffectivelyTerminal;
   const isReviewing =
     activeAttemptId !== null
       ? isAttemptReviewing(views, activeAttemptId)
       : false;
   const isBusy = isRunning || isReviewing;
   const showRunning = isRunning && !isAttemptSettled;
-  const headerState = isAttemptSettled ? attemptState : wiState;
+  const headerState = isWorkTerminal
+    ? wiState
+    : isAttemptSettled
+      ? attemptState
+      : wiState;
   const workspaceId =
     activeAttemptId !== null
       ? getAttemptWorkspaceId(views, activeAttemptId)
@@ -302,8 +322,10 @@ export function ThreadView({
       ? (views?.attempt_logs[String(activeAttemptId)] ?? [])
       : [];
   const pendingAttention =
-    activeAttemptId !== null && !isAttemptTerminal
-      ? getAttemptPendingAttention(views, activeAttemptId)
+    activeAttemptId !== null && !isEffectivelyTerminal
+      ? getAttemptPendingAttention(views, activeAttemptId).filter(
+          (item) => classifyAttention(views, item) !== "result",
+        )
       : [];
 
   const activeBot =
@@ -363,7 +385,7 @@ export function ThreadView({
     activeAttemptId !== null
       ? getAttemptMergeReadiness(views, activeAttemptId)
       : null;
-  const isNoCode = Boolean(readiness?.isNoCode) && !isAttemptTerminal;
+  const isNoCode = Boolean(readiness?.isNoCode) && !isEffectivelyTerminal;
   const hasPendingApproval = pendingAttention.some(needsApproval);
   const canAdopt = Boolean(readiness?.canAdopt && onAdoptDecision);
   const isAdopting = busyAction === `adopt-${activeAttemptId}`;
@@ -386,7 +408,9 @@ export function ThreadView({
   const initialKeys = useMemo(() => initialSeqsRef.current, [activeAttemptId]);
 
   const streamItems = useMemo(() => buildStream(events), [events]);
-  const visibleLogs = rawLogs.filter((line) => !NOISE_RE.test(line.trim()));
+  const cleanLogs = rawLogs.filter((line) => !isStreamNoise(line));
+  const visibleLogs = cleanLogs.filter((line) => !isTechnicalLine(line));
+  const technicalLogs = cleanLogs.filter(isTechnicalLine);
   const lastContentIdx = streamItems.reduce(
     (last, item, idx) => (item.type === "details" ? last : idx),
     -1,
@@ -412,6 +436,41 @@ export function ThreadView({
     )
       ? pendingFollowUp.text
       : null;
+
+  const showResultActions =
+    isNoCode && !isBusy && !isSending && !hasPendingApproval;
+  const downstreamId = showResultActions
+    ? getBlockedDependentId(views, workItemId)
+    : null;
+  // The latest turn can end without an assistant message. The kernel's closing note then
+  // holds the only answer. Adopting resolves that note, so the winner keeps showing it.
+  const resultNote =
+    views?.inbox.items[`review-ready:${activeAttemptId}`] ?? null;
+  const lastUserIdx = streamItems.reduce(
+    (last, item, idx) =>
+      item.type === "event" && item.role === "user" ? idx : last,
+    -1,
+  );
+  const hasLatestAnswer =
+    streamItems.length > 0
+      ? streamItems.some(
+          (item, idx) =>
+            idx > lastUserIdx &&
+            item.type === "event" &&
+            item.role === "assistant" &&
+            item.text.trim() !== "",
+        )
+      : visibleLogs.some((line) => line.trim().startsWith("[assistant]"));
+  const showFallbackAnswer =
+    resultNote !== null &&
+    !hasLatestAnswer &&
+    !isBusy &&
+    !isSending &&
+    isNoCodeAttempt(diff) &&
+    (!resultNote.resolved || wiDiff?.winner_attempt_id === activeAttemptId);
+  const fallbackAnswer = showFallbackAnswer
+    ? stripAttentionPrefix(resultNote.attention.summary)
+    : "";
 
   const handleSendFollowUp = async () => {
     const text = followUp.trim();
@@ -579,9 +638,11 @@ export function ThreadView({
                       disabledReason ??
                       (isReviewing
                         ? t("thread.reviewAlreadyRunning")
-                        : isRunning
-                          ? t("thread.waitBeforeReview")
-                          : t("thread.runCrossReview"))
+                        : isEffectivelyTerminal
+                          ? t("thread.alreadyTerminalTooltip")
+                          : isRunning
+                            ? t("thread.waitBeforeReview")
+                            : t("thread.runCrossReview"))
                     }
                   >
                     <span>
@@ -589,7 +650,12 @@ export function ThreadView({
                         <Button
                           variant="outline"
                           size="sm"
-                          disabled={!hasToken || isBusy || busyAction !== null}
+                          disabled={
+                            !hasToken ||
+                            isBusy ||
+                            isEffectivelyTerminal ||
+                            busyAction !== null
+                          }
                         >
                           {isReviewing ? (
                             <SpinnerGap className="h-3.5 w-3.5 animate-spin text-accent" />
@@ -670,7 +736,7 @@ export function ThreadView({
                   >
                     <span>
                       <Button
-                        variant="success"
+                        variant="outline"
                         size="sm"
                         disabled={!hasToken || !canAdopt || busyAction !== null}
                         onClick={() => void onAdoptDecision(activeAttemptId)}
@@ -709,28 +775,21 @@ export function ThreadView({
                   </Tip>
                 )}
 
-                <Tip
-                  label={
-                    disabledReason ??
-                    (isAttemptTerminal
-                      ? t("thread.alreadyTerminalTooltip")
-                      : t("thread.abortTooltip"))
-                  }
-                >
-                  <span>
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      disabled={
-                        !hasToken || isAttemptTerminal || busyAction !== null
-                      }
-                      onClick={() => onAbort(activeAttemptId)}
-                    >
-                      <StopCircle className="h-3.5 w-3.5" />
-                      {t("thread.abort")}
-                    </Button>
-                  </span>
-                </Tip>
+                {canAbortActive && (
+                  <Tip label={disabledReason ?? t("thread.abortTooltip")}>
+                    <span>
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        disabled={!hasToken || busyAction !== null}
+                        onClick={() => onAbort(activeAttemptId)}
+                      >
+                        <StopCircle className="h-3.5 w-3.5" />
+                        {t("thread.abort")}
+                      </Button>
+                    </span>
+                  </Tip>
+                )}
               </>
             )}
 
@@ -940,7 +999,7 @@ export function ThreadView({
                 ))
               ) : visibleLogs.length > 0 ? (
                 visibleLogs.map((line, i) => <LogLineCard key={i} line={line} />)
-              ) : optimisticFollowUp !== null ? null : (
+              ) : optimisticFollowUp !== null || showFallbackAnswer ? null : (
                 <ConversationEmptyState
                   icon={
                     isRunning ? (
@@ -956,6 +1015,44 @@ export function ThreadView({
                   }
                 />
               )}
+
+              {streamItems.length === 0 && technicalLogs.length > 0 && (
+                <TechnicalDetails
+                  rows={technicalLogs.map((line, i) => ({
+                    key: `log-${i}`,
+                    label: "",
+                    text: line,
+                  }))}
+                />
+              )}
+
+              {showFallbackAnswer &&
+                (fallbackAnswer ? (
+                  <Message from="assistant">
+                    <MessageAvatar
+                      variant={activeBot?.avatar}
+                      label={activeBot?.name}
+                      size={24}
+                    />
+                    <MessageContent>
+                      {activeBot && (
+                        <div className="mb-1 text-xs font-semibold text-foreground">
+                          {activeBot.name}
+                        </div>
+                      )}
+                      <SafeMarkdown text={fallbackAnswer} />
+                      <MessageActions>
+                        <MessageCopyAction text={fallbackAnswer} />
+                      </MessageActions>
+                    </MessageContent>
+                  </Message>
+                ) : (
+                  <p className="text-xs text-fg-subtle">
+                    {t("thread.resultEmpty", {
+                      bot: activeBot?.name ?? "Bot",
+                    })}
+                  </p>
+                ))}
 
               {optimisticFollowUp !== null && (
                 <Message from="user">
@@ -1016,6 +1113,8 @@ export function ThreadView({
                 <AttentionCard
                   key={item.attention.dedupe_key}
                   item={item}
+                  attentionClass={classifyAttention(views, item)}
+                  changedFilesCount={diff?.changed_paths.length ?? 0}
                   hasToken={hasToken}
                   busy={busyAction !== null}
                   onApprove={() => onApprove(item)}
@@ -1024,7 +1123,7 @@ export function ThreadView({
                       attemptId: item.attention.attempt_id,
                       requestId: item.attention.request_id,
                       dedupeKey: item.attention.dedupe_key,
-                      summary: item.attention.summary,
+                      summary: stripAttentionPrefix(item.attention.summary),
                     })
                   }
                   onVerifyMerge={
@@ -1035,44 +1134,70 @@ export function ThreadView({
                 />
               ))}
 
-              {isNoCode && !isBusy && !isSending && !hasPendingApproval && (
-                <Alert variant="info" data-testid="no-code-decision">
-                  <Info className="h-4 w-4 shrink-0" />
-                  <div className="min-w-0 flex-1">
-                    <AlertTitle className="leading-4">
-                      {t("verifyMerge.noCodeTitle")}
-                    </AlertTitle>
-                    {canAdopt && (
-                      <AlertDescription>
-                        {t("verifyMerge.noCodeDesc")}
-                      </AlertDescription>
-                    )}
-                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                      {canAdopt && (
-                        <ConfirmationAction
-                          variant="success"
+              {showResultActions && (
+                <div
+                  data-testid="no-code-decision"
+                  className="flex flex-wrap items-center gap-1 text-fg-muted"
+                >
+                  {canAdopt && (
+                    <Tip label={disabledReason ?? t("verifyMerge.noCodeDesc")}>
+                      <span>
+                        <Button
+                          variant="ghost"
+                          size="sm"
                           disabled={!hasToken || busyAction !== null}
                           onClick={() => void onAdoptDecision?.(activeAttemptId)}
-                          tooltip={disabledReason}
                         >
                           <CheckCircle className="h-3.5 w-3.5" />
                           {isAdopting
                             ? t("verifyMerge.adopting")
                             : t("verifyMerge.adopt")}
-                        </ConfirmationAction>
-                      )}
-                      <ConfirmationAction
-                        variant="outline"
+                        </Button>
+                      </span>
+                    </Tip>
+                  )}
+                  <Tip label={disabledReason}>
+                    <span>
+                      <Button
+                        variant="ghost"
+                        size="sm"
                         disabled={!hasToken}
                         onClick={() => followUpRef.current?.focus()}
-                        tooltip={disabledReason}
                       >
                         <ChatText className="h-3.5 w-3.5" />
-                        {t("thread.followUpAria")}
-                      </ConfirmationAction>
-                    </div>
-                  </div>
-                </Alert>
+                        {t("thread.followUp")}
+                      </Button>
+                    </span>
+                  </Tip>
+                  {canAbortActive && (
+                    <DropdownMenu>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={!hasToken || busyAction !== null}
+                          aria-label={t("rail.more")}
+                        >
+                          <DotsThree className="h-4 w-4" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                      <DropdownMenuContent align="start">
+                        <DropdownMenuItem
+                          className="text-status-danger"
+                          onSelect={() => onAbort(activeAttemptId)}
+                        >
+                          <StopCircle className="h-3.5 w-3.5" />
+                          {t("thread.discardResult")}
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenu>
+                  )}
+                  {downstreamId !== null && (
+                    <span className="px-1.5 text-[11px] text-fg-subtle">
+                      {t("thread.downstreamWaiting", { id: downstreamId })}
+                    </span>
+                  )}
+                </div>
               )}
             </>
           )}
@@ -1222,9 +1347,6 @@ type StreamItem = StreamItemBase &
 
 type ToolGroup = Extract<StreamItem, { type: "tools" }>;
 
-/** Harness lifecycle lines that older kernels logged as status events. */
-const NOISE_RE =
-  /^(?:\[status\]\s*)?(?:task_started|task_progress|task_notification)\b/;
 /** Reviewer output keeps its own log prefix inside the review event. */
 const NESTED_PREFIX_RE = /^\[([a-z-]+)[^\]]*\]\s*([\s\S]*)$/;
 /** Only a clean exit is dropped, so a failed review still shows its exit code. */
@@ -1242,8 +1364,13 @@ function classifyEvent(event: AttemptEvent): { role: EventRole; text: string } {
   const text = event.detail;
   const as = (role: EventRole, body = text) => ({ role, text: body });
 
+  // The exit event carries the turn's exit code, so it stays in the technical details.
+  if (k !== "exit" && !isUserKind(k)) {
+    if (isLifecycleNoise(text)) return as("noise");
+    if (isTechnicalLine(text)) return as("diagnostic");
+  }
   if (k === "status" || k === "review_trace") {
-    if (NOISE_RE.test(text)) return as("noise");
+    if (isStreamNoise(text)) return as("noise");
     if (k === "status" && text.startsWith("[tool-out]")) {
       return as("result", text.slice("[tool-out]".length).trim());
     }
@@ -1257,7 +1384,7 @@ function classifyEvent(event: AttemptEvent): { role: EventRole; text: string } {
       if (nested[1] === "assistant") return as("review", body);
       if (nested[1] === "error") return as("error", body);
       if (nested[1] === "rate-limit") return as("rate_limit", body);
-      if (NOISE_RE.test(text)) return as("noise");
+      if (isStreamNoise(text)) return as("noise");
       return as("diagnostic");
     }
     if (text.startsWith("Starting read-only cross-review")) {
@@ -1343,6 +1470,7 @@ function buildStream(events: AttemptEvent[]): StreamItem[] {
       exit &&
       !hasAnswer &&
       exit.event.detail.trim() &&
+      !isLifecycleNoise(exit.event.detail) &&
       (exitCode === "0" || !hasAlert)
     ) {
       const { event, at } = exit;
@@ -1567,7 +1695,13 @@ function StreamItemView({
     item.type === "tools" ? (
       <ToolGroupCard cards={item.cards} isActive={isStreaming} />
     ) : item.type === "details" ? (
-      <TechnicalDetails events={item.events} />
+      <TechnicalDetails
+        rows={item.events.map((ev) => ({
+          key: `${ev.seq}-${ev.ts_ms}`,
+          label: `${formatClock(ev.ts_ms)} ${ev.title || ev.kind}`,
+          text: ev.detail,
+        }))}
+      />
     ) : item.type === "alert" ? (
       <StreamAlert tone={item.tone} text={item.text} tsMs={item.tsMs} />
     ) : (
@@ -1655,7 +1789,11 @@ function ToolGroupCard({
   );
 }
 
-function TechnicalDetails({ events }: { events: AttemptEvent[] }) {
+function TechnicalDetails({
+  rows,
+}: {
+  rows: Array<{ key: string; label: string; text: string }>;
+}) {
   const { t } = useI18n();
   return (
     <Collapsible>
@@ -1672,15 +1810,12 @@ function TechnicalDetails({ events }: { events: AttemptEvent[] }) {
       </CollapsibleTrigger>
       <CollapsibleContent>
         <div className="mt-1 flex max-h-72 flex-col gap-1.5 overflow-y-auto rounded-md border border-border bg-bg-surface px-3 py-2 font-mono text-[11px] leading-relaxed text-fg-muted thin-scroll">
-          {events.map((ev) => (
-            <div
-              key={`${ev.seq}-${ev.ts_ms}`}
-              className="whitespace-pre-wrap break-words"
-            >
-              <span className="text-fg-subtle">
-                {formatClock(ev.ts_ms)} {ev.title || ev.kind}
-              </span>{" "}
-              {ev.detail}
+          {rows.map((row) => (
+            <div key={row.key} className="whitespace-pre-wrap break-words">
+              {row.label && (
+                <span className="text-fg-subtle">{row.label} </span>
+              )}
+              {row.text}
             </div>
           ))}
         </div>
@@ -1879,6 +2014,8 @@ function LogLineCard({ line }: { line: string }) {
 
 function AttentionCard({
   item,
+  attentionClass,
+  changedFilesCount,
   hasToken,
   busy,
   onApprove,
@@ -1886,6 +2023,8 @@ function AttentionCard({
   onVerifyMerge,
 }: {
   item: InboxItem;
+  attentionClass: AttentionClass;
+  changedFilesCount: number;
   hasToken: boolean;
   busy: boolean;
   onApprove: () => void;
@@ -1896,6 +2035,7 @@ function AttentionCard({
   const att = item.attention;
   const hasApprovalDigest = needsApproval(item);
   const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
+  const body = stripAttentionPrefix(att.summary);
 
   return (
     <Confirmation>
@@ -1907,12 +2047,18 @@ function AttentionCard({
           ) : undefined
         }
       >
-        {t("thread.attentionTitle", { reason: att.reason })}
+        {attentionClass === "permission"
+          ? t("thread.permissionTitle")
+          : attentionClass === "review"
+            ? t("thread.reviewReadyTitle", { count: changedFilesCount })
+            : humanizeAttentionReason(t, att.reason, attentionClass)}
       </ConfirmationTitle>
 
-      <ConfirmationRequest>
-        <SafeMarkdown text={att.summary} />
-      </ConfirmationRequest>
+      {body && (
+        <ConfirmationRequest>
+          <SafeMarkdown text={body} />
+        </ConfirmationRequest>
+      )}
 
       {att.protected_paths.length > 0 && (
         <div className="flex flex-col gap-1 rounded-md border border-status-warn/25 bg-bg-base/70 p-2.5">

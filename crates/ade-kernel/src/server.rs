@@ -5617,6 +5617,11 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&final_summary);
+                let reply_text = if is_lifecycle_noise(reply_text) {
+                    ""
+                } else {
+                    reply_text
+                };
                 let commit_and_record = {
                     let mut k = state.kernel.lock().await;
                     match k.commit_working_tree_if_dirty(
@@ -10724,6 +10729,38 @@ fn build_handoff_summary_text(
     lines.join("\n")
 }
 
+/// True for driver placeholders such as `codex turn completed (in=1, out=2)` that carry no answer.
+/// `web/src/lib/noise.ts` mirrors this rule.
+pub(crate) fn is_lifecycle_noise(s: &str) -> bool {
+    let lower = s.trim().to_lowercase();
+    let body = match lower.strip_suffix(')').and_then(|r| r.rsplit_once(" (")) {
+        Some((head, usage)) => {
+            let is_usage = usage.split(", ").all(|part| {
+                part.split_once('=').is_some_and(|(key, value)| {
+                    matches!(key, "in" | "out" | "tools")
+                        && !value.is_empty()
+                        && value.bytes().all(|b| b.is_ascii_digit())
+                })
+            });
+            if !is_usage {
+                return false;
+            }
+            head
+        }
+        None => lower.as_str(),
+    };
+    let Some(prefix) = ["turn completed", "turn cancelled", "turn canceled"]
+        .into_iter()
+        .find_map(|phrase| body.strip_suffix(phrase))
+    else {
+        return false;
+    };
+    prefix.is_empty()
+        || prefix
+            .strip_suffix(' ')
+            .is_some_and(|driver| !driver.is_empty() && !driver.contains(char::is_whitespace))
+}
+
 /// M5 / M11 / M13: Records authoritative candidate diff status & private output excerpt
 /// directly from `Kernel::event_log()` (independent of async projector lag or public views).
 async fn record_clean_attempt_output(
@@ -10757,7 +10794,7 @@ async fn record_clean_attempt_output(
     };
     let excerpt = excerpt_raw
         .map(|s| truncate_on_char_boundary(s.trim(), ade_harness::driver::MAX_VERBATIM_ASSISTANT_BYTES).to_string())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty() && !is_lifecycle_noise(s));
     let mut outputs = state.attempt_outputs.write().await;
     outputs.insert(
         aid.0,
@@ -13141,6 +13178,38 @@ async fn global_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifecycle_noise_matches_only_driver_placeholders() {
+        for noise in [
+            "turn completed",
+            "  Turn Completed\n",
+            "claude turn completed",
+            "DeepSeek turn completed",
+            "turn completed (in=1500, out=320)",
+            "codex turn completed (in=1, out=2)",
+            "OpenAI turn completed (in=1, out=2, tools=3)",
+            "turn completed (in=99)",
+            "turn cancelled",
+            "agy turn canceled",
+        ] {
+            assert!(is_lifecycle_noise(noise), "expected noise: {noise:?}");
+        }
+        for answer in [
+            "",
+            "HELLO_PROBE",
+            "HELLO_PROBE (in=29875, out=93)",
+            "The last turn completed without errors.",
+            "I checked that the turn completed",
+            "return completed",
+            "turn completed (see notes)",
+            "turn completed (in=abc, out=2)",
+            "turn completed\nAll tests pass.",
+            "小艺使用 claude 的默认模型。",
+        ] {
+            assert!(!is_lifecycle_noise(answer), "expected answer: {answer:?}");
+        }
+    }
 
     #[test]
     fn chat_attachment_classification_enforces_magic_bytes_utf8_and_limits() {

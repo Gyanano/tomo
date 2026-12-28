@@ -4,8 +4,9 @@ use ade_projector::{
     TimelineSwimlaneDelta, TimelineSwimlaneProjector, ViewProjector,
 };
 use ade_proto::{
-    AttemptEpoch, AttemptId, AttemptState, AttentionRequired, EventEnvelope, KernelDomainEvent,
-    Principal, RepoId, SpanId, TrustLevel, WaitReason, WorkItemId, WorkState,
+    ActionClass, ActionManifest, AttemptEpoch, AttemptId, AttemptState, AttentionRequired,
+    CompletionKind, EventEnvelope, KernelDomainEvent, Principal, RepoId, RequestId, SpanId,
+    TrustLevel, WaitReason, WorkItemId, WorkState,
 };
 use proptest::prelude::*;
 
@@ -551,4 +552,93 @@ fn timeline_records_entries_per_attempt_lane() {
     let (cur, snap) = p.snapshot();
     assert_eq!(cur, 1);
     assert_eq!(snap.lanes[&7].len(), 1);
+}
+
+#[test]
+fn non_code_decision_adopted_integrates_attempt_in_diff_and_timeline() {
+    let aid = AttemptId(7);
+    let at = |seq, payload| make_event_with_ids(seq, Some(WorkItemId(1)), Some(aid), payload);
+    let events = [
+        at(
+            1,
+            KernelDomainEvent::AttemptCreated {
+                parent_attempt_id: None,
+                spec_revision: 1,
+                epoch: AttemptEpoch(1),
+            },
+        ),
+        at(
+            2,
+            KernelDomainEvent::ApprovalRequested {
+                request_id: RequestId(1),
+                manifest: ActionManifest {
+                    request_id: RequestId(1),
+                    attempt_id: aid,
+                    attempt_epoch: AttemptEpoch(1),
+                    lease_generation: 1,
+                    action_class: ActionClass::ProtectedPathWrite,
+                    exe_path: "/usr/bin/git".to_string(),
+                    exe_digest: [1; 32],
+                    argv: Vec::new(),
+                    cwd_rel: ".".to_string(),
+                    env_hash: [2; 32],
+                    tree_oid: "tree".to_string(),
+                    target_resource: "Cargo.lock".to_string(),
+                    expected_old: None,
+                    policy_revision: 1,
+                    affected_paths: Vec::new(),
+                },
+                protected_paths: vec!["Cargo.lock".to_string()],
+            },
+        ),
+        at(
+            3,
+            KernelDomainEvent::AttemptStateChanged {
+                from: AttemptState::Executing,
+                to: AttemptState::WaitingHuman,
+                epoch: AttemptEpoch(1),
+                reason: Some(WaitReason::Approval),
+            },
+        ),
+    ];
+    let mut diff = DiffArtifactProjector::new();
+    let mut timeline = TimelineSwimlaneProjector::new();
+    for e in &events {
+        diff.apply_checked(e).unwrap();
+        timeline.apply_checked(e).unwrap();
+    }
+    let (_, before) = diff.snapshot();
+    assert_eq!(before.attempts[&7].state, AttemptState::WaitingHuman);
+    assert!(before.attempts[&7].pending_manifest.is_some());
+
+    // The payload names the winner, so the projectors must not rely on the envelope's attempt.
+    let adopted = make_event(
+        4,
+        KernelDomainEvent::NonCodeDecisionAdopted {
+            winner_attempt_id: aid,
+            base_tree_oid: "tree".to_string(),
+            candidate_tree_oid: "tree".to_string(),
+            completion_kind: CompletionKind::NonCodeDecision,
+            decision_summary: "adopted".to_string(),
+        },
+    );
+    assert!(diff.apply_checked(&adopted).unwrap().delta.is_some());
+    let entry = timeline
+        .apply_checked(&adopted)
+        .unwrap()
+        .delta
+        .unwrap()
+        .entry;
+
+    let (_, snap) = diff.snapshot();
+    let after = &snap.attempts[&7];
+    assert_eq!(after.state, AttemptState::Integrated);
+    assert!(after.pending_manifest.is_none());
+    assert!(after.pending_protected_paths.is_empty());
+
+    assert_eq!((entry.seq_id, entry.timestamp_ms), (4, 40));
+    assert_eq!(entry.attempt_id, aid);
+    assert_eq!(entry.from, AttemptState::WaitingHuman);
+    assert_eq!(entry.to, AttemptState::Integrated);
+    assert_eq!(timeline.snapshot().1.lanes[&7].last(), Some(&entry));
 }

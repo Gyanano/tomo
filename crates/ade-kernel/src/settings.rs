@@ -2158,6 +2158,57 @@ pub fn validate_settings(
     Ok(())
 }
 
+/// Drops the retired built-in `bot-mock` and every reference to it. A user-defined bot that reuses
+/// the ID (`builtin: false`) is kept. Groups left without members are removed together with their
+/// pins, because an empty group fails validation and would reset all settings to defaults.
+fn migrate_retired_builtin_mock_bot(settings: &mut UserSettings, path: &Path) {
+    const RETIRED_ID: &str = "bot-mock";
+    const RETIRED_CHANNEL: &str = "bot:bot-mock";
+
+    let bots_before = settings.bots.len();
+    settings.bots.retain(|b| !(b.id == RETIRED_ID && b.builtin));
+    let mut migrated = settings.bots.len() != bots_before;
+    if settings.bots.iter().any(|b| b.id == RETIRED_ID) {
+        return;
+    }
+
+    let categories_before = settings.bot_category_map.len();
+    settings
+        .bot_category_map
+        .retain(|bid, _| bid.trim() != RETIRED_ID);
+    migrated |= settings.bot_category_map.len() != categories_before;
+
+    let mut emptied_group_channels = BTreeSet::new();
+    settings.chat_groups.retain_mut(|grp| {
+        let members_before = grp.member_bot_ids.len();
+        grp.member_bot_ids.retain(|mid| mid.trim() != RETIRED_ID);
+        if grp.member_bot_ids.len() == members_before {
+            return true;
+        }
+        migrated = true;
+        if grp.member_bot_ids.is_empty() {
+            emptied_group_channels.insert(format!("group:{}", grp.id.trim()));
+            return false;
+        }
+        true
+    });
+
+    let pins_before = settings.pinned_channel_ids.len();
+    settings.pinned_channel_ids.retain(|ch| {
+        let ch = ch.trim();
+        ch != RETIRED_CHANNEL && !emptied_group_channels.contains(ch)
+    });
+    migrated |= settings.pinned_channel_ids.len() != pins_before;
+
+    if migrated {
+        warn!(
+            path = %path.display(),
+            removed_groups = emptied_group_channels.len(),
+            "removed retired built-in bot-mock and its references during settings load"
+        );
+    }
+}
+
 /// Safely reads `UserSettings` from `path` using a verified `O_NOFOLLOW | O_DIRECTORY` dirfd
 /// and relative `openat(dir_fd, file_name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` on
 /// Unix, verifying a regular file on the opened fd and capping reads at `MAX_SETTINGS_BYTES`
@@ -2414,6 +2465,8 @@ pub fn load_settings(path: &Path) -> UserSettings {
             })
             .collect();
     }
+
+    migrate_retired_builtin_mock_bot(&mut parsed, path);
 
     // F-08: Legacy settings migration — when an older settings.json had custom `bots` and no
     // `chat_groups` field yet, filter default `grp-delivery` members against actual loaded bots
@@ -3242,6 +3295,45 @@ mod tests {
         assert!(loaded.bots[0].reasoning_effort.is_empty());
         assert!(loaded.bots[0].soft_context_budget.is_none());
         assert_eq!(loaded.bots[1].reasoning_effort, "high");
+    }
+
+    #[test]
+    fn load_settings_strips_retired_builtin_mock_bot_and_references() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let mut s = UserSettings {
+            language: "fr".to_string(),
+            ..Default::default()
+        };
+        s.bots[0].persona_prompt = "keep me".to_string();
+        let expected = s.normalized();
+
+        let mut mock = s.bots[0].clone();
+        mock.id = "bot-mock".to_string();
+        mock.driver = "mock".to_string();
+        mock.builtin = true;
+        s.bots.push(mock);
+        s.bot_category_map
+            .insert("bot-mock".to_string(), "cat-bots".to_string());
+        s.chat_groups[0].member_bot_ids.push("bot-mock".to_string());
+        let mut mock_only = s.chat_groups[0].clone();
+        mock_only.id = "grp-mock".to_string();
+        mock_only.member_bot_ids = vec!["bot-mock".to_string()];
+        s.chat_groups.push(mock_only);
+        s.pinned_channel_ids
+            .extend(["bot:bot-mock".to_string(), "group:grp-mock".to_string()]);
+        std::fs::write(&path, serde_json::to_string(&s).unwrap()).unwrap();
+
+        assert_eq!(load_settings(&path), expected);
+
+        // A user-defined bot that reuses the ID keeps its references.
+        s.bots.last_mut().unwrap().builtin = false;
+        std::fs::write(&path, serde_json::to_string(&s).unwrap()).unwrap();
+        let kept = load_settings(&path);
+        assert!(kept.bots.iter().any(|b| b.id == "bot-mock"));
+        assert!(kept
+            .pinned_channel_ids
+            .contains(&"bot:bot-mock".to_string()));
     }
 
     #[test]
