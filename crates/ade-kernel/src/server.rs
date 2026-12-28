@@ -6249,9 +6249,9 @@ async fn followup_attempt_internal(
             ));
         }
 
-        // F-15 & R1-03(a): Fold live work_item trust with planner-derived memory trust BEFORE
-        // admitting strict sandbox and mutating kernel state in resume_attempt_for_followup!
-        let w_trust = {
+        // F-15 & R1-03(a): Fold live work_item trust, attempt execution_trust, and planner-derived
+        // memory trust BEFORE admitting strict sandbox and mutating kernel state!
+        let base_trust = {
             let k = state.kernel.lock().await;
             let a = k
                 .attempts
@@ -6261,17 +6261,9 @@ async fn followup_attempt_internal(
                 .work_items
                 .get(&a.work_item_id)
                 .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
-            w.trust
+            TrustLevel::min_trust(w.trust, a.execution_trust)
         };
-        let trust = match (w_trust, derived_trust) {
-            (TrustLevel::UntrustedExternal, _) | (_, Some(TrustLevel::UntrustedExternal)) => {
-                TrustLevel::UntrustedExternal
-            }
-            (TrustLevel::InternalDerived, _) | (_, Some(TrustLevel::InternalDerived)) => {
-                TrustLevel::InternalDerived
-            }
-            (base, _) => base,
-        };
+        let trust = derived_trust.map_or(base_trust, |dt| TrustLevel::min_trust(base_trust, dt));
         let requested_tier = existing_meta
             .as_ref()
             .and_then(|m| parse_sandbox_tier(&m.sandbox_tier).ok())
@@ -6304,7 +6296,7 @@ async fn followup_attempt_internal(
             // F-03: Re-check shutting_down inside kernel lock right before resuming follow-up.
             reject_if_shutting_down(&state)?;
             let (ws_id, ws_path, session_ref, next_turn_id) = k
-                .resume_attempt_for_followup(&decision, aid, &prompt, ts)
+                .resume_attempt_for_followup_with_trust(&decision, aid, &prompt, derived_trust, ts)
                 .map_err(|e| match e {
                     KernelError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
                     other => (StatusCode::BAD_REQUEST, other.to_string()),
@@ -11047,12 +11039,15 @@ async fn chat_post_message(
                 ChatRole::Superagent => "superagent",
             };
             let single = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            // R1-11: Bound collapsed single-line text to 361 chars so pre-filter measurement and
+            // chat.rs `format_recent_turn_line` produce the exact same string (and ellipsis).
+            let bounded: String = single.chars().take(361).collect();
             let author = if m.author_name.trim().is_empty() {
                 role
             } else {
                 m.author_name.trim()
             };
-            let Some(formatted_line) = crate::chat::format_recent_turn_line(author, &single) else {
+            let Some(formatted_line) = crate::chat::format_recent_turn_line(author, &bounded) else {
                 continue;
             };
             if len_chars + formatted_line.chars().count() > 2_800 {
@@ -11064,7 +11059,7 @@ async fn chat_post_message(
                 message_id: m.id,
                 role: role.to_string(),
                 author_name: m.author_name.clone(),
-                content: single.chars().take(360).collect(),
+                content: bounded,
                 created_at_ms: m.created_at_ms,
                 trust: m.dispatch.as_ref().and_then(|d| d.derived_trust.clone()),
             });
@@ -11106,12 +11101,17 @@ async fn chat_post_message(
             })
             .take(5)
             .map(|hit| {
-                let trust = hit
+                let doc_untrusted = hit.trust.as_deref() == Some("untrusted_external");
+                let wi_untrusted = hit
                     .work_item_id
                     .and_then(|wid| wi_trusts.get(&wid))
-                    .filter(|t| t.as_str() == "untrusted_external")
-                    .cloned()
-                    .unwrap_or_else(|| "internal_derived".to_string());
+                    .map(String::as_str)
+                    == Some("untrusted_external");
+                let trust = if doc_untrusted || wi_untrusted {
+                    "untrusted_external".to_string()
+                } else {
+                    "internal_derived".to_string()
+                };
                 crate::chat::RecalledMemoryItem {
                     doc_id: hit.doc_id,
                     kind: hit.kind,
@@ -11948,6 +11948,11 @@ async fn sync_search_index_if_stale(state: &AppState) {
                     body: m.content.clone(),
                     source_path: String::new(),
                     updated_at_ms: m.created_at_ms,
+                    trust: m
+                        .dispatch
+                        .as_ref()
+                        .and_then(|d| d.derived_trust.clone())
+                        .unwrap_or_default(),
                 });
             }
         }
@@ -12023,6 +12028,7 @@ async fn sync_search_index_if_stale(state: &AppState) {
                 body: body_parts.join(" | "),
                 source_path: String::new(),
                 updated_at_ms,
+                trust: trust_label(wi.trust).to_string(),
             });
         }
     }
@@ -12059,6 +12065,7 @@ async fn sync_search_index_if_stale(state: &AppState) {
                                 body,
                                 source_path: entry.rel_path,
                                 updated_at_ms: entry.updated_at_ms,
+                                trust: "internal_derived".to_string(),
                             });
                         }
                     }

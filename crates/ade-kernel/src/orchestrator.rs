@@ -634,6 +634,14 @@ impl Kernel {
                         }
                     }
                 }
+                KernelDomainEvent::AttemptTrustDowngraded { to, .. } => {
+                    if let Some(aid) = ev.attempt_id {
+                        if let Some(a) = self.attempts.get_mut(&aid) {
+                            a.execution_trust = TrustLevel::min_trust(a.execution_trust, *to);
+                            a.state_revision = a.state_revision.max(ev.state_revision_to);
+                        }
+                    }
+                }
                 KernelDomainEvent::WorkerSpawned {
                     parent_attempt_id,
                     child_attempt_id,
@@ -2810,6 +2818,20 @@ impl Kernel {
         instruction: &str,
         now_ms: u64,
     ) -> Result<(WorkspaceId, PathBuf, Option<SessionRef>, u32), KernelError> {
+        self.resume_attempt_for_followup_with_trust(decision, attempt_id, instruction, None, now_ms)
+    }
+
+    /// Resumes an attempt for follow-up while monotonically folding any planner-derived memory
+    /// trust into `execution_trust` and persisting `AttemptTrustDowngraded` atomically in WAL
+    /// (Lean 4 `T4.4-d` / `t4_untrusted_input_blocks_auto_allow`, R1-03).
+    pub fn resume_attempt_for_followup_with_trust(
+        &mut self,
+        decision: &AuthenticatedHumanDecision,
+        attempt_id: AttemptId,
+        instruction: &str,
+        derived_trust: Option<TrustLevel>,
+        now_ms: u64,
+    ) -> Result<(WorkspaceId, PathBuf, Option<SessionRef>, u32), KernelError> {
         let (
             wid,
             target_ref,
@@ -2821,6 +2843,7 @@ impl Kernel {
             next_turn_id,
             superseded_req_id,
             work_was_runnable,
+            prev_exec_trust,
         ) = {
             let a = self
                 .attempts
@@ -2893,8 +2916,11 @@ impl Kernel {
                 a.turns_used.saturating_add(1),
                 a.pending_manifest.as_ref().map(|m| m.request_id),
                 w.state == WorkState::Runnable,
+                a.execution_trust,
             )
         };
+        let next_exec_trust = derived_trust
+            .map_or(prev_exec_trust, |dt| TrustLevel::min_trust(prev_exec_trust, dt));
 
         let lease_gen = {
             let lease = self.active_leases.get(&attempt_id).ok_or_else(|| {
@@ -2948,8 +2974,29 @@ impl Kernel {
                 reason: None,
             },
         );
-        // F-10: Persist state transition to WAL BEFORE mutating visible Attempt state.
-        self.emit(e_st)?;
+        // F-10 & T4.4-d: Persist state transition and monotone trust downgrade atomically
+        // to WAL BEFORE mutating visible Attempt state.
+        let mut atomic_events = vec![e_st];
+        if next_exec_trust != prev_exec_trust {
+            let e_trust = self.build_envelope(
+                human.clone(),
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_to,
+                rev_to,
+                now_ms,
+                KernelDomainEvent::AttemptTrustDowngraded {
+                    from: prev_exec_trust,
+                    to: next_exec_trust,
+                },
+            );
+            atomic_events.push(e_trust);
+        }
+        self.wal.append_events_atomic(&atomic_events)?;
+        for ev in atomic_events {
+            self.record_already_persisted(ev);
+        }
 
         {
             let a = self.attempts.get_mut(&attempt_id).unwrap();
@@ -2960,6 +3007,7 @@ impl Kernel {
             a.pending_manifest = None;
             a.pending_approval_tree_oid = None;
             a.approved_protected_proof = None;
+            a.execution_trust = next_exec_trust;
             a.state = AttemptState::Executing;
             a.state_revision = rev_to;
         }

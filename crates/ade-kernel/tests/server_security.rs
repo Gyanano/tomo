@@ -5291,3 +5291,174 @@ async fn r2_02_partial_over_budget_dag_step_stays_failed_and_is_not_dispatched()
 
     state.shutdown_gracefully(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn r1_03_followup_downgrades_execution_trust_and_chat_recall_keeps_untrusted_tag() {
+    use ade_kernel::chat::{ChatRole, DispatchMode, DispatchPlanRecord, RouterEngine};
+    use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let state_dir = tmp.path().join("state");
+    let settings_path = tmp.path().join("settings.json");
+
+    // 1. Resume HumanAuthored attempt with UntrustedExternal derived_trust -> WAL downgrade blocks AutoAllow.
+    let (wid, aid) = {
+        let mut k = Kernel::new(
+            RepoId(1),
+            repo.clone(),
+            &state_dir,
+            CloneStrategy::CowLocalNoHardlinks,
+            2,
+        )
+        .unwrap();
+        let tref = k.default_target_ref().clone();
+        let wid = k
+            .create_work_item("Human ticket", tref, TrustLevel::HumanAuthored, vec![], 4, 10)
+            .unwrap();
+        let aid = k
+            .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 11)
+            .unwrap();
+        let _ = k.start_attempt(aid, 12).unwrap();
+        k.record_candidate_diff_and_attention(aid, "ready", SandboxTier::LocalTrusted, 13)
+            .unwrap();
+        let decision =
+            AuthenticatedHumanDecision::from_verified_channel("alice".to_string(), AuthMethod::IpcSessionSecret)
+                .unwrap();
+        k.resume_attempt_for_followup_with_trust(
+            &decision,
+            aid,
+            "continue using recalled external note",
+            Some(TrustLevel::UntrustedExternal),
+            14,
+        )
+        .unwrap();
+        assert_eq!(
+            k.attempts.get(&aid).unwrap().execution_trust,
+            TrustLevel::UntrustedExternal
+        );
+        // Low-risk TicketWriteback must NOT AutoAllow once execution_trust is UntrustedExternal.
+        let req_id = k.next_request_id();
+        let manifest = ActionManifest {
+            request_id: req_id,
+            attempt_id: aid,
+            attempt_epoch: AttemptEpoch(1),
+            lease_generation: 1,
+            action_class: ActionClass::TicketWriteback,
+            exe_path: "/usr/bin/true".into(),
+            exe_digest: [0; 32],
+            argv: vec![],
+            cwd_rel: ".".into(),
+            env_hash: [0; 32],
+            tree_oid: "t0".into(),
+            target_resource: "ticket:local/1".into(),
+            expected_old: None,
+            policy_revision: 1,
+            affected_paths: vec![],
+        };
+        let eff = k
+            .request_action(aid, manifest, SandboxTier::NativeLightweight, 15)
+            .unwrap();
+        assert!(eff.is_none(), "UntrustedExternal follow-up must block AutoAllow");
+        (wid, aid)
+    };
+
+    // Reopen kernel from WAL and verify AttemptTrustDowngraded persisted across recovery.
+    let reopened = Kernel::new(
+        RepoId(1),
+        repo.clone(),
+        &state_dir,
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    assert_eq!(
+        reopened.attempts.get(&aid).unwrap().execution_trust,
+        TrustLevel::UntrustedExternal
+    );
+    let _ = wid;
+
+    // 2. Unlinked direct-reply chat message with derived_trust="untrusted_external" aged past 8 turns
+    // MUST still be recalled with trust="untrusted_external".
+    let state = AppState::new_with_settings(
+        reopened,
+        "tok-r103".to_string(),
+        49204,
+        "code".to_string(),
+        "alice".to_string(),
+        ade_kernel::settings::UserSettings::default(),
+        settings_path,
+    );
+    {
+        let mut store = state.chat_store.lock().await;
+        store.append_message(
+            "superagent".to_string(),
+            ChatRole::Superagent,
+            None,
+            "SuperAgent".to_string(),
+            "Summary mentioning ExternalBeaconToken from untrusted source".to_string(),
+            100,
+            Some(DispatchPlanRecord {
+                mode: DispatchMode::DirectReply,
+                router_engine: RouterEngine::Rule,
+                denoised_summary: "status".to_string(),
+                rationale: "cited external".to_string(),
+                fallback_reason: None,
+                derived_trust: Some("untrusted_external".to_string()),
+                steps: vec![],
+            }),
+            vec![],
+            vec![],
+            false,
+        );
+        for i in 1..=9u64 {
+            store.append_message(
+                "superagent".to_string(),
+                ChatRole::User,
+                None,
+                "alice".to_string(),
+                format!("filler message {i}"),
+                200 + i,
+                None,
+                vec![],
+                vec![],
+                false,
+            );
+        }
+        store.save().unwrap();
+    }
+    let app = bound_router_for_legacy_test(state.clone());
+    let host = format!("127.0.0.1:{}", state.bound_port);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/superagent/messages")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, format!("http://{host}"))
+                .header("x-ade-arbiter-token", "tok-r103")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "ExternalBeaconToken 状态怎么样？",
+                        "router_mode": "rule_only",
+                        "force_mock": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 256 * 1024).await.unwrap()).unwrap();
+    assert_eq!(
+        body_json["reply_messages"][0]["dispatch"]["derived_trust"],
+        "untrusted_external"
+    );
+
+    state.shutdown_gracefully(Duration::from_secs(2)).await;
+}

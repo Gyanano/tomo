@@ -107,6 +107,11 @@ pub enum KernelDomainEvent {
         epoch: AttemptEpoch,
         reason: Option<WaitReason>,
     },
+    /// Monotone runtime execution trust downgrade persisted in WAL (T4.4-d / R1-03).
+    AttemptTrustDowngraded {
+        from: TrustLevel,
+        to: TrustLevel,
+    },
     WorkspaceTransitioned {
         workspace_id: WorkspaceId,
         from: WorkspaceState,

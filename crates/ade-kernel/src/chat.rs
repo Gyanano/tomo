@@ -1347,11 +1347,9 @@ pub fn attempt_allowed_in_channel(
         }
     }
     if let Some(dm_bid) = channel_id.strip_prefix("bot:") {
-        let same_or_unmapped = attempt.origin_channel_id.is_none()
-            || attempt.origin_channel_id.as_deref() == Some(channel_id);
         return attempt.bot_id.as_deref() == Some(dm_bid)
             && step_bot_id == dm_bid
-            && same_or_unmapped;
+            && attempt.origin_channel_id.as_deref() == Some(channel_id);
     }
     if channel_id.starts_with("group:") {
         let same_channel = attempt.origin_channel_id.as_deref() == Some(channel_id);
@@ -3705,5 +3703,40 @@ mod tests {
         assert!(reply.contains("Refactor auth token"));
         assert!(reply.contains("src/auth.rs"));
         assert!(reply.contains("Auth middleware should retry once on 401"));
+
+        // R1-01: Active WaitingHuman attempt with missing/evicted origin_channel_id fails closed in DM.
+        let mut dm_req = sample_req("bot:bot-ui", "继续");
+        dm_req.repo_status.recent_active = vec![ActiveAttemptSummary {
+            attempt_id: 77,
+            work_item_id: 77,
+            title: "EvictedGroupActiveSecret".into(),
+            state: "WaitingHuman".into(),
+            bot_id: Some("bot-ui".into()),
+            driver: "claude".into(),
+            origin_channel_id: None,
+            updated_at_ms: 2000,
+        }];
+        assert!(!attempt_allowed_in_channel(
+            "bot:bot-ui",
+            &dm_req.repo_status.recent_active[0],
+            &dm_req.bots,
+            "bot-ui",
+        ));
+        let dm_out = plan_dispatch_rule(&dm_req).unwrap();
+        assert!(!dm_out.plan.rationale.contains("EvictedGroupActiveSecret"));
+        assert!(dm_out
+            .plan
+            .steps
+            .iter()
+            .all(|s| s.action != DispatchAction::FollowupAttempt));
+
+        // R1-11: Pre-filter and formatter produce identical output for 359 nonspace + space + tail.
+        let boundary = format!("{} tail", "a".repeat(359));
+        let single = boundary.split_whitespace().collect::<Vec<_>>().join(" ");
+        let bounded: String = single.chars().take(361).collect();
+        assert_eq!(
+            format_recent_turn_line("alice", &single),
+            format_recent_turn_line("alice", &bounded)
+        );
     }
 }

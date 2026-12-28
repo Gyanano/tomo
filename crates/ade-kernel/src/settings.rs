@@ -2380,9 +2380,10 @@ pub fn load_settings(path: &Path) -> UserSettings {
             !grp.member_bot_ids.is_empty()
         });
     }
-    // R2-01: Migrate legacy invalid bot fields per-field on load so an old settings file
-    // never drops unrelated user preferences (such as language) back to defaults.
-    for bot in &mut parsed.bots {
+    // R2-01: Normalize FIRST so case/whitespace legacy values like " HIGH " become "high",
+    // then migrate only genuinely invalid bot fields per-field without dropping unrelated prefs.
+    let mut normalized = parsed.normalized();
+    for bot in &mut normalized.bots {
         let model_override = bot.model_override.trim();
         if model_override.len() > 128
             || model_override.starts_with('-')
@@ -2418,7 +2419,6 @@ pub fn load_settings(path: &Path) -> UserSettings {
             bot.soft_context_budget = None;
         }
     }
-    let normalized = parsed.normalized();
     if let Err(err) = validate_settings(&normalized, validate_verify_program) {
         warn!(
             path = %path.display(),
@@ -3155,6 +3155,7 @@ mod tests {
         s.bots[0].model_override = "my model".to_string();
         s.bots[0].reasoning_effort = "turbo".to_string();
         s.bots[0].soft_context_budget = Some(100);
+        s.bots[1].reasoning_effort = " HIGH ".to_string();
         let raw = serde_json::to_string_pretty(&s).unwrap();
         std::fs::write(&path, raw).unwrap();
 
@@ -3163,5 +3164,6 @@ mod tests {
         assert!(loaded.bots[0].model_override.is_empty());
         assert!(loaded.bots[0].reasoning_effort.is_empty());
         assert!(loaded.bots[0].soft_context_budget.is_none());
+        assert_eq!(loaded.bots[1].reasoning_effort, "high");
     }
 }

@@ -17,6 +17,8 @@ pub struct SearchDocument {
     pub body: String,
     pub source_path: String,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub trust: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +33,8 @@ pub struct SearchHit {
     pub source_path: Option<String>,
     pub score: f64,
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub trust: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +61,8 @@ fn sha256_hex(doc: &SearchDocument) -> String {
     hasher.update(doc.body.as_bytes());
     hasher.update(b"\0");
     hasher.update(doc.source_path.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(doc.trust.as_bytes());
     hex::encode(hasher.finalize())
 }
 
@@ -159,7 +165,8 @@ impl SearchIndex {
              PRAGMA synchronous = NORMAL;
              CREATE TABLE IF NOT EXISTS index_meta (
                  doc_id TEXT PRIMARY KEY,
-                 content_hash TEXT NOT NULL
+                 content_hash TEXT NOT NULL,
+                 trust TEXT NOT NULL DEFAULT ''
              );
              CREATE VIRTUAL TABLE IF NOT EXISTS tomo_fts USING fts5(
                  doc_id UNINDEXED,
@@ -175,6 +182,29 @@ impl SearchIndex {
              );",
         )
         .map_err(|e| format!("failed to initialize search FTS5 schema: {e}"))?;
+        // Idempotent migration for pre-existing search.db created before the `trust` column existed.
+        let mut has_trust = false;
+        {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(index_meta)")
+                .map_err(|e| format!("failed to inspect index_meta schema: {e}"))?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("failed to read index_meta columns: {e}"))?;
+            for c in cols {
+                if c.map_err(|e| format!("index_meta column error: {e}"))? == "trust" {
+                    has_trust = true;
+                    break;
+                }
+            }
+        }
+        if !has_trust {
+            conn.execute(
+                "ALTER TABLE index_meta ADD COLUMN trust TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| format!("failed to migrate index_meta.trust column: {e}"))?;
+        }
         Ok(Self { conn })
     }
 
@@ -222,8 +252,8 @@ impl SearchIndex {
                 .map_err(|e| e.to_string())?;
             let mut upsert_meta = tx
                 .prepare(
-                    "INSERT INTO index_meta (doc_id, content_hash) VALUES (?1, ?2)
-                     ON CONFLICT(doc_id) DO UPDATE SET content_hash = excluded.content_hash",
+                    "INSERT INTO index_meta (doc_id, content_hash, trust) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(doc_id) DO UPDATE SET content_hash = excluded.content_hash, trust = excluded.trust",
                 )
                 .map_err(|e| e.to_string())?;
 
@@ -250,7 +280,7 @@ impl SearchIndex {
                     ])
                     .map_err(|e| e.to_string())?;
                 upsert_meta
-                    .execute(params![&doc.doc_id, &hash])
+                    .execute(params![&doc.doc_id, &hash, &doc.trust])
                     .map_err(|e| e.to_string())?;
                 added_or_updated += 1;
             }
@@ -304,11 +334,12 @@ impl SearchIndex {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT doc_id, kind, bot_id, channel_id, work_item_id, title, body, source_path, updated_at_ms, bm25(tomo_fts) AS rank
+                    "SELECT tomo_fts.doc_id, tomo_fts.kind, tomo_fts.bot_id, tomo_fts.channel_id, tomo_fts.work_item_id, tomo_fts.title, tomo_fts.body, tomo_fts.source_path, tomo_fts.updated_at_ms, bm25(tomo_fts) AS rank, COALESCE(m.trust, '')
                      FROM tomo_fts
+                     LEFT JOIN index_meta m ON m.doc_id = tomo_fts.doc_id
                      WHERE tomo_fts MATCH ?1
-                       AND (?2 IS NULL OR kind = ?2)
-                       AND (?3 IS NULL OR bot_id = ?3)
+                       AND (?2 IS NULL OR tomo_fts.kind = ?2)
+                       AND (?3 IS NULL OR tomo_fts.bot_id = ?3)
                      ORDER BY rank ASC
                      LIMIT ?4",
                 )
@@ -332,6 +363,7 @@ impl SearchIndex {
                             source_path: opt_non_empty(row.get(7)?),
                             score: -rank,
                             updated_at_ms: row.get::<_, i64>(8)?.max(0) as u64,
+                            trust: opt_non_empty(row.get(10)?),
                         })
                     },
                 )
@@ -353,12 +385,13 @@ impl SearchIndex {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT doc_id, kind, bot_id, channel_id, work_item_id, title, body, source_path, updated_at_ms
+                    "SELECT tomo_fts.doc_id, tomo_fts.kind, tomo_fts.bot_id, tomo_fts.channel_id, tomo_fts.work_item_id, tomo_fts.title, tomo_fts.body, tomo_fts.source_path, tomo_fts.updated_at_ms, COALESCE(m.trust, '')
                      FROM tomo_fts
-                     WHERE (title LIKE ?1 ESCAPE '\\' OR body LIKE ?1 ESCAPE '\\')
-                       AND (?2 IS NULL OR kind = ?2)
-                       AND (?3 IS NULL OR bot_id = ?3)
-                     ORDER BY updated_at_ms DESC
+                     LEFT JOIN index_meta m ON m.doc_id = tomo_fts.doc_id
+                     WHERE (tomo_fts.title LIKE ?1 ESCAPE '\\' OR tomo_fts.body LIKE ?1 ESCAPE '\\')
+                       AND (?2 IS NULL OR tomo_fts.kind = ?2)
+                       AND (?3 IS NULL OR tomo_fts.bot_id = ?3)
+                     ORDER BY tomo_fts.updated_at_ms DESC
                      LIMIT ?4",
                 )
                 .map_err(|e| format!("fallback LIKE prepare failed: {e}"))?;
@@ -379,6 +412,7 @@ impl SearchIndex {
                             source_path: opt_non_empty(row.get(7)?),
                             score: 0.1,
                             updated_at_ms: row.get::<_, i64>(8)?.max(0) as u64,
+                            trust: opt_non_empty(row.get(9)?),
                         })
                     },
                 )
@@ -560,6 +594,7 @@ mod tests {
             body: body.into(),
             source_path: String::new(),
             updated_at_ms: 1000,
+            trust: String::new(),
         }
     }
 
@@ -651,5 +686,30 @@ mod tests {
         let body = format!("{} ΟΣ tail", "a".repeat(200));
         let snippet = make_snippet(&body, "ΟΣ", 140);
         assert!(snippet.contains("ΟΣ"), "snippet missed Greek match: {snippet}");
+    }
+
+    #[test]
+    fn search_index_persists_trust_and_migrates_legacy_schema() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy-search.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE index_meta (doc_id TEXT PRIMARY KEY, content_hash TEXT NOT NULL);
+                 CREATE VIRTUAL TABLE tomo_fts USING fts5(
+                     doc_id UNINDEXED, kind UNINDEXED, bot_id UNINDEXED, channel_id UNINDEXED,
+                     work_item_id UNINDEXED, title, body, source_path UNINDEXED, updated_at_ms UNINDEXED,
+                     tokenize = 'unicode61 remove_diacritics 2'
+                 );",
+            )
+            .unwrap();
+        }
+        let mut idx = SearchIndex::open(&db_path).unwrap();
+        let mut d = doc("chat:42", "chat_message", "superagent", "ExternalAlpha summary", "");
+        d.trust = "untrusted_external".into();
+        idx.sync_documents(&[d]).unwrap();
+        let hits = idx.recall_relevant("ExternalAlpha", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].trust.as_deref(), Some("untrusted_external"));
     }
 }
