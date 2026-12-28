@@ -81,3 +81,11 @@
    - 推送前严格检查（自动）：`bash scripts/lint-all.sh --strict`（`.githooks/pre-push`）
    - 变更自动补跑：`bash scripts/lint-all.sh`（指纹过期时自动跑完整五阶段证明并更新印章）
    - 全量重跑并盖章：`bash scripts/lint-all.sh --full`（包含 Lean 4、Quint、TLC、Kani、全量测试、Clippy 与 Tauri 桌面测试）
+
+## 六、版本发布与语义化版本铁律
+
+本仓库所有清单文件（`Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`desktop/package.json`、`web/package.json`）当前统一锁定为初始发布版本 **`0.1.0`**，并严格遵守以下规则：
+
+1. **严禁擅自升级版本号**：除非人类维护者明确指示升级版本，否则任何提交、构建或打包都不得改动任何清单文件中的 `version` 字段。
+2. **默认仅允许最小补丁位 +1**：当维护者要求升级但未指明升级位时，**只能**升级 `PATCH` 位（例如 `0.1.0` → `0.1.1`）。
+3. **升级 Minor / Major 必须先提案**：若判断某次迭代适合升级 `MINOR` 或 `MAJOR` 位，必须先向人类维护者说明理由并取得明确同意后再修改版本号。
