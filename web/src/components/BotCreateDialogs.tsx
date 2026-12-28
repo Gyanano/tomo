@@ -35,6 +35,10 @@ import { basename, cn } from "@/lib/utils";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { BotAvatar } from "./BotAvatar";
 import { BotModelPicker } from "./BotModelPicker";
+import {
+  driverSupportsOffReasoning,
+  driverSupportsReasoningEffort,
+} from "@/lib/models";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -306,7 +310,14 @@ export function CreateBotDialog({
                 </label>
                 <Select
                   value={driver}
-                  onValueChange={(v) => setDriver(v as DriverChoice)}
+                  onValueChange={(v) => {
+                    const next = v as DriverChoice;
+                    setDriver(next);
+                    if (next !== driver) {
+                      setModelOverride("");
+                      setReasoningEffort("");
+                    }
+                  }}
                 >
                   <SelectTrigger>
                     <SelectValue placeholder={t("provider.missingBadge")} />
@@ -382,40 +393,44 @@ export function CreateBotDialog({
                     onChange={setModelOverride}
                   />
                 </div>
-                <div className="flex flex-col gap-1.5">
-                  <label className="text-[11px] font-medium text-fg-muted">
-                    {t("settings.botThinkingOverride")}
-                  </label>
-                  <Select
-                    value={reasoningEffort || "__inherit__"}
-                    onValueChange={(v) =>
-                      setReasoningEffort(
-                        v === "__inherit__" ? "" : (v as ReasoningEffort),
-                      )
-                    }
-                  >
-                    <SelectTrigger className="h-8 text-xs">
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="__inherit__">
-                        {t("settings.apiThinkingInherit")}
-                      </SelectItem>
-                      <SelectItem value="off">
-                        {t("settings.apiThinkingOff")}
-                      </SelectItem>
-                      <SelectItem value="low">
-                        {t("settings.apiThinkingLow")}
-                      </SelectItem>
-                      <SelectItem value="medium">
-                        {t("settings.apiThinkingMedium")}
-                      </SelectItem>
-                      <SelectItem value="high">
-                        {t("settings.apiThinkingHigh")}
-                      </SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
+                {driverSupportsReasoningEffort(driver) && (
+                  <div className="flex flex-col gap-1.5">
+                    <label className="text-[11px] font-medium text-fg-muted">
+                      {t("settings.botThinkingOverride")}
+                    </label>
+                    <Select
+                      value={reasoningEffort || "__inherit__"}
+                      onValueChange={(v) =>
+                        setReasoningEffort(
+                          v === "__inherit__" ? "" : (v as ReasoningEffort),
+                        )
+                      }
+                    >
+                      <SelectTrigger className="h-8 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="__inherit__">
+                          {t("settings.apiThinkingInherit")}
+                        </SelectItem>
+                        {driverSupportsOffReasoning(driver) && (
+                          <SelectItem value="off">
+                            {t("settings.apiThinkingOff")}
+                          </SelectItem>
+                        )}
+                        <SelectItem value="low">
+                          {t("settings.apiThinkingLow")}
+                        </SelectItem>
+                        <SelectItem value="medium">
+                          {t("settings.apiThinkingMedium")}
+                        </SelectItem>
+                        <SelectItem value="high">
+                          {t("settings.apiThinkingHigh")}
+                        </SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                )}
               </div>
             )}
 

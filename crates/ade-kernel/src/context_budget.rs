@@ -234,6 +234,7 @@ pub fn compute_channel_budget(
 /// Returns `Some(new_summary)` if compaction ran, or `None` if nothing needed compacting.
 #[allow(clippy::too_many_arguments)]
 pub fn compact_channel_messages(
+    channel_id: &str,
     messages: &[ChatMessage],
     existing: Option<&ChannelCompactionSummary>,
     keep_recent: usize,
@@ -262,7 +263,11 @@ pub fn compact_channel_messages(
         for m in messages.iter().filter(|m| m.id > cutoff) {
             active_tokens = active_tokens.saturating_add(estimate_tokens(&m.content) + 8);
         }
-        let (window, _) = effective_context_window(driver, model, soft_budget_override);
+        let window = if channel_id == "superagent" {
+            SUPERAGENT_ROUTER_SOFT_BUDGET
+        } else {
+            effective_context_window(driver, model, soft_budget_override).0
+        };
         let pct = (active_tokens as f64 / window as f64) * 100.0;
         let total_uncompacted = messages.iter().filter(|m| m.id > cutoff).count();
         if pct < f64::from(threshold_pct.clamp(50, 95))
@@ -349,7 +354,7 @@ mod tests {
         let msgs: Vec<ChatMessage> = (1..=45)
             .map(|i| mk_msg(i, "user", &format!("Decision point number {i}")))
             .collect();
-        let compacted = compact_channel_messages(&msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false, None)
+        let compacted = compact_channel_messages("bot:arch", &msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false, None)
             .expect("should compact when uncompacted >= 40");
         assert_eq!(compacted.compacted_up_to_message_id, 35);
         assert_eq!(compacted.compacted_message_count, 35);
@@ -422,6 +427,23 @@ mod tests {
         assert_eq!(model_context_window("codex", "gpt-4.1"), 1_000_000);
         assert_eq!(model_context_window("openai_api", "deepseek-chat"), 128_000);
         assert_eq!(model_context_window("codex", "gpt-6.3-astra"), 200_000);
+
+        // SuperAgent compacts against its 12k router budget rather than default_driver's 200k.
+        let router_msgs: Vec<ChatMessage> = (1..=12)
+            .map(|i| mk_msg(i, "user", &"a".repeat(3800)))
+            .collect();
+        let router_compacted = compact_channel_messages(
+            "superagent",
+            &router_msgs,
+            None,
+            10,
+            "claude",
+            "claude-sonnet-4-6",
+            75,
+            false,
+            None,
+        );
+        assert!(router_compacted.is_some());
     }
 
     #[test]

@@ -111,6 +111,7 @@ interface SidebarProps {
   hasToken: boolean;
   activeView: WorkspaceView;
   selectedWorkItemId: number | null;
+  selectedAttemptId?: number | null;
   composing: boolean;
   threads: ThreadSummary[];
   isTauri?: boolean;
@@ -165,6 +166,7 @@ export function Sidebar({
   hasToken,
   activeView,
   selectedWorkItemId,
+  selectedAttemptId = null,
   composing,
   threads,
   isTauri = false,
@@ -1380,6 +1382,7 @@ export function Sidebar({
                       ? selectedWorkItemId
                       : null
                   }
+                  selectedAttemptId={selectedAttemptId}
                   onSelect={onSelectThread}
                   onAbortAttempt={onAbortAttempt}
                   onOpenTaskEditor={onOpenTaskEditor}
@@ -1398,6 +1401,7 @@ export function Sidebar({
                       ? selectedWorkItemId
                       : null
                   }
+                  selectedAttemptId={selectedAttemptId}
                   onSelect={onSelectThread}
                   onAbortAttempt={onAbortAttempt}
                   onOpenTaskEditor={onOpenTaskEditor}
@@ -1420,6 +1424,7 @@ export function Sidebar({
                       ? selectedWorkItemId
                       : null
                   }
+                  selectedAttemptId={selectedAttemptId}
                   onSelect={onSelectThread}
                   onAbortAttempt={onAbortAttempt}
                   onOpenTaskEditor={onOpenTaskEditor}
@@ -1868,6 +1873,7 @@ function ThreadGroup({
   hasToken,
   items,
   selectedId,
+  selectedAttemptId = null,
   onSelect,
   onAbortAttempt,
   onOpenTaskEditor,
@@ -1882,6 +1888,7 @@ function ThreadGroup({
   hasToken: boolean;
   items: ThreadSummary[];
   selectedId: number | null;
+  selectedAttemptId?: number | null;
   onSelect: (workItemId: number) => void;
   onAbortAttempt?: (attemptId: number) => void;
   onOpenTaskEditor?: (workspaceId: number) => void;
@@ -1903,18 +1910,25 @@ function ThreadGroup({
             const primaryBot = bots[0];
             const secondaryBot =
               bots.length > 1 && bots[1].id !== primaryBot.id ? bots[1] : null;
-            const latestAttemptId =
-              thread.attemptIds[thread.attemptIds.length - 1] ?? null;
-            const latestDiff =
-              latestAttemptId !== null
-                ? getAttemptDiff(views, latestAttemptId)
+            const targetAttemptId =
+              selected &&
+              selectedAttemptId !== null &&
+              thread.attemptIds.includes(selectedAttemptId)
+                ? selectedAttemptId
+                : thread.winnerAttemptId &&
+                    thread.attemptIds.includes(thread.winnerAttemptId)
+                  ? thread.winnerAttemptId
+                  : (thread.attemptIds[thread.attemptIds.length - 1] ?? null);
+            const targetDiff =
+              targetAttemptId !== null
+                ? getAttemptDiff(views, targetAttemptId)
                 : null;
-            const latestTerminal = latestDiff
-              ? isTerminalState(latestDiff.state)
+            const targetTerminal = targetDiff
+              ? isTerminalState(targetDiff.state)
               : thread.group === "completed";
             const workspaceId =
-              latestAttemptId !== null
-                ? getAttemptWorkspaceId(views, latestAttemptId)
+              targetAttemptId !== null
+                ? getAttemptWorkspaceId(views, targetAttemptId)
                 : null;
             return (
               <ContextMenu key={thread.workItemId} modal={false}>
@@ -1999,13 +2013,13 @@ function ThreadGroup({
                     {t("sidebar.taskCopyTitle")}
                   </ContextMenuItem>
                   <ContextMenuSeparator />
-                  {latestAttemptId !== null && onAbortAttempt && (
+                  {targetAttemptId !== null && onAbortAttempt && (
                     <ContextMenuItem
-                      disabled={!hasToken || latestTerminal}
-                      onSelect={() => onAbortAttempt(latestAttemptId)}
+                      disabled={!hasToken || targetTerminal}
+                      onSelect={() => onAbortAttempt(targetAttemptId)}
                     >
                       <X className="h-3.5 w-3.5" />
-                      {t("sidebar.taskAbort")}
+                      {t("sidebar.taskAbort")} #{targetAttemptId}
                     </ContextMenuItem>
                   )}
                   {onGcTaskWorkspaces && (

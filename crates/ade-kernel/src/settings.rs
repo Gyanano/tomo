@@ -1906,9 +1906,14 @@ pub fn validate_settings(
                 .map_err(|e| format!("bot '{id}' skill '{sk}': {e}"))?;
         }
         let model_override = bot.model_override.trim();
-        if model_override.len() > 128 || model_override.chars().any(|c| c.is_control()) {
+        if model_override.len() > 128
+            || model_override.starts_with('-')
+            || model_override
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
             return Err(format!(
-                "bot '{id}' model_override must be <= 128 characters without control characters"
+                "bot '{id}' model_override must be <= 128 characters without leading '-', whitespace, or control characters"
             ));
         }
         let effort = bot.reasoning_effort.trim();

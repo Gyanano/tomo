@@ -110,15 +110,14 @@ export function QueueItem({
   onClick,
   className,
   children,
-}: {
+  type = "button",
+  ...props
+}: React.ComponentPropsWithRef<"button"> & {
   selected?: boolean;
-  onClick?: () => void;
-  className?: string;
-  children: ReactNode;
 }) {
   return (
     <button
-      type="button"
+      type={type}
       onClick={onClick}
       className={cn(
         "press-scale flex w-full flex-col gap-1 rounded-md border px-2.5 py-2 text-left",
@@ -127,6 +126,7 @@ export function QueueItem({
           : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
         className,
       )}
+      {...props}
     >
       {children}
     </button>

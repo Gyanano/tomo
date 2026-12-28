@@ -4857,3 +4857,203 @@ async fn wave_d_mock_compare_dispatch_publishes_anonymous_card_automatically() {
 
     state.shutdown_gracefully(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_item_recall() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let shared_cfg = tempfile::tempdir().unwrap();
+    let settings_path = shared_cfg.path().join("settings.json");
+
+    let repo_a = dir_a.path().join("repo-a");
+    let repo_b = dir_b.path().join("repo-b");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+    init_repo(&repo_a);
+    init_repo(&repo_b);
+
+    let state_dir_a = dir_a.path().join("state-a");
+    let state_dir_b = dir_b.path().join("state-b");
+
+    let kernel_a = Kernel::new(
+        RepoId(1),
+        repo_a,
+        &state_dir_a,
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    let kernel_b = Kernel::new(
+        RepoId(2),
+        repo_b,
+        &state_dir_b,
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+
+    let state_a = AppState::new_with_settings(
+        kernel_a,
+        "tok-a".to_string(),
+        49201,
+        "code".to_string(),
+        "alice".to_string(),
+        ade_kernel::settings::UserSettings::default(),
+        settings_path.clone(),
+    );
+    let state_b = AppState::new_with_settings(
+        kernel_b,
+        "tok-b".to_string(),
+        49202,
+        "code".to_string(),
+        "alice".to_string(),
+        ade_kernel::settings::UserSettings::default(),
+        settings_path.clone(),
+    );
+
+    // R1-02: Separate per-repo search.db files under each repo's state_dir (NOT settings_path.parent()).
+    assert!(state_dir_a.join("search.db").is_file());
+    assert!(state_dir_b.join("search.db").is_file());
+    assert!(!shared_cfg.path().join("search.db").exists());
+
+    // R1-01: Seed a real WorkItem owned by bot-arch in kernel_a so sync_search_index_if_stale
+    // indexes it naturally with its real origin channel.
+    let (wi_arch, aid_arch) = {
+        let mut k = state_a.kernel.lock().await;
+        let tref = k.default_target_ref().clone();
+        let wi = k
+            .create_work_item(
+                "ProjectNimbus secret",
+                tref,
+                TrustLevel::UntrustedExternal,
+                vec![],
+                2,
+                10,
+            )
+            .unwrap();
+        let aid = k
+            .spawn_attempt(wi, None, CapSet::DEFAULT_LOCAL_SAFE, 11)
+            .unwrap();
+        let _ = k.start_attempt(aid, 12).unwrap();
+        (wi, aid)
+    };
+    {
+        let mut meta = state_a.attempt_meta.write().await;
+        meta.insert(
+            aid_arch.0,
+            ade_kernel::server::AttemptRuntimeMeta {
+                attempt_id: aid_arch.0,
+                work_item_id: wi_arch.0,
+                title: "ProjectNimbus secret".into(),
+                prompt: "confidential architecture diff".into(),
+                driver: "mock".into(),
+                sandbox_tier: "local".into(),
+                workspace_id: None,
+                workspace_path: None,
+                session_id: None,
+                turns_used: 1,
+                started_at_ms: 100,
+                elapsed_ms: 100,
+                verify_program: None,
+                verify_args: vec![],
+                bot_id: Some("bot-arch".into()),
+                bot_name: Some("阿克".into()),
+                bot_role: None,
+                bot_avatar: None,
+                reviewer_bot_id: None,
+                updated_at_ms: 999_999,
+            },
+        );
+    }
+    {
+        let mut store = state_a.chat_store.lock().await;
+        store.register_work_item_channel(wi_arch.0, "bot:bot-arch".to_string());
+        store.save().unwrap();
+    }
+
+    // Within repo A, asking about ProjectNimbus in bot:bot-ui DM MUST NOT leak bot-arch's work_item.
+    let app_a = bound_router_for_legacy_test(state_a.clone());
+    let host = format!("127.0.0.1:{}", state_a.bound_port);
+    let resp_ui = app_a
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/bot:bot-ui/messages")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, format!("http://{host}"))
+                .header("x-ade-arbiter-token", "tok-a")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "ProjectNimbus 状态怎么样？",
+                        "router_mode": "rule_only",
+                        "force_mock": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_ui.status(), StatusCode::OK);
+    let body_ui = String::from_utf8_lossy(&to_bytes(resp_ui.into_body(), 256 * 1024).await.unwrap())
+        .into_owned();
+    assert!(
+        !body_ui.contains("ProjectNimbus secret"),
+        "bot:bot-ui DM must not leak bot-arch work_item via recall: {body_ui}"
+    );
+
+    // Verify sync_search_index_if_stale wrote the real origin channel_id onto the work_item doc.
+    {
+        let idx_a = state_a.search_index.lock().await;
+        let hits_a = idx_a.recall_relevant("ProjectNimbus", 5).unwrap();
+        let wi_hit = hits_a
+            .iter()
+            .find(|h| h.kind == "work_item" && h.work_item_id == Some(wi_arch.0))
+            .expect("sync_search_index_if_stale must index the work_item");
+        assert_eq!(wi_hit.bot_id.as_deref(), Some("bot-arch"));
+        assert_eq!(wi_hit.channel_id.as_deref(), Some("bot:bot-arch"));
+    }
+
+    // Repo B's isolated search index MUST NOT see ProjectNimbus at all.
+    {
+        let idx_b = state_b.search_index.lock().await;
+        let hits_b = idx_b.recall_relevant("ProjectNimbus", 5).unwrap();
+        assert!(hits_b.is_empty(), "repo B must not recall repo A documents");
+    }
+
+    // Positive check: asking about ProjectNimbus in bot:bot-arch DM SHOULD surface it.
+    let resp_arch = app_a
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/bot:bot-arch/messages")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, format!("http://{host}"))
+                .header("x-ade-arbiter-token", "tok-a")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "ProjectNimbus 状态怎么样？",
+                        "router_mode": "rule_only",
+                        "force_mock": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_arch.status(), StatusCode::OK);
+    let body_arch =
+        String::from_utf8_lossy(&to_bytes(resp_arch.into_body(), 256 * 1024).await.unwrap())
+            .into_owned();
+    assert!(
+        body_arch.contains("ProjectNimbus secret"),
+        "bot:bot-arch DM must recall its own work_item: {body_arch}"
+    );
+
+    state_a.shutdown_gracefully(Duration::from_secs(2)).await;
+    state_b.shutdown_gracefully(Duration::from_secs(2)).await;
+}

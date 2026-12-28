@@ -84,6 +84,8 @@ import {
 } from "@/lib/bots";
 import {
   SOFT_CONTEXT_BUDGET_OPTIONS,
+  driverSupportsOffReasoning,
+  driverSupportsReasoningEffort,
   formatContextK,
   resolveModelContextWindow,
 } from "@/lib/models";
@@ -3822,11 +3824,20 @@ export function SettingsDialog({
                                       </label>
                                       <Select
                                         value={bot.driver}
-                                        onValueChange={(v) =>
-                                          updateBot(bot.id, {
-                                            driver: v as DriverChoice,
-                                          })
-                                        }
+                                        onValueChange={(v) => {
+                                          const nextDrv = v as DriverChoice;
+                                          updateBot(
+                                            bot.id,
+                                            nextDrv !== bot.driver
+                                              ? {
+                                                  driver: nextDrv,
+                                                  model_override: "",
+                                                  reasoning_effort: "",
+                                                  soft_context_budget: null,
+                                                }
+                                              : { driver: nextDrv },
+                                          );
+                                        }}
                                       >
                                         <SelectTrigger>
                                           <SelectValue />
@@ -3883,17 +3894,45 @@ export function SettingsDialog({
                                   </div>
 
                                   {bot.driver !== "mock" && (() => {
+                                    const providerDefaultModel =
+                                      bot.driver === "openai_api"
+                                        ? apiProviders.openai?.model
+                                        : bot.driver === "anthropic_api"
+                                          ? apiProviders.anthropic?.model
+                                          : bot.driver === "gemini_api"
+                                            ? apiProviders.gemini?.model
+                                            : bot.driver === "deepseek_api"
+                                              ? apiProviders.deepseek?.model
+                                              : "";
+                                    const effectiveModel =
+                                      bot.model_override?.trim() ||
+                                      providerDefaultModel ||
+                                      "";
                                     const physicalWindow =
                                       resolveModelContextWindow(
                                         bot.driver,
-                                        bot.model_override,
+                                        effectiveModel,
                                       );
                                     const allowedSoftOpts =
                                       SOFT_CONTEXT_BUDGET_OPTIONS.filter(
                                         (n) => n < physicalWindow,
                                       );
+                                    const softSelectValue =
+                                      bot.soft_context_budget &&
+                                      bot.soft_context_budget < physicalWindow
+                                        ? String(bot.soft_context_budget)
+                                        : "__auto__";
+                                    const showEffort =
+                                      driverSupportsReasoningEffort(bot.driver);
                                     return (
-                                      <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-3">
+                                      <div
+                                        className={cn(
+                                          "grid grid-cols-1 gap-3",
+                                          showEffort
+                                            ? "min-[520px]:grid-cols-3"
+                                            : "min-[520px]:grid-cols-2",
+                                        )}
+                                      >
                                         <div className="flex flex-col gap-1">
                                           <label className="text-[11px] font-medium text-fg-muted">
                                             {t("settings.botModelOverride")}
@@ -3908,65 +3947,68 @@ export function SettingsDialog({
                                             }
                                           />
                                         </div>
-                                        <div className="flex flex-col gap-1">
-                                          <label className="text-[11px] font-medium text-fg-muted">
-                                            {t("settings.botThinkingOverride")}
-                                          </label>
-                                          <Select
-                                            value={
-                                              bot.reasoning_effort ||
-                                              "__inherit__"
-                                            }
-                                            onValueChange={(v) =>
-                                              updateBot(bot.id, {
-                                                reasoning_effort:
-                                                  v === "__inherit__"
-                                                    ? ""
-                                                    : (v as ReasoningEffort),
-                                              })
-                                            }
-                                          >
-                                            <SelectTrigger className="h-8 text-xs">
-                                              <SelectValue />
-                                            </SelectTrigger>
-                                            <SelectContent>
-                                              <SelectItem value="__inherit__">
-                                                {t(
-                                                  "settings.apiThinkingInherit",
+                                        {showEffort && (
+                                          <div className="flex flex-col gap-1">
+                                            <label className="text-[11px] font-medium text-fg-muted">
+                                              {t(
+                                                "settings.botThinkingOverride",
+                                              )}
+                                            </label>
+                                            <Select
+                                              value={
+                                                bot.reasoning_effort ||
+                                                "__inherit__"
+                                              }
+                                              onValueChange={(v) =>
+                                                updateBot(bot.id, {
+                                                  reasoning_effort:
+                                                    v === "__inherit__"
+                                                      ? ""
+                                                      : (v as ReasoningEffort),
+                                                })
+                                              }
+                                            >
+                                              <SelectTrigger className="h-8 text-xs">
+                                                <SelectValue />
+                                              </SelectTrigger>
+                                              <SelectContent>
+                                                <SelectItem value="__inherit__">
+                                                  {t(
+                                                    "settings.apiThinkingInherit",
+                                                  )}
+                                                </SelectItem>
+                                                {driverSupportsOffReasoning(
+                                                  bot.driver,
+                                                ) && (
+                                                  <SelectItem value="off">
+                                                    {t(
+                                                      "settings.apiThinkingOff",
+                                                    )}
+                                                  </SelectItem>
                                                 )}
-                                              </SelectItem>
-                                              <SelectItem value="off">
-                                                {t("settings.apiThinkingOff")}
-                                              </SelectItem>
-                                              <SelectItem value="low">
-                                                {t("settings.apiThinkingLow")}
-                                              </SelectItem>
-                                              <SelectItem value="medium">
-                                                {t(
-                                                  "settings.apiThinkingMedium",
-                                                )}
-                                              </SelectItem>
-                                              <SelectItem value="high">
-                                                {t("settings.apiThinkingHigh")}
-                                              </SelectItem>
-                                            </SelectContent>
-                                          </Select>
-                                        </div>
+                                                <SelectItem value="low">
+                                                  {t("settings.apiThinkingLow")}
+                                                </SelectItem>
+                                                <SelectItem value="medium">
+                                                  {t(
+                                                    "settings.apiThinkingMedium",
+                                                  )}
+                                                </SelectItem>
+                                                <SelectItem value="high">
+                                                  {t(
+                                                    "settings.apiThinkingHigh",
+                                                  )}
+                                                </SelectItem>
+                                              </SelectContent>
+                                            </Select>
+                                          </div>
+                                        )}
                                         <div className="flex flex-col gap-1">
                                           <label className="text-[11px] font-medium text-fg-muted">
                                             {t("settings.botSoftContextBudget")}
                                           </label>
                                           <Select
-                                            value={
-                                              bot.soft_context_budget
-                                                ? String(
-                                                    Math.min(
-                                                      bot.soft_context_budget,
-                                                      physicalWindow,
-                                                    ),
-                                                  )
-                                                : "__auto__"
-                                            }
+                                            value={softSelectValue}
                                             onValueChange={(v) =>
                                               updateBot(bot.id, {
                                                 soft_context_budget:

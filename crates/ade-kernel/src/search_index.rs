@@ -74,18 +74,32 @@ fn make_snippet(body: &str, query: &str, max_chars: usize) -> String {
     if flat.is_empty() {
         return String::new();
     }
+    let chars: Vec<char> = flat.chars().collect();
     let q_lower = query.trim().to_lowercase();
-    let flat_lower = flat.to_lowercase();
     let start_char = if !q_lower.is_empty() {
+        // Build lowercase string + byte->original-char-index map so Unicode case expansion
+        // (e.g. Turkish 'İ' -> "i\u{0307}") can never push slice indices past `chars.len()`.
+        let mut flat_lower = String::with_capacity(flat.len());
+        let mut byte_to_char: Vec<usize> = Vec::with_capacity(flat.len());
+        for (idx, ch) in chars.iter().enumerate() {
+            for lc in ch.to_lowercase() {
+                let mut buf = [0u8; 4];
+                let enc = lc.encode_utf8(&mut buf);
+                flat_lower.push_str(enc);
+                for _ in 0..enc.len() {
+                    byte_to_char.push(idx);
+                }
+            }
+        }
         if let Some(byte_pos) = flat_lower.find(&q_lower) {
-            flat_lower[..byte_pos].chars().count().saturating_sub(28)
+            let match_char = byte_to_char.get(byte_pos).copied().unwrap_or(0);
+            match_char.saturating_sub(28).min(chars.len())
         } else {
             0
         }
     } else {
         0
     };
-    let chars: Vec<char> = flat.chars().collect();
     let end_char = (start_char + max_chars).min(chars.len());
     let slice: String = chars[start_char..end_char].iter().collect();
     let prefix = if start_char > 0 { "…" } else { "" };
@@ -619,5 +633,15 @@ mod tests {
         assert!(!hits.is_empty());
         assert_eq!(hits[0].doc_id, "wi:12");
         assert!(hits.iter().any(|h| h.doc_id == "chat:99"));
+    }
+
+    #[test]
+    fn make_snippet_and_recall_handle_unicode_lowercase_expansion() {
+        let mut idx = SearchIndex::open_in_memory().unwrap();
+        let body = format!("{} needle", "İ".repeat(40));
+        idx.sync_documents(&[doc("u1", "chat_message", "Unicode", &body, "")]).unwrap();
+        let hits = idx.recall_relevant("needle", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].snippet.contains("needle"));
     }
 }

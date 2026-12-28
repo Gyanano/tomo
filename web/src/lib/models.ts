@@ -31,9 +31,17 @@ export const DRIVER_MODEL_PRESETS: Record<string, ModelPreset[]> = {
     },
   ],
   opencode: [
-    { label: "claude-sonnet-4-6", value: "claude-sonnet-4-6", contextK: 200 },
-    { label: "gpt-5.4", value: "gpt-5.4", contextK: 200 },
-    { label: "deepseek-chat", value: "deepseek-chat", contextK: 128 },
+    {
+      label: "anthropic/claude-sonnet-4-6",
+      value: "anthropic/claude-sonnet-4-6",
+      contextK: 200,
+    },
+    { label: "openai/gpt-5.4", value: "openai/gpt-5.4", contextK: 200 },
+    {
+      label: "deepseek/deepseek-chat",
+      value: "deepseek/deepseek-chat",
+      contextK: 128,
+    },
   ],
   pi: [
     { label: "claude-sonnet-4-6", value: "claude-sonnet-4-6", contextK: 200 },
@@ -74,6 +82,38 @@ export const DRIVER_MODEL_PRESETS: Record<string, ModelPreset[]> = {
 
 export function getDriverModelPresets(driver: string): ModelPreset[] {
   return DRIVER_MODEL_PRESETS[driver.trim().toLowerCase()] ?? [];
+}
+
+/** True only for drivers whose CLI/API adapter consumes `reasoning_effort` (R1-09). */
+export function driverSupportsReasoningEffort(driver: string): boolean {
+  const d = driver.trim().toLowerCase();
+  return (
+    d === "claude" ||
+    d === "codex" ||
+    d === "openai_api" ||
+    d === "anthropic_api" ||
+    d === "gemini_api" ||
+    d === "deepseek_api"
+  );
+}
+
+/** True only for Direct APIs; Claude/Codex CLIs accept low/medium/high only. */
+export function driverSupportsOffReasoning(driver: string): boolean {
+  const d = driver.trim().toLowerCase();
+  return (
+    d === "openai_api" ||
+    d === "anthropic_api" ||
+    d === "gemini_api" ||
+    d === "deepseek_api"
+  );
+}
+
+/** Matches backend `settings.rs` model_override validation so invalid IDs never save silently. */
+export function isValidModelIdInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 128 || trimmed.startsWith("-")) return false;
+  return !/[\s\p{Cc}]/u.test(trimmed);
 }
 
 /** Matches backend `model_context_window` so UI soft-budget options never exceed physical ceiling. */

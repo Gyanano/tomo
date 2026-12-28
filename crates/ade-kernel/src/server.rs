@@ -553,10 +553,9 @@ impl AppState {
         }
         let chat_path = kernel.state_dir().join("chat.json");
         let chat_store = ChatStore::load(chat_path);
-        let search_db_path = settings_path
-            .parent()
-            .map(|p| p.join("search.db"))
-            .unwrap_or_else(|| kernel.state_dir().join("search.db"));
+        // R1-02: Isolate SQLite FTS5 search index per repository state_dir so multi-repo
+        // sessions sharing settings_path never overwrite or recall another repo's memory.
+        let search_db_path = kernel.state_dir().join("search.db");
         let search_index = SearchIndex::open(&search_db_path)
             .or_else(|_| SearchIndex::open_in_memory())
             .expect("in-memory FTS5 search index must initialize");
@@ -3817,19 +3816,8 @@ async fn run_child_worker_and_resume_parent(
     } else {
         DriverRole::ReviewerReadOnly
     };
-    let (child_model, child_effort) = bridge
-        .parent_bot_id
-        .as_deref()
-        .and_then(|bid| settings_snap.bots.iter().find(|b| b.id == bid))
-        .map(|b| {
-            let m = b.model_override.trim();
-            let e = b.reasoning_effort.trim();
-            (
-                (!m.is_empty()).then(|| m.to_string()),
-                (!e.is_empty()).then(|| e.to_string()),
-            )
-        })
-        .unwrap_or((None, None));
+    let (child_model, child_effort) =
+        bot_model_for_driver(&settings_snap, bridge.parent_bot_id.as_deref(), &child_driver);
     let spec = TurnStartSpec {
         attempt_id: child_id,
         epoch: AttemptEpoch(1),
@@ -4603,19 +4591,8 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             } else {
                 None
             };
-            let (bot_model, bot_effort) = launch
-                .bot_id
-                .as_deref()
-                .and_then(|bid| settings_snap.bots.iter().find(|b| b.id == bid))
-                .map(|b| {
-                    let m = b.model_override.trim();
-                    let e = b.reasoning_effort.trim();
-                    (
-                        (!m.is_empty()).then(|| m.to_string()),
-                        (!e.is_empty()).then(|| e.to_string()),
-                    )
-                })
-                .unwrap_or((None, None));
+            let (bot_model, bot_effort) =
+                bot_model_for_driver(&settings_snap, launch.bot_id.as_deref(), &launch.driver_kind);
             let spec = TurnStartSpec {
                 attempt_id,
                 epoch: AttemptEpoch(1),
@@ -6836,18 +6813,11 @@ async fn start_readonly_review_for_attempt_inner(
                 denied_read_paths.push(p);
             }
         }
-        let (rev_model, rev_effort) = reviewer_bot_id_clone
-            .as_deref()
-            .and_then(|bid| settings_snap.bots.iter().find(|b| b.id == bid))
-            .map(|b| {
-                let m = b.model_override.trim();
-                let e = b.reasoning_effort.trim();
-                (
-                    (!m.is_empty()).then(|| m.to_string()),
-                    (!e.is_empty()).then(|| e.to_string()),
-                )
-            })
-            .unwrap_or((None, None));
+        let (rev_model, rev_effort) = bot_model_for_driver(
+            &settings_snap,
+            reviewer_bot_id_clone.as_deref(),
+            &reviewer_clone,
+        );
         let spec = TurnStartSpec {
             attempt_id: aid,
             epoch: AttemptEpoch(1),
@@ -7566,8 +7536,19 @@ async fn arbiter_command(
             } => k
                 .steer_attempt(&decision, attempt_id, instruction, ts)
                 .map(|seq| serde_json::json!({ "ok": true, "command_seq": seq })),
-            KernelCommand::Abort { attempt_id, .. } => k
-                .abort_attempt_with_stop_confirmation(
+            KernelCommand::Abort { attempt_id, .. } => {
+                // R1-04: Re-check terminal state while holding the kernel lock so concurrent
+                // Abort requests never emit duplicate terminal transitions after driver stop wait.
+                if let Some(a) = k.attempts.get(&attempt_id) {
+                    if a.state.is_terminal() {
+                        return Ok(Json(serde_json::json!({
+                            "ok": true,
+                            "already_terminal": true,
+                            "state": format!("{:?}", a.state)
+                        })));
+                    }
+                }
+                k.abort_attempt_with_stop_confirmation(
                     &decision,
                     attempt_id,
                     abort_confirmed_stopped,
@@ -7578,7 +7559,8 @@ async fn arbiter_command(
                         "ok": true,
                         "confirmed_stopped": abort_confirmed_stopped
                     })
-                }),
+                })
+            }
             KernelCommand::ResolveUnknownEffect {
                 effect_id,
                 mark_committed,
@@ -8871,6 +8853,129 @@ fn resolve_channel_driver_and_model(
     (driver, model, soft_budget)
 }
 
+/// Returns `(model, reasoning_effort)` ONLY when `bot.driver == actual_driver` (R1-08)
+/// so a specialist/reviewer driver override never receives an incompatible model ID.
+fn bot_model_for_driver(
+    settings: &UserSettings,
+    bot_id: Option<&str>,
+    actual_driver: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(bot) = bot_id.and_then(|bid| settings.bots.iter().find(|b| b.id == bid)) else {
+        return (None, None);
+    };
+    if bot.driver.trim() != actual_driver.trim() {
+        return (None, None);
+    }
+    let m = bot.model_override.trim();
+    let e = bot.reasoning_effort.trim();
+    (
+        (!m.is_empty()).then(|| m.to_string()),
+        (!e.is_empty()).then(|| e.to_string()),
+    )
+}
+
+fn trust_label(trust: TrustLevel) -> &'static str {
+    match trust {
+        TrustLevel::TrustedKernel => "trusted_kernel",
+        TrustLevel::HumanAuthored => "human_authored",
+        TrustLevel::InternalDerived => "internal_derived",
+        TrustLevel::UntrustedExternal => "untrusted_external",
+    }
+}
+
+fn parse_derived_trust(raw: Option<&str>) -> Option<TrustLevel> {
+    match raw?.trim() {
+        "untrusted_external" => Some(TrustLevel::UntrustedExternal),
+        "internal_derived" => Some(TrustLevel::InternalDerived),
+        "human_authored" => Some(TrustLevel::HumanAuthored),
+        _ => None,
+    }
+}
+
+fn apply_dispatch_budget_preflight(
+    settings: &UserSettings,
+    plan: &mut DispatchPlanRecord,
+    attachment_prompt_block: &str,
+    attachment_pointer_block: &str,
+) -> Option<String> {
+    let mut notes: Vec<String> = Vec::new();
+    let mut failed_indices: Vec<usize> = Vec::new();
+    let mut executable_count = 0usize;
+
+    for (idx, step) in plan.steps.iter_mut().enumerate() {
+        if step.action == DispatchAction::DirectReply {
+            continue;
+        }
+        executable_count += 1;
+        let target_bot = settings.bots.iter().find(|b| b.id == step.bot_id);
+        let target_drv = if !step.driver.trim().is_empty() {
+            step.driver.as_str()
+        } else {
+            target_bot
+                .map(|b| b.driver.as_str())
+                .unwrap_or(settings.default_driver.as_str())
+        };
+        let (_, target_mdl, _) =
+            resolve_channel_driver_and_model(settings, &format!("bot:{}", step.bot_id));
+        let effective_mdl = if target_bot.is_some_and(|b| b.driver == target_drv) {
+            target_mdl
+        } else if let Some(vendor) = ApiVendor::from_driver_id(target_drv) {
+            let pcfg = settings.api_providers.get(vendor);
+            if pcfg.model.trim().is_empty() {
+                vendor.default_model().to_string()
+            } else {
+                pcfg.model.trim().to_string()
+            }
+        } else {
+            String::new()
+        };
+        let target_window = model_context_window(target_drv, &effective_mdl).max(1);
+        let base_prompt = step.prompt.clone();
+        if !attachment_prompt_block.is_empty() {
+            step.prompt.push_str(attachment_prompt_block);
+            if estimate_tokens(&step.prompt) > target_window / 2 {
+                step.prompt = format!("{base_prompt}{attachment_pointer_block}");
+                notes.push(format!(
+                    "Attachments were switched to file path references for @{} ({}k window).",
+                    target_bot.map(|b| b.name.as_str()).unwrap_or(&step.bot_id),
+                    target_window / 1000
+                ));
+            }
+        }
+        let est = estimate_tokens(&step.prompt);
+        if est > (target_window * 80) / 100 {
+            let msg = format!(
+                "ContextBudgetExceeded: dispatch brief (~{est} tokens) exceeds 80% of target model window ({target_window} tokens). Please split the task or switch to a larger-context model."
+            );
+            step.status = DispatchStepStatus::Failed;
+            step.error = Some(msg.clone());
+            notes.push(msg);
+            failed_indices.push(idx);
+        }
+    }
+
+    if executable_count > 0 && failed_indices.len() == executable_count {
+        let combined = notes.join(" ");
+        plan.mode = DispatchMode::DirectReply;
+        plan.steps.clear();
+        plan.rationale = if plan.rationale.trim().is_empty() {
+            combined.clone()
+        } else {
+            format!("{} {combined}", plan.rationale.trim())
+        };
+        return Some(combined);
+    }
+    if !notes.is_empty() {
+        let note = notes.join(" ");
+        plan.rationale = if plan.rationale.trim().is_empty() {
+            note
+        } else {
+            format!("{} {note}", plan.rationale.trim())
+        };
+    }
+    None
+}
+
 fn format_attachment_pointer_block(
     state_dir: &FsPath,
     attachments: &[ChatAttachmentRef],
@@ -9062,6 +9167,7 @@ async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
                 summary,
                 origin_channel_id: work_item_channels.get(&w.id.0).cloned(),
                 updated_at_ms,
+                trust: trust_label(w.trust).to_string(),
             });
         }
     }
@@ -9070,7 +9176,8 @@ async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
             .cmp(&a.updated_at_ms)
             .then_with(|| b.work_item_id.cmp(&a.work_item_id))
     });
-    recent_outcomes.truncate(8);
+    // Keep a broader pool so channel-scoped filtering (R1-11) does not starve older channels.
+    recent_outcomes.truncate(40);
 
     let mut recent_active = Vec::new();
     for (aid, a) in &k.attempts {
@@ -9593,7 +9700,7 @@ async fn execute_dispatch_plan(
                     sandbox_tier: default_chat_sandbox_tier(strongest_tier, force_mock),
                     depends_on: deps,
                     verify_recipe: default_verify.clone(),
-                    trust: None,
+                    trust: parse_derived_trust(plan.derived_trust.as_deref()),
                     auto_review: false,
                 };
                 match create_task_internal(
@@ -10879,6 +10986,7 @@ async fn chat_post_message(
             let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings_snap, &channel_id);
             let existing_sum = store.channel_summary(&channel_id).cloned();
             if let Some(new_sum) = compact_channel_messages(
+                &channel_id,
                 &ch_msgs,
                 existing_sum.as_ref(),
                 DEFAULT_KEEP_RECENT_MESSAGES,
@@ -10902,16 +11010,31 @@ async fn chat_post_message(
             .filter(|m| m.id != user_message.id)
             .collect();
         let start = prior.len().saturating_sub(8);
+        let mut selected: Vec<crate::chat::RecentTurnEntry> = Vec::new();
         let mut ids = std::collections::HashSet::new();
-        let mut turns = Vec::new();
-        for m in &prior[start..] {
-            ids.insert(format!("chat:{}", m.id));
+        let mut len_chars = "[Recent conversation]\n".chars().count();
+        for m in prior[start..].iter().rev() {
             let role = match m.role {
                 ChatRole::User => "user",
                 ChatRole::Bot => "bot",
                 ChatRole::Superagent => "superagent",
             };
-            turns.push(crate::chat::RecentTurnEntry {
+            let single = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
+            if single.is_empty() {
+                continue;
+            }
+            let author = if m.author_name.trim().is_empty() {
+                role
+            } else {
+                m.author_name.trim()
+            };
+            let approx_line = format!("- [{author}] {}\n", single.chars().take(359).collect::<String>());
+            if len_chars + approx_line.chars().count() > 2_800 {
+                break;
+            }
+            len_chars += approx_line.chars().count();
+            ids.insert(format!("chat:{}", m.id));
+            selected.push(crate::chat::RecentTurnEntry {
                 message_id: m.id,
                 role: role.to_string(),
                 author_name: m.author_name.clone(),
@@ -10919,15 +11042,21 @@ async fn chat_post_message(
                 created_at_ms: m.created_at_ms,
             });
         }
-        (turns, ids)
+        selected.reverse();
+        (selected, ids)
     };
 
-    // On-demand recall from the existing SQLite FTS5 SearchIndex, strictly scoped by channel.
+    // On-demand recall from this repo's isolated SQLite FTS5 SearchIndex, strictly scoped by channel (R1-01).
     sync_search_index_if_stale(&state).await;
     let current_doc_id = format!("chat:{}", user_message.id);
-    let candidate_bot_ids: std::collections::HashSet<&str> =
-        candidates.iter().map(|b| b.id.as_str()).collect();
     let recalled_memories: Vec<crate::chat::RecalledMemoryItem> = {
+        let wi_trusts: BTreeMap<u64, String> = {
+            let k = state.kernel.lock().await;
+            k.work_items
+                .iter()
+                .map(|(wid, wi)| (wid.0, trust_label(wi.trust).to_string()))
+                .collect()
+        };
         let idx = state.search_index.lock().await;
         idx.recall_relevant(&stored_content, 12)
             .unwrap_or_default()
@@ -10937,26 +11066,35 @@ async fn chat_post_message(
                 if channel_id == "superagent" {
                     true
                 } else if let Some(dm_bid) = channel_id.strip_prefix("bot:") {
-                    hit.kind == "work_item"
-                        || hit.channel_id.as_deref() == Some(channel_id.as_str())
-                        || hit.bot_id.as_deref() == Some(dm_bid)
+                    (hit.kind == "chat_message"
+                        && hit.channel_id.as_deref() == Some(channel_id.as_str()))
+                        || (hit.kind == "bot_file" && hit.bot_id.as_deref() == Some(dm_bid))
+                        || (hit.kind == "work_item"
+                            && hit.bot_id.as_deref() == Some(dm_bid)
+                            && (hit.channel_id.is_none()
+                                || hit.channel_id.as_deref() == Some(channel_id.as_str())))
                 } else {
-                    hit.kind == "work_item"
-                        || hit.channel_id.as_deref() == Some(channel_id.as_str())
-                        || hit
-                            .bot_id
-                            .as_deref()
-                            .is_some_and(|bid| candidate_bot_ids.contains(bid))
+                    // group:<id>: strictly same group channel only (no cross-group/DM leak via shared bot).
+                    hit.channel_id.as_deref() == Some(channel_id.as_str())
                 }
             })
             .take(5)
-            .map(|hit| crate::chat::RecalledMemoryItem {
-                doc_id: hit.doc_id,
-                kind: hit.kind,
-                title: hit.title,
-                snippet: hit.snippet,
-                channel_id: hit.channel_id,
-                work_item_id: hit.work_item_id,
+            .map(|hit| {
+                let trust = hit
+                    .work_item_id
+                    .and_then(|wid| wi_trusts.get(&wid))
+                    .filter(|t| t.as_str() == "untrusted_external")
+                    .cloned()
+                    .unwrap_or_else(|| "internal_derived".to_string());
+                crate::chat::RecalledMemoryItem {
+                    doc_id: hit.doc_id,
+                    kind: hit.kind,
+                    title: hit.title,
+                    snippet: hit.snippet,
+                    channel_id: hit.channel_id,
+                    work_item_id: hit.work_item_id,
+                    trust,
+                }
             })
             .collect()
     };
@@ -11003,49 +11141,13 @@ async fn chat_post_message(
     let mut plan_out = plan_dispatch(&plan_req)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let mut context_preflight_note: Option<String> = None;
-    for step in &mut plan_out.plan.steps {
-        if step.action == DispatchAction::DirectReply {
-            continue;
-        }
-        let target_bot = settings_snap.bots.iter().find(|b| b.id == step.bot_id);
-        let target_drv = target_bot
-            .map(|b| b.driver.as_str())
-            .unwrap_or(settings_snap.default_driver.as_str());
-        let target_mdl = target_bot
-            .map(|b| b.model_override.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("");
-        let target_window = model_context_window(target_drv, target_mdl).max(1);
-        let base_prompt = step.prompt.clone();
-        if !attachment_prompt_block.is_empty() {
-            step.prompt.push_str(&attachment_prompt_block);
-            if estimate_tokens(&step.prompt) > target_window / 2 {
-                // Pointerize attachments to keep downstream worker context clean and within budget.
-                step.prompt = format!("{base_prompt}{attachment_pointer_block}");
-                context_preflight_note = Some(format!(
-                    "Attachments were switched to file path references for @{} ({}k window).",
-                    target_bot.map(|b| b.name.as_str()).unwrap_or(&step.bot_id),
-                    target_window / 1000
-                ));
-            }
-        }
-        if estimate_tokens(&step.prompt) > (target_window * 80) / 100 {
-            let est = estimate_tokens(&step.prompt);
-            let msg = format!(
-                "ContextBudgetExceeded: dispatch brief (~{est} tokens) exceeds 80% of target model window ({target_window} tokens). Please split the task or switch to a larger-context model."
-            );
-            step.action = DispatchAction::DirectReply;
-            step.prompt = msg.clone();
-            context_preflight_note = Some(msg);
-        }
-    }
-    if let Some(note) = context_preflight_note {
-        if plan_out.plan.rationale.trim().is_empty() {
-            plan_out.plan.rationale = note;
-        } else {
-            plan_out.plan.rationale = format!("{} {note}", plan_out.plan.rationale.trim());
-        }
+    if let Some(budget_err_reply) = apply_dispatch_budget_preflight(
+        &settings_snap,
+        &mut plan_out.plan,
+        &attachment_prompt_block,
+        &attachment_pointer_block,
+    ) {
+        plan_out.direct_reply_text = Some(budget_err_reply);
     }
 
     let (reply_role, reply_bot_id, reply_author) = if let Some(dm_bid) =
@@ -11163,6 +11265,7 @@ async fn chat_confirm_message(
     // any WorkItem so a crash mid/post-dispatch can NEVER duplicate WorkItems on restart; if
     // Phase 1 save fails, restore ONLY this message's fields (never overwrite concurrent changes
     // to other messages!).
+    let settings_confirm = state.settings.read().await.clone();
     let (channel_id, mut plan, reply_role, reply_bot_id, reply_author) = {
         let mut store = state.chat_store.lock().await;
         let (ch, plan, role, bid, author) = {
@@ -11178,12 +11281,17 @@ async fn chat_confirm_message(
                     format!("chat message {message_id} is not pending confirmation"),
                 ));
             }
-            let Some(plan) = msg.dispatch.clone() else {
+            let Some(mut plan) = msg.dispatch.clone() else {
                 return Err((
                     StatusCode::CONFLICT,
                     format!("chat message {message_id} has no dispatch plan"),
                 ));
             };
+            if let Some(budget_err) =
+                apply_dispatch_budget_preflight(&settings_confirm, &mut plan, "", "")
+            {
+                return Err((StatusCode::BAD_REQUEST, budget_err));
+            }
             msg.pending_confirmation = false;
             (
                 msg.channel_id.clone(),
@@ -11747,6 +11855,7 @@ async fn chat_compact_channel(
         let msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
         let existing = store.channel_summary(&channel_id).cloned();
         let did_compact = if let Some(new_sum) = compact_channel_messages(
+            &channel_id,
             &msgs,
             existing.as_ref(),
             DEFAULT_KEEP_RECENT_MESSAGES,
@@ -11817,8 +11926,9 @@ async fn sync_search_index_if_stale(state: &AppState) {
             }
         }
     }
-    // 2. Work items from kernel snapshot enriched with bot, changed files, and outcome summary.
+    // 2. Work items from kernel snapshot enriched with bot, real origin channel, changed files, and outcome summary.
     {
+        let work_item_channels = state.chat_store.lock().await.work_item_channels().clone();
         let attempt_meta = state.attempt_meta.read().await.clone();
         let attempt_outputs = state.attempt_outputs.read().await.clone();
         let bot_names: BTreeMap<String, String> = state
@@ -11878,7 +11988,10 @@ async fn sync_search_index_if_stale(state: &AppState) {
                 doc_id: format!("wi:{}", wi.id.0),
                 kind: "work_item".into(),
                 bot_id,
-                channel_id: String::new(),
+                channel_id: work_item_channels
+                    .get(&wi.id.0)
+                    .cloned()
+                    .unwrap_or_default(),
                 work_item_id: Some(wi.id.0),
                 title: format!("#{} {}", wi.id.0, wi.title),
                 body: body_parts.join(" | "),

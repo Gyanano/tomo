@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -13,6 +13,7 @@ import {
   DEFAULT_MODEL_VALUE,
   formatContextK,
   getDriverModelPresets,
+  isValidModelIdInput,
 } from "@/lib/models";
 import { cn } from "@/lib/utils";
 
@@ -23,6 +24,8 @@ interface BotModelPickerProps {
   disabled?: boolean;
   className?: string;
   compact?: boolean;
+  /** `"blur"` keeps a local draft and commits on blur/Enter to avoid dropped keystrokes on auto-save panels. */
+  commitMode?: "change" | "blur";
 }
 
 export function BotModelPicker({
@@ -32,6 +35,7 @@ export function BotModelPicker({
   disabled = false,
   className,
   compact = false,
+  commitMode = "change",
 }: BotModelPickerProps) {
   const { t } = useI18n();
   const presets = getDriverModelPresets(driver);
@@ -40,6 +44,16 @@ export function BotModelPicker({
   const [customOpen, setCustomOpen] = useState(
     () => trimmed.length > 0 && !inPresets,
   );
+  const [draft, setDraft] = useState(value);
+
+  useEffect(() => {
+    const nextTrimmed = value.trim();
+    const nextInPresets = getDriverModelPresets(driver).some(
+      (p) => p.value === nextTrimmed,
+    );
+    setDraft(value);
+    setCustomOpen(nextTrimmed.length > 0 && !nextInPresets);
+  }, [driver, value]);
 
   const showCustomInput = customOpen || (trimmed.length > 0 && !inPresets);
   const selectValue = showCustomInput
@@ -47,6 +61,15 @@ export function BotModelPicker({
     : trimmed.length === 0
       ? DEFAULT_MODEL_VALUE
       : trimmed;
+  const draftInvalid = !isValidModelIdInput(draft);
+
+  const commitDraft = () => {
+    const cleaned = draft.trim();
+    if (!isValidModelIdInput(cleaned)) return;
+    if (cleaned !== trimmed) {
+      onChange(cleaned);
+    }
+  };
 
   return (
     <div className={cn("flex flex-col gap-1.5", className)}>
@@ -56,12 +79,14 @@ export function BotModelPicker({
         onValueChange={(v) => {
           if (v === DEFAULT_MODEL_VALUE) {
             setCustomOpen(false);
+            setDraft("");
             onChange("");
           } else if (v === CUSTOM_MODEL_VALUE) {
             setCustomOpen(true);
-            if (inPresets) onChange("");
+            setDraft(trimmed);
           } else {
             setCustomOpen(false);
+            setDraft(v);
             onChange(v);
           }
         }}
@@ -90,13 +115,31 @@ export function BotModelPicker({
       </Select>
       {showCustomInput && (
         <Input
-          value={value}
+          value={draft}
           disabled={disabled}
-          onChange={(e) => onChange(e.target.value)}
+          aria-invalid={draftInvalid}
+          onChange={(e) => {
+            const next = e.target.value;
+            setDraft(next);
+            if (commitMode === "change" && isValidModelIdInput(next)) {
+              onChange(next);
+            }
+          }}
+          onBlur={() => {
+            if (commitMode === "blur") commitDraft();
+          }}
+          onKeyDown={(e) => {
+            if (commitMode === "blur" && e.key === "Enter") {
+              e.preventDefault();
+              commitDraft();
+              (e.target as HTMLInputElement).blur();
+            }
+          }}
           placeholder={t("settings.botModelCustomPlaceholder")}
           className={cn(
             "font-mono text-[11px]",
             compact ? "h-7" : "h-8",
+            draftInvalid && "border-status-danger",
           )}
         />
       )}

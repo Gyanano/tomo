@@ -2075,6 +2075,7 @@ export function App() {
       hasToken={hasToken}
       activeView={activeView}
       selectedWorkItemId={selectedWorkItemId}
+      selectedAttemptId={effectiveAttemptId}
       composing={composing}
       threads={threads}
       isTauri={isTauri}

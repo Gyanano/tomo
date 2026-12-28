@@ -477,20 +477,44 @@ export function RightSidebar({
                             {t("settings.botModelOverride")}
                           </span>
                           <BotModelPicker
+                            key={`${activeBot.id}:${activeBot.driver}`}
                             driver={activeBot.driver}
                             value={activeBot.model_override ?? ""}
                             compact
+                            commitMode="blur"
                             disabled={!hasToken}
                             onChange={(nextModel) => {
-                              const nextBots = (settings.bots ?? []).map((b) =>
+                              const latest = settingsRef.current;
+                              if (!latest) return;
+                              const nextBots = (latest.bots ?? []).map((b) =>
                                 b.id === activeBot.id
                                   ? { ...b, model_override: nextModel }
                                   : b,
                               );
-                              void onSaveSettings({
-                                ...settings,
-                                bots: nextBots,
-                              });
+                              void Promise.resolve(
+                                onSaveSettings({
+                                  ...latest,
+                                  bots: nextBots,
+                                }),
+                              )
+                                .then((ok) => {
+                                  if (ok === false) {
+                                    toast.error(
+                                      t("settings.settingsSaveFailed"),
+                                    );
+                                  }
+                                })
+                                .catch((err) => {
+                                  toast.error(
+                                    t("settings.settingsSaveFailed"),
+                                    {
+                                      description:
+                                        err instanceof Error
+                                          ? err.message
+                                          : String(err),
+                                    },
+                                  );
+                                });
                             }}
                           />
                         </div>
