@@ -850,3 +850,81 @@ export function createProject(
     null,
   );
 }
+
+export function adoptWorkItemOption(
+  token: string | null,
+  workItemId: number,
+  attemptId: number,
+  repoPath: string,
+  reclaimWinnerWorkspace = false,
+  opts?: {
+    expectedRevision?: number;
+    expectedRepoPath?: string;
+    comparisonMessageId?: number;
+  },
+): Promise<{
+  ok: boolean;
+  work_item_id: number;
+  adopted_attempt_id: number;
+  reclaimed_siblings: number;
+  retained_for_merge?: boolean;
+  contract_path?: string | null;
+  revealed_bot_name?: string | null;
+  revealed_driver: string;
+}> {
+  return postJson(
+    `/api/v1/arbiter/work-items/${workItemId}/adopt`,
+    token,
+    {
+      attempt_id: attemptId,
+      reclaim_winner_workspace: reclaimWinnerWorkspace,
+      expected_revision: opts?.expectedRevision,
+      expected_repo_path: opts?.expectedRepoPath ?? repoPath,
+      comparison_message_id: opts?.comparisonMessageId,
+    },
+    repoPath,
+  );
+}
+
+export function listSharedContracts(
+  token: string | null,
+  repoPath: string | null,
+): Promise<{ contracts: import("./types").SharedContractSummary[] }> {
+  return getJson(
+    "/api/v1/contracts",
+    undefined,
+    token,
+    repoPath,
+  );
+}
+
+export function getSharedContract(
+  token: string | null,
+  contractId: string,
+  repoPath: string | null,
+): Promise<import("./types").SharedContractDetail> {
+  return getJson(
+    `/api/v1/contracts/${encodeURIComponent(contractId)}`,
+    undefined,
+    token,
+    repoPath,
+  );
+}
+
+export function saveSharedContract(
+  token: string | null,
+  contractId: string,
+  content: string,
+  repoPath: string | null,
+  expectedSha256?: string | null,
+): Promise<import("./types").SharedContractDetail> {
+  return putJson(
+    `/api/v1/contracts/${encodeURIComponent(contractId)}`,
+    token,
+    {
+      content,
+      expected_sha256: expectedSha256 ?? undefined,
+    },
+    repoPath,
+  );
+}

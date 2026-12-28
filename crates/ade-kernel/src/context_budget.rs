@@ -269,6 +269,7 @@ mod tests {
             linked_attempt_ids: vec![],
             pending_confirmation: false,
             attachments: vec![],
+            comparison: None,
         }
     }
 

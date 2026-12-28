@@ -22,6 +22,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import {
+  adoptWorkItemOption,
   fetchChatAttachmentBlob,
   gcWorkItemWorkspaces,
   listSkills,
@@ -37,6 +38,7 @@ import type {
   DispatchPlanRecord,
   DiscoveredSkill,
   InboxItem,
+  OptionComparisonRecord,
   SuperAgentRouterMode,
   UserSettings,
   ViewsSnapshot,
@@ -70,6 +72,7 @@ import { BotAvatar } from "./BotAvatar";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -2006,6 +2009,17 @@ function ChatMessageRow({
           />
         )}
 
+        {/* Wave D: Anonymized multi-option comparison card */}
+        {message.comparison && (
+          <OptionComparisonCard
+            comparison={message.comparison}
+            comparisonMessageId={message.id}
+            token={token}
+            hasToken={hasToken}
+            onOpenWorkItem={onOpenWorkItem}
+          />
+        )}
+
         {/* Embedded Live WorkItem Cards */}
         {linkedIds.length > 0 && (
           <div className="flex w-full flex-col gap-1.5">
@@ -2218,11 +2232,16 @@ function DispatchPlanCard({
                       : step.target_attempt_id !== null
                         ? `#${step.target_attempt_id}`
                         : step.driver;
+                  const labelBase = `${step.step_index + 1}. ${step.title} (${labelName})`;
+                  const label =
+                    step.best_of_n && step.best_of_n > 1
+                      ? `${labelBase} · ${t("chat.compareOptionsCount", { count: step.best_of_n })}`
+                      : labelBase;
                   return (
                     <ChainOfThoughtStep
                       key={step.step_index}
                       status={status}
-                      label={`${step.step_index + 1}. ${step.title} (${labelName})`}
+                      label={label}
                       description={desc}
                     />
                   );
@@ -2251,6 +2270,206 @@ function DispatchPlanCard({
         </CollapsibleContent>
       </Collapsible>
     </div>
+  );
+}
+
+function OptionComparisonCard({
+  comparison,
+  comparisonMessageId,
+  token,
+  hasToken,
+  onOpenWorkItem,
+}: {
+  comparison: OptionComparisonRecord;
+  comparisonMessageId: number;
+  token: string | null;
+  hasToken: boolean;
+  onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
+}) {
+  const { t } = useI18n();
+  const [adoptingId, setAdoptingId] = useState<number | null>(null);
+  const [localAdoptedId, setLocalAdoptedId] = useState<number | null>(null);
+  const [localRevealed, setLocalRevealed] = useState<
+    Record<number, { driver: string; botName: string | null }>
+  >({});
+
+  const adoptedId =
+    comparison.adopted_attempt_id ?? localAdoptedId ?? null;
+  const mergedId = comparison.merged_attempt_id ?? null;
+  const superseded = Boolean(comparison.superseded);
+  const decided = adoptedId !== null || mergedId !== null;
+  // B3: Strictly require the immutable originating repo_path — never fall back to ambient repoPath!
+  const targetRepo = comparison.repo_path ?? null;
+
+  const handleAdopt = async (opt: OptionComparisonRecord["options"][number]) => {
+    if (!hasToken || adoptingId !== null || superseded || !targetRepo) return;
+    setAdoptingId(opt.attempt_id);
+    try {
+      // B4: Never reclaim winning workspace when the option has code changes!
+      const res = await adoptWorkItemOption(
+        token,
+        comparison.work_item_id,
+        opt.attempt_id,
+        targetRepo,
+        !opt.has_diff,
+        {
+          expectedRevision: opt.candidate_revision,
+          expectedRepoPath: targetRepo,
+          comparisonMessageId,
+        },
+      );
+      setLocalAdoptedId(res.adopted_attempt_id);
+      setLocalRevealed((prev) => ({
+        ...prev,
+        [res.adopted_attempt_id]: {
+          driver: res.revealed_driver,
+          botName: res.revealed_bot_name ?? null,
+        },
+      }));
+      toast.success(
+        t("chat.compareAdoptedToast", {
+          count: res.reclaimed_siblings,
+        }),
+      );
+    } catch (err) {
+      toast.error(t("chat.compareAdoptFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setAdoptingId(null);
+    }
+  };
+
+  return (
+    <Card
+      data-testid={`comparison-card-${comparison.work_item_id}`}
+      className="flex w-full flex-col gap-3 rounded-2xl border border-border bg-card p-3"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <Sparkle className="h-4 w-4 shrink-0 text-primary" />
+          <span className="truncate text-xs font-semibold text-foreground">
+            {t("chat.compareTitle")} · #{comparison.work_item_id}
+          </span>
+        </div>
+        <Badge
+          variant={superseded ? "neutral" : decided ? "ok" : "neutral"}
+          className="text-[10px]"
+        >
+          {superseded
+            ? t("chat.compareSuperseded")
+            : decided
+              ? t("chat.compareRevealed")
+              : t("chat.compareBlindBadge")}
+        </Badge>
+      </div>
+
+      <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+        {comparison.options.map((opt) => {
+          const isAdopted = adoptedId === opt.attempt_id;
+          const isMerged = mergedId === opt.attempt_id;
+          const isWinner = isAdopted || isMerged;
+          const revealed = localRevealed[opt.attempt_id];
+          const driverName = opt.revealed_driver ?? revealed?.driver ?? null;
+          const botName = opt.revealed_bot_name ?? revealed?.botName ?? null;
+          const elapsedSec =
+            opt.elapsed_ms > 0 ? `${Math.max(1, Math.round(opt.elapsed_ms / 1000))}s` : null;
+
+          return (
+            <div
+              key={opt.attempt_id}
+              className={cn(
+                "flex flex-col gap-2 rounded-xl border p-2.5 text-xs",
+                isWinner
+                  ? "border-primary/50 bg-primary/5"
+                  : "border-border bg-background/50",
+              )}
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="font-semibold text-foreground">
+                    {opt.label}
+                  </span>
+                  {elapsedSec && (
+                    <span className="font-mono text-[10px] text-muted-foreground">
+                      {elapsedSec}
+                    </span>
+                  )}
+                </div>
+                {isMerged ? (
+                  <Badge variant="ok" className="text-[10px]">
+                    {t("chat.compareMergedBadge")}
+                  </Badge>
+                ) : isAdopted ? (
+                  <Badge variant="ok" className="text-[10px]">
+                    {t("chat.compareAdoptedBadge")}
+                  </Badge>
+                ) : null}
+              </div>
+
+              {(botName || driverName) && decided && (
+                <div className="flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
+                  <span>{t("chat.compareSourceLabel")}:</span>
+                  <span className="font-medium text-foreground">
+                    {botName ? `${botName} (${driverName ?? ""})` : driverName}
+                  </span>
+                </div>
+              )}
+
+              <p className="line-clamp-4 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-muted-foreground">
+                {opt.summary}
+              </p>
+
+              {opt.changed_files.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {opt.changed_files.slice(0, 4).map((f) => (
+                    <Badge
+                      key={f}
+                      variant="neutral"
+                      className="max-w-full truncate font-mono text-[9px]"
+                    >
+                      {f}
+                    </Badge>
+                  ))}
+                  {opt.changed_files.length > 4 && (
+                    <Badge variant="neutral" className="text-[9px]">
+                      +{opt.changed_files.length - 4}
+                    </Badge>
+                  )}
+                </div>
+              )}
+
+              <div className="mt-auto flex items-center justify-end gap-1.5 pt-1">
+                {opt.has_diff && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      onOpenWorkItem(comparison.work_item_id, opt.attempt_id)
+                    }
+                  >
+                    {t("chat.compareViewDiff")}
+                  </Button>
+                )}
+                {!decided && !superseded && (
+                  <Button
+                    variant="default"
+                    size="sm"
+                    disabled={!hasToken || adoptingId !== null || !targetRepo}
+                    onClick={() => void handleAdopt(opt)}
+                  >
+                    {adoptingId === opt.attempt_id && (
+                      <SpinnerGap className="h-3 w-3 animate-spin" />
+                    )}
+                    {t("chat.compareAdoptBtn")}
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Card>
   );
 }
 

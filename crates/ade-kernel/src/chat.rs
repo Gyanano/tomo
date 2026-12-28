@@ -22,6 +22,8 @@ pub const MAX_CHAT_MESSAGES_TOTAL: usize = 500;
 pub const MAX_CHAT_MESSAGE_BYTES: usize = 16 * 1024;
 pub const MAX_DISPATCH_STEPS: usize = 4;
 pub const MAX_TRACKED_WORK_ITEMS: usize = 500;
+pub const MAX_TRACKED_HANDOFFS: usize = 64;
+pub const MAX_HANDOFF_BYTES: usize = 1024;
 pub const MAX_NOTIFIED_EVENTS: usize = 1000;
 
 #[cfg(unix)]
@@ -68,6 +70,10 @@ pub enum DispatchStepStatus {
     Failed,
 }
 
+fn default_best_of_n() -> u8 {
+    1
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchStepRecord {
     pub step_index: usize,
@@ -79,6 +85,12 @@ pub struct DispatchStepRecord {
     pub prompt: String,
     #[serde(default)]
     pub depends_on_steps: Vec<usize>,
+    #[serde(default = "default_best_of_n")]
+    pub best_of_n: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_drivers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidate_attempt_ids: Vec<u64>,
     #[serde(default)]
     pub target_attempt_id: Option<u64>,
     #[serde(default)]
@@ -92,6 +104,41 @@ pub struct DispatchStepRecord {
     pub status: DispatchStepStatus,
     #[serde(default)]
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComparisonOptionItem {
+    pub label: String,
+    pub attempt_id: u64,
+    pub summary: String,
+    #[serde(default)]
+    pub changed_files: Vec<String>,
+    #[serde(default)]
+    pub has_diff: bool,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revealed_driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revealed_bot_name: Option<String>,
+    #[serde(default)]
+    pub candidate_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionComparisonRecord {
+    pub work_item_id: u64,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_attempt_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_attempt_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub superseded: bool,
+    #[serde(default)]
+    pub options: Vec<ComparisonOptionItem>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +184,8 @@ pub struct ChatMessage {
     pub pending_confirmation: bool,
     #[serde(default)]
     pub attachments: Vec<ChatAttachmentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<OptionComparisonRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -198,6 +247,16 @@ struct ChatStoreData {
     channel_summaries: BTreeMap<String, crate::context_budget::ChannelCompactionSummary>,
     #[serde(default)]
     channel_token_usage: BTreeMap<String, crate::context_budget::ChannelTokenUsage>,
+    #[serde(default)]
+    work_item_contracts: BTreeMap<u64, String>,
+    #[serde(default)]
+    work_item_handoffs: BTreeMap<u64, String>,
+    #[serde(default)]
+    compared_work_items: BTreeSet<u64>,
+    #[serde(default)]
+    handoff_notified_work_items: BTreeSet<u64>,
+    #[serde(default)]
+    adopted_work_items: BTreeMap<u64, u64>,
 }
 
 /// Per-repo persistent IM chat store backed by `<state_dir>/chat.json` using hardened
@@ -301,6 +360,149 @@ impl ChatStore {
         true
     }
 
+    pub fn work_item_contract(&self, work_item_id: u64) -> Option<&str> {
+        self.data
+            .work_item_contracts
+            .get(&work_item_id)
+            .map(String::as_str)
+    }
+
+    pub fn work_item_contracts(&self) -> &BTreeMap<u64, String> {
+        &self.data.work_item_contracts
+    }
+
+    pub fn set_work_item_contract(&mut self, work_item_id: u64, contract_id: String) {
+        self.data
+            .work_item_contracts
+            .insert(work_item_id, contract_id);
+        self.prune_aux_maps();
+    }
+
+    pub fn work_item_handoff(&self, work_item_id: u64) -> Option<&str> {
+        self.data
+            .work_item_handoffs
+            .get(&work_item_id)
+            .map(String::as_str)
+    }
+
+    pub fn set_work_item_handoff(&mut self, work_item_id: u64, summary: String) {
+        let trimmed = summary.trim();
+        let capped = if trimmed.len() <= MAX_HANDOFF_BYTES {
+            trimmed.to_string()
+        } else {
+            let mut end = MAX_HANDOFF_BYTES;
+            while end > 0 && !trimmed.is_char_boundary(end) {
+                end -= 1;
+            }
+            trimmed[..end].to_string()
+        };
+        self.data.work_item_handoffs.insert(work_item_id, capped);
+        self.prune_aux_maps();
+    }
+
+    pub fn supersede_undecided_comparisons(&mut self, work_item_id: u64) -> bool {
+        let mut updated = false;
+        for list in self.data.messages.values_mut() {
+            for msg in list.iter_mut() {
+                if let Some(ref mut cmp) = msg.comparison {
+                    if cmp.work_item_id == work_item_id
+                        && cmp.adopted_attempt_id.is_none()
+                        && cmp.merged_attempt_id.is_none()
+                        && !cmp.superseded
+                    {
+                        cmp.superseded = true;
+                        updated = true;
+                    }
+                }
+            }
+        }
+        updated
+    }
+
+    pub fn mark_work_item_compared(&mut self, work_item_id: u64) -> bool {
+        if !self.data.compared_work_items.insert(work_item_id) {
+            return false;
+        }
+        self.prune_aux_maps();
+        true
+    }
+
+    pub fn clear_work_item_compared(&mut self, work_item_id: u64) {
+        self.data.compared_work_items.remove(&work_item_id);
+    }
+
+    pub fn mark_handoff_notified(&mut self, work_item_id: u64) -> bool {
+        if !self.data.handoff_notified_work_items.insert(work_item_id) {
+            return false;
+        }
+        self.prune_aux_maps();
+        true
+    }
+
+    pub fn record_work_item_adopted(&mut self, work_item_id: u64, attempt_id: u64) {
+        self.data.adopted_work_items.insert(work_item_id, attempt_id);
+        self.prune_aux_maps();
+    }
+
+    pub fn adopted_attempt_for_work_item(&self, work_item_id: u64) -> Option<u64> {
+        self.data.adopted_work_items.get(&work_item_id).copied()
+    }
+
+    /// Updates any comparison card for `work_item_id` in-place to mark `attempt_id` adopted and
+    /// reveal attribution `(driver, bot_name)` across candidate options.
+    pub fn mark_comparison_adopted(
+        &mut self,
+        work_item_id: u64,
+        attempt_id: u64,
+        reveal_map: &BTreeMap<u64, (Option<String>, Option<String>)>,
+    ) -> bool {
+        self.record_work_item_adopted(work_item_id, attempt_id);
+        self.update_comparison_decision(work_item_id, Some(attempt_id), None, reveal_map)
+    }
+
+    /// Updates any comparison card for `work_item_id` in-place to mark `attempt_id` merged and
+    /// reveal attribution `(driver, bot_name)` across candidate options.
+    pub fn mark_comparison_merged(
+        &mut self,
+        work_item_id: u64,
+        attempt_id: u64,
+        reveal_map: &BTreeMap<u64, (Option<String>, Option<String>)>,
+    ) -> bool {
+        self.update_comparison_decision(work_item_id, None, Some(attempt_id), reveal_map)
+    }
+
+    fn update_comparison_decision(
+        &mut self,
+        work_item_id: u64,
+        adopted_attempt_id: Option<u64>,
+        merged_attempt_id: Option<u64>,
+        reveal_map: &BTreeMap<u64, (Option<String>, Option<String>)>,
+    ) -> bool {
+        let mut updated = false;
+        for list in self.data.messages.values_mut() {
+            for msg in list.iter_mut() {
+                if let Some(ref mut cmp) = msg.comparison {
+                    if cmp.work_item_id == work_item_id {
+                        if let Some(aid) = adopted_attempt_id {
+                            cmp.adopted_attempt_id = Some(aid);
+                        }
+                        if let Some(aid) = merged_attempt_id {
+                            cmp.merged_attempt_id = Some(aid);
+                        }
+                        for opt in &mut cmp.options {
+                            if let Some((drv, bname)) = reveal_map.get(&opt.attempt_id) {
+                                opt.revealed_driver = drv.clone();
+                                opt.revealed_bot_name = bname.clone();
+                            }
+                        }
+                        updated = true;
+                    }
+                }
+            }
+        }
+        updated
+    }
+
     /// F-09: Bound auxiliary maps so `chat.json` never grows unbounded toward the 2 MiB cap.
     fn prune_aux_maps(&mut self) {
         while self.data.work_item_channels.len() > MAX_TRACKED_WORK_ITEMS {
@@ -308,6 +510,21 @@ impl ChatStore {
         }
         while self.data.notified_event_ids.len() > MAX_NOTIFIED_EVENTS {
             self.data.notified_event_ids.pop_first();
+        }
+        while self.data.work_item_contracts.len() > MAX_TRACKED_WORK_ITEMS {
+            self.data.work_item_contracts.pop_first();
+        }
+        while self.data.work_item_handoffs.len() > MAX_TRACKED_HANDOFFS {
+            self.data.work_item_handoffs.pop_first();
+        }
+        while self.data.compared_work_items.len() > MAX_TRACKED_WORK_ITEMS {
+            self.data.compared_work_items.pop_first();
+        }
+        while self.data.handoff_notified_work_items.len() > MAX_TRACKED_WORK_ITEMS {
+            self.data.handoff_notified_work_items.pop_first();
+        }
+        while self.data.adopted_work_items.len() > MAX_TRACKED_WORK_ITEMS {
+            self.data.adopted_work_items.pop_first();
         }
     }
 
@@ -341,6 +558,7 @@ impl ChatStore {
             linked_attempt_ids,
             pending_confirmation,
             attachments,
+            comparison: None,
         };
         self.data
             .messages
@@ -1470,6 +1688,17 @@ pub fn validate_dispatch_plan(
         {
             return Err(format!("step {idx} must have non-empty title and prompt"));
         }
+        if step.best_of_n == 0 || step.best_of_n > 3 {
+            return Err(format!(
+                "step {idx} best_of_n must be between 1 and 3 (got {})",
+                step.best_of_n
+            ));
+        }
+        if step.action != DispatchAction::CreateWorkItem && step.best_of_n != 1 {
+            return Err(format!(
+                "step {idx} best_of_n > 1 is only allowed for create_work_item"
+            ));
+        }
         if step.action == DispatchAction::FollowupAttempt {
             let Some(aid) = step.target_attempt_id else {
                 return Err(format!("step {idx} followup_attempt missing target_attempt_id"));
@@ -1503,6 +1732,87 @@ pub fn validate_dispatch_plan(
         }
     }
     Ok(())
+}
+
+/// Detects explicit multi-option / comparative brainstorm intent (respecting negations).
+pub fn detect_compare_options_intent(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let neg_cues = [
+        "不要多方案",
+        "只需要一个方案",
+        "只要一个方案",
+        "不用对比",
+        "不要对比",
+        "single option",
+        "just one option",
+        "don't compare",
+        "do not compare",
+    ];
+    if neg_cues
+        .iter()
+        .any(|n| trimmed.contains(n) || lower.contains(n))
+    {
+        return false;
+    }
+    let pos_cues = [
+        "多给几个方案",
+        "几个方案",
+        "两个方案",
+        "多个方案",
+        "对比方案",
+        "方案对比",
+        "头脑风暴",
+        "不同思路",
+        "多个思路",
+        "对比一下不同",
+        "compare options",
+        "compare approaches",
+        "multiple approaches",
+        "multiple options",
+        "brainstorm options",
+        "give me options",
+        "side by side",
+    ];
+    pos_cues
+        .iter()
+        .any(|p| trimmed.contains(p) || lower.contains(p))
+}
+
+fn pick_compare_drivers(
+    primary_driver: &str,
+    candidates: &[BotProfile],
+    installed_clis: &[String],
+    force_mock: bool,
+    count: usize,
+) -> Vec<String> {
+    if force_mock {
+        return vec!["mock".to_string(); count];
+    }
+    let mut drivers = vec![primary_driver.to_string()];
+    for cli in installed_clis {
+        if drivers.len() >= count {
+            break;
+        }
+        if !cli.trim().is_empty() && !drivers.contains(cli) {
+            drivers.push(cli.clone());
+        }
+    }
+    for bot in candidates {
+        if drivers.len() >= count {
+            break;
+        }
+        if !bot.driver.trim().is_empty() && !drivers.contains(&bot.driver) {
+            drivers.push(bot.driver.clone());
+        }
+    }
+    while drivers.len() < count {
+        drivers.push(primary_driver.to_string());
+    }
+    drivers
 }
 
 /// Detects explicit "start a brand-new project" intent and extracts a safe folder name.
@@ -1583,7 +1893,8 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
     };
 
     // 1. DirectReply: pure question / status / greeting without imperative build verbs
-    if is_direct_reply_cue(&denoised) {
+    //    (m4: explicit comparative intent overrides generic question-mark routing)
+    if is_direct_reply_cue(&denoised) && !detect_compare_options_intent(&denoised) {
         let roster: Vec<String> = candidates
             .iter()
             .map(|b| format!("{}({})", b.name, b.role))
@@ -1631,6 +1942,9 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             title: truncate_chars(&format!("Create project: {proj_name}"), 72),
             prompt: denoised.clone(),
             depends_on_steps: Vec::new(),
+            best_of_n: 1,
+            candidate_drivers: Vec::new(),
+            candidate_attempt_ids: Vec::new(),
             target_attempt_id: None,
             work_item_id: None,
             attempt_id: None,
@@ -1716,6 +2030,9 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 title: format!("跟进 #{}", target.attempt_id),
                 prompt: denoised.clone(),
                 depends_on_steps: Vec::new(),
+                best_of_n: 1,
+                candidate_drivers: Vec::new(),
+                candidate_attempt_ids: Vec::new(),
                 target_attempt_id: Some(target.attempt_id),
                 work_item_id: Some(target.work_item_id),
                 attempt_id: Some(target.attempt_id),
@@ -1771,6 +2088,9 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                     title: truncate_chars(&format!("[{}] {}", bot.role, denoised), 72),
                     prompt: format!("[协作子任务 - {} ({})]\n{}", bot.name, bot.role, denoised),
                     depends_on_steps: deps,
+                    best_of_n: 1,
+                    candidate_drivers: Vec::new(),
+                    candidate_attempt_ids: Vec::new(),
                     target_attempt_id: None,
                     work_item_id: None,
                     attempt_id: None,
@@ -1816,6 +2136,9 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                     title: truncate_chars(item, 72),
                     prompt: item.clone(),
                     depends_on_steps: deps,
+                    best_of_n: 1,
+                    candidate_drivers: Vec::new(),
+                    candidate_attempt_ids: Vec::new(),
                     target_attempt_id: None,
                     work_item_id: None,
                     attempt_id: None,
@@ -1853,6 +2176,9 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 title: truncate_chars(&first_part, 72),
                 prompt: format!("[阶段 1] {first_part}\n\n完整上下文：\n{denoised}"),
                 depends_on_steps: Vec::new(),
+                best_of_n: 1,
+                candidate_drivers: Vec::new(),
+                candidate_attempt_ids: Vec::new(),
                 target_attempt_id: None,
                 work_item_id: None,
                 attempt_id: None,
@@ -1870,6 +2196,9 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 title: truncate_chars(&second_part, 72),
                 prompt: format!("[阶段 2] {second_part}\n\n完整上下文：\n{denoised}"),
                 depends_on_steps: vec![0],
+                best_of_n: 1,
+                candidate_drivers: Vec::new(),
+                candidate_attempt_ids: Vec::new(),
                 target_attempt_id: None,
                 work_item_id: None,
                 attempt_id: None,
@@ -1909,6 +2238,9 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                     "[Stage 1: 后端/接口] 先完成后端数据结构、接口与校验测试。\n\n{denoised}"
                 ),
                 depends_on_steps: Vec::new(),
+                best_of_n: 1,
+                candidate_drivers: Vec::new(),
+                candidate_attempt_ids: Vec::new(),
                 target_attempt_id: None,
                 work_item_id: None,
                 attempt_id: None,
@@ -1928,6 +2260,9 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                     "[Stage 2: 前端/UI] 基于已合并的后端契约完成界面交互与联调。\n\n{denoised}"
                 ),
                 depends_on_steps: vec![0],
+                best_of_n: 1,
+                candidate_drivers: Vec::new(),
+                candidate_attempt_ids: Vec::new(),
                 target_attempt_id: None,
                 work_item_id: None,
                 attempt_id: None,
@@ -1952,19 +2287,50 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
         });
     }
 
-    // 4. SingleTicket: focused single request
+    // 4. SingleTicket: focused single request (autonomously escalates to best_of_n=2 for comparative asks)
     let chosen_bot = mentioned
         .first()
         .unwrap_or_else(|| pick_bot_by_affinity(&denoised, &candidates));
+    let compare_mode = detect_compare_options_intent(&denoised);
+    let primary_drv = effective_driver(chosen_bot);
+    let (best_of_n, candidate_drivers, rationale) = if compare_mode {
+        let drvs = pick_compare_drivers(
+            &primary_drv,
+            &candidates,
+            &req.installed_clis,
+            req.force_mock,
+            2,
+        );
+        (
+            2u8,
+            drvs,
+            format!(
+                "识别为多方案对比/头脑风暴需求，自动为 {}（{}）并发生成 2 个隔离候选方案供匿名评估与采纳。",
+                chosen_bot.name, chosen_bot.role
+            ),
+        )
+    } else {
+        (
+            1u8,
+            Vec::new(),
+            format!(
+                "聚焦单一交付目标，按专业分工路由给 {}（{}）在独立工作树执行。",
+                chosen_bot.name, chosen_bot.role
+            ),
+        )
+    };
     let step = DispatchStepRecord {
         step_index: 0,
         bot_id: chosen_bot.id.clone(),
         bot_name: chosen_bot.name.clone(),
-        driver: effective_driver(chosen_bot),
+        driver: primary_drv,
         action: DispatchAction::CreateWorkItem,
         title: truncate_chars(&denoised, 72),
         prompt: denoised,
         depends_on_steps: Vec::new(),
+        best_of_n,
+        candidate_drivers,
+        candidate_attempt_ids: Vec::new(),
         target_attempt_id: None,
         work_item_id: None,
         attempt_id: None,
@@ -1977,10 +2343,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
         mode: DispatchMode::SingleTicket,
         router_engine: RouterEngine::Rule,
         denoised_summary: summary,
-        rationale: format!(
-            "聚焦单一交付目标，按专业分工路由给 {}（{}）在独立工作树执行。",
-            chosen_bot.name, chosen_bot.role
-        ),
+        rationale,
         fallback_reason: None,
         steps: vec![step],
     };
@@ -2011,6 +2374,8 @@ struct LlmStepPayload {
     prompt: String,
     #[serde(default)]
     depends_on_steps: Vec<usize>,
+    #[serde(default = "default_best_of_n")]
+    best_of_n: u8,
     #[serde(default)]
     target_attempt_id: Option<u64>,
     #[serde(default)]
@@ -2063,6 +2428,9 @@ pub fn parse_and_validate_llm_plan(
             title: truncate_chars(s.title.trim(), 72),
             prompt: s.prompt.trim().to_string(),
             depends_on_steps: s.depends_on_steps,
+            best_of_n: s.best_of_n,
+            candidate_drivers: Vec::new(),
+            candidate_attempt_ids: Vec::new(),
             target_attempt_id: s.target_attempt_id,
             work_item_id: resolved_work_item_id,
             attempt_id: if s.action == DispatchAction::FollowupAttempt {
@@ -2197,8 +2565,9 @@ async fn try_llm_plan_dispatch(
          no extra keys) matching {{\"mode\":\"direct_reply|merge_followup|single_ticket|split_dag\",\
          \"denoised_summary\":\"...\",\"rationale\":\"...\",\"direct_reply\":null|\"...\",\
          \"steps\":[{{\"bot_id\":\"...\",\"action\":\"direct_reply|followup_attempt|create_work_item\",\
-         \"title\":\"...\",\"prompt\":\"...\",\"depends_on_steps\":[],\"target_attempt_id\":null|123}}]}}.\n\
+         \"title\":\"...\",\"prompt\":\"...\",\"depends_on_steps\":[],\"best_of_n\":1,\"target_attempt_id\":null|123}}]}}.\n\
          Rules: max 4 steps; for split_dag every dep in depends_on_steps must satisfy dep < step_index; \
+         set best_of_n to 2 or 3 ONLY for create_work_item when user asks to compare multiple options/approaches/brainstorm; \
          bot_id MUST be from candidates; for merge_followup target_attempt_id MUST belong to that bot.\n\
          Channel: {}\nCandidates: {}\nEligible attempts: {}\nUser message: {}",
         req.channel_id, roster_json, active_json, req.content
@@ -2684,5 +3053,45 @@ mod tests {
             );
             assert!(writer.save().is_err(), "save MUST refuse symlink target");
         }
+    }
+
+    #[test]
+    fn compare_options_intent_and_best_of_n_validation() {
+        assert!(detect_compare_options_intent("帮我多给几个方案优化登录页"));
+        assert!(detect_compare_options_intent("Please compare approaches for caching"));
+        assert!(!detect_compare_options_intent("不要多方案，直接改登录页"));
+        assert!(!detect_compare_options_intent("Do not compare options, just fix the bug"));
+
+        let out = plan_dispatch_rule(&sample_req("superagent", "帮我对比方案设计新的设置页面")).unwrap();
+        assert_eq!(out.plan.mode, DispatchMode::SingleTicket);
+        assert_eq!(out.plan.steps[0].best_of_n, 2);
+        assert_eq!(out.plan.steps[0].candidate_drivers.len(), 2);
+
+        let bots = default_bots();
+        let bad_json = r#"{"mode":"single_ticket","denoised_summary":"x","rationale":"y","steps":[{"bot_id":"bot-ui","action":"create_work_item","title":"t","prompt":"p","best_of_n":4}]}"#;
+        assert!(parse_and_validate_llm_plan(bad_json, "superagent", &bots, &[]).is_err());
+
+        let bad_followup = r#"{"mode":"merge_followup","denoised_summary":"x","rationale":"y","steps":[{"bot_id":"bot-ui","action":"followup_attempt","title":"t","prompt":"p","best_of_n":2,"target_attempt_id":42}]}"#;
+        assert!(parse_and_validate_llm_plan(bad_followup, "superagent", &bots, &[]).is_err());
+
+        // m4: Explicit comparison questions must enter multi-option comparison, NOT DirectReply
+        let q_out = plan_dispatch_rule(&sample_req(
+            "superagent",
+            "Can you compare approaches for caching?",
+        ))
+        .unwrap();
+        assert_eq!(q_out.plan.mode, DispatchMode::SingleTicket);
+        assert_eq!(q_out.plan.steps[0].best_of_n, 2);
+
+        // M17: Handoff store enforces byte and entry caps
+        let tmp = TempDir::new().unwrap();
+        let mut store = ChatStore::load(tmp.path().join("chat.json"));
+        let long_cjk = "中".repeat(1500);
+        for wid in 1..=(MAX_TRACKED_HANDOFFS as u64 + 10) {
+            store.set_work_item_handoff(wid, long_cjk.clone());
+        }
+        assert!(store.work_item_handoff(1).is_none());
+        let last = store.work_item_handoff(MAX_TRACKED_HANDOFFS as u64 + 10).unwrap();
+        assert!(last.len() <= MAX_HANDOFF_BYTES);
     }
 }

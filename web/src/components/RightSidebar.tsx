@@ -23,10 +23,13 @@ import {
   fetchBotMemory,
   fetchBotWorkspace,
   fetchBotWorkspaceFile,
+  getSharedContract,
+  listSharedContracts,
   listSkills,
   openBotWorkspaceDir,
   saveBotMemory,
   saveBotWorkspaceFile,
+  saveSharedContract,
   searchBotWorkspace,
   uploadCustomAvatar,
 } from "@/lib/api";
@@ -40,6 +43,8 @@ import type {
   ChatStateResponse,
   DiscoveredSkill,
   LiveDiffResponse,
+  SharedContractDetail,
+  SharedContractSummary,
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
@@ -639,13 +644,22 @@ export function RightSidebar({
 
           {activeTab === "workspace" &&
             (isBotDm && activeBot ? (
-              <BotWorkspacePanel
-                key={activeBot.id}
-                bot={activeBot}
-                token={token}
-                hasToken={hasToken}
-                onOpenFolder={handleOpenBotFolder}
-              />
+              <div className="flex flex-col gap-3">
+                <BotWorkspacePanel
+                  key={activeBot.id}
+                  bot={activeBot}
+                  token={token}
+                  hasToken={hasToken}
+                  onOpenFolder={handleOpenBotFolder}
+                />
+                <Separator />
+                <SharedContractsPanel
+                  key={views?.repo_path ?? "none"}
+                  token={token}
+                  repoPath={views?.repo_path ?? null}
+                  hasToken={hasToken}
+                />
+              </div>
             ) : (
               <div className="flex flex-col gap-3">
                 {views ? (
@@ -671,6 +685,15 @@ export function RightSidebar({
                     {t("common.connecting")}
                   </div>
                 )}
+
+                <Separator />
+
+                <SharedContractsPanel
+                  key={views?.repo_path ?? "none"}
+                  token={token}
+                  repoPath={views?.repo_path ?? null}
+                  hasToken={hasToken}
+                />
 
                 <Separator />
 
@@ -1435,6 +1458,265 @@ function BotMemoryCard({
           {t("rightSidebar.memorySave")}
         </Button>
       </div>
+    </Card>
+  );
+}
+
+function SharedContractsPanel({
+  token,
+  repoPath,
+  hasToken,
+}: {
+  token: string | null;
+  repoPath: string | null;
+  hasToken: boolean;
+}) {
+  const { t } = useI18n();
+  const [contracts, setContracts] = useState<SharedContractSummary[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [active, setActive] = useState<SharedContractDetail | null>(null);
+  const [draft, setDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const activeRepoRef = useRef<string | null>(repoPath);
+  const reqSeqRef = useRef(0);
+  // m6: Preserve unsaved drafts WITH their original baseSha256 so reopening after an
+  // intervening server handoff triggers a real 409 Conflict instead of silent overwrite.
+  const draftCacheRef = useRef<
+    Map<string, { draft: string; baseSha256: string | null }>
+  >(new Map());
+  const draftBaseShaRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeRepoRef.current = repoPath;
+  }, [repoPath]);
+
+  const draftKey = (rp: string, id: string) => `${rp}::${id}`;
+
+  const refresh = useCallback(async () => {
+    // M16: Never list contracts without an explicit repository identity.
+    if (!hasToken || !repoPath) {
+      setContracts([]);
+      setLoadError(null);
+      return;
+    }
+    const seq = ++reqSeqRef.current;
+    const targetRepo = repoPath;
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const res = await listSharedContracts(token, targetRepo);
+      if (seq !== reqSeqRef.current || activeRepoRef.current !== targetRepo) {
+        return;
+      }
+      setContracts(res.contracts ?? []);
+    } catch (err) {
+      if (seq !== reqSeqRef.current || activeRepoRef.current !== targetRepo) {
+        return;
+      }
+      setLoadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === reqSeqRef.current && activeRepoRef.current === targetRepo) {
+        setLoading(false);
+      }
+    }
+  }, [hasToken, token, repoPath]);
+
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+
+  const openContract = async (id: string) => {
+    if (!hasToken || !repoPath) return;
+    const targetRepo = repoPath;
+    const seq = ++reqSeqRef.current;
+    try {
+      const detail = await getSharedContract(token, id, targetRepo);
+      if (seq !== reqSeqRef.current || activeRepoRef.current !== targetRepo) {
+        return;
+      }
+      setActive(detail);
+      const cached = draftCacheRef.current.get(draftKey(targetRepo, id));
+      if (cached !== undefined) {
+        setDraft(cached.draft);
+        draftBaseShaRef.current = cached.baseSha256;
+      } else {
+        setDraft(detail.content);
+        draftBaseShaRef.current = detail.content_sha256 ?? null;
+      }
+    } catch (err) {
+      if (seq !== reqSeqRef.current || activeRepoRef.current !== targetRepo) {
+        return;
+      }
+      toast.error(t("rightSidebar.contractLoadFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleSave = async () => {
+    if (!active || !hasToken || !repoPath || saving) return;
+    const targetRepo = repoPath;
+    if (activeRepoRef.current !== targetRepo) return;
+    setSaving(true);
+    try {
+      // M9 / m6: Send the original draft baseSha256 so concurrent updates fail cleanly with 409.
+      const updated = await saveSharedContract(
+        token,
+        active.id,
+        draft,
+        targetRepo,
+        draftBaseShaRef.current ?? active.content_sha256 ?? null,
+      );
+      if (activeRepoRef.current !== targetRepo) return;
+      draftCacheRef.current.delete(draftKey(targetRepo, active.id));
+      draftBaseShaRef.current = updated.content_sha256 ?? null;
+      setActive(updated);
+      setDraft(updated.content);
+      setContracts((prev) =>
+        prev.map((c) =>
+          c.id === updated.id
+            ? {
+                ...c,
+                title: updated.title,
+                bytes: updated.bytes,
+                updated_at_ms: updated.updated_at_ms,
+              }
+            : c,
+        ),
+      );
+      toast.success(t("rightSidebar.contractSaved"));
+    } catch (err) {
+      toast.error(t("rightSidebar.contractSaveFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const isDirty = active !== null && draft !== active.content;
+
+  return (
+    <Card
+      data-testid="shared-contracts-panel"
+      className="flex flex-col gap-2 p-3"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
+          <FileText className="h-3.5 w-3.5 text-fg-subtle" />
+          <span>{t("rightSidebar.contracts")}</span>
+          {contracts.length > 0 && (
+            <Badge variant="neutral" className="font-mono text-[9px]">
+              {contracts.length}
+            </Badge>
+          )}
+        </div>
+        <div className="flex items-center gap-1">
+          {active && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setActive(null)}
+            >
+              <ArrowLeft className="h-3 w-3" />
+              {t("rightSidebar.contractBack")}
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label={t("rightSidebar.contracts")}
+            disabled={loading || !hasToken || !repoPath}
+            onClick={() => void refresh()}
+          >
+            <ArrowsClockwise
+              className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"}
+            />
+          </Button>
+        </div>
+      </div>
+
+      {loadError ? (
+        <div className="rounded-md border border-status-danger/30 bg-status-danger-soft px-2 py-1.5 text-[11px] text-status-danger">
+          {t("rightSidebar.contractLoadFailed")}: {loadError}
+        </div>
+      ) : active ? (
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate font-mono text-[10px] text-fg-subtle">
+              {active.id}.md
+            </span>
+            <Badge variant="neutral" className="font-mono text-[9px]">
+              {t("rightSidebar.memoryBytes", { bytes: active.bytes })}
+            </Badge>
+          </div>
+          <Textarea
+            rows={10}
+            value={draft}
+            disabled={saving || !hasToken}
+            onChange={(e) => {
+              const next = e.target.value;
+              setDraft(next);
+              if (active && repoPath) {
+                const key = draftKey(repoPath, active.id);
+                if (next === active.content) {
+                  draftCacheRef.current.delete(key);
+                } else {
+                  draftCacheRef.current.set(key, {
+                    draft: next,
+                    baseSha256: draftBaseShaRef.current,
+                  });
+                }
+              }
+            }}
+            className="font-mono text-[11px] leading-relaxed"
+          />
+          <div className="flex items-center justify-end gap-2">
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!hasToken || saving || !isDirty}
+              onClick={() => void handleSave()}
+            >
+              {saving && <SpinnerGap className="h-3 w-3 animate-spin" />}
+              {t("rightSidebar.contractSave")}
+            </Button>
+          </div>
+        </div>
+      ) : contracts.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-border px-3 py-3 text-center text-[11px] text-fg-subtle">
+          {t("rightSidebar.contractsEmpty")}
+        </div>
+      ) : (
+        <ScrollArea className="max-h-48">
+          <div className="flex flex-col gap-1">
+            {contracts.map((c) => (
+              <Button
+                key={c.id}
+                variant="ghost"
+                size="sm"
+                className="h-auto w-full justify-between gap-2 px-2 py-1.5 text-left"
+                onClick={() => void openContract(c.id)}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-[11px] font-medium text-fg">
+                    {c.title}
+                  </div>
+                  <div className="truncate font-mono text-[9px] text-fg-subtle">
+                    {c.id}
+                  </div>
+                </div>
+                <Badge variant="neutral" className="shrink-0 font-mono text-[9px]">
+                  {c.work_item_ids.length > 0
+                    ? `${c.work_item_ids.length}`
+                    : `${Math.max(1, Math.ceil(c.bytes / 1024))}K`}
+                </Badge>
+              </Button>
+            ))}
+          </div>
+        </ScrollArea>
+      )}
     </Card>
   );
 }

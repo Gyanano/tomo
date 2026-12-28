@@ -4245,3 +4245,552 @@ async fn abort_clears_residual_inbox_and_bot_workspace_roundtrips() {
 
     state.shutdown_gracefully(Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn wave_d_adopt_reclaims_sibling_reveals_attribution_and_contracts_roundtrip() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let tomo_home = tmp.path().join("tomo-home");
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4).unwrap();
+    let port = 49321u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+    let host = format!("127.0.0.1:{port}");
+    let origin = format!("http://127.0.0.1:{port}");
+
+    // Seed two WorkItems (wi1 with 2 competing candidates, wi2 unrelated)
+    let (wi1, a1, a2, wi2, a3) = {
+        let mut k = state.kernel.lock().await;
+        let tref = k.default_target_ref().clone();
+        let wi1 = k
+            .create_work_item("Compare UX options", tref.clone(), TrustLevel::HumanAuthored, vec![], 4, 10)
+            .unwrap();
+        let a1 = k.spawn_attempt(wi1, None, CapSet::DEFAULT_LOCAL_SAFE, 11).unwrap();
+        let _ = k.start_attempt(a1, 12).unwrap();
+        k.record_candidate_diff_and_attention(a1, "Option 1 summary", SandboxTier::LocalTrusted, 13)
+            .unwrap();
+        let a2 = k.spawn_attempt(wi1, None, CapSet::DEFAULT_LOCAL_SAFE, 14).unwrap();
+        let _ = k.start_attempt(a2, 15).unwrap();
+        k.record_candidate_diff_and_attention(a2, "Option 2 summary", SandboxTier::LocalTrusted, 16)
+            .unwrap();
+
+        let wi2 = k
+            .create_work_item("Other task", tref, TrustLevel::HumanAuthored, vec![], 2, 17)
+            .unwrap();
+        let a3 = k.spawn_attempt(wi2, None, CapSet::DEFAULT_LOCAL_SAFE, 18).unwrap();
+        let _ = k.start_attempt(a3, 19).unwrap();
+        k.record_candidate_diff_and_attention(a3, "Other summary", SandboxTier::LocalTrusted, 20)
+            .unwrap();
+        (wi1, a1, a2, wi2, a3)
+    };
+
+    // Seed runtime metadata, contract link, and anonymized comparison card
+    {
+        let mut meta = state.attempt_meta.write().await;
+        let mut outputs = state.attempt_outputs.write().await;
+        let k = state.kernel.lock().await;
+        for (aid, wid, drv, bname) in [
+            (a1.0, wi1.0, "claude", "阿克"),
+            (a2.0, wi1.0, "codex", "柯德"),
+        ] {
+            let rev = k
+                .attempts
+                .get(&ade_proto::AttemptId(aid))
+                .map(|a| a.state_revision)
+                .unwrap_or(0);
+            meta.insert(
+                aid,
+                ade_kernel::server::AttemptRuntimeMeta {
+                    attempt_id: aid,
+                    work_item_id: wid,
+                    title: "Compare UX options".into(),
+                    prompt: "give me 2 options".into(),
+                    driver: drv.into(),
+                    sandbox_tier: "local".into(),
+                    workspace_id: None,
+                    workspace_path: None,
+                    session_id: None,
+                    turns_used: 1,
+                    started_at_ms: 100,
+                    elapsed_ms: 500,
+                    verify_program: None,
+                    verify_args: vec![],
+                    bot_id: Some(format!("bot-{drv}")),
+                    bot_name: Some(bname.into()),
+                    bot_role: None,
+                    bot_avatar: None,
+                    reviewer_bot_id: None,
+                    updated_at_ms: 200,
+                },
+            );
+            outputs.insert(
+                aid,
+                ade_kernel::server::PrivateAttemptOutput {
+                    last_output_excerpt: Some(format!("Detailed output from {drv}")),
+                    clean_snapshot_revision: rev,
+                    has_code_diff: Some(false),
+                    changed_files: vec![],
+                    diff_summary: String::new(),
+                },
+            );
+        }
+    }
+    let a1_rev = {
+        let k = state.kernel.lock().await;
+        k.attempts.get(&a1).unwrap().state_revision
+    };
+    {
+        let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
+        let cs = ade_kernel::ContractStore::new(&state_dir);
+        cs.init_if_missing("plan-test", "# Shared Plan\n\n## Goal\nCompare options.\n")
+            .unwrap();
+        let mut store = state.chat_store.lock().await;
+        store.register_work_item_channel(wi1.0, "superagent".into());
+        store.set_work_item_contract(wi1.0, "plan-test".into());
+        let mut msg = store.append_message(
+            "superagent".into(),
+            ade_kernel::ChatRole::Superagent,
+            None,
+            "SuperAgent".into(),
+            "Two options ready".into(),
+            300,
+            None,
+            vec![wi1.0],
+            vec![a1.0, a2.0],
+            false,
+        );
+        let cmp = ade_kernel::OptionComparisonRecord {
+            work_item_id: wi1.0,
+            title: "Compare UX options".into(),
+            adopted_attempt_id: None,
+            merged_attempt_id: None,
+            repo_path: Some(repo.to_string_lossy().to_string()),
+            superseded: false,
+            options: vec![
+                ade_kernel::ComparisonOptionItem {
+                    label: "Option A".into(),
+                    attempt_id: a2.0,
+                    summary: "Option 2".into(),
+                    changed_files: vec![],
+                    has_diff: false,
+                    elapsed_ms: 500,
+                    revealed_driver: None,
+                    revealed_bot_name: None,
+                    candidate_revision: a1_rev,
+                },
+                ade_kernel::ComparisonOptionItem {
+                    label: "Option B".into(),
+                    attempt_id: a1.0,
+                    summary: "Option 1".into(),
+                    changed_files: vec![],
+                    has_diff: false,
+                    elapsed_ms: 500,
+                    revealed_driver: None,
+                    revealed_bot_name: None,
+                    candidate_revision: a1_rev,
+                },
+            ],
+        };
+        msg.comparison = Some(cmp.clone());
+        if let Some(m) = store.get_message_mut(msg.id) {
+            m.comparison = Some(cmp);
+        }
+        let _ = store.save();
+    }
+
+    // 0a. Rejects cross-repository adoption with 409 Conflict
+    let bad_repo_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/work-items/{}/adopt", wi1.0))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "attempt_id": a1.0,
+                        "expected_repo_path": "/tmp/some-other-repo",
+                        "expected_revision": a1_rev
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_repo_resp.status(), StatusCode::CONFLICT);
+
+    // 0b. Rejects stale candidate revision with 409 Conflict
+    let stale_rev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/work-items/{}/adopt", wi1.0))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "attempt_id": a1.0,
+                        "expected_repo_path": repo.to_string_lossy().to_string(),
+                        "expected_revision": a1_rev + 99
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_rev_resp.status(), StatusCode::CONFLICT);
+
+    // 1. Rejects adopting an attempt belonging to a different WorkItem
+    let wrong_wi_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/work-items/{}/adopt", wi1.0))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "attempt_id": a3.0,
+                        "expected_repo_path": repo.to_string_lossy().to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_wi_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Rejects omitting expected_repo_path (B3), then adopts a1 with explicit repo binding
+    let missing_repo_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/work-items/{}/adopt", wi1.0))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "attempt_id": a1.0 }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        missing_repo_resp.status() == StatusCode::BAD_REQUEST
+            || missing_repo_resp.status() == StatusCode::UNPROCESSABLE_ENTITY
+    );
+
+    let adopt_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/work-items/{}/adopt", wi1.0))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "attempt_id": a1.0,
+                        "expected_repo_path": repo.to_string_lossy().to_string(),
+                        "expected_revision": a1_rev
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adopt_resp.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&to_bytes(adopt_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["adopted_attempt_id"], a1.0);
+    assert_eq!(body["reclaimed_siblings"], 1);
+    assert_eq!(body["revealed_driver"], "claude");
+    assert_eq!(body["revealed_bot_name"], "阿克");
+
+    // Sibling a2 must be Cancelled; comparison card updated with attribution; handoff saved
+    {
+        let k = state.kernel.lock().await;
+        assert_eq!(k.attempts.get(&a2).unwrap().state, ade_proto::AttemptState::Cancelled);
+    }
+    {
+        let store = state.chat_store.lock().await;
+        assert_eq!(store.adopted_attempt_for_work_item(wi1.0), Some(a1.0));
+        assert!(store.work_item_handoff(wi1.0).unwrap().contains("Detailed output from claude"));
+        let revealed_msg = store
+            .messages()
+            .get("superagent")
+            .unwrap()
+            .iter()
+            .find(|m| m.comparison.is_some())
+            .unwrap();
+        let cmp = revealed_msg.comparison.as_ref().unwrap();
+        assert_eq!(cmp.adopted_attempt_id, Some(a1.0));
+        assert!(cmp.options.iter().all(|o| o.revealed_driver.is_some()));
+    }
+
+    // 3. Double adopt must fail closed with 409 Conflict
+    let double_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/arbiter/work-items/{}/adopt", wi1.0))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "attempt_id": a1.0,
+                        "expected_repo_path": repo.to_string_lossy().to_string()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(double_resp.status(), StatusCode::CONFLICT);
+
+    // 4. Shared contracts GET/PUT roundtrip + invalid ID rejection
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/contracts")
+                .header(header::HOST, &host)
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(list_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    let ids: Vec<&str> = list_json["contracts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["id"].as_str())
+        .collect();
+    assert!(ids.contains(&"plan-test"));
+    let adopted_prefix = format!("adopted-wi-{}", wi1.0);
+    assert!(ids.iter().any(|id| id.starts_with(&adopted_prefix)));
+
+    let put_stale = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/contracts/plan-test")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "# Stale Overwrite",
+                        "expected_sha256": "deadbeef"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_stale.status(), StatusCode::CONFLICT);
+
+    // M9: Omitting expected_sha256 on an existing contract MUST return 409 Conflict
+    let put_no_sha = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/contracts/plan-test")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "content": "# Missing CAS" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_no_sha.status(), StatusCode::CONFLICT);
+
+    // Fetch current SHA-256 and update cleanly
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/contracts/plan-test")
+                .header(header::HOST, &host)
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(get_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    let cur_sha = get_json["content_sha256"].as_str().unwrap().to_string();
+
+    let put_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/api/v1/contracts/plan-test")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "# Updated Contract\n\nKeep API stable.",
+                        "expected_sha256": cur_sha
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), StatusCode::OK);
+
+    let get_bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/contracts/bad.id")
+                .header(header::HOST, &host)
+                .header("x-ade-arbiter-token", &token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_bad.status(), StatusCode::BAD_REQUEST);
+
+    // Silence unused warning for wi2
+    let _ = wi2;
+    state.shutdown_gracefully(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn wave_d_mock_compare_dispatch_publishes_anonymous_card_automatically() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let tomo_home = tmp.path().join("tomo-home");
+    let layout = WorkspaceLayout::resolve(&repo, Some(&tomo_home), None, None).unwrap();
+    let kernel =
+        Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4).unwrap();
+    let port = 49322u16;
+    let token = generate_session_token();
+    let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    let _pump = spawn_projector_pump(state.clone());
+    let app = build_router(state.clone());
+    let host = format!("127.0.0.1:{port}");
+    let origin = format!("http://127.0.0.1:{port}");
+
+    // Send a real comparative question via chat with force_mock=true
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/superagent/messages")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, &origin)
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "Can you compare approaches for caching?",
+                        "router_mode": "rule_only",
+                        "auto_dispatch": true,
+                        "force_mock": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Wait for both mock candidates to complete & auto-publish the anonymized comparison card!
+    let mut found_card = false;
+    for _ in 0..80 {
+        let store = state.chat_store.lock().await;
+        if let Some(msgs) = store.messages().get("superagent") {
+            if let Some(card_msg) = msgs.iter().find(|m| m.comparison.is_some()) {
+                let cmp = card_msg.comparison.as_ref().unwrap();
+                assert_eq!(cmp.options.len(), 2);
+                assert!(cmp.options.iter().all(|o| o.revealed_driver.is_none()));
+                assert!(cmp.options.iter().all(|o| o.candidate_revision > 0));
+                assert!(cmp.repo_path.is_some());
+                assert!(!cmp.superseded);
+                found_card = true;
+                break;
+            }
+        }
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        found_card,
+        "mock best_of_n=2 dispatch must automatically publish anonymized comparison card"
+    );
+
+    // Ensure unauthenticated /api/v1/query/views does NOT leak private assistant output (M5)
+    let views_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/query/views")
+                .header(header::HOST, &host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let views_text =
+        String::from_utf8_lossy(&to_bytes(views_resp.into_body(), 512 * 1024).await.unwrap())
+            .into_owned();
+    assert!(!views_text.contains("last_output_excerpt"));
+
+    state.shutdown_gracefully(Duration::from_secs(2)).await;
+}

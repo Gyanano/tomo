@@ -300,6 +300,9 @@ export interface DispatchStepRecord {
   title: string;
   prompt: string;
   depends_on_steps: number[];
+  best_of_n?: number;
+  candidate_drivers?: string[];
+  candidate_attempt_ids?: number[];
   target_attempt_id: number | null;
   work_item_id: number | null;
   attempt_id: number | null;
@@ -307,6 +310,41 @@ export interface DispatchStepRecord {
   created_project_path?: string | null;
   status: DispatchStepStatus;
   error: string | null;
+}
+
+export interface ComparisonOptionItem {
+  label: string;
+  attempt_id: number;
+  summary: string;
+  changed_files: string[];
+  has_diff: boolean;
+  elapsed_ms: number;
+  revealed_driver?: string | null;
+  revealed_bot_name?: string | null;
+  candidate_revision?: number;
+}
+
+export interface OptionComparisonRecord {
+  work_item_id: number;
+  title: string;
+  adopted_attempt_id?: number | null;
+  merged_attempt_id?: number | null;
+  repo_path?: string | null;
+  superseded?: boolean;
+  options: ComparisonOptionItem[];
+}
+
+export interface SharedContractSummary {
+  id: string;
+  title: string;
+  bytes: number;
+  updated_at_ms: number;
+  work_item_ids: number[];
+}
+
+export interface SharedContractDetail extends SharedContractSummary {
+  content: string;
+  content_sha256?: string;
 }
 
 export interface DispatchPlanRecord {
@@ -341,6 +379,7 @@ export interface ChatMessage {
   linked_attempt_ids: number[];
   pending_confirmation: boolean;
   attachments?: ChatAttachmentRef[];
+  comparison?: OptionComparisonRecord | null;
 }
 
 export interface ChatStateResponse {

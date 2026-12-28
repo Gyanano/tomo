@@ -1,6 +1,7 @@
 pub mod chat;
 pub mod connector_client;
 pub mod context_budget;
+pub mod contracts;
 pub mod credentials;
 pub mod error;
 pub mod logging;
@@ -33,12 +34,17 @@ pub use orchestrator::{
 };
 pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, RevalidatedRuntimeState};
 pub use chat::{
-    attempt_allowed_in_channel, denoise_user_message, parse_and_validate_llm_plan, plan_dispatch,
-    plan_dispatch_rule, resolve_channel_candidates, validate_channel_id, validate_dispatch_plan,
-    ActiveAttemptSummary, ChatMessage, ChatRole, ChatStateResponse, ChatStore, DispatchAction,
-    DispatchMode, DispatchPlanRecord, DispatchStepRecord, DispatchStepStatus, LlmPlannerConfig,
-    PlanOutput, PlanRequest, RepoStatusSummary, RouterEngine, MAX_CHAT_MESSAGES_TOTAL,
-    MAX_CHAT_STORE_BYTES, MAX_NOTIFIED_EVENTS, MAX_TRACKED_WORK_ITEMS,
+    attempt_allowed_in_channel, denoise_user_message, detect_compare_options_intent,
+    parse_and_validate_llm_plan, plan_dispatch, plan_dispatch_rule, resolve_channel_candidates,
+    validate_channel_id, validate_dispatch_plan, ActiveAttemptSummary, ChatMessage, ChatRole,
+    ChatStateResponse, ChatStore, ComparisonOptionItem, DispatchAction, DispatchMode,
+    DispatchPlanRecord, DispatchStepRecord, DispatchStepStatus, LlmPlannerConfig,
+    OptionComparisonRecord, PlanOutput, PlanRequest, RepoStatusSummary, RouterEngine,
+    MAX_CHAT_MESSAGES_TOTAL, MAX_CHAT_STORE_BYTES, MAX_NOTIFIED_EVENTS, MAX_TRACKED_WORK_ITEMS,
+};
+pub use contracts::{
+    sha256_hex, validate_contract_id, ContractDetail, ContractError, ContractStore,
+    ContractSummary, MAX_CONTRACT_BYTES, MAX_CONTRACT_PROMPT_EXCERPT_CHARS,
 };
 pub use settings::{
     canonical_settings_deny_paths, default_bot_category_map, default_bots, default_chat_categories,
