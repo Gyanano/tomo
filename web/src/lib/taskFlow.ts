@@ -30,13 +30,21 @@ export function isFailedState(state: string): boolean {
 
 export type FlowTone = "ok" | "warn" | "danger" | "info" | "neutral";
 
-/** `stateTone` treats `Succeeded` as neutral, so the flow maps finished states itself. */
-export function flowTone(state: string, needsHuman = false): FlowTone {
+/**
+ * `stateTone` treats `Succeeded` as neutral, so the flow maps finished states itself.
+ * `isResult` marks a delivered answer, whose waiting state is not a warning.
+ */
+export function flowTone(
+  state: string,
+  needsHuman = false,
+  isResult = false,
+): FlowTone {
   if (needsHuman) return "warn";
   if (isSatisfiedState(state)) return "ok";
   if (isFailedState(state)) return "danger";
   const s = normalizeLifecycleState(state);
-  if (/waitinghuman|integrationpending/.test(s)) return "warn";
+  if (s.includes("waitinghuman")) return isResult ? "info" : "warn";
+  if (s.includes("integrationpending")) return "warn";
   if (/blocked|queued|runnable|unknown|returned/.test(s)) return "neutral";
   return "info";
 }

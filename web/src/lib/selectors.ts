@@ -310,6 +310,24 @@ export function getAttemptPendingAttention(
   );
 }
 
+/** True when an attempt only delivered an answer and no blocked task waits for it. */
+export function isPureResultAttempt(
+  views: ViewsSnapshot | null,
+  workItemId: number,
+  attemptId: number,
+): boolean {
+  if (getBlockedDependentId(views, workItemId) !== null) return false;
+  const items = getAttemptPendingAttention(views, attemptId);
+  if (items.length > 0) {
+    return items.every((item) => classifyAttention(views, item) === "result");
+  }
+  const diff = getAttemptDiff(views, attemptId);
+  return (
+    normalizeLifecycleState(diff?.state ?? "") === "waitinghuman" &&
+    isNoCodeAttempt(diff)
+  );
+}
+
 /** Open inbox items per visible, unsettled work item. Blocking items come first. */
 export function getOpenAttentionByWorkItem(
   views: ViewsSnapshot | null,

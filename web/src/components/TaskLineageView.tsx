@@ -13,7 +13,7 @@ import type {
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
-import { translateState, useI18n } from "@/lib/i18n";
+import { translateState, useI18n, type TranslateFn } from "@/lib/i18n";
 import { isRejection } from "@/lib/activityFeed";
 import { resolveBotForAttempt } from "@/lib/bots";
 import { humanizeTimelineReason } from "@/lib/humanize";
@@ -25,6 +25,8 @@ import {
   getAttemptMeta,
   getOpenAttentionByWorkItem,
   getPrimaryAttemptId,
+  isPureResultAttempt,
+  normalizeLifecycleState,
 } from "@/lib/selectors";
 import {
   attemptElapsedMs,
@@ -57,6 +59,17 @@ const COL_GAP = 148;
 const ROW_GAP = 20;
 const PAD = 24;
 const MAX_FILES = 8;
+
+/** The label for an attempt state; a delivered answer does not read as waiting for a person. */
+function attemptStateLabel(
+  t: TranslateFn,
+  state: string,
+  isResult: boolean,
+): string {
+  return isResult && normalizeLifecycleState(state) === "waitinghuman"
+    ? t("inbox.resultReady")
+    : translateState(t, state);
+}
 
 /** A failed or stopped branch in which nothing is still alive. */
 function findDiscarded(
@@ -330,6 +343,7 @@ export function TaskLineageView({
                 const { x, y } = layout.pos.get(aid)!;
                 const bot = resolveBotForAttempt(views, settings, aid);
                 const item = attentionFor(aid);
+                const isResult = isPureResultAttempt(views, wid, aid);
                 const elapsed = attemptElapsedMs(views, aid);
                 return (
                   <Button
@@ -341,6 +355,7 @@ export function TaskLineageView({
                       "absolute flex-col items-stretch justify-between gap-1 whitespace-normal rounded-lg bg-bg-elevated p-2.5 text-left font-normal",
                       aid === selectedId && "border-border-strong bg-bg-hover",
                       item?.attention.blocking &&
+                        !isResult &&
                         "border-accent ring-1 ring-accent/40",
                       discarded.has(aid) && "opacity-50",
                     )}
@@ -350,7 +365,13 @@ export function TaskLineageView({
                       <span
                         className={cn(
                           "h-2 w-2 shrink-0 rounded-full",
-                          TONE_DOT[flowTone(a.state, Boolean(item))],
+                          TONE_DOT[
+                            flowTone(
+                              a.state,
+                              Boolean(item) && !isResult,
+                              isResult,
+                            )
+                          ],
                         )}
                       />
                       <BotAvatar avatar={bot.avatar} size={16} />
@@ -370,7 +391,7 @@ export function TaskLineageView({
                       {attemptNowLine(t, views, aid, a.state, item)}
                     </span>
                     <span className="truncate text-[10px] text-fg-subtle">
-                      {translateState(t, a.state)}
+                      {attemptStateLabel(t, a.state, isResult)}
                       {elapsed > 0 && ` · ${formatElapsed(elapsed)}`}
                     </span>
                   </Button>
@@ -387,6 +408,7 @@ export function TaskLineageView({
             attempt={selected}
             isWinner={selected.attempt_id === winnerId}
             attention={attentionFor(selected.attempt_id)}
+            isResult={isPureResultAttempt(views, wid, selected.attempt_id)}
             hasToken={hasToken}
             busyAction={busyAction}
             onOpen={() => onOpenAttempt(wid, selected.attempt_id)}
@@ -406,6 +428,7 @@ function AttemptOutcomeCard({
   attempt,
   isWinner,
   attention,
+  isResult,
   hasToken,
   busyAction,
   onOpen,
@@ -418,6 +441,7 @@ function AttemptOutcomeCard({
   attempt: DagAttemptRef;
   isWinner: boolean;
   attention?: InboxItem;
+  isResult: boolean;
   hasToken: boolean;
   busyAction: string | null;
   onOpen: () => void;
@@ -443,8 +467,14 @@ function AttemptOutcomeCard({
           <span className="truncate">{bot.name}</span>
           <span className="font-mono font-normal text-fg-subtle">#{aid}</span>
         </span>
-        <Badge variant={flowTone(attempt.state, Boolean(attention))}>
-          {translateState(t, attempt.state)}
+        <Badge
+          variant={flowTone(
+            attempt.state,
+            Boolean(attention) && !isResult,
+            isResult,
+          )}
+        >
+          {attemptStateLabel(t, attempt.state, isResult)}
         </Badge>
       </CardHeader>
       <ScrollArea className="min-h-0 flex-1">

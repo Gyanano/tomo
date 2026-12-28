@@ -785,6 +785,10 @@ export function SettingsDialog({
   const [wfCommandDraft, setWfCommandDraft] = useState<Record<string, string>>(
     {},
   );
+  // Raw MCP text while it is edited, keyed by server id. Showing the parsed value instead
+  // would drop trailing spaces, open quotes and env lines without `=`.
+  const [mcpArgsDraft, setMcpArgsDraft] = useState<Record<string, string>>({});
+  const [mcpEnvDraft, setMcpEnvDraft] = useState<Record<string, string>>({});
   const [selectedVendor, setSelectedVendor] = useState<ApiVendorId>("openai");
   const [showKeyMap, setShowKeyMap] = useState<Record<string, boolean>>({});
   const [customModelMode, setCustomModelMode] = useState<
@@ -849,6 +853,11 @@ export function SettingsDialog({
       mcp_servers: [...(prev.mcp_servers ?? []), next],
     }));
     setOpenMcpIds((prev) => [...prev, id]);
+  };
+
+  const clearMcpTextDrafts = () => {
+    setMcpArgsDraft({});
+    setMcpEnvDraft({});
   };
 
   const handleDeleteMcpServer = (id: string) => {
@@ -1133,6 +1142,7 @@ export function SettingsDialog({
     setTestResults({});
     setTrackerTestRes({});
     setWfCommandDraft(workflowCommandTexts(base.workflows));
+    clearMcpTextDrafts();
     trackerVerifySeqRef.current = { linear: 0, github: 0 };
     githubAutoLoadedRef.current = false;
     setTrackerVerifyState({
@@ -1156,6 +1166,7 @@ export function SettingsDialog({
       formatVerifyCommand(base.default_verify_program, base.default_verify_args),
     );
     setWfCommandDraft(workflowCommandTexts(base.workflows));
+    clearMcpTextDrafts();
   }, [open, settings, currentLanguage, currentTheme]);
 
   // Auto-verify GitHub token after 2.5s of idle (since GitHub needs repo discovery).
@@ -1351,6 +1362,7 @@ export function SettingsDialog({
     );
     setUseCustomEditor(detectedEditors.length === 0 || !matchesDetected);
     setWfCommandDraft(workflowCommandTexts(base.workflows));
+    clearMcpTextDrafts();
     onLiveLanguageChange(base.language);
     onLiveThemeChange(base.theme);
     setEditingWorkflowId(null);
@@ -2036,13 +2048,21 @@ export function SettingsDialog({
                                   {t("settings.mcpArgs")}
                                 </span>
                                 <Input
-                                  value={formatArgs(srv.args ?? [])}
-                                  disabled={!canEditServerFields}
-                                  onChange={(e) =>
-                                    updateMcpServer(srv.id, {
-                                      args: parseArgs(e.target.value),
-                                    })
+                                  value={
+                                    mcpArgsDraft[srv.id] ??
+                                    formatArgs(srv.args ?? [])
                                   }
+                                  disabled={!canEditServerFields}
+                                  onChange={(e) => {
+                                    const text = e.target.value;
+                                    setMcpArgsDraft((prev) => ({
+                                      ...prev,
+                                      [srv.id]: text,
+                                    }));
+                                    updateMcpServer(srv.id, {
+                                      args: parseArgs(text),
+                                    });
+                                  }}
                                   placeholder="-y @org/mcp-server"
                                   className="h-8 font-mono text-[11px]"
                                 />
@@ -2073,11 +2093,16 @@ export function SettingsDialog({
                             {t("settings.mcpEnvHint")}
                           </span>
                           <Textarea
-                            value={envText}
+                            value={mcpEnvDraft[srv.id] ?? envText}
                             disabled={!canEditServerFields}
                             onChange={(e) => {
+                              const text = e.target.value;
+                              setMcpEnvDraft((prev) => ({
+                                ...prev,
+                                [srv.id]: text,
+                              }));
                               const nextEnv: Record<string, string> = {};
-                              for (const line of e.target.value.split(/\r?\n/)) {
+                              for (const line of text.split(/\r?\n/)) {
                                 const eq = line.indexOf("=");
                                 if (eq <= 0) continue;
                                 const k = line.slice(0, eq).trim();
@@ -3361,9 +3386,11 @@ export function SettingsDialog({
                                   {wf.name}
                                 </span>
                                 <Badge variant="neutral">{modeLabel}</Badge>
-                                <Badge variant="neutral">
-                                  {translateDriver(t, wf.driver)}
-                                </Badge>
+                                {wf.driver !== "compare" && (
+                                  <Badge variant="neutral">
+                                    {translateDriver(t, wf.driver)}
+                                  </Badge>
+                                )}
                                 {wf.auto_review && (
                                   <Badge variant="accent">
                                     {t("composer.autoReviewBadge")}

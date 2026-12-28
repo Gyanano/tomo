@@ -5,9 +5,9 @@ import type { KanbanCard, UserSettings, ViewsSnapshot } from "@/lib/types";
 import { translateState, useI18n, type TranslationKey } from "@/lib/i18n";
 import { resolveBotForAttempt } from "@/lib/bots";
 import {
+  buildThreadSummaries,
   getAttemptIdsForWorkItem,
   getHiddenWorkItemSet,
-  getPendingAttentionItems,
   isTerminalState,
   normalizeLifecycleState,
   resolveEffectiveWorkItemState,
@@ -33,10 +33,15 @@ const FIXED_COLUMNS: BoardColumnDef[] = [
 
 interface EnrichedCard extends KanbanCard {
   effectiveState: string;
-  needsAttention: boolean;
+  /** The task waits only because an answer was delivered; nothing needs a decision. */
+  isResult: boolean;
 }
 
-function classifyColumn(state: string, needsAttention: boolean): BoardColumnKey {
+function classifyColumn(
+  state: string,
+  needsAttention: boolean,
+  isResult: boolean,
+): BoardColumnKey {
   const s = normalizeLifecycleState(state);
   if (
     s.includes("integrated") ||
@@ -56,6 +61,7 @@ function classifyColumn(state: string, needsAttention: boolean): BoardColumnKey 
   ) {
     return "stopped";
   }
+  if (isResult) return "running";
   if (
     needsAttention ||
     s.includes("waitinghuman") ||
@@ -96,15 +102,9 @@ export function BoardView({
   };
 
   if (views) {
-    const attentionWorkItems = new Set<number>();
-    for (const item of getPendingAttentionItems(views)) {
-      if (typeof item.attention.work_item_id === "number") {
-        attentionWorkItems.add(item.attention.work_item_id);
-      } else if (typeof item.attention.attempt_id === "number") {
-        const wid = views.diffs.attempts[String(item.attention.attempt_id)]?.work_item_id;
-        if (typeof wid === "number") attentionWorkItems.add(wid);
-      }
-    }
+    const attentionKinds = new Map(
+      buildThreadSummaries(views).map((th) => [th.workItemId, th.attentionKind]),
+    );
 
     const hidden = getHiddenWorkItemSet(views);
     const cardMap = new Map<number, { card: KanbanCard; fallbackState?: string }>();
@@ -148,10 +148,14 @@ export function BoardView({
         card.work_item_id,
         fallbackState,
       );
+      const attentionKind = attentionKinds.get(card.work_item_id);
       const needsAttention =
-        !isTerminalState(effectiveState) && attentionWorkItems.has(card.work_item_id);
-      const col = classifyColumn(effectiveState, needsAttention);
-      buckets[col].push({ ...card, effectiveState, needsAttention });
+        !isTerminalState(effectiveState) && attentionKind === "decision";
+      const isResult =
+        attentionKind === "result" &&
+        normalizeLifecycleState(effectiveState) === "waitinghuman";
+      const col = classifyColumn(effectiveState, needsAttention, isResult);
+      buckets[col].push({ ...card, effectiveState, isResult });
     }
 
     for (const key of Object.keys(buckets) as BoardColumnKey[]) {
@@ -166,14 +170,14 @@ export function BoardView({
         <p className="text-xs text-fg-muted">{t("board.subtitle")}</p>
       </div>
 
-      <ScrollArea horizontal className="min-h-0 flex-1">
+      <ScrollArea horizontal type="always" className="min-h-0 flex-1">
         <div className="flex min-h-full items-stretch gap-3 pb-4">
           {FIXED_COLUMNS.map((col) => {
             const cards = buckets[col.key];
             return (
               <div
                 key={col.key}
-                className="flex min-w-[224px] flex-1 flex-col rounded-lg border border-border bg-bg-surface"
+                className="flex min-w-[200px] flex-1 flex-col rounded-lg border border-border bg-bg-surface"
               >
                 <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
                   <span className="truncate text-xs font-semibold text-fg">
@@ -229,8 +233,16 @@ export function BoardView({
                           </div>
 
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <Badge variant={stateTone(card.effectiveState)}>
-                              {translateState(t, card.effectiveState)}
+                            <Badge
+                              variant={
+                                card.isResult
+                                  ? "info"
+                                  : stateTone(card.effectiveState)
+                              }
+                            >
+                              {card.isResult
+                                ? t("inbox.resultReady")
+                                : translateState(t, card.effectiveState)}
                             </Badge>
                             {typeof card.winner_attempt_id === "number" && (
                               <span className="font-mono text-[10px] text-status-ok">

@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::iter::Peekable;
 use std::path::{Component, Path, PathBuf};
+use std::str::Lines;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -71,12 +73,58 @@ fn unquote_yaml_scalar(s: &str) -> String {
     }
 }
 
+/// Consumes the indented (or blank) lines of a YAML block scalar and returns its text.
+/// Literal blocks keep line breaks; folded blocks join lines with a space and keep blank lines
+/// as paragraph breaks. Trailing whitespace is always dropped, whatever the chomping indicator.
+fn take_block_scalar(lines: &mut Peekable<Lines<'_>>, literal: bool) -> String {
+    const INDENT: [char; 2] = [' ', '\t'];
+    let mut block: Vec<&str> = Vec::new();
+    while let Some(line) = lines.next_if(|l| l.trim().is_empty() || l.starts_with(INDENT)) {
+        block.push(line);
+    }
+
+    if literal {
+        let indent = block
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.len() - l.trim_start_matches(INDENT).len())
+            .min()
+            .unwrap_or(0);
+        let text = block
+            .iter()
+            .map(|l| if l.trim().is_empty() { "" } else { &l[indent..] })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return text.trim_start_matches('\n').trim_end().to_string();
+    }
+
+    let mut text = String::new();
+    let mut blank_lines = 0;
+    for line in block.iter().map(|l| l.trim()) {
+        if line.is_empty() {
+            blank_lines += 1;
+            continue;
+        }
+        if !text.is_empty() {
+            if blank_lines == 0 {
+                text.push(' ');
+            } else {
+                text.push_str(&"\n".repeat(blank_lines));
+            }
+        }
+        blank_lines = 0;
+        text.push_str(line);
+    }
+    text
+}
+
 /// Parses minimal YAML frontmatter (`name`, `description`, optional `runtime_writable_dirs`)
 /// from a `SKILL.md` file (F-18: requires closed `---` delimiter and ignores nested/indented
-/// YAML keys when extracting `runtime_writable_dirs`).
+/// YAML keys when extracting `runtime_writable_dirs`). Block scalars (`>` / `|`) are supported
+/// for `name` and `description`.
 pub fn parse_skill_frontmatter(raw: &str) -> (Option<String>, String, Vec<String>) {
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut lines = trimmed.lines();
+    let mut lines = trimmed.lines().peekable();
     if lines.next().map(str::trim) != Some("---") {
         return (None, String::new(), Vec::new());
     }
@@ -86,7 +134,7 @@ pub fn parse_skill_frontmatter(raw: &str) -> (Option<String>, String, Vec<String
     let mut in_writable_list = false;
     let mut closed = false;
 
-    for line in lines {
+    while let Some(line) = lines.next() {
         let t = line.trim();
         if t == "---" {
             closed = true;
@@ -116,6 +164,15 @@ pub fn parse_skill_frontmatter(raw: &str) -> (Option<String>, String, Vec<String
         if let Some((key, val)) = t.split_once(':') {
             let k = key.trim();
             let v = val.trim();
+            if matches!(v, ">" | ">-" | ">+" | "|" | "|-" | "|+") {
+                let text = take_block_scalar(&mut lines, v.starts_with('|'));
+                match k {
+                    "name" if !text.is_empty() => name = Some(text),
+                    "description" if !text.is_empty() => description = text,
+                    _ => {}
+                }
+                continue;
+            }
             match k {
                 "name" => {
                     let parsed = unquote_yaml_scalar(v);
@@ -2062,6 +2119,40 @@ mod tests {
         assert!(dirs.contains(&canon_home.join(".ego-browser")));
         assert!(dirs.contains(&canon_home.join(".custom-cache")));
         assert!(!dirs.iter().any(|d| d.ends_with(".ssh")));
+    }
+
+    #[test]
+    fn skill_frontmatter_reads_block_scalar_descriptions() {
+        let desc = |raw: &str| parse_skill_frontmatter(raw).1;
+
+        let (name, description, dirs) = parse_skill_frontmatter(
+            "---\nname: folded\ndescription: >-\n  First line\n  second line: with colon\n\n  Next paragraph\nruntime_writable_dirs:\n  - ~/.cache-x\n---\nbody\n",
+        );
+        assert_eq!(name.as_deref(), Some("folded"));
+        assert_eq!(description, "First line second line: with colon\nNext paragraph");
+        assert_eq!(dirs, vec!["~/.cache-x"]);
+
+        assert_eq!(
+            desc("---\ndescription: >\n  one\n  two\n\nname: after\n---\n"),
+            "one two"
+        );
+        assert_eq!(
+            desc("---\ndescription: |\n    top\n      nested\n\n    # not a comment\n---\n"),
+            "top\n  nested\n\n# not a comment"
+        );
+        assert_eq!(desc("---\ndescription: |+\n  kept\n\n---\n"), "kept");
+        assert_eq!(desc("---\r\ndescription: >-\r\n  a\r\n  b\r\n---\r\n"), "a b");
+
+        // Keys inside a block scalar are text, never real settings.
+        let (_, d, w) = parse_skill_frontmatter(
+            "---\nnotes: |\n  runtime_writable_dirs:\n    - ~/.evil\n  description: evil\n---\n",
+        );
+        assert!(d.is_empty() && w.is_empty());
+
+        // F-18: an unclosed header is ignored, and so is a block scalar under a nested key.
+        let (n, d, w) = parse_skill_frontmatter("---\nname: bad\ndescription: >-\n  open\n");
+        assert!(n.is_none() && d.is_empty() && w.is_empty());
+        assert!(desc("---\nmeta:\n  description: >-\n    nested\n---\n").is_empty());
     }
 
     #[test]

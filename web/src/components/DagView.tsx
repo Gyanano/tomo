@@ -20,6 +20,7 @@ import { resolveBotForAttempt } from "@/lib/bots";
 import { stripMarkdown } from "@/lib/markdown";
 import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import {
+  buildThreadSummaries,
   getAttemptMeta,
   getHiddenWorkItemSet,
   getOpenAttentionByWorkItem,
@@ -104,6 +105,8 @@ interface FlowNode {
   state: string;
   attention: InboxItem | undefined;
   needsHuman: boolean;
+  /** The task waits only because an answer was delivered; nothing needs a decision. */
+  isResult: boolean;
   /** The attempt the card talks about: the one that waits, else the winner or the latest. */
   focusAttemptId: number | null;
   x: number;
@@ -145,6 +148,9 @@ function buildLayout(
   if (raw.length === 0) return null;
 
   const attention = getOpenAttentionByWorkItem(views);
+  const attentionKinds = new Map(
+    buildThreadSummaries(views).map((th) => [th.workItemId, th.attentionKind]),
+  );
   const rawById = new Map(raw.map((n) => [n.work_item_id, n]));
   const depsOf = (id: number) =>
     (rawById.get(id)?.dependencies ?? []).filter((d) => rawById.has(d));
@@ -220,14 +226,16 @@ function buildLayout(
       const waiting = node.attempts.find(
         (a) => normalizeLifecycleState(a.state) === "waitinghuman",
       )?.attempt_id;
+      const waitsForHuman = normalizeLifecycleState(state) === "waitinghuman";
+      const pureResult = attentionKinds.get(id) === "result";
       const n: FlowNode = {
         id,
         node,
         state,
         attention: item,
         needsHuman:
-          Boolean(item?.attention.blocking) ||
-          normalizeLifecycleState(state) === "waitinghuman",
+          !pureResult && (Boolean(item?.attention.blocking) || waitsForHuman),
+        isResult: pureResult && waitsForHuman,
         focusAttemptId: isSatisfiedState(state)
           ? getPrimaryAttemptId(views, id)
           : (item?.attention.attempt_id ??
@@ -587,7 +595,10 @@ export function DagView({
                     t,
                     views?.diffs.work_items[String(n.id)]?.trust,
                   );
-                  const tone = flowTone(n.state, n.needsHuman);
+                  const tone = flowTone(n.state, n.needsHuman, n.isResult);
+                  const stateLabel = n.isResult
+                    ? t("inbox.resultReady")
+                    : translateState(t, n.state);
                   const elapsed = Math.max(
                     0,
                     ...attempts.map((a) =>
@@ -620,8 +631,8 @@ export function DagView({
                         <div className="flex items-center gap-2">
                           <span
                             role="img"
-                            aria-label={translateState(t, n.state)}
-                            title={translateState(t, n.state)}
+                            aria-label={stateLabel}
+                            title={stateLabel}
                             className={cn(
                               "h-2 w-2 shrink-0 rounded-full",
                               TONE_DOT[tone],
@@ -910,8 +921,10 @@ function OutcomesPanel({
             style={{ height: PANEL_ROW_H }}
           >
             <div className="flex items-center gap-2">
-              <Badge variant={flowTone(n.state, n.needsHuman)}>
-                {translateState(t, n.state)}
+              <Badge variant={flowTone(n.state, n.needsHuman, n.isResult)}>
+                {n.isResult
+                  ? t("inbox.resultReady")
+                  : translateState(t, n.state)}
               </Badge>
               <Button
                 variant="ghost"

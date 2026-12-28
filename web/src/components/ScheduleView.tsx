@@ -211,6 +211,17 @@ export function ScheduleView({
     return t(map[Math.max(0, Math.min(6, day))]);
   };
 
+  /** Seeded jobs keep their English name on the server; a renamed job shows its own name. */
+  const jobDisplayName = (job: ScheduledJob): string => {
+    if (job.id === "daily-brief" && job.name === "Daily Brief") {
+      return t("schedule.daily");
+    }
+    if (job.id === "weekly-review" && job.name === "Weekly Review") {
+      return t("schedule.weekly");
+    }
+    return job.name;
+  };
+
   const formatKind = (kind: ScheduleKind): string => {
     if (kind.kind === "interval_minutes") {
       return t("schedule.intervalLabel", { minutes: kind.every_minutes });
@@ -272,7 +283,7 @@ export function ScheduleView({
       const normalized = (res.status || "").toLowerCase();
       if (normalized === "error" || normalized === "failed") {
         toast.error(t("schedule.runFailed"), {
-          description: res.job.last_run_summary || job.name,
+          description: res.job.last_run_summary || jobDisplayName(job),
         });
       } else if (
         normalized === "partial" ||
@@ -280,10 +291,12 @@ export function ScheduleView({
         normalized === "skipped"
       ) {
         toast.warning(t("schedule.runPartial"), {
-          description: res.job.last_run_summary || job.name,
+          description: res.job.last_run_summary || jobDisplayName(job),
         });
       } else if (normalized === "ok") {
-        toast.success(t("schedule.triggered"), { description: job.name });
+        toast.success(t("schedule.triggered"), {
+          description: jobDisplayName(job),
+        });
       } else {
         toast.warning(t("schedule.triggered"), {
           description: res.status || t("common.unknown"),
@@ -304,7 +317,9 @@ export function ScheduleView({
     try {
       await deleteSchedule(token, job.id);
       setJobs((prev) => prev.filter((j) => j.id !== job.id));
-      toast.success(t("schedule.deleted"), { description: job.name });
+      toast.success(t("schedule.deleted"), {
+        description: jobDisplayName(job),
+      });
       if (editingJob?.id === job.id) {
         setEditingJob(null);
         setViewMode("list");
@@ -768,10 +783,10 @@ export function ScheduleView({
               >
                 <div className="flex items-center justify-between gap-3">
                   <h2 className="min-w-0 truncate text-sm font-semibold">
-                    {job.name}
+                    {jobDisplayName(job)}
                   </h2>
                   <Switch
-                    aria-label={job.name}
+                    aria-label={jobDisplayName(job)}
                     checked={job.enabled}
                     disabled={!hasToken || isBusy}
                     onCheckedChange={(value) => void handleToggle(job, value)}

@@ -2276,10 +2276,9 @@ function ChatMessageRow({
         {!isUser && (
           <div className="flex items-center gap-2 text-xs">
             <span className="font-semibold">
-              {message.author_name ||
-                (isSuper
-                  ? t("chat.superagentTitle")
-                  : senderBot?.name || "Bot")}
+              {isSuper
+                ? t("chat.superagentTitle")
+                : message.author_name || senderBot?.name || "Bot"}
             </span>
             <span className="text-[11px] tabular-nums text-muted-foreground">
               {relTime}
