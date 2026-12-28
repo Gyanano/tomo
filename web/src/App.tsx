@@ -2336,6 +2336,10 @@ export function App() {
               onChangeRouterMode={(mode) =>
                 void handleUpdateChatOrg({ superagent_router_mode: mode })
               }
+              onProposalConfirmed={() => {
+                void refreshChatState();
+                void refreshSettings();
+              }}
               onEditGroup={(group) => {
                 setEditingGroup(group);
                 setGroupDialogOpen(true);

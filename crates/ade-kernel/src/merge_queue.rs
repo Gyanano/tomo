@@ -20,6 +20,21 @@ impl MergeQueue {
         Self::default()
     }
 
+    /// Records a non-code decision winner in the same authoritative `winners` map as Git merges (F10).
+    pub fn record_adopted_winner(
+        &mut self,
+        work_item_id: WorkItemId,
+        attempt_id: AttemptId,
+    ) -> Result<(), KernelError> {
+        if let Some(existing) = self.winners.get(&work_item_id) {
+            if *existing != attempt_id {
+                return Err(KernelError::WinnerAlreadySelected(work_item_id.0));
+            }
+        }
+        self.winners.insert(work_item_id, attempt_id);
+        Ok(())
+    }
+
     pub fn enqueue(&mut self, repo_id: RepoId, target_ref: TargetRef, attempt_id: AttemptId) {
         let q = self.queues.entry((repo_id, target_ref)).or_default();
         if !q.contains(&attempt_id) {

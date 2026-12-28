@@ -1,0 +1,2 @@
+{"schema_version":3,"seq_id":1,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":3,"seq_id":2,"action_name":"SpawnWorker","work_item_id":100,"attempt_id":1,"child_attempt_id":4,"child_work_item_id":102,"delegation_gen":1,"state_revision_to":2}

@@ -2,6 +2,7 @@ use ade_proto::{ActionClass, GrantId, Principal};
 use serde::{Deserialize, Serialize};
 
 use crate::capset::{CapSet, PolicyError};
+use crate::evaluator::required_capability;
 use crate::protected_paths::{is_protected_branch, matches_target_pattern};
 
 /// Phase 1 native bounded grant (`docs/ade-spec.md` v2.0 §3 Domain 5).
@@ -59,6 +60,7 @@ impl ScopedGrant {
     pub fn try_deduct(
         &mut self,
         requested_class: ActionClass,
+        effective_cap: CapSet,
         target: &str,
         policy_revision: u64,
         now_ms: u64,
@@ -66,6 +68,11 @@ impl ScopedGrant {
     ) -> Result<GrantId, PolicyError> {
         if !requested_class.is_scoped_grant_allowed() || requested_class != self.action_class {
             return Err(PolicyError::ForbiddenForScopedGrant(
+                requested_class.as_trace_str(),
+            ));
+        }
+        if !required_capability(requested_class).le(effective_cap) {
+            return Err(PolicyError::EffectiveCapDenied(
                 requested_class.as_trace_str(),
             ));
         }

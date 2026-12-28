@@ -1193,6 +1193,11 @@ async fn execute_scheduled_job_claimed(
         }
     }
 
+    let (repo_inst, mount_gen) = {
+        let k = entry.state.kernel.lock().await;
+        let (i, g) = k.repo_binding();
+        (i.as_str().to_string(), g.to_string())
+    };
     let payload = serde_json::json!({
         "content": job_snapshot.prompt,
         "auto_dispatch": true,
@@ -1205,6 +1210,8 @@ async fn execute_scheduled_job_claimed(
         .header(header::HOST, format!("127.0.0.1:{}", pool.bound_port))
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-ade-arbiter-token", pool.session_token.as_str())
+        .header("x-tomo-repo-instance", &repo_inst)
+        .header("x-tomo-mount-gen", &mount_gen)
         .body(Body::from(payload.to_string()))
         .map_err(|e| {
             (

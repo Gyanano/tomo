@@ -1,13 +1,15 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ade_policy::{ApprovalToken, ScopedGrant};
+use ade_policy::{ApprovalToken, CapSet, ScopedGrant};
 use ade_proto::{
-    ActionClass, ActionManifest, ArtifactRef, AttemptId, EffectId, EffectPhase, EventEnvelope,
-    GrantId, HeavyPhase, Principal, TokenId, TrustLevel,
+    ActionClass, ActionManifest, ArtifactRef, AttemptId, DeferredLaunchPhase, EffectId,
+    EffectPhase, EventEnvelope, GrantId, HeavyPhase, KernelDomainEvent, Principal, RepoInstanceId,
+    TokenId, TrustLevel,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::KernelError;
 
@@ -29,6 +31,17 @@ pub struct HeavyReservationRecord {
     pub phase: HeavyPhase,
     pub os_identity_json: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredArtifactMeta {
+    pub content_hash: String,
+    pub producer_json: String,
+    pub trust: TrustLevel,
+    pub quarantined: bool,
+    pub tombstoned: bool,
+}
+
+pub type DeferredLaunchRecord = (u64, DeferredLaunchPhase, u32, u32, Vec<u64>);
 
 /// Secret-pattern heuristic for patch artifact quarantine (spec §3 Domain 4 / §6.3).
 /// Patch text is NEVER rewritten with `[REDACTED]`; hits trigger quarantine + inbox alert.
@@ -129,8 +142,33 @@ impl WalStore {
                  attempt_id INTEGER NOT NULL,
                  phase TEXT NOT NULL,
                  os_identity_json TEXT
+             );
+
+             CREATE TABLE IF NOT EXISTS deferred_launches (
+                 work_item_id INTEGER PRIMARY KEY,
+                 phase TEXT NOT NULL,
+                 candidate_count INTEGER NOT NULL,
+                 spawn_budget INTEGER NOT NULL DEFAULT 0,
+                 verify_recipe_digest TEXT NOT NULL,
+                 claimed_attempts_json TEXT NOT NULL DEFAULT '[]'
+             );
+
+             CREATE TABLE IF NOT EXISTS kernel_meta (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS open_attentions (
+                 attempt_id INTEGER NOT NULL,
+                 dedupe_key TEXT NOT NULL,
+                 PRIMARY KEY (attempt_id, dedupe_key)
              );",
         )?;
+        // Safe additive column migration for existing v2/v3 WAL files.
+        let _ = conn.execute(
+            "ALTER TABLE deferred_launches ADD COLUMN spawn_budget INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         Ok(Self {
             conn,
             halted: AtomicBool::new(false),
@@ -166,10 +204,38 @@ impl WalStore {
     pub fn append_event(&mut self, env: &EventEnvelope) -> Result<(), KernelError> {
         self.check_not_halted()?;
         let json = serde_json::to_string(env)?;
-        let res = self.conn.execute(
-            "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-            params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, json],
-        );
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .inspect_err(|_| {
+                self.halted.store(true, Ordering::SeqCst);
+            })?;
+        let res = (|| -> rusqlite::Result<()> {
+            tx.execute(
+                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
+                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, json],
+            )?;
+            match &env.payload {
+                KernelDomainEvent::AttentionRaised { attention } => {
+                    if let Some(aid) = attention.attempt_id.or(env.attempt_id) {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO open_attentions (attempt_id, dedupe_key) VALUES (?1, ?2)",
+                            params![aid.0 as i64, &attention.dedupe_key],
+                        )?;
+                    }
+                }
+                KernelDomainEvent::AttentionResolved { dedupe_key, .. } => {
+                    if let Some(aid) = env.attempt_id {
+                        tx.execute(
+                            "DELETE FROM open_attentions WHERE attempt_id = ?1 AND dedupe_key = ?2",
+                            params![aid.0 as i64, dedupe_key],
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+            tx.commit()
+        })();
         self.record_wal_error(res)?;
         Ok(())
     }
@@ -356,12 +422,14 @@ impl WalStore {
         self.record_wal_error(r)
     }
 
-    /// Tx1 (ScopedGrant): atomically deduct grant + insert `EffectRecord(Intent)` + append event.
+    /// Tx1 (ScopedGrant): atomically deduct grant (bounded by EffectiveCap per F07)
+    /// + insert `EffectRecord(Intent)` + append event.
     #[allow(clippy::too_many_arguments)]
     pub fn tx1_deduct_scoped_grant_and_record_intent(
         &mut self,
         grant: &mut ScopedGrant,
         action_class: ActionClass,
+        effective_cap: CapSet,
         target: &str,
         policy_revision: u64,
         now_ms: u64,
@@ -373,6 +441,7 @@ impl WalStore {
         let mut candidate = grant.clone();
         let gid = candidate.try_deduct(
             action_class,
+            effective_cap,
             target,
             policy_revision,
             now_ms,
@@ -561,6 +630,13 @@ impl WalStore {
         base_trust: TrustLevel,
     ) -> Result<(TrustLevel, bool /* quarantined */), KernelError> {
         self.check_not_halted()?;
+        let actual_hash: [u8; 32] = Sha256::digest(content.as_bytes()).into();
+        if actual_hash != artifact_ref.content_hash {
+            return Err(KernelError::ArtifactConflict(format!(
+                "content_hash mismatch for {}@{}",
+                artifact_ref.id.0, artifact_ref.version
+            )));
+        }
         let hash_hex = hex::encode(artifact_ref.content_hash);
         let existing: Option<String> = self
             .conn
@@ -694,5 +770,435 @@ impl WalStore {
             )
             .optional()?;
         Ok(row.map(|(c, q, t)| (c, q != 0, t != 0)))
+    }
+
+    // ==================== v2.1 (Wave E) Durable WAL Primitives ====================
+
+    /// Unified multi-event atomic commit (one SQLite IMMEDIATE transaction = one TxPlan).
+    pub fn append_events_atomic(&mut self, envs: &[EventEnvelope]) -> Result<(), KernelError> {
+        self.check_not_halted()?;
+        if envs.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<(i64, i64, i64, String)> = envs
+            .iter()
+            .map(|e| {
+                Ok((
+                    e.seq_id as i64,
+                    e.schema_version as i64,
+                    e.event_id as i64,
+                    serde_json::to_string(e)?,
+                ))
+            })
+            .collect::<Result<_, KernelError>>()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .inspect_err(|_| {
+                self.halted.store(true, Ordering::SeqCst);
+            })?;
+        let r = (|| -> rusqlite::Result<()> {
+            for (seq, ver, eid, json) in encoded {
+                tx.execute(
+                    "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![seq, ver, eid, json],
+                )?;
+            }
+            tx.commit()
+        })();
+        self.record_wal_error(r)
+    }
+
+    /// Loads full authoritative artifact metadata (hash, producer, trust, quarantine, tombstone).
+    pub fn load_artifact_meta(
+        &self,
+        artifact_ref: &ArtifactRef,
+    ) -> Result<Option<StoredArtifactMeta>, KernelError> {
+        let row: Option<(String, String, String, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT content_hash, producer_json, trust, quarantined, tombstoned
+                 FROM artifacts WHERE artifact_id = ?1 AND version = ?2",
+                params![artifact_ref.id.0, artifact_ref.version as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        match row {
+            Some((content_hash, producer_json, trust_s, q, t)) => {
+                let trust: TrustLevel = serde_json::from_str(&trust_s)?;
+                Ok(Some(StoredArtifactMeta {
+                    content_hash,
+                    producer_json,
+                    trust,
+                    quarantined: q != 0,
+                    tombstoned: t != 0,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Unified multi-event atomic commit clearing `open_attentions` rows in the SAME SQLite tx (F12).
+    pub fn append_events_and_clear_attentions_atomic(
+        &mut self,
+        envs: &[EventEnvelope],
+        clear_attempts: &[u64],
+    ) -> Result<(), KernelError> {
+        self.check_not_halted()?;
+        if envs.is_empty() && clear_attempts.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<(i64, i64, i64, String)> = envs
+            .iter()
+            .map(|e| {
+                Ok((
+                    e.seq_id as i64,
+                    e.schema_version as i64,
+                    e.event_id as i64,
+                    serde_json::to_string(e)?,
+                ))
+            })
+            .collect::<Result<_, KernelError>>()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .inspect_err(|_| {
+                self.halted.store(true, Ordering::SeqCst);
+            })?;
+        let r = (|| -> rusqlite::Result<()> {
+            for (seq, ver, eid, json) in encoded {
+                tx.execute(
+                    "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![seq, ver, eid, json],
+                )?;
+            }
+            for &aid in clear_attempts {
+                tx.execute(
+                    "DELETE FROM open_attentions WHERE attempt_id = ?1",
+                    params![aid as i64],
+                )?;
+            }
+            tx.commit()
+        })();
+        self.record_wal_error(r)
+    }
+
+    /// Non-destructive peek of open attention keys for an attempt (deleted atomically with commit).
+    pub fn peek_open_attentions(&self, attempt_id: u64) -> Result<Vec<String>, KernelError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT dedupe_key FROM open_attentions WHERE attempt_id = ?1 ORDER BY dedupe_key ASC",
+        )?;
+        let keys: Vec<String> = stmt
+            .query_map(params![attempt_id as i64], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(keys)
+    }
+
+    /// Loads or creates persistent `repo_instance_id`, verifies `physical_repo_hash` (rejecting
+    /// copied WAL from another repository per F14/#9), and atomically increments `mount_generation`.
+    pub fn get_or_init_repo_instance(
+        &mut self,
+        physical_repo_hash: &str,
+        initial_random_hex: &str,
+    ) -> Result<(RepoInstanceId, u64), KernelError> {
+        self.check_not_halted()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .inspect_err(|_| {
+                self.halted.store(true, Ordering::SeqCst);
+            })?;
+        let existing_phys: Option<String> = tx
+            .query_row(
+                "SELECT value FROM kernel_meta WHERE key = 'physical_repo_hash'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(KernelError::Wal)?;
+        if let Some(saved) = existing_phys.as_deref() {
+            if !saved.is_empty() && saved != physical_repo_hash {
+                return Err(KernelError::RecoveryBlocked(format!(
+                    "copied WAL detected: WAL belongs to repo hash {saved}, mounted repo hash is {physical_repo_hash}"
+                )));
+            }
+        }
+        let r = (|| -> rusqlite::Result<(String, u64)> {
+            if existing_phys.is_none() {
+                tx.execute(
+                    "INSERT OR REPLACE INTO kernel_meta (key, value) VALUES ('physical_repo_hash', ?1)",
+                    params![physical_repo_hash],
+                )?;
+            }
+            let existing: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM kernel_meta WHERE key = 'repo_instance_id'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let instance = match existing {
+                Some(id) if !id.is_empty() => id,
+                _ => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO kernel_meta (key, value) VALUES ('repo_instance_id', ?1)",
+                        params![initial_random_hex],
+                    )?;
+                    initial_random_hex.to_string()
+                }
+            };
+            let prev_gen: u64 = tx
+                .query_row(
+                    "SELECT value FROM kernel_meta WHERE key = 'mount_generation'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let next_gen = prev_gen.saturating_add(1);
+            tx.execute(
+                "INSERT OR REPLACE INTO kernel_meta (key, value) VALUES ('mount_generation', ?1)",
+                params![next_gen.to_string()],
+            )?;
+            tx.commit()?;
+            Ok((instance, next_gen))
+        })();
+        let (id, gen) = self.record_wal_error(r)?;
+        Ok((RepoInstanceId(id), gen))
+    }
+
+    /// Reads current `(repo_instance_id, mount_generation)` without bumping generation.
+    pub fn read_repo_binding(&self) -> Result<Option<(RepoInstanceId, u64)>, KernelError> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM kernel_meta WHERE key = 'repo_instance_id'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let gen: Option<u64> = self
+            .conn
+            .query_row(
+                "SELECT value FROM kernel_meta WHERE key = 'mount_generation'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|s| s.parse::<u64>().ok());
+        match (id, gen) {
+            (Some(i), Some(g)) if !i.is_empty() => Ok(Some((RepoInstanceId(i), g))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Atomically persists a `Pending` deferred DAG launch intent + spawn budget + ALL events (E1/F02).
+    pub fn record_deferred_work_item_atomic(
+        &mut self,
+        work_item_id: u64,
+        candidate_count: u32,
+        spawn_budget: u32,
+        verify_recipe_digest: [u8; 32],
+        envs: &[EventEnvelope],
+    ) -> Result<(), KernelError> {
+        self.check_not_halted()?;
+        if candidate_count == 0 {
+            return Err(KernelError::InvalidState(
+                "deferred launch candidate_count must be >= 1".to_string(),
+            ));
+        }
+        let phase_json = serde_json::to_string(&DeferredLaunchPhase::Pending)?;
+        let digest_hex: String = verify_recipe_digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let encoded: Vec<(i64, i64, i64, String)> = envs
+            .iter()
+            .map(|e| {
+                Ok((
+                    e.seq_id as i64,
+                    e.schema_version as i64,
+                    e.event_id as i64,
+                    serde_json::to_string(e)?,
+                ))
+            })
+            .collect::<Result<_, KernelError>>()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .inspect_err(|_| {
+                self.halted.store(true, Ordering::SeqCst);
+            })?;
+        let r = (|| -> rusqlite::Result<()> {
+            tx.execute(
+                "INSERT INTO deferred_launches (work_item_id, phase, candidate_count, spawn_budget, verify_recipe_digest, claimed_attempts_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '[]')",
+                params![
+                    work_item_id as i64,
+                    phase_json,
+                    candidate_count as i64,
+                    spawn_budget as i64,
+                    digest_hex
+                ],
+            )?;
+            for (seq, ver, eid, json) in encoded {
+                tx.execute(
+                    "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![seq, ver, eid, json],
+                )?;
+            }
+            tx.commit()
+        })();
+        self.record_wal_error(r)
+    }
+
+    /// Atomically claims a `Pending` deferred launch matching recorded `candidate_count`
+    /// and commits AttemptCreated + DeferredLaunchClaimed events together (E1/F01/F02).
+    pub fn claim_deferred_launch_atomic(
+        &mut self,
+        work_item_id: u64,
+        candidate_count: u32,
+        attempt_ids: &[u64],
+        envs: &[EventEnvelope],
+    ) -> Result<bool, KernelError> {
+        self.check_not_halted()?;
+        let pending_json = serde_json::to_string(&DeferredLaunchPhase::Pending)?;
+        let launched_json = serde_json::to_string(&DeferredLaunchPhase::Launched)?;
+        let attempts_json = serde_json::to_string(attempt_ids)?;
+        let encoded: Vec<(i64, i64, i64, String)> = envs
+            .iter()
+            .map(|e| {
+                Ok((
+                    e.seq_id as i64,
+                    e.schema_version as i64,
+                    e.event_id as i64,
+                    serde_json::to_string(e)?,
+                ))
+            })
+            .collect::<Result<_, KernelError>>()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .inspect_err(|_| {
+                self.halted.store(true, Ordering::SeqCst);
+            })?;
+        let r = (|| -> rusqlite::Result<bool> {
+            let changed = tx.execute(
+                "UPDATE deferred_launches SET phase = ?1, claimed_attempts_json = ?2
+                 WHERE work_item_id = ?3 AND phase = ?4 AND candidate_count = ?5",
+                params![
+                    launched_json,
+                    attempts_json,
+                    work_item_id as i64,
+                    pending_json,
+                    candidate_count as i64
+                ],
+            )?;
+            if changed != 1 {
+                return Ok(false);
+            }
+            for (seq, ver, eid, json) in encoded {
+                tx.execute(
+                    "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![seq, ver, eid, json],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })();
+        self.record_wal_error(r)
+    }
+
+    pub fn cancel_deferred_launch(&mut self, work_item_id: u64) -> Result<(), KernelError> {
+        self.check_not_halted()?;
+        let pending_json = serde_json::to_string(&DeferredLaunchPhase::Pending)?;
+        let cancelled_json = serde_json::to_string(&DeferredLaunchPhase::Cancelled)?;
+        let r = self.conn.execute(
+            "UPDATE deferred_launches SET phase = ?1 WHERE work_item_id = ?2 AND phase = ?3",
+            params![cancelled_json, work_item_id as i64, pending_json],
+        );
+        self.record_wal_error(r)?;
+        Ok(())
+    }
+
+    pub fn list_deferred_launches(&self) -> Result<Vec<DeferredLaunchRecord>, KernelError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT work_item_id, phase, candidate_count, spawn_budget, claimed_attempts_json FROM deferred_launches ORDER BY work_item_id ASC",
+        )?;
+        let mut out = Vec::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)? as u64,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? as u32,
+                r.get::<_, i64>(3)? as u32,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (wid, phase_s, count, budget, attempts_s) = row?;
+            let phase: DeferredLaunchPhase = serde_json::from_str(&phase_s)?;
+            let attempts: Vec<u64> = serde_json::from_str(&attempts_s).unwrap_or_default();
+            out.push((wid, phase, count, budget, attempts));
+        }
+        Ok(out)
+    }
+
+    pub fn record_open_attention(
+        &mut self,
+        attempt_id: u64,
+        dedupe_key: &str,
+    ) -> Result<(), KernelError> {
+        self.check_not_halted()?;
+        let r = self.conn.execute(
+            "INSERT OR IGNORE INTO open_attentions (attempt_id, dedupe_key) VALUES (?1, ?2)",
+            params![attempt_id as i64, dedupe_key],
+        );
+        self.record_wal_error(r)?;
+        Ok(())
+    }
+
+    pub fn resolve_open_attentions_for_attempt(
+        &mut self,
+        attempt_id: u64,
+    ) -> Result<Vec<String>, KernelError> {
+        self.check_not_halted()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .inspect_err(|_| {
+                self.halted.store(true, Ordering::SeqCst);
+            })?;
+        let r = (|| -> rusqlite::Result<Vec<String>> {
+            let mut stmt = tx.prepare(
+                "SELECT dedupe_key FROM open_attentions WHERE attempt_id = ?1 ORDER BY dedupe_key ASC",
+            )?;
+            let keys: Vec<String> = stmt
+                .query_map(params![attempt_id as i64], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            drop(stmt);
+            tx.execute(
+                "DELETE FROM open_attentions WHERE attempt_id = ?1",
+                params![attempt_id as i64],
+            )?;
+            tx.commit()?;
+            Ok(keys)
+        })();
+        self.record_wal_error(r)
+    }
+
+    pub fn delete_open_attention(
+        &mut self,
+        attempt_id: u64,
+        dedupe_key: &str,
+    ) -> Result<(), KernelError> {
+        self.check_not_halted()?;
+        let r = self.conn.execute(
+            "DELETE FROM open_attentions WHERE attempt_id = ?1 AND dedupe_key = ?2",
+            params![attempt_id as i64, dedupe_key],
+        );
+        self.record_wal_error(r)?;
+        Ok(())
     }
 }

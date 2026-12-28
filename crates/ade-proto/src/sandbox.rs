@@ -2,12 +2,23 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::TurnId;
 
-/// Three-tier pluggable sandbox classification (`docs/ade-spec.md` v2.0 §6.2).
+/// Three-tier pluggable sandbox classification (`docs/ade-spec.md` v2.1 §6.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SandboxTier {
     LocalTrusted = 0,
     NativeLightweight = 1,
     ContainerOrRemote = 2,
+}
+
+impl SandboxTier {
+    /// Joins two sandbox tiers (stronger isolation wins; never weakens).
+    pub const fn join(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

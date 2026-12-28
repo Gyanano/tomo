@@ -19,7 +19,7 @@ impl WorkState {
     }
 }
 
-/// 13-state Attempt lifecycle (`docs/ade-spec.md` v2.0 §4.3).
+/// 14-state Attempt lifecycle (`docs/ade-spec.md` v2.1 §4.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttemptState {
     Queued,
@@ -33,19 +33,38 @@ pub enum AttemptState {
     Cancelling,
     Recovering,
     Integrated,
+    Returned,
     Failed,
     Cancelled,
 }
 
 impl AttemptState {
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Integrated | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Integrated | Self::Returned | Self::Failed | Self::Cancelled
+        )
     }
 
     /// Per T6: waiting/cooldown states MUST release execution slots.
     pub fn holds_execution_slot(self) -> bool {
         matches!(self, Self::Executing | Self::Verifying | Self::Integrating)
     }
+}
+
+/// Orthogonal completion kind recorded alongside `WorkState::Succeeded` (`docs/ade-spec.md` v2.1 E4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CompletionKind {
+    VerifiedMerge,
+    NonCodeDecision,
+}
+
+/// Crash-safe deferred DAG launch state (`docs/ade-spec.md` v2.1 E1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeferredLaunchPhase {
+    Pending,
+    Launched,
+    Cancelled,
 }
 
 /// 11-variant orthogonal wait reason (`docs/ade-spec.md` v2.0 §4.3).

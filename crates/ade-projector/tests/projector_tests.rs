@@ -415,6 +415,7 @@ fn kanban_groups_by_state_and_sorts_by_work_item_id() {
         Some(KanbanBoardDelta {
             work_item_id: WorkItemId(10),
             state: WorkState::Blocked,
+            completion_kind: None,
         })
     );
     p.apply_checked(&e2).unwrap();
@@ -424,6 +425,7 @@ fn kanban_groups_by_state_and_sorts_by_work_item_id() {
         Some(KanbanBoardDelta {
             work_item_id: WorkItemId(2),
             state: WorkState::Succeeded,
+            completion_kind: None,
         })
     );
 

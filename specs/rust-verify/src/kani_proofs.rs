@@ -1,6 +1,6 @@
 #[cfg(kani)]
 mod proofs {
-    use crate::policy::{ActionClass, CapSet, ScopedGrant};
+    use crate::policy::{ActionClass, CapSet, SandboxTier, ScopedGrant, TrustLevel};
     use crate::projector::{DeltaBatch, SumProjector};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,7 +134,7 @@ mod proofs {
             expires_at_ms: expires,
             policy_revision: rev,
         };
-        assert!(g.try_deduct(cls, rev, now).is_err());
+        assert!(g.try_deduct(cls, CapSet(kani::any()), rev, now).is_err());
         assert_eq!(g.remaining_uses, remaining);
     }
 
@@ -171,5 +171,133 @@ mod proofs {
         // 重复投递必须严格幂等
         assert!(p.apply_batch(&b1, &[]));
         assert_eq!(p.snapshot(), snap1);
+    }
+
+    // ==================== v2.1 新增 3 项 ====================
+
+    fn any_trust() -> TrustLevel {
+        let c: u8 = kani::any();
+        kani::assume(c < 4);
+        match c {
+            0 => TrustLevel::UntrustedExternal,
+            1 => TrustLevel::InternalDerived,
+            2 => TrustLevel::HumanAuthored,
+            _ => TrustLevel::TrustedKernel,
+        }
+    }
+
+    fn any_tier() -> SandboxTier {
+        let c: u8 = kani::any();
+        kani::assume(c < 3);
+        match c {
+            0 => SandboxTier::LocalTrusted,
+            1 => SandboxTier::NativeLightweight,
+            _ => SandboxTier::ContainerOrRemote,
+        }
+    }
+
+    /// T4.3：专精 Bot 有效权限不超过 4 个操作数中的任何一个；创建链上第 2 代仍不超过第 1 代。
+    #[kani::proof]
+    fn specialist_spawn_no_escalation() {
+        let requested = CapSet(kani::any());
+        let settings_floor = CapSet(kani::any());
+        let creator_eff = CapSet(kani::any());
+        let resource_bound = CapSet(kani::any());
+
+        let eff =
+            CapSet::effective_specialist(requested, settings_floor, creator_eff, resource_bound);
+        assert!(eff.le(requested));
+        assert!(eff.le(settings_floor));
+        assert!(eff.le(creator_eff));
+        assert!(eff.le(resource_bound));
+
+        let eff2 = CapSet::effective_specialist(
+            CapSet(kani::any()),
+            CapSet(kani::any()),
+            eff,
+            CapSet(kani::any()),
+        );
+        assert!(eff2.le(eff));
+        assert!(eff2.le(creator_eff));
+
+        // F07: 真实调用 ScopedGrant::try_deduct(cls, eff, ...) 校验执行期权限中介
+        let action = CapSet(kani::any());
+        let allow_execution = action.le(eff);
+        if allow_execution {
+            assert!(action.le(requested));
+            assert!(action.le(settings_floor));
+            assert!(action.le(creator_eff));
+            assert!(action.le(resource_bound));
+        } else {
+            assert!(!action.le(eff));
+        }
+
+        let cls = if kani::any() {
+            ActionClass::TicketWriteback
+        } else {
+            ActionClass::NonProtectedBranchPush
+        };
+        let rev: u64 = kani::any();
+        let now: u64 = kani::any();
+        let expires: u64 = kani::any();
+        let mut g = ScopedGrant {
+            grant_id: 7,
+            allowed_class: cls,
+            remaining_uses: 1,
+            expires_at_ms: expires,
+            policy_revision: rev,
+        };
+        let res = g.try_deduct(cls, eff, rev, now);
+        if !cls.required_cap().le(eff) {
+            assert!(res.is_err());
+            assert_eq!(g.remaining_uses, 1);
+        } else if res.is_ok() {
+            assert!(cls.required_cap().le(requested));
+            assert!(cls.required_cap().le(settings_floor));
+            assert!(cls.required_cap().le(creator_eff));
+            assert!(cls.required_cap().le(resource_bound));
+            assert_eq!(g.remaining_uses, 0);
+        }
+    }
+
+    /// T4.4：信任折叠结果是全部输入的下界，并且等于其中某个输入；不可信输入阻断 AutoAllow。
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn trust_taint_fold_is_lower_bound() {
+        let declared = any_trust();
+        let u0 = any_trust();
+        let u1 = any_trust();
+        let u2 = any_trust();
+        let out = TrustLevel::fold_creation(declared, &[u0, u1, u2]);
+
+        assert!(out <= declared);
+        assert!(out <= u0);
+        assert!(out <= u1);
+        assert!(out <= u2);
+        assert!(out == declared || out == u0 || out == u1 || out == u2);
+
+        if declared == TrustLevel::UntrustedExternal
+            || u0 == TrustLevel::UntrustedExternal
+            || u1 == TrustLevel::UntrustedExternal
+            || u2 == TrustLevel::UntrustedExternal
+        {
+            assert_eq!(out, TrustLevel::UntrustedExternal);
+            let policy_allows: bool = kani::any();
+            assert!(!out.auto_allow(policy_allows));
+        }
+    }
+
+    /// T4.3：档位取大结果不低于 3 个输入中的任何一个，并且等于其中某个输入。
+    #[kani::proof]
+    fn sandbox_tier_join_ge_floor() {
+        let creator = any_tier();
+        let settings_default = any_tier();
+        let requested = any_tier();
+        let tier = SandboxTier::specialist_tier(creator, settings_default, requested);
+
+        assert!(tier >= creator);
+        assert!(tier >= settings_default);
+        assert!(tier >= requested);
+        assert!(tier == creator || tier == settings_default || tier == requested);
     }
 }

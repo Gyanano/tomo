@@ -50,7 +50,7 @@ pub fn recover_from_wal(
     let raw_events = wal.load_raw_events()?;
     for (seq_id, schema_version, json) in raw_events {
         state.last_seq_id = state.last_seq_id.max(seq_id);
-        if schema_version != EventEnvelope::CURRENT_SCHEMA_VERSION {
+        if schema_version != 2 && schema_version != EventEnvelope::CURRENT_SCHEMA_VERSION {
             state.blocked_unknown_schema = true;
             state.attention_required.push(AttentionRequired {
                 dedupe_key: format!("recovery:unknown-schema:{seq_id}"),
@@ -100,14 +100,69 @@ pub fn recover_from_wal(
             }
             KernelDomainEvent::AttemptStateChanged { to, .. } => {
                 if let Some(aid) = env.attempt_id {
-                    // Stage 2 safety: NEVER resurrect ReadyToMerge without fresh revalidation!
-                    let safe_state = if to == AttemptState::ReadyToMerge {
-                        AttemptState::Recovering
-                    } else {
-                        to
-                    };
-                    state.attempt_states.insert(aid, safe_state);
+                    // Stage 2 safety: NEVER resurrect ReadyToMerge without fresh revalidation,
+                    // and NEVER pull a terminal attempt (including Returned) back to live state (F12).
+                    let prev_terminal = state
+                        .attempt_states
+                        .get(&aid)
+                        .is_some_and(|st| st.is_terminal());
+                    if !prev_terminal {
+                        let safe_state = if to == AttemptState::ReadyToMerge {
+                            AttemptState::Recovering
+                        } else {
+                            to
+                        };
+                        state.attempt_states.insert(aid, safe_state);
+                    }
                 }
+            }
+            KernelDomainEvent::WorkerSpawned {
+                parent_attempt_id,
+                child_attempt_id,
+                ..
+            } => {
+                state
+                    .attempt_states
+                    .insert(child_attempt_id, AttemptState::Queued);
+                state
+                    .attempt_parents
+                    .insert(child_attempt_id, parent_attempt_id);
+                if !state
+                    .attempt_states
+                    .get(&parent_attempt_id)
+                    .is_some_and(|st| st.is_terminal())
+                {
+                    state
+                        .attempt_states
+                        .insert(parent_attempt_id, AttemptState::WaitingChildren);
+                }
+            }
+            KernelDomainEvent::ChildReturned {
+                child_attempt_id, ..
+            } => {
+                state
+                    .attempt_states
+                    .insert(child_attempt_id, AttemptState::Returned);
+            }
+            KernelDomainEvent::ParentResumedFromChildren {
+                parent_attempt_id, ..
+            } => {
+                if !state
+                    .attempt_states
+                    .get(&parent_attempt_id)
+                    .is_some_and(|st| st.is_terminal())
+                {
+                    state
+                        .attempt_states
+                        .insert(parent_attempt_id, AttemptState::Executing);
+                }
+            }
+            KernelDomainEvent::NonCodeDecisionAdopted {
+                winner_attempt_id, ..
+            } => {
+                state
+                    .attempt_states
+                    .insert(winner_attempt_id, AttemptState::Integrated);
             }
             KernelDomainEvent::WorkspaceTransitioned {
                 workspace_id, to, ..
@@ -236,6 +291,14 @@ pub fn recover_from_wal(
     }
     for (aid, ws) in &state.attempt_workspaces {
         if state.quarantined_workspaces.contains(ws) {
+            // F12: Never resurrect terminal attempts (Integrated / Returned / Failed / Cancelled).
+            if state
+                .attempt_states
+                .get(aid)
+                .is_some_and(|st| st.is_terminal())
+            {
+                continue;
+            }
             state.attempt_states.insert(*aid, AttemptState::WaitingHuman);
             quarantined_attempts.insert(*aid);
             state.attention_required.push(AttentionRequired {

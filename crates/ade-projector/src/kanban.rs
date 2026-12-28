@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use ade_proto::{
-    AttemptId, DeltaBatch, EventEnvelope, KernelDomainEvent, TrustLevel, WorkItemId, WorkState,
+    AttemptId, CompletionKind, DeltaBatch, EventEnvelope, KernelDomainEvent, TrustLevel,
+    WorkItemId, WorkState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -14,6 +15,8 @@ pub struct KanbanCard {
     pub state: WorkState,
     pub trust: TrustLevel,
     pub winner_attempt_id: Option<AttemptId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_kind: Option<CompletionKind>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +28,8 @@ pub struct KanbanBoardSnapshot {
 pub struct KanbanBoardDelta {
     pub work_item_id: WorkItemId,
     pub state: WorkState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_kind: Option<CompletionKind>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -77,11 +82,13 @@ impl ViewProjector for KanbanBoardProjector {
                         state: WorkState::Blocked,
                         trust: *trust,
                         winner_attempt_id: None,
+                        completion_kind: None,
                     };
                     self.cards.insert(wid.0, card);
                     KanbanBoardDelta {
                         work_item_id: wid,
                         state: WorkState::Blocked,
+                        completion_kind: None,
                     }
                 })
             }
@@ -98,6 +105,30 @@ impl ViewProjector for KanbanBoardProjector {
                 Some(KanbanBoardDelta {
                     work_item_id: wid,
                     state: *to,
+                    completion_kind: card.completion_kind,
+                })
+            }),
+            KernelDomainEvent::NonCodeDecisionAdopted {
+                winner_attempt_id,
+                completion_kind,
+                ..
+            } => event.work_item_id.and_then(|wid| {
+                let card = self.cards.get_mut(&wid.0)?;
+                card.winner_attempt_id = Some(*winner_attempt_id);
+                card.completion_kind = Some(*completion_kind);
+                Some(KanbanBoardDelta {
+                    work_item_id: wid,
+                    state: card.state,
+                    completion_kind: Some(*completion_kind),
+                })
+            }),
+            KernelDomainEvent::MergeCasCommitted { .. } => event.work_item_id.and_then(|wid| {
+                let card = self.cards.get_mut(&wid.0)?;
+                card.completion_kind = Some(CompletionKind::VerifiedMerge);
+                Some(KanbanBoardDelta {
+                    work_item_id: wid,
+                    state: card.state,
+                    completion_kind: Some(CompletionKind::VerifiedMerge),
                 })
             }),
             _ => None,

@@ -1096,7 +1096,7 @@ async fn pool_tauri_cors_middleware(req: Request, next: Next) -> Response {
             hdrs.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
                 HeaderValue::from_static(
-                    "Content-Type, X-ADE-Arbiter-Token, X-TOMO-Repo, X-TOMO-Filename",
+                    "Content-Type, X-ADE-Arbiter-Token, X-TOMO-Repo, X-TOMO-Filename, X-Tomo-Repo-Instance, X-Tomo-Mount-Gen",
                 ),
             );
             hdrs.insert(
@@ -2601,6 +2601,12 @@ mod tests {
             .unwrap();
         assert_eq!(body_unmounted.status(), StatusCode::NOT_FOUND);
 
+        let e_unicode_pre = pool.get_mounted(&canon_unicode_str).await.unwrap();
+        let (u_inst, u_gen) = {
+            let k = e_unicode_pre.state.kernel.lock().await;
+            let (i, g) = k.repo_binding();
+            (i.as_str().to_string(), g.to_string())
+        };
         let body_mounted = app
             .clone()
             .oneshot(
@@ -2610,6 +2616,8 @@ mod tests {
                     .header("host", "127.0.0.1:43212")
                     .header("content-type", "application/json")
                     .header("x-ade-arbiter-token", "test-token-r3")
+                    .header("x-tomo-repo-instance", &u_inst)
+                    .header("x-tomo-mount-gen", &u_gen)
                     .body(Body::from(
                         serde_json::json!({
                             "content": "status",

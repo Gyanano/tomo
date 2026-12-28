@@ -44,6 +44,9 @@ import type {
 let runtimeBaseUrl = "";
 let runtimeToken: string | null = null;
 let runtimeRepoPath: string | null = null;
+let runtimeRepoInstanceId: string | null = null;
+let runtimeMountGeneration: number | null = null;
+const repoBindings = new Map<string, { instanceId: string; mountGen: number }>();
 
 export function setApiRuntimeConfig(config: {
   baseUrl?: string | null;
@@ -59,11 +62,50 @@ export function setApiRuntimeConfig(config: {
         : null;
   }
   if (config.repoPath !== undefined) {
-    runtimeRepoPath =
+    const nextRepo =
       config.repoPath && config.repoPath.trim().length > 0
         ? config.repoPath.trim()
         : null;
+    if (nextRepo !== runtimeRepoPath) {
+      const cached = nextRepo ? repoBindings.get(nextRepo) : undefined;
+      runtimeRepoInstanceId = cached?.instanceId ?? null;
+      runtimeMountGeneration = cached?.mountGen ?? null;
+    }
+    runtimeRepoPath = nextRepo;
   }
+}
+
+function isRepoScopedMutation(url: string): boolean {
+  if (url.startsWith("/api/v1/contracts/") || url.startsWith("/api/v1/chat/")) {
+    return true;
+  }
+  if (!url.startsWith("/api/v1/arbiter/")) return false;
+  return !(
+    url.startsWith("/api/v1/arbiter/settings") ||
+    url.startsWith("/api/v1/arbiter/providers/") ||
+    url.startsWith("/api/v1/arbiter/trackers/") ||
+    url.startsWith("/api/v1/arbiter/mcp/") ||
+    url.startsWith("/api/v1/arbiter/logs/") ||
+    url.startsWith("/api/v1/arbiter/avatars")
+  );
+}
+
+function applyRepoBindingHeaders(
+  headers: Record<string, string>,
+  repoPath?: string | null,
+): boolean {
+  const effective = (repoPath != null ? repoPath : runtimeRepoPath)?.trim();
+  const binding =
+    (effective ? repoBindings.get(effective) : undefined) ??
+    (repoPath == null && runtimeRepoInstanceId && runtimeMountGeneration !== null
+      ? { instanceId: runtimeRepoInstanceId, mountGen: runtimeMountGeneration }
+      : undefined);
+  if (binding) {
+    headers["X-Tomo-Repo-Instance"] = binding.instanceId;
+    headers["X-Tomo-Mount-Gen"] = String(binding.mountGen);
+    return true;
+  }
+  return false;
 }
 
 function applyRepoHeader(
@@ -173,6 +215,17 @@ async function sendJson<T>(
     headers["X-ADE-Arbiter-Token"] = authToken;
   }
   applyRepoHeader(headers, repoPath);
+  if (isRepoScopedMutation(url)) {
+    const attached = applyRepoBindingHeaders(headers, repoPath);
+    if (!attached && authToken) {
+      try {
+        await fetchViews(undefined, repoPath ?? undefined);
+      } catch {
+        // Let the server return its explicit 409/auth error if binding cannot be fetched.
+      }
+      applyRepoBindingHeaders(headers, repoPath);
+    }
+  }
   const res = await fetch(resolveApiUrl(url), {
     method,
     headers,
@@ -218,8 +271,48 @@ function deleteJson<T>(
   return sendJson<T>("DELETE", url, token, undefined, repoPath);
 }
 
-export function fetchViews(signal?: AbortSignal): Promise<ViewsSnapshot> {
-  return getJson<ViewsSnapshot>("/api/v1/query/views", signal);
+export async function fetchViews(
+  signal?: AbortSignal,
+  repoPath?: string | null,
+): Promise<ViewsSnapshot> {
+  const headers: Record<string, string> = { Accept: "application/json" };
+  applyRepoHeader(headers, repoPath);
+  const res = await fetch(resolveApiUrl("/api/v1/query/views"), {
+    method: "GET",
+    headers,
+    signal,
+  });
+  if (!res.ok) {
+    throw new ApiError(res.status, await parseError(res));
+  }
+  const snap = (await res.json()) as ViewsSnapshot;
+  if (snap.repo_instance_id && typeof snap.mount_generation === "number") {
+    const key = (repoPath ?? snap.repo_path)?.trim();
+    if (key) {
+      repoBindings.set(key, {
+        instanceId: snap.repo_instance_id,
+        mountGen: snap.mount_generation,
+      });
+    }
+    if (!runtimeRepoPath || snap.repo_path === runtimeRepoPath) {
+      runtimeRepoInstanceId = snap.repo_instance_id;
+      runtimeMountGeneration = snap.mount_generation;
+    }
+  }
+  return snap;
+}
+
+export function confirmBotProposal(
+  token: string | null,
+  proposalId: string,
+  repoPath?: string | null,
+): Promise<{ ok: boolean; proposal_id: string; bot_id?: string }> {
+  return postJson(
+    `/api/v1/arbiter/bots/proposals/${encodeURIComponent(proposalId)}/confirm`,
+    token,
+    {},
+    repoPath,
+  );
 }
 
 export async function fetchSettings(

@@ -1,0 +1,2 @@
+{"schema_version":3,"seq_id":1,"action_name":"RecordDeferredLaunch","work_item_id":200,"deferred_phase":"Pending","candidate_count":1}
+{"schema_version":3,"seq_id":2,"action_name":"ClaimDeferredLaunch","work_item_id":200,"attempt_id":5,"attempt_epoch":1,"runnable":false,"deferred_phase":"Launched"}

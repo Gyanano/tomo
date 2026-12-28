@@ -11,7 +11,8 @@ use tokio::sync::oneshot;
 
 use crate::api_tools::{
     build_anthropic_tools_json, build_gemini_tools_json, build_openai_tools_json,
-    collect_turn_tools, execute_tool_call, ToolCallRequest, ToolDefinition, ToolExecutionContext,
+    collect_turn_tools, execute_tool_call_with_outcome, KernelToolBridge, ToolCallRequest,
+    ToolDefinition, ToolExecutionContext, TurnOutcome,
 };
 use crate::driver::{
     allocate_driver_instance_id, push_envelope, ActorHandler, SteerOutcome, TurnStartSpec,
@@ -148,6 +149,8 @@ pub struct ApiTurnConfig {
     pub enable_tools: bool,
     pub max_tool_steps: usize,
     pub mcp_servers: Vec<McpServerSpec>,
+    pub kernel_bridge: Option<Arc<dyn KernelToolBridge>>,
+    pub driver_instance_id_override: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -938,6 +941,7 @@ struct DirectApiActorHandler {
     events: Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
     session_ref: Arc<Mutex<Option<SessionRef>>>,
     verbatim_assistant: Arc<Mutex<Option<String>>>,
+    yielded_outcome: Arc<Mutex<Option<(ade_proto::AttemptId, ade_proto::DelegationGen)>>>,
     stopped: Arc<AtomicBool>,
     cancel_tx: Option<oneshot::Sender<()>>,
     queued_steers: Vec<(u64, String)>,
@@ -975,6 +979,16 @@ impl ActorHandler for DirectApiActorHandler {
 
     fn verbatim_assistant_output(&self) -> Option<String> {
         self.verbatim_assistant.lock().ok().and_then(|v| v.clone())
+    }
+
+    fn turn_outcome(&self) -> TurnOutcome {
+        match self.yielded_outcome.lock().ok().and_then(|y| *y) {
+            Some((child_attempt_id, delegation_gen)) => TurnOutcome::Yielded {
+                child_attempt_id,
+                delegation_gen,
+            },
+            None => TurnOutcome::Completed,
+        }
     }
 }
 
@@ -1028,9 +1042,12 @@ impl DirectApiDriver {
             denied_read_paths: spec.denied_read_paths.clone(),
             auto_system_proxy: cfg.auto_system_proxy,
             proxy_env_overrides: cfg.proxy_env_overrides.clone(),
+            kernel_bridge: cfg.kernel_bridge.clone(),
         };
 
-        let driver_instance_id = allocate_driver_instance_id();
+        let driver_instance_id = cfg
+            .driver_instance_id_override
+            .unwrap_or_else(allocate_driver_instance_id);
         let events = Arc::new(Mutex::new(VecDeque::new()));
         let session_ref = Arc::new(Mutex::new(Some(SessionRef {
             harness: cfg.vendor.driver_id().to_string(),
@@ -1044,11 +1061,13 @@ impl DirectApiDriver {
             last_turn: spec.turn_id,
         })));
         let verbatim_assistant = Arc::new(Mutex::new(None));
+        let yielded_outcome = Arc::new(Mutex::new(None));
         let stopped = Arc::new(AtomicBool::new(false));
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
 
         let events_bg = events.clone();
         let verbatim_bg = verbatim_assistant.clone();
+        let yielded_bg = yielded_outcome.clone();
         let stopped_bg = stopped.clone();
         let attempt_id = spec.attempt_id;
         let epoch = spec.epoch;
@@ -1105,7 +1124,7 @@ impl DirectApiDriver {
             let mut final_reply = String::new();
             let max_iters = if enable_tools { max_tool_steps } else { 1 };
 
-            for step in 0..max_iters {
+            'step_loop: for step in 0..max_iters {
                 let is_last_step = step + 1 == max_iters;
                 let active_tools: &[ToolDefinition] = if enable_tools && !is_last_step {
                     &tool_defs
@@ -1438,7 +1457,29 @@ impl DirectApiDriver {
                             percent: Some((20 + (step * 70 / max_iters)).min(90) as u8),
                         },
                     );
-                    let output = execute_tool_call(&tool_ctx, active_tools, &call).await;
+                    let (output, did_yield) =
+                        execute_tool_call_with_outcome(&tool_ctx, active_tools, &call).await;
+                    if let Some((child_id, deleg_gen)) = did_yield {
+                        if let Ok(mut slot) = yielded_bg.lock() {
+                            *slot = Some((child_id, deleg_gen));
+                        }
+                        push_envelope(
+                            &events_bg,
+                            attempt_id,
+                            epoch,
+                            turn_id,
+                            driver_instance_id,
+                            &mut next_seq,
+                            ActorEvent::ProgressUpdated {
+                                summary: format!(
+                                    "[spawn_worker] yielded turn to child worker #{}",
+                                    child_id.0
+                                ),
+                                percent: Some(90),
+                            },
+                        );
+                        break 'step_loop;
+                    }
                     let safe_output = redact_secret(&output, &api_key);
                     match vendor {
                         ApiVendor::OpenAi | ApiVendor::DeepSeek => {
@@ -1527,6 +1568,7 @@ impl DirectApiDriver {
             events,
             session_ref,
             verbatim_assistant,
+            yielded_outcome,
             stopped,
             cancel_tx: Some(cancel_tx),
             queued_steers: Vec::new(),

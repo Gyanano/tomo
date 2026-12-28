@@ -9,9 +9,11 @@ use ade_policy::{
 };
 use ade_proto::{
     ActionClass, ActionManifest, ArtifactRef, AttentionRequired, AttemptEpoch, AttemptId,
-    AttemptState, EffectId, EffectPhase, EventEnvelope, GitOpClass, GrantId, KernelDomainEvent,
-    Principal, RepoId, RequestId, SandboxTier, SessionRef, SpanId, TargetRef, TokenId, TrustLevel,
-    VerifyOutcome, WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
+    AttemptState, ChildReturnSummary, ChildrenDigest, CompletionKind, DeferredLaunchPhase,
+    DelegationGen, EffectId, EffectPhase, EventEnvelope, GitOpClass, GrantId, KernelDomainEvent,
+    Principal, RepoId, RepoInstanceId, RequestId, SandboxTier, SessionRef, SpanId,
+    SpawnWorkerOutcome, SpawnWorkerRequest, TargetRef, TokenId, TrustLevel, TurnId, VerifyOutcome,
+    WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
 };
 use ade_workspace::{
     compute_working_tree_oid, detect_default_target_ref,
@@ -120,6 +122,8 @@ pub struct WorkItemRecord {
     pub dependencies: Vec<WorkItemId>,
     pub spawn_budget_remaining: u32,
     pub winner_attempt_id: Option<AttemptId>,
+    pub completion_kind: Option<CompletionKind>,
+    pub deferred_phase: Option<DeferredLaunchPhase>,
     pub verify_recipe: Option<VerificationRecipe>,
 }
 
@@ -154,12 +158,22 @@ pub struct AttemptRecord {
     pub cooldown_deadline_ms: u64,
     pub session_ref: Option<SessionRef>,
     pub approved_protected_proof: Option<ApprovedProtectedProof>,
+    // v2.1 (Wave E)
+    pub delegation_gen: DelegationGen,
+    pub child_delegation_gen: Option<DelegationGen>,
+    pub execution_trust: TrustLevel,
+    pub return_evidence_ref: Option<ArtifactRef>,
+    pub active_turn_id: Option<TurnId>,
+    pub active_driver_instance_id: Option<u64>,
+    pub last_yielded_turn_id: Option<TurnId>,
 }
 
-/// Core ADE v2.0 microkernel orchestrating WorkItems, Attempts, Policy, Workspaces,
+/// Core ADE v2.1 microkernel orchestrating WorkItems, Attempts, Policy, Workspaces,
 /// Verification, MergeQueue, Two-Phase Effects, SQLite WAL, and non-blocking event broadcast.
 pub struct Kernel {
     pub repo_id: RepoId,
+    pub repo_instance_id: RepoInstanceId,
+    pub mount_generation: u64,
     pub authoritative_repo: PathBuf,
     state_dir: PathBuf,
     workspaces_dir: PathBuf,
@@ -177,6 +191,8 @@ pub struct Kernel {
     pub work_items: BTreeMap<WorkItemId, WorkItemRecord>,
     pub attempts: BTreeMap<AttemptId, AttemptRecord>,
     active_leases: BTreeMap<AttemptId, ExclusiveWorktreeLease>,
+    used_call_ids: BTreeSet<String>,
+    open_attentions: BTreeMap<AttemptId, BTreeSet<String>>,
     next_seq: u64,
     next_work_id: u64,
     next_attempt_id: u64,
@@ -378,8 +394,49 @@ impl Kernel {
         )?;
         let (events_tx, _) = broadcast::channel(1024);
 
+        let mut wal = wal;
+        let rand_seed = {
+            use std::hash::BuildHasher;
+            let mut h = Sha256::new();
+            let s1 = std::collections::hash_map::RandomState::new().hash_one(repo_id.0);
+            let s2 = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+            let now_ns = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            h.update(s1.to_be_bytes());
+            h.update(s2.to_be_bytes());
+            h.update(now_ns.to_be_bytes());
+            hex::encode(&h.finalize()[..16])
+        };
+        let physical_repo_hash = {
+            let mut h = Sha256::new();
+            let canon = std::fs::canonicalize(&authoritative_repo)
+                .unwrap_or_else(|_| authoritative_repo.clone());
+            h.update(b"ADE-PHYSICAL-REPO-V2\0");
+            h.update(canon.to_string_lossy().as_bytes());
+            let git_entry = authoritative_repo.join(".git");
+            let id_path = if git_entry.exists() {
+                &git_entry
+            } else {
+                &authoritative_repo
+            };
+            #[cfg(unix)]
+            if let Ok(meta) = std::fs::metadata(id_path) {
+                use std::os::unix::fs::MetadataExt;
+                h.update(meta.dev().to_be_bytes());
+                h.update(meta.ino().to_be_bytes());
+            }
+            hex::encode(h.finalize())
+        };
+        let (repo_instance_id, mount_generation) =
+            wal.get_or_init_repo_instance(&physical_repo_hash, &rand_seed)?;
+        let persisted_deferred = wal.list_deferred_launches().unwrap_or_default();
+
         let mut kernel = Self {
             repo_id,
+            repo_instance_id,
+            mount_generation,
             authoritative_repo,
             state_dir,
             workspaces_dir,
@@ -397,6 +454,8 @@ impl Kernel {
             work_items: BTreeMap::new(),
             attempts: BTreeMap::new(),
             active_leases: BTreeMap::new(),
+            used_call_ids: BTreeSet::new(),
+            open_attentions: BTreeMap::new(),
             next_seq: max_seq.saturating_add(1),
             next_work_id: max_work.saturating_add(1),
             next_attempt_id: max_attempt.saturating_add(1),
@@ -410,6 +469,24 @@ impl Kernel {
         };
 
         kernel.hydrate_from_replayed_events(replayed_events);
+        // A02/#18: Legacy v2 Succeeded items without MergeCasCommitted/NonCodeDecisionAdopted
+        // evidence MUST NOT auto-restore persisted ScopedGrants (`docs/ade-spec.md:972`).
+        let has_unverified_v2_success = kernel
+            .work_items
+            .values()
+            .any(|w| w.state == WorkState::Succeeded && w.completion_kind.is_none());
+        if has_unverified_v2_success {
+            kernel.grants.clear();
+        }
+        // Restore durable deferred launch phase & remaining spawn budget (F02/#12).
+        for (wid_raw, phase, _count, budget, _attempts) in persisted_deferred {
+            if let Some(w) = kernel.work_items.get_mut(&WorkItemId(wid_raw)) {
+                w.deferred_phase = Some(phase);
+                if phase == DeferredLaunchPhase::Pending && w.spawn_budget_remaining < budget {
+                    w.spawn_budget_remaining = budget;
+                }
+            }
+        }
         Ok(kernel)
     }
 
@@ -452,6 +529,8 @@ impl Kernel {
                                 dependencies: dependencies.clone(),
                                 spawn_budget_remaining: 0,
                                 winner_attempt_id: None,
+                                completion_kind: None,
+                                deferred_phase: None,
                                 verify_recipe: None,
                             },
                         );
@@ -524,6 +603,25 @@ impl Kernel {
                                 cooldown_deadline_ms: ev.timestamp_ms.saturating_add(3_600_000),
                                 session_ref: None,
                                 approved_protected_proof: None,
+                                delegation_gen: DelegationGen(1),
+                                child_delegation_gen: None,
+                                execution_trust: {
+                                    let work_trust = self
+                                        .work_items
+                                        .get(&wid)
+                                        .map(|w| w.trust)
+                                        .unwrap_or(TrustLevel::InternalDerived);
+                                    match parent_attempt_id.and_then(|pid| self.attempts.get(&pid)) {
+                                        Some(parent) => {
+                                            TrustLevel::min_trust(work_trust, parent.execution_trust)
+                                        }
+                                        None => work_trust,
+                                    }
+                                },
+                                return_evidence_ref: None,
+                                active_turn_id: None,
+                                active_driver_instance_id: None,
+                                last_yielded_turn_id: None,
                             },
                         );
                     }
@@ -533,6 +631,133 @@ impl Kernel {
                         if let Some(a) = self.attempts.get_mut(&aid) {
                             a.state = *to;
                             a.state_revision = a.state_revision.max(ev.state_revision_to);
+                        }
+                    }
+                }
+                KernelDomainEvent::WorkerSpawned {
+                    parent_attempt_id,
+                    child_attempt_id,
+                    delegation_gen,
+                    call_id,
+                    yielded_turn_id,
+                } => {
+                    self.used_call_ids.insert(call_id.clone());
+                    if let Some(p) = self.attempts.get_mut(parent_attempt_id) {
+                        if !p.state.is_terminal() {
+                            p.state = AttemptState::WaitingChildren;
+                            p.state_revision = p.state_revision.max(ev.state_revision_to);
+                        }
+                        p.active_turn_id = None;
+                        p.active_driver_instance_id = None;
+                        p.last_yielded_turn_id = Some(
+                            p.last_yielded_turn_id
+                                .map_or(*yielded_turn_id, |prev| TurnId(prev.0.max(yielded_turn_id.0))),
+                        );
+                    }
+                    if let Some(c) = self.attempts.get_mut(child_attempt_id) {
+                        c.parent_attempt_id = Some(*parent_attempt_id);
+                        c.child_delegation_gen = Some(*delegation_gen);
+                    }
+                }
+                KernelDomainEvent::ChildReturned {
+                    child_attempt_id,
+                    return_evidence_ref,
+                    trust,
+                    ..
+                } => {
+                    if let Some(c) = self.attempts.get_mut(child_attempt_id) {
+                        c.state = AttemptState::Returned;
+                        c.execution_trust = *trust;
+                        c.return_evidence_ref = Some(return_evidence_ref.clone());
+                        c.state_revision = c.state_revision.max(ev.state_revision_to);
+                    }
+                    self.open_attentions.remove(child_attempt_id);
+                }
+                KernelDomainEvent::ParentResumedFromChildren {
+                    parent_attempt_id,
+                    delegation_gen,
+                    effective_trust,
+                    ..
+                } => {
+                    if let Some(p) = self.attempts.get_mut(parent_attempt_id) {
+                        if !p.state.is_terminal() {
+                            p.state = AttemptState::Executing;
+                            p.execution_trust = *effective_trust;
+                            p.delegation_gen = DelegationGen(delegation_gen.0.saturating_add(1));
+                            p.active_turn_id = None;
+                            p.active_driver_instance_id = None;
+                            p.state_revision = p.state_revision.max(ev.state_revision_to);
+                        }
+                    }
+                }
+                KernelDomainEvent::MergeCasCommitted { .. } => {
+                    if let Some(wid) = ev.work_item_id {
+                        if let Some(w) = self.work_items.get_mut(&wid) {
+                            w.completion_kind = Some(CompletionKind::VerifiedMerge);
+                            if w.winner_attempt_id.is_none() {
+                                w.winner_attempt_id = ev.attempt_id;
+                            }
+                        }
+                        if let Some(aid) = ev.attempt_id {
+                            let _ = self.merge_queue.record_adopted_winner(wid, aid);
+                        }
+                    }
+                }
+                KernelDomainEvent::NonCodeDecisionAdopted {
+                    winner_attempt_id,
+                    completion_kind,
+                    ..
+                } => {
+                    if let Some(wid) = ev.work_item_id {
+                        if let Some(w) = self.work_items.get_mut(&wid) {
+                            w.winner_attempt_id = Some(*winner_attempt_id);
+                            w.completion_kind = Some(*completion_kind);
+                        }
+                        let _ = self
+                            .merge_queue
+                            .record_adopted_winner(wid, *winner_attempt_id);
+                    }
+                    if let Some(a) = self.attempts.get_mut(winner_attempt_id) {
+                        a.state = AttemptState::Integrated;
+                        a.state_revision = a.state_revision.max(ev.state_revision_to);
+                    }
+                    self.open_attentions.remove(winner_attempt_id);
+                }
+                KernelDomainEvent::DeferredLaunchRecorded { phase, .. } => {
+                    if let Some(wid) = ev.work_item_id {
+                        if let Some(w) = self.work_items.get_mut(&wid) {
+                            w.deferred_phase = Some(*phase);
+                        }
+                    }
+                }
+                KernelDomainEvent::DeferredLaunchClaimed {
+                    phase,
+                    claimed_attempt_ids,
+                } => {
+                    if let Some(wid) = ev.work_item_id {
+                        if let Some(w) = self.work_items.get_mut(&wid) {
+                            w.deferred_phase = Some(*phase);
+                        }
+                    }
+                    for aid in claimed_attempt_ids {
+                        self.next_attempt_id = self.next_attempt_id.max(aid.0.saturating_add(1));
+                    }
+                }
+                KernelDomainEvent::AttentionRaised { attention } => {
+                    if let Some(aid) = attention.attempt_id.or(ev.attempt_id) {
+                        self.open_attentions
+                            .entry(aid)
+                            .or_default()
+                            .insert(attention.dedupe_key.clone());
+                    }
+                }
+                KernelDomainEvent::AttentionResolved { dedupe_key, .. } => {
+                    if let Some(aid) = ev.attempt_id {
+                        if let Some(set) = self.open_attentions.get_mut(&aid) {
+                            set.remove(dedupe_key);
+                            if set.is_empty() {
+                                self.open_attentions.remove(&aid);
+                            }
                         }
                     }
                 }
@@ -660,7 +885,29 @@ impl Kernel {
     }
 
     fn emit(&mut self, env: EventEnvelope) -> Result<(), KernelError> {
+        // #16: WalStore::append_event updates `open_attentions` inside the same SQLite tx.
         self.wal.append_event(&env)?;
+        match &env.payload {
+            KernelDomainEvent::AttentionRaised { attention } => {
+                if let Some(aid) = attention.attempt_id.or(env.attempt_id) {
+                    self.open_attentions
+                        .entry(aid)
+                        .or_default()
+                        .insert(attention.dedupe_key.clone());
+                }
+            }
+            KernelDomainEvent::AttentionResolved { dedupe_key, .. } => {
+                if let Some(aid) = env.attempt_id {
+                    if let Some(set) = self.open_attentions.get_mut(&aid) {
+                        set.remove(dedupe_key);
+                        if set.is_empty() {
+                            self.open_attentions.remove(&aid);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         self.event_log.push(env.clone());
         // Non-blocking send: slow read-plane consumers NEVER block kernel writes (T9).
         let _ = self.events_tx.send(env);
@@ -729,6 +976,8 @@ impl Kernel {
                 dependencies: dependencies.clone(),
                 spawn_budget_remaining: spawn_budget,
                 winner_attempt_id: None,
+                completion_kind: None,
+                deferred_phase: None,
                 verify_recipe: None,
             },
         );
@@ -932,6 +1181,15 @@ impl Kernel {
                 .work_items
                 .get_mut(&work_item_id)
                 .ok_or_else(|| KernelError::NotFound(format!("work item {}", work_item_id.0)))?;
+            if w.winner_attempt_id.is_some() || w.state.is_terminal() {
+                return Err(KernelError::WinnerAlreadySelected(work_item_id.0));
+            }
+            if w.deferred_phase == Some(DeferredLaunchPhase::Pending) {
+                return Err(KernelError::InvalidState(format!(
+                    "work item {} has a Pending deferred launch; claim it instead of spawn_attempt",
+                    work_item_id.0
+                )));
+            }
             if w.state == WorkState::Blocked {
                 return Err(KernelError::InvalidState(format!(
                     "work item {} dependencies not Succeeded",
@@ -988,6 +1246,23 @@ impl Kernel {
                 cooldown_deadline_ms: now_ms.saturating_add(3_600_000),
                 session_ref: None,
                 approved_protected_proof: None,
+                delegation_gen: DelegationGen(1),
+                child_delegation_gen: None,
+                execution_trust: {
+                    let work_trust = self
+                        .work_items
+                        .get(&work_item_id)
+                        .map(|w| w.trust)
+                        .unwrap_or(TrustLevel::InternalDerived);
+                    match parent_attempt_id.and_then(|pid| self.attempts.get(&pid)) {
+                        Some(parent) => TrustLevel::min_trust(work_trust, parent.execution_trust),
+                        None => work_trust,
+                    }
+                },
+                return_evidence_ref: None,
+                active_turn_id: None,
+                active_driver_instance_id: None,
+                last_yielded_turn_id: None,
             },
         );
 
@@ -2014,7 +2289,8 @@ impl Kernel {
                 )));
             }
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            (w.id, w.trust, w.target_ref.clone(), a.state_revision)
+            let eff_trust = TrustLevel::min_trust(w.trust, a.execution_trust);
+            (w.id, eff_trust, w.target_ref.clone(), a.state_revision)
         };
 
         let eff_cap = self.cap_tree.effective_cap(attempt_id)?;
@@ -2081,6 +2357,7 @@ impl Kernel {
                 self.wal.tx1_deduct_scoped_grant_and_record_intent(
                     &mut self.grants[grant_idx],
                     manifest.action_class,
+                    eff_cap,
                     &manifest.target_resource,
                     self.policy_revision,
                     now_ms,
@@ -2772,7 +3049,29 @@ impl Kernel {
                 let _ = self.workspaces.release_to_retained(lease)?;
             }
         }
-        let ev = self.build_envelope(
+        // #16: Persist abort transition + ALL unresolved AttentionResolved rows atomically in ONE SQLite tx.
+        let mut unresolved_keys: BTreeSet<String> = self
+            .wal
+            .peek_open_attentions(attempt_id.0)?
+            .into_iter()
+            .collect();
+        for env in &self.event_log {
+            match &env.payload {
+                KernelDomainEvent::AttentionRaised { attention }
+                    if attention.attempt_id == Some(attempt_id) =>
+                {
+                    unresolved_keys.insert(attention.dedupe_key.clone());
+                }
+                KernelDomainEvent::AttentionResolved { dedupe_key, .. }
+                    if env.attempt_id == Some(attempt_id) =>
+                {
+                    unresolved_keys.remove(dedupe_key);
+                }
+                _ => {}
+            }
+        }
+        let mut envs = Vec::with_capacity(1 + unresolved_keys.len());
+        envs.push(self.build_envelope(
             Principal::Human(decision.principal().to_string()),
             Some(target_ref),
             Some(wid),
@@ -2786,27 +3085,9 @@ impl Kernel {
                 epoch,
                 reason: None,
             },
-        );
-        self.emit(ev)?;
-
-        // Resolve any unresolved AttentionRaised items belonging to this aborted attempt
-        // so residual cards clear cleanly from ArbiterInboxProjector (preserving T9 replay).
-        let mut unresolved_keys: BTreeSet<String> = BTreeSet::new();
-        for env in &self.event_log {
-            match &env.payload {
-                KernelDomainEvent::AttentionRaised { attention }
-                    if attention.attempt_id == Some(attempt_id) =>
-                {
-                    unresolved_keys.insert(attention.dedupe_key.clone());
-                }
-                KernelDomainEvent::AttentionResolved { dedupe_key, .. } => {
-                    unresolved_keys.remove(dedupe_key);
-                }
-                _ => {}
-            }
-        }
+        ));
         for dedupe_key in unresolved_keys {
-            let e_res = self.build_envelope(
+            envs.push(self.build_envelope(
                 Principal::Human(decision.principal().to_string()),
                 None,
                 Some(wid),
@@ -2818,9 +3099,14 @@ impl Kernel {
                     dedupe_key,
                     resolution: "aborted".to_string(),
                 },
-            );
-            self.emit(e_res)?;
+            ));
         }
+        self.wal
+            .append_events_and_clear_attentions_atomic(&envs, &[attempt_id.0])?;
+        for env in envs {
+            self.record_already_persisted(env);
+        }
+        self.open_attentions.remove(&attempt_id);
 
         // If the parent WorkItem has no remaining non-terminal attempts and isn't terminal yet,
         // transition it to Cancelled so Board/Inbox/Badges stay consistent.
@@ -2865,6 +3151,55 @@ impl Kernel {
                         },
                     );
                     self.emit(e_ws)?;
+                    // #17: Cascade-cancel downstream Blocked / Pending deferred DAG dependents transitively.
+                    let mut queue = std::collections::VecDeque::new();
+                    queue.push_back(wid);
+                    while let Some(cancelled_wid) = queue.pop_front() {
+                        let dependents: Vec<WorkItemId> = self
+                            .work_items
+                            .values()
+                            .filter(|w| {
+                                w.state == WorkState::Blocked
+                                    && w.dependencies.contains(&cancelled_wid)
+                            })
+                            .map(|w| w.id)
+                            .collect();
+                        for dep_wid in dependents {
+                            let is_deferred_pending = self
+                                .work_items
+                                .get(&dep_wid)
+                                .and_then(|w| w.deferred_phase)
+                                == Some(DeferredLaunchPhase::Pending);
+                            if is_deferred_pending {
+                                let _ = self.wal.cancel_deferred_launch(dep_wid.0);
+                            }
+                            let dep_tgt = if let Some(dw) = self.work_items.get_mut(&dep_wid) {
+                                dw.state = WorkState::Cancelled;
+                                if dw.deferred_phase == Some(DeferredLaunchPhase::Pending) {
+                                    dw.deferred_phase = Some(DeferredLaunchPhase::Cancelled);
+                                }
+                                Some(dw.target_ref.clone())
+                            } else {
+                                None
+                            };
+                            let e_dep = self.build_envelope(
+                                Principal::Kernel,
+                                dep_tgt,
+                                Some(dep_wid),
+                                None,
+                                1,
+                                2,
+                                now_ms,
+                                KernelDomainEvent::WorkStateChanged {
+                                    from: WorkState::Blocked,
+                                    to: WorkState::Cancelled,
+                                    winner_attempt_id: None,
+                                },
+                            );
+                            self.emit(e_dep)?;
+                            queue.push_back(dep_wid);
+                        }
+                    }
                 }
             }
         }
@@ -3059,6 +3394,12 @@ impl Kernel {
                 .attempts
                 .get(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
+            if a.parent_attempt_id.is_some() {
+                return Err(KernelError::InvalidState(format!(
+                    "child worker attempt {} cannot enter verification or merge pipeline",
+                    attempt_id.0
+                )));
+            }
             let can_verify = a.state == AttemptState::Executing
                 || (a.state == AttemptState::WaitingHuman && a.pending_manifest.is_none());
             if !can_verify {
@@ -3750,6 +4091,7 @@ impl Kernel {
                 if let Some(w) = self.work_items.get_mut(&wid) {
                     w.state = WorkState::Succeeded;
                     w.winner_attempt_id = Some(attempt_id);
+                    w.completion_kind = Some(CompletionKind::VerifiedMerge);
                 }
 
                 // F-12 & F-23 WAL ordering: persist MergeCasCommitted receipt FIRST before syncing
@@ -3784,7 +4126,17 @@ impl Kernel {
                         "post-CAS working tree sync skipped or failed after MergeCasCommitted WAL persistence"
                     );
                 }
-                let e_int_st = self.build_envelope(
+                // #16: Batch winner terminal transition, ALL winner AttentionResolved,
+                // WorkStateChanged(Succeeded), and sibling closures into ONE atomic SQLite tx.
+                let mut winner_attn_keys: BTreeSet<String> = self
+                    .wal
+                    .peek_open_attentions(attempt_id.0)?
+                    .into_iter()
+                    .collect();
+                winner_attn_keys.insert(format!("review-ready:{}", attempt_id.0));
+                let mut clear_ids = vec![attempt_id.0];
+                let mut batch_envs = Vec::new();
+                batch_envs.push(self.build_envelope(
                     Principal::Kernel,
                     Some(target_ref.clone()),
                     Some(wid),
@@ -3798,23 +4150,23 @@ impl Kernel {
                         epoch,
                         reason: None,
                     },
-                );
-                self.emit(e_int_st)?;
-                let e_res_review = self.build_envelope(
-                    Principal::Kernel,
-                    Some(target_ref.clone()),
-                    Some(wid),
-                    Some(attempt_id),
-                    rev_int,
-                    rev_int,
-                    now_ms,
-                    KernelDomainEvent::AttentionResolved {
-                        dedupe_key: format!("review-ready:{}", attempt_id.0),
-                        resolution: "verified-and-merged".to_string(),
-                    },
-                );
-                self.emit(e_res_review)?;
-                let e_win = self.build_envelope(
+                ));
+                for dedupe_key in winner_attn_keys {
+                    batch_envs.push(self.build_envelope(
+                        Principal::Kernel,
+                        Some(target_ref.clone()),
+                        Some(wid),
+                        Some(attempt_id),
+                        rev_int,
+                        rev_int,
+                        now_ms,
+                        KernelDomainEvent::AttentionResolved {
+                            dedupe_key,
+                            resolution: "verified-and-merged".to_string(),
+                        },
+                    ));
+                }
+                batch_envs.push(self.build_envelope(
                     Principal::Kernel,
                     Some(target_ref.clone()),
                     Some(wid),
@@ -3827,13 +4179,7 @@ impl Kernel {
                         to: WorkState::Succeeded,
                         winner_attempt_id: Some(attempt_id),
                     },
-                );
-                self.emit(e_win)?;
-
-                // Release exclusive lease of winning attempt to Retained
-                if let Some(lease) = self.active_leases.remove(&attempt_id) {
-                    let _ = self.workspaces.release_to_retained(lease)?;
-                }
+                ));
 
                 // F-07: Cancel racing Best-of-N siblings (skipping WaitingChildren ancestors).
                 // When live drivers may still be running (`!release_sibling_leases_immediately`),
@@ -3854,18 +4200,9 @@ impl Kernel {
                     })
                     .map(|a| (a.id, a.state, a.epoch, a.state_revision))
                     .collect();
-                for (sib, prev_state, sib_epoch, sib_rev) in siblings {
-                    self.merge_queue.remove(&self.repo_id, &target_ref, sib);
-                    if release_sibling_leases_immediately {
-                        if let Some(sib_lease) = self.active_leases.remove(&sib) {
-                            let _ = self.workspaces.release_to_retained(sib_lease)?;
-                        }
-                    }
-                    if let Some(sa) = self.attempts.get_mut(&sib) {
-                        sa.state = sibling_target_state;
-                        sa.state_revision = sib_rev + 1;
-                    }
-                    let e_sib = self.build_envelope(
+                let mut sib_attn_to_clear: Vec<AttemptId> = Vec::new();
+                for &(sib, prev_state, sib_epoch, sib_rev) in &siblings {
+                    batch_envs.push(self.build_envelope(
                         Principal::Kernel,
                         Some(target_ref.clone()),
                         Some(wid),
@@ -3879,8 +4216,52 @@ impl Kernel {
                             epoch: sib_epoch,
                             reason: None,
                         },
-                    );
-                    self.emit(e_sib)?;
+                    ));
+                    if sibling_target_state == AttemptState::Cancelled {
+                        clear_ids.push(sib.0);
+                        sib_attn_to_clear.push(sib);
+                        for dedupe_key in self.wal.peek_open_attentions(sib.0)? {
+                            batch_envs.push(self.build_envelope(
+                                Principal::Kernel,
+                                Some(target_ref.clone()),
+                                Some(wid),
+                                Some(sib),
+                                sib_rev + 1,
+                                sib_rev + 1,
+                                now_ms,
+                                KernelDomainEvent::AttentionResolved {
+                                    dedupe_key,
+                                    resolution: "sibling-cancelled-after-merge".to_string(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                self.wal
+                    .append_events_and_clear_attentions_atomic(&batch_envs, &clear_ids)?;
+                for env in batch_envs {
+                    self.record_already_persisted(env);
+                }
+                self.open_attentions.remove(&attempt_id);
+                for sib in sib_attn_to_clear {
+                    self.open_attentions.remove(&sib);
+                }
+
+                // Release exclusive lease of winning attempt to Retained
+                if let Some(lease) = self.active_leases.remove(&attempt_id) {
+                    let _ = self.workspaces.release_to_retained(lease)?;
+                }
+                for (sib, _, _, _) in siblings {
+                    self.merge_queue.remove(&self.repo_id, &target_ref, sib);
+                    if release_sibling_leases_immediately {
+                        if let Some(sib_lease) = self.active_leases.remove(&sib) {
+                            let _ = self.workspaces.release_to_retained(sib_lease)?;
+                        }
+                    }
+                    if let Some(sa) = self.attempts.get_mut(&sib) {
+                        sa.state = sibling_target_state;
+                        sa.state_revision += 1;
+                    }
                 }
 
                 // Unlock downstream DAG dependents whose deps are ALL Succeeded
@@ -4315,13 +4696,24 @@ impl Kernel {
         base_trust: TrustLevel,
         now_ms: u64,
     ) -> Result<(TrustLevel, bool), KernelError> {
+        // #5: Reject unknown attempt producers; clamp known attempt-authored artifact trust by execution_trust.
+        let effective_base_trust = match producer {
+            Principal::Attempt(aid) => {
+                let a = self
+                    .attempts
+                    .get(&aid)
+                    .ok_or_else(|| KernelError::NotFound(format!("attempt {}", aid.0)))?;
+                TrustLevel::min_trust(base_trust, a.execution_trust)
+            }
+            _ => base_trust,
+        };
         let (trust, quarantined) = self.wal.publish_artifact(
             &artifact_ref,
             kind,
             &producer,
             &derived_from,
             content,
-            base_trust,
+            effective_base_trust,
         )?;
         let ev = self.build_envelope(
             producer,
@@ -4341,5 +4733,1139 @@ impl Kernel {
         );
         self.emit(ev)?;
         Ok((trust, quarantined))
+    }
+
+    // ==================== v2.1 (Wave E) Core Kernel Operations ====================
+
+    /// Current WAL-bound `(repo_instance_id, mount_generation)` identity fence (E7/F14).
+    pub fn repo_binding(&self) -> (&RepoInstanceId, u64) {
+        (&self.repo_instance_id, self.mount_generation)
+    }
+
+    /// Validates an incoming mutating request's repository binding strictly (E7/F14).
+    pub fn verify_repo_binding(
+        &self,
+        actual_instance: &str,
+        actual_gen: u64,
+    ) -> Result<(), KernelError> {
+        if actual_instance != self.repo_instance_id.as_str() || actual_gen != self.mount_generation
+        {
+            return Err(KernelError::StaleRepoBinding {
+                expected_instance: self.repo_instance_id.as_str().to_string(),
+                actual_instance: actual_instance.to_string(),
+                expected_gen: self.mount_generation,
+                actual_gen,
+            });
+        }
+        Ok(())
+    }
+
+    /// Atomically creates a WorkItem AND persists its `Pending` deferred DAG launch intent (E1/F02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_work_item_with_deferred_launch(
+        &mut self,
+        title: impl Into<String>,
+        target_ref: TargetRef,
+        declared_trust: TrustLevel,
+        dependencies: Vec<WorkItemId>,
+        spawn_budget: u32,
+        candidate_count: u32,
+        verify_recipe_digest: [u8; 32],
+        now_ms: u64,
+    ) -> Result<WorkItemId, KernelError> {
+        if candidate_count == 0 {
+            return Err(KernelError::InvalidState(
+                "deferred launch candidate_count must be >= 1".to_string(),
+            ));
+        }
+        // E6/F13: creation_trust folds declared trust with all upstream dependencies (lowest dominates).
+        let mut creation_trust = declared_trust;
+        for dep in &dependencies {
+            if !self.work_items.contains_key(dep) {
+                return Err(KernelError::NotFound(format!(
+                    "dependency work item {}",
+                    dep.0
+                )));
+            }
+            if let Some(dw) = self.work_items.get(dep) {
+                creation_trust = TrustLevel::min_trust(creation_trust, dw.trust);
+            }
+        }
+        let deps_succeeded = dependencies.iter().all(|d| {
+            self.work_items
+                .get(d)
+                .map(|w| w.state == WorkState::Succeeded)
+                .unwrap_or(false)
+        });
+        let init_state = if deps_succeeded {
+            WorkState::Runnable
+        } else {
+            WorkState::Blocked
+        };
+        let wid = WorkItemId(self.next_work_id);
+        self.next_work_id += 1;
+        let title_s = title.into();
+        let payload_hash = Self::hash_payload(&title_s);
+        let ev_created = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref.clone()),
+            Some(wid),
+            None,
+            0,
+            1,
+            now_ms,
+            KernelDomainEvent::WorkItemCreated {
+                title: title_s.clone(),
+                spec_revision: 1,
+                payload_hash,
+                trust: creation_trust,
+                dependencies: dependencies.clone(),
+            },
+        );
+        let ev_def = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref.clone()),
+            Some(wid),
+            None,
+            1,
+            1,
+            now_ms,
+            KernelDomainEvent::DeferredLaunchRecorded {
+                phase: DeferredLaunchPhase::Pending,
+                candidate_count,
+                verify_recipe_digest,
+            },
+        );
+        let mut envs = vec![ev_created, ev_def];
+        // #12/#21: Emit Blocked -> Runnable immediately for dependency-free deferred work items
+        // so WAL replay and DagProjector agree with live state.
+        if init_state == WorkState::Runnable {
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                None,
+                1,
+                2,
+                now_ms,
+                KernelDomainEvent::WorkStateChanged {
+                    from: WorkState::Blocked,
+                    to: WorkState::Runnable,
+                    winner_attempt_id: None,
+                },
+            ));
+        }
+        self.wal.record_deferred_work_item_atomic(
+            wid.0,
+            candidate_count,
+            spawn_budget,
+            verify_recipe_digest,
+            &envs,
+        )?;
+        for env in envs {
+            self.record_already_persisted(env);
+        }
+        self.work_items.insert(
+            wid,
+            WorkItemRecord {
+                id: wid,
+                repo_id: self.repo_id,
+                target_ref,
+                title: title_s,
+                state: init_state,
+                spec_revision: 1,
+                payload_hash,
+                trust: creation_trust,
+                dependencies,
+                spawn_budget_remaining: spawn_budget,
+                winner_attempt_id: None,
+                completion_kind: None,
+                deferred_phase: Some(DeferredLaunchPhase::Pending),
+                verify_recipe: None,
+            },
+        );
+        Ok(wid)
+    }
+
+    /// Atomically claims a `Pending` deferred launch once when Runnable with sufficient budget (E1/F01).
+    pub fn claim_deferred_launch(
+        &mut self,
+        work_item_id: WorkItemId,
+        candidate_count: u32,
+        now_ms: u64,
+    ) -> Result<Vec<AttemptId>, KernelError> {
+        let (target_ref, deps_ok, budget, trust, spec_rev) = {
+            let w = self
+                .work_items
+                .get(&work_item_id)
+                .ok_or_else(|| KernelError::NotFound(format!("work item {}", work_item_id.0)))?;
+            if w.deferred_phase != Some(DeferredLaunchPhase::Pending) {
+                return Err(KernelError::InvalidState(format!(
+                    "work item {} deferred launch is not Pending",
+                    work_item_id.0
+                )));
+            }
+            if w.state != WorkState::Runnable {
+                return Err(KernelError::InvalidState(format!(
+                    "work item {} must be Runnable to claim deferred launch",
+                    work_item_id.0
+                )));
+            }
+            let deps_ok = w.dependencies.iter().all(|d| {
+                self.work_items
+                    .get(d)
+                    .map(|dw| dw.state == WorkState::Succeeded)
+                    .unwrap_or(false)
+            });
+            (
+                w.target_ref.clone(),
+                deps_ok,
+                w.spawn_budget_remaining,
+                w.trust,
+                w.spec_revision,
+            )
+        };
+        if !deps_ok {
+            return Err(KernelError::InvalidState(format!(
+                "work item {} has unsatisfied dependencies",
+                work_item_id.0
+            )));
+        }
+        if candidate_count == 0 || candidate_count > budget {
+            return Err(KernelError::SpawnBudgetExhausted(work_item_id.0));
+        }
+
+        // #14: Save sequence & attempt watermarks so a rejected claim leaves zero seq_id gaps.
+        let saved_next_seq = self.next_seq;
+        let saved_next_attempt_id = self.next_attempt_id;
+        let mut claimed = Vec::with_capacity(candidate_count as usize);
+        let mut raw_ids = Vec::with_capacity(candidate_count as usize);
+        let mut envs = Vec::with_capacity(candidate_count as usize + 1);
+        for _ in 0..candidate_count {
+            let aid = AttemptId(self.next_attempt_id);
+            self.next_attempt_id += 1;
+            claimed.push(aid);
+            raw_ids.push(aid.0);
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(work_item_id),
+                Some(aid),
+                0,
+                0,
+                now_ms,
+                KernelDomainEvent::AttemptCreated {
+                    parent_attempt_id: None,
+                    spec_revision: spec_rev,
+                    epoch: AttemptEpoch(1),
+                },
+            ));
+        }
+
+        envs.push(self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref),
+            Some(work_item_id),
+            None,
+            spec_rev,
+            spec_rev,
+            now_ms,
+            KernelDomainEvent::DeferredLaunchClaimed {
+                phase: DeferredLaunchPhase::Launched,
+                claimed_attempt_ids: claimed.clone(),
+            },
+        ));
+        let claim_res = self
+            .wal
+            .claim_deferred_launch_atomic(work_item_id.0, candidate_count, &raw_ids, &envs);
+        match claim_res {
+            Ok(true) => {}
+            Ok(false) => {
+                self.next_seq = saved_next_seq;
+                self.next_attempt_id = saved_next_attempt_id;
+                return Err(KernelError::InvalidState(format!(
+                    "deferred launch for work item {} already claimed or candidate_count mismatch",
+                    work_item_id.0
+                )));
+            }
+            Err(e) => {
+                self.next_seq = saved_next_seq;
+                self.next_attempt_id = saved_next_attempt_id;
+                return Err(e);
+            }
+        }
+        for env in envs {
+            self.record_already_persisted(env);
+        }
+
+        for &aid in &claimed {
+            self.cap_tree
+                .insert_root(aid, CapSet::DEFAULT_LOCAL_SAFE);
+            self.attempts.insert(
+                aid,
+                AttemptRecord {
+                    id: aid,
+                    work_item_id,
+                    parent_attempt_id: None,
+                    epoch: AttemptEpoch(1),
+                    state: AttemptState::Queued,
+                    state_revision: 0,
+                    spec_revision: spec_rev,
+                    workspace_id: None,
+                    initial_base_oid: None,
+                    base_oid: None,
+                    candidate_oid: None,
+                    candidate_tree_oid: None,
+                    last_diff_summary: None,
+                    pending_manifest: None,
+                    pending_approval_tree_oid: None,
+                    max_turns: 20,
+                    turns_used: 0,
+                    max_cooldown_retries: 3,
+                    cooldown_retries_used: 0,
+                    reverify_budget: 2,
+                    command_seq: 0,
+                    queued_steers: Vec::new(),
+                    depth: 0,
+                    max_depth: 3,
+                    active_wall_ms: 0,
+                    active_wall_timeout_ms: 3_600_000,
+                    cooldown_deadline_ms: now_ms.saturating_add(3_600_000),
+                    session_ref: None,
+                    approved_protected_proof: None,
+                    delegation_gen: DelegationGen(1),
+                    child_delegation_gen: None,
+                    execution_trust: trust,
+                    return_evidence_ref: None,
+                    active_turn_id: None,
+                    active_driver_instance_id: None,
+                    last_yielded_turn_id: None,
+                },
+            );
+        }
+        if let Some(w) = self.work_items.get_mut(&work_item_id) {
+            w.deferred_phase = Some(DeferredLaunchPhase::Launched);
+            w.spawn_budget_remaining -= candidate_count;
+        }
+        Ok(claimed)
+    }
+
+    /// Atomically spawns a child worker attempt, deducts budget, enforces unique `call_id`,
+    /// computes 4-way `CapSet::effective_specialist`, and yields parent into `WaitingChildren` (E2/F05/F08).
+    pub fn spawn_worker_v3(
+        &mut self,
+        req: &SpawnWorkerRequest,
+        settings_floor: CapSet,
+        now_ms: u64,
+    ) -> Result<SpawnWorkerOutcome, KernelError> {
+        let caller = &req.caller;
+        if caller.call_id.trim().is_empty() {
+            return Err(KernelError::ReplayDetected("empty call_id".to_string()));
+        }
+        if self.used_call_ids.contains(&caller.call_id) {
+            return Err(KernelError::ReplayDetected(format!(
+                "duplicate call_id '{}'",
+                caller.call_id
+            )));
+        }
+
+        let (wid, target_ref, parent_rev, parent_gen, parent_trust, depth, max_depth, spec_rev) = {
+            let p = self
+                .attempts
+                .get(&caller.attempt_id)
+                .ok_or_else(|| KernelError::NotFound(format!("attempt {}", caller.attempt_id.0)))?;
+            if p.parent_attempt_id.is_some() {
+                return Err(KernelError::InvalidState(
+                    "only root attempts may spawn child workers".to_string(),
+                ));
+            }
+            if p.state != AttemptState::Executing {
+                return Err(KernelError::InvalidState(format!(
+                    "parent attempt {} must be Executing to spawn worker",
+                    caller.attempt_id.0
+                )));
+            }
+            if p.epoch != caller.attempt_epoch {
+                return Err(KernelError::ReplayDetected(format!(
+                    "stale attempt epoch on parent {}",
+                    caller.attempt_id.0
+                )));
+            }
+            // #6: Active turn and driver instance binding are mandatory (fail-closed).
+            let (Some(expected_turn), Some(expected_driver)) =
+                (p.active_turn_id, p.active_driver_instance_id)
+            else {
+                return Err(KernelError::ReplayDetected(format!(
+                    "parent attempt {} has no bound active turn/driver session",
+                    caller.attempt_id.0
+                )));
+            };
+            if caller.turn_id != expected_turn {
+                return Err(KernelError::ReplayDetected(format!(
+                    "stale turn_id {} (active {}) on parent {}",
+                    caller.turn_id.0, expected_turn.0, caller.attempt_id.0
+                )));
+            }
+            if caller.driver_instance_id != expected_driver {
+                return Err(KernelError::ReplayDetected(format!(
+                    "driver_instance_id {} does not match active {} on parent {}",
+                    caller.driver_instance_id, expected_driver, caller.attempt_id.0
+                )));
+            }
+            if p.last_yielded_turn_id
+                .is_some_and(|y| caller.turn_id.0 <= y.0)
+            {
+                return Err(KernelError::ReplayDetected(format!(
+                    "turn_id {} already yielded on parent {}",
+                    caller.turn_id.0, caller.attempt_id.0
+                )));
+            }
+            let w = self.work_items.get(&p.work_item_id).unwrap();
+            if w.winner_attempt_id.is_some() {
+                return Err(KernelError::WinnerAlreadySelected(w.id.0));
+            }
+            if w.spawn_budget_remaining == 0 {
+                return Err(KernelError::SpawnBudgetExhausted(w.id.0));
+            }
+            if p.depth >= p.max_depth {
+                return Err(KernelError::InvalidState("max delegation depth reached".to_string()));
+            }
+            (
+                w.id,
+                w.target_ref.clone(),
+                p.state_revision,
+                p.delegation_gen,
+                p.execution_trust,
+                p.depth,
+                p.max_depth,
+                p.spec_revision,
+            )
+        };
+
+        let creator_eff = self.cap_tree.effective_cap(caller.attempt_id)?;
+        let requested_cap = req
+            .specialist
+            .as_ref()
+            .map(|s| CapSet(s.requested_cap_bits))
+            .unwrap_or(creator_eff);
+        let child_cap = CapSet::effective_specialist(
+            requested_cap,
+            settings_floor,
+            creator_eff,
+            CapSet::DEFAULT_LOCAL_SAFE,
+        );
+
+        let child_id = AttemptId(self.next_attempt_id);
+        self.next_attempt_id += 1;
+
+        let ev_created = self.build_envelope(
+            Principal::Attempt(caller.attempt_id),
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(child_id),
+            0,
+            0,
+            now_ms,
+            KernelDomainEvent::AttemptCreated {
+                parent_attempt_id: Some(caller.attempt_id),
+                spec_revision: spec_rev,
+                epoch: AttemptEpoch(1),
+            },
+        );
+        let ev_spawned = self.build_envelope(
+            Principal::Attempt(caller.attempt_id),
+            Some(target_ref),
+            Some(wid),
+            Some(caller.attempt_id),
+            parent_rev,
+            parent_rev + 1,
+            now_ms,
+            KernelDomainEvent::WorkerSpawned {
+                parent_attempt_id: caller.attempt_id,
+                child_attempt_id: child_id,
+                delegation_gen: parent_gen,
+                call_id: caller.call_id.clone(),
+                yielded_turn_id: caller.turn_id,
+            },
+        );
+        self.wal
+            .append_events_atomic(&[ev_created.clone(), ev_spawned.clone()])?;
+        self.record_already_persisted(ev_created);
+        self.record_already_persisted(ev_spawned);
+
+        self.used_call_ids.insert(caller.call_id.clone());
+        self.cap_tree
+            .insert_child(child_id, caller.attempt_id, child_cap, CapSet::DEFAULT_LOCAL_SAFE)?;
+
+        if let Some(w) = self.work_items.get_mut(&wid) {
+            w.spawn_budget_remaining -= 1;
+        }
+        if let Some(p) = self.attempts.get_mut(&caller.attempt_id) {
+            p.state = AttemptState::WaitingChildren;
+            p.state_revision = parent_rev + 1;
+            p.active_turn_id = None;
+            p.active_driver_instance_id = None;
+            p.last_yielded_turn_id = Some(
+                p.last_yielded_turn_id
+                    .map_or(caller.turn_id, |prev| TurnId(prev.0.max(caller.turn_id.0))),
+            );
+        }
+        self.attempts.insert(
+            child_id,
+            AttemptRecord {
+                id: child_id,
+                work_item_id: wid,
+                parent_attempt_id: Some(caller.attempt_id),
+                epoch: AttemptEpoch(1),
+                state: AttemptState::Queued,
+                state_revision: 0,
+                spec_revision: spec_rev,
+                workspace_id: None,
+                initial_base_oid: None,
+                base_oid: None,
+                candidate_oid: None,
+                candidate_tree_oid: None,
+                last_diff_summary: None,
+                pending_manifest: None,
+                pending_approval_tree_oid: None,
+                max_turns: 10,
+                turns_used: 0,
+                max_cooldown_retries: 2,
+                cooldown_retries_used: 0,
+                reverify_budget: 0,
+                command_seq: 0,
+                queued_steers: Vec::new(),
+                depth: depth + 1,
+                max_depth,
+                active_wall_ms: 0,
+                active_wall_timeout_ms: 1_800_000,
+                cooldown_deadline_ms: now_ms.saturating_add(1_800_000),
+                session_ref: None,
+                approved_protected_proof: None,
+                delegation_gen: DelegationGen(1),
+                child_delegation_gen: Some(parent_gen),
+                execution_trust: parent_trust,
+                return_evidence_ref: None,
+                active_turn_id: None,
+                active_driver_instance_id: None,
+                last_yielded_turn_id: None,
+            },
+        );
+
+        Ok(SpawnWorkerOutcome {
+            child_attempt_id: child_id,
+            delegation_gen: parent_gen,
+            yielded: true,
+            proposal_id: None,
+        })
+    }
+
+    /// Binds the currently active driver instance and turn ID to an `Executing` attempt (F05/F08).
+    pub fn bind_active_turn(
+        &mut self,
+        attempt_id: AttemptId,
+        turn_id: TurnId,
+        driver_instance_id: u64,
+    ) -> Result<(), KernelError> {
+        let a = self
+            .attempts
+            .get_mut(&attempt_id)
+            .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
+        if a.state != AttemptState::Executing {
+            return Err(KernelError::InvalidState(format!(
+                "attempt {} must be Executing to bind active turn",
+                attempt_id.0
+            )));
+        }
+        a.active_turn_id = Some(turn_id);
+        a.active_driver_instance_id = Some(driver_instance_id);
+        Ok(())
+    }
+
+    /// Marks a child worker as `Returned` using WAL-verified artifact metadata (checking stored hash,
+    /// producer identity, quarantine, and tombstone — never trusting caller-supplied trust!).
+    pub fn complete_child_attempt(
+        &mut self,
+        child_id: AttemptId,
+        return_evidence_ref: ArtifactRef,
+        _caller_trust_ignored: TrustLevel,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let (parent_id, wid, target_ref, deleg_gen, rev_from, base_trust) = {
+            let c = self
+                .attempts
+                .get(&child_id)
+                .ok_or_else(|| KernelError::NotFound(format!("child attempt {}", child_id.0)))?;
+            let parent_id = c.parent_attempt_id.ok_or_else(|| {
+                KernelError::InvalidState("only child worker attempts may enter Returned".to_string())
+            })?;
+            if c.state != AttemptState::Executing {
+                return Err(KernelError::InvalidState(format!(
+                    "child attempt {} must be Executing to return",
+                    child_id.0
+                )));
+            }
+            let w = self.work_items.get(&c.work_item_id).unwrap();
+            (
+                parent_id,
+                w.id,
+                w.target_ref.clone(),
+                c.child_delegation_gen.unwrap_or(DelegationGen(1)),
+                c.state_revision,
+                c.execution_trust,
+            )
+        };
+
+        // Verify stored artifact hash, producer, quarantine, and tombstone directly from WAL (F06/F13).
+        let Some(meta) = self.wal.load_artifact_meta(&return_evidence_ref)? else {
+            return Err(KernelError::NotFound(format!(
+                "return evidence artifact {}@{}",
+                return_evidence_ref.id.0, return_evidence_ref.version
+            )));
+        };
+        if meta.tombstoned {
+            return Err(KernelError::InvalidState(
+                "cannot return tombstoned artifact as evidence".to_string(),
+            ));
+        }
+        if meta.quarantined {
+            return Err(KernelError::InvalidState(
+                "cannot return quarantined artifact as evidence".to_string(),
+            ));
+        }
+        let expected_hash_hex = hex::encode(return_evidence_ref.content_hash);
+        if meta.content_hash != expected_hash_hex {
+            return Err(KernelError::InvalidState(
+                "return evidence content_hash does not match WAL artifact".to_string(),
+            ));
+        }
+        let producer: Principal = serde_json::from_str(&meta.producer_json)?;
+        if producer != Principal::Attempt(child_id) {
+            return Err(KernelError::InvalidState(format!(
+                "return evidence artifact must be produced by child attempt {}",
+                child_id.0
+            )));
+        }
+        let child_trust = TrustLevel::min_trust(base_trust, meta.trust);
+
+        let resolved_keys = self.wal.peek_open_attentions(child_id.0)?;
+        let mut envs = Vec::with_capacity(1 + resolved_keys.len());
+        envs.push(self.build_envelope(
+            Principal::Attempt(child_id),
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(child_id),
+            rev_from,
+            rev_from + 1,
+            now_ms,
+            KernelDomainEvent::ChildReturned {
+                parent_attempt_id: parent_id,
+                child_attempt_id: child_id,
+                delegation_gen: deleg_gen,
+                return_evidence_ref: return_evidence_ref.clone(),
+                trust: child_trust,
+            },
+        ));
+        for key in &resolved_keys {
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(child_id),
+                rev_from + 1,
+                rev_from + 1,
+                now_ms,
+                KernelDomainEvent::AttentionResolved {
+                    dedupe_key: key.clone(),
+                    resolution: "child returned".to_string(),
+                },
+            ));
+        }
+        self.wal
+            .append_events_and_clear_attentions_atomic(&envs, &[child_id.0])?;
+        for env in envs {
+            self.record_already_persisted(env);
+        }
+        self.open_attentions.remove(&child_id);
+        if let Some(c) = self.attempts.get_mut(&child_id) {
+            c.state = AttemptState::Returned;
+            c.state_revision = rev_from + 1;
+            c.execution_trust = child_trust;
+            c.return_evidence_ref = Some(return_evidence_ref);
+        }
+        // #18: Release returned child's active workspace lease so subsequent GC can reclaim it;
+        // if tree computation fails, explicitly quarantine the workspace rather than leaving it silently leased.
+        if let Some(lease) = self.active_leases.remove(&child_id) {
+            let ws_id = lease.workspace_id();
+            if let Err(err) = self.workspaces.release_to_retained(lease) {
+                tracing::warn!(child_id = child_id.0, ws_id = ws_id.0, error = %err, "failed to release returned child lease; quarantining workspace");
+                let _ = self.workspaces.mark_quarantined(ws_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resumes a `WaitingChildren` parent atomically once ALL children of the current
+    /// `delegation_gen` have terminated, lowering parent trust by `min_trust` (E2/F04 + E6/F13).
+    pub fn resume_parent_from_children(
+        &mut self,
+        parent_id: AttemptId,
+        now_ms: u64,
+    ) -> Result<ChildrenDigest, KernelError> {
+        let (wid, target_ref, deleg_gen, rev_from, parent_trust, children) = {
+            let p = self
+                .attempts
+                .get(&parent_id)
+                .ok_or_else(|| KernelError::NotFound(format!("parent attempt {}", parent_id.0)))?;
+            if p.state != AttemptState::WaitingChildren {
+                return Err(KernelError::InvalidState(format!(
+                    "parent attempt {} is not WaitingChildren",
+                    parent_id.0
+                )));
+            }
+            // #10: Lease map entry must correspond to a non-Quarantined `Leased` workspace.
+            let Some(lease) = self.active_leases.get(&parent_id) else {
+                return Err(KernelError::InvalidState(format!(
+                    "parent attempt {} does not hold an active workspace lease",
+                    parent_id.0
+                )));
+            };
+            if self.workspaces.state(lease.workspace_id()) != Some(WorkspaceState::Leased) {
+                return Err(KernelError::InvalidState(format!(
+                    "parent attempt {} workspace {} is not Leased (may be Quarantined)",
+                    parent_id.0,
+                    lease.workspace_id().0
+                )));
+            }
+            let w = self.work_items.get(&p.work_item_id).unwrap();
+            if w.spawn_budget_remaining == 0 {
+                return Err(KernelError::SpawnBudgetExhausted(w.id.0));
+            }
+            if w.winner_attempt_id.is_some() {
+                return Err(KernelError::WinnerAlreadySelected(w.id.0));
+            }
+            if w.state != WorkState::Running && w.state != WorkState::Runnable {
+                return Err(KernelError::InvalidState(format!(
+                    "work item {} is not active",
+                    w.id.0
+                )));
+            }
+            if p.spec_revision != w.spec_revision {
+                return Err(KernelError::InvalidState(
+                    "parent spec_revision drifted".to_string(),
+                ));
+            }
+            let deps_ok = w.dependencies.iter().all(|d| {
+                self.work_items
+                    .get(d)
+                    .map(|dw| dw.state == WorkState::Succeeded)
+                    .unwrap_or(false)
+            });
+            if !deps_ok {
+                return Err(KernelError::InvalidState(
+                    "parent dependencies are no longer Succeeded".to_string(),
+                ));
+            }
+            let kids: Vec<ChildReturnSummary> = self
+                .attempts
+                .values()
+                .filter(|c| {
+                    c.parent_attempt_id == Some(parent_id)
+                        && c.child_delegation_gen == Some(p.delegation_gen)
+                })
+                .map(|c| ChildReturnSummary {
+                    child_attempt_id: c.id,
+                    terminal_state: c.state,
+                    trust: c.execution_trust,
+                    artifact_ref: c.return_evidence_ref.clone(),
+                    summary: format!("child {} finished with {:?}", c.id.0, c.state),
+                })
+                .collect();
+            if kids.is_empty() {
+                return Err(KernelError::InvalidState(
+                    "parent has no children in current delegation_gen".to_string(),
+                ));
+            }
+            if !kids.iter().all(|k| k.terminal_state.is_terminal()) {
+                return Err(KernelError::InvalidState(
+                    "not all children are terminal yet".to_string(),
+                ));
+            }
+            (
+                w.id,
+                w.target_ref.clone(),
+                p.delegation_gen,
+                p.state_revision,
+                p.execution_trust,
+                kids,
+            )
+        };
+
+        let mut eff_trust = parent_trust;
+        for c in &children {
+            eff_trust = TrustLevel::min_trust(eff_trust, c.trust);
+        }
+
+        let env = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref),
+            Some(wid),
+            Some(parent_id),
+            rev_from,
+            rev_from + 1,
+            now_ms,
+            KernelDomainEvent::ParentResumedFromChildren {
+                parent_attempt_id: parent_id,
+                delegation_gen: deleg_gen,
+                child_count: children.len() as u32,
+                effective_trust: eff_trust,
+            },
+        );
+        self.wal.append_events_atomic(std::slice::from_ref(&env))?;
+        self.record_already_persisted(env);
+
+        if let Some(p) = self.attempts.get_mut(&parent_id) {
+            p.state = AttemptState::Executing;
+            p.state_revision = rev_from + 1;
+            p.execution_trust = eff_trust;
+            p.delegation_gen = DelegationGen(deleg_gen.0.saturating_add(1));
+            p.active_turn_id = None;
+            p.active_driver_instance_id = None;
+        }
+
+        Ok(ChildrenDigest {
+            delegation_gen: deleg_gen,
+            children,
+        })
+    }
+
+    /// Adopts a non-code decision atomically inside the kernel WAL (E4/F09/F10/F11 + E5/F12).
+    /// Requires:
+    /// - root attempt (never a child worker),
+    /// - no winner yet on the work item,
+    /// - no sibling in `Integrating` (pending Git CAS window),
+    /// - `base_tree_oid == candidate_tree_oid` (kernel-verified zero diff),
+    /// - closes winner + cancelled siblings + ALL open attentions in ONE SQLite transaction.
+    pub fn adopt_attempt_non_code(
+        &mut self,
+        decision: &AuthenticatedHumanDecision,
+        attempt_id: AttemptId,
+        base_tree_oid: &str,
+        candidate_tree_oid: &str,
+        decision_summary: &str,
+        now_ms: u64,
+    ) -> Result<Vec<AttemptId>, KernelError> {
+        if base_tree_oid.trim().is_empty() || candidate_tree_oid.trim().is_empty() {
+            return Err(KernelError::AdoptionRequiresVerifiedMerge(
+                "missing tree OID".to_string(),
+            ));
+        }
+        if base_tree_oid != candidate_tree_oid {
+            return Err(KernelError::AdoptionRequiresVerifiedMerge(format!(
+                "candidate tree {candidate_tree_oid} differs from base tree {base_tree_oid}"
+            )));
+        }
+
+        let (wid, target_ref, rev_from, siblings) = {
+            let a = self
+                .attempts
+                .get(&attempt_id)
+                .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
+            if a.parent_attempt_id.is_some() {
+                return Err(KernelError::InvalidState(
+                    "child worker attempt cannot be adopted as work winner".to_string(),
+                ));
+            }
+            if !matches!(
+                a.state,
+                AttemptState::Executing | AttemptState::WaitingHuman
+            ) {
+                return Err(KernelError::InvalidState(format!(
+                    "attempt {} in state {:?} cannot be adopted as non-code decision",
+                    attempt_id.0, a.state
+                )));
+            }
+            // F09/#1: Require bound workspace + authoritative base commit tree; verify live tree,
+            // caller base_tree_oid, and caller candidate_tree_oid ALL match authoritative base tree.
+            let ws_id = a.workspace_id.ok_or_else(|| {
+                KernelError::AdoptionRequiresVerifiedMerge(format!(
+                    "attempt {} has no bound workspace",
+                    attempt_id.0
+                ))
+            })?;
+            let ws_path = self.workspaces.path(ws_id).ok_or_else(|| {
+                KernelError::AdoptionRequiresVerifiedMerge(format!(
+                    "workspace {} path unavailable for attempt {}",
+                    ws_id.0, attempt_id.0
+                ))
+            })?;
+            let base_commit = a
+                .initial_base_oid
+                .as_deref()
+                .or(a.base_oid.as_deref())
+                .ok_or_else(|| {
+                    KernelError::AdoptionRequiresVerifiedMerge(format!(
+                        "attempt {} has no authoritative base commit",
+                        attempt_id.0
+                    ))
+                })?;
+            // Resolve authoritative base commit tree from authoritative_repo with replace refs disabled.
+            let auth_base_tree = git_stdout(
+                &self.authoritative_repo,
+                GitOpClass::ReadOnly,
+                &["--no-replace-objects", "rev-parse", &format!("{base_commit}^{{tree}}")],
+            )
+                .map(|s| s.trim().to_string())
+                .map_err(|e| {
+                    KernelError::AdoptionRequiresVerifiedMerge(format!(
+                        "failed to resolve authoritative base tree for {base_commit}: {e}"
+                    ))
+                })?;
+            let live_tree = compute_working_tree_oid(ws_path)?;
+            if live_tree != auth_base_tree
+                || base_tree_oid != auth_base_tree
+                || candidate_tree_oid != auth_base_tree
+            {
+                return Err(KernelError::AdoptionRequiresVerifiedMerge(format!(
+                    "zero-diff proof mismatch: authoritative base tree {auth_base_tree}, live {live_tree}, claimed ({base_tree_oid} / {candidate_tree_oid})"
+                )));
+            }
+            let w = self.work_items.get(&a.work_item_id).unwrap();
+            if w.winner_attempt_id.is_some() {
+                return Err(KernelError::WinnerAlreadySelected(w.id.0));
+            }
+            if self
+                .attempts
+                .values()
+                .any(|s| s.work_item_id == w.id && s.state == AttemptState::Integrating)
+            {
+                return Err(KernelError::InvalidState(
+                    "cannot adopt non-code decision while a sibling is in Integrating CAS window"
+                        .to_string(),
+                ));
+            }
+            let sibs: Vec<(AttemptId, AttemptState, u64, AttemptEpoch)> = self
+                .attempts
+                .values()
+                .filter(|s| s.work_item_id == w.id && s.id != attempt_id && !s.state.is_terminal())
+                .map(|s| (s.id, s.state, s.state_revision, s.epoch))
+                .collect();
+            (w.id, w.target_ref.clone(), a.state_revision, sibs)
+        };
+
+        let mut envs = Vec::new();
+        let mut clear_ids = vec![attempt_id.0];
+        let tx_id = self.next_seq;
+        // F10/#3: Verify MergeQueue has no conflicting winner BEFORE WAL commit; register winner AFTER WAL commit.
+        if let Some(existing) = self.merge_queue.winner(wid) {
+            if existing != attempt_id {
+                return Err(KernelError::WinnerAlreadySelected(wid.0));
+            }
+        }
+        envs.push(self.build_envelope(
+            Principal::Human(decision.principal().to_string()),
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(attempt_id),
+            rev_from,
+            rev_from + 1,
+            now_ms,
+            KernelDomainEvent::NonCodeDecisionAdopted {
+                winner_attempt_id: attempt_id,
+                base_tree_oid: base_tree_oid.to_string(),
+                candidate_tree_oid: candidate_tree_oid.to_string(),
+                completion_kind: CompletionKind::NonCodeDecision,
+                decision_summary: decision_summary.to_string(),
+            },
+        ));
+        let winner_attn_keys = self.wal.peek_open_attentions(attempt_id.0)?;
+        for key in winner_attn_keys {
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_from + 1,
+                rev_from + 1,
+                now_ms,
+                KernelDomainEvent::AttentionResolved {
+                    dedupe_key: key,
+                    resolution: "non-code decision adopted".to_string(),
+                },
+            ));
+        }
+
+        let mut cancelled_ids = Vec::with_capacity(siblings.len());
+        for (sib_id, prev_state, sib_rev, sib_epoch) in siblings {
+            cancelled_ids.push(sib_id);
+            clear_ids.push(sib_id.0);
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(sib_id),
+                sib_rev,
+                sib_rev + 1,
+                now_ms,
+                KernelDomainEvent::AttemptStateChanged {
+                    from: prev_state,
+                    to: AttemptState::Cancelled,
+                    epoch: sib_epoch,
+                    reason: None,
+                },
+            ));
+            let sib_attn_keys = self.wal.peek_open_attentions(sib_id.0)?;
+            for key in sib_attn_keys {
+                envs.push(self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(sib_id),
+                    sib_rev + 1,
+                    sib_rev + 1,
+                    now_ms,
+                    KernelDomainEvent::AttentionResolved {
+                        dedupe_key: key,
+                        resolution: "sibling cancelled after adoption".to_string(),
+                    },
+                ));
+            }
+        }
+
+        envs.push(self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref),
+            Some(wid),
+            None,
+            1,
+            2,
+            now_ms,
+            KernelDomainEvent::WorkStateChanged {
+                from: WorkState::Running,
+                to: WorkState::Succeeded,
+                winner_attempt_id: Some(attempt_id),
+            },
+        ));
+
+        // T1.4/#15: Unlock downstream Blocked DAG dependents whose deps are ALL Succeeded.
+        let now_runnable: Vec<(WorkItemId, TargetRef)> = self
+            .work_items
+            .values()
+            .filter(|w| {
+                w.state == WorkState::Blocked
+                    && w.dependencies.iter().all(|d| {
+                        *d == wid
+                            || self
+                                .work_items
+                                .get(d)
+                                .map(|dw| dw.state == WorkState::Succeeded)
+                                .unwrap_or(false)
+                    })
+            })
+            .map(|w| (w.id, w.target_ref.clone()))
+            .collect();
+        for (rid, rtgt) in &now_runnable {
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                Some(rtgt.clone()),
+                Some(*rid),
+                None,
+                1,
+                2,
+                now_ms,
+                KernelDomainEvent::WorkStateChanged {
+                    from: WorkState::Blocked,
+                    to: WorkState::Runnable,
+                    winner_attempt_id: None,
+                },
+            ));
+        }
+
+        for env in &mut envs {
+            env.transaction_id = tx_id;
+        }
+        self.wal
+            .append_events_and_clear_attentions_atomic(&envs, &clear_ids)?;
+        self.merge_queue.record_adopted_winner(wid, attempt_id)?;
+        for env in envs {
+            self.record_already_persisted(env);
+        }
+
+        if let Some(a) = self.attempts.get_mut(&attempt_id) {
+            a.state = AttemptState::Integrated;
+            a.state_revision = rev_from + 1;
+        }
+        if let Some(lease) = self.active_leases.remove(&attempt_id) {
+            let _ = self.workspaces.release_to_retained(lease);
+        }
+        self.open_attentions.remove(&attempt_id);
+        for sib_id in &cancelled_ids {
+            if let Some(s) = self.attempts.get_mut(sib_id) {
+                s.state = AttemptState::Cancelled;
+                s.state_revision += 1;
+            }
+            if let Some(sib_lease) = self.active_leases.remove(sib_id) {
+                let _ = self.workspaces.release_to_retained(sib_lease);
+            }
+            self.open_attentions.remove(sib_id);
+        }
+        if let Some(w) = self.work_items.get_mut(&wid) {
+            w.state = WorkState::Succeeded;
+            w.winner_attempt_id = Some(attempt_id);
+            w.completion_kind = Some(CompletionKind::NonCodeDecision);
+        }
+        for (rid, _) in now_runnable {
+            if let Some(rw) = self.work_items.get_mut(&rid) {
+                rw.state = WorkState::Runnable;
+            }
+        }
+        Ok(cancelled_ids)
+    }
+
+    /// Resolves and persists `AttentionResolved` for every open attention item on an attempt (E5/F12).
+    pub fn resolve_all_open_attentions_for_attempt(
+        &mut self,
+        attempt_id: AttemptId,
+        resolution: &str,
+        now_ms: u64,
+    ) -> Result<usize, KernelError> {
+        let keys = self.wal.peek_open_attentions(attempt_id.0)?;
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let (wid, target_ref, rev) = self
+            .attempts
+            .get(&attempt_id)
+            .map(|a| {
+                let tgt = self
+                    .work_items
+                    .get(&a.work_item_id)
+                    .map(|w| w.target_ref.clone());
+                (Some(a.work_item_id), tgt, a.state_revision)
+            })
+            .unwrap_or((None, None, 0));
+        let mut envs = Vec::with_capacity(keys.len());
+        for key in &keys {
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                target_ref.clone(),
+                wid,
+                Some(attempt_id),
+                rev,
+                rev,
+                now_ms,
+                KernelDomainEvent::AttentionResolved {
+                    dedupe_key: key.clone(),
+                    resolution: resolution.to_string(),
+                },
+            ));
+        }
+        self.wal
+            .append_events_and_clear_attentions_atomic(&envs, &[attempt_id.0])?;
+        for env in envs {
+            self.record_already_persisted(env);
+        }
+        self.open_attentions.remove(&attempt_id);
+        Ok(keys.len())
     }
 }

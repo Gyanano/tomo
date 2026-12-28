@@ -37,6 +37,90 @@ impl CapSet {
     pub fn effective_child(local: Self, parent_eff: Self, resource_bound: Self) -> Self {
         local.meet(parent_eff).meet(resource_bound)
     }
+
+    /// v2.1（E3 / F07）：专精 Bot 有效权限。4 个操作数全部参与求交；禁止用 TOP 代替 resource_bound。
+    pub fn effective_specialist(
+        requested: Self,
+        settings_floor: Self,
+        creator_eff: Self,
+        resource_bound: Self,
+    ) -> Self {
+        requested
+            .meet(settings_floor)
+            .meet(creator_eff)
+            .meet(resource_bound)
+    }
+}
+
+/// v2.1（E6 / F13）：4 元全序信任级别；派生顺序即信任顺序（`UntrustedExternal` 最低）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum TrustLevel {
+    UntrustedExternal,
+    InternalDerived,
+    HumanAuthored,
+    TrustedKernel,
+}
+
+impl TrustLevel {
+    pub const ALL: [TrustLevel; 4] = [
+        TrustLevel::UntrustedExternal,
+        TrustLevel::InternalDerived,
+        TrustLevel::HumanAuthored,
+        TrustLevel::TrustedKernel,
+    ];
+
+    /// 两个信任级别取较低者。
+    pub fn meet(self, other: Self) -> Self {
+        if self <= other {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// 工单 `creation_trust` = 声明信任与全部上游 `creation_trust` 的最小值。
+    pub fn fold_creation(declared: Self, upstream: &[Self]) -> Self {
+        let mut acc = declared;
+        for u in upstream {
+            acc = acc.meet(*u);
+        }
+        acc
+    }
+
+    /// `ExecutionTrust = UntrustedExternal` 时 `AutoAllow` 恒为假；其余情况由策略决定。
+    pub fn auto_allow(self, policy_allows: bool) -> bool {
+        self != TrustLevel::UntrustedExternal && policy_allows
+    }
+}
+
+/// v2.1（E3 / F08）：沙箱档位；派生顺序即隔离强度顺序（`ContainerOrRemote` 最强）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SandboxTier {
+    LocalTrusted,
+    NativeLightweight,
+    ContainerOrRemote,
+}
+
+impl SandboxTier {
+    pub const ALL: [SandboxTier; 3] = [
+        SandboxTier::LocalTrusted,
+        SandboxTier::NativeLightweight,
+        SandboxTier::ContainerOrRemote,
+    ];
+
+    /// 两个档位取隔离更强者。
+    pub fn join(self, other: Self) -> Self {
+        if self >= other {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// 专精 Bot 档位 = 创建者档位、设置默认档位、请求档位三者的最大值。
+    pub fn specialist_tier(creator: Self, settings_default: Self, requested: Self) -> Self {
+        creator.join(settings_default).join(requested)
+    }
 }
 
 /// 带域分隔与长度前缀的规范化动作清单（防止字段拼接碰撞）
@@ -112,18 +196,27 @@ impl ActionClass {
             ActionClass::TicketWriteback | ActionClass::NonProtectedBranchPush
         )
     }
+
+    pub fn required_cap(self) -> CapSet {
+        match self {
+            ActionClass::TicketWriteback => CapSet(1 << 0),
+            ActionClass::NonProtectedBranchPush => CapSet(1 << 1),
+            _ => CapSet(1 << 2),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PolicyError {
     ForbiddenForScopedGrant,
+    EffectiveCapDenied,
     GrantExhaustedOrExpired,
     PolicyRevisionMismatch,
     TokenBindingMismatch,
     TokenExpired,
 }
 
-/// Phase 1 原生限域授权（硬编码禁止覆盖高危类别）
+/// Phase 1 原生限域授权（硬编码禁止覆盖高危类别，且扣减时强制校验实时有效权限）
 pub struct ScopedGrant {
     pub grant_id: u64,
     pub allowed_class: ActionClass,
@@ -136,11 +229,15 @@ impl ScopedGrant {
     pub fn try_deduct(
         &mut self,
         requested_class: ActionClass,
+        effective_cap: CapSet,
         policy_revision: u64,
         now_ms: u64,
     ) -> Result<u64, PolicyError> {
         if !requested_class.is_scoped_grant_allowed() || requested_class != self.allowed_class {
             return Err(PolicyError::ForbiddenForScopedGrant);
+        }
+        if !requested_class.required_cap().le(effective_cap) {
+            return Err(PolicyError::EffectiveCapDenied);
         }
         if policy_revision != self.policy_revision {
             return Err(PolicyError::PolicyRevisionMismatch);

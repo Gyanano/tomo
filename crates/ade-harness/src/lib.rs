@@ -7,6 +7,7 @@ pub mod sandbox;
 pub mod supervisor;
 pub mod trackers;
 
+pub use api_tools::{KernelToolBridge, TurnOutcome};
 pub use api_driver::{
     test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
     DirectApiDriver,
@@ -21,7 +22,8 @@ pub use trackers::{
     ExternalIssue, TrackerProvider, TrackerTestResult,
 };
 pub use driver::{
-    build_claude_args, build_claude_args_with_tier, build_codex_args, build_cursor_args,
+    allocate_driver_instance_id, build_claude_args, build_claude_args_with_tier, build_codex_args,
+    build_cursor_args,
     build_gemini_args, build_opencode_args, build_pi_args, detect_installed_clis,
     parse_claude_stream_json_events, parse_claude_stream_json_line,
     parse_claude_stream_json_line_with_session, parse_codex_json_line,

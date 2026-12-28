@@ -1,0 +1,11 @@
+{"schema_version":3,"seq_id":1,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":3,"seq_id":2,"action_name":"SpawnWorker","work_item_id":100,"attempt_id":1,"child_attempt_id":2,"child_work_item_id":100,"delegation_gen":1,"state_revision_to":2}
+{"schema_version":3,"seq_id":3,"action_name":"AcquireLease","work_item_id":100,"attempt_id":2,"attempt_epoch":1,"tree_id":2,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":3,"seq_id":4,"action_name":"AttentionRaised","attempt_id":2,"dedupe_key":"needs-input"}
+{"schema_version":3,"seq_id":5,"action_name":"ChildReturned","attempt_id":2,"parent_attempt_id":1,"delegation_gen":1,"return_evidence_id":"ev-1"}
+{"schema_version":3,"seq_id":6,"action_name":"AttentionResolved","attempt_id":2,"dedupe_key":"needs-input"}
+{"schema_version":3,"seq_id":7,"action_name":"ResumeFromChildren","attempt_id":1,"state_revision_to":3}
+{"schema_version":3,"seq_id":8,"action_name":"SubmitCandidate","attempt_id":1,"attempt_epoch":1,"candidate_oid":"c1","state_revision_to":4}
+{"schema_version":3,"seq_id":9,"action_name":"VerifyPassed","attempt_id":1,"attempt_epoch":1,"base_oid":"h0","candidate_oid":"c1","verified_oid":"c1","verify_outcome":"Passed","state_revision_to":5}
+{"schema_version":3,"seq_id":10,"action_name":"MergeCasCommitted","attempt_id":1,"attempt_epoch":1,"old_oid":"h0","new_oid":"c1","completion_kind":"VerifiedMerge","state_revision_to":6}
+{"schema_version":3,"seq_id":11,"action_name":"SafeGC","tree_id":2}

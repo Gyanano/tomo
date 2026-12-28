@@ -274,4 +274,182 @@ theorem scoped_grant_deduct_strictly_decreases
     omega
   · cases h
 
+/-!
+## v2.1 增量（T4.3 / T4.5）
+
+- E3 / F07：专精 Bot 有效权限 = `Requested ⊓ SettingsFloor ⊓ EffectiveCap(creator) ⊓ ResourceBound`。
+- E3 / F08：沙箱档位取 3 个输入的最大值。
+- E7 / F14：仓库实例绑定不匹配时，请求是严格 no-op。
+-/
+
+/-- F07：4 个操作数全部参与求交（与 Rust `CapSet::effective_specialist` 同构）。 -/
+def specialistEffective (requested settingsFloor creatorEff resourceBound : Cap64) : Cap64 :=
+  capMeet (capMeet (capMeet requested settingsFloor) creatorEff) resourceBound
+
+/-- T4.3-a：专精 Bot 有效权限 `≤` 4 个操作数中的每一个。 -/
+theorem t4_specialist_no_escalation (requested settingsFloor creatorEff resourceBound : Cap64) :
+    capLe (specialistEffective requested settingsFloor creatorEff resourceBound) requested = true ∧
+    capLe (specialistEffective requested settingsFloor creatorEff resourceBound) settingsFloor = true ∧
+    capLe (specialistEffective requested settingsFloor creatorEff resourceBound) creatorEff = true ∧
+    capLe (specialistEffective requested settingsFloor creatorEff resourceBound) resourceBound = true := by
+  have h3 : capLe (specialistEffective requested settingsFloor creatorEff resourceBound)
+      (capMeet (capMeet requested settingsFloor) creatorEff) = true :=
+    capMeet_le_left (capMeet (capMeet requested settingsFloor) creatorEff) resourceBound
+  have h2 : capLe (capMeet (capMeet requested settingsFloor) creatorEff)
+      (capMeet requested settingsFloor) = true :=
+    capMeet_le_left (capMeet requested settingsFloor) creatorEff
+  have h32 : capLe (specialistEffective requested settingsFloor creatorEff resourceBound)
+      (capMeet requested settingsFloor) = true :=
+    capLe_trans _ (capMeet (capMeet requested settingsFloor) creatorEff) _ h3 h2
+  have hr : capLe (specialistEffective requested settingsFloor creatorEff resourceBound)
+      requested = true :=
+    capLe_trans _ (capMeet requested settingsFloor) _ h32 (capMeet_le_left requested settingsFloor)
+  have hf : capLe (specialistEffective requested settingsFloor creatorEff resourceBound)
+      settingsFloor = true :=
+    capLe_trans _ (capMeet requested settingsFloor) _ h32 (capMeet_le_right requested settingsFloor)
+  have hc : capLe (specialistEffective requested settingsFloor creatorEff resourceBound)
+      creatorEff = true :=
+    capLe_trans _ (capMeet (capMeet requested settingsFloor) creatorEff) _ h3
+      (capMeet_le_right (capMeet requested settingsFloor) creatorEff)
+  have hb : capLe (specialistEffective requested settingsFloor creatorEff resourceBound)
+      resourceBound = true :=
+    capMeet_le_right (capMeet (capMeet requested settingsFloor) creatorEff) resourceBound
+  exact ⟨hr, hf, hc, hb⟩
+
+/-- 专精创建链上的一个环节：每个环节各带请求权限、设置下限、资源上界。 -/
+structure SpecialistSpec where
+  requested : Cap64
+  settingsFloor : Cap64
+  resourceBound : Cap64
+
+/-- 任意长度专精创建链上的有效权限（上一环节的有效权限是下一环节的创建者权限）。 -/
+def specialistChainEffective (root : Cap64) : List SpecialistSpec → Cap64
+  | [] => root
+  | s :: rest =>
+    specialistChainEffective
+      (specialistEffective s.requested s.settingsFloor root s.resourceBound) rest
+
+/-- T4.3-b：任意长度的专精创建链上，后代有效权限恒 `≤` 根权限。 -/
+theorem t4_specialist_chain_bounded_by_root (root : Cap64) (chain : List SpecialistSpec) :
+    capLe (specialistChainEffective root chain) root = true := by
+  induction chain generalizing root with
+  | nil => exact capLe_refl root
+  | cons s rest ih =>
+    simp only [specialistChainEffective]
+    exact capLe_trans _
+      (specialistEffective s.requested s.settingsFloor root s.resourceBound) _
+      (ih (specialistEffective s.requested s.settingsFloor root s.resourceBound))
+      (t4_specialist_no_escalation s.requested s.settingsFloor root s.resourceBound).2.2.1
+
+/-- 正向见证：存在非空权限的专精 Bot（求交结果不恒为空，定理不是空洞成立）。 -/
+theorem witness_specialist_nonempty_cap :
+    specialistEffective capTop capTop capTop capTop = capTop := by
+  have e : capMeet capTop capTop = capTop := capMeet_top capTop
+  show capMeet (capMeet (capMeet capTop capTop) capTop) capTop = capTop
+  simp only [e]
+
+/-- 沙箱档位（与 Rust `SandboxTier` 一致；`rank` 越大隔离越强）。 -/
+inductive SandboxTier where
+  | LocalTrusted
+  | NativeLightweight
+  | ContainerOrRemote
+  deriving DecidableEq, Repr
+
+def SandboxTier.rank : SandboxTier → Nat
+  | .LocalTrusted => 0
+  | .NativeLightweight => 1
+  | .ContainerOrRemote => 2
+
+def tierMax (a b : SandboxTier) : SandboxTier :=
+  if a.rank ≤ b.rank then b else a
+
+/-- F08：专精 Bot 档位 = 创建者档位、设置默认档位、请求档位三者的最大值。 -/
+def specialistTier (creator settingsDefault requested : SandboxTier) : SandboxTier :=
+  tierMax (tierMax creator settingsDefault) requested
+
+/-- T4.3-c：专精 Bot 档位不低于 3 个输入中的任何一个。 -/
+theorem t4_specialist_tier_floor (creator settingsDefault requested : SandboxTier) :
+    creator.rank ≤ (specialistTier creator settingsDefault requested).rank ∧
+    settingsDefault.rank ≤ (specialistTier creator settingsDefault requested).rank ∧
+    requested.rank ≤ (specialistTier creator settingsDefault requested).rank := by
+  cases creator <;> cases settingsDefault <;> cases requested <;> decide
+
+/-- 正向见证：请求更强隔离时，档位确实被抬高。 -/
+theorem witness_specialist_tier_raised :
+    specialistTier .LocalTrusted .NativeLightweight .ContainerOrRemote = .ContainerOrRemote := by
+  decide
+
+/-- 内核侧的仓库实例绑定与受保护状态（F14）。 -/
+structure RepoKernel where
+  repoInstanceId : Nat
+  mountGeneration : Nat
+  revision : Nat
+  protectedState : Nat
+  deriving DecidableEq, Repr
+
+/-- 变更型 Arbiter 请求携带的四层绑定与负载。 -/
+structure ArbiterRequest where
+  repoInstanceId : Nat
+  mountGeneration : Nat
+  expectedRevision : Nat
+  authenticated : Bool
+  payload : Nat
+  deriving DecidableEq, Repr
+
+/-- 四层绑定全部匹配。 -/
+abbrev RequestMatches (k : RepoKernel) (r : ArbiterRequest) : Prop :=
+  r.repoInstanceId = k.repoInstanceId ∧ r.mountGeneration = k.mountGeneration ∧
+  r.expectedRevision = k.revision ∧ r.authenticated = true
+
+/-- 变更型请求的内核处理：四层绑定全部匹配才改写受保护状态，否则原样返回。 -/
+def applyRequest (k : RepoKernel) (r : ArbiterRequest) : RepoKernel :=
+  if r.repoInstanceId = k.repoInstanceId ∧ r.mountGeneration = k.mountGeneration ∧
+     r.expectedRevision = k.revision ∧ r.authenticated = true then
+    { k with revision := k.revision + 1, protectedState := r.payload }
+  else
+    k
+
+/-- 任一层绑定不匹配时，请求是严格 no-op（整个内核状态不变）。 -/
+theorem t4_binding_mismatch_noop (k : RepoKernel) (r : ArbiterRequest)
+    (hmis : ¬ RequestMatches k r) :
+    applyRequest k r = k := by
+  have hmis' : ¬ (r.repoInstanceId = k.repoInstanceId ∧ r.mountGeneration = k.mountGeneration ∧
+      r.expectedRevision = k.revision ∧ r.authenticated = true) := hmis
+  unfold applyRequest
+  exact if_neg hmis'
+
+/-- T4.5：`repo_instance_id` 或 `mount_generation` 不匹配时，受保护状态在请求前后相等。
+本定理不假设 `repo_instance_id` 单调。 -/
+theorem t4_repo_instance_mismatch_noop (k : RepoKernel) (r : ArbiterRequest)
+    (hmis : r.repoInstanceId ≠ k.repoInstanceId ∨ r.mountGeneration ≠ k.mountGeneration) :
+    applyRequest k r = k ∧ (applyRequest k r).protectedState = k.protectedState := by
+  have hno : ¬ RequestMatches k r := by
+    intro hm
+    have hm' : r.repoInstanceId = k.repoInstanceId ∧ r.mountGeneration = k.mountGeneration ∧
+        r.expectedRevision = k.revision ∧ r.authenticated = true := hm
+    cases hmis with
+    | inl h1 => exact h1 hm'.1
+    | inr h2 => exact h2 hm'.2.1
+  have e : applyRequest k r = k := t4_binding_mismatch_noop k r hno
+  exact ⟨e, congrArg RepoKernel.protectedState e⟩
+
+/-- 正向见证：四层绑定全部匹配的请求确实改写受保护状态（守卫可满足，no-op 定理不是空洞成立）。 -/
+theorem witness_matching_request_applies (k : RepoKernel) (r : ArbiterRequest)
+    (hm : RequestMatches k r) :
+    (applyRequest k r).protectedState = r.payload ∧
+    (applyRequest k r).revision = k.revision + 1 := by
+  have hm' : r.repoInstanceId = k.repoInstanceId ∧ r.mountGeneration = k.mountGeneration ∧
+      r.expectedRevision = k.revision ∧ r.authenticated = true := hm
+  have e : applyRequest k r =
+      { k with revision := k.revision + 1, protectedState := r.payload } := by
+    unfold applyRequest
+    exact if_pos hm'
+  exact ⟨congrArg RepoKernel.protectedState e, congrArg RepoKernel.revision e⟩
+
+/-- 正向见证：存在一个旧仓库实例的请求被拒绝，同时存在一个匹配请求被接受。 -/
+theorem witness_stale_repo_rejected_and_fresh_accepted :
+    (applyRequest ⟨7, 2, 5, 40⟩ ⟨6, 2, 5, true, 99⟩).protectedState = 40 ∧
+    (applyRequest ⟨7, 2, 5, 40⟩ ⟨7, 2, 5, true, 99⟩).protectedState = 99 := by
+  decide
+
 end ADE.PermissionAlgebra

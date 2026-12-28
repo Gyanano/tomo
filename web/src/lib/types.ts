@@ -133,6 +133,8 @@ export interface TimelineTransition {
 export interface ViewsSnapshot {
   cursor: number;
   repo_path: string;
+  repo_instance_id?: string;
+  mount_generation?: number;
   default_target_ref: string;
   state_dir: string;
   workspaces_dir: string;
@@ -382,6 +384,28 @@ export interface ChatMessage {
   comparison?: OptionComparisonRecord | null;
 }
 
+export interface SpecialistSpec {
+  name: string;
+  role: string;
+  instructions: string;
+  skills: string[];
+  materials: string[];
+  requested_cap_bits: number;
+  requested_tier: "LocalTrusted" | "NativeLightweight" | "ContainerOrRemote";
+  allowed_repo_paths: string[];
+  driver_override?: string | null;
+}
+
+export interface BotProposalRecord {
+  id: string;
+  specialist: SpecialistSpec;
+  summary: string;
+  confirmed: boolean;
+  created_bot_id?: string | null;
+  creator_bot_id?: string | null;
+  created_at_ms: number;
+}
+
 export interface ChatStateResponse {
   superagent_router_mode: SuperAgentRouterMode;
   superagent_auto_dispatch: boolean;
@@ -391,6 +415,7 @@ export interface ChatStateResponse {
   pinned_channel_ids: string[];
   messages: Record<string, ChatMessage[]>;
   channel_budgets?: Record<string, ContextBudgetSnapshot>;
+  bot_proposals?: BotProposalRecord[];
 }
 
 export interface SendChatMessageBody {

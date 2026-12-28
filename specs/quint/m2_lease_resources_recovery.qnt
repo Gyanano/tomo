@@ -92,13 +92,19 @@ module m2_lease_resources_recovery {
   val inv_t8_no_reuse_live_writer =
     TREES.forall(t => live_writers.get(t).size() > 0 implies tree_state.get(t) != T_IDLE)
 
+  // T6.2（v2.1）: 全局并发上限；持有槽位的尝试必处于 Executing（父唤醒恰好占用 1 个槽位）
+  val inv_t6_slot_bound =
+    exec_slots.size() <= MAX_SLOTS and
+    exec_slots.forall(i => att_state.get(i) == A_EXECUTING)
+
   val inv_all = all {
     inv_t2_exclusion,
     inv_t2_safe_gc,
     inv_t2_no_grant_unsafe,
     inv_t6_slot_release,
     inv_t6_heavy_bound,
-    inv_t8_no_reuse_live_writer
+    inv_t8_no_reuse_live_writer,
+    inv_t6_slot_bound
   }
 
   action init = all {
@@ -202,6 +208,23 @@ module m2_lease_resources_recovery {
     not(host_crashed),
     att_state.get(aid) == A_COOLDOWN,
     exec_slots.size() < MAX_SLOTS,
+    att_state' = att_state.set(aid, A_EXECUTING),
+    exec_slots' = exec_slots.union(Set(aid)),
+    tree_state' = tree_state, tree_gen' = tree_gen, tree_owner' = tree_owner,
+    live_writers' = live_writers, backup_snapshot' = backup_snapshot,
+    att_tree' = att_tree, att_cooldown_used' = att_cooldown_used,
+    heavy_phase' = heavy_phase, human_edit_recorded' = human_edit_recorded,
+    next_gen' = next_gen, inbox' = inbox, host_crashed' = host_crashed
+  }
+
+  // v2.1（E2 / F04）: 父尝试从 WaitingChildren 唤醒。
+  // 守卫：存在空闲执行槽位；父尝试仍持有自己的工作区租约（没有其他写者）。
+  // 效果：恰好占用 1 个槽位。
+  action resume_from_children(aid: int): bool = all {
+    not(host_crashed),
+    att_state.get(aid) == A_WAITING_CHILDREN,
+    exec_slots.size() < MAX_SLOTS,
+    TREES.exists(t => att_tree.get(aid) == t and tree_owner.get(t) == aid and tree_state.get(t) == T_LEASED),
     att_state' = att_state.set(aid, A_EXECUTING),
     exec_slots' = exec_slots.union(Set(aid)),
     tree_state' = tree_state, tree_gen' = tree_gen, tree_owner' = tree_owner,
@@ -324,6 +347,8 @@ module m2_lease_resources_recovery {
     observe_429(aid),
     nondet aid = oneOf(ATTEMPTS)
     resume_from_cooldown(aid),
+    nondet aid = oneOf(ATTEMPTS)
+    resume_from_children(aid),
     nondet tid = oneOf(TREES)
     human_takeover_and_edit(tid),
     nondet tid = oneOf(TREES)
@@ -350,6 +375,22 @@ module m2_lease_resources_recovery {
       .expect(and {
         att_state.get(2) == A_DONE,
         not(exec_slots.contains(1)),
+        inv_all
+      })
+  }
+
+  // v2.1: 子尝试结束并释放槽位之后，父尝试唤醒并恰好占用 1 个槽位
+  run test_parent_resumes_after_child_releases_slot = {
+    init
+      .then(acquire_lease_and_slot(1, 1))
+      .then(parent_wait_children(1))
+      .then(acquire_lease_and_slot(2, 2))
+      .then(finish_and_retain(2))
+      .then(resume_from_children(1))
+      .expect(and {
+        att_state.get(1) == A_EXECUTING,
+        exec_slots == Set(1),
+        tree_owner.get(1) == 1,
         inv_all
       })
   }

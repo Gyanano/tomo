@@ -23,6 +23,7 @@ import {
 } from "@phosphor-icons/react";
 import {
   adoptWorkItemOption,
+  confirmBotProposal,
   fetchChatAttachmentBlob,
   gcWorkItemWorkspaces,
   listSkills,
@@ -31,6 +32,7 @@ import {
 import { usePreferences } from "@/lib/preferences";
 import type {
   BotProfile,
+  BotProposalRecord,
   ChatAttachmentRef,
   ChatGroup,
   ChatMessage,
@@ -234,6 +236,7 @@ interface ChatViewProps {
   activeSessionNode?: React.ReactNode;
   rightSidebarOpen?: boolean;
   onToggleRightSidebar?: () => void;
+  onProposalConfirmed?: () => void;
 }
 
 export function ChatView({
@@ -269,8 +272,33 @@ export function ChatView({
   activeSessionNode,
   rightSidebarOpen = false,
   onToggleRightSidebar,
+  onProposalConfirmed,
 }: ChatViewProps) {
   const { t } = useI18n();
+  const [confirmingProposalId, setConfirmingProposalId] = useState<string | null>(
+    null,
+  );
+  const pendingBotProposals = useMemo<BotProposalRecord[]>(
+    () => (chatState?.bot_proposals ?? []).filter((p) => !p.confirmed),
+    [chatState?.bot_proposals],
+  );
+  const handleConfirmBotProposal = async (proposal: BotProposalRecord) => {
+    if (!hasToken || confirmingProposalId !== null) return;
+    setConfirmingProposalId(proposal.id);
+    try {
+      await confirmBotProposal(token, proposal.id, repoPath);
+      toast.success(
+        t("chat.botProposalConfirmed", { name: proposal.specialist.name }),
+      );
+      onProposalConfirmed?.();
+    } catch (err) {
+      toast.error(t("chat.botProposalFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setConfirmingProposalId(null);
+    }
+  };
   // Per-channel draft & inline token state (F-20) so switching channels never leaks state.
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -1287,6 +1315,74 @@ export function ChatView({
       {/* Omni-Composer */}
       <div className="shrink-0 px-3 pb-5 pt-2 sm:px-6">
         <div className="relative mx-auto flex w-full max-w-3xl flex-col gap-2">
+          {pendingBotProposals.length > 0 && (
+            <div className="flex flex-col gap-2">
+              {pendingBotProposals.map((proposal) => {
+                const tierLabel =
+                  proposal.specialist.requested_tier === "ContainerOrRemote"
+                    ? "container"
+                    : proposal.specialist.requested_tier === "LocalTrusted"
+                      ? "local"
+                      : "native";
+                const repos = proposal.specialist.allowed_repo_paths ?? [];
+                const isConfirming = confirmingProposalId === proposal.id;
+                return (
+                  <Card
+                    key={proposal.id}
+                    className="flex flex-col gap-2 border-border bg-card p-3 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant="accent" className="text-[10px]">
+                          <Sparkle className="mr-1 h-3 w-3" />
+                          {t("chat.botProposalTitle")}
+                        </Badge>
+                        <span className="truncate text-xs font-semibold">
+                          {proposal.specialist.name}
+                        </span>
+                        <span className="truncate text-[11px] text-fg-muted">
+                          {proposal.specialist.role}
+                        </span>
+                      </div>
+                      <p className="line-clamp-1 text-[11px] text-fg-subtle">
+                        {proposal.summary || proposal.specialist.instructions}
+                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-fg-subtle">
+                        <Badge variant="neutral" className="text-[10px]">
+                          {t("chat.botProposalTier")}: {tierLabel}
+                        </Badge>
+                        <Badge variant="neutral" className="text-[10px]">
+                          {t("chat.botProposalRepos")}:{" "}
+                          {repos.length > 0
+                            ? `${repos.length}`
+                            : t("chat.botProposalAllRepos")}
+                        </Badge>
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      type="button"
+                      disabled={!hasToken || confirmingProposalId !== null}
+                      onClick={() => void handleConfirmBotProposal(proposal)}
+                      className="shrink-0"
+                    >
+                      {isConfirming ? (
+                        <>
+                          <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+                          {t("chat.botProposalConfirming")}
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle className="h-3.5 w-3.5" />
+                          {t("chat.botProposalConfirm")}
+                        </>
+                      )}
+                    </Button>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
           {slashQuery !== null && (
             <div
               data-testid="slash-picker"

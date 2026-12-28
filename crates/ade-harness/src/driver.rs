@@ -17,7 +17,7 @@ pub const MAX_VERBATIM_ASSISTANT_BYTES: usize = 32 * 1024;
 
 static NEXT_DRIVER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn allocate_driver_instance_id() -> u64 {
+pub fn allocate_driver_instance_id() -> u64 {
     NEXT_DRIVER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -76,6 +76,10 @@ pub trait ActorHandler: Send {
     /// `MAX_VERBATIM_ASSISTANT_BYTES`, without 240-char display truncation — F-23).
     fn verbatim_assistant_output(&self) -> Option<String> {
         None
+    }
+    /// Returns whether this turn yielded immediately after spawning a child worker (v2.1 E2/F05).
+    fn turn_outcome(&self) -> crate::api_tools::TurnOutcome {
+        crate::api_tools::TurnOutcome::Completed
     }
 }
 

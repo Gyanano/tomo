@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 | :--- | :--- |
-| 归档日期 | 2026-12-26 |
-| 对应规约基线 | [docs/ade-spec.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/docs/ade-spec.md) v2.0（冻结 commit `94eaaac`） |
-| 统一复跑入口 | [specs/run-phase0.sh](file:///Users/gyanano/Workspace/Projects/app/Tomo/specs/run-phase0.sh)（**7 阶段端到端退出码 `0`，耗时 `21s`**） |
+| 归档日期 | 2026-12-28 |
+| 对应规约基线 | [docs/ade-spec.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/docs/ade-spec.md) v2.1（Wave E：E1–E7 / F01–F14） |
+| 统一复跑入口 | [specs/run-phase0.sh](file:///Users/gyanano/Workspace/Projects/app/Tomo/specs/run-phase0.sh)（**7 阶段端到端退出码 `0`**） |
 | 宿主环境 | Apple M5 / 10 核 / 32 GB RAM / macOS Darwin aarch64 |
 | Spec-First 红线 | `crates/` 仅含 `crates/README.md`，**零 Rust / 前端业务源码** |
 
@@ -16,8 +16,8 @@
 | :--- | :--- | :--- |
 | **Lean 4 / Lake** | `Lean 4.37.1` / `Lake 5.0.0`（`~/.elan/bin/`，零 Mathlib） | **无界全称（$\forall N, \forall t$）机器归纳证明**，公理审计零 `sorryAx` |
 | **Kani / CBMC** | `kani-verifier 0.69.0` / `CBMC 6.11.0`（`rustc 1.102.0-beta.1`） | Rust 源码级 **CBMC 符号模型检测**（64 位全空间权限格、令牌、预算、游标） |
-| **OpenJDK / TLC** | `openjdk 27.0.1.0.3` + `tla2tools.jar` | 加厚版全量 BFS 可达图（`17,456` 总状态）、死锁检测、弱公平活性、TraceCheck |
-| **Quint** | `0.35.1`（Rust evaluator `v0.8.0`） | 类型化状态机、正向见证测试、万级随机模拟、8 条反向守卫变异 |
+| **OpenJDK / TLC** | `openjdk 27.0.1.0.3` + `tla2tools.jar` | 加厚版全量 BFS 可达图（`19,668` 总状态 / `11,126` 唯一状态）、死锁检测、弱公平活性、TraceCheck |
+| **Quint** | `0.35.1`（Rust evaluator `v0.8.0`） | 类型化状态机、`32/32` 正向见证测试、万级随机模拟、13 条反向守卫变异 |
 | **Rust / Cargo** | `rustc 1.97.0`（`specs/rust-verify/` 独立夹具） | 穷举回归、`proptest` 属性测试、10 故障切点、`trybuild` 编译失败测试 |
 | **Node.js** | `v26.13.1` | `specs/traces/trace_validator.mjs` 集合式 Trace Refinement 检查器 |
 | **Apalache**（可选 P2） | 未纳入强制门禁 | 下载阶段在 `installing-*` 超时中止，已清理残余缓存；其有界 SMT 覆盖已被 **Lean 4 无界证明 + 加厚版 TLC + Kani CBMC** 严格超越 |
@@ -26,7 +26,9 @@
 
 ## 2. 第一支柱：Lean 4 无界机器证明（`specs/lean/`，ZERO `sorryAx`）
 
-`lake build` 全绿（`13 jobs`），纯 Lean 4 内核，零外部包、零自定义公理。全部 10 条核心无界定理的 `#print axioms` 实测足迹：
+`lake build` 全绿，纯 Lean 4 内核，零外部包、零自定义公理。**61 条无界定理与正向可达性见证**通过 `Audit.lean` `#print axioms` 严格白名单审计（零 `sorryAx`、零自定义公理），含 v2.1 新增的 `CoreKernelInvariants`（`V21Core`、`t4_scoped_requires_cap`、`v21_tree_correspondence`、`t7_noncode_adoption_actual_trees_equal`、`witness_integrating_blocks_adopt`）、`PermissionAlgebra`、`TrustTaint`、`DeferredLaunch` 及复合键 `(attempt_id, dedupe_key)` 版 `ProjectionDeterminism`。
+
+核心 v2.0 基线定理（全部 61 条完整清单见 [Audit.lean](file:///Users/gyanano/Workspace/Projects/app/Tomo/specs/lean/ADEProofs/Audit.lean)）：
 
 | 定理 | 归属 | 证明内容（对任意无界 `Nat` / `List` 规模成立） | 公理足迹 |
 | :--- | :--- | :--- | :--- |
@@ -46,19 +48,10 @@
 ## 3. 第二支柱：Kani `0.69.0` + CBMC `6.11.0` 符号验证（`specs/rust-verify/`）
 
 ```text
-Complete - 6 successfully verified harnesses, 0 failures, 6 total.
+Complete - 9 successfully verified harnesses, 0 failures, 9 total.
 ```
 
-| Harness | 检查项数 | 失败数 | 耗时 |
-| :--- | ---: | ---: | ---: |
-| `kani_proofs::proofs::lattice_laws`（全量 `u64` 格公理） | `29` | `0` | `0.199s` |
-| `kani_proofs::proofs::ratchet_preserves_parent_child_order` | `2` | `0` | `0.018s` |
-| `kani_proofs::proofs::token_exact_binding_and_single_use` | `98` | `0` | `0.033s` |
-| `kani_proofs::proofs::scoped_grant_blocks_all_forbidden_classes` | `58` | `0` | `0.022s` |
-| `kani_proofs::proofs::budget_monotonic_no_underflow` | `6` | `0` | `0.016s` |
-| `kani_proofs::proofs::projector_cursor_idempotent_and_monotonic` | `229` | `0` | `0.032s` |
-
-合计 **`422` 条符号检查，`0` 失败，总计 `0.32s`**。
+v2.1 新增 3 个符号检验 Harness（`specialist_spawn_no_escalation` 含执行期 `action <= eff` 授权中介、`trust_taint_fold_is_lower_bound`、`sandbox_tier_join_ge_floor`），全部 9/9 通过。
 
 ---
 
@@ -66,12 +59,12 @@ Complete - 6 successfully verified harnesses, 0 failures, 6 total.
 
 | 模型配置 | Generated / Distinct States | 死锁检查 | 弱公平活性 / 安全不变量 | 结果 |
 | :--- | ---: | :--- | :--- | :--- |
-| `M1_Orchestration.cfg` | `37 / 22` | `CHECK_DEADLOCK TRUE` | `InvDagGuard`, `InvUniqueWinner`, `InvInboxVisible`, `WorkResponse` | PASS |
+| `M1_Orchestration.cfg` | `2,109 / 1,029` | `CHECK_DEADLOCK TRUE` | `InvDagGuard`, `InvUniqueWinner`, `InvInboxVisible`, `InvWorkerNeverWinner`, `InvDeferredOnce`, `WorkResponse`, `DeferredLaunchResponse` | PASS |
 | `M2_Resources_Recovery.cfg` | `42 / 26` | `CHECK_DEADLOCK TRUE` | `InvPhysicalExclusion`, `InvSafeGC`, `InvSlotBound`, `InvWaitingReleasesSlot`, `ResourceResolution` | PASS |
 | `M3_Auth_Effects.cfg`（双请求/双令牌/双效果） | `3,538 / 1,620` | — | `InvParentChildLattice`, `InvExternalAtMostOnce`, `InvNoCrossReqReplay`, `InvIntentRequiresAuth` | PASS |
 | `M4_Merge_Projection.cfg`（3 并发候选+漂移+失效+投影） | `13,380 / 8,069` | — | `InvNoZeroVerify`, `InvNoCandidateSwap`, `InvFlakyNeverMerges`, `InvProjectionPrefixEq`, `MergeResponse` | PASS |
-| `M5_CrossDomain.cfg`（2 并发 Attempt 跨域回归） | `459 / 286` | — | `InvCrossDomain` | PASS |
-| **合计** | **`17,456 / 10,006`** | — | — | **5/5 PASS** |
+| `M5_CrossDomain.cfg`（2 并发 Attempt 跨域回归） | `599 / 382` | — | `InvCrossDomain`（含 CAS/WAL 窗口拆步） | PASS |
+| **合计** | **`19,668 / 11,126`** | — | — | **5/5 PASS** |
 
 **TLC 反向变异（8/8 全部捕获预期错误）**：
 - `M2_Mut_ParentHoldsSlot.cfg` → `Invariant InvWaitingReleasesSlot is violated.`
@@ -87,14 +80,14 @@ Complete - 6 successfully verified harnesses, 0 failures, 6 total.
 
 ## 5. 第四支柱：Quint `0.35.1`（`specs/quint/`）
 
-- `M1~M5` 全部通过 `typecheck`、`17/17` 正向见证测试、`5 × 2,000` 条随机模拟（`0` 违例，速度 `12k~23k traces/s`）。
-- **反向守卫变异 `8/8` 全部捕获**：`mut_1_gc_drop_live_writer`、`mut_2_artifact_overwrite`、`mut_3_token_drop_req_epoch`、`mut_4_parent_ratchet_no_meet`、`mut_5_scoped_grant_forbidden`、`mut_6_v1_zero_verify_merge`、`mut_7_unknown_blind_retry`、`mut_8_projector_drop_dedup`。
+- `M1~M5` 全部通过 `typecheck`、`32/32` 正向见证测试、`5 × 2,000` 条随机模拟（`0` 违例）。
+- **反向守卫变异 `13/13` 全部按预期不变量名捕获**：`mut_1_gc_drop_live_writer`、`mut_2_artifact_overwrite`、`mut_3_token_drop_req_epoch`、`mut_4_parent_ratchet_no_meet`、`mut_5_scoped_grant_forbidden`、`mut_6_v1_zero_verify_merge`、`mut_7_unknown_blind_retry`、`mut_8_projector_drop_dedup`、`mut_9_adopt_with_diff`（`inv_t7_noncode_adoption_zero_diff`）、`mut_10_deferred_relaunch_active`（`inv_t8_deferred_once`）、`mut_11_taint_dropped`（`inv_t4_taint_monotone`）、`mut_12_sibling_cancel_no_resolve`（`inv_t9_attention_closure`）、`mut_13_stale_repo_instance`（`inv_t4_repo_instance_bound`）。
 
 ---
 
 ## 6. 第五支柱：Rust 穷举、`proptest`、10 故障切点与 `trybuild` 编译拒绝
 
-- `8/8` 测试通过：全量 `4,096` 组 4 原子格公理 + `1,296` 组父子组合（复现朴素继承 `671` 组违例、实时求交 `0` 违例）、`ScopedGrant` 6 类禁区、`ActionManifest` 域分隔无拼接歧义、四值验证、`WAL` 禁造权、`10/10` 故障切点零盲重试/零双写、`proptest` 投影前缀与去重等价。
+- `10/10` 测试通过：全量 `4,096` 组 4 原子格公理 + `1,296` 组父子组合（复现朴素继承 `671` 组违例、实时求交 `0` 违例）、`4^4` 信任污点折叠、专精 Bot 权限上界与沙箱下界、`ScopedGrant` 6 类禁区、`ActionManifest` 域分隔无拼接歧义、四值验证、`WAL` 禁造权、`10/10` 故障切点零盲重试/零双写、`proptest` 投影前缀与去重等价。
 - `5/5` `trybuild` 负向编译失败测试全部按预期拒绝：
   - `deserialize_approval_token.rs` → `E0277`
   - `forge_integrated_struct.rs` → `E0451`
@@ -106,7 +99,7 @@ Complete - 6 successfully verified harnesses, 0 failures, 6 total.
 
 ## 7. 第六 & 七支柱：Trace Validation & 真实本地对抗探针
 
-- **Trace Validation**：Node 集合式验证器 **`4/4` 合法轨迹通过**（含 Rust 导出 `rust_golden.jsonl`）、**`8/8` 篡改轨迹精准拒绝并定位首个事件与定理 ID**；TLC `TLA_TraceCheck` 验证合法轨迹可达终点、零验证轨迹在第 2 步被阻断。
+- **Trace Validation**：Node 集合式验证器 **`8/8` 合法轨迹通过**（含 v2/v3 及 Rust 导出 `rust_golden.jsonl`）、**`19/19` 篡改轨迹精准拒绝并匹配 `expected.json` 中的定理 ID、事件索引与守卫签名**；TLC `TLA_TraceCheck` 验证 `Valid`/`ValidV3` 可达终点、`Invalid`/`InvalidV3` 在完成前被阻断。
 - **对抗探针（macOS）**：`P1`（独立 `GIT_DIR` + 私有集成仓防 Hook/`fsmonitor`/`filter` RCE）PASS、`P2`（冻结 `tree_oid` 物化防 TOCTOU）PASS、`P3`（`sandbox-exec` 经 `realpath` 归一化后 4/4 边界隔离）PASS、`P4`（`A1~A8` 覆盖矩阵）PASS。
 
 ---

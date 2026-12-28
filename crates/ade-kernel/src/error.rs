@@ -38,4 +38,15 @@ pub enum KernelError {
     Connector(String),
     #[error("recovery blocked: {0}")]
     RecoveryBlocked(String),
+    #[error("stale repo binding: expected ({expected_instance}, gen={expected_gen}), got ({actual_instance}, gen={actual_gen})")]
+    StaleRepoBinding {
+        expected_instance: String,
+        actual_instance: String,
+        expected_gen: u64,
+        actual_gen: u64,
+    },
+    #[error("adoption requires verified merge: {0}")]
+    AdoptionRequiresVerifiedMerge(String),
+    #[error("replayed or stale tool call rejected: {0}")]
+    ReplayDetected(String),
 }

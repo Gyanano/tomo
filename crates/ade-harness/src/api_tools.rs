@@ -3,7 +3,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use ade_proto::SandboxTier;
+use std::sync::Arc;
+use ade_proto::{
+    AttemptId, DelegationGen, SandboxTier, SpawnWorkerOutcome, SpecialistSpec,
+};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::process::Command;
 
@@ -45,6 +49,38 @@ pub struct ToolCallRequest {
     pub arguments: Value,
 }
 
+/// Acyclic bridge allowing `ade-harness` tools to request privileged delegation from `ade-kernel`.
+/// Caller identity (`ActorToolCaller`) is bound exclusively by the host bridge, NEVER by LLM JSON (A04/F08).
+pub trait KernelToolBridge: Send + Sync + std::fmt::Debug {
+    fn spawn_worker(
+        &self,
+        call_id: &str,
+        prompt: String,
+        specialist: Option<SpecialistSpec>,
+        persist_bot_proposal: bool,
+    ) -> Result<SpawnWorkerOutcome, String>;
+}
+
+/// LLM-facing tool arguments for `spawn_worker` (any `caller` field supplied by a model is ignored).
+#[derive(Debug, Deserialize)]
+struct SpawnWorkerToolArgs {
+    prompt: String,
+    #[serde(default)]
+    specialist: Option<SpecialistSpec>,
+    #[serde(default)]
+    persist_bot_proposal: bool,
+}
+
+/// Distinguishes a normal completed turn from one yielded immediately upon worker spawn (v2.1 E2/F05).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Yielded {
+        child_attempt_id: AttemptId,
+        delegation_gen: DelegationGen,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct ToolExecutionContext {
     pub work_dir: PathBuf,
@@ -54,6 +90,7 @@ pub struct ToolExecutionContext {
     pub denied_read_paths: Vec<PathBuf>,
     pub auto_system_proxy: bool,
     pub proxy_env_overrides: BTreeMap<String, String>,
+    pub kernel_bridge: Option<Arc<dyn KernelToolBridge>>,
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
@@ -237,6 +274,20 @@ pub fn builtin_tool_definitions(role: DriverRole) -> Vec<ToolDefinition> {
                     "command": { "type": "string", "description": "Shell command executed with sh -c" }
                 },
                 "required": ["command"]
+            }),
+            mcp_route: None,
+        });
+        tools.push(ToolDefinition {
+            name: "spawn_worker".into(),
+            description: "Delegate a subtask to a child worker attempt (immediately yields this turn until all children terminate).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Task instructions for the child worker" },
+                    "specialist": { "type": "object", "description": "Optional high-freedom SpecialistSpec override" },
+                    "persist_bot_proposal": { "type": "boolean", "description": "Optional proposal for 1-click persistent Bot creation" }
+                },
+                "required": ["prompt"]
             }),
             mcp_route: None,
         });
@@ -454,15 +505,30 @@ pub async fn execute_tool_call(
     defs: &[ToolDefinition],
     call: &ToolCallRequest,
 ) -> String {
+    execute_tool_call_with_outcome(ctx, defs, call).await.0
+}
+
+/// Executes a tool call and reports optional `spawn_worker` yield metadata so the driver stops immediately (F05).
+pub async fn execute_tool_call_with_outcome(
+    ctx: &ToolExecutionContext,
+    defs: &[ToolDefinition],
+    call: &ToolCallRequest,
+) -> (String, Option<(AttemptId, DelegationGen)>) {
     let Some(def) = defs.iter().find(|d| d.name == call.name) else {
-        return format!("error: unknown or disallowed tool '{}'", call.name);
+        return (
+            format!("error: unknown or disallowed tool '{}'", call.name),
+            None,
+        );
     };
 
     if let Some((ref server, ref remote_name)) = def.mcp_route {
         if ctx.role != DriverRole::Coder {
-            return "error: MCP tools are disabled in read-only review mode".into();
+            return (
+                "error: MCP tools are disabled in read-only review mode".into(),
+                None,
+            );
         }
-        return match call_mcp_tool(
+        let out = match call_mcp_tool(
             server,
             remote_name,
             call.arguments.clone(),
@@ -475,8 +541,49 @@ pub async fn execute_tool_call(
             Ok(out) => out,
             Err(e) => format!("error: {e}"),
         };
+        return (out, None);
     }
 
+    if call.name == "spawn_worker" {
+        let Some(ref bridge) = ctx.kernel_bridge else {
+            return (
+                "error: spawn_worker requires an active kernel bridge".into(),
+                None,
+            );
+        };
+        let args: SpawnWorkerToolArgs = match serde_json::from_value(call.arguments.clone()) {
+            Ok(a) => a,
+            Err(e) => return (format!("error: invalid spawn_worker arguments: {e}"), None),
+        };
+        if args.prompt.trim().is_empty() {
+            return ("error: spawn_worker prompt must not be empty".into(), None);
+        }
+        return match bridge.spawn_worker(
+            &call.id,
+            args.prompt,
+            args.specialist,
+            args.persist_bot_proposal,
+        ) {
+            Ok(outcome) => {
+                let yielded = outcome
+                    .yielded
+                    .then_some((outcome.child_attempt_id, outcome.delegation_gen));
+                let encoded = serde_json::to_string(&outcome)
+                    .unwrap_or_else(|e| format!("error: failed to encode outcome: {e}"));
+                (encoded, yielded)
+            }
+            Err(e) => (format!("error: spawn_worker rejected: {e}"), None),
+        };
+    }
+
+    let out = execute_builtin_non_worker(ctx, call).await;
+    (out, None)
+}
+
+async fn execute_builtin_non_worker(
+    ctx: &ToolExecutionContext,
+    call: &ToolCallRequest,
+) -> String {
     match call.name.as_str() {
         "read_file" => {
             let rel = call
@@ -701,6 +808,7 @@ mod tests {
             denied_read_paths: vec![],
             auto_system_proxy: false,
             proxy_env_overrides: BTreeMap::new(),
+            kernel_bridge: None,
         }
     }
 
@@ -812,5 +920,60 @@ mod tests {
         )
         .await;
         assert!(denied.starts_with("error:"));
+    }
+
+    #[derive(Debug)]
+    struct MockBridge {
+        seen_call_id: std::sync::Mutex<Option<String>>,
+    }
+
+    impl KernelToolBridge for MockBridge {
+        fn spawn_worker(
+            &self,
+            call_id: &str,
+            prompt: String,
+            _specialist: Option<SpecialistSpec>,
+            _persist_bot_proposal: bool,
+        ) -> Result<SpawnWorkerOutcome, String> {
+            assert_eq!(prompt, "audit module");
+            *self.seen_call_id.lock().unwrap() = Some(call_id.to_string());
+            Ok(SpawnWorkerOutcome {
+                child_attempt_id: AttemptId(99),
+                delegation_gen: DelegationGen(3),
+                yielded: true,
+                proposal_id: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_worker_ignores_forged_caller_and_signals_yield() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bridge = Arc::new(MockBridge {
+            seen_call_id: std::sync::Mutex::new(None),
+        });
+        let mut ctx = mk_ctx(tmp.path(), DriverRole::Coder);
+        ctx.kernel_bridge = Some(bridge.clone());
+        let defs = builtin_tool_definitions(DriverRole::Coder);
+
+        let (out, yielded) = execute_tool_call_with_outcome(
+            &ctx,
+            &defs,
+            &ToolCallRequest {
+                id: "host-call-42".into(),
+                name: "spawn_worker".into(),
+                arguments: json!({
+                    "caller": { "attempt_id": 999, "call_id": "forged-call" },
+                    "prompt": "audit module"
+                }),
+            },
+        )
+        .await;
+        assert!(out.contains("\"yielded\":true"));
+        assert_eq!(yielded, Some((AttemptId(99), DelegationGen(3))));
+        assert_eq!(
+            bridge.seen_call_id.lock().unwrap().as_deref(),
+            Some("host-call-42")
+        );
     }
 }

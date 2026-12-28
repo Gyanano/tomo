@@ -1,12 +1,13 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{
-    ArtifactRef, AttemptEpoch, AttemptId, EffectId, GrantId, Principal, RepoId, RequestId, SpanId,
-    TargetRef, TokenId, TurnId, WorkItemId, WorkspaceId,
+    ArtifactRef, AttemptEpoch, AttemptId, DelegationGen, EffectId, GrantId, Principal, RepoId,
+    RequestId, SpanId, TargetRef, TokenId, TurnId, WorkItemId, WorkspaceId,
 };
 use crate::manifest::{ActionClass, ActionManifest};
 use crate::states::{
-    AttemptState, EffectPhase, TrustLevel, VerifyOutcome, WaitReason, WorkState, WorkspaceState,
+    AttemptState, CompletionKind, DeferredLaunchPhase, EffectPhase, TrustLevel, VerifyOutcome,
+    WaitReason, WorkState, WorkspaceState,
 };
 
 /// Unified 7-variant closed ActorEvent (`docs/ade-spec.md` v2.0 §3 Domain 3).
@@ -219,6 +220,43 @@ pub enum KernelDomainEvent {
     HeartbeatTick {
         workspace_id: Option<WorkspaceId>,
     },
+    // v2.1 (schema_version = 3) Wave E domain events
+    WorkerSpawned {
+        parent_attempt_id: AttemptId,
+        child_attempt_id: AttemptId,
+        delegation_gen: DelegationGen,
+        call_id: String,
+        yielded_turn_id: TurnId,
+    },
+    ChildReturned {
+        parent_attempt_id: AttemptId,
+        child_attempt_id: AttemptId,
+        delegation_gen: DelegationGen,
+        return_evidence_ref: ArtifactRef,
+        trust: TrustLevel,
+    },
+    ParentResumedFromChildren {
+        parent_attempt_id: AttemptId,
+        delegation_gen: DelegationGen,
+        child_count: u32,
+        effective_trust: TrustLevel,
+    },
+    NonCodeDecisionAdopted {
+        winner_attempt_id: AttemptId,
+        base_tree_oid: String,
+        candidate_tree_oid: String,
+        completion_kind: CompletionKind,
+        decision_summary: String,
+    },
+    DeferredLaunchRecorded {
+        phase: DeferredLaunchPhase,
+        candidate_count: u32,
+        verify_recipe_digest: [u8; 32],
+    },
+    DeferredLaunchClaimed {
+        phase: DeferredLaunchPhase,
+        claimed_attempt_ids: Vec<AttemptId>,
+    },
 }
 
 /// Versioned WAL & event-stream envelope (`docs/ade-spec.md` v2.0 §5.2).
@@ -245,7 +283,7 @@ pub struct EventEnvelope {
 }
 
 impl EventEnvelope {
-    pub const CURRENT_SCHEMA_VERSION: u16 = 2;
+    pub const CURRENT_SCHEMA_VERSION: u16 = 3;
 }
 
 /// Authenticated Arbiter commands flowing exclusively over the Arbiter channel.

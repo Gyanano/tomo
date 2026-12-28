@@ -1,0 +1,4 @@
+{"schema_version":3,"seq_id":1,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":3,"seq_id":2,"action_name":"SpawnWorker","work_item_id":100,"attempt_id":1,"child_attempt_id":2,"child_work_item_id":100,"delegation_gen":1,"state_revision_to":2}
+{"schema_version":3,"seq_id":3,"action_name":"AcquireLease","work_item_id":100,"attempt_id":2,"attempt_epoch":1,"tree_id":2,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":3,"seq_id":4,"action_name":"SubmitCandidate","attempt_id":2,"attempt_epoch":1,"candidate_oid":"c9","state_revision_to":2}

@@ -87,7 +87,7 @@ fn scoped_grant_hard_blocks_forbidden_classes() {
             policy_revision: 1,
         };
         assert_eq!(
-            g.try_deduct(cls, 1, 100),
+            g.try_deduct(cls, CapSet(u64::MAX), 1, 100),
             Err(PolicyError::ForbiddenForScopedGrant)
         );
     }
@@ -99,9 +99,16 @@ fn scoped_grant_hard_blocks_forbidden_classes() {
         expires_at_ms: 10_000,
         policy_revision: 2,
     };
-    assert_eq!(ok.try_deduct(ActionClass::NonProtectedBranchPush, 2, 100), Ok(7));
     assert_eq!(
-        ok.try_deduct(ActionClass::NonProtectedBranchPush, 2, 100),
+        ok.try_deduct(ActionClass::NonProtectedBranchPush, CapSet(0), 2, 100),
+        Err(PolicyError::EffectiveCapDenied)
+    );
+    assert_eq!(
+        ok.try_deduct(ActionClass::NonProtectedBranchPush, CapSet(u64::MAX), 2, 100),
+        Ok(7)
+    );
+    assert_eq!(
+        ok.try_deduct(ActionClass::NonProtectedBranchPush, CapSet(u64::MAX), 2, 100),
         Err(PolicyError::GrantExhaustedOrExpired)
     );
 }
@@ -231,6 +238,113 @@ fn writeback_idempotency_roundtrip_and_conflict() {
         ..op1
     };
     assert_eq!(remote.push(&stale), WritebackOutcome::Conflict { actual_revision: 2 });
+}
+
+/// v2.1（T4.4）：4 个信任级别的 4 元组（声明信任 + 3 个上游）共 4^4 = 256 组，逐组核对折叠结果。
+#[test]
+fn exhaustive_4x4_trust_taint_fold() {
+    use ade_phase0_verify::policy::TrustLevel;
+
+    let all = TrustLevel::ALL;
+    let mut tuples = 0usize;
+    let mut lowered = 0usize;
+    for declared in all {
+        for u0 in all {
+            for u1 in all {
+                for u2 in all {
+                    tuples += 1;
+                    let ups = [u0, u1, u2];
+                    let out = TrustLevel::fold_creation(declared, &ups);
+
+                    // 独立计算的参考值：按派生顺序取最小
+                    let expected = *[declared, u0, u1, u2].iter().min().unwrap();
+                    assert_eq!(out, expected);
+
+                    // 下界，并且等于某个输入
+                    assert!(out <= declared);
+                    assert!(ups.iter().all(|u| out <= *u));
+                    assert!(out == declared || ups.contains(&out));
+
+                    // 与上游顺序无关
+                    assert_eq!(out, TrustLevel::fold_creation(declared, &[u2, u1, u0]));
+                    assert_eq!(out, TrustLevel::fold_creation(declared, &[u1, u2, u0]));
+
+                    // 幂等：把结果再折叠一次不变
+                    assert_eq!(out, TrustLevel::fold_creation(out, &ups));
+
+                    // 任一输入不可信时结果不可信，并且 AutoAllow 被阻断
+                    let any_untrusted = declared == TrustLevel::UntrustedExternal
+                        || ups.contains(&TrustLevel::UntrustedExternal);
+                    assert_eq!(out == TrustLevel::UntrustedExternal, any_untrusted);
+                    if any_untrusted {
+                        assert!(!out.auto_allow(true));
+                        assert!(!out.auto_allow(false));
+                    } else {
+                        assert!(out.auto_allow(true));
+                        assert!(!out.auto_allow(false));
+                    }
+
+                    if out < declared {
+                        lowered += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(tuples, 256);
+    // 正向见证：确实存在 creation_trust 严格低于声明信任的组合（定理不是空洞成立）
+    assert!(lowered > 0);
+    // 没有上游时，creation_trust 等于声明信任
+    for declared in all {
+        assert_eq!(TrustLevel::fold_creation(declared, &[]), declared);
+    }
+}
+
+/// v2.1（T4.3）：专精 Bot 权限与档位的穷举核对（4 原子权限格 16^4 组 + 档位 3^3 组）。
+#[test]
+fn exhaustive_specialist_caps_and_tier_floor() {
+    use ade_phase0_verify::policy::SandboxTier;
+
+    let mut quads = 0usize;
+    let mut nonempty = 0usize;
+    for r in 0u64..16 {
+        for f in 0u64..16 {
+            for c in 0u64..16 {
+                for b in 0u64..16 {
+                    quads += 1;
+                    let eff = CapSet::effective_specialist(CapSet(r), CapSet(f), CapSet(c), CapSet(b));
+                    assert!(eff.le(CapSet(r)));
+                    assert!(eff.le(CapSet(f)));
+                    assert!(eff.le(CapSet(c)));
+                    assert!(eff.le(CapSet(b)));
+                    assert_eq!(eff, CapSet(r & f & c & b));
+                    if eff != CapSet::BOTTOM {
+                        nonempty += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(quads, 65_536);
+    assert!(nonempty > 0);
+
+    let mut triples = 0usize;
+    let mut raised = 0usize;
+    for creator in SandboxTier::ALL {
+        for settings_default in SandboxTier::ALL {
+            for requested in SandboxTier::ALL {
+                triples += 1;
+                let tier = SandboxTier::specialist_tier(creator, settings_default, requested);
+                assert!(tier >= creator && tier >= settings_default && tier >= requested);
+                assert!(tier == creator || tier == settings_default || tier == requested);
+                if tier > creator {
+                    raised += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(triples, 27);
+    assert!(raised > 0);
 }
 
 proptest! {

@@ -1,6 +1,6 @@
 # Phase 0 形式化规约目录（`specs/`）
 
-> **当前状态**：[docs/ade-spec.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/docs/ade-spec.md) **v2.0 已冻结**，Phase 0 形式化建模与验证已解锁。在 `G1~G10` 全部绿灯前，仍严禁在 `crates/` 中写入业务实现代码。
+> **当前状态**：[docs/ade-spec.md](file:///Users/gyanano/Workspace/Projects/app/Tomo/docs/ade-spec.md) **v2.1（Wave E：E1–E7）** 形式化验证门禁已全量通过（61 条 Lean 4 无界定理零 `sorryAx`、13/13 Quint 变异、8/8 TLC 变异、9/9 Kani、8/19 Trace 精确校验、P1–P4 实测探针全绿）。
 
 ## 目录结构规划
 

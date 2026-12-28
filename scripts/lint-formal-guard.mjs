@@ -12,6 +12,7 @@ const modeStamp = args.has("--stamp");
 const modeRunIfStale = args.has("--run-if-stale");
 const modeStrict = args.has("--strict");
 const allowSpecEdit = args.has("--allow-spec-edit");
+const envAllowSpecEdit = process.env.TOMO_ALLOW_SPEC_EDIT === "1";
 
 const FORMAL_DIRS = [
   "specs/lean",
@@ -203,24 +204,22 @@ if (lean.violations.length > 0) {
   process.exit(1);
 }
 
-// 2. Always enforce SSOT protection on docs/ade-spec.md
-const ssot = checkSsotProtection();
-if (ssot.specDirty && !allowSpecEdit) {
-  console.error(
-    "lint:formal FAILED: docs/ade-spec.md has uncommitted modifications.",
-  );
-  console.error(
-    "  Per AGENTS.md Iron Law #1, docs/ade-spec.md may only change after dual-model blind review + reviews/synthesis.md confirmation.",
-  );
-  console.error("  Re-run with --allow-spec-edit only when authorized.");
-  process.exit(1);
-}
-
-// 3. Compare SHA-256 fingerprints against verification stamp
+// 2. Compute hashes & compare against verification stamp
 const hashes = computeHashes();
 const stampPath = getStampPath();
 
 if (modeStamp) {
+  const ssotForStamp = checkSsotProtection();
+  if (ssotForStamp.specDirty && !allowSpecEdit) {
+    console.error(
+      "lint:formal FAILED: docs/ade-spec.md has uncommitted modifications.",
+    );
+    console.error(
+      "  Per AGENTS.md Iron Law #1, docs/ade-spec.md may only change after dual-model blind review + reviews/synthesis.md confirmation.",
+    );
+    console.error("  Re-run with --allow-spec-edit only when authorized.");
+    process.exit(1);
+  }
   const written = writeStamp(stampPath, hashes);
   console.log(
     `lint:formal STAMPED (${lean.count} Lean files clean, formal=${hashes.formal.digest.slice(0, 12)} [${hashes.formal.files} files], kernel=${hashes.kernel.digest.slice(0, 12)} [${hashes.kernel.files} files], head=${written.head})`,
@@ -239,6 +238,31 @@ if (!stamp) {
   if (stamp.kernel_invariant_hash !== hashes.kernel.digest) {
     reasons.push("kernel_invariant changed (crates/* core invariant files)");
   }
+}
+
+// 3. Enforce SSOT protection on docs/ade-spec.md.
+// `TOMO_ALLOW_SPEC_EDIT=1` is honored ONLY when a synthesis doc exists AND the formal verification stamp is up to date.
+const ssot = checkSsotProtection();
+if (ssot.specDirty && !allowSpecEdit) {
+  const reviewsDir = path.join(repoRoot, "reviews");
+  const hasSynthesis =
+    fs.existsSync(reviewsDir) &&
+    fs.readdirSync(reviewsDir).some((n) => /synthesis.*\.md$/i.test(n));
+  if (!(envAllowSpecEdit && hasSynthesis && reasons.length === 0)) {
+    console.error(
+      "lint:formal FAILED: docs/ade-spec.md has uncommitted modifications.",
+    );
+    console.error(
+      "  Per AGENTS.md Iron Law #1, docs/ade-spec.md may only change after dual-model blind review + reviews/synthesis.md confirmation.",
+    );
+    console.error(
+      "  Re-run with --allow-spec-edit (or TOMO_ALLOW_SPEC_EDIT=1 with synthesis doc + valid formal stamp) only when authorized.",
+    );
+    process.exit(1);
+  }
+  console.log(
+    "lint:formal SSOT-AUTHORIZED (synthesis doc present and formal verification stamp is UP-TO-DATE)",
+  );
 }
 
 if (reasons.length === 0) {

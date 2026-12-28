@@ -8,6 +8,23 @@ echo "============================================================"
 echo "ADE Phase 0 Tier-B Complete Mathematical Proof & Gate Runner"
 echo "============================================================"
 
+# [v2.1 / A05] Negative checks never accept "any non-zero exit code".
+# Every mutation and every invalid trace must fail with its EXPECTED signature:
+#   - Quint: the run is given the expected invariant name and must print the violation marker.
+#   - TLC:   the output must contain the exact expected line (invariant name / deadlock / temporal).
+#   - Trace: the validator must reject each sample for the theorem, event and guard in expected.json.
+# A syntax error, a missing name or a tool crash therefore fails the gate instead of passing it.
+
+fail() {
+  echo "ERROR: $1" >&2
+  if [[ -n "${2:-}" && -f "${2:-}" ]]; then
+    echo "------- captured tool output ($2) -------" >&2
+    cat "$2" >&2
+    echo "------------------------------------------" >&2
+  fi
+  exit 1
+}
+
 # [0/7] Architecture boundary guard: strictly 6 approved crates + acyclic dependency DAG
 CRATE_DIRS="$(find crates -mindepth 1 -maxdepth 1 -type d -exec basename {} \; | sort | tr '\n' ' ')"
 EXPECTED_DIRS="ade-harness ade-kernel ade-policy ade-projector ade-proto ade-workspace "
@@ -37,35 +54,95 @@ LAKE="$HOME/.elan/bin/lake"
 [[ -x "$LAKE" ]] || { echo "ERROR: Lean 4 / lake not found at $LAKE" >&2; exit 1; }
 command -v cargo-kani >/dev/null 2>&1 || { echo "ERROR: cargo-kani not found" >&2; exit 1; }
 
-echo "[1/7] Lean 4 Unbounded Machine-Checked Proofs (zero sorryAx / zero custom axioms)"
-LEAN_OUT="$(cd specs/lean && "$LAKE" build 2>&1)"
-echo "$LEAN_OUT" | grep -E 'depends on axioms|does not depend on any axioms|Build completed'
-if echo "$LEAN_OUT" | grep -q 'sorryAx'; then
-  echo "ERROR: sorryAx detected in Lean 4 proof axioms!" >&2
-  exit 1
-fi
-echo "  PASS: Zero sorryAx across all unbounded Lean 4 theorems"
-
-echo "[2/7] Quint M1-M5 + 8 guard-deletion mutations"
-for f in m1_orchestration m2_lease_resources_recovery m3_auth_and_effects m4_merge_and_projection m5_cross_domain_regression; do
-  "$QUINT" typecheck "specs/quint/${f}.qnt"
-  "$QUINT" test "specs/quint/${f}.qnt" --match='test_.*' | grep -E 'passing|failing' | tail -n 1
-  inv="inv_all"
-  [[ "$f" == "m5_cross_domain_regression" ]] && inv="inv_cross_domain_all"
-  "$QUINT" run "specs/quint/${f}.qnt" --invariant="$inv" --max-steps=25 --max-samples=2000 --verbosity=1 | tail -n 2
-done
-"$QUINT" typecheck specs/quint/mutations.qnt
-for m in mut_1_gc_drop_live_writer mut_2_artifact_overwrite mut_3_token_drop_req_epoch mut_4_parent_ratchet_no_meet mut_5_scoped_grant_forbidden mut_6_v1_zero_verify_merge mut_7_unknown_blind_retry mut_8_projector_drop_dedup; do
-  if "$QUINT" run specs/quint/mutations.qnt --main="$m" --invariant=inv --max-steps=5 --max-samples=50 --verbosity=0 >/dev/null 2>&1; then
-    echo "ERROR: Quint mutation $m unexpectedly passed!" >&2
-    exit 1
-  fi
-  echo "  CAUGHT: $m"
-done
-
-echo "[3/7] Thickened TLC M1-M5 Exhaustive BFS + Weak-Fairness Liveness + 8 negative mutations"
 META="$(mktemp -d)"
 trap 'rm -rf "$META"; rm -f specs/tla/*_TTrace_*.tla specs/tla/*_TTrace_*.bin specs/traces/*_TTrace_*.tla specs/traces/*_TTrace_*.bin' EXIT
+
+echo "[1/7] Lean 4 Unbounded Machine-Checked Proofs (zero sorryAx / zero custom axioms)"
+LEAN_OUT="$(cd specs/lean && "$LAKE" build 2>&1)" || { echo "$LEAN_OUT" >&2; fail "Lean 4 build failed"; }
+echo "$LEAN_OUT" | grep -E 'Build completed' || fail "Lean 4 build did not report completion"
+# Re-elaborate the audit module directly so the axiom footprint is printed on every run
+# (a cached build may not replay `#print axioms` output).
+AUDIT_FILE="specs/lean/ADEProofs/Audit.lean"
+AUDIT_OUT="$(cd specs/lean && "$LAKE" env lean ADEProofs/Audit.lean 2>&1)" || { echo "$AUDIT_OUT" >&2; fail "Lean 4 axiom audit failed to elaborate"; }
+echo "$AUDIT_OUT" | grep -E 'depends on axioms|does not depend on any axioms' || true
+if echo "$LEAN_OUT$AUDIT_OUT" | grep -q 'sorryAx'; then
+  fail "sorryAx detected in Lean 4 proof axioms!"
+fi
+if echo "$LEAN_OUT" | grep -qE "declaration uses 'sorry'"; then
+  fail "a Lean 4 declaration uses 'sorry'!"
+fi
+EXPECTED_AUDITS="$(grep -c '^#print axioms' "$AUDIT_FILE" || true)"
+ACTUAL_AUDITS="$(echo "$AUDIT_OUT" | grep -cE 'depends on axioms|does not depend on any axioms' || true)"
+if [[ "$EXPECTED_AUDITS" -eq 0 || "$EXPECTED_AUDITS" != "$ACTUAL_AUDITS" ]]; then
+  fail "axiom audit count mismatch: Audit.lean lists $EXPECTED_AUDITS theorems, Lean reported $ACTUAL_AUDITS"
+fi
+# Whitelist: only the 3 standard Lean 4 axioms may appear. Any other name is a custom axiom.
+AXIOMS_USED="$(echo "$AUDIT_OUT" | tr '\n' ' ' | grep -oE 'depends on axioms: \[[^]]*\]' | sed -E 's/depends on axioms: \[//; s/\]//' | tr ',' '\n' | tr -d ' ' | sort -u | grep -v '^$' || true)"
+for ax in $AXIOMS_USED; do
+  case "$ax" in
+    propext|Classical.choice|Quot.sound) ;;
+    *) fail "non-standard axiom '$ax' detected in Lean 4 proofs!" ;;
+  esac
+done
+echo "  PASS: Zero sorryAx and zero custom axioms across all $ACTUAL_AUDITS audited Lean 4 theorems"
+
+echo "[2/7] Quint M1-M5 + 13 guard-deletion mutations (expected invariant name checked)"
+for f in m1_orchestration m2_lease_resources_recovery m3_auth_and_effects m4_merge_and_projection m5_cross_domain_regression; do
+  "$QUINT" typecheck "specs/quint/${f}.qnt"
+  out="$META/quint_test_${f}.out"
+  "$QUINT" test "specs/quint/${f}.qnt" --match='test_.*' >"$out" 2>&1 || fail "Quint tests failed for ${f}" "$out"
+  if grep -qE '(^|[^0-9])[1-9][0-9]* failing' "$out"; then
+    fail "Quint reported failing tests for ${f}" "$out"
+  fi
+  grep -qE '[1-9][0-9]* passing' "$out" || fail "Quint reported no passing test for ${f}" "$out"
+  grep -E 'passing|failing' "$out" | tail -n 1
+  inv="inv_all"
+  [[ "$f" == "m5_cross_domain_regression" ]] && inv="inv_cross_domain_all"
+  out="$META/quint_run_${f}.out"
+  "$QUINT" run "specs/quint/${f}.qnt" --invariant="$inv" --max-steps=25 --max-samples=2000 --verbosity=1 >"$out" 2>&1 || fail "Quint invariant $inv violated or run failed for ${f}" "$out"
+  tail -n 2 "$out"
+done
+"$QUINT" typecheck specs/quint/mutations.qnt
+# "<module>:<expected invariant name>"
+QUINT_MUTATIONS=(
+  "mut_1_gc_drop_live_writer:inv"
+  "mut_2_artifact_overwrite:inv"
+  "mut_3_token_drop_req_epoch:inv"
+  "mut_4_parent_ratchet_no_meet:inv"
+  "mut_5_scoped_grant_forbidden:inv"
+  "mut_6_v1_zero_verify_merge:inv"
+  "mut_7_unknown_blind_retry:inv"
+  "mut_8_projector_drop_dedup:inv"
+  "mut_9_adopt_with_diff:inv_t7_noncode_adoption_zero_diff"
+  "mut_10_deferred_relaunch_active:inv_t8_deferred_once"
+  "mut_11_taint_dropped:inv_t4_taint_monotone"
+  "mut_12_sibling_cancel_no_resolve:inv_t9_attention_closure"
+  "mut_13_stale_repo_instance:inv_t4_repo_instance_bound"
+)
+QUINT_CAUGHT=0
+for pair in "${QUINT_MUTATIONS[@]}"; do
+  m="${pair%%:*}"; inv="${pair##*:}"
+  out="$META/quint_${m}.out"
+  # The module must define the expected invariant by name; otherwise the run below would fail
+  # with a name-resolution error, which must not be mistaken for a caught mutation.
+  if ! awk -v mod="$m" '
+        $1 == "module" { inmod = ($2 == mod) }
+        inmod { print }
+      ' specs/quint/mutations.qnt | grep -qE "^[[:space:]]*val[[:space:]]+${inv}[[:space:]]*="; then
+    fail "Quint mutation $m does not define the expected invariant '$inv'"
+  fi
+  if "$QUINT" run specs/quint/mutations.qnt --main="$m" --invariant="$inv" --max-steps=5 --max-samples=50 --verbosity=1 >"$out" 2>&1; then
+    fail "Quint mutation $m unexpectedly passed (invariant $inv was not violated)!" "$out"
+  fi
+  if ! grep -qE '\[violation\]|[Ii]nvariant violated' "$out"; then
+    fail "Quint mutation $m exited non-zero WITHOUT an invariant-violation signature (tool or syntax error?)" "$out"
+  fi
+  QUINT_CAUGHT=$((QUINT_CAUGHT + 1))
+  echo "  CAUGHT: $m -> invariant '$inv' violated"
+done
+[[ "$QUINT_CAUGHT" -eq 13 ]] || fail "expected 13 Quint mutations caught, got $QUINT_CAUGHT"
+
+echo "[3/7] Thickened TLC M1-M5 Exhaustive BFS + Weak-Fairness Liveness + 8 negative mutations (expected signature checked)"
 for pair in \
   "M1_Orchestration:M1_Orchestration.cfg" \
   "M2_Resources_Recovery:M2_Resources_Recovery.cfg" \
@@ -74,43 +151,67 @@ for pair in \
   "M5_CrossDomain:M5_CrossDomain.cfg"; do
   mod="${pair%%:*}"; cfg="${pair##*:}"
   out="$META/${mod}.out"
-  "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -cleanup -metadir "$META/$mod" -config "specs/tla/$cfg" "specs/tla/${mod}.tla" >"$out" 2>&1
+  "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers auto -cleanup -metadir "$META/$mod" -config "specs/tla/$cfg" "specs/tla/${mod}.tla" >"$out" 2>&1 || fail "TLC failed for $cfg" "$out"
+  grep -q 'Model checking completed. No error has been found.' "$out" || fail "TLC did not report a clean completion for $cfg" "$out"
   echo "  PASS $cfg: $(grep -E 'states generated' "$out" | tail -n 1)"
 done
-for pair in \
-  "M2_Resources_Recovery:M2_Mut_ParentHoldsSlot.cfg" \
-  "M2_Resources_Recovery:M2_Mut_ReverseLockOrder.cfg" \
-  "M2_Resources_Recovery:M2_Mut_Infinite429.cfg" \
-  "M2_Resources_Recovery:M2_Mut_GcDropLiveWriter.cfg" \
-  "M3_Auth_Effects:M3_Mut_RetryUnknown.cfg" \
-  "M3_Auth_Effects:M3_Mut_CrossReqReplay.cfg" \
-  "M4_Merge_Projection:M4_Mut_ZeroVerify.cfg" \
-  "M4_Merge_Projection:M4_Mut_CandidateSwap.cfg"; do
-  mod="${pair%%:*}"; cfg="${pair##*:}"
+# "<module>|<cfg>|<expected output signature (extended regex)>"
+TLC_MUTATIONS=(
+  "M2_Resources_Recovery|M2_Mut_ParentHoldsSlot.cfg|Invariant InvWaitingReleasesSlot is violated"
+  "M2_Resources_Recovery|M2_Mut_ReverseLockOrder.cfg|Deadlock reached"
+  "M2_Resources_Recovery|M2_Mut_Infinite429.cfg|Temporal propert(y|ies) .*violated"
+  "M2_Resources_Recovery|M2_Mut_GcDropLiveWriter.cfg|Invariant InvSafeGC is violated"
+  "M3_Auth_Effects|M3_Mut_RetryUnknown.cfg|Invariant InvExternalAtMostOnce is violated"
+  "M3_Auth_Effects|M3_Mut_CrossReqReplay.cfg|Invariant InvNoCrossReqReplay is violated"
+  "M4_Merge_Projection|M4_Mut_ZeroVerify.cfg|Invariant InvNoZeroVerify is violated"
+  "M4_Merge_Projection|M4_Mut_CandidateSwap.cfg|Invariant InvNoCandidateSwap is violated"
+)
+TLC_CAUGHT=0
+for triple in "${TLC_MUTATIONS[@]}"; do
+  mod="${triple%%|*}"; rest="${triple#*|}"; cfg="${rest%%|*}"; sig="${rest#*|}"
   out="$META/${cfg}.out"
   if "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/${cfg}" -config "specs/tla/$cfg" "specs/tla/${mod}.tla" >"$out" 2>&1; then
-    echo "ERROR: TLC mutation $cfg unexpectedly passed!" >&2
-    exit 1
+    fail "TLC mutation $cfg unexpectedly passed!" "$out"
   fi
-  echo "  CAUGHT: $cfg -> $(grep -E 'Error: (Deadlock|Invariant|Temporal)' "$out" | head -n 1)"
+  if ! grep -qE "$sig" "$out"; then
+    fail "TLC mutation $cfg failed WITHOUT the expected signature '$sig' (wrong invariant, parse error or tool error?)" "$out"
+  fi
+  TLC_CAUGHT=$((TLC_CAUGHT + 1))
+  echo "  CAUGHT: $cfg -> $(grep -E "$sig" "$out" | head -n 1)"
 done
+[[ "$TLC_CAUGHT" -eq 8 ]] || fail "expected 8 TLC mutations caught, got $TLC_CAUGHT"
 
-echo "[4/7] Kani / CBMC Symbolic Model Checking (6 harnesses)"
-(cd specs/rust-verify && cargo kani 2>&1 | grep -E 'Checking harness|0 of [0-9]+ failed|VERIFICATION:- |Verification Time:|Complete - ')
+echo "[4/7] Kani / CBMC Symbolic Model Checking (9 harnesses)"
+KANI_OUT="$META/kani.out"
+(cd specs/rust-verify && cargo kani) >"$KANI_OUT" 2>&1 || fail "cargo kani failed" "$KANI_OUT"
+grep -E 'Checking harness|0 of [0-9]+ failed|VERIFICATION:- |Verification Time:|Complete - ' "$KANI_OUT" || true
+grep -q 'Complete - 9 successfully verified harnesses, 0 failures, 9 total' "$KANI_OUT" || fail "Kani did not report 9 of 9 harnesses verified" "$KANI_OUT"
+for h in specialist_spawn_no_escalation trust_taint_fold_is_lower_bound sandbox_tier_join_ge_floor; do
+  grep -qE "Checking harness .*${h}" "$KANI_OUT" || fail "Kani harness $h did not run" "$KANI_OUT"
+done
 
 echo "[5/7] Rust Exhaustive + proptest + 10 fault cutpoints + 5 trybuild compile-fail"
 RUST_TRACES="$META/rust-traces"
 (cd specs/rust-verify && ADE_RUST_TRACE_OUT="$RUST_TRACES" cargo test --offline --color=never)
 
-echo "[6/7] Trace Validation (Node set-based validator + TLC TraceCheck)"
+echo "[6/7] Trace Validation (Node set-based validator + TLC TraceCheck, expected rejection reason checked)"
 node specs/traces/trace_validator.mjs specs/traces/samples/valid specs/traces/samples/invalid "$RUST_TRACES"
-if "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/tr_valid" -config specs/traces/TLA_TraceCheck_Valid.cfg specs/traces/TLA_TraceCheck.tla >/dev/null 2>&1; then
-  echo "ERROR: TLC valid trace unexpectedly failed to reach cursor=Len(Trace)!" >&2
-  exit 1
-fi
-echo "  PASS: TLC valid trace reached cursor=Len(Trace)"
-"$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/tr_invalid" -config specs/traces/TLA_TraceCheck_Invalid.cfg specs/traces/TLA_TraceCheck.tla >/dev/null 2>&1
-echo "  PASS: TLC invalid zero-verify trace blocked before completion"
+# Valid traces: TLC must reach cursor = Len(Trace), reported as a violation of InvTraceNotComplete.
+for cfg in TLA_TraceCheck_Valid.cfg TLA_TraceCheck_ValidV3.cfg; do
+  out="$META/${cfg}.out"
+  if "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/${cfg}" -config "specs/traces/$cfg" specs/traces/TLA_TraceCheck.tla >"$out" 2>&1; then
+    fail "TLC valid trace ($cfg) unexpectedly failed to reach cursor=Len(Trace)!" "$out"
+  fi
+  grep -q 'Invariant InvTraceNotComplete is violated' "$out" || fail "TLC valid trace ($cfg) failed WITHOUT the expected InvTraceNotComplete signature" "$out"
+  echo "  PASS: TLC valid trace reached cursor=Len(Trace) ($cfg)"
+done
+# Invalid traces: TLC must finish cleanly without ever reaching the end of the trace.
+for cfg in TLA_TraceCheck_Invalid.cfg TLA_TraceCheck_InvalidV3.cfg; do
+  out="$META/${cfg}.out"
+  "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/${cfg}" -config "specs/traces/$cfg" specs/traces/TLA_TraceCheck.tla >"$out" 2>&1 || fail "TLC invalid trace ($cfg) was not blocked cleanly" "$out"
+  grep -q 'Model checking completed. No error has been found.' "$out" || fail "TLC invalid trace ($cfg) did not report a clean completion" "$out"
+  echo "  PASS: TLC invalid trace blocked before completion ($cfg)"
+done
 
 echo "[7/7] Real Local Adversarial Probes (G10)"
 bash specs/probes/run_probes.sh

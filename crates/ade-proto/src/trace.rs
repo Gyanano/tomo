@@ -72,12 +72,45 @@ pub struct CanonicalTraceRecord {
     pub applied_sum: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_sum: Option<i64>,
+    // v2.1 (schema_version = 3) optional trace fields
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_attempt_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_attempt_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_gen: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub return_evidence_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_tree_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_tree_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_tree_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completion_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deferred_phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_instance_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mount_generation: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_instance_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transaction_id: Option<u64>,
 }
 
 impl CanonicalTraceRecord {
     pub fn new(seq_id: u64, action_name: impl Into<String>) -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             seq_id,
             action_name: action_name.into(),
             ..Default::default()

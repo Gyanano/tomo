@@ -7,6 +7,8 @@ use thiserror::Error;
 pub enum PolicyError {
     #[error("action class {0} is forbidden for ScopedGrant")]
     ForbiddenForScopedGrant(&'static str),
+    #[error("effective capability denied action class {0}")]
+    EffectiveCapDenied(&'static str),
     #[error("target pattern '{0}' is forbidden for ScopedGrant")]
     ForbiddenGrantTarget(String),
     #[error("ScopedGrant exhausted or expired")]
@@ -89,6 +91,19 @@ impl CapSet {
 
     pub const fn effective_child(local: Self, parent_eff: Self, resource_bound: Self) -> Self {
         local.meet(parent_eff).meet(resource_bound)
+    }
+
+    /// Four-way meet for high-freedom specialist Bot spawning (v2.1 E3/F07).
+    pub const fn effective_specialist(
+        requested: Self,
+        settings_floor: Self,
+        creator_eff: Self,
+        resource_bound: Self,
+    ) -> Self {
+        requested
+            .meet(settings_floor)
+            .meet(creator_eff)
+            .meet(resource_bound)
     }
 }
 

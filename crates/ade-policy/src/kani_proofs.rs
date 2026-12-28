@@ -138,7 +138,9 @@ mod proofs {
             policy_revision: rev,
             issued_by: Principal::Human("alice".to_string()),
         };
-        assert!(g.try_deduct(cls, "ade/task-1", rev, now, &[]).is_err());
+        assert!(g
+            .try_deduct(cls, CapSet(kani::any()), "ade/task-1", rev, now, &[])
+            .is_err());
         assert_eq!(g.remaining_uses, remaining);
     }
 

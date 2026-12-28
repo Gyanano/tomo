@@ -186,12 +186,26 @@ fn scoped_grant_allows_routine_and_blocks_all_forbidden_classes() {
     )
     .unwrap();
     assert_eq!(
-        grant.try_deduct(ActionClass::NonProtectedBranchPush, "refs/heads/ade/t1", 1, 500, &[]),
+        grant.try_deduct(
+            ActionClass::NonProtectedBranchPush,
+            CapSet::DEFAULT_LOCAL_SAFE,
+            "refs/heads/ade/t1",
+            1,
+            500,
+            &[]
+        ),
         Ok(GrantId(4))
     );
     assert_eq!(grant.remaining_uses, 1);
     assert!(grant
-        .try_deduct(ActionClass::NonProtectedBranchPush, "refs/heads/main", 1, 500, &[])
+        .try_deduct(
+            ActionClass::NonProtectedBranchPush,
+            CapSet::DEFAULT_LOCAL_SAFE,
+            "refs/heads/main",
+            1,
+            500,
+            &[]
+        )
         .is_err());
     assert_eq!(grant.remaining_uses, 1);
 }

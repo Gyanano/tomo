@@ -1,0 +1,21 @@
+{
+  "01_zero_verify_merge.jsonl": { "theorem": "T7", "event": 2, "guard_contains": "attempt.state == ReadyToMerge" },
+  "02_candidate_swapped.jsonl": { "theorem": "T7", "event": 4, "guard_contains": "no candidate swap" },
+  "03_stale_epoch_frame.jsonl": { "theorem": "F33", "event": 2, "guard_contains": "attempt_epoch == current_epoch" },
+  "04_token_double_consume.jsonl": { "theorem": "T4", "event": 5, "guard_contains": "single-use" },
+  "05_unknown_blind_retry.jsonl": { "theorem": "T8", "event": 4, "guard_contains": "never blind-retry Unknown" },
+  "06_scoped_grant_protected_branch.jsonl": { "theorem": "T4", "event": 1, "guard_contains": "FORBIDDEN_SCOPED" },
+  "07_gc_leased_tree.jsonl": { "theorem": "T2", "event": 2, "guard_contains": "live_writers == 0" },
+  "08_duplicate_delta_double_apply.jsonl": { "theorem": "T9", "event": 2, "guard_contains": "idempotent" },
+  "09_v3_worker_enters_merge_path.jsonl": { "theorem": "T1.3", "event": 4, "guard_contains": "worker never enters the merge path" },
+  "10_v3_cross_work_child.jsonl": { "theorem": "T1.3", "event": 2, "guard_contains": "Work(child) == Work(parent)" },
+  "11_v3_adopt_with_diff.jsonl": { "theorem": "T7.4", "event": 2, "guard_contains": "zero diff" },
+  "12_v3_deferred_double_claim.jsonl": { "theorem": "T8.3", "event": 3, "guard_contains": "claim at most once" },
+  "13_v3_claim_not_runnable.jsonl": { "theorem": "T1.4", "event": 2, "guard_contains": "Runnable(w) at claim" },
+  "14_v3_returned_child_open_attention.jsonl": { "theorem": "T9.5", "event": 5, "guard_contains": "open_attentions(a)" },
+  "15_v3_resume_before_children_done.jsonl": { "theorem": "T6.2", "event": 3, "guard_contains": "all children terminal" },
+  "16_v3_deferred_double_dispatch.jsonl": { "theorem": "T8.3", "event": 4, "guard_contains": "physical dispatch at most once" },
+  "17_v3_unknown_future_schema.jsonl": { "theorem": "A02", "event": 1, "guard_contains": "schema_version <= 3" },
+  "18_v3_sibling_cancel_no_resolve.jsonl": { "theorem": "T9.5", "event": 6, "guard_contains": "open_attentions(a)" },
+  "19_v3_action_in_v2_trace.jsonl": { "theorem": "A02", "event": 1, "guard_contains": "v3 action requires schema_version == 3" }
+}

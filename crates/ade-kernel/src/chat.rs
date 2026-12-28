@@ -60,6 +60,23 @@ pub enum DispatchAction {
     FollowupAttempt,
     CreateWorkItem,
     CreateProject,
+    CreateBot,
+}
+
+/// Persistent specialist Bot creation proposal emitted by autonomous delegation (v2.1 E3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotProposalRecord {
+    pub id: String,
+    pub specialist: ade_proto::SpecialistSpec,
+    pub summary: String,
+    #[serde(default)]
+    pub confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_bot_id: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +216,8 @@ pub struct ChatStateResponse {
     pub messages: BTreeMap<String, Vec<ChatMessage>>,
     #[serde(default)]
     pub channel_budgets: BTreeMap<String, crate::context_budget::ContextBudgetSnapshot>,
+    #[serde(default)]
+    pub bot_proposals: Vec<BotProposalRecord>,
 }
 
 /// Validates channel IDs strictly: `"superagent"`, `"group:<id>"`, or `"bot:<id>"`.
@@ -257,6 +276,8 @@ struct ChatStoreData {
     handoff_notified_work_items: BTreeSet<u64>,
     #[serde(default)]
     adopted_work_items: BTreeMap<u64, u64>,
+    #[serde(default)]
+    bot_proposals: Vec<BotProposalRecord>,
 }
 
 /// Per-repo persistent IM chat store backed by `<state_dir>/chat.json` using hardened
@@ -665,6 +686,29 @@ impl ChatStore {
                 break;
             }
         }
+    }
+
+    pub fn bot_proposals(&self) -> &[BotProposalRecord] {
+        &self.data.bot_proposals
+    }
+
+    pub fn add_bot_proposal(&mut self, proposal: BotProposalRecord) {
+        self.data.bot_proposals.push(proposal);
+    }
+
+    pub fn confirm_bot_proposal(
+        &mut self,
+        proposal_id: &str,
+        created_bot_id: String,
+    ) -> Option<BotProposalRecord> {
+        let p = self
+            .data
+            .bot_proposals
+            .iter_mut()
+            .find(|p| p.id == proposal_id)?;
+        p.confirmed = true;
+        p.created_bot_id = Some(created_bot_id);
+        Some(p.clone())
     }
 
     pub fn save(&mut self) -> Result<(), String> {
@@ -1641,11 +1685,13 @@ pub fn validate_dispatch_plan(
             if plan.steps.len() != 1
                 || !matches!(
                     plan.steps[0].action,
-                    DispatchAction::CreateWorkItem | DispatchAction::CreateProject
+                    DispatchAction::CreateWorkItem
+                        | DispatchAction::CreateProject
+                        | DispatchAction::CreateBot
                 )
             {
                 return Err(
-                    "single_ticket mode must contain exactly 1 create_work_item or create_project step"
+                    "single_ticket mode must contain exactly 1 create_work_item, create_project, or create_bot step"
                         .to_string(),
                 );
             }

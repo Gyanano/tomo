@@ -25,8 +25,20 @@ module m4_merge_and_projection {
     verify: str,
     verified_base: int,
     verified_cand: int,
-    reverify_left: int
+    reverify_left: int,
+    tree_oid: int,        // v2.1: 候选树 OID（与提交 OID 是 2 个不同的量）
+    verified_tree: int,   // v2.1: 验证证明绑定的树 OID
+    base_tree: int        // v2.1: 非代码采纳瞬间真实 HEAD 的树 OID（未采纳时为 0）
   }
+
+  // v2.1（F09 / F11）: 真实 HEAD 的树、内核发起的引用写入次数、最近一次内核写入 HEAD OID、已被非代码采纳的候选
+  type RefFacts = {
+    head_tree: int,
+    kernel_ref_writes: int,
+    last_kernel_head: int,
+    adopted: Set[int]
+  }
+  var refs: RefFacts
 
   var target_head: int
   var queue_head: int              // 队首持有集成权（0=空）
@@ -63,22 +75,48 @@ module m4_merge_and_projection {
   val inv_t9_projection_prefix_eq =
     proj_cursor <= log_len and proj_sum == expected_sum(proj_cursor)
 
+  // T7.3（v2.1 / F11）: 内核发起的每一次引用写入都对应 1 条通过验证且推进至真实 verified_cand 的合并记录
+  val inv_t7_ref_mutation_verified = and {
+    refs.kernel_ref_writes == merge_log.size(),
+    merge_log.forall(m => m._5 == V_PASSED and m._3 == m._4 and m._2 != m._3),
+    CANDS.forall(i => {
+      val c = cands.get(i)
+      c.state == S_READY implies c.verified_tree == c.tree_oid
+    }),
+    refs.kernel_ref_writes > 0 implies merge_log.exists(m => m._4 == refs.last_kernel_head and m._5 == V_PASSED)
+  }
+
+  // T7.4（v2.1）: 被非代码采纳的候选零差异、没有合并记录
+  val inv_t7_noncode_adoption_zero_diff =
+    refs.adopted.forall(i => {
+      val c = cands.get(i)
+      and {
+        c.state == S_INTEGRATED,
+        c.tree_oid == c.base_tree,
+        not(merge_log.exists(m => m._1 == i))
+      }
+    })
+
   val inv_all = all {
     inv_type_ok,
     inv_t7_no_zero_verify_merge,
     inv_t7_candidate_bound,
     inv_t7_flaky_never_merges,
-    inv_t9_projection_prefix_eq
+    inv_t9_projection_prefix_eq,
+    inv_t7_ref_mutation_verified,
+    inv_t7_noncode_adoption_zero_diff
   }
 
   action init = all {
     target_head' = 1,
     queue_head' = 1,
+    // 候选 3 的提交 OID 与基线不同，但树与初始 HEAD 的树相同（零差异的非代码决策）
     cands' = Map(
-      1 -> { id: 1, state: S_QUEUED, base_oid: 1, cand_oid: 11, verify: V_NONE, verified_base: 0, verified_cand: 0, reverify_left: MAX_REVERIFY },
-      2 -> { id: 2, state: S_QUEUED, base_oid: 1, cand_oid: 12, verify: V_NONE, verified_base: 0, verified_cand: 0, reverify_left: MAX_REVERIFY },
-      3 -> { id: 3, state: S_QUEUED, base_oid: 1, cand_oid: 13, verify: V_NONE, verified_base: 0, verified_cand: 0, reverify_left: MAX_REVERIFY }
+      1 -> { id: 1, state: S_QUEUED, base_oid: 1, cand_oid: 11, verify: V_NONE, verified_base: 0, verified_cand: 0, reverify_left: MAX_REVERIFY, tree_oid: 511, verified_tree: 0, base_tree: 0 },
+      2 -> { id: 2, state: S_QUEUED, base_oid: 1, cand_oid: 12, verify: V_NONE, verified_base: 0, verified_cand: 0, reverify_left: MAX_REVERIFY, tree_oid: 512, verified_tree: 0, base_tree: 0 },
+      3 -> { id: 3, state: S_QUEUED, base_oid: 1, cand_oid: 13, verify: V_NONE, verified_base: 0, verified_cand: 0, reverify_left: MAX_REVERIFY, tree_oid: 500, verified_tree: 0, base_tree: 0 }
     ),
+    refs' = { head_tree: 500, kernel_ref_writes: 0, last_kernel_head: 1, adopted: Set() },
     merge_log' = Set(),
     inbox' = Set(),
     log_len' = 0,
@@ -93,7 +131,7 @@ module m4_merge_and_projection {
       c.state == S_QUEUED,
       cands' = cands.set(cid, { ...c, state: S_VERIFYING, base_oid: target_head }),
       target_head' = target_head, queue_head' = queue_head, merge_log' = merge_log,
-      inbox' = inbox, log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum
+      inbox' = inbox, log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum, refs' = refs
     }
   }
 
@@ -104,7 +142,7 @@ module m4_merge_and_projection {
       if (outcome == V_PASSED) all {
         cands' = cands.set(cid, {
           ...c, state: S_READY, verify: V_PASSED,
-          verified_base: c.base_oid, verified_cand: c.cand_oid
+          verified_base: c.base_oid, verified_cand: c.cand_oid, verified_tree: c.tree_oid
         }),
         inbox' = inbox,
         queue_head' = queue_head
@@ -119,7 +157,7 @@ module m4_merge_and_projection {
         queue_head' = if (cid < 3) cid + 1 else 0
       },
       target_head' = target_head, merge_log' = merge_log,
-      log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum
+      log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum, refs' = refs
     }
   }
 
@@ -130,11 +168,11 @@ module m4_merge_and_projection {
       c.state == S_READY,
       new_cand_oid != c.cand_oid,
       cands' = cands.set(cid, {
-        ...c, state: S_QUEUED, cand_oid: new_cand_oid,
-        verify: V_NONE, verified_base: 0, verified_cand: 0
+        ...c, state: S_QUEUED, cand_oid: new_cand_oid, tree_oid: new_cand_oid + 1000,
+        verify: V_NONE, verified_base: 0, verified_cand: 0, verified_tree: 0
       }),
       target_head' = target_head, queue_head' = queue_head, merge_log' = merge_log,
-      inbox' = inbox, log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum
+      inbox' = inbox, log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum, refs' = refs
     }
   }
 
@@ -147,12 +185,31 @@ module m4_merge_and_projection {
       c.verify == V_PASSED,
       c.verified_base == target_head,
       c.verified_cand == c.cand_oid,
-      target_head' = target_head + 1,
+      // v2.1（F11）: 验证证明同时绑定候选提交与候选树
+      c.verified_tree == c.tree_oid,
+      target_head' = c.verified_cand,
       merge_log' = merge_log.union(Set((cid, c.verified_base, c.cand_oid, c.verified_cand, c.verify))),
       cands' = cands.set(cid, { ...c, state: S_INTEGRATED }),
       queue_head' = if (cid < 3) cid + 1 else 0,
       log_len' = log_len + 1,
+      refs' = { ...refs, head_tree: c.tree_oid, last_kernel_head: c.verified_cand, kernel_ref_writes: refs.kernel_ref_writes + 1 },
       inbox' = inbox, proj_cursor' = proj_cursor, proj_sum' = proj_sum
+    }
+  }
+
+  // v2.1（E4 / F09）: 非代码采纳。候选树必须等于当前真实 HEAD 的树（零差异）；
+  // 采纳不推进引用、不写合并日志
+  action adopt_non_code(cid: int): bool = {
+    val c = cands.get(cid)
+    all {
+      queue_head == cid,
+      c.state == S_QUEUED,
+      c.tree_oid == refs.head_tree,
+      cands' = cands.set(cid, { ...c, state: S_INTEGRATED, base_tree: refs.head_tree }),
+      queue_head' = if (cid < 3) cid + 1 else 0,
+      refs' = { ...refs, adopted: refs.adopted.union(Set(cid)) },
+      target_head' = target_head, merge_log' = merge_log, inbox' = inbox,
+      log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum
     }
   }
 
@@ -161,6 +218,8 @@ module m4_merge_and_projection {
     target_head < 5,
     target_head' = target_head + 1,
     log_len' = log_len + 1,
+    // 外部推送带来新的树；它不是内核发起的引用写入
+    refs' = { ...refs, head_tree: refs.head_tree + 100 },
     queue_head' = queue_head, cands' = cands, merge_log' = merge_log,
     inbox' = inbox, proj_cursor' = proj_cursor, proj_sum' = proj_sum
   }
@@ -171,11 +230,11 @@ module m4_merge_and_projection {
     all {
       queue_head == cid,
       c.state == S_READY,
-      c.verified_base < target_head,
+      c.verified_base != target_head,
       if (c.reverify_left > 0) all {
         cands' = cands.set(cid, {
           ...c, state: S_VERIFYING, base_oid: target_head,
-          verify: V_NONE, verified_base: 0, verified_cand: 0,
+          verify: V_NONE, verified_base: 0, verified_cand: 0, verified_tree: 0,
           reverify_left: c.reverify_left - 1
         }),
         inbox' = inbox,
@@ -186,7 +245,7 @@ module m4_merge_and_projection {
         queue_head' = if (cid < 3) cid + 1 else 0
       },
       target_head' = target_head, merge_log' = merge_log,
-      log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum
+      log_len' = log_len, proj_cursor' = proj_cursor, proj_sum' = proj_sum, refs' = refs
     }
   }
 
@@ -207,7 +266,7 @@ module m4_merge_and_projection {
       proj_sum' = expected_sum(to_incl)
     },
     target_head' = target_head, queue_head' = queue_head, cands' = cands,
-    merge_log' = merge_log, inbox' = inbox, log_len' = log_len
+    merge_log' = merge_log, inbox' = inbox, log_len' = log_len, refs' = refs
   }
 
   action step = any {
@@ -220,6 +279,8 @@ module m4_merge_and_projection {
     mutate_candidate(cid, 100 + cid),
     nondet cid = oneOf(CANDS)
     merge_cas_head(cid),
+    nondet cid = oneOf(CANDS)
+    adopt_non_code(cid),
     external_advance_head,
     nondet cid = oneOf(CANDS)
     rebase_or_exhaust(cid),
@@ -275,6 +336,42 @@ module m4_merge_and_projection {
       .expect(and {
         proj_cursor == 2,
         proj_sum == 3,
+        inv_all
+      })
+  }
+
+  // v2.1: 验证合并推进真实 HEAD 的树，并且恰好记 1 次内核引用写入
+  run test_verified_merge_advances_head_tree = {
+    init
+      .then(begin_verify_head(1))
+      .then(finish_verify(1, V_PASSED))
+      .then(merge_cas_head(1))
+      .expect(and {
+        cands.get(1).state == S_INTEGRATED,
+        target_head == 11,
+        refs.last_kernel_head == 11,
+        refs.head_tree == 511,
+        refs.kernel_ref_writes == 1,
+        merge_log.size() == 1,
+        inv_all
+      })
+  }
+
+  // v2.1: 非代码采纳零差异；HEAD、合并日志、内核引用写入次数都不变
+  run test_noncode_adoption_zero_merge = {
+    init
+      .then(begin_verify_head(1))
+      .then(finish_verify(1, V_FAILED))
+      .then(begin_verify_head(2))
+      .then(finish_verify(2, V_FAILED))
+      .then(adopt_non_code(3))
+      .expect(and {
+        cands.get(3).state == S_INTEGRATED,
+        refs.adopted.contains(3),
+        refs.head_tree == 500,
+        refs.kernel_ref_writes == 0,
+        target_head == 1,
+        merge_log.size() == 0,
         inv_all
       })
   }

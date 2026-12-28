@@ -202,6 +202,8 @@ export function humanizeTimelineState(
       return t("state.recovering");
     case "integrated":
       return t("state.integrated");
+    case "returned":
+      return t("state.returned");
     // WaitReason if ever passed as state
     case "mergeconflict":
       return t("state.mergeConflict");

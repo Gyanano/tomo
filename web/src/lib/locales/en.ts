@@ -123,6 +123,8 @@ export const en = {
   "state.running": "Running",
   "state.succeeded": "Succeeded",
   "state.integrated": "Integrated",
+  "state.returned": "Returned",
+  "state.nonCodeDecision": "Non-code decision",
   "state.failed": "Failed",
   "state.cancelled": "Cancelled",
   "state.passed": "Passed",
@@ -1076,6 +1078,14 @@ export const en = {
   "rightSidebar.contractSaveFailed": "Failed to save contract",
   "rightSidebar.contractLoadFailed": "Failed to load contracts",
   "chat.compareSuperseded": "Superseded",
+  "chat.botProposalTitle": "Specialist Bot Proposal",
+  "chat.botProposalConfirm": "Confirm & Create Bot",
+  "chat.botProposalConfirming": "Creating...",
+  "chat.botProposalConfirmed": "Specialist Bot \"{name}\" created",
+  "chat.botProposalFailed": "Failed to create specialist Bot",
+  "chat.botProposalTier": "Tier",
+  "chat.botProposalRepos": "Repos",
+  "chat.botProposalAllRepos": "All repos",
 } as const;
 
 export type TranslationKey = keyof typeof en;

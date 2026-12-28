@@ -8,12 +8,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
-    describe_effective_proxy, detect_installed_clis, detect_installed_editors, fetch_github_issues,
-    fetch_linear_issues, is_secret_env_key, parse_editor_spec, probe_mcp_server,
-    test_api_provider_connection, test_github_connection, test_linear_connection,
-    write_mcp_config_json, ApiTurnConfig, ApiVendor, ClaudeCodeDriver, CodexDriver, CursorDriver,
-    DetectedEditor, DirectApiDriver, DriverRole, GeminiDriver, McpServerSpec, McpTransport,
-    OpenCodeDriver, PiDriver, SandboxProvider, TrackerProvider, TurnStartSpec,
+    allocate_driver_instance_id, describe_effective_proxy, detect_installed_clis,
+    detect_installed_editors, fetch_github_issues, fetch_linear_issues, is_secret_env_key,
+    parse_editor_spec, probe_mcp_server, test_api_provider_connection, test_github_connection,
+    test_linear_connection, write_mcp_config_json, ApiTurnConfig, ApiVendor, ClaudeCodeDriver,
+    CodexDriver, CursorDriver, DetectedEditor, DirectApiDriver, DriverRole, GeminiDriver,
+    KernelToolBridge, McpServerSpec, McpTransport, OpenCodeDriver, PiDriver, SandboxProvider,
+    TrackerProvider, TurnOutcome, TurnStartSpec,
 };
 use crate::context_budget::{
     compact_channel_messages, compute_channel_budget, parse_usage_tokens_from_summary,
@@ -27,10 +28,12 @@ use ade_projector::{
     ProjectionError, TimelineSwimlaneProjector, ViewProjector,
 };
 use ade_proto::{
-    ActorEvent, AttemptEpoch, AttemptId, AttemptState, EventEnvelope, KernelCommand,
-    KernelDomainEvent, Principal, SandboxTier, SessionRef, TrustLevel, TurnId, VerifyOutcome,
-    WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
+    ActorEvent, ActorToolCaller, ArtifactId, ArtifactRef, AttemptEpoch, AttemptId, AttemptState,
+    DeferredLaunchPhase, EventEnvelope, KernelCommand, KernelDomainEvent, Principal, SandboxTier,
+    SessionRef, SpawnWorkerOutcome, SpawnWorkerRequest, SpecialistSpec, TrustLevel, TurnId,
+    VerifyOutcome, WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
 };
+use sha2::{Digest, Sha256};
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, Request, State};
@@ -96,7 +99,7 @@ async fn tauri_cors_middleware(req: Request, next: Next) -> Response {
             hdrs.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
                 HeaderValue::from_static(
-                    "Content-Type, X-ADE-Arbiter-Token, X-TOMO-Repo, X-TOMO-Filename",
+                    "Content-Type, X-ADE-Arbiter-Token, X-TOMO-Repo, X-TOMO-Filename, X-Tomo-Repo-Instance, X-Tomo-Mount-Gen",
                 ),
             );
             hdrs.insert(
@@ -482,6 +485,7 @@ pub struct AppState {
     pub attempt_outputs: Arc<RwLock<BTreeMap<u64, PrivateAttemptOutput>>>,
     pub adopting_work_items: Arc<std::sync::Mutex<BTreeSet<WorkItemId>>>,
     pub publishing_handoffs: Arc<std::sync::Mutex<BTreeSet<WorkItemId>>>,
+    pub worker_bridge_sessions: Arc<std::sync::Mutex<BTreeMap<String, WorkerBridgeSession>>>,
     pub contracts_lock: Arc<Mutex<()>>,
     pub pending_dag_launches: Arc<Mutex<Vec<PendingDagLaunch>>>,
     pub active_reviews: Arc<Mutex<BTreeSet<u64>>>,
@@ -556,6 +560,29 @@ impl AppState {
         let search_index = SearchIndex::open(&search_db_path)
             .or_else(|_| SearchIndex::open_in_memory())
             .expect("in-memory FTS5 search index must initialize");
+        let mut kernel = kernel;
+        // #15: Surface any deferred launch that became Runnable before restart so it is never silently stranded (T5.1).
+        let stale_deferred: Vec<WorkItemId> = kernel
+            .work_items
+            .values()
+            .filter(|w| {
+                w.deferred_phase == Some(DeferredLaunchPhase::Pending)
+                    && w.state == WorkState::Runnable
+            })
+            .map(|w| w.id)
+            .collect();
+        for w_id in stale_deferred {
+            let _ = kernel.raise_work_item_attention(
+                w_id,
+                WaitReason::RecoveryUnknown,
+                format!("deferred-launch-recovered:{}", w_id.0),
+                format!(
+                    "Deferred launch for WorkItem #{} became runnable before restart; manual relaunch required.",
+                    w_id.0
+                ),
+                now_ms(),
+            );
+        }
         let (chat_events, _) = broadcast::channel(128);
         Self {
             kernel: Arc::new(Mutex::new(kernel)),
@@ -572,6 +599,7 @@ impl AppState {
             attempt_outputs: Arc::new(RwLock::new(BTreeMap::new())),
             adopting_work_items: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             publishing_handoffs: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            worker_bridge_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             contracts_lock: Arc::new(Mutex::new(())),
             pending_dag_launches: Arc::new(Mutex::new(Vec::new())),
             active_reviews: Arc::new(Mutex::new(BTreeSet::new())),
@@ -1012,6 +1040,8 @@ pub struct SettingsQueryResponse {
 #[derive(Debug, Serialize)]
 pub struct SnapshotResponse {
     pub cursor: u64,
+    pub repo_instance_id: String,
+    pub mount_generation: u64,
     pub inbox: ade_projector::ArbiterInboxSnapshot,
     pub diffs: ade_projector::DiffArtifactSnapshot,
 }
@@ -1020,6 +1050,8 @@ pub struct SnapshotResponse {
 pub struct ViewsResponse {
     pub cursor: u64,
     pub repo_path: String,
+    pub repo_instance_id: String,
+    pub mount_generation: u64,
     pub default_target_ref: String,
     pub state_dir: String,
     pub workspaces_dir: String,
@@ -1237,6 +1269,8 @@ fn build_api_turn_config(
         enable_tools,
         max_tool_steps: if mcp_servers.is_empty() { 10 } else { 14 },
         mcp_servers,
+        kernel_bridge: None,
+        driver_instance_id_override: None,
     })
 }
 
@@ -1317,6 +1351,78 @@ fn verify_arbiter_request(
         return Err((
             StatusCode::UNAUTHORIZED,
             "Missing or invalid X-ADE-Arbiter-Token",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates optional `X-Tomo-Repo-Instance` + `X-Tomo-Mount-Gen` headers strictly when present (global routes only).
+async fn check_optional_repo_binding_headers(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<(), (StatusCode, String)> {
+    let inst_hdr = headers
+        .get("x-tomo-repo-instance")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let gen_hdr = headers
+        .get("x-tomo-mount-gen")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    if inst_hdr.is_none() && gen_hdr.is_none() {
+        return Ok(());
+    }
+    require_repo_binding_headers(headers, state).await
+}
+
+/// Fail-closed requirement for `X-Tomo-Repo-Instance` + `X-Tomo-Mount-Gen` on all repo-scoped Arbiter mutations (v2.1 E7/F14).
+async fn require_repo_binding_headers(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<(), (StatusCode, String)> {
+    let inst_hdr = headers
+        .get("x-tomo-repo-instance")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let gen_hdr = headers
+        .get("x-tomo-mount-gen")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (Some(inst), Some(gen_s)) = (inst_hdr, gen_hdr) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "missing required X-Tomo-Repo-Instance / X-Tomo-Mount-Gen headers".to_string(),
+        ));
+    };
+    let mount_gen = gen_s.parse::<u64>().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid X-Tomo-Mount-Gen header".to_string(),
+        )
+    })?;
+    let k = state.kernel.lock().await;
+    k.verify_repo_binding(inst, mount_gen)
+        .map_err(|e| (StatusCode::CONFLICT, e.to_string()))
+}
+
+fn verify_loopback_host(
+    headers: &HeaderMap,
+    bound_port: u16,
+) -> Result<(), (StatusCode, &'static str)> {
+    let allowed_hosts = [
+        format!("127.0.0.1:{bound_port}"),
+        format!("localhost:{bound_port}"),
+    ];
+    let host = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !allowed_hosts.iter().any(|h| h == host) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Host header rejected (DNS rebinding guard)",
         ));
     }
     Ok(())
@@ -1731,18 +1837,32 @@ async fn serve_app_css() -> Response {
 }
 
 async fn query_snapshot(State(state): State<AppState>) -> Json<SnapshotResponse> {
+    let (repo_instance_id, mount_generation) = {
+        let k = state.kernel.lock().await;
+        (k.repo_instance_id.as_str().to_string(), k.mount_generation)
+    };
     let views = state.views.read().await;
     let (c1, inbox) = views.inbox.snapshot();
     let (_c2, diffs) = views.diffs.snapshot();
     Json(SnapshotResponse {
         cursor: c1,
+        repo_instance_id,
+        mount_generation,
         inbox,
         diffs,
     })
 }
 
 async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
-    let (repo_path, default_target_ref, state_dir, workspaces_dir, attempt_workspaces) = {
+    let (
+        repo_path,
+        repo_instance_id,
+        mount_generation,
+        default_target_ref,
+        state_dir,
+        workspaces_dir,
+        attempt_workspaces,
+    ) = {
         let k = state.kernel.lock().await;
         let ws_map: BTreeMap<u64, u64> = k
             .attempts
@@ -1751,6 +1871,8 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
             .collect();
         (
             k.authoritative_repo.to_string_lossy().to_string(),
+            k.repo_instance_id.as_str().to_string(),
+            k.mount_generation,
             k.default_target_ref().0.clone(),
             k.state_dir().to_string_lossy().to_string(),
             k.workspaces_dir().to_string_lossy().to_string(),
@@ -1803,6 +1925,8 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
     Json(ViewsResponse {
         cursor,
         repo_path,
+        repo_instance_id,
+        mount_generation,
         default_target_ref,
         state_dir,
         workspaces_dir,
@@ -1894,6 +2018,7 @@ async fn update_settings(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    check_optional_repo_binding_headers(&headers, &state).await?;
 
     let has_router_mode = raw_val.get("superagent_router_mode").is_some();
     let has_auto_dispatch = raw_val.get("superagent_auto_dispatch").is_some();
@@ -2087,6 +2212,8 @@ async fn test_api_provider(
         enable_tools: false,
         max_tool_steps: 1,
         mcp_servers: Vec::new(),
+        kernel_bridge: None,
+        driver_instance_id_override: None,
     };
 
     let result = test_api_provider_connection(&cfg).await;
@@ -2291,6 +2418,7 @@ async fn gc_work_item_workspaces(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     let target_wi = WorkItemId(work_item_id);
     let ws_candidates: Vec<(u64, WorkspaceId, bool)> = {
         let k = state.kernel.lock().await;
@@ -2702,6 +2830,826 @@ struct DriverTurnLaunch {
     auto_review: bool,
 }
 
+/// Host-bound bridge letting root API & CLI MCP turns invoke `spawn_worker_v3` without trusting LLM caller JSON (E2/F08/A04).
+#[derive(Clone)]
+pub struct ServerKernelToolBridge {
+    state: AppState,
+    parent_attempt_id: AttemptId,
+    attempt_epoch: AttemptEpoch,
+    turn_id: TurnId,
+    driver_instance_id: u64,
+    next_parent_turn_num: u32,
+    state_dir: PathBuf,
+    auth_repo: PathBuf,
+    parent_title: String,
+    parent_original_prompt: String,
+    parent_driver_kind: String,
+    parent_bot_id: Option<String>,
+    parent_sandbox_tier: SandboxTier,
+    parent_sandbox_iso: ade_proto::IsolationCapabilities,
+    parent_auto_review: bool,
+    parent_ws_path: PathBuf,
+}
+
+/// Ephemeral per-turn bridge session authenticated strictly by a 256-bit single-use token (never `X-ADE-Arbiter-Token`).
+pub struct WorkerBridgeSession {
+    pub bridge: ServerKernelToolBridge,
+    pub yielded_flag: Arc<AtomicBool>,
+    pub cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+/// RAII cleanup guard removing an ephemeral worker-bridge token when a turn exits.
+pub struct WorkerBridgeSessionGuard {
+    map: Arc<std::sync::Mutex<BTreeMap<String, WorkerBridgeSession>>>,
+    token: String,
+}
+
+impl Drop for WorkerBridgeSessionGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.map.lock() {
+            guard.remove(&self.token);
+        }
+    }
+}
+
+/// Registers a per-turn ephemeral worker-bridge session for CLI MCP / REST delegation or integration tests.
+#[allow(clippy::too_many_arguments)]
+pub fn register_worker_bridge_session(
+    state: &AppState,
+    parent_attempt_id: AttemptId,
+    attempt_epoch: AttemptEpoch,
+    turn_id: TurnId,
+    driver_instance_id: u64,
+    driver_kind: String,
+    ws_path: PathBuf,
+    state_dir: PathBuf,
+    auth_repo: PathBuf,
+    title: String,
+    original_prompt: String,
+    bot_id: Option<String>,
+    sandbox_tier: SandboxTier,
+    sandbox_iso: ade_proto::IsolationCapabilities,
+    auto_review: bool,
+    yielded_flag: Arc<AtomicBool>,
+    cancel_tx: Option<oneshot::Sender<()>>,
+) -> (String, WorkerBridgeSessionGuard) {
+    let token = generate_session_token();
+    let bridge = ServerKernelToolBridge {
+        state: state.clone(),
+        parent_attempt_id,
+        attempt_epoch,
+        turn_id,
+        driver_instance_id,
+        next_parent_turn_num: (turn_id.0 as u32).saturating_add(1),
+        state_dir,
+        auth_repo,
+        parent_title: title,
+        parent_original_prompt: original_prompt,
+        parent_driver_kind: driver_kind,
+        parent_bot_id: bot_id,
+        parent_sandbox_tier: sandbox_tier,
+        parent_sandbox_iso: sandbox_iso,
+        parent_auto_review: auto_review,
+        parent_ws_path: ws_path,
+    };
+    if let Ok(mut map) = state.worker_bridge_sessions.lock() {
+        map.insert(
+            token.clone(),
+            WorkerBridgeSession {
+                bridge,
+                yielded_flag,
+                cancel_tx,
+            },
+        );
+    }
+    let guard = WorkerBridgeSessionGuard {
+        map: state.worker_bridge_sessions.clone(),
+        token: token.clone(),
+    };
+    (token, guard)
+}
+
+async fn execute_spawn_worker_async(
+    bridge: ServerKernelToolBridge,
+    call_id: String,
+    prompt: String,
+    specialist: Option<SpecialistSpec>,
+    persist_bot_proposal: bool,
+) -> Result<SpawnWorkerOutcome, String> {
+    // #12: Refuse silent downgrade when ContainerOrRemote isolation is requested.
+    let effective_tier = specialist
+        .as_ref()
+        .map(|s| s.requested_tier.join(bridge.parent_sandbox_tier))
+        .unwrap_or(bridge.parent_sandbox_tier);
+    if effective_tier == SandboxTier::ContainerOrRemote {
+        return Err(
+            "ContainerOrRemote sandbox tier is not supported on this host; refusing silent downgrade"
+                .to_string(),
+        );
+    }
+    let settings_snap = bridge.state.settings.read().await.clone();
+    let creator_allowlist = bridge
+        .parent_bot_id
+        .as_deref()
+        .and_then(|bid| settings_snap.bots.iter().find(|b| b.id == bid))
+        .map(|b| b.allowed_repo_paths.clone())
+        .unwrap_or_default();
+    // #4: Enforce deny-all on disjoint repo allowlist intersection BEFORE spawning or persisting proposal.
+    let mut validated_specialist = specialist.clone();
+    if let Some(ref mut spec) = validated_specialist {
+        if !creator_allowlist.is_empty() {
+            if spec.allowed_repo_paths.is_empty() {
+                spec.allowed_repo_paths = creator_allowlist.clone();
+            } else {
+                spec.allowed_repo_paths
+                    .retain(|p| creator_allowlist.contains(p));
+                if spec.allowed_repo_paths.is_empty() {
+                    return Err(
+                        "specialist allowed_repo_paths has empty intersection with creator allowlist (deny-all)"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    // #10: Namespace call_id by (parent_attempt_id, turn_id, driver_instance_id) to prevent cross-attempt collisions (e.g. Gemini gem_0).
+    let namespaced_call_id = format!(
+        "a{}:t{}:d{}:{call_id}",
+        bridge.parent_attempt_id.0, bridge.turn_id.0, bridge.driver_instance_id
+    );
+    let req = SpawnWorkerRequest {
+        caller: ActorToolCaller {
+            attempt_id: bridge.parent_attempt_id,
+            attempt_epoch: bridge.attempt_epoch,
+            turn_id: bridge.turn_id,
+            driver_instance_id: bridge.driver_instance_id,
+            call_id: namespaced_call_id,
+        },
+        prompt: prompt.clone(),
+        specialist: validated_specialist.clone(),
+        persist_bot_proposal,
+    };
+    let mut outcome = {
+        let mut k = bridge.state.kernel.lock().await;
+        k.spawn_worker_v3(&req, CapSet::DEFAULT_LOCAL_SAFE, now_ms())
+            .map_err(|e| e.to_string())?
+    };
+    if persist_bot_proposal {
+        if let Some(spec) = validated_specialist.clone() {
+            let proposal_id = format!("prop-{}-{}", now_ms(), outcome.child_attempt_id.0);
+            let summary = format!("{}: {}", spec.name.trim(), spec.role.trim());
+            {
+                let mut store = bridge.state.chat_store.lock().await;
+                store.add_bot_proposal(crate::chat::BotProposalRecord {
+                    id: proposal_id.clone(),
+                    specialist: spec,
+                    summary,
+                    confirmed: false,
+                    created_bot_id: None,
+                    creator_bot_id: bridge.parent_bot_id.clone(),
+                    created_at_ms: now_ms(),
+                });
+                let _ = store.save();
+            }
+            let _ = bridge.state.chat_events.send("updated".to_string());
+            outcome.proposal_id = Some(proposal_id);
+        }
+    }
+    let child_id = outcome.child_attempt_id;
+    let bridge_bg = bridge.clone();
+    let child_prompt = match specialist {
+        Some(ref s) if !s.instructions.trim().is_empty() => {
+            format!(
+                "Specialist Role: {} ({})\nInstructions:\n{}\n\nTask:\n{}",
+                s.name, s.role, s.instructions, prompt
+            )
+        }
+        _ => prompt,
+    };
+    let child_driver = specialist
+        .as_ref()
+        .and_then(|s| s.driver_override.clone())
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| bridge.parent_driver_kind.clone());
+    tokio::spawn(async move {
+        run_child_worker_and_resume_parent(bridge_bg, child_id, child_driver, child_prompt).await;
+    });
+    Ok(outcome)
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeSpawnToolArgs {
+    prompt: String,
+    #[serde(default)]
+    specialist: Option<SpecialistSpec>,
+    #[serde(default)]
+    persist_bot_proposal: bool,
+    #[serde(default)]
+    call_id: Option<String>,
+}
+
+/// Loopback MCP JSON-RPC 2.0 endpoint for CLI harnesses (`initialize`, `tools/list`, single-use `tools/call`).
+async fn mcp_worker_bridge_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bridge_token): Path<String>,
+    Json(rpc): Json<serde_json::Value>,
+) -> Response {
+    if let Err((code, msg)) = verify_loopback_host(&headers, state.bound_port) {
+        return (code, msg).into_response();
+    }
+    let method = rpc.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let id = rpc.get("id").cloned().unwrap_or(serde_json::Value::Null);
+
+    let exists = state
+        .worker_bridge_sessions
+        .lock()
+        .map(|m| m.contains_key(&bridge_token))
+        .unwrap_or(false);
+    if !exists {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Invalid or consumed worker bridge token",
+        )
+            .into_response();
+    }
+
+    match method {
+        "initialize" => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "tomo-worker-bridge", "version": "2.1.0" }
+            }
+        }))
+        .into_response(),
+        "notifications/initialized" => StatusCode::NO_CONTENT.into_response(),
+        "tools/list" => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": [{
+                    "name": "spawn_worker",
+                    "description": "Delegate a subtask to a child worker attempt (immediately yields this turn until all children finish).",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "prompt": { "type": "string", "description": "Task instructions for the child worker" },
+                            "specialist": { "type": "object", "description": "Optional high-freedom SpecialistSpec override" },
+                            "persist_bot_proposal": { "type": "boolean", "description": "Optional proposal for 1-click persistent Bot creation" }
+                        },
+                        "required": ["prompt"]
+                    }
+                }]
+            }
+        }))
+        .into_response(),
+        "tools/call" => {
+            let tool_name = rpc
+                .pointer("/params/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if tool_name != "spawn_worker" {
+                return Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32601, "message": format!("Unknown tool '{tool_name}'") }
+                }))
+                .into_response();
+            }
+            let raw_args = rpc
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let args: BridgeSpawnToolArgs = match serde_json::from_value(raw_args) {
+                Ok(a) => a,
+                Err(e) => {
+                    return Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32602, "message": format!("Invalid arguments: {e}") }
+                    }))
+                    .into_response();
+                }
+            };
+            if args.prompt.trim().is_empty() {
+                return Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "prompt must not be empty" }
+                }))
+                .into_response();
+            }
+            // Atomically consume the single-use per-turn token BEFORE executing (zero replay, never hold mutex across .await).
+            let Some(mut session) = state
+                .worker_bridge_sessions
+                .lock()
+                .ok()
+                .and_then(|mut m| m.remove(&bridge_token))
+            else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "Worker bridge token already consumed",
+                )
+                    .into_response();
+            };
+            let call_id = args
+                .call_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("mcp-{}", generate_csp_nonce()));
+            match execute_spawn_worker_async(
+                session.bridge,
+                call_id,
+                args.prompt,
+                args.specialist,
+                args.persist_bot_proposal,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    session.yielded_flag.store(true, Ordering::SeqCst);
+                    if let Some(tx) = session.cancel_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    let encoded = serde_json::to_string(&outcome).unwrap_or_default();
+                    Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": encoded }],
+                            "isError": false
+                        }
+                    }))
+                    .into_response()
+                }
+                Err(e) => Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": format!("error: {e}") }],
+                        "isError": true
+                    }
+                }))
+                .into_response(),
+            }
+        }
+        _ => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: '{method}'") }
+        }))
+        .into_response(),
+    }
+}
+
+/// Loopback single-use REST endpoint mirroring `mcp_worker_bridge_route` for lightweight CLI wrappers.
+async fn rest_worker_bridge_spawn_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(bridge_token): Path<String>,
+    Json(args): Json<BridgeSpawnToolArgs>,
+) -> Response {
+    if let Err((code, msg)) = verify_loopback_host(&headers, state.bound_port) {
+        return (code, msg).into_response();
+    }
+    if args.prompt.trim().is_empty() {
+        return (StatusCode::BAD_REQUEST, "prompt must not be empty").into_response();
+    }
+    let Some(mut session) = state
+        .worker_bridge_sessions
+        .lock()
+        .ok()
+        .and_then(|mut m| m.remove(&bridge_token))
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Invalid or consumed worker bridge token",
+        )
+            .into_response();
+    };
+    let call_id = args
+        .call_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("rest-{}", generate_csp_nonce()));
+    match execute_spawn_worker_async(
+        session.bridge,
+        call_id,
+        args.prompt,
+        args.specialist,
+        args.persist_bot_proposal,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            session.yielded_flag.store(true, Ordering::SeqCst);
+            if let Some(tx) = session.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            Json(outcome).into_response()
+        }
+        Err(e) => (StatusCode::CONFLICT, e).into_response(),
+    }
+}
+
+impl std::fmt::Debug for ServerKernelToolBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerKernelToolBridge")
+            .field("parent_attempt_id", &self.parent_attempt_id)
+            .field("turn_id", &self.turn_id)
+            .field("driver_instance_id", &self.driver_instance_id)
+            .finish()
+    }
+}
+
+impl KernelToolBridge for ServerKernelToolBridge {
+    fn spawn_worker(
+        &self,
+        call_id: &str,
+        prompt: String,
+        specialist: Option<SpecialistSpec>,
+        persist_bot_proposal: bool,
+    ) -> Result<SpawnWorkerOutcome, String> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|e| format!("missing tokio runtime: {e}"))?;
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return Err("spawn_worker bridge requires multi-threaded runtime".to_string());
+        }
+        let bridge = self.clone();
+        let call_id_owned = call_id.to_string();
+        tokio::task::block_in_place(|| {
+            handle.block_on(execute_spawn_worker_async(
+                bridge,
+                call_id_owned,
+                prompt,
+                specialist,
+                persist_bot_proposal,
+            ))
+        })
+    }
+}
+
+async fn run_child_worker_and_resume_parent(
+    bridge: ServerKernelToolBridge,
+    child_id: AttemptId,
+    child_driver: String,
+    child_prompt: String,
+) {
+    let state = bridge.state.clone();
+    let ws_res = {
+        let mut k = state.kernel.lock().await;
+        k.start_attempt(child_id, now_ms())
+    };
+    let (_ws_id, ws_path) = match ws_res {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(child_id = child_id.0, error = %e, "failed to start child worker workspace");
+            if let Ok(dec) = AuthenticatedHumanDecision::from_verified_channel(
+                state.human_principal.clone(),
+                AuthMethod::IpcSessionSecret,
+            ) {
+                let mut k = state.kernel.lock().await;
+                let _ = k.abort_attempt_with_stop_confirmation(&dec, child_id, true, now_ms());
+            }
+            return;
+        }
+    };
+
+    let settings_snap = state.settings.read().await.clone();
+    // #2: Inherit full credential/state/repo deny-read isolation paths on child workers.
+    let mut child_denied_read_paths = vec![bridge.state_dir.clone(), bridge.auth_repo.clone()];
+    for p in canonical_settings_deny_paths(&state.settings_path) {
+        if !child_denied_read_paths.contains(&p) {
+            child_denied_read_paths.push(p);
+        }
+    }
+    // #3: Enforce effective capability ceiling by downgrading read-only specialists to ReviewerReadOnly tools.
+    let child_eff_cap = {
+        let k = state.kernel.lock().await;
+        k.cap_tree
+            .effective_cap(child_id)
+            .unwrap_or(CapSet::BOTTOM)
+    };
+    // #3: Grant Coder tools ONLY when BOTH write_worktree AND run_local_tool bits are held.
+    let child_role = if (child_eff_cap.0 & CapSet::CAP_WRITE_WORKTREE.0) != 0
+        && (child_eff_cap.0 & CapSet::CAP_RUN_LOCAL_TOOL.0) != 0
+    {
+        DriverRole::Coder
+    } else {
+        DriverRole::ReviewerReadOnly
+    };
+    let spec = TurnStartSpec {
+        attempt_id: child_id,
+        epoch: AttemptEpoch(1),
+        turn_id: TurnId(1),
+        work_dir: ws_path.clone(),
+        prompt: child_prompt.clone(),
+        role: child_role,
+        resume: None,
+        sandbox_tier: bridge.parent_sandbox_tier,
+        kernel_port: Some(state.bound_port),
+        denied_read_paths: child_denied_read_paths,
+        extra_writable_paths: Vec::new(),
+        binary_override: None,
+        keep_user_mcp: None,
+        auto_system_proxy: Some(settings_snap.auto_system_proxy),
+        proxy_env_overrides: settings_snap.proxy_env_overrides(),
+        mcp_config_path: None,
+        extra_env: BTreeMap::new(),
+    };
+    let mut worker_output = String::new();
+    let mut worker_ok = false;
+    let mut child_confirmed_stopped = true;
+    if child_driver == "mock" {
+        worker_output = format!(
+            "child worker #{} completed mock task: {}",
+            child_id.0,
+            child_prompt.chars().take(120).collect::<String>()
+        );
+        worker_ok = true;
+    } else if ApiVendor::from_driver_id(&child_driver).is_some() {
+        match build_api_turn_config(
+            &settings_snap,
+            &child_driver,
+            bridge.parent_bot_id.as_deref(),
+            None,
+            true,
+            Vec::new(),
+        ) {
+            Ok(mut api_cfg) => {
+                // Prevent recursive worker bombs inside child workers.
+                api_cfg.kernel_bridge = None;
+                api_cfg.driver_instance_id_override = None;
+                if let Ok(mut handler) = DirectApiDriver::new().start_api_turn(&spec, api_cfg) {
+                    let mut terminated = false;
+                    for _ in 0..1800 {
+                        while let Some(ev) = handler.poll_domain_event() {
+                            if let ActorEvent::TurnTerminated {
+                                exit_code, summary, ..
+                            } = ev.payload
+                            {
+                                worker_ok = exit_code == Some(0);
+                                if worker_output.is_empty() {
+                                    worker_output = summary;
+                                }
+                                terminated = true;
+                            }
+                        }
+                        if terminated {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    if !terminated {
+                        let _ = handler.cancel_turn();
+                    }
+                    // #5: Await physical stop confirmation before releasing lease or allowing GC.
+                    for _ in 0..40 {
+                        if handler.is_process_stopped() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    child_confirmed_stopped = handler.is_process_stopped();
+                    if let Some(v) = handler.verbatim_assistant_output() {
+                        if !v.trim().is_empty() {
+                            worker_output = v;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                worker_output = format!("child worker API config error: {e}");
+            }
+        }
+    } else if let Ok(sb) = select_sandbox_strict(bridge.parent_sandbox_tier) {
+        // Non-API CLI child workers run with NO MCP worker bridge (prevents recursive worker bombs).
+        let started = match child_driver.as_str() {
+            "claude" => ClaudeCodeDriver::new(bridge.parent_sandbox_iso.clone())
+                .start_live_turn_with_sandbox(&spec, sb),
+            "codex" => CodexDriver::new(bridge.parent_sandbox_iso.clone())
+                .start_live_turn_with_sandbox(&spec, sb),
+            "gemini" => GeminiDriver::new(bridge.parent_sandbox_iso.clone())
+                .start_live_turn_with_sandbox(&spec, sb),
+            "opencode" => OpenCodeDriver::new(bridge.parent_sandbox_iso.clone())
+                .start_live_turn_with_sandbox(&spec, sb),
+            "pi" => PiDriver::new(bridge.parent_sandbox_iso.clone())
+                .start_live_turn_with_sandbox(&spec, sb),
+            "cursor" => CursorDriver::new(bridge.parent_sandbox_iso.clone())
+                .start_live_turn_with_sandbox(&spec, sb),
+            other => Err(ade_harness::HarnessError::Driver(format!(
+                "unsupported child worker driver '{other}'"
+            ))),
+        };
+        match started {
+            Ok(mut handler) => {
+                let mut terminated = false;
+                for _ in 0..1800 {
+                    while let Some(ev) = handler.poll_domain_event() {
+                        if let ActorEvent::TurnTerminated {
+                            exit_code, summary, ..
+                        } = ev.payload
+                        {
+                            worker_ok = exit_code == Some(0);
+                            if worker_output.is_empty() {
+                                worker_output = summary;
+                            }
+                            terminated = true;
+                        }
+                    }
+                    if terminated {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if !terminated {
+                    let _ = handler.cancel_turn();
+                }
+                // #5: Await physical stop confirmation before releasing lease or allowing GC.
+                for _ in 0..40 {
+                    if handler.is_process_stopped() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                child_confirmed_stopped = handler.is_process_stopped();
+                if let Some(v) = handler.verbatim_assistant_output() {
+                    if !v.trim().is_empty() {
+                        worker_output = v;
+                    }
+                }
+            }
+            Err(e) => {
+                worker_output = format!("child worker CLI start error: {e}");
+            }
+        }
+    } else {
+        worker_output = format!("child worker sandbox unavailable for '{child_driver}'");
+    }
+
+    if worker_ok && child_confirmed_stopped {
+        if worker_output.trim().is_empty() {
+            worker_output = format!("child worker #{} completed", child_id.0);
+        }
+        let art_ref = ArtifactRef {
+            id: ArtifactId(format!("worker-return-{}", child_id.0)),
+            version: 1,
+            content_hash: Sha256::digest(worker_output.as_bytes()).into(),
+        };
+        let mut k = state.kernel.lock().await;
+        if let Ok((trust, _)) = k.publish_artifact(
+            art_ref.clone(),
+            "worker_report",
+            Principal::Attempt(child_id),
+            Vec::new(),
+            &worker_output,
+            TrustLevel::InternalDerived,
+            now_ms(),
+        ) {
+            let _ = k.complete_child_attempt(child_id, art_ref, trust, now_ms());
+        }
+    } else if let Ok(dec) = AuthenticatedHumanDecision::from_verified_channel(
+        state.human_principal.clone(),
+        AuthMethod::IpcSessionSecret,
+    ) {
+        let mut k = state.kernel.lock().await;
+        let _ = k.abort_attempt_with_stop_confirmation(
+            &dec,
+            child_id,
+            child_confirmed_stopped,
+            now_ms(),
+        );
+    }
+
+    let resumed = {
+        let mut k = state.kernel.lock().await;
+        k.resume_parent_from_children(bridge.parent_attempt_id, now_ms())
+    };
+    match resumed {
+        Ok(digest) => {
+            // #1: Wait for the yielded parent's old driver task to settle back to Idle, then
+            // atomically transition Idle -> Starting before launching the resumed driver.
+            let mut acquired_starting = false;
+            for _ in 0..120 {
+                let st_opt = {
+                    let mut ops = state.attempt_ops.lock().unwrap();
+                    match ops.get(&bridge.parent_attempt_id).copied() {
+                        None | Some(AttemptOpState::Idle) => {
+                            ops.insert(bridge.parent_attempt_id, AttemptOpState::Starting);
+                            Some(true)
+                        }
+                        Some(AttemptOpState::UnknownQuarantined) => Some(false),
+                        _ => None,
+                    }
+                };
+                match st_opt {
+                    Some(true) => {
+                        acquired_starting = true;
+                        break;
+                    }
+                    Some(false) => break,
+                    None => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+            }
+            if !acquired_starting {
+                let mut k = state.kernel.lock().await;
+                let _ = k.escalate_attempt_to_human(
+                    bridge.parent_attempt_id,
+                    WaitReason::RecoveryUnknown,
+                    "parent-resume-driver-busy",
+                    "Parent attempt resumed logically but could not acquire driver slot."
+                        .to_string(),
+                    now_ms(),
+                );
+                return;
+            }
+            // #1: Recheck kernel state after acquiring slot in case an intervening Abort cancelled parent.
+            let still_executing = {
+                let k = state.kernel.lock().await;
+                k.attempts
+                    .get(&bridge.parent_attempt_id)
+                    .map(|a| a.state == AttemptState::Executing)
+                    .unwrap_or(false)
+            };
+            if !still_executing {
+                if let Ok(mut ops) = state.attempt_ops.lock() {
+                    if ops.get(&bridge.parent_attempt_id).copied()
+                        == Some(AttemptOpState::Starting)
+                    {
+                        ops.insert(bridge.parent_attempt_id, AttemptOpState::Idle);
+                    }
+                }
+                return;
+            }
+            let summary_lines: Vec<String> = digest
+                .children
+                .iter()
+                .map(|c| {
+                    format!(
+                        "- Child #{} ({:?}, trust={:?}): {}",
+                        c.child_attempt_id.0, c.terminal_state, c.trust, c.summary
+                    )
+                })
+                .collect();
+            let resumed_prompt = format!(
+                "All delegated child workers for generation {} have finished:\n{}\n\nContinue completing the task:\n{}",
+                digest.delegation_gen.0,
+                summary_lines.join("\n"),
+                bridge.parent_original_prompt
+            );
+            let resume_launch = DriverTurnLaunch {
+                attempt_id: bridge.parent_attempt_id,
+                turn_num: bridge.next_parent_turn_num,
+                ws_path: bridge.parent_ws_path,
+                state_dir: bridge.state_dir,
+                auth_repo: bridge.auth_repo,
+                title: bridge.parent_title,
+                original_prompt: bridge.parent_original_prompt,
+                prompt: resumed_prompt,
+                last_diff_summary: None,
+                driver_kind: bridge.parent_driver_kind,
+                bot_id: bridge.parent_bot_id,
+                resume: None,
+                sandbox_tier: bridge.parent_sandbox_tier,
+                sandbox_iso: bridge.parent_sandbox_iso,
+                sandbox: None,
+                auto_review: bridge.parent_auto_review,
+            };
+            tokio::spawn(spawn_attempt_driver_task(state, resume_launch));
+        }
+        Err(err) => {
+            // #11: Surface stranded WaitingChildren parents explicitly in inbox instead of silently dropping errors.
+            let mut k = state.kernel.lock().await;
+            let still_waiting_and_all_done = k
+                .attempts
+                .get(&bridge.parent_attempt_id)
+                .filter(|p| p.state == AttemptState::WaitingChildren)
+                .map(|p| {
+                    k.attempts
+                        .values()
+                        .filter(|c| {
+                            c.parent_attempt_id == Some(p.id)
+                                && c.child_delegation_gen == Some(p.delegation_gen)
+                        })
+                        .all(|c| c.state.is_terminal())
+                })
+                .unwrap_or(false);
+            if still_waiting_and_all_done {
+                let _ = k.escalate_attempt_to_human(
+                    bridge.parent_attempt_id,
+                    WaitReason::BudgetExhausted,
+                    "parent-resume-blocked",
+                    format!(
+                        "Parent attempt could not auto-resume after child worker(s) finished: {err}"
+                    ),
+                    now_ms(),
+                );
+            }
+        }
+    }
+}
+
 async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
     let attempt_id = launch.attempt_id;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -2929,6 +3877,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
         let mut confirmed_stopped = true;
         let mut start_failed = false;
         let mut last_verbatim_output: Option<String> = None;
+        let mut turn_yielded = false;
 
         for attempt_pass in 0..2u8 {
             let pass_started = Instant::now();
@@ -3061,14 +4010,93 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             } else {
                 format!("{prompt_preamble}{turn_prompt_body}")
             };
-            let bot_mcp_specs = settings_snap.mcp_specs_for_bot(launch.bot_id.as_deref());
+            let mut bot_mcp_specs = settings_snap.mcp_specs_for_bot(launch.bot_id.as_deref());
             let mut mcp_cfg_guard: Option<TempMcpConfigGuard> = None;
+            let mut _worker_bridge_guard: Option<WorkerBridgeSessionGuard> = None;
+            let mut bridge_yield_rx: Option<oneshot::Receiver<()>> = None;
+            let bridge_yielded_flag = Arc::new(AtomicBool::new(false));
+            // #8: Only inject loopback HTTP MCP worker-bridge on LocalTrusted CLI turns
+            // (NativeLightweight Seatbelt intentionally blocks kernel_port; API turns use in-process ServerKernelToolBridge).
+            if ApiVendor::from_driver_id(&launch.driver_kind).is_none()
+                && launch.driver_kind != "mock"
+                && launch.sandbox_tier == SandboxTier::LocalTrusted
+            {
+                let drv_opt = {
+                    let mut k = state.kernel.lock().await;
+                    let is_root = k
+                        .attempts
+                        .get(&attempt_id)
+                        .map(|a| a.parent_attempt_id.is_none())
+                        .unwrap_or(false);
+                    if is_root {
+                        let drv_id = allocate_driver_instance_id();
+                        k.bind_active_turn(attempt_id, TurnId(u64::from(turn_num)), drv_id)
+                            .ok()
+                            .map(|_| drv_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(drv_id) = drv_opt {
+                    let (y_tx, y_rx) = oneshot::channel::<()>();
+                    let (btok, bguard) = register_worker_bridge_session(
+                        &state,
+                        attempt_id,
+                        AttemptEpoch(1),
+                        TurnId(u64::from(turn_num)),
+                        drv_id,
+                        launch.driver_kind.clone(),
+                        launch.ws_path.clone(),
+                        launch.state_dir.clone(),
+                        launch.auth_repo.clone(),
+                        launch.title.clone(),
+                        launch.original_prompt.clone(),
+                        launch.bot_id.clone(),
+                        launch.sandbox_tier,
+                        launch.sandbox_iso.clone(),
+                        launch.auto_review,
+                        bridge_yielded_flag.clone(),
+                        Some(y_tx),
+                    );
+                    let encoded_repo: String = launch
+                        .auth_repo
+                        .to_string_lossy()
+                        .bytes()
+                        .flat_map(|b| {
+                            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                                vec![b as char]
+                            } else {
+                                format!("%{b:02X}").chars().collect()
+                            }
+                        })
+                        .collect();
+                    bot_mcp_specs.push(McpServerSpec {
+                        id: "tomo-worker-bridge".to_string(),
+                        name: "TOMO Worker Bridge".to_string(),
+                        transport: McpTransport::Http,
+                        command: String::new(),
+                        args: Vec::new(),
+                        url: format!(
+                            "http://127.0.0.1:{}/api/v1/internal/mcp/worker-bridge/{btok}?repo={encoded_repo}",
+                            state.bound_port
+                        ),
+                        env: BTreeMap::new(),
+                    });
+                    bridge_yield_rx = Some(y_rx);
+                    _worker_bridge_guard = Some(bguard);
+                }
+            }
             let mcp_config_path = if !bot_mcp_specs.is_empty()
                 && ApiVendor::from_driver_id(&launch.driver_kind).is_none()
             {
-                let p = launch
-                    .state_dir
-                    .join(format!("mcp-{}-{}.json", attempt_id.0, turn_num));
+                // #8: Include random nonce so concurrent repos with identical attempt/turn IDs never collide.
+                let p = std::env::temp_dir().join(format!(
+                    "tomo-mcp-{}-{}-{}-{}.json",
+                    std::process::id(),
+                    attempt_id.0,
+                    turn_num,
+                    generate_csp_nonce()
+                ));
                 match write_mcp_config_json(&p, &bot_mcp_specs) {
                     Ok(()) => {
                         mcp_cfg_guard = Some(TempMcpConfigGuard { path: p.clone() });
@@ -3112,7 +4140,54 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                     true,
                     bot_mcp_specs,
                 ) {
-                    Ok(api_cfg) => DirectApiDriver::new().start_api_turn(&spec, api_cfg),
+                    Ok(mut api_cfg) => {
+                        let is_root = {
+                            let mut k = state.kernel.lock().await;
+                            let root = k
+                                .attempts
+                                .get(&attempt_id)
+                                .map(|a| a.parent_attempt_id.is_none())
+                                .unwrap_or(false);
+                            if root {
+                                let drv_id = allocate_driver_instance_id();
+                                if k.bind_active_turn(
+                                    attempt_id,
+                                    TurnId(u64::from(turn_num)),
+                                    drv_id,
+                                )
+                                .is_ok()
+                                {
+                                    Some(drv_id)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(drv_id) = is_root {
+                            api_cfg.driver_instance_id_override = Some(drv_id);
+                            api_cfg.kernel_bridge = Some(Arc::new(ServerKernelToolBridge {
+                                state: state.clone(),
+                                parent_attempt_id: attempt_id,
+                                attempt_epoch: AttemptEpoch(1),
+                                turn_id: TurnId(u64::from(turn_num)),
+                                driver_instance_id: drv_id,
+                                next_parent_turn_num: turn_num.saturating_add(1),
+                                state_dir: launch.state_dir.clone(),
+                                auth_repo: launch.auth_repo.clone(),
+                                parent_title: launch.title.clone(),
+                                parent_original_prompt: launch.original_prompt.clone(),
+                                parent_driver_kind: launch.driver_kind.clone(),
+                                parent_bot_id: launch.bot_id.clone(),
+                                parent_sandbox_tier: launch.sandbox_tier,
+                                parent_sandbox_iso: launch.sandbox_iso.clone(),
+                                parent_auto_review: launch.auto_review,
+                                parent_ws_path: launch.ws_path.clone(),
+                            }));
+                        }
+                        DirectApiDriver::new().start_api_turn(&spec, api_cfg)
+                    }
                     Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
                 }
             } else {
@@ -3280,14 +4355,37 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 if saw_terminated {
                     break;
                 }
+                if bridge_yielded_flag.load(Ordering::SeqCst) {
+                    turn_yielded = true;
+                    let _ = handler.cancel_turn();
+                    break;
+                }
                 tokio::select! {
                     _ = &mut cancel_rx => {
                         was_cancelled = true;
                         let _ = handler.cancel_turn();
                         break;
                     }
+                    res = async {
+                        match bridge_yield_rx.as_mut() {
+                            Some(rx) => Some(rx.await),
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        // #9: Clear receiver immediately so a dropped sender is never repolled.
+                        bridge_yield_rx = None;
+                        if matches!(res, Some(Ok(()))) {
+                            turn_yielded = true;
+                            let _ = handler.cancel_turn();
+                            break;
+                        }
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
+            }
+
+            if bridge_yielded_flag.load(Ordering::SeqCst) {
+                turn_yielded = true;
             }
 
             if !saw_terminated && !was_cancelled {
@@ -3305,6 +4403,9 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             confirmed_stopped = handler.is_process_stopped();
             if let Some(verbatim) = handler.verbatim_assistant_output() {
                 last_verbatim_output = Some(verbatim);
+            }
+            if matches!(handler.turn_outcome(), TurnOutcome::Yielded { .. }) {
+                turn_yielded = true;
             }
             drop(staged_att_guard);
 
@@ -3388,7 +4489,15 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
         // F-03(B): Keep `attempt_ops == Running` until ALL post-turn git snapshots and
         // WAL commits (`record_candidate_diff_and_attention` / `escalate_attempt_to_human`) finish!
         if !start_failed {
-            if was_cancelled {
+            if turn_yielded {
+                // E2/F05: Parent yielded turn to child worker(s) (API or CLI MCP bridge); skip snapshot & attention.
+                append_attempt_log(
+                    &state,
+                    attempt_id.0,
+                    "[worker] Parent attempt yielded turn while awaiting child worker(s)".to_string(),
+                )
+                .await;
+            } else if was_cancelled {
                 append_attempt_log(
                     &state,
                     attempt_id.0,
@@ -3676,8 +4785,9 @@ async fn launch_work_item_attempts(
             Box<dyn SandboxProvider>,
         );
         let mut launched: Vec<LaunchedCandidate> = Vec::with_capacity(drivers.len());
+        let mut validated_bots: Vec<Option<BotProfile>> = Vec::with_capacity(drivers.len());
         let mut admission_err: Option<(StatusCode, String)> = None;
-        for (idx, (drv, sb)) in drivers.iter().zip(sandboxes).enumerate() {
+        for idx in 0..drivers.len() {
             let bot_opt = match bots.get(idx).and_then(|b| b.as_ref()) {
                 Some(orig_bot) => {
                     // F-02: Hold settings read lock across kernel admission and verify LIVE bot
@@ -3727,34 +4837,70 @@ async fn launch_work_item_attempts(
                 }
                 None => None,
             };
-            let aid = match k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, ts) {
-                Ok(id) => id,
-                Err(e) => {
-                    admission_err = Some((StatusCode::BAD_REQUEST, e.to_string()));
-                    break;
-                }
-            };
-            let (ws_id, ws_path) = match k.start_attempt(aid, ts) {
-                Ok(v) => v,
-                Err(e) => {
-                    let _ = k.abort_attempt_with_stop_confirmation(&rollback_decision, aid, true, ts);
-                    admission_err = Some((StatusCode::BAD_REQUEST, e.to_string()));
-                    break;
-                }
-            };
-            // F-03(C): Reserve `Starting` atomically BEFORE releasing the `kernel` lock so
-            // concurrent Review/Abort/Verify cannot slip in between `start_attempt` and spawn!
-            {
-                let mut ops = state.attempt_ops.lock().unwrap();
-                if ops.get(&aid).copied() != Some(AttemptOpState::UnknownQuarantined) {
-                    ops.insert(aid, AttemptOpState::Starting);
+            validated_bots.push(bot_opt);
+        }
+
+        // E1/F01: Claim a Pending deferred DAG launch ONCE only after ALL live bots & tiers pass!
+        let mut claimed_deferred: Option<Vec<AttemptId>> = None;
+        if admission_err.is_none() {
+            let is_deferred_pending = k
+                .work_items
+                .get(&wid)
+                .and_then(|w| w.deferred_phase)
+                == Some(DeferredLaunchPhase::Pending);
+            if is_deferred_pending {
+                match k.claim_deferred_launch(wid, drivers.len() as u32, ts) {
+                    Ok(ids) => claimed_deferred = Some(ids),
+                    Err(e) => admission_err = Some((StatusCode::BAD_REQUEST, e.to_string())),
                 }
             }
-            launched.push((aid, ws_id, ws_path, drv.clone(), bot_opt, sb));
         }
-        // M15: Roll back every previously admitted candidate on partial batch failure;
-        // quarantine any candidate whose durable abort cannot be confirmed.
+
+        if admission_err.is_none() {
+            for (idx, ((drv, sb), bot_opt)) in drivers
+                .iter()
+                .zip(sandboxes)
+                .zip(validated_bots)
+                .enumerate()
+            {
+                let aid = if let Some(ref ids) = claimed_deferred {
+                    ids[idx]
+                } else {
+                    match k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, ts) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            admission_err = Some((StatusCode::BAD_REQUEST, e.to_string()));
+                            break;
+                        }
+                    }
+                };
+                let (ws_id, ws_path) = match k.start_attempt(aid, ts) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = k.abort_attempt_with_stop_confirmation(
+                            &rollback_decision,
+                            aid,
+                            true,
+                            ts,
+                        );
+                        admission_err = Some((StatusCode::BAD_REQUEST, e.to_string()));
+                        break;
+                    }
+                };
+                // F-03(C): Reserve `Starting` atomically BEFORE releasing the `kernel` lock so
+                // concurrent Review/Abort/Verify cannot slip in between `start_attempt` and spawn!
+                {
+                    let mut ops = state.attempt_ops.lock().unwrap();
+                    if ops.get(&aid).copied() != Some(AttemptOpState::UnknownQuarantined) {
+                        ops.insert(aid, AttemptOpState::Starting);
+                    }
+                }
+                launched.push((aid, ws_id, ws_path, drv.clone(), bot_opt, sb));
+            }
+        }
+        // M15 & #16: Roll back every previously admitted candidate AND any unstarted claimed deferred attempts.
         if let Some(err) = admission_err {
+            let started_count = launched.len();
             for (prev_aid, prev_ws, _, _, _, _) in launched {
                 let aborted_ok = k
                     .abort_attempt_with_stop_confirmation(&rollback_decision, prev_aid, true, ts)
@@ -3768,6 +4914,24 @@ async fn launch_work_item_attempts(
                     }
                 } else if let Ok(mut ops) = state.attempt_ops.lock() {
                     ops.insert(prev_aid, AttemptOpState::UnknownQuarantined);
+                }
+            }
+            if let Some(ref ids) = claimed_deferred {
+                for &unstarted_aid in ids.iter().skip(started_count) {
+                    // #16: Skip attempts already transitioned terminal (e.g. failed start_attempt rollback).
+                    let already_terminal = k
+                        .attempts
+                        .get(&unstarted_aid)
+                        .map(|a| a.state.is_terminal())
+                        .unwrap_or(true);
+                    if !already_terminal {
+                        let _ = k.abort_attempt_with_stop_confirmation(
+                            &rollback_decision,
+                            unstarted_aid,
+                            true,
+                            ts,
+                        );
+                    }
                 }
             }
             return Err(err);
@@ -3981,7 +5145,15 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
             }
             best
         };
-        let effective_iso = match select_admitted_sandbox(effective_tier, launch.trust) {
+        // #6: Use kernel-folded creation trust (never raw declared trust) for sandbox admission.
+        let live_trust = {
+            let k = state.kernel.lock().await;
+            k.work_items
+                .get(&launch.work_item_id)
+                .map(|w| w.trust)
+                .unwrap_or(launch.trust)
+        };
+        let effective_iso = match select_admitted_sandbox(effective_tier, live_trust) {
             Ok(sb) => sb.capabilities(),
             Err((_, err)) => {
                 let msg = format!(
@@ -4035,7 +5207,7 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
             &launch.prompt,
             &launch.drivers,
             &live_bots,
-            launch.trust,
+            live_trust,
             effective_tier,
             &effective_iso,
             launch.verify_program,
@@ -4330,8 +5502,30 @@ async fn create_task_internal(
         // F-03: Re-check shutting_down inside kernel lock so close_repo cannot miss new work items.
         reject_if_shutting_down(state)?;
         let target_ref = k.default_target_ref().clone();
-        let wid = k
-            .create_work_item(
+        let will_be_blocked = deps.iter().any(|d| {
+            k.work_items
+                .get(d)
+                .map(|w| w.state != WorkState::Succeeded)
+                .unwrap_or(true)
+        });
+        let wid = if will_be_blocked {
+            let recipe_digest = frozen_recipe
+                .as_ref()
+                .map(|r| r.recipe_hash)
+                .unwrap_or([0u8; 32]);
+            k.create_work_item_with_deferred_launch(
+                title.clone(),
+                target_ref.clone(),
+                trust,
+                deps,
+                (driver_list.len() as u32).max(3),
+                driver_list.len() as u32,
+                recipe_digest,
+                ts,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        } else {
+            k.create_work_item(
                 title.clone(),
                 target_ref.clone(),
                 trust,
@@ -4339,7 +5533,8 @@ async fn create_task_internal(
                 (driver_list.len() as u32).max(3),
                 ts,
             )
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        };
         if let Some(recipe) = frozen_recipe {
             k.set_work_item_recipe(wid, recipe)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -4358,6 +5553,11 @@ async fn create_task_internal(
             .get(&wid)
             .map(|w| w.state)
             .unwrap_or(WorkState::Runnable);
+        let effective_trust = k
+            .work_items
+            .get(&wid)
+            .map(|w| w.trust)
+            .unwrap_or(trust);
         let res = if w_state == WorkState::Blocked {
             pending.push(PendingDagLaunch {
                 work_item_id: wid,
@@ -4365,7 +5565,7 @@ async fn create_task_internal(
                 prompt: req.prompt.clone(),
                 drivers: driver_list.clone(),
                 bots: bot_profiles.clone(),
-                trust,
+                trust: effective_trust,
                 sandbox_tier: admitted_tier,
                 sandbox_iso: admitted_iso.clone(),
                 verify_program: verify_program.clone(),
@@ -4455,6 +5655,7 @@ async fn create_task(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     let outcome = create_task_internal(&state, req, false, None, None).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -4752,6 +5953,7 @@ async fn followup_attempt(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     let outcome = followup_attempt_internal(state, attempt_id, req.prompt, req.driver).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -5330,6 +6532,7 @@ async fn review_attempt(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     reject_if_shutting_down(&state)?;
 
     let req: ReviewRequest = if body.is_empty() {
@@ -5372,6 +6575,7 @@ async fn verify_and_merge_attempt(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     reject_if_shutting_down(&state)?;
 
     let req: VerifyMergeRequest = if body.is_empty() {
@@ -5702,6 +6906,7 @@ async fn arbiter_command(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
 
     let decision = AuthenticatedHumanDecision::from_verified_channel(
         state.human_principal.clone(),
@@ -5891,6 +7096,7 @@ async fn open_editor(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
 
     // F-11: Explicit CLI `--editor` override takes precedence over persisted settings.
     let editor_cmd = if let Some(ref cli_ed) = state.cli_overrides.editor {
@@ -7132,7 +8338,7 @@ fn resolve_channel_driver_and_model(settings: &UserSettings, channel_id: &str) -
 
 async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
     let settings = state.settings.read().await.clone();
-    let (messages, channel_budgets) = {
+    let (messages, channel_budgets, bot_proposals) = {
         let store = state.chat_store.lock().await;
         let msgs = store.messages().clone();
         let mut budgets = BTreeMap::new();
@@ -7166,7 +8372,7 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
                 ),
             );
         }
-        (msgs, budgets)
+        (msgs, budgets, store.bot_proposals().to_vec())
     };
     ChatStateResponse {
         superagent_router_mode: settings.superagent_router_mode,
@@ -7177,6 +8383,7 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
         pinned_channel_ids: settings.pinned_channel_ids,
         messages,
         channel_budgets,
+        bot_proposals,
     }
 }
 
@@ -7467,6 +8674,48 @@ async fn execute_dispatch_plan(
         match step.action {
             DispatchAction::DirectReply => {
                 step.status = DispatchStepStatus::Dispatched;
+            }
+            DispatchAction::CreateBot => {
+                // F07/F08: Never let a repo-restricted creator produce an unrestricted empty allowlist.
+                let creator_allowlist: Vec<String> = settings_snap
+                    .bots
+                    .iter()
+                    .find(|b| b.id == step.bot_id)
+                    .map(|b| b.allowed_repo_paths.clone())
+                    .unwrap_or_default();
+                let proposal_id = format!("prop-{}-{}", now_ms(), step.step_index);
+                let spec = ade_proto::SpecialistSpec {
+                    name: if step.bot_name.trim().is_empty() {
+                        step.title.clone()
+                    } else {
+                        step.bot_name.clone()
+                    },
+                    role: step.title.clone(),
+                    instructions: step.prompt.clone(),
+                    skills: Vec::new(),
+                    materials: Vec::new(),
+                    requested_cap_bits: ade_policy::CapSet::DEFAULT_LOCAL_SAFE.0,
+                    requested_tier: SandboxTier::NativeLightweight,
+                    allowed_repo_paths: creator_allowlist,
+                    driver_override: if step.driver.trim().is_empty() {
+                        None
+                    } else {
+                        Some(step.driver.clone())
+                    },
+                };
+                let mut store = state.chat_store.lock().await;
+                store.add_bot_proposal(crate::chat::BotProposalRecord {
+                    id: proposal_id,
+                    specialist: spec,
+                    summary: step.title.clone(),
+                    confirmed: false,
+                    created_bot_id: None,
+                    creator_bot_id: Some(step.bot_id.clone()),
+                    created_at_ms: now_ms(),
+                });
+                let _ = store.save();
+                step.status = DispatchStepStatus::Dispatched;
+                step.error = None;
             }
             DispatchAction::CreateProject => {
                 // Enforce bot repo allowlist before creating directories outside authorized repos.
@@ -8093,6 +9342,7 @@ async fn adopt_work_item_option(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     reject_if_shutting_down(&state)?;
 
     // B3: Reject blank expected_repo_path explicitly.
@@ -8378,42 +9628,12 @@ async fn adopt_work_item_option(
             sg.mark_side_effects_started();
         }
 
-        let mut reclaimed_siblings = 0usize;
-        for (sib, mut sib_guard) in sib_guards {
+        // #14: Stop sibling physical drivers first; commit non-code winner BEFORE aborting/GC'ing siblings!
+        let mut stopped_sibs = Vec::with_capacity(sib_guards.len());
+        for (sib, sib_guard) in sib_guards {
             let sib_stopped =
                 cancel_and_wait_driver_stop_with_fence(&state, sib, true).await;
-            if !sib_stopped {
-                sib_guard.disarm();
-                state
-                    .attempt_ops
-                    .lock()
-                    .unwrap()
-                    .insert(sib, AttemptOpState::UnknownQuarantined);
-                let mut k = state.kernel.lock().await;
-                let _ = k.abort_attempt_with_stop_confirmation(&decision, sib, false, now_ms());
-                continue;
-            }
-            let mut k = state.kernel.lock().await;
-            // M3: GC losing sibling ONLY after durable abort succeeds!
-            match k.abort_attempt_with_stop_confirmation(&decision, sib, true, now_ms()) {
-                Ok(()) => {
-                    if let Some(ws_id) = k.attempts.get(&sib).and_then(|a| a.workspace_id) {
-                        if k.safe_gc_workspace(ws_id, true, now_ms()).is_ok() {
-                            reclaimed_siblings += 1;
-                        }
-                    }
-                    sib_guard.complete_idle();
-                }
-                Err(_) => {
-                    sib_guard.disarm();
-                    drop(k);
-                    state
-                        .attempt_ops
-                        .lock()
-                        .unwrap()
-                        .insert(sib, AttemptOpState::UnknownQuarantined);
-                }
-            }
+            stopped_sibs.push((sib, sib_guard, sib_stopped));
         }
 
         let (meta_opt, reveal_map) = {
@@ -8459,11 +9679,11 @@ async fn adopt_work_item_option(
                 .map(|p| p.to_string_lossy().to_string())
         };
 
-        // B2 / B4 / M3 / M13: Recheck winner state, revision, AND downstream DAG dependents
-        // INSIDE the SAME `kernel` lock that performs winner archival!
         let has_code_diff = priv_out.has_code_diff.unwrap_or(true);
         let mut winner_aborted = false;
+        let mut winner_adopted_non_code = false;
         let mut winner_gc_ok = false;
+        let mut reclaimed_siblings = 0usize;
         {
             let mut k = state.kernel.lock().await;
             let live_winner = k.attempts.get(&win_aid).ok_or_else(|| {
@@ -8483,37 +9703,150 @@ async fn adopt_work_item_option(
                     ),
                 ));
             }
-            let has_dependents_now = k.work_items.values().any(|w| w.dependencies.contains(&wid));
-            let should_reclaim_winner =
-                !has_code_diff && !has_dependents_now && req.reclaim_winner_workspace;
-            if should_reclaim_winner {
-                match k.abort_attempt_with_stop_confirmation(&decision, win_aid, true, now_ms()) {
-                    Ok(()) => {
-                        winner_aborted = true;
-                        if let Some(ws_id) = k.attempts.get(&win_aid).and_then(|a| a.workspace_id) {
-                            winner_gc_ok = k.safe_gc_workspace(ws_id, true, now_ms()).is_ok();
-                        } else {
-                            winner_gc_ok = true;
+            if !has_code_diff {
+                let live_tree_opt = k
+                    .attempts
+                    .get(&win_aid)
+                    .and_then(|a| a.workspace_id)
+                    .and_then(|ws| k.workspaces.path(ws))
+                    .and_then(|p| ade_workspace::compute_working_tree_oid(p).ok());
+                if let Some(live_tree) = live_tree_opt {
+                    match k.adopt_attempt_non_code(
+                        &decision,
+                        win_aid,
+                        &live_tree,
+                        &live_tree,
+                        &handoff,
+                        now_ms(),
+                    ) {
+                        Ok(cancelled_sibs) => {
+                            winner_adopted_non_code = true;
+                            for (sib, mut sib_guard, sib_stopped) in stopped_sibs.drain(..) {
+                                if !sib_stopped {
+                                    sib_guard.disarm();
+                                    drop(k);
+                                    state
+                                        .attempt_ops
+                                        .lock()
+                                        .unwrap()
+                                        .insert(sib, AttemptOpState::UnknownQuarantined);
+                                    k = state.kernel.lock().await;
+                                    continue;
+                                }
+                                if cancelled_sibs.contains(&sib) {
+                                    if let Some(ws_id) =
+                                        k.attempts.get(&sib).and_then(|a| a.workspace_id)
+                                    {
+                                        if k.safe_gc_workspace(ws_id, true, now_ms()).is_ok() {
+                                            reclaimed_siblings += 1;
+                                        }
+                                    }
+                                }
+                                sib_guard.complete_idle();
+                            }
+                            if req.reclaim_winner_workspace {
+                                if let Some(ws_id) =
+                                    k.attempts.get(&win_aid).and_then(|a| a.workspace_id)
+                                {
+                                    winner_gc_ok =
+                                        k.safe_gc_workspace(ws_id, true, now_ms()).is_ok();
+                                } else {
+                                    winner_gc_ok = true;
+                                }
+                            }
+                        }
+                        Err(crate::error::KernelError::AdoptionRequiresVerifiedMerge(_)) => {
+                            // Workspace differs from authoritative base tree; fall through to code-diff sibling closure.
+                        }
+                        Err(e) => {
+                            for (_sib, mut sib_guard, _sib_stopped) in stopped_sibs.drain(..) {
+                                sib_guard.complete_idle();
+                            }
+                            win_op_guard.complete_idle();
+                            return Err((
+                                StatusCode::CONFLICT,
+                                format!("non-code adoption failed: {e}"),
+                            ));
                         }
                     }
-                    Err(e) => {
-                        win_op_guard.disarm();
+                }
+            }
+            if !winner_adopted_non_code {
+                for (sib, mut sib_guard, sib_stopped) in stopped_sibs.drain(..) {
+                    if !sib_stopped {
+                        sib_guard.disarm();
                         drop(k);
                         state
                             .attempt_ops
                             .lock()
                             .unwrap()
-                            .insert(win_aid, AttemptOpState::UnknownQuarantined);
-                        return Err((
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("failed to finalize winner archival: {e}"),
-                        ));
+                            .insert(sib, AttemptOpState::UnknownQuarantined);
+                        k = state.kernel.lock().await;
+                        let _ = k.abort_attempt_with_stop_confirmation(
+                            &decision,
+                            sib,
+                            false,
+                            now_ms(),
+                        );
+                        continue;
+                    }
+                    match k.abort_attempt_with_stop_confirmation(&decision, sib, true, now_ms()) {
+                        Ok(()) => {
+                            if let Some(ws_id) =
+                                k.attempts.get(&sib).and_then(|a| a.workspace_id)
+                            {
+                                if k.safe_gc_workspace(ws_id, true, now_ms()).is_ok() {
+                                    reclaimed_siblings += 1;
+                                }
+                            }
+                            sib_guard.complete_idle();
+                        }
+                        Err(_) => {
+                            sib_guard.disarm();
+                            drop(k);
+                            state
+                                .attempt_ops
+                                .lock()
+                                .unwrap()
+                                .insert(sib, AttemptOpState::UnknownQuarantined);
+                            k = state.kernel.lock().await;
+                        }
+                    }
+                }
+                if !has_code_diff {
+                    let has_dependents_now =
+                        k.work_items.values().any(|w| w.dependencies.contains(&wid));
+                    if !has_dependents_now && req.reclaim_winner_workspace {
+                        match k.abort_attempt_with_stop_confirmation(
+                            &decision,
+                            win_aid,
+                            true,
+                            now_ms(),
+                        ) {
+                            Ok(()) => {
+                                winner_aborted = true;
+                                winner_gc_ok = true;
+                            }
+                            Err(e) => {
+                                win_op_guard.disarm();
+                                drop(k);
+                                state
+                                    .attempt_ops
+                                    .lock()
+                                    .unwrap()
+                                    .insert(win_aid, AttemptOpState::UnknownQuarantined);
+                                return Err((
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    format!("failed to finalize winner archival: {e}"),
+                                ));
+                            }
+                        }
                     }
                 }
             }
         }
-        // B4: Never report a cancelled winner as mergeable even if GC failed afterwards!
-        let retained_for_merge = !winner_aborted;
+        // B4: Never report a non-code adopted or cancelled winner as mergeable!
+        let retained_for_merge = !winner_aborted && !winner_adopted_non_code;
 
         // M17: Stage ChatStore mutation on a clone and persist FIRST so a save failure
         // NEVER leaves half-committed in-memory state or falsely quarantines the winner!
@@ -8569,6 +9902,9 @@ async fn adopt_work_item_option(
         }
         if let Some(ch) = notify_ch {
             let _ = state.chat_events.send(ch);
+        }
+        if winner_adopted_non_code {
+            dispatch_unblocked_dag_launches(&state).await;
         }
 
         win_op_guard.complete_idle();
@@ -8655,6 +9991,7 @@ async fn put_shared_contract(
 ) -> Result<Json<ContractDetail>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
     let _lock = state.contracts_lock.lock().await;
     let mut detail = ContractStore::new(&state_dir)
@@ -8770,6 +10107,7 @@ async fn chat_post_message(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     reject_if_shutting_down(&state)?;
 
     validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -9009,6 +10347,7 @@ async fn chat_confirm_message(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
     reject_if_shutting_down(&state)?;
 
     let req: ConfirmChatMessageRequest = if body.is_empty() {
@@ -9248,6 +10587,160 @@ async fn chat_update_organization(
     })?
 }
 
+async fn confirm_bot_proposal_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+
+    let proposal = {
+        let store = state.chat_store.lock().await;
+        store
+            .bot_proposals()
+            .iter()
+            .find(|p| p.id == proposal_id)
+            .cloned()
+    }
+    .ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            format!("bot proposal '{proposal_id}' not found"),
+        )
+    })?;
+
+    if proposal.confirmed {
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "already_confirmed": true,
+            "proposal_id": proposal.id,
+            "bot_id": proposal.created_bot_id,
+        })));
+    }
+
+    let spec = &proposal.specialist;
+    let bot_id = format!("specialist-{}", proposal.id);
+    // Enforce 4-way capability meet (F07): requested ∩ settings_floor ∩ creator ∩ default_safe
+    let effective_cap = ade_policy::CapSet::effective_specialist(
+        ade_policy::CapSet(spec.requested_cap_bits),
+        ade_policy::CapSet::DEFAULT_LOCAL_SAFE,
+        ade_policy::CapSet::DEFAULT_LOCAL_SAFE,
+        ade_policy::CapSet::DEFAULT_LOCAL_SAFE,
+    );
+    if spec.requested_cap_bits != 0 && effective_cap == ade_policy::CapSet::BOTTOM {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "specialist capability floor denies requested capabilities".to_string(),
+        ));
+    }
+
+    let bot_profile = {
+        let mut settings = state.settings.write().await;
+        let tier_rank = |t: &str| match t {
+            "container" => SandboxTier::ContainerOrRemote,
+            "native" => SandboxTier::NativeLightweight,
+            _ => SandboxTier::LocalTrusted,
+        };
+        let mut effective_tier = spec
+            .requested_tier
+            .join(SandboxTier::NativeLightweight)
+            .join(tier_rank(&settings.default_sandbox_tier));
+        let mut effective_allowlist = spec.allowed_repo_paths.clone();
+        // #7: Re-validate live creator enablement, sandbox tier, and repo allowlist at confirm time.
+        if let Some(ref cid) = proposal.creator_bot_id {
+            let creator = settings
+                .bots
+                .iter()
+                .find(|b| b.id == *cid && b.enabled)
+                .ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        format!("creator bot '{cid}' is no longer enabled"),
+                    )
+                })?;
+            effective_tier = effective_tier.join(tier_rank(&creator.sandbox_tier));
+            if !creator.allowed_repo_paths.is_empty() {
+                if effective_allowlist.is_empty() {
+                    effective_allowlist = creator.allowed_repo_paths.clone();
+                } else {
+                    effective_allowlist.retain(|p| creator.allowed_repo_paths.contains(p));
+                    if effective_allowlist.is_empty() {
+                        return Err((
+                            StatusCode::FORBIDDEN,
+                            "specialist allowed_repo_paths no longer intersect live creator allowlist".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        // #12: Refuse silent downgrade from ContainerOrRemote to native.
+        if effective_tier == SandboxTier::ContainerOrRemote {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "ContainerOrRemote sandbox tier is not supported for persistent bot profiles; refusing silent downgrade"
+                    .to_string(),
+            ));
+        }
+        // Match `ALLOWED_SANDBOX_TIERS = ["native", "local"]` in settings.rs so persistence never corrupts settings!
+        let tier_str = match effective_tier {
+            SandboxTier::LocalTrusted => "local",
+            SandboxTier::NativeLightweight => "native",
+            SandboxTier::ContainerOrRemote => unreachable!("rejected above"),
+        };
+        let driver = spec
+            .driver_override
+            .clone()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| settings.default_driver.clone());
+        let bot = BotProfile {
+            id: bot_id.clone(),
+            name: spec.name.trim().chars().take(48).collect(),
+            role: spec.role.trim().chars().take(64).collect(),
+            avatar: "avatar-arch".to_string(),
+            driver,
+            sandbox_tier: tier_str.to_string(),
+            persona_prompt: spec.instructions.clone(),
+            enabled: true,
+            builtin: false,
+            default_repo_path: None,
+            allowed_repo_paths: effective_allowlist,
+            skills: spec.skills.clone(),
+            model_override: String::new(),
+            reasoning_effort: String::new(),
+        };
+        let mut to_save = settings.clone();
+        to_save.bots.push(bot.clone());
+        if let Err(err) = validate_settings(&to_save, validate_verify_program) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("bot proposal failed settings validation: {err}"),
+            ));
+        }
+        if let Err(err) = save_settings_atomic_detailed(&state.settings_path, &to_save) {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to save bot profile: {err}"),
+            ));
+        }
+        *settings = to_save;
+        bot
+    };
+
+    {
+        let mut store = state.chat_store.lock().await;
+        store.confirm_bot_proposal(&proposal_id, bot_id.clone());
+        let _ = store.save();
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "proposal_id": proposal_id,
+        "bot": bot_profile,
+    })))
+}
+
 pub fn build_router(state: AppState) -> Router {
     let allow_tauri_origin = state.allow_tauri_origin;
     let router = Router::new()
@@ -9280,6 +10773,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/arbiter/work-items/{work_item_id}/adopt",
             post(adopt_work_item_option),
         )
+        .route(
+            "/api/v1/arbiter/bots/proposals/{proposal_id}/confirm",
+            post(confirm_bot_proposal_route),
+        )
         .route("/api/v1/contracts", get(list_shared_contracts))
         .route(
             "/api/v1/contracts/{contract_id}",
@@ -9307,6 +10804,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/arbiter/command", post(arbiter_command))
         .route("/api/v1/arbiter/open-editor", post(open_editor))
+        // Wave E: Ephemeral per-turn CLI worker-bridge endpoints (256-bit single-use token auth)
+        .route(
+            "/api/v1/internal/mcp/worker-bridge/{bridge_token}",
+            post(mcp_worker_bridge_route),
+        )
+        .route(
+            "/api/v1/internal/worker-bridge/{bridge_token}/spawn",
+            post(rest_worker_bridge_spawn_route),
+        )
         // Wave 2: Authenticated IM Chat / SuperAgent Routes
         .route("/api/v1/chat/state", get(chat_get_state))
         .route(

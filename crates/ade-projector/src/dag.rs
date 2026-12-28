@@ -179,6 +179,90 @@ impl ViewProjector for DagTopologyProjector {
                     })
                 })
             }
+            KernelDomainEvent::WorkerSpawned {
+                parent_attempt_id,
+                child_attempt_id,
+                ..
+            } => (|| {
+                let wid = event.work_item_id?;
+                self.attempt_to_work.insert(child_attempt_id.0, wid.0);
+                let node = self.nodes.get_mut(&wid.0)?;
+                if let Some(p) = node
+                    .attempts
+                    .iter_mut()
+                    .find(|a| a.attempt_id == *parent_attempt_id)
+                {
+                    p.state = AttemptState::WaitingChildren;
+                }
+                let child = DagAttemptNode {
+                    attempt_id: *child_attempt_id,
+                    parent_attempt_id: Some(*parent_attempt_id),
+                    state: AttemptState::Queued,
+                };
+                if !node
+                    .attempts
+                    .iter()
+                    .any(|a| a.attempt_id == *child_attempt_id)
+                {
+                    node.attempts.push(child.clone());
+                    node.attempts.sort_by_key(|a| a.attempt_id.0);
+                }
+                Some(DagTopologyDelta::WorkNodeUpdated(node.clone()))
+            })(),
+            KernelDomainEvent::ChildReturned {
+                child_attempt_id, ..
+            } => (|| {
+                let wid_key = event
+                    .work_item_id
+                    .map(|w| w.0)
+                    .or_else(|| self.attempt_to_work.get(&child_attempt_id.0).copied())?;
+                let node = self.nodes.get_mut(&wid_key)?;
+                let attempt = node
+                    .attempts
+                    .iter_mut()
+                    .find(|a| a.attempt_id == *child_attempt_id)?;
+                attempt.state = AttemptState::Returned;
+                Some(DagTopologyDelta::AttemptNodeUpdated {
+                    work_item_id: node.work_item_id,
+                    attempt: attempt.clone(),
+                })
+            })(),
+            KernelDomainEvent::ParentResumedFromChildren {
+                parent_attempt_id, ..
+            } => (|| {
+                let wid_key = event
+                    .work_item_id
+                    .map(|w| w.0)
+                    .or_else(|| self.attempt_to_work.get(&parent_attempt_id.0).copied())?;
+                let node = self.nodes.get_mut(&wid_key)?;
+                let attempt = node
+                    .attempts
+                    .iter_mut()
+                    .find(|a| a.attempt_id == *parent_attempt_id)?;
+                attempt.state = AttemptState::Executing;
+                Some(DagTopologyDelta::AttemptNodeUpdated {
+                    work_item_id: node.work_item_id,
+                    attempt: attempt.clone(),
+                })
+            })(),
+            KernelDomainEvent::NonCodeDecisionAdopted {
+                winner_attempt_id, ..
+            } => (|| {
+                let wid_key = event
+                    .work_item_id
+                    .map(|w| w.0)
+                    .or_else(|| self.attempt_to_work.get(&winner_attempt_id.0).copied())?;
+                let node = self.nodes.get_mut(&wid_key)?;
+                let attempt = node
+                    .attempts
+                    .iter_mut()
+                    .find(|a| a.attempt_id == *winner_attempt_id)?;
+                attempt.state = AttemptState::Integrated;
+                Some(DagTopologyDelta::AttemptNodeUpdated {
+                    work_item_id: node.work_item_id,
+                    attempt: attempt.clone(),
+                })
+            })(),
             _ => None,
         };
 

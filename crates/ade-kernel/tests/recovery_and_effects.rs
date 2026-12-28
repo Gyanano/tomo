@@ -195,13 +195,19 @@ fn wal_halt_blocks_side_effects_and_unknown_schema_blocks_recovery() {
     assert!(rec.attention_required.iter().any(|a| a.reason == WaitReason::RecoveryUnknown));
 }
 
+use sha2::{Digest, Sha256};
+
+fn sha256_bytes(s: &str) -> [u8; 32] {
+    Sha256::digest(s.as_bytes()).into()
+}
+
 #[test]
 fn artifact_immutability_trust_propagation_and_patch_quarantine_no_redact() {
     let mut wal = WalStore::open_in_memory().unwrap();
     let ext_ref = ArtifactRef {
         id: ArtifactId("ticket".into()),
         version: 1,
-        content_hash: [0xAA; 32],
+        content_hash: sha256_bytes("external body"),
     };
     let (t1, q1) = wal
         .publish_artifact(
@@ -216,9 +222,18 @@ fn artifact_immutability_trust_propagation_and_patch_quarantine_no_redact() {
     assert_eq!(t1, TrustLevel::UntrustedExternal);
     assert!(!q1);
 
+    // #5: Forged content_hash mismatched with content MUST conflict
+    let mut forged_ref = ext_ref.clone();
+    forged_ref.id = ArtifactId("forged".into());
+    forged_ref.content_hash = [0xDD; 32];
+    assert!(matches!(
+        wal.publish_artifact(&forged_ref, "ticket", &Principal::Kernel, &[], "real body", TrustLevel::TrustedKernel),
+        Err(KernelError::ArtifactConflict(_))
+    ));
+
     // Same ref, different content hash MUST conflict (T3)
     let mut bad_ref = ext_ref.clone();
-    bad_ref.content_hash = [0xBB; 32];
+    bad_ref.content_hash = sha256_bytes("tamper");
     assert!(matches!(
         wal.publish_artifact(&bad_ref, "ticket", &Principal::Kernel, &[], "tamper", TrustLevel::TrustedKernel),
         Err(KernelError::ArtifactConflict(_))
@@ -229,7 +244,7 @@ fn artifact_immutability_trust_propagation_and_patch_quarantine_no_redact() {
     let patch_ref = ArtifactRef {
         id: ArtifactId("patch-1".into()),
         version: 1,
-        content_hash: [0xCC; 32],
+        content_hash: sha256_bytes(patch_text),
     };
     let (t2, q2) = wal
         .publish_artifact(

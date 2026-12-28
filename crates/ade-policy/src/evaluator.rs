@@ -141,8 +141,10 @@ pub fn evaluate_action(
         }
     }
 
-    // Check Phase 1 native ScopedGrant eligibility.
-    if effective_class.is_scoped_grant_allowed() {
+    // Check Phase 1 native ScopedGrant eligibility (strictly bounded by EffectiveCap per F07).
+    if effective_class.is_scoped_grant_allowed()
+        && ctx.effective_cap.contains(required_capability(effective_class))
+    {
         for g in ctx.grants {
             if g.action_class == effective_class
                 && g.policy_revision == ctx.policy_revision

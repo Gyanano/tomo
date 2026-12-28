@@ -3,6 +3,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RepoId(pub u64);
 
+/// Persistent WAL-bound repository instance identity (128-bit CSPRNG hex, v2.1 E7/F14).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RepoInstanceId(pub String);
+
+impl RepoInstanceId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Monotonic delegation generation per parent attempt (v2.1 E2/F04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DelegationGen(pub u64);
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct TargetRef(pub String);
 

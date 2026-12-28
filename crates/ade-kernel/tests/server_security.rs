@@ -4,6 +4,37 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 use ade_kernel::server::{build_router, generate_session_token, spawn_projector_pump, AppState};
+
+/// Test-only wrapper attaching live `(X-Tomo-Repo-Instance, X-Tomo-Mount-Gen)` headers when absent,
+/// preserving legacy HTTP tests while production `build_router` stays strictly fail-closed (#8).
+fn bound_router_for_legacy_test(state: AppState) -> axum::Router {
+    let bind_state = state.clone();
+    build_router(state).layer(axum::middleware::from_fn(
+        move |mut req: axum::extract::Request, next: axum::middleware::Next| {
+            let st = bind_state.clone();
+            async move {
+                if req.method() != axum::http::Method::OPTIONS {
+                    let (inst, gen) = {
+                        let k = st.kernel.lock().await;
+                        let (i, g) = k.repo_binding();
+                        (i.as_str().to_string(), g.to_string())
+                    };
+                    if !req.headers().contains_key("x-tomo-repo-instance") {
+                        if let Ok(v) = axum::http::HeaderValue::from_str(&inst) {
+                            req.headers_mut().insert("x-tomo-repo-instance", v);
+                        }
+                    }
+                    if !req.headers().contains_key("x-tomo-mount-gen") {
+                        if let Ok(v) = axum::http::HeaderValue::from_str(&gen) {
+                            req.headers_mut().insert("x-tomo-mount-gen", v);
+                        }
+                    }
+                }
+                next.run(req).await
+            }
+        },
+    ))
+}
 use ade_kernel::Kernel;
 use ade_policy::CapSet;
 use ade_proto::{
@@ -86,7 +117,7 @@ async fn arbiter_channel_enforces_host_origin_token_and_csp() {
     let _pump = spawn_projector_pump(state.clone());
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     // 1. GET / must enforce strict CSP blocking remote images/scripts/fonts
     let idx_resp = app
@@ -193,7 +224,7 @@ async fn arbiter_channel_enforces_host_origin_token_and_csp() {
     assert!(state.kernel.lock().await.wal.is_token_consumed(ade_proto::TokenId(1)).unwrap());
 
     // 6. Real ResolveUnknownEffect rejects overwriting a non-Unknown (Intent) effect
-    let r_bad_resolve = build_router(state.clone())
+    let r_bad_resolve = bound_router_for_legacy_test(state.clone())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -245,7 +276,7 @@ async fn readonly_websocket_streams_monotonic_cursor_deltas() {
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let router = build_router(state.clone());
+    let router = bound_router_for_legacy_test(state.clone());
     let server_task = tokio::spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
@@ -265,7 +296,7 @@ async fn readonly_websocket_streams_monotonic_cursor_deltas() {
     assert!(c1 > first_json["from_cursor_exclusive"].as_u64().unwrap());
 
     // Trigger authenticated mutation via HTTP POST and confirm cursor advances over WS
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
     let resp = app
         .oneshot(
             Request::builder()
@@ -320,7 +351,7 @@ async fn arbiter_tasks_views_and_verify_merge_keep_target_repo_clean() {
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     // 1. Verify rendered UI HTML references embedded dist assets, substitutes nonce, and has ZERO innerHTML
     let idx_resp = app
@@ -635,7 +666,7 @@ async fn mock_driver_refuses_preplanted_symlink_escape() {
     let port = 49201u16;
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     let resp = app
         .oneshot(
@@ -678,7 +709,7 @@ async fn static_dist_assets_and_csp_headers() {
     let port = 49210u16;
     let token = generate_session_token();
     let state = AppState::new(kernel, token, port, "echo".into(), "alice".into());
-    let app = build_router(state);
+    let app = bound_router_for_legacy_test(state);
 
     let idx = app
         .clone()
@@ -776,7 +807,7 @@ async fn parallel_drivers_and_dag_auto_dispatch() {
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     // 1. Create upstream WorkItem with explicit `drivers: ["mock", "mock"]`
     let up_resp = app
@@ -966,7 +997,7 @@ async fn live_diff_followup_and_readonly_review() {
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     // 1. Missing attempt live-diff -> 404
     let miss_ld = app
@@ -1518,7 +1549,7 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
         settings_path.clone(),
     );
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     // 1. GET /api/v1/query/settings returns defaults, path, detected lists, and kernel locks
     let get_resp = app
@@ -2186,7 +2217,7 @@ async fn cli_default_rejects_tauri_origin() {
         !state.allow_tauri_origin,
         "AppState::new MUST default allow_tauri_origin to false"
     );
-    let app = build_router(state);
+    let app = bound_router_for_legacy_test(state);
 
     for tauri_origin in ["tauri://localhost", "http://tauri.localhost"] {
         let resp = app
@@ -2263,7 +2294,7 @@ async fn tauri_origin_opt_in_accepts_tauri_cors_and_enforces_security() {
     let state =
         AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into()).with_tauri_origin();
     assert!(state.allow_tauri_origin);
-    let app = build_router(state);
+    let app = bound_router_for_legacy_test(state);
 
     for tauri_origin in ["tauri://localhost", "http://tauri.localhost"] {
         // 1. OPTIONS preflight returns 204 with exact echoed allowed origin (never *)
@@ -2293,7 +2324,7 @@ async fn tauri_origin_opt_in_accepts_tauri_cors_and_enforces_security() {
                 .headers()
                 .get(header::ACCESS_CONTROL_ALLOW_HEADERS)
                 .and_then(|v| v.to_str().ok()),
-            Some("Content-Type, X-ADE-Arbiter-Token, X-TOMO-Repo, X-TOMO-Filename")
+            Some("Content-Type, X-ADE-Arbiter-Token, X-TOMO-Repo, X-TOMO-Filename, X-Tomo-Repo-Instance, X-Tomo-Mount-Gen")
         );
         assert_eq!(
             preflight
@@ -2560,7 +2591,7 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     // 1. Default settings expose the 4 built-in Bots
     let settings_resp = app
@@ -3147,7 +3178,7 @@ async fn custom_avatar_upload_enforces_auth_magic_bytes_size_and_roundtrips() {
     let port = 49199u16;
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
-    let app = build_router(state);
+    let app = bound_router_for_legacy_test(state);
 
     // 1. Unauthenticated upload rejected
     let unauth = app
@@ -3304,7 +3335,7 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
         settings_path.clone(),
     );
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     // 1. All 4 /api/v1/chat/* routes MUST enforce token (401) & Origin (403)
     for (method, uri, body) in [
@@ -3916,7 +3947,7 @@ async fn superagent_auto_binds_node_test_recipe_and_kanban_tracks_waiting_human(
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
 
     let send_resp = app
         .clone()
@@ -4029,7 +4060,7 @@ async fn abort_clears_residual_inbox_and_bot_workspace_roundtrips() {
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
     let host = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
 
@@ -4260,7 +4291,7 @@ async fn wave_d_adopt_reclaims_sibling_reveals_attribution_and_contracts_roundtr
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
     let host = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
 
@@ -4721,7 +4752,7 @@ async fn wave_d_mock_compare_dispatch_publishes_anonymous_card_automatically() {
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
     let _pump = spawn_projector_pump(state.clone());
-    let app = build_router(state.clone());
+    let app = bound_router_for_legacy_test(state.clone());
     let host = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
 
