@@ -733,12 +733,20 @@ export interface LinearTrackerConfig {
   enabled: boolean;
   api_key: string;
   team_key: string;
+  team_keys?: string[];
 }
 
 export interface GitHubTrackerConfig {
   enabled: boolean;
   token: string;
   default_repo: string;
+  repos?: string[];
+}
+
+export interface TrackerScopeOption {
+  id: string;
+  label: string;
+  detail?: string;
 }
 
 export interface TrackerIntegrationsSettings {
@@ -781,6 +789,7 @@ export interface TrackerTestResult {
   latency_ms: number;
   message: string;
   count: number;
+  scopes?: TrackerScopeOption[];
 }
 
 export interface LogsTailResponse {

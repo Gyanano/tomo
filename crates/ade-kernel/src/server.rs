@@ -9,9 +9,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
     allocate_driver_instance_id, describe_effective_proxy, detect_installed_clis,
-    detect_installed_editors, fetch_github_issues, fetch_linear_issues, is_secret_env_key,
-    parse_editor_spec, probe_mcp_server, test_api_provider_connection, test_github_connection,
-    test_linear_connection, write_mcp_config_json, ApiTurnConfig, ApiVendor, ClaudeCodeDriver,
+    detect_installed_editors, detect_system_proxy_env, fetch_github_issues, fetch_linear_issues,
+    is_secret_env_key, parse_editor_spec, probe_mcp_server, test_api_provider_connection,
+    write_mcp_config_json, ApiTurnConfig, ApiVendor, ClaudeCodeDriver,
     CodexDriver, CursorDriver, DetectedEditor, DirectApiDriver, DriverRole, GeminiDriver,
     KernelToolBridge, McpServerSpec, McpTransport, OpenCodeDriver, PiDriver, SandboxProvider,
     TrackerProvider, TurnOutcome, TurnStartSpec,
@@ -2236,6 +2236,7 @@ struct TestTrackerRequest {
     #[serde(default)]
     api_key: String,
     #[serde(default)]
+    #[allow(dead_code)]
     team_or_repo: String,
 }
 
@@ -2243,6 +2244,389 @@ struct TestTrackerRequest {
 struct LogsTailQuery {
     #[serde(default)]
     lines: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct TrackerScopeOption {
+    id: String,
+    label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    detail: String,
+}
+
+fn sanitize_tracker_secret(msg: &str, secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return msg.to_string();
+    }
+    msg.replace(trimmed, "[REDACTED]")
+}
+
+fn build_tracker_http_client(
+    auto_system_proxy: bool,
+    proxy_env: &BTreeMap<String, String>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(15));
+    let detected = if auto_system_proxy {
+        detect_system_proxy_env()
+    } else {
+        BTreeMap::new()
+    };
+    let lookup = |upper: &str, lower: &str| -> Option<String> {
+        proxy_env
+            .get(upper)
+            .or_else(|| proxy_env.get(lower))
+            .or_else(|| detected.get(upper))
+            .or_else(|| detected.get(lower))
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(p) = lookup("HTTPS_PROXY", "https_proxy")
+        .or_else(|| lookup("ALL_PROXY", "all_proxy"))
+    {
+        builder = builder.proxy(
+            reqwest::Proxy::https(&p).map_err(|e| format!("invalid HTTPS proxy URL: {e}"))?,
+        );
+    }
+    if let Some(p) = lookup("HTTP_PROXY", "http_proxy")
+        .or_else(|| lookup("ALL_PROXY", "all_proxy"))
+    {
+        builder = builder.proxy(
+            reqwest::Proxy::http(&p).map_err(|e| format!("invalid HTTP proxy URL: {e}"))?,
+        );
+    }
+    if lookup("NO_PROXY", "no_proxy").is_some() {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("failed to construct HTTP client: {e}"))
+}
+
+fn parse_github_repos_response(val: &serde_json::Value) -> Result<Vec<TrackerScopeOption>, String> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "unexpected GitHub repositories response format".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(full_name) = item.get("full_name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let full_name = full_name.trim();
+        if full_name.is_empty() || out.iter().any(|x: &TrackerScopeOption| x.id == full_name) {
+            continue;
+        }
+        let is_private = item.get("private").and_then(|v| v.as_bool()).unwrap_or(false);
+        out.push(TrackerScopeOption {
+            id: full_name.to_string(),
+            label: full_name.to_string(),
+            detail: if is_private {
+                "private".to_string()
+            } else {
+                "public".to_string()
+            },
+        });
+    }
+    Ok(out)
+}
+
+fn parse_linear_teams_response(
+    val: &serde_json::Value,
+) -> Result<(String, Vec<TrackerScopeOption>), String> {
+    if let Some(errs) = val.get("errors").and_then(|v| v.as_array()) {
+        if let Some(first) = errs.first() {
+            let msg = first
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Linear GraphQL error");
+            return Err(msg.to_string());
+        }
+    }
+    let viewer = val
+        .pointer("/data/viewer/name")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.pointer("/data/viewer/email").and_then(|v| v.as_str()))
+        .unwrap_or("Linear")
+        .to_string();
+    let nodes = val
+        .pointer("/data/teams/nodes")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "unexpected Linear teams response format".to_string())?;
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let Some(key) = node.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || out.iter().any(|x: &TrackerScopeOption| x.id == key) {
+            continue;
+        }
+        let name = node
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key);
+        out.push(TrackerScopeOption {
+            id: key.to_string(),
+            label: format!("{name} ({key})"),
+            detail: key.to_string(),
+        });
+    }
+    Ok((viewer, out))
+}
+
+async fn verify_and_discover_github(
+    token: &str,
+    auto_system_proxy: bool,
+    proxy_env: &BTreeMap<String, String>,
+) -> serde_json::Value {
+    let started = Instant::now();
+    let tok = token.trim();
+    if tok.is_empty() {
+        return serde_json::json!({
+            "ok": false,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "message": "GitHub token is required",
+            "count": 0,
+            "scopes": [],
+        });
+    }
+    let client = match build_tracker_http_client(auto_system_proxy, proxy_env) {
+        Ok(c) => c,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": sanitize_tracker_secret(&e, tok),
+                "count": 0,
+                "scopes": [],
+            });
+        }
+    };
+    let auth = match HeaderValue::from_str(&format!("Bearer {tok}")) {
+        Ok(h) => h,
+        Err(_) => {
+            return serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": "GitHub token contains invalid header characters",
+                "count": 0,
+                "scopes": [],
+            });
+        }
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::USER_AGENT, HeaderValue::from_static("TOMO-ADE"));
+    headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static("application/vnd.github+json"),
+    );
+    headers.insert(header::AUTHORIZATION, auth);
+
+    let user_resp = match client
+        .get("https://api.github.com/user")
+        .headers(headers.clone())
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": sanitize_tracker_secret(&e.to_string(), tok),
+                "count": 0,
+                "scopes": [],
+            });
+        }
+    };
+    let user_status = user_resp.status();
+    let user_text = user_resp.text().await.unwrap_or_default();
+    if !user_status.is_success() {
+        return serde_json::json!({
+            "ok": false,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "message": format!(
+                "GitHub HTTP {}: {}",
+                user_status.as_u16(),
+                sanitize_tracker_secret(&user_text, tok)
+                    .chars()
+                    .take(180)
+                    .collect::<String>()
+            ),
+            "count": 0,
+            "scopes": [],
+        });
+    }
+    let login = serde_json::from_str::<serde_json::Value>(&user_text)
+        .ok()
+        .and_then(|v| v.get("login").and_then(|l| l.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "GitHub".to_string());
+
+    let repos_resp = match client
+        .get("https://api.github.com/user/repos?per_page=100&sort=updated&affiliation=owner,collaborator,organization_member")
+        .headers(headers)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": sanitize_tracker_secret(&e.to_string(), tok),
+                "count": 0,
+                "scopes": [],
+            });
+        }
+    };
+    let repos_status = repos_resp.status();
+    let repos_text = repos_resp.text().await.unwrap_or_default();
+    if !repos_status.is_success() {
+        return serde_json::json!({
+            "ok": false,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "message": format!(
+                "GitHub repos HTTP {}: {}",
+                repos_status.as_u16(),
+                sanitize_tracker_secret(&repos_text, tok)
+                    .chars()
+                    .take(180)
+                    .collect::<String>()
+            ),
+            "count": 0,
+            "scopes": [],
+        });
+    }
+    let scopes = serde_json::from_str::<serde_json::Value>(&repos_text)
+        .map_err(|e| e.to_string())
+        .and_then(|v| parse_github_repos_response(&v));
+    match scopes {
+        Ok(list) => {
+            let count = list.len();
+            serde_json::json!({
+                "ok": true,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": format!("GitHub connected (@{login}, {count} repos)"),
+                "count": count,
+                "scopes": list,
+            })
+        }
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "message": sanitize_tracker_secret(&e, tok),
+            "count": 0,
+            "scopes": [],
+        }),
+    }
+}
+
+async fn verify_and_discover_linear(
+    api_key: &str,
+    auto_system_proxy: bool,
+    proxy_env: &BTreeMap<String, String>,
+) -> serde_json::Value {
+    let started = Instant::now();
+    let key = api_key.trim();
+    if key.is_empty() {
+        return serde_json::json!({
+            "ok": false,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "message": "Linear API key is required",
+            "count": 0,
+            "scopes": [],
+        });
+    }
+    let client = match build_tracker_http_client(auto_system_proxy, proxy_env) {
+        Ok(c) => c,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": sanitize_tracker_secret(&e, key),
+                "count": 0,
+                "scopes": [],
+            });
+        }
+    };
+    let auth = match HeaderValue::from_str(key) {
+        Ok(h) => h,
+        Err(_) => {
+            return serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": "Linear API key contains invalid header characters",
+                "count": 0,
+                "scopes": [],
+            });
+        }
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::AUTHORIZATION, auth);
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+    let resp = match client
+        .post("https://api.linear.app/graphql")
+        .headers(headers)
+        .json(&serde_json::json!({
+            "query": "query { viewer { name email } teams(first: 100) { nodes { key name } } }"
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": sanitize_tracker_secret(&e.to_string(), key),
+                "count": 0,
+                "scopes": [],
+            });
+        }
+    };
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return serde_json::json!({
+            "ok": false,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "message": format!(
+                "Linear HTTP {}: {}",
+                status.as_u16(),
+                sanitize_tracker_secret(&text, key)
+                    .chars()
+                    .take(180)
+                    .collect::<String>()
+            ),
+            "count": 0,
+            "scopes": [],
+        });
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| e.to_string())
+        .and_then(|v| parse_linear_teams_response(&v));
+    match parsed {
+        Ok((viewer, list)) => {
+            let count = list.len();
+            serde_json::json!({
+                "ok": true,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": format!("Linear connected ({viewer}, {count} teams)"),
+                "count": count,
+                "scopes": list,
+            })
+        }
+        Err(e) => serde_json::json!({
+            "ok": false,
+            "latency_ms": started.elapsed().as_millis() as u64,
+            "message": sanitize_tracker_secret(&e, key),
+            "count": 0,
+            "scopes": [],
+        }),
+    }
 }
 
 async fn list_tracker_issues(
@@ -2268,19 +2652,78 @@ async fn list_tracker_issues(
             let Some((_, key)) = s.resolve_linear_api_key() else {
                 return Err((StatusCode::BAD_REQUEST, "Linear API key not configured".to_string()));
             };
-            fetch_linear_issues(
-                &key,
-                &s.trackers.linear.team_key,
-                &q.query,
-                &q.state,
-                s.auto_system_proxy,
-                &proxy_map,
-            )
-            .await
-            .map_err(|e| {
-                tracing::warn!(provider = "linear", error = %e, "failed to fetch Linear issues");
-                (StatusCode::BAD_GATEWAY, e)
-            })?
+            let teams = s.trackers.linear.effective_team_keys();
+            if teams.is_empty() {
+                fetch_linear_issues(
+                    &key,
+                    "",
+                    &q.query,
+                    &q.state,
+                    s.auto_system_proxy,
+                    &proxy_map,
+                )
+                .await
+                .map_err(|e| {
+                    tracing::warn!(provider = "linear", error = %e, "failed to fetch Linear issues");
+                    (StatusCode::BAD_GATEWAY, e)
+                })?
+            } else {
+                let sem = Arc::new(tokio::sync::Semaphore::new(4));
+                let mut set = tokio::task::JoinSet::new();
+                for team in teams.into_iter().take(15) {
+                    let sem = sem.clone();
+                    let key = key.clone();
+                    let query = q.query.clone();
+                    let state_filter = q.state.clone();
+                    let proxy_map = proxy_map.clone();
+                    let auto_proxy = s.auto_system_proxy;
+                    set.spawn(async move {
+                        let _permit = sem.acquire_owned().await.ok();
+                        let res = fetch_linear_issues(
+                            &key,
+                            &team,
+                            &query,
+                            &state_filter,
+                            auto_proxy,
+                            &proxy_map,
+                        )
+                        .await;
+                        (team, res)
+                    });
+                }
+                let mut merged = Vec::new();
+                let mut seen = BTreeSet::new();
+                let mut first_err: Option<String> = None;
+                let mut succeeded = 0usize;
+                while let Some(joined) = set.join_next().await {
+                    if let Ok((team, res)) = joined {
+                        match res {
+                            Ok(list) => {
+                                succeeded += 1;
+                                for item in list {
+                                    if seen.insert(item.id.clone()) {
+                                        merged.push(item);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(provider = "linear", team = %team, error = %e, "failed to fetch Linear team issues");
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                }
+                if succeeded == 0 {
+                    if let Some(err) = first_err {
+                        return Err((StatusCode::BAD_GATEWAY, err));
+                    }
+                }
+                merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                merged.truncate(100);
+                merged
+            }
         }
         TrackerProvider::GitHub => {
             if !s.trackers.github.enabled {
@@ -2290,25 +2733,68 @@ async fn list_tracker_issues(
                 .resolve_github_token()
                 .map(|(_, v)| v)
                 .unwrap_or_default();
-            if s.trackers.github.default_repo.trim().is_empty() {
+            let repos = s.trackers.github.effective_repos();
+            if repos.is_empty() {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    "GitHub default repository (owner/repo) is required".to_string(),
+                    "Select at least one GitHub repository".to_string(),
                 ));
             }
-            fetch_github_issues(
-                &tok,
-                &s.trackers.github.default_repo,
-                &q.query,
-                &q.state,
-                s.auto_system_proxy,
-                &proxy_map,
-            )
-            .await
-            .map_err(|e| {
-                tracing::warn!(provider = "github", error = %e, "failed to fetch GitHub issues");
-                (StatusCode::BAD_GATEWAY, e)
-            })?
+            let sem = Arc::new(tokio::sync::Semaphore::new(4));
+            let mut set = tokio::task::JoinSet::new();
+            for repo in repos.into_iter().take(20) {
+                let sem = sem.clone();
+                let tok = tok.clone();
+                let query = q.query.clone();
+                let state_filter = q.state.clone();
+                let proxy_map = proxy_map.clone();
+                let auto_proxy = s.auto_system_proxy;
+                set.spawn(async move {
+                    let _permit = sem.acquire_owned().await.ok();
+                    let res = fetch_github_issues(
+                        &tok,
+                        &repo,
+                        &query,
+                        &state_filter,
+                        auto_proxy,
+                        &proxy_map,
+                    )
+                    .await;
+                    (repo, res)
+                });
+            }
+            let mut merged = Vec::new();
+            let mut seen = BTreeSet::new();
+            let mut first_err: Option<String> = None;
+            let mut succeeded = 0usize;
+            while let Some(joined) = set.join_next().await {
+                if let Ok((repo, res)) = joined {
+                    match res {
+                        Ok(list) => {
+                            succeeded += 1;
+                            for item in list {
+                                if seen.insert((item.team_or_repo.clone(), item.id.clone())) {
+                                    merged.push(item);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(provider = "github", repo = %repo, error = %e, "failed to fetch GitHub repo issues");
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+            }
+            if succeeded == 0 {
+                if let Some(err) = first_err {
+                    return Err((StatusCode::BAD_GATEWAY, err));
+                }
+            }
+            merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            merged.truncate(100);
+            merged
         }
     };
     tracing::info!(provider = %provider.as_str(), count = issues.len(), "tracker issues fetched");
@@ -2341,12 +2827,7 @@ async fn test_tracker_provider(
             } else {
                 s.resolve_linear_api_key().map(|(_, v)| v).unwrap_or_default()
             };
-            let team = if req.team_or_repo.trim().is_empty() {
-                s.trackers.linear.team_key.clone()
-            } else {
-                req.team_or_repo.trim().to_string()
-            };
-            test_linear_connection(&key, &team, s.auto_system_proxy, &proxy_map).await
+            verify_and_discover_linear(&key, s.auto_system_proxy, &proxy_map).await
         }
         TrackerProvider::GitHub => {
             let tok = if !incoming_key.is_empty() && incoming_key != API_KEY_CLEAR_SENTINEL {
@@ -2354,16 +2835,13 @@ async fn test_tracker_provider(
             } else {
                 s.resolve_github_token().map(|(_, v)| v).unwrap_or_default()
             };
-            let repo = if req.team_or_repo.trim().is_empty() {
-                s.trackers.github.default_repo.clone()
-            } else {
-                req.team_or_repo.trim().to_string()
-            };
-            test_github_connection(&tok, &repo, s.auto_system_proxy, &proxy_map).await
+            verify_and_discover_github(&tok, s.auto_system_proxy, &proxy_map).await
         }
     };
-    tracing::info!(provider = %provider.as_str(), ok = result.ok, count = result.count, "tracker test finished");
-    Ok(Json(serde_json::to_value(result).unwrap_or_default()))
+    let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+    let count = result.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+    tracing::info!(provider = %provider.as_str(), ok, count, "tracker verify/discover finished");
+    Ok(Json(result))
 }
 
 async fn get_logs_tail(
@@ -11268,5 +11746,48 @@ mod tests {
             assert!(staged_dir_path.join(img_name).is_file());
         }
         assert!(!staged_dir_path.exists());
+    }
+
+    #[test]
+    fn tracker_discovery_parsers_and_secret_redaction() {
+        assert_eq!(
+            sanitize_tracker_secret("failed with ghp_secret123 here", "ghp_secret123"),
+            "failed with [REDACTED] here"
+        );
+        let gh_sample = serde_json::json!([
+            { "full_name": "acme/web", "private": true },
+            { "full_name": "acme/docs", "private": false },
+            { "full_name": "acme/web", "private": true }
+        ]);
+        let gh_scopes = parse_github_repos_response(&gh_sample).unwrap();
+        assert_eq!(gh_scopes.len(), 2);
+        assert_eq!(gh_scopes[0].id, "acme/web");
+        assert_eq!(gh_scopes[0].detail, "private");
+        assert_eq!(gh_scopes[1].detail, "public");
+
+        let lin_sample = serde_json::json!({
+            "data": {
+                "viewer": { "name": "Alice" },
+                "teams": {
+                    "nodes": [
+                        { "key": "ENG", "name": "Engineering" },
+                        { "key": "DES", "name": "Design" },
+                        { "key": "ENG", "name": "Engineering" }
+                    ]
+                }
+            }
+        });
+        let (viewer, lin_scopes) = parse_linear_teams_response(&lin_sample).unwrap();
+        assert_eq!(viewer, "Alice");
+        assert_eq!(lin_scopes.len(), 2);
+        assert_eq!(lin_scopes[0].id, "ENG");
+        assert_eq!(lin_scopes[0].label, "Engineering (ENG)");
+
+        let lin_err = serde_json::json!({
+            "errors": [{ "message": "Authentication required" }]
+        });
+        assert!(parse_linear_teams_response(&lin_err)
+            .unwrap_err()
+            .contains("Authentication required"));
     }
 }

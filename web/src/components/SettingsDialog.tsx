@@ -17,6 +17,7 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowsClockwise,
   ArrowSquareOut,
+  CaretDown,
   Check,
   Cpu,
   Eye,
@@ -27,6 +28,7 @@ import {
   Globe,
   LinkSimple,
   Lock,
+  MagnifyingGlass,
   PencilSimple,
   PlugCharging,
   Plus,
@@ -61,6 +63,7 @@ import {
   type ThemeMode,
   type TrackerIntegrationsSettings,
   type TrackerProviderId,
+  type TrackerScopeOption,
   type TrackerStatus,
   type TrackerTestResult,
   type UserSettings,
@@ -129,6 +132,264 @@ import {
   TabsTrigger,
 } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
+import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
+
+interface TrackerVerifyEntry {
+  checkedKey: string;
+  status: "idle" | "checking" | "valid" | "invalid";
+  message?: string;
+}
+
+const IDLE_TRACKER_VERIFY: TrackerVerifyEntry = {
+  checkedKey: "",
+  status: "idle",
+};
+
+function TrackerScopeMultiSelect({
+  options,
+  selected,
+  onChange,
+  placeholder,
+  allSelectedLabel,
+  countSummaryLabel,
+  emptyLabel,
+  selectAllLabel,
+  clearAllLabel,
+  searchPlaceholder,
+  disabled = false,
+  loading = false,
+  onOpenNeedLoad,
+}: {
+  options: TrackerScopeOption[];
+  selected: string[];
+  onChange: (next: string[]) => void;
+  placeholder: string;
+  allSelectedLabel: (count: number) => string;
+  countSummaryLabel: (first: string, more: number) => string;
+  emptyLabel: string;
+  selectAllLabel: string;
+  clearAllLabel: string;
+  searchPlaceholder: string;
+  disabled?: boolean;
+  loading?: boolean;
+  onOpenNeedLoad?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+
+  const mergedOptions = useMemo(() => {
+    const map = new Map<string, TrackerScopeOption>();
+    for (const opt of options) {
+      map.set(opt.id, opt);
+    }
+    for (const id of selected) {
+      if (!map.has(id)) {
+        map.set(id, { id, label: id });
+      }
+    }
+    return Array.from(map.values());
+  }, [options, selected]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return mergedOptions;
+    return mergedOptions.filter(
+      (o) =>
+        o.label.toLowerCase().includes(q) ||
+        o.id.toLowerCase().includes(q) ||
+        (o.detail ?? "").toLowerCase().includes(q),
+    );
+  }, [mergedOptions, query]);
+
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const allSelected =
+    mergedOptions.length > 0 &&
+    mergedOptions.every((opt) => selectedSet.has(opt.id));
+
+  const summary = useMemo(() => {
+    if (selected.length === 0) return placeholder;
+    if (mergedOptions.length > 1 && allSelected) {
+      return allSelectedLabel(selected.length);
+    }
+    const firstOpt = mergedOptions.find((o) => o.id === selected[0]);
+    const firstLabel = firstOpt?.label ?? selected[0];
+    if (selected.length === 1) return firstLabel;
+    return countSummaryLabel(firstLabel, selected.length - 1);
+  }, [
+    selected,
+    mergedOptions,
+    allSelected,
+    placeholder,
+    allSelectedLabel,
+    countSummaryLabel,
+  ]);
+
+  const toggleItem = (id: string) => {
+    if (selectedSet.has(id)) {
+      onChange(selected.filter((x) => x !== id));
+    } else {
+      onChange([...selected, id]);
+    }
+  };
+
+  const toggleAll = () => {
+    if (allSelected) {
+      onChange([]);
+    } else {
+      onChange(mergedOptions.map((o) => o.id));
+    }
+  };
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (next) {
+          onOpenNeedLoad?.();
+        } else {
+          setQuery("");
+        }
+      }}
+    >
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={disabled}
+          aria-expanded={open}
+          data-no-press-scale
+          className="h-8 w-full justify-between px-2.5 text-left font-mono text-[11px] font-normal"
+        >
+          <span
+            className={cn(
+              "min-w-0 truncate",
+              selected.length === 0 && "font-sans text-fg-subtle",
+            )}
+          >
+            {summary}
+          </span>
+          {loading ? (
+            <SpinnerGap className="ml-2 h-3.5 w-3.5 shrink-0 animate-spin text-fg-muted" />
+          ) : (
+            <CaretDown
+              className={cn(
+                "ml-2 h-3.5 w-3.5 shrink-0 text-fg-muted transition-transform duration-150",
+                open && "rotate-180",
+              )}
+            />
+          )}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        className="w-[var(--radix-popover-trigger-width)] min-w-[260px] p-2"
+      >
+        <div className="flex flex-col gap-2">
+          {mergedOptions.length > 0 && (
+            <div className="flex items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  checked={allSelected}
+                  onCheckedChange={toggleAll}
+                  aria-label={selectAllLabel}
+                />
+                <span
+                  onClick={toggleAll}
+                  className="cursor-pointer select-none text-[11px] font-medium text-fg"
+                >
+                  {selectAllLabel}
+                </span>
+              </div>
+              {selected.length > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => onChange([])}
+                  className="h-6 px-1.5 text-[10px] text-fg-muted hover:text-fg"
+                >
+                  {clearAllLabel}
+                </Button>
+              )}
+            </div>
+          )}
+
+          {mergedOptions.length > 6 && (
+            <div className="relative flex items-center">
+              <MagnifyingGlass className="pointer-events-none absolute left-2 h-3 w-3 text-fg-subtle" />
+              <Input
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={searchPlaceholder}
+                className="h-7 pl-6 text-[11px]"
+              />
+            </div>
+          )}
+
+          {mergedOptions.length > 0 && <Separator />}
+
+          {loading ? (
+            <div className="flex items-center justify-center gap-2 py-4 text-[11px] text-fg-muted">
+              <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+              <span>{placeholder}</span>
+            </div>
+          ) : filtered.length === 0 ? (
+            <div className="px-2 py-4 text-center text-[11px] text-fg-subtle">
+              {emptyLabel}
+            </div>
+          ) : (
+            <ScrollArea
+              className="max-h-56"
+              viewportClassName="max-h-56 [&>div]:!block"
+            >
+              <div className="flex flex-col gap-0.5 pr-1">
+                {filtered.map((opt) => {
+                  const checked = selectedSet.has(opt.id);
+                  return (
+                    <div
+                      key={opt.id}
+                      className="flex items-center gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-bg-hover"
+                    >
+                      <Checkbox
+                        checked={checked}
+                        onCheckedChange={() => toggleItem(opt.id)}
+                        aria-label={opt.label}
+                      />
+                      <div
+                        onClick={() => toggleItem(opt.id)}
+                        className="flex min-w-0 flex-1 cursor-pointer items-center justify-between gap-2"
+                      >
+                        <span className="min-w-0 truncate font-mono text-[11px] text-fg">
+                          {opt.label}
+                        </span>
+                        {opt.detail && (
+                          <Badge
+                            variant="neutral"
+                            className="shrink-0 px-1.5 py-0 text-[9px]"
+                          >
+                            {opt.detail}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </ScrollArea>
+          )}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
 
 const CUSTOM_MODEL_VALUE = "__custom_model__";
 
@@ -387,7 +648,7 @@ interface SettingsDialogProps {
   onSuperagentRouterModeChange?: (mode: SuperAgentRouterMode) => void;
   onLiveLanguageChange: (lang: LanguageSetting) => void;
   onLiveThemeChange: (theme: ThemeMode) => void;
-  onSave: (next: UserSettings) => Promise<void>;
+  onSave: (next: UserSettings) => Promise<boolean | void>;
   onRedetect: () => Promise<void>;
   onRequestCreateBot?: () => void;
   onReplayOnboarding?: () => void;
@@ -430,6 +691,7 @@ export function SettingsDialog({
   const [uploading, setUploading] = useState(false);
   const uploadEpoch = useRef(0);
   const wasOpenRef = useRef(false);
+  const pendingSyncAfterSaveRef = useRef(false);
   const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [modelsSubTab, setModelsSubTab] = useState<"cli" | "api">(initialModelsSubTab);
   const [pendingSandboxDowngrade, setPendingSandboxDowngrade] = useState(false);
@@ -466,6 +728,23 @@ export function SettingsDialog({
   const [trackerTestRes, setTrackerTestRes] = useState<
     Partial<Record<TrackerProviderId, TrackerTestResult>>
   >({});
+  const [trackerVerifyState, setTrackerVerifyState] = useState<
+    Record<TrackerProviderId, TrackerVerifyEntry>
+  >({
+    linear: IDLE_TRACKER_VERIFY,
+    github: IDLE_TRACKER_VERIFY,
+  });
+  const [trackerScopes, setTrackerScopes] = useState<
+    Record<TrackerProviderId, TrackerScopeOption[]>
+  >({
+    linear: [],
+    github: [],
+  });
+  const trackerVerifySeqRef = useRef<Record<TrackerProviderId, number>>({
+    linear: 0,
+    github: 0,
+  });
+  const githubAutoLoadedRef = useRef(false);
   const [testingMcpId, setTestingMcpId] = useState<string | null>(null);
   const [mcpTestRes, setMcpTestRes] = useState<Record<string, McpProbeResult>>({});
   const mcpList = draft.mcp_servers ?? [];
@@ -548,17 +827,35 @@ export function SettingsDialog({
         enabled: false,
         api_key: "",
         team_key: "",
+        team_keys: [],
         ...(draft.trackers?.linear ?? {}),
       },
       github: {
         enabled: false,
         token: "",
         default_repo: "",
+        repos: [],
         ...(draft.trackers?.github ?? {}),
       },
     }),
     [draft.trackers],
   );
+
+  const effectiveLinearTeams = useMemo(() => {
+    const list = (trackers.linear.team_keys ?? []).map((x) => x.trim()).filter(Boolean);
+    if (list.length > 0) return list;
+    const single = trackers.linear.team_key.trim();
+    return single ? [single] : [];
+  }, [trackers.linear.team_keys, trackers.linear.team_key]);
+
+  const effectiveGithubRepos = useMemo(() => {
+    const list = (trackers.github.repos ?? [])
+      .map((x) => x.trim().replace(/^\/+|\/+$/g, ""))
+      .filter(Boolean);
+    if (list.length > 0) return list;
+    const single = trackers.github.default_repo.trim().replace(/^\/+|\/+$/g, "");
+    return single ? [single] : [];
+  }, [trackers.github.repos, trackers.github.default_repo]);
 
   const updateTracker = (
     provider: TrackerProviderId,
@@ -570,12 +867,14 @@ export function SettingsDialog({
         enabled: false,
         api_key: "",
         team_key: "",
+        team_keys: [],
         ...(prev.trackers?.linear ?? {}),
       };
       const gh = {
         enabled: false,
         token: "",
         default_repo: "",
+        repos: [],
         ...(prev.trackers?.github ?? {}),
       };
       return {
@@ -607,34 +906,92 @@ export function SettingsDialog({
     }
   };
 
-  const handleTestTracker = async (provider: TrackerProviderId) => {
-    if (!hasToken || testingTracker) return;
+  const runTrackerVerify = async (
+    provider: TrackerProviderId,
+    overrideKey?: string,
+  ) => {
+    if (!hasToken) return;
+    const rawKey = (
+      overrideKey !== undefined
+        ? overrideKey
+        : provider === "linear"
+          ? trackers.linear.api_key
+          : trackers.github.token
+    ).trim();
+    const seq = ++trackerVerifySeqRef.current[provider];
+    setTrackerVerifyState((prev) => ({
+      ...prev,
+      [provider]: { checkedKey: rawKey, status: "checking" },
+    }));
     setTestingTracker(provider);
     try {
       const res = await testTrackerProvider(token, {
         provider,
-        api_key:
-          provider === "linear" ? trackers.linear.api_key : trackers.github.token,
-        team_or_repo:
-          provider === "linear"
-            ? trackers.linear.team_key
-            : trackers.github.default_repo,
+        api_key: rawKey,
+        team_or_repo: "",
       });
+      if (trackerVerifySeqRef.current[provider] !== seq) return;
       setTrackerTestRes((prev) => ({ ...prev, [provider]: res }));
+      if (res.ok) {
+        setTrackerVerifyState((prev) => ({
+          ...prev,
+          [provider]: { checkedKey: rawKey, status: "valid", message: res.message },
+        }));
+        setTrackerScopes((prev) => ({
+          ...prev,
+          [provider]: res.scopes ?? [],
+        }));
+      } else {
+        setTrackerVerifyState((prev) => ({
+          ...prev,
+          [provider]: { checkedKey: rawKey, status: "invalid", message: res.message },
+        }));
+        if (rawKey.length > 0 && rawKey !== API_KEY_CLEAR_SENTINEL) {
+          setTrackerScopes((prev) => ({ ...prev, [provider]: [] }));
+        }
+      }
     } catch (err) {
+      if (trackerVerifySeqRef.current[provider] !== seq) return;
+      const msg = err instanceof Error ? err.message : String(err);
       setTrackerTestRes((prev) => ({
         ...prev,
         [provider]: {
           ok: false,
           latency_ms: 0,
-          message: err instanceof Error ? err.message : String(err),
+          message: msg,
           count: 0,
+          scopes: [],
         },
       }));
+      setTrackerVerifyState((prev) => ({
+        ...prev,
+        [provider]: { checkedKey: rawKey, status: "invalid", message: msg },
+      }));
+      if (rawKey.length > 0 && rawKey !== API_KEY_CLEAR_SENTINEL) {
+        setTrackerScopes((prev) => ({ ...prev, [provider]: [] }));
+      }
     } finally {
-      setTestingTracker(null);
+      if (trackerVerifySeqRef.current[provider] === seq) {
+        setTestingTracker((cur) => (cur === provider ? null : cur));
+      }
     }
   };
+
+  const handleTestTracker = (provider: TrackerProviderId) =>
+    runTrackerVerify(provider);
+
+  const isTrackerKeyBlocked = (provider: TrackerProviderId): boolean => {
+    const raw = (
+      provider === "linear" ? trackers.linear.api_key : trackers.github.token
+    ).trim();
+    if (raw === "" || raw === API_KEY_CLEAR_SENTINEL) return false;
+    const st = trackerVerifyState[provider];
+    return !(st.status === "valid" && st.checkedKey === raw);
+  };
+
+  const linearKeyBlocked = isTrackerKeyBlocked("linear");
+  const githubKeyBlocked = isTrackerKeyBlocked("github");
+  const anyTrackerKeyBlocked = linearKeyBlocked || githubKeyBlocked;
 
   const handleOpenLogs = async () => {
     setLogsDialogOpen(true);
@@ -656,6 +1013,7 @@ export function SettingsDialog({
     setUploading(false);
     if (!open) {
       wasOpenRef.current = false;
+      pendingSyncAfterSaveRef.current = false;
       return;
     }
     if (wasOpenRef.current) return;
@@ -684,7 +1042,71 @@ export function SettingsDialog({
       argsMap[wf.id] = formatArgs(wf.verify_args);
     }
     setWfArgsDraft(argsMap);
+    trackerVerifySeqRef.current = { linear: 0, github: 0 };
+    githubAutoLoadedRef.current = false;
+    setTrackerVerifyState({
+      linear: IDLE_TRACKER_VERIFY,
+      github: IDLE_TRACKER_VERIFY,
+    });
+    setTrackerScopes({ linear: [], github: [] });
+    setTrackerTestRes({});
   }, [open, settings, initialTab]);
+
+  // Re-sync draft from the redacted server-returned settings right after a successful Save
+  // so `isDirty` returns to false immediately while preserving loaded tracker scopes/badges.
+  useEffect(() => {
+    if (!open || !pendingSyncAfterSaveRef.current || !settings) return;
+    pendingSyncAfterSaveRef.current = false;
+    const base = cloneSettings(settings);
+    base.language = currentLanguage;
+    base.theme = currentTheme;
+    setDraft(base);
+    setVerifyArgsText(formatArgs(base.default_verify_args));
+    const argsMap: Record<string, string> = {};
+    for (const wf of base.workflows) {
+      argsMap[wf.id] = formatArgs(wf.verify_args);
+    }
+    setWfArgsDraft(argsMap);
+  }, [open, settings, currentLanguage, currentTheme]);
+
+  // Auto-verify GitHub token after 2.5s of idle (since GitHub needs repo discovery).
+  useEffect(() => {
+    if (!open || tab !== "trackers" || selectedTracker !== "github" || !hasToken) {
+      return;
+    }
+    const raw = trackers.github.token.trim();
+    if (raw === "" || raw === API_KEY_CLEAR_SENTINEL) {
+      if (
+        !githubAutoLoadedRef.current &&
+        (trackerStatus.github?.source === "saved" ||
+          trackerStatus.github?.source === "env") &&
+        trackerScopes.github.length === 0
+      ) {
+        githubAutoLoadedRef.current = true;
+        void runTrackerVerify("github", "");
+      }
+      return;
+    }
+    const st = trackerVerifyState.github;
+    if (
+      st.checkedKey === raw &&
+      (st.status === "valid" || st.status === "invalid" || st.status === "checking")
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void runTrackerVerify("github", raw);
+    }, 2500);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    open,
+    tab,
+    selectedTracker,
+    trackers.github.token,
+    hasToken,
+    trackerStatus.github?.source,
+  ]);
 
   const effectiveBaseline = useMemo<UserSettings>(() => {
     return settings ?? makeFallbackSettings(currentLanguage, currentTheme);
@@ -819,11 +1241,28 @@ export function SettingsDialog({
     onLiveThemeChange(base.theme);
     setEditingWorkflowId(null);
     setEditingBotId(null);
+    trackerVerifySeqRef.current = { linear: 0, github: 0 };
+    githubAutoLoadedRef.current = false;
+    setTrackerVerifyState({
+      linear: IDLE_TRACKER_VERIFY,
+      github: IDLE_TRACKER_VERIFY,
+    });
+    setTrackerScopes({ linear: [], github: [] });
+    setTrackerTestRes({});
   };
 
   const handleSave = async () => {
     if (!hasToken || uploading) return;
-    await onSave(normalizedDraft);
+    if (anyTrackerKeyBlocked) {
+      toast.error(t("settings.trackerVerifyRequired"));
+      return;
+    }
+    pendingSyncAfterSaveRef.current = true;
+    const ok = await onSave(normalizedDraft);
+    if (ok === false) {
+      pendingSyncAfterSaveRef.current = false;
+      return;
+    }
     setEditingWorkflowId(null);
     setEditingBotId(null);
   };
@@ -1523,8 +1962,8 @@ export function SettingsDialog({
                               </Badge>
                             )}
                           </div>
-                          {isDirty && (
-                            <div className="flex items-center gap-1.5">
+                          <div className="flex items-center gap-1.5">
+                            {isDirty && (
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -1533,16 +1972,16 @@ export function SettingsDialog({
                               >
                                 {t("settings.reset")}
                               </Button>
-                              <Button
-                                variant="default"
-                                size="sm"
-                                disabled={!hasToken || saving || uploading}
-                                onClick={() => void handleSave()}
-                              >
-                                {saving ? t("settings.saving") : t("settings.save")}
-                              </Button>
-                            </div>
-                          )}
+                            )}
+                            <Button
+                              variant={isDirty ? "default" : "secondary"}
+                              size="sm"
+                              disabled={!hasToken || saving || uploading || !isDirty}
+                              onClick={() => void handleSave()}
+                            >
+                              {saving ? t("settings.saving") : t("settings.save")}
+                            </Button>
+                          </div>
                         </div>
                       </Card>
                     );
@@ -1682,20 +2121,48 @@ export function SettingsDialog({
                     </div>
                     <div className="flex flex-col gap-1.5">
                       <label className="text-[11px] font-medium text-fg-muted">
-                        {t("settings.linearTeamKey")}
+                        {t("settings.linearTeamsLabel")}
                       </label>
-                      <Input
-                        disabled={!canEditServerFields}
-                        value={trackers.linear.team_key}
-                        onChange={(e) =>
-                          updateTracker("linear", { team_key: e.target.value })
+                      <TrackerScopeMultiSelect
+                        options={trackerScopes.linear}
+                        selected={effectiveLinearTeams}
+                        onChange={(next) =>
+                          updateTracker("linear", {
+                            team_keys: next,
+                            team_key: next.length === 1 ? next[0] : "",
+                          })
                         }
-                        placeholder="ENG"
-                        className="h-8 font-mono text-[11px]"
+                        disabled={!canEditServerFields}
+                        loading={
+                          trackerVerifyState.linear.status === "checking"
+                        }
+                        placeholder={t("settings.linearTeamsPlaceholder")}
+                        allSelectedLabel={(count) =>
+                          t("settings.linearTeamsAllSelected", { count })
+                        }
+                        countSummaryLabel={(first, more) =>
+                          t("settings.githubReposCount", { first, more })
+                        }
+                        emptyLabel={t("settings.scopeEmpty")}
+                        selectAllLabel={t("settings.scopeSelectAll")}
+                        clearAllLabel={t("settings.scopeClearAll")}
+                        searchPlaceholder={t("settings.scopeSearchPlaceholder")}
+                        onOpenNeedLoad={() => {
+                          const raw = trackers.linear.api_key.trim();
+                          if (
+                            raw === "" &&
+                            (trackerStatus.linear?.source === "saved" ||
+                              trackerStatus.linear?.source === "env") &&
+                            trackerScopes.linear.length === 0 &&
+                            trackerVerifyState.linear.status !== "checking"
+                          ) {
+                            void runTrackerVerify("linear", "");
+                          }
+                        }}
                       />
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
                           variant="outline"
                           size="sm"
@@ -1706,25 +2173,39 @@ export function SettingsDialog({
                             ? t("settings.apiTesting")
                             : t("settings.apiTestConnection")}
                         </Button>
-                        {trackerTestRes.linear && (
+                        {trackerVerifyState.linear.status === "checking" ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-fg-muted">
+                            <SpinnerGap className="h-3 w-3 animate-spin" />
+                            {t("settings.trackerVerifying")}
+                          </span>
+                        ) : trackerTestRes.linear ? (
                           <Badge
                             variant={trackerTestRes.linear.ok ? "ok" : "warn"}
                             className="max-w-[280px] truncate text-[10px]"
                           >
                             {trackerTestRes.linear.message}
                           </Badge>
-                        )}
+                        ) : linearKeyBlocked ? (
+                          <span className="text-[11px] text-status-warn">
+                            {t("settings.trackerVerifyRequired")}
+                          </span>
+                        ) : null}
                       </div>
-                      {isDirty && (
-                        <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        {isDirty && (
                           <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
                             {t("settings.reset")}
                           </Button>
-                          <Button variant="default" size="sm" disabled={!hasToken || saving} onClick={() => void handleSave()}>
-                            {saving ? t("settings.saving") : t("settings.save")}
-                          </Button>
-                        </div>
-                      )}
+                        )}
+                        <Button
+                          variant={isDirty && !linearKeyBlocked ? "default" : "secondary"}
+                          size="sm"
+                          disabled={!hasToken || saving || !isDirty || linearKeyBlocked}
+                          onClick={() => void handleSave()}
+                        >
+                          {saving ? t("settings.saving") : t("settings.save")}
+                        </Button>
+                      </div>
                     </div>
                   </Card>
                 ) : (
@@ -1777,6 +2258,22 @@ export function SettingsDialog({
                           onChange={(e) =>
                             updateTracker("github", { token: e.target.value })
                           }
+                          onBlur={() => {
+                            const raw = trackers.github.token.trim();
+                            const st = trackerVerifyState.github;
+                            if (
+                              hasToken &&
+                              raw !== "" &&
+                              raw !== API_KEY_CLEAR_SENTINEL &&
+                              !(
+                                st.checkedKey === raw &&
+                                (st.status === "valid" ||
+                                  st.status === "checking")
+                              )
+                            ) {
+                              void runTrackerVerify("github", raw);
+                            }
+                          }}
                           placeholder={
                             trackerStatus.github?.key_hint
                               ? t("settings.apiKeySavedHint", {
@@ -1804,22 +2301,62 @@ export function SettingsDialog({
                     </div>
                     <div className="flex flex-col gap-1.5">
                       <label className="text-[11px] font-medium text-fg-muted">
-                        {t("settings.githubDefaultRepo")}
+                        {t("settings.githubReposLabel")}
                       </label>
-                      <Input
-                        disabled={!canEditServerFields}
-                        value={trackers.github.default_repo}
-                        onChange={(e) =>
+                      <TrackerScopeMultiSelect
+                        options={trackerScopes.github}
+                        selected={effectiveGithubRepos}
+                        onChange={(next) =>
                           updateTracker("github", {
-                            default_repo: e.target.value,
+                            repos: next,
+                            default_repo: next[0] ?? "",
                           })
                         }
-                        placeholder="owner/repo"
-                        className="h-8 font-mono text-[11px]"
+                        disabled={!canEditServerFields}
+                        loading={
+                          trackerVerifyState.github.status === "checking"
+                        }
+                        placeholder={
+                          trackerScopes.github.length === 0 &&
+                          effectiveGithubRepos.length === 0 &&
+                          trackers.github.token.trim() === "" &&
+                          !trackerStatus.github?.configured
+                            ? t("settings.githubReposNeedToken")
+                            : t("settings.githubReposPlaceholder")
+                        }
+                        allSelectedLabel={(count) =>
+                          t("settings.githubReposAllSelected", { count })
+                        }
+                        countSummaryLabel={(first, more) =>
+                          t("settings.githubReposCount", { first, more })
+                        }
+                        emptyLabel={t("settings.scopeEmpty")}
+                        selectAllLabel={t("settings.scopeSelectAll")}
+                        clearAllLabel={t("settings.scopeClearAll")}
+                        searchPlaceholder={t("settings.scopeSearchPlaceholder")}
+                        onOpenNeedLoad={() => {
+                          const raw = trackers.github.token.trim();
+                          if (
+                            raw === "" &&
+                            (trackerStatus.github?.source === "saved" ||
+                              trackerStatus.github?.source === "env") &&
+                            trackerScopes.github.length === 0 &&
+                            trackerVerifyState.github.status !== "checking"
+                          ) {
+                            void runTrackerVerify("github", "");
+                          } else if (
+                            raw !== "" &&
+                            raw !== API_KEY_CLEAR_SENTINEL &&
+                            trackerVerifyState.github.status !== "valid" &&
+                            trackerVerifyState.github.status !== "checking"
+                          ) {
+                            void runTrackerVerify("github", raw);
+                          }
+                        }}
                       />
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
                           variant="outline"
                           size="sm"
@@ -1830,25 +2367,39 @@ export function SettingsDialog({
                             ? t("settings.apiTesting")
                             : t("settings.apiTestConnection")}
                         </Button>
-                        {trackerTestRes.github && (
+                        {trackerVerifyState.github.status === "checking" ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-fg-muted">
+                            <SpinnerGap className="h-3 w-3 animate-spin" />
+                            {t("settings.trackerVerifying")}
+                          </span>
+                        ) : trackerTestRes.github ? (
                           <Badge
                             variant={trackerTestRes.github.ok ? "ok" : "warn"}
                             className="max-w-[280px] truncate text-[10px]"
                           >
                             {trackerTestRes.github.message}
                           </Badge>
-                        )}
+                        ) : githubKeyBlocked ? (
+                          <span className="text-[11px] text-status-warn">
+                            {t("settings.trackerVerifyRequired")}
+                          </span>
+                        ) : null}
                       </div>
-                      {isDirty && (
-                        <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        {isDirty && (
                           <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
                             {t("settings.reset")}
                           </Button>
-                          <Button variant="default" size="sm" disabled={!hasToken || saving} onClick={() => void handleSave()}>
-                            {saving ? t("settings.saving") : t("settings.save")}
-                          </Button>
-                        </div>
-                      )}
+                        )}
+                        <Button
+                          variant={isDirty && !githubKeyBlocked ? "default" : "secondary"}
+                          size="sm"
+                          disabled={!hasToken || saving || !isDirty || githubKeyBlocked}
+                          onClick={() => void handleSave()}
+                        >
+                          {saving ? t("settings.saving") : t("settings.save")}
+                        </Button>
+                      </div>
                     </div>
                   </Card>
                 )}
@@ -2329,20 +2880,26 @@ export function SettingsDialog({
                                 </Badge>
                               )}
                             </div>
-                            {isDirty ? (
-                              <div className="flex items-center gap-1.5">
+                            <div className="flex items-center gap-2">
+                              {!isDirty && (
+                                <span className="text-[10px] text-fg-subtle">
+                                  {t("settings.apiSecurityNote")}
+                                </span>
+                              )}
+                              {isDirty && (
                                 <Button variant="ghost" size="sm" disabled={saving} onClick={handleReset}>
                                   {t("settings.reset")}
                                 </Button>
-                                <Button variant="default" size="sm" disabled={!hasToken || saving} onClick={() => void handleSave()}>
-                                  {saving ? t("settings.saving") : t("settings.save")}
-                                </Button>
-                              </div>
-                            ) : (
-                              <span className="text-[10px] text-fg-subtle">
-                                {t("settings.apiSecurityNote")}
-                              </span>
-                            )}
+                              )}
+                              <Button
+                                variant={isDirty ? "default" : "secondary"}
+                                size="sm"
+                                disabled={!hasToken || saving || !isDirty}
+                                onClick={() => void handleSave()}
+                              >
+                                {saving ? t("settings.saving") : t("settings.save")}
+                              </Button>
+                            </div>
                           </div>
                         </Card>
                       );
@@ -3540,7 +4097,13 @@ export function SettingsDialog({
             {t("settings.discardChanges")}
           </Button>
           <AlertDialogAction
-            onClick={async () => {
+            disabled={anyTrackerKeyBlocked}
+            onClick={async (e) => {
+              if (anyTrackerKeyBlocked) {
+                e.preventDefault();
+                toast.error(t("settings.trackerVerifyRequired"));
+                return;
+              }
               const act = pendingAction;
               await handleSave();
               setConfirmDiscardOpen(false);

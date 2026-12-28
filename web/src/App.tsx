@@ -1135,8 +1135,9 @@ export function App() {
   }, [resolvedTheme]);
 
   const handleSaveSettings = useCallback(
-    async (next: UserSettings) => {
+    async (next: UserSettings): Promise<boolean> => {
       setSavingSettings(true);
+      let ok = false;
       const run = async () => {
         try {
           // F-07: Merge latest server-synced chat org fields so Settings Save never clobbers them.
@@ -1172,6 +1173,7 @@ export function App() {
           }
           setLanguageSetting(res.settings.language);
           setThemeMode(res.settings.theme);
+          ok = true;
         } catch (err) {
           toast.error(t("settings.settingsSaveFailed"), {
             description: err instanceof Error ? err.message : String(err),
@@ -1183,6 +1185,7 @@ export function App() {
       const queued = settingsQueueRef.current.then(run, run);
       settingsQueueRef.current = queued;
       await queued;
+      return ok;
     },
     [token, setLanguageSetting, t],
   );

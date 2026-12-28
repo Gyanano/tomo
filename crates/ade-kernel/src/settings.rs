@@ -342,6 +342,26 @@ pub struct LinearTrackerConfig {
     pub enabled: bool,
     pub api_key: String,
     pub team_key: String,
+    pub team_keys: Vec<String>,
+}
+
+impl LinearTrackerConfig {
+    pub fn effective_team_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in &self.team_keys {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x: &String| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if out.is_empty() {
+            let single = self.team_key.trim();
+            if !single.is_empty() {
+                out.push(single.to_string());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -350,6 +370,26 @@ pub struct GitHubTrackerConfig {
     pub enabled: bool,
     pub token: String,
     pub default_repo: String,
+    pub repos: Vec<String>,
+}
+
+impl GitHubTrackerConfig {
+    pub fn effective_repos(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in &self.repos {
+            let trimmed = raw.trim().trim_matches('/');
+            if !trimmed.is_empty() && !out.iter().any(|x: &String| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        if out.is_empty() {
+            let single = self.default_repo.trim().trim_matches('/');
+            if !single.is_empty() {
+                out.push(single.to_string());
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -848,6 +888,19 @@ impl UserSettings {
         }
         copy.trackers.linear.api_key = copy.trackers.linear.api_key.trim().to_string();
         copy.trackers.linear.team_key = copy.trackers.linear.team_key.trim().to_string();
+        let mut norm_teams = Vec::new();
+        for raw in &copy.trackers.linear.team_keys {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !norm_teams.iter().any(|x: &String| x == trimmed) {
+                norm_teams.push(trimmed.to_string());
+            }
+        }
+        copy.trackers.linear.team_keys = norm_teams;
+        if copy.trackers.linear.team_keys.len() == 1 {
+            copy.trackers.linear.team_key = copy.trackers.linear.team_keys[0].clone();
+        } else if copy.trackers.linear.team_keys.len() > 1 {
+            copy.trackers.linear.team_key.clear();
+        }
         copy.trackers.github.token = copy.trackers.github.token.trim().to_string();
         copy.trackers.github.default_repo = copy
             .trackers
@@ -856,6 +909,17 @@ impl UserSettings {
             .trim()
             .trim_matches('/')
             .to_string();
+        let mut norm_repos = Vec::new();
+        for raw in &copy.trackers.github.repos {
+            let trimmed = raw.trim().trim_matches('/');
+            if !trimmed.is_empty() && !norm_repos.iter().any(|x: &String| x == trimmed) {
+                norm_repos.push(trimmed.to_string());
+            }
+        }
+        copy.trackers.github.repos = norm_repos;
+        if !copy.trackers.github.repos.is_empty() {
+            copy.trackers.github.default_repo = copy.trackers.github.repos[0].clone();
+        }
         for cat in &mut copy.chat_categories {
             cat.id = cat.id.trim().to_string();
             cat.name = cat.name.trim().to_string();
@@ -1060,7 +1124,7 @@ impl UserSettings {
             ),
             None => (false, "none".to_string(), String::new()),
         };
-        let gh_repo_ok = !self.trackers.github.default_repo.trim().is_empty();
+        let gh_repo_ok = !self.trackers.github.effective_repos().is_empty();
         out.insert(
             "github".to_string(),
             TrackerStatus {
@@ -2989,5 +3053,38 @@ mod tests {
         let mut bad_effort = UserSettings::default();
         bad_effort.api_providers.gemini.reasoning_effort = "turbo".to_string();
         assert!(validate_settings(&bad_effort, validate_verify_program).is_err());
+    }
+
+    #[test]
+    fn tracker_multi_scope_normalization_and_backcompat() {
+        let mut s = UserSettings::default();
+        s.trackers.github.default_repo = "acme/legacy".to_string();
+        assert_eq!(s.trackers.github.effective_repos(), vec!["acme/legacy"]);
+
+        s.trackers.github.repos = vec![
+            " /acme/web/ ".to_string(),
+            "acme/api".to_string(),
+            "acme/web".to_string(),
+            "".to_string(),
+        ];
+        s.trackers.linear.team_key = "OLD".to_string();
+        s.trackers.linear.team_keys = vec![" ENG ".to_string(), "DES".to_string(), "ENG".to_string()];
+        let n = s.normalized();
+        assert_eq!(n.trackers.github.repos, vec!["acme/web", "acme/api"]);
+        assert_eq!(n.trackers.github.default_repo, "acme/web");
+        assert_eq!(n.trackers.github.effective_repos(), vec!["acme/web", "acme/api"]);
+        assert_eq!(n.trackers.linear.team_keys, vec!["ENG", "DES"]);
+        assert!(n.trackers.linear.team_key.is_empty());
+        assert_eq!(n.trackers.linear.effective_team_keys(), vec!["ENG", "DES"]);
+
+        let mut single = UserSettings::default();
+        single.trackers.linear.team_keys = vec![" CORE ".to_string()];
+        let ns = single.normalized();
+        assert_eq!(ns.trackers.linear.team_key, "CORE");
+        assert_eq!(ns.trackers.linear.effective_team_keys(), vec!["CORE"]);
+
+        let mut legacy_lin = UserSettings::default();
+        legacy_lin.trackers.linear.team_key = "ENG".to_string();
+        assert_eq!(legacy_lin.trackers.linear.effective_team_keys(), vec!["ENG"]);
     }
 }

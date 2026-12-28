@@ -86,7 +86,7 @@ interface RightSidebarProps {
   liveDiffLoading: boolean;
   token?: string | null;
   hasToken?: boolean;
-  onSaveSettings?: (next: UserSettings) => Promise<void>;
+  onSaveSettings?: (next: UserSettings) => Promise<boolean | void>;
   onToggleBotSkill?: (
     botId: string,
     skillName: string,
