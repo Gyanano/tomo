@@ -1212,4 +1212,7 @@ export const fr: Messages = {
   "dag.legendSatisfied": "Prêt",
   "dag.legendWaiting": "En cours",
   "dag.legendBlocked": "Bloqué",
+  "sidebar.taskDelete": "Supprimer la tâche",
+  "sidebar.taskDeleted": "Tâche #{id} supprimée",
+  "sidebar.taskDeleteFailed": "Échec de la suppression de #{id}",
 };

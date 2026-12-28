@@ -40,7 +40,7 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
@@ -1339,6 +1339,8 @@ pub struct ViewsResponse {
     pub timeline: ade_projector::TimelineSwimlaneSnapshot,
     #[serde(default)]
     pub verify_presets: Vec<VerifyRecipePreset>,
+    #[serde(default)]
+    pub hidden_work_items: Vec<u64>,
 }
 
 fn now_ms() -> u64 {
@@ -2274,6 +2276,14 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
     let installed_clis = state.installed_clis.read().await.clone();
     let ready_api_providers = state.settings.read().await.ready_api_driver_ids();
     let verify_presets = cached_verify_presets(&state, &repo_path, &default_target_ref).await;
+    let hidden_work_items: Vec<u64> = state
+        .chat_store
+        .lock()
+        .await
+        .hidden_work_items()
+        .iter()
+        .copied()
+        .collect();
 
     Json(ViewsResponse {
         cursor,
@@ -2298,6 +2308,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         dag,
         timeline,
         verify_presets,
+        hidden_work_items,
     })
 }
 
@@ -3316,23 +3327,14 @@ async fn open_settings_dir(
     }
 }
 
-async fn gc_work_item_workspaces(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(work_item_id): Path<u64>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
-    let _decision = AuthenticatedHumanDecision::from_verified_channel(
-        state.human_principal.clone(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
-    let target_wi = WorkItemId(work_item_id);
+fn reclaim_work_item_workspaces_locked(
+    k: &mut Kernel,
+    state: &AppState,
+    target_wi: WorkItemId,
+    release_terminal_leases: bool,
+) -> (usize, Vec<String>) {
     let mut reclaimed = 0usize;
     let mut skipped = Vec::new();
-    let mut k = state.kernel.lock().await;
     let candidates: Vec<(AttemptId, WorkspaceId, AttemptState, AttemptOpState)> = {
         let ops = state.attempt_ops.lock().unwrap();
         k.attempts
@@ -3360,11 +3362,18 @@ async fn gc_work_item_workspaces(
                 skipped.push(format!("attempt #{}: still active", aid.0));
             }
         }
-    } else {
-        for (aid, ws_id, _, _) in candidates {
-            match k.workspaces.state(ws_id) {
-                Some(WorkspaceState::Absent) | None => continue,
-                Some(WorkspaceState::Leased) => {
+        return (reclaimed, skipped);
+    }
+    for (aid, ws_id, st, _) in candidates {
+        match k.workspaces.state(ws_id) {
+            Some(WorkspaceState::Absent) | None => continue,
+            Some(WorkspaceState::Leased) => {
+                if release_terminal_leases && st.is_terminal() {
+                    if let Err(e) = k.release_terminal_attempt_lease_for_gc(aid) {
+                        skipped.push(format!("attempt #{}: {e}", aid.0));
+                        continue;
+                    }
+                } else {
                     // R1-07: Never silently abort a task (or cascade-cancel downstream dependents)
                     // from a disk-cleanup button. Require an explicit user cancel first.
                     skipped.push(format!(
@@ -3373,17 +3382,108 @@ async fn gc_work_item_workspaces(
                     ));
                     continue;
                 }
-                Some(_) => {}
             }
-            match k.safe_gc_workspace(ws_id, true, now_ms()) {
-                Ok(_) => reclaimed += 1,
-                Err(e) => skipped.push(format!("attempt #{}: {e}", aid.0)),
+            Some(WorkspaceState::Quarantined) => {
+                if !st.is_terminal() {
+                    skipped.push(format!(
+                        "attempt #{}: quarantined workspace is not terminal; cancel task first",
+                        aid.0
+                    ));
+                    continue;
+                }
+                if let Err(e) = k.reconcile_quarantined_workspace_for_gc(ws_id, now_ms()) {
+                    skipped.push(format!("attempt #{}: {e}", aid.0));
+                    continue;
+                }
             }
+            Some(_) => {}
+        }
+        match k.safe_gc_workspace(ws_id, true, now_ms()) {
+            Ok(_) => reclaimed += 1,
+            Err(e) => skipped.push(format!("attempt #{}: {e}", aid.0)),
         }
     }
+    (reclaimed, skipped)
+}
+
+async fn gc_work_item_workspaces(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(work_item_id): Path<u64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+    let _decision = AuthenticatedHumanDecision::from_verified_channel(
+        state.human_principal.clone(),
+        AuthMethod::IpcSessionSecret,
+    )
+    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let mut k = state.kernel.lock().await;
+    let (reclaimed, skipped) =
+        reclaim_work_item_workspaces_locked(&mut k, &state, WorkItemId(work_item_id), false);
     drop(k);
     Ok(Json(serde_json::json!({
         "ok": true,
+        "reclaimed": reclaimed,
+        "skipped": skipped,
+    })))
+}
+
+async fn delete_work_item_record(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(work_item_id): Path<u64>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+    let _decision = AuthenticatedHumanDecision::from_verified_channel(
+        state.human_principal.clone(),
+        AuthMethod::IpcSessionSecret,
+    )
+    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let target_wi = WorkItemId(work_item_id);
+    let (reclaimed, skipped) = {
+        let mut k = state.kernel.lock().await;
+        let Some(wi) = k.work_items.get(&target_wi) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                format!("work item #{work_item_id} not found"),
+            ));
+        };
+        let wi_terminal = matches!(
+            wi.state,
+            WorkState::Succeeded | WorkState::Failed | WorkState::Cancelled
+        );
+        let ops = state.attempt_ops.lock().unwrap();
+        let any_busy = k
+            .attempts
+            .values()
+            .filter(|a| a.work_item_id == target_wi)
+            .any(|a| {
+                let op = ops.get(&a.id).copied().unwrap_or(AttemptOpState::Idle);
+                op != AttemptOpState::Idle || !a.state.is_terminal()
+            });
+        drop(ops);
+        if !wi_terminal || any_busy {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("work item #{work_item_id} is not finished; cancel or finish it first"),
+            ));
+        }
+        reclaim_work_item_workspaces_locked(&mut k, &state, target_wi, true)
+    };
+    {
+        let mut store = state.chat_store.lock().await;
+        store.hide_work_item(work_item_id);
+        store
+            .save()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "work_item_id": work_item_id,
         "reclaimed": reclaimed,
         "skipped": skipped,
     })))
@@ -12584,6 +12684,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/arbiter/settings/redetect", post(redetect_settings))
         .route("/api/v1/arbiter/settings/open-dir", post(open_settings_dir))
+        .route(
+            "/api/v1/arbiter/work-items/{work_item_id}",
+            delete(delete_work_item_record),
+        )
         .route("/api/v1/arbiter/work-items/{work_item_id}/gc", post(gc_work_item_workspaces))
         .route(
             "/api/v1/arbiter/work-items/{work_item_id}/adopt",

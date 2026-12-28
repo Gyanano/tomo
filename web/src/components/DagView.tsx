@@ -11,6 +11,7 @@ import type { DagNode, UserSettings, ViewsSnapshot } from "@/lib/types";
 import { translateState, useI18n } from "@/lib/i18n";
 import { resolveBotForAttempt } from "@/lib/bots";
 import {
+  getHiddenWorkItemSet,
   normalizeLifecycleState,
   resolveEffectiveWorkItemState,
 } from "@/lib/selectors";
@@ -88,10 +89,11 @@ export function DagView({
   const [hoveredId, setHoveredId] = useState<number | null>(null);
 
   const layout = useMemo(() => {
+    const hidden = getHiddenWorkItemSet(views);
     const nodes = views
-      ? Object.values(views.dag.nodes).sort(
-          (a, b) => a.work_item_id - b.work_item_id,
-        )
+      ? Object.values(views.dag.nodes)
+          .filter((n) => !hidden.has(n.work_item_id))
+          .sort((a, b) => a.work_item_id - b.work_item_id)
       : [];
 
     if (nodes.length === 0) {

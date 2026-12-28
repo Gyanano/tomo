@@ -1186,4 +1186,7 @@ export const ja: Messages = {
   "dag.legendSatisfied": "準備完了",
   "dag.legendWaiting": "進行中",
   "dag.legendBlocked": "ブロック",
+  "sidebar.taskDelete": "タスク記録を削除",
+  "sidebar.taskDeleted": "タスク #{id} を削除しました",
+  "sidebar.taskDeleteFailed": "タスク #{id} の削除に失敗しました",
 };

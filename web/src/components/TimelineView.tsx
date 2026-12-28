@@ -11,7 +11,11 @@ import {
   humanizeTimelineReason,
   humanizeTimelineState,
 } from "@/lib/humanize";
-import { isTerminalState, normalizeLifecycleState } from "@/lib/selectors";
+import {
+  getHiddenWorkItemSet,
+  isTerminalState,
+  normalizeLifecycleState,
+} from "@/lib/selectors";
 import { cn, formatClock, formatElapsed, stateTone } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { Badge } from "@/components/ui/badge";
@@ -123,6 +127,7 @@ export function TimelineView({
     const nowMs = Date.now();
     const built: GanttRow[] = [];
 
+    const hidden = getHiddenWorkItemSet(views);
     for (const aid of attemptIds) {
       const key = String(aid);
       const transitions = [...(views.timeline.lanes?.[key] ?? [])].sort(
@@ -132,6 +137,7 @@ export function TimelineView({
       const attDiff = views.diffs.attempts?.[key];
       const events = views.attempt_events?.[key] ?? [];
       const workItemId = attDiff?.work_item_id ?? meta?.work_item_id;
+      if (typeof workItemId === "number" && hidden.has(workItemId)) continue;
       const wiTitle =
         (typeof workItemId === "number"
           ? views.diffs.work_items[String(workItemId)]?.title ||

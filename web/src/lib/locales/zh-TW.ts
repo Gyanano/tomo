@@ -1185,4 +1185,7 @@ export const zhTW: Messages = {
   "dag.legendSatisfied": "已就緒",
   "dag.legendWaiting": "進行中 / 等待",
   "dag.legendBlocked": "受阻 / 失敗",
+  "sidebar.taskDelete": "刪除任務記錄",
+  "sidebar.taskDeleted": "已刪除任務 #{id}",
+  "sidebar.taskDeleteFailed": "刪除任務 #{id} 失敗",
 };

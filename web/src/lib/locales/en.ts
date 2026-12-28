@@ -1209,6 +1209,9 @@ export const en = {
   "dag.legendSatisfied": "Ready",
   "dag.legendWaiting": "In progress",
   "dag.legendBlocked": "Blocked",
+  "sidebar.taskDelete": "Delete task record",
+  "sidebar.taskDeleted": "Task #{id} removed",
+  "sidebar.taskDeleteFailed": "Failed to delete task #{id}",
 } as const;
 
 export type TranslationKey = keyof typeof en;

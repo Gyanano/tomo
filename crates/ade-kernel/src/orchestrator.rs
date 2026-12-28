@@ -4876,6 +4876,56 @@ impl Kernel {
         }
     }
 
+    /// Reconciles a restart-replayed `Quarantined` workspace back to `Retained` so `safe_gc`
+    /// can back it up and remove it cleanly for terminal attempts.
+    pub fn reconcile_quarantined_workspace_for_gc(
+        &mut self,
+        ws_id: WorkspaceId,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        self.workspaces.reconcile_quarantined_for_gc(ws_id)?;
+        let ev = self.build_envelope(
+            Principal::Kernel,
+            None,
+            None,
+            None,
+            0,
+            0,
+            now_ms,
+            KernelDomainEvent::WorkspaceTransitioned {
+                workspace_id: ws_id,
+                from: WorkspaceState::Quarantined,
+                to: WorkspaceState::Retained,
+                generation: self.workspaces.generation(ws_id).unwrap_or(0),
+                base_oid: None,
+            },
+        );
+        self.emit(ev)?;
+        Ok(())
+    }
+
+    /// Releases an idle lease held by an already-terminal attempt back to `Retained` for GC.
+    pub fn release_terminal_attempt_lease_for_gc(
+        &mut self,
+        attempt_id: AttemptId,
+    ) -> Result<(), KernelError> {
+        let is_term = self
+            .attempts
+            .get(&attempt_id)
+            .map(|a| a.state.is_terminal())
+            .unwrap_or(false);
+        if !is_term {
+            return Err(KernelError::InvalidState(format!(
+                "attempt #{} is not terminal",
+                attempt_id.0
+            )));
+        }
+        if let Some(lease) = self.active_leases.remove(&attempt_id) {
+            let _ = self.workspaces.release_to_retained(lease)?;
+        }
+        Ok(())
+    }
+
     pub fn safe_gc_workspace(
         &mut self,
         ws_id: WorkspaceId,

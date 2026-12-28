@@ -5954,3 +5954,50 @@ async fn attachment_replies_link_to_source_and_public_views_hide_names_and_paths
         }
     }
 }
+
+#[tokio::test]
+async fn quarantined_workspace_gc_and_delete_completed_work_item_record() {
+    use ade_proto::{AttemptId, WorkspaceState};
+    let api = TestApi::new();
+    let (wid, aid) = api.mock_task(serde_json::Value::Null).await;
+
+    // Active / waiting task cannot be deleted.
+    let del_uri = format!("/api/v1/arbiter/work-items/{wid}");
+    let (status, _) = api.call("DELETE", &del_uri, serde_json::Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Abort so the WorkItem and attempt are terminal; simulate restart replay Quarantined state.
+    let abort = serde_json::to_value(KernelCommand::Abort {
+        attempt_id: AttemptId(aid),
+        reason: "done".into(),
+    })
+    .unwrap();
+    let (status, _) = api.call("POST", "/api/v1/arbiter/command", abort).await;
+    assert_eq!(status, StatusCode::OK);
+    let ws_id = {
+        let mut k = api.state.kernel.lock().await;
+        let ws = k.attempts.get(&AttemptId(aid)).unwrap().workspace_id.unwrap();
+        k.workspaces.mark_quarantined(ws).unwrap();
+        assert_eq!(k.workspaces.state(ws), Some(WorkspaceState::Quarantined));
+        ws
+    };
+
+    // GC reconciles Quarantined -> Retained and reclaims disk cleanly.
+    let gc_uri = format!("/api/v1/arbiter/work-items/{wid}/gc");
+    let (status, json) = api.call("POST", &gc_uri, serde_json::Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["reclaimed"], 1, "{json}");
+    assert_eq!(
+        api.state.kernel.lock().await.workspaces.state(ws_id),
+        Some(WorkspaceState::Absent)
+    );
+
+    // Deleting the finished record hides it in /api/v1/query/views and persists in chat_store.
+    let (status, json) = api.call("DELETE", &del_uri, serde_json::Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (_, views) = api.call("GET", "/api/v1/query/views", serde_json::Value::Null).await;
+    assert!(views["hidden_work_items"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!(wid)));
+}

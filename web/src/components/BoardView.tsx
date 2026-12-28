@@ -6,6 +6,7 @@ import { translateState, useI18n, type TranslationKey } from "@/lib/i18n";
 import { resolveBotForAttempt } from "@/lib/bots";
 import {
   getAttemptIdsForWorkItem,
+  getHiddenWorkItemSet,
   getPendingAttentionItems,
   isTerminalState,
   normalizeLifecycleState,
@@ -105,17 +106,18 @@ export function BoardView({
       }
     }
 
+    const hidden = getHiddenWorkItemSet(views);
     const cardMap = new Map<number, { card: KanbanCard; fallbackState?: string }>();
 
     for (const [colState, cards] of Object.entries(views.kanban.columns ?? {})) {
       for (const card of cards) {
-        if (!cardMap.has(card.work_item_id)) {
+        if (!hidden.has(card.work_item_id) && !cardMap.has(card.work_item_id)) {
           cardMap.set(card.work_item_id, { card, fallbackState: colState });
         }
       }
     }
     for (const wi of Object.values(views.diffs.work_items ?? {})) {
-      if (!cardMap.has(wi.work_item_id)) {
+      if (!hidden.has(wi.work_item_id) && !cardMap.has(wi.work_item_id)) {
         cardMap.set(wi.work_item_id, {
           card: {
             work_item_id: wi.work_item_id,
@@ -128,7 +130,7 @@ export function BoardView({
       }
     }
     for (const node of Object.values(views.dag.nodes ?? {})) {
-      if (!cardMap.has(node.work_item_id)) {
+      if (!hidden.has(node.work_item_id) && !cardMap.has(node.work_item_id)) {
         cardMap.set(node.work_item_id, {
           card: {
             work_item_id: node.work_item_id,

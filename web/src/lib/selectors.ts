@@ -247,11 +247,16 @@ export function getAttemptEvents(
   return views.attempt_events[String(attemptId)] ?? [];
 }
 
+export function getHiddenWorkItemSet(views: ViewsSnapshot | null): Set<number> {
+  return new Set(views?.hidden_work_items ?? []);
+}
+
 export function buildThreadSummaries(
   views: ViewsSnapshot | null,
 ): ThreadSummary[] {
   if (!views) return [];
 
+  const hidden = getHiddenWorkItemSet(views);
   const pendingItems = getPendingAttentionItems(views);
   const attentionWorkItems = new Set<number>();
   const attentionAttempts = new Set<number>();
@@ -266,13 +271,15 @@ export function buildThreadSummaries(
 
   const workItemIds = new Set<number>();
   for (const wi of Object.values(views.diffs.work_items)) {
-    workItemIds.add(wi.work_item_id);
+    if (!hidden.has(wi.work_item_id)) workItemIds.add(wi.work_item_id);
   }
   for (const n of Object.values(views.dag.nodes)) {
-    workItemIds.add(n.work_item_id);
+    if (!hidden.has(n.work_item_id)) workItemIds.add(n.work_item_id);
   }
   for (const cards of Object.values(views.kanban.columns)) {
-    for (const c of cards) workItemIds.add(c.work_item_id);
+    for (const c of cards) {
+      if (!hidden.has(c.work_item_id)) workItemIds.add(c.work_item_id);
+    }
   }
 
   const threads: ThreadSummary[] = [];
@@ -350,8 +357,10 @@ export function getAllWorkItemsList(
   views: ViewsSnapshot | null,
 ): Array<{ id: number; title: string; state: string }> {
   if (!views) return [];
+  const hidden = getHiddenWorkItemSet(views);
   const map = new Map<number, { id: number; title: string; state: string }>();
   for (const wi of Object.values(views.diffs.work_items)) {
+    if (hidden.has(wi.work_item_id)) continue;
     map.set(wi.work_item_id, {
       id: wi.work_item_id,
       title: wi.title,
@@ -359,6 +368,7 @@ export function getAllWorkItemsList(
     });
   }
   for (const node of Object.values(views.dag.nodes)) {
+    if (hidden.has(node.work_item_id)) continue;
     if (!map.has(node.work_item_id)) {
       map.set(node.work_item_id, {
         id: node.work_item_id,

@@ -158,6 +158,7 @@ export interface ViewsSnapshot {
   attempt_meta?: Record<string, AttemptMeta>;
   active_reviews?: number[];
   verify_presets?: VerifyRecipePreset[];
+  hidden_work_items?: number[];
   inbox: {
     items: Record<string, InboxItem>;
   };

@@ -55,6 +55,7 @@ import {
   fetchSettings,
   fetchUnifiedInbox,
   fetchViews,
+  deleteWorkItemRecord,
   gcWorkItemWorkspaces,
   getChatState,
   openEditor,
@@ -1789,6 +1790,26 @@ export function App() {
     [token, activeRepoPath, refreshViews, t],
   );
 
+  const handleDeleteTask = useCallback(
+    async (workItemId: number) => {
+      const boundRepo = views?.repo_path ?? activeRepoPath;
+      try {
+        await deleteWorkItemRecord(token, workItemId, boundRepo);
+        if (selectedWorkItemId === workItemId) {
+          setSelectedWorkItemId(null);
+          setSelectedAttemptId(null);
+        }
+        toast.success(t("sidebar.taskDeleted", { id: workItemId }));
+        await refreshViews();
+      } catch (err) {
+        toast.error(t("sidebar.taskDeleteFailed", { id: workItemId }), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [token, views?.repo_path, activeRepoPath, selectedWorkItemId, refreshViews, t],
+  );
+
   const handleApprove = useCallback(
     async (item: InboxItem) => {
       const att = item.attention;
@@ -2573,6 +2594,7 @@ export function App() {
       onOpenTaskEditor={(wsId) => void handleEditorAction(wsId, "read_only")}
       onCancelTask={(wid) => void handleCancelTask(wid)}
       onGcTaskWorkspaces={(wid) => void handleGcTaskWorkspaces(wid)}
+      onDeleteTask={(wid) => void handleDeleteTask(wid)}
       onCollapse={() => setSidebarOpen(false)}
     />
   );

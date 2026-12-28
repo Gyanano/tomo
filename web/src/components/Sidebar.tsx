@@ -173,6 +173,7 @@ interface SidebarProps {
   onCancelTask?: (workItemId: number) => void;
   onOpenTaskEditor?: (workspaceId: number) => void;
   onGcTaskWorkspaces?: (workItemId: number) => void;
+  onDeleteTask?: (workItemId: number) => void;
   onCollapse: () => void;
 }
 
@@ -266,6 +267,7 @@ export function Sidebar({
   onCancelTask,
   onOpenTaskEditor,
   onGcTaskWorkspaces,
+  onDeleteTask,
   onCollapse,
 }: SidebarProps) {
   const { t } = useI18n();
@@ -1224,6 +1226,7 @@ export function Sidebar({
                   onCancelTask={onCancelTask ? requestCancelTask : undefined}
                   onOpenTaskEditor={onOpenTaskEditor}
                   onGcTaskWorkspaces={onGcTaskWorkspaces}
+                  onDeleteTask={onDeleteTask}
                 />
                 <ThreadGroup
                   label={t("sidebar.groupActive")}
@@ -1244,6 +1247,7 @@ export function Sidebar({
                   onCancelTask={onCancelTask ? requestCancelTask : undefined}
                   onOpenTaskEditor={onOpenTaskEditor}
                   onGcTaskWorkspaces={onGcTaskWorkspaces}
+                  onDeleteTask={onDeleteTask}
                 />
                 <ThreadGroup
                   label={t("sidebar.groupCompleted")}
@@ -1268,6 +1272,7 @@ export function Sidebar({
                   onCancelTask={onCancelTask ? requestCancelTask : undefined}
                   onOpenTaskEditor={onOpenTaskEditor}
                   onGcTaskWorkspaces={onGcTaskWorkspaces}
+                  onDeleteTask={onDeleteTask}
                 />
               </Queue>
             )}
@@ -1719,6 +1724,7 @@ function ThreadGroup({
   onCancelTask,
   onOpenTaskEditor,
   onGcTaskWorkspaces,
+  onDeleteTask,
 }: {
   label: string;
   reviewBadgeLabel: string;
@@ -1735,6 +1741,7 @@ function ThreadGroup({
   onCancelTask?: (workItemId: number) => void;
   onOpenTaskEditor?: (workspaceId: number) => void;
   onGcTaskWorkspaces?: (workItemId: number) => void;
+  onDeleteTask?: (workItemId: number) => void;
 }) {
   const { t } = useI18n();
   if (items.length === 0) return null;
@@ -1886,6 +1893,19 @@ function ThreadGroup({
                     >
                       <Trash className="h-3.5 w-3.5" />
                       {t("sidebar.taskCleanup")}
+                    </ContextMenuItem>
+                  )}
+                  {onDeleteTask && (
+                    <ContextMenuItem
+                      disabled={
+                        !hasToken ||
+                        !(thread.group === "completed" || targetTerminal)
+                      }
+                      className="text-status-danger focus:text-status-danger"
+                      onSelect={() => onDeleteTask(thread.workItemId)}
+                    >
+                      <Trash className="h-3.5 w-3.5" />
+                      {t("sidebar.taskDelete")}
                     </ContextMenuItem>
                   )}
                 </ContextMenuContent>

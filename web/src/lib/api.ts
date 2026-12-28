@@ -959,6 +959,24 @@ export function gcWorkItemWorkspaces(
   );
 }
 
+export function deleteWorkItemRecord(
+  token: string | null,
+  workItemId: number,
+  repoPath: string | null,
+): Promise<{
+  ok: boolean;
+  work_item_id: number;
+  reclaimed: number;
+  skipped: string[];
+}> {
+  return deleteJson<{
+    ok: boolean;
+    work_item_id: number;
+    reclaimed: number;
+    skipped: string[];
+  }>(`/api/v1/arbiter/work-items/${workItemId}`, token, repoPath);
+}
+
 export function createProject(
   token: string | null,
   name: string,

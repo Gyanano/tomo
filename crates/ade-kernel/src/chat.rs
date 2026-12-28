@@ -285,6 +285,8 @@ struct ChatStoreData {
     #[serde(default)]
     adopted_work_items: BTreeMap<u64, u64>,
     #[serde(default)]
+    hidden_work_items: BTreeSet<u64>,
+    #[serde(default)]
     bot_proposals: Vec<BotProposalRecord>,
 }
 
@@ -557,6 +559,18 @@ impl ChatStore {
             }
         }
         updated
+    }
+
+    pub fn hidden_work_items(&self) -> &BTreeSet<u64> {
+        &self.data.hidden_work_items
+    }
+
+    pub fn hide_work_item(&mut self, work_item_id: u64) -> bool {
+        let inserted = self.data.hidden_work_items.insert(work_item_id);
+        while self.data.hidden_work_items.len() > MAX_TRACKED_WORK_ITEMS {
+            self.data.hidden_work_items.pop_first();
+        }
+        inserted
     }
 
     /// F-09: Bound auxiliary maps so `chat.json` never grows unbounded toward the 2 MiB cap.

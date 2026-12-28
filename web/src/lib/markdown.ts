@@ -1,8 +1,16 @@
+export type MdTableAlign = "left" | "center" | "right" | null;
+
 export type MdBlock =
   | { kind: "code"; lang: string; content: string }
   | { kind: "heading"; level: number; content: string }
   | { kind: "list"; ordered: boolean; start: number; items: string[] }
   | { kind: "quote"; blocks: MdBlock[] }
+  | {
+      kind: "table";
+      headers: string[];
+      alignments: MdTableAlign[];
+      rows: string[][];
+    }
   | { kind: "para"; content: string };
 
 export type MdInline =
@@ -49,6 +57,87 @@ const QUOTE_RE = /^[ \t]{0,3}>[ \t]?([^\n]*)$/;
 const INDENTED_RE = /^(?: {2,}|\t)\S/;
 
 const MAX_QUOTE_DEPTH = 6;
+
+const TABLE_ALIGN_CELL_RE = /^:?-{1,}:?$/;
+
+/**
+ * Single-pass linear GFM table row splitter respecting inline backticks and escaped `\|`.
+ */
+function splitTableRow(line: string): string[] {
+  let trimmed = line.trim();
+  if (trimmed.startsWith("|")) trimmed = trimmed.slice(1);
+  if (trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  const cells: string[] = [];
+  let cur = "";
+  let inCode = false;
+  let codeTicks = 0;
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "\\" && !inCode && trimmed[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      let ticks = 1;
+      while (trimmed[i + ticks] === "`") ticks += 1;
+      const run = trimmed.slice(i, i + ticks);
+      if (!inCode) {
+        inCode = true;
+        codeTicks = ticks;
+      } else if (ticks === codeTicks) {
+        inCode = false;
+        codeTicks = 0;
+      }
+      cur += run;
+      i += ticks - 1;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseTableAlignments(line: string): MdTableAlign[] | null {
+  if (!line.includes("|")) return null;
+  const cells = splitTableRow(line);
+  if (cells.length === 0) return null;
+  const aligns: MdTableAlign[] = [];
+  for (const raw of cells) {
+    const c = raw.trim();
+    if (!TABLE_ALIGN_CELL_RE.test(c)) return null;
+    if (c.startsWith(":") && c.endsWith(":")) aligns.push("center");
+    else if (c.startsWith(":")) aligns.push("left");
+    else if (c.endsWith(":")) aligns.push("right");
+    else aligns.push(null);
+  }
+  return aligns;
+}
+
+function isTableStart(line: string, nextLine?: string): boolean {
+  if (nextLine === undefined || !line.includes("|")) return false;
+  const aligns = parseTableAlignments(nextLine);
+  if (!aligns) return false;
+  const headers = splitTableRow(line);
+  return headers.length > 0 && headers.length === aligns.length;
+}
+
+function normalizeTableRow(cells: string[], colCount: number): string[] {
+  if (cells.length === colCount) return cells;
+  if (cells.length < colCount) {
+    return [...cells, ...Array(colCount - cells.length).fill("")];
+  }
+  return cells.slice(0, colCount);
+}
 
 function startsBlock(line: string): boolean {
   return (
@@ -146,9 +235,30 @@ export function parseMarkdownBlocks(raw: string, depth = 0): MdBlock[] {
       continue;
     }
 
+    if (isTableStart(line, lines[i + 1])) {
+      const headers = splitTableRow(line);
+      const alignments = parseTableAlignments(lines[i + 1])!;
+      const colCount = headers.length;
+      const rows: string[][] = [];
+      i += 2;
+      while (i < lines.length) {
+        const cur = lines[i];
+        if (!cur.trim() || !cur.includes("|") || startsBlock(cur)) break;
+        rows.push(normalizeTableRow(splitTableRow(cur), colCount));
+        i += 1;
+      }
+      blocks.push({ kind: "table", headers, alignments, rows });
+      continue;
+    }
+
     const paraLines: string[] = [line];
     i += 1;
-    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i])) {
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !startsBlock(lines[i]) &&
+      !isTableStart(lines[i], lines[i + 1])
+    ) {
       paraLines.push(lines[i]);
       i += 1;
     }
@@ -226,6 +336,13 @@ function blocksToPlain(blocks: MdBlock[]): string {
           return block.items.map(inlineToPlain).join(" ");
         case "quote":
           return blocksToPlain(block.blocks);
+        case "table":
+          return [
+            ...block.headers.map(inlineToPlain),
+            ...block.rows.flatMap((row) => row.map(inlineToPlain)),
+          ]
+            .filter(Boolean)
+            .join(" ");
         default:
           return inlineToPlain(block.content);
       }

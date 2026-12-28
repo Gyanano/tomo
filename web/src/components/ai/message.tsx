@@ -11,6 +11,14 @@ import {
 import { cn, copyText } from "@/lib/utils";
 import { BotAvatar } from "@/components/BotAvatar";
 import { Button } from "@/components/ui/button";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
 import { CodeBlock } from "./code-block";
 
 export { stripMarkdown } from "@/lib/markdown";
@@ -306,6 +314,57 @@ function MarkdownBlocks({ blocks }: { blocks: MdBlock[] }) {
             >
               <MarkdownBlocks blocks={block.blocks} />
             </blockquote>
+          );
+        }
+        if (block.kind === "table") {
+          const alignClass = (a: "left" | "center" | "right" | null) =>
+            a === "center"
+              ? "text-center"
+              : a === "right"
+                ? "text-right"
+                : "text-left";
+          return (
+            <div
+              key={idx}
+              className="my-0.5 overflow-hidden rounded-md border border-border bg-bg-base/40"
+            >
+              <Table>
+                <TableHeader>
+                  <TableRow className="hover:bg-transparent">
+                    {block.headers.map((cell, ci) => (
+                      <TableHead
+                        key={ci}
+                        className={cn(
+                          "whitespace-nowrap",
+                          alignClass(block.alignments[ci] ?? null),
+                        )}
+                      >
+                        {cell ? renderInline(cell) : null}
+                      </TableHead>
+                    ))}
+                  </TableRow>
+                </TableHeader>
+                {block.rows.length > 0 && (
+                  <TableBody>
+                    {block.rows.map((row, ri) => (
+                      <TableRow key={ri}>
+                        {row.map((cell, ci) => (
+                          <TableCell
+                            key={ci}
+                            className={cn(
+                              "min-w-[80px] max-w-[360px] break-words",
+                              alignClass(block.alignments[ci] ?? null),
+                            )}
+                          >
+                            {cell ? renderInline(cell) : null}
+                          </TableCell>
+                        ))}
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                )}
+              </Table>
+            </div>
           );
         }
         return (

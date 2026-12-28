@@ -1186,4 +1186,7 @@ export const ko: Messages = {
   "dag.legendSatisfied": "준비됨",
   "dag.legendWaiting": "진행 중",
   "dag.legendBlocked": "차단됨",
+  "sidebar.taskDelete": "작업 기록 삭제",
+  "sidebar.taskDeleted": "작업 #{id} 삭제됨",
+  "sidebar.taskDeleteFailed": "작업 #{id} 삭제 실패",
 };

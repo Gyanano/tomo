@@ -2419,6 +2419,7 @@ function DispatchPlanCard({
         <CollapsibleTrigger asChild>
           <Button
             variant="ghost"
+            data-no-press-scale
             className="group h-auto w-full justify-start gap-2 rounded-2xl px-3 py-2.5 text-foreground"
           >
             <FlowArrow size={16} />
@@ -2736,6 +2737,7 @@ function OptionSummary({ text }: { text: string }) {
         <Button
           variant="ghost"
           size="sm"
+          data-no-press-scale
           className="mt-1 h-6 gap-1 px-1.5 text-[10px] font-normal"
         >
           <CaretDown

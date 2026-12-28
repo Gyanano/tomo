@@ -1212,4 +1212,7 @@ export const de: Messages = {
   "dag.legendSatisfied": "Bereit",
   "dag.legendWaiting": "In Arbeit",
   "dag.legendBlocked": "Blockiert",
+  "sidebar.taskDelete": "Aufgabeneintrag löschen",
+  "sidebar.taskDeleted": "Aufgabe #{id} entfernt",
+  "sidebar.taskDeleteFailed": "Aufgabe #{id} konnte nicht gelöscht werden",
 };

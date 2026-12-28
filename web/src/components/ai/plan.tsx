@@ -77,7 +77,7 @@ export function PlanTrigger({ className }: { className?: string }) {
       onClick={() => setOpen(!open)}
       aria-expanded={open}
       className={cn(
-        "press-scale inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-fg-muted hover:bg-bg-hover hover:text-fg",
+        "inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-fg-muted transition-colors hover:bg-bg-hover hover:text-fg",
         className,
       )}
     >

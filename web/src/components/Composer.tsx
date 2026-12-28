@@ -605,6 +605,7 @@ export function Composer({
                   <Button
                     variant="outline"
                     size="icon"
+                    data-no-press-scale
                     aria-label={t("composer.advancedOptions")}
                     className="rounded-full border-border-strong data-[state=open]:bg-secondary"
                   >

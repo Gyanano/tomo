@@ -1663,6 +1663,7 @@ function TechnicalDetails({ events }: { events: AttemptEvent[] }) {
         <Button
           variant="ghost"
           size="sm"
+          data-no-press-scale
           className="group h-6 gap-1.5 px-1.5 text-[11px] font-normal text-fg-subtle"
         >
           <CaretDown className="h-3 w-3 transition-transform group-data-[state=open]:rotate-180" />

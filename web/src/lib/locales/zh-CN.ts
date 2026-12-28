@@ -1185,4 +1185,7 @@ export const zhCN: Messages = {
   "dag.legendSatisfied": "已就绪",
   "dag.legendWaiting": "进行中 / 等待",
   "dag.legendBlocked": "受阻 / 失败",
+  "sidebar.taskDelete": "删除任务记录",
+  "sidebar.taskDeleted": "已删除任务 #{id}",
+  "sidebar.taskDeleteFailed": "删除任务 #{id} 失败",
 };

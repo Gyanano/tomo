@@ -394,6 +394,29 @@ impl WorkspaceManager {
         Ok(())
     }
 
+    /// Transitions a restart-replayed `Quarantined` workspace with no active lease holder back
+    /// to `Retained` so `safe_gc()` can capture its full Git backup and reclaim disk space.
+    pub fn reconcile_quarantined_for_gc(&mut self, ws_id: WorkspaceId) -> Result<(), WorkspaceError> {
+        let rec = self
+            .records
+            .get_mut(&ws_id)
+            .ok_or(WorkspaceError::NotFound(ws_id.0))?;
+        if rec.state != WorkspaceState::Quarantined {
+            return Err(WorkspaceError::GcRefused(
+                ws_id.0,
+                "workspace state is not Quarantined",
+            ));
+        }
+        if rec.active_holder.is_some() {
+            return Err(WorkspaceError::GcRefused(
+                ws_id.0,
+                "active lease holder exists",
+            ));
+        }
+        rec.state = WorkspaceState::Retained;
+        Ok(())
+    }
+
     /// Re-registers a pre-existing workspace discovered during WAL restart replay in
     /// conservative `Quarantined` state (`can_grant_lease() == false`, GC refused until reconciled — F-06).
     pub fn register_replayed_quarantined(
