@@ -2155,6 +2155,7 @@ mod tests {
                     skills: Vec::new(),
                     model_override: String::new(),
                     reasoning_effort: String::new(),
+                    soft_context_budget: None,
                 });
             }
             if let Some(bot) = s.bots.iter_mut().find(|b| b.id == "bot-mock") {
@@ -2539,6 +2540,7 @@ mod tests {
                     skills: Vec::new(),
                     model_override: String::new(),
                     reasoning_effort: String::new(),
+                    soft_context_budget: None,
                 });
             }
         }

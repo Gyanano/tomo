@@ -69,6 +69,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/sonner";
+import { BotModelPicker } from "./BotModelPicker";
 
 export type RightSidebarTab = "overview" | "workspace" | "skills" | "diff";
 
@@ -453,6 +454,14 @@ export function RightSidebar({
                       <Badge variant="neutral">
                         {driverLabel(activeBot.driver)}
                       </Badge>
+                      {activeBot.model_override?.trim() && (
+                        <Badge
+                          variant="neutral"
+                          className="max-w-full truncate font-mono text-[10px]"
+                        >
+                          {activeBot.model_override.trim()}
+                        </Badge>
+                      )}
                       <Badge variant="neutral">{activeBot.sandbox_tier}</Badge>
                       {activeBot.default_repo_path && (
                         <Badge variant="info" className="max-w-full truncate">
@@ -460,6 +469,32 @@ export function RightSidebar({
                         </Badge>
                       )}
                     </div>
+                    {activeBot.driver !== "mock" &&
+                      settings &&
+                      onSaveSettings && (
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[10px] font-medium text-fg-subtle">
+                            {t("settings.botModelOverride")}
+                          </span>
+                          <BotModelPicker
+                            driver={activeBot.driver}
+                            value={activeBot.model_override ?? ""}
+                            compact
+                            disabled={!hasToken}
+                            onChange={(nextModel) => {
+                              const nextBots = (settings.bots ?? []).map((b) =>
+                                b.id === activeBot.id
+                                  ? { ...b, model_override: nextModel }
+                                  : b,
+                              );
+                              void onSaveSettings({
+                                ...settings,
+                                bots: nextBots,
+                              });
+                            }}
+                          />
+                        </div>
+                      )}
                     {activeBot.persona_prompt && (
                       <p className="text-[11px] leading-relaxed text-fg-muted">
                         {activeBot.persona_prompt}

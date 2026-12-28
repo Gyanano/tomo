@@ -81,8 +81,13 @@ import {
   DEFAULT_BOTS,
   getInstalledRealProviders,
   isBotProviderAvailable,
-  isDirectApiDriver,
 } from "@/lib/bots";
+import {
+  SOFT_CONTEXT_BUDGET_OPTIONS,
+  formatContextK,
+  resolveModelContextWindow,
+} from "@/lib/models";
+import { BotModelPicker } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import {
@@ -3877,67 +3882,129 @@ export function SettingsDialog({
                                     </div>
                                   </div>
 
-                                  {isDirectApiDriver(bot.driver) && (
-                                    <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
-                                      <div className="flex flex-col gap-1">
-                                        <label className="text-[11px] font-medium text-fg-muted">
-                                          {t("settings.botModelOverride")}
-                                        </label>
-                                        <Input
-                                          value={bot.model_override ?? ""}
-                                          onChange={(e) =>
-                                            updateBot(bot.id, {
-                                              model_override: e.target.value,
-                                            })
-                                          }
-                                          placeholder={t(
-                                            "settings.botModelOverridePlaceholder",
-                                          )}
-                                          className="h-8 font-mono text-[11px]"
-                                        />
+                                  {bot.driver !== "mock" && (() => {
+                                    const physicalWindow =
+                                      resolveModelContextWindow(
+                                        bot.driver,
+                                        bot.model_override,
+                                      );
+                                    const allowedSoftOpts =
+                                      SOFT_CONTEXT_BUDGET_OPTIONS.filter(
+                                        (n) => n < physicalWindow,
+                                      );
+                                    return (
+                                      <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-3">
+                                        <div className="flex flex-col gap-1">
+                                          <label className="text-[11px] font-medium text-fg-muted">
+                                            {t("settings.botModelOverride")}
+                                          </label>
+                                          <BotModelPicker
+                                            driver={bot.driver}
+                                            value={bot.model_override ?? ""}
+                                            onChange={(nextModel) =>
+                                              updateBot(bot.id, {
+                                                model_override: nextModel,
+                                              })
+                                            }
+                                          />
+                                        </div>
+                                        <div className="flex flex-col gap-1">
+                                          <label className="text-[11px] font-medium text-fg-muted">
+                                            {t("settings.botThinkingOverride")}
+                                          </label>
+                                          <Select
+                                            value={
+                                              bot.reasoning_effort ||
+                                              "__inherit__"
+                                            }
+                                            onValueChange={(v) =>
+                                              updateBot(bot.id, {
+                                                reasoning_effort:
+                                                  v === "__inherit__"
+                                                    ? ""
+                                                    : (v as ReasoningEffort),
+                                              })
+                                            }
+                                          >
+                                            <SelectTrigger className="h-8 text-xs">
+                                              <SelectValue />
+                                            </SelectTrigger>
+                                            <SelectContent>
+                                              <SelectItem value="__inherit__">
+                                                {t(
+                                                  "settings.apiThinkingInherit",
+                                                )}
+                                              </SelectItem>
+                                              <SelectItem value="off">
+                                                {t("settings.apiThinkingOff")}
+                                              </SelectItem>
+                                              <SelectItem value="low">
+                                                {t("settings.apiThinkingLow")}
+                                              </SelectItem>
+                                              <SelectItem value="medium">
+                                                {t(
+                                                  "settings.apiThinkingMedium",
+                                                )}
+                                              </SelectItem>
+                                              <SelectItem value="high">
+                                                {t("settings.apiThinkingHigh")}
+                                              </SelectItem>
+                                            </SelectContent>
+                                          </Select>
+                                        </div>
+                                        <div className="flex flex-col gap-1">
+                                          <label className="text-[11px] font-medium text-fg-muted">
+                                            {t("settings.botSoftContextBudget")}
+                                          </label>
+                                          <Select
+                                            value={
+                                              bot.soft_context_budget
+                                                ? String(
+                                                    Math.min(
+                                                      bot.soft_context_budget,
+                                                      physicalWindow,
+                                                    ),
+                                                  )
+                                                : "__auto__"
+                                            }
+                                            onValueChange={(v) =>
+                                              updateBot(bot.id, {
+                                                soft_context_budget:
+                                                  v === "__auto__"
+                                                    ? null
+                                                    : Number(v),
+                                              })
+                                            }
+                                          >
+                                            <SelectTrigger className="h-8 text-xs">
+                                              <SelectValue />
+                                            </SelectTrigger>
+                                            <SelectContent>
+                                              <SelectItem value="__auto__">
+                                                {t(
+                                                  "settings.botSoftContextAuto",
+                                                  {
+                                                    limit:
+                                                      formatContextK(
+                                                        physicalWindow,
+                                                      ),
+                                                  },
+                                                )}
+                                              </SelectItem>
+                                              {allowedSoftOpts.map((n) => (
+                                                <SelectItem
+                                                  key={n}
+                                                  value={String(n)}
+                                                >
+                                                  {formatContextK(n)}
+                                                </SelectItem>
+                                              ))}
+                                            </SelectContent>
+                                          </Select>
+                                        </div>
                                       </div>
-                                      <div className="flex flex-col gap-1">
-                                        <label className="text-[11px] font-medium text-fg-muted">
-                                          {t("settings.botThinkingOverride")}
-                                        </label>
-                                        <Select
-                                          value={
-                                            bot.reasoning_effort ||
-                                            "__inherit__"
-                                          }
-                                          onValueChange={(v) =>
-                                            updateBot(bot.id, {
-                                              reasoning_effort:
-                                                v === "__inherit__"
-                                                  ? ""
-                                                  : (v as ReasoningEffort),
-                                            })
-                                          }
-                                        >
-                                          <SelectTrigger className="h-8 text-xs">
-                                            <SelectValue />
-                                          </SelectTrigger>
-                                          <SelectContent>
-                                            <SelectItem value="__inherit__">
-                                              {t("settings.apiThinkingInherit")}
-                                            </SelectItem>
-                                            <SelectItem value="off">
-                                              {t("settings.apiThinkingOff")}
-                                            </SelectItem>
-                                            <SelectItem value="low">
-                                              {t("settings.apiThinkingLow")}
-                                            </SelectItem>
-                                            <SelectItem value="medium">
-                                              {t("settings.apiThinkingMedium")}
-                                            </SelectItem>
-                                            <SelectItem value="high">
-                                              {t("settings.apiThinkingHigh")}
-                                            </SelectItem>
-                                          </SelectContent>
-                                        </Select>
-                                      </div>
-                                    </div>
-                                  )}
+                                    );
+                                  })()}
 
                                   <div className="flex flex-col gap-1">
                                     <label className="text-[11px] font-medium text-fg-muted">

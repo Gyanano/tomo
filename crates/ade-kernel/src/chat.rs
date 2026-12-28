@@ -2637,6 +2637,8 @@ async fn try_llm_plan_dispatch(
         proxy_env_overrides: req.planner_config.proxy_env_overrides.clone(),
         mcp_config_path: None,
         extra_env: BTreeMap::new(),
+        model: None,
+        reasoning_effort: None,
     };
 
     let mut handler = match planner_cli {

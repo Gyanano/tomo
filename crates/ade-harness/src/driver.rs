@@ -51,6 +51,31 @@ pub struct TurnStartSpec {
     pub mcp_config_path: Option<PathBuf>,
     /// Extra non-secret allowlisted environment variables (e.g. `TOMO_BOT_HOME`).
     pub extra_env: BTreeMap<String, String>,
+    /// Optional per-Bot model override passed to the CLI harness (e.g. `--model` / `-m`).
+    pub model: Option<String>,
+    /// Optional reasoning effort (`low` | `medium` | `high`) passed where supported.
+    pub reasoning_effort: Option<String>,
+}
+
+fn sanitize_model_arg(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn sanitize_reasoning_effort_arg(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -860,6 +885,14 @@ fn build_claude_args_inner(
     } else if !keep_user_mcp {
         args.push("--strict-mcp-config".to_string());
     }
+    if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
+        args.push("--model".to_string());
+        args.push(m);
+    }
+    if let Some(effort) = sanitize_reasoning_effort_arg(spec.reasoning_effort.as_deref()) {
+        args.push("--effort".to_string());
+        args.push(effort.to_string());
+    }
     if let Some(ref s) = spec.resume {
         if !s.session_id.starts_with('-') && !s.session_id.is_empty() {
             args.push("--resume".to_string());
@@ -898,6 +931,14 @@ fn build_codex_args_inner(
     }
     common_flags.push("--ignore-rules".to_string());
     common_flags.push("--skip-git-repo-check".to_string());
+    if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
+        common_flags.push("-m".to_string());
+        common_flags.push(m);
+    }
+    if let Some(effort) = sanitize_reasoning_effort_arg(spec.reasoning_effort.as_deref()) {
+        common_flags.push("-c".to_string());
+        common_flags.push(format!("model_reasoning_effort=\"{effort}\""));
+    }
 
     // On Tier 0 (no outer Seatbelt), `codex exec resume` cannot accept `--sandbox read-only`,
     // so never allow `ReviewerReadOnly` to resume an existing writable thread without read-only
@@ -1584,6 +1625,8 @@ impl HarnessDriver for ClaudeCodeDriver {
             proxy_env_overrides: BTreeMap::new(),
             mcp_config_path: None,
             extra_env: BTreeMap::new(),
+            model: None,
+            reasoning_effort: None,
         };
         self.start_live_turn(&spec)
     }
@@ -1673,6 +1716,8 @@ impl HarnessDriver for CodexDriver {
             proxy_env_overrides: BTreeMap::new(),
             mcp_config_path: None,
             extra_env: BTreeMap::new(),
+            model: None,
+            reasoning_effort: None,
         };
         self.start_live_turn(&spec)
     }
@@ -1790,6 +1835,10 @@ pub fn build_gemini_args(spec: &TurnStartSpec) -> Vec<String> {
         "--output-format".to_string(),
         "stream-json".to_string(),
     ];
+    if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
+        args.push("--model".to_string());
+        args.push(m);
+    }
     if let Some(ref s) = spec.resume {
         if s.harness == "gemini" && !s.session_id.trim().is_empty() {
             args.push("--resume".to_string());
@@ -1808,6 +1857,10 @@ pub fn build_opencode_args(spec: &TurnStartSpec) -> Vec<String> {
         "--format".to_string(),
         "json".to_string(),
     ];
+    if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
+        args.push("--model".to_string());
+        args.push(m);
+    }
     if let Some(ref s) = spec.resume {
         if s.harness == "opencode" && !s.session_id.trim().is_empty() {
             args.push("--session".to_string());
@@ -1830,6 +1883,10 @@ pub fn build_pi_args(spec: &TurnStartSpec) -> Vec<String> {
         "--mode".to_string(),
         "json".to_string(),
     ];
+    if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
+        args.push("--model".to_string());
+        args.push(m);
+    }
     if let Some(ref s) = spec.resume {
         if s.harness == "pi" && !s.session_id.trim().is_empty() {
             args.push("--session".to_string());
@@ -1853,6 +1910,10 @@ pub fn build_cursor_args(spec: &TurnStartSpec) -> Vec<String> {
         "--output-format".to_string(),
         "stream-json".to_string(),
     ];
+    if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
+        args.push("--model".to_string());
+        args.push(m);
+    }
     if let Some(ref s) = spec.resume {
         if s.harness == "cursor" && !s.session_id.trim().is_empty() {
             args.push("--resume".to_string());
@@ -1952,6 +2013,8 @@ macro_rules! define_generic_cli_driver {
                     proxy_env_overrides: BTreeMap::new(),
             mcp_config_path: None,
             extra_env: BTreeMap::new(),
+            model: None,
+            reasoning_effort: None,
                 };
                 self.start_live_turn(&spec)
             }
@@ -2122,6 +2185,8 @@ mod tests {
             proxy_env_overrides: BTreeMap::new(),
             mcp_config_path: None,
             extra_env: BTreeMap::new(),
+            model: None,
+            reasoning_effort: None,
         }
     }
 
@@ -2427,6 +2492,8 @@ mod tests {
             proxy_env_overrides: BTreeMap::new(),
             mcp_config_path: None,
             extra_env: BTreeMap::new(),
+            model: None,
+            reasoning_effort: None,
         };
 
         let g_args = build_gemini_args(&mk_spec(DriverRole::Coder, "gemini", "g-123"));
@@ -2541,5 +2608,47 @@ mod tests {
                 PathBuf::from("/Users/tester/.cache/opencode"),
             ]
         );
+    }
+
+    #[test]
+    fn cli_builders_forward_safe_model_and_effort_and_reject_unsafe_values() {
+        let mut spec = sample_spec(DriverRole::Coder, None);
+        spec.model = Some("claude-opus-5-6".to_string());
+        spec.reasoning_effort = Some("high".to_string());
+
+        let claude = build_claude_args_inner(&spec, SandboxTier::NativeLightweight, false);
+        assert!(claude.windows(2).any(|w| w == ["--model", "claude-opus-5-6"]));
+        assert!(claude.windows(2).any(|w| w == ["--effort", "high"]));
+
+        spec.model = Some("gpt-6.3-astra".to_string());
+        spec.reasoning_effort = Some("medium".to_string());
+        let codex = build_codex_args_inner(&spec, SandboxTier::NativeLightweight, false);
+        assert!(codex.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]));
+        assert!(codex
+            .windows(2)
+            .any(|w| w == ["-c", "model_reasoning_effort=\"medium\""]));
+
+        spec.model = Some("gemini-2.5-pro".to_string());
+        assert!(build_gemini_args(&spec)
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-2.5-pro"]));
+        assert!(build_opencode_args(&spec)
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-2.5-pro"]));
+        assert!(build_pi_args(&spec)
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-2.5-pro"]));
+        assert!(build_cursor_args(&spec)
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-2.5-pro"]));
+
+        spec.model = Some("--dangerously-skip".to_string());
+        spec.reasoning_effort = Some("invalid".to_string());
+        let bad = build_claude_args_inner(&spec, SandboxTier::NativeLightweight, false);
+        assert!(!bad.contains(&"--model".to_string()));
+        assert!(!bad.contains(&"--effort".to_string()));
+        let bad_codex = build_codex_args_inner(&spec, SandboxTier::NativeLightweight, false);
+        assert!(!bad_codex.contains(&"-m".to_string()));
+        assert!(!bad_codex.contains(&"-c".to_string()));
     }
 }

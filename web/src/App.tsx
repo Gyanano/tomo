@@ -52,6 +52,7 @@ import {
   fetchSettings,
   fetchUnifiedInbox,
   fetchViews,
+  gcWorkItemWorkspaces,
   getChatState,
   openEditor,
   readArbiterToken,
@@ -1469,12 +1470,16 @@ export function App() {
     async (attemptId: number, reason?: string) => {
       setBusyAction(`abort-${attemptId}`);
       try {
-        await sendCommand(token, {
+        const res = await sendCommand(token, {
           kind: "Abort",
           attempt_id: attemptId,
           reason: reason?.trim() || "Aborted by user",
         });
-        toast.info(t("toast.abortSent", { id: attemptId }));
+        if ((res as { already_terminal?: boolean } | null)?.already_terminal) {
+          toast.info(t("toast.alreadyTerminal", { id: attemptId }));
+        } else {
+          toast.info(t("toast.abortSent", { id: attemptId }));
+        }
         await refreshViews();
       } catch (err) {
         toast.error(t("toast.abortFailed", { id: attemptId }), {
@@ -2114,6 +2119,22 @@ export function App() {
       onMoveAndReorderChannel={handleMoveAndReorderChannel}
       chatOrgBusy={chatOrgBusy}
       onSelectThread={handleSelectThread}
+      onAbortAttempt={(aid) => void handleAbort(aid)}
+      onOpenTaskEditor={(wsId) => void handleEditorAction(wsId, "read_only")}
+      onGcTaskWorkspaces={(wid) => {
+        void gcWorkItemWorkspaces(token, wid, activeRepoPath)
+          .then((res) => {
+            toast.success(
+              t("toast.gcDone", { count: res.reclaimed }),
+            );
+            void refreshViews();
+          })
+          .catch((err) => {
+            toast.error(t("toast.gcFailed"), {
+              description: err instanceof Error ? err.message : String(err),
+            });
+          });
+      }}
       onCollapse={() => setSidebarOpen(false)}
     />
   );

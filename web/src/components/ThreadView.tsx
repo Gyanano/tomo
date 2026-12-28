@@ -497,18 +497,25 @@ export function ThreadView({
                 <Tip
                   label={
                     disabledReason ??
-                    (isReviewing
-                      ? t("thread.waitReviewBeforeMerge")
-                      : isRunning
-                        ? t("thread.waitDriverBeforeMerge")
-                        : t("thread.verifyMergeTooltip"))
+                    (isAttemptTerminal
+                      ? t("thread.alreadyTerminalTooltip")
+                      : isReviewing
+                        ? t("thread.waitReviewBeforeMerge")
+                        : isRunning
+                          ? t("thread.waitDriverBeforeMerge")
+                          : t("thread.verifyMergeTooltip"))
                   }
                 >
                   <span>
                     <Button
                       variant="success"
                       size="sm"
-                      disabled={!hasToken || isBusy || busyAction !== null}
+                      disabled={
+                        !hasToken ||
+                        isAttemptTerminal ||
+                        isBusy ||
+                        busyAction !== null
+                      }
                       onClick={() => onVerifyMerge(activeAttemptId)}
                     >
                       <GitMerge className="h-3.5 w-3.5" />
@@ -519,12 +526,21 @@ export function ThreadView({
                   </span>
                 </Tip>
 
-                <Tip label={disabledReason ?? t("thread.abortTooltip")}>
+                <Tip
+                  label={
+                    disabledReason ??
+                    (isAttemptTerminal
+                      ? t("thread.alreadyTerminalTooltip")
+                      : t("thread.abortTooltip"))
+                  }
+                >
                   <span>
                     <Button
                       variant="danger"
                       size="sm"
-                      disabled={!hasToken || busyAction !== null}
+                      disabled={
+                        !hasToken || isAttemptTerminal || busyAction !== null
+                      }
                       onClick={() => onAbort(activeAttemptId)}
                     >
                       <StopCircle className="h-3.5 w-3.5" />

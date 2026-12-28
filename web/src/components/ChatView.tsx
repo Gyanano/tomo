@@ -1765,11 +1765,15 @@ export function ChatView({
                 {(() => {
                   const budget = chatState?.channel_budgets?.[channelId];
                   if (!budget) return null;
+                  const isRouter =
+                    channelId === "superagent" ||
+                    budget.budget_kind === "router";
                   const pct = Math.min(100, Math.round(budget.usage_ratio * 100));
                   const fmtTok = (n: number) =>
                     n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
-                  const toneClass =
-                    pct >= 85
+                  const toneClass = isRouter
+                    ? "border-border-strong text-muted-foreground"
+                    : pct >= 85
                       ? "border-status-danger/50 text-status-danger"
                       : pct >= budget.auto_compact_threshold
                         ? "border-status-warn/50 text-status-warn"
@@ -1784,21 +1788,56 @@ export function ChatView({
                             "h-7 rounded-full px-2.5 text-[11px] tabular-nums",
                             toneClass,
                           )}
-                          aria-label={t("chat.contextBudgetTitle")}
+                          aria-label={t(
+                            isRouter
+                              ? "chat.routerBudgetTitle"
+                              : "chat.contextBudgetTitle",
+                          )}
                         >
-                          {fmtTok(budget.estimated_tokens)} /{" "}
-                          {fmtTok(budget.context_window)} · {pct}%
+                          {isRouter
+                            ? t("chat.routerHistoryPill", {
+                                count: budget.message_count,
+                              })
+                            : `${fmtTok(budget.estimated_tokens)} / ${fmtTok(budget.context_window)} · ${pct}%`}
                         </Button>
                       </PopoverTrigger>
-                      <PopoverContent align="end" className="w-64 p-3">
+                      <PopoverContent align="end" className="w-72 p-3">
                         <div className="flex flex-col gap-2.5">
-                          <div className="flex items-center justify-between text-xs font-medium">
-                            <span>{t("chat.contextBudgetTitle")}</span>
-                            <span className="tabular-nums text-fg-muted">
-                              {pct}%
+                          <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                            <span>
+                              {t(
+                                isRouter
+                                  ? "chat.routerBudgetTitle"
+                                  : "chat.contextBudgetTitle",
+                              )}
                             </span>
+                            {isRouter ? (
+                              <Badge variant="neutral" className="text-[10px]">
+                                {t("chat.routerBudgetBadge")}
+                              </Badge>
+                            ) : (
+                              <span className="tabular-nums text-fg-muted">
+                                {pct}%
+                              </span>
+                            )}
                           </div>
-                          <Progress value={pct} className="h-1.5" />
+                          {isRouter ? (
+                            <p className="text-[11px] leading-relaxed text-fg-muted">
+                              {t("chat.routerBudgetExplain")}
+                            </p>
+                          ) : (
+                            <>
+                              {budget.model_name && (
+                                <div className="truncate font-mono text-[10px] text-fg-subtle">
+                                  {budget.model_name}
+                                  {budget.soft_context_budget
+                                    ? ` · ${fmtTok(budget.soft_context_budget)}`
+                                    : ""}
+                                </div>
+                              )}
+                              <Progress value={pct} className="h-1.5" />
+                            </>
+                          )}
                           <div className="grid grid-cols-2 gap-1.5 text-[11px] text-fg-muted tabular-nums">
                             <span>
                               {t("chat.contextMessages", {
@@ -1810,16 +1849,20 @@ export function ChatView({
                                 count: budget.compacted_count,
                               })}
                             </span>
-                            <span>
-                              {t("chat.contextInTok", {
-                                count: fmtTok(budget.total_input_tokens),
-                              })}
-                            </span>
-                            <span>
-                              {t("chat.contextOutTok", {
-                                count: fmtTok(budget.total_output_tokens),
-                              })}
-                            </span>
+                            {!isRouter && (
+                              <>
+                                <span>
+                                  {t("chat.contextInTok", {
+                                    count: fmtTok(budget.total_input_tokens),
+                                  })}
+                                </span>
+                                <span>
+                                  {t("chat.contextOutTok", {
+                                    count: fmtTok(budget.total_output_tokens),
+                                  })}
+                                </span>
+                              </>
+                            )}
                           </div>
                           {onCompactChannel && (
                             <Button

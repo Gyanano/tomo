@@ -2037,6 +2037,37 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
         .unwrap();
     assert_eq!(rev_cancelled.status(), StatusCode::CONFLICT);
 
+    // Repeating Abort on an already-terminal (Cancelled) attempt returns already_terminal: true cleanly.
+    let abort_again = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/command")
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "kind": "Abort",
+                        "attempt_id": aid,
+                        "reason": "duplicate abort"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(abort_again.status(), StatusCode::OK);
+    let abort_body = axum::body::to_bytes(abort_again.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let abort_json: serde_json::Value = serde_json::from_slice(&abort_body).unwrap();
+    assert_eq!(abort_json["ok"], serde_json::json!(true));
+    assert_eq!(abort_json["already_terminal"], serde_json::json!(true));
+
     // Even if AttemptState were WaitingHuman, a Retained workspace MUST still be rejected with 409!
     {
         let mut k = state.kernel.lock().await;
@@ -2634,6 +2665,7 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
             skills: Vec::new(),
             model_override: String::new(),
             reasoning_effort: String::new(),
+            soft_context_budget: None,
         });
     }
 

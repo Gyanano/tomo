@@ -260,6 +260,8 @@ pub struct BotProfile {
     pub model_override: String,
     #[serde(default)]
     pub reasoning_effort: String,
+    #[serde(default)]
+    pub soft_context_budget: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -731,6 +733,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             skills: Vec::new(),
             model_override: String::new(),
             reasoning_effort: String::new(),
+            soft_context_budget: None,
         },
         BotProfile {
             id: "bot-codex".to_string(),
@@ -747,6 +750,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             skills: Vec::new(),
             model_override: String::new(),
             reasoning_effort: String::new(),
+            soft_context_budget: None,
         },
         BotProfile {
             id: "bot-ui".to_string(),
@@ -763,6 +767,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             skills: Vec::new(),
             model_override: String::new(),
             reasoning_effort: String::new(),
+            soft_context_budget: None,
         },
     ]
 }
@@ -1912,6 +1917,13 @@ pub fn validate_settings(
                 "bot '{id}' reasoning_effort '{effort}' is invalid (expected empty, off, low, medium, or high)"
             ));
         }
+        if let Some(soft) = bot.soft_context_budget {
+            if !(8_000..=2_000_000).contains(&soft) {
+                return Err(format!(
+                    "bot '{id}' soft_context_budget {soft} is invalid (expected 8000..=2000000)"
+                ));
+            }
+        }
     }
 
     // Chat categories validation
@@ -2927,6 +2939,7 @@ mod tests {
                     skills: Vec::new(),
                     model_override: String::new(),
                     reasoning_effort: String::new(),
+                    soft_context_budget: None,
                 })
                 .collect(),
             ..Default::default()

@@ -30,7 +30,8 @@ export function isTerminalState(state: string): boolean {
     s.includes("integrated") ||
     s.includes("failed") ||
     s.includes("cancelled") ||
-    s.includes("canceled")
+    s.includes("canceled") ||
+    s.includes("returned")
   );
 }
 

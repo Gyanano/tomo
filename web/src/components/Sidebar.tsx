@@ -5,6 +5,8 @@ import {
   ArrowUp,
   CaretDown,
   Check,
+  Code,
+  Copy,
   FolderOpen,
   FolderPlus,
   GitBranch,
@@ -30,7 +32,13 @@ import type {
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
-import type { ThreadSummary } from "@/lib/selectors";
+import {
+  getAttemptDiff,
+  getAttemptWorkspaceId,
+  isTerminalState,
+  type ThreadSummary,
+} from "@/lib/selectors";
+import { toast } from "@/components/ui/sonner";
 import { useI18n } from "@/lib/i18n";
 import { getAvailableBots, resolveBotForAttempt } from "@/lib/bots";
 import { formatRelativeTime } from "@/lib/humanize";
@@ -141,6 +149,9 @@ interface SidebarProps {
   ) => void;
   chatOrgBusy?: boolean;
   onSelectThread: (workItemId: number) => void;
+  onAbortAttempt?: (attemptId: number) => void;
+  onOpenTaskEditor?: (workspaceId: number) => void;
+  onGcTaskWorkspaces?: (workItemId: number) => void;
   onCollapse: () => void;
 }
 
@@ -182,6 +193,9 @@ export function Sidebar({
   onMoveAndReorderChannel,
   chatOrgBusy = false,
   onSelectThread,
+  onAbortAttempt,
+  onOpenTaskEditor,
+  onGcTaskWorkspaces,
   onCollapse,
 }: SidebarProps) {
   const { t } = useI18n();
@@ -1359,6 +1373,7 @@ export function Sidebar({
                   tone="warn"
                   views={views}
                   settings={settings}
+                  hasToken={hasToken}
                   items={grouped.attention}
                   selectedId={
                     activeView === "threads" && !composing
@@ -1366,6 +1381,9 @@ export function Sidebar({
                       : null
                   }
                   onSelect={onSelectThread}
+                  onAbortAttempt={onAbortAttempt}
+                  onOpenTaskEditor={onOpenTaskEditor}
+                  onGcTaskWorkspaces={onGcTaskWorkspaces}
                 />
                 <ThreadGroup
                   label={t("sidebar.groupActive")}
@@ -1373,6 +1391,7 @@ export function Sidebar({
                   tone="info"
                   views={views}
                   settings={settings}
+                  hasToken={hasToken}
                   items={grouped.active}
                   selectedId={
                     activeView === "threads" && !composing
@@ -1380,6 +1399,9 @@ export function Sidebar({
                       : null
                   }
                   onSelect={onSelectThread}
+                  onAbortAttempt={onAbortAttempt}
+                  onOpenTaskEditor={onOpenTaskEditor}
+                  onGcTaskWorkspaces={onGcTaskWorkspaces}
                 />
                 <ThreadGroup
                   label={t("sidebar.groupCompleted")}
@@ -1391,6 +1413,7 @@ export function Sidebar({
                   }
                   views={views}
                   settings={settings}
+                  hasToken={hasToken}
                   items={grouped.completed}
                   selectedId={
                     activeView === "threads" && !composing
@@ -1398,6 +1421,9 @@ export function Sidebar({
                       : null
                   }
                   onSelect={onSelectThread}
+                  onAbortAttempt={onAbortAttempt}
+                  onOpenTaskEditor={onOpenTaskEditor}
+                  onGcTaskWorkspaces={onGcTaskWorkspaces}
                 />
               </Queue>
             )}
@@ -1839,9 +1865,13 @@ function ThreadGroup({
   defaultOpen = true,
   views,
   settings,
+  hasToken,
   items,
   selectedId,
   onSelect,
+  onAbortAttempt,
+  onOpenTaskEditor,
+  onGcTaskWorkspaces,
 }: {
   label: string;
   reviewBadgeLabel: string;
@@ -1849,10 +1879,15 @@ function ThreadGroup({
   defaultOpen?: boolean;
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
+  hasToken: boolean;
   items: ThreadSummary[];
   selectedId: number | null;
   onSelect: (workItemId: number) => void;
+  onAbortAttempt?: (attemptId: number) => void;
+  onOpenTaskEditor?: (workspaceId: number) => void;
+  onGcTaskWorkspaces?: (workItemId: number) => void;
 }) {
+  const { t } = useI18n();
   if (items.length === 0) return null;
 
   return (
@@ -1868,60 +1903,122 @@ function ThreadGroup({
             const primaryBot = bots[0];
             const secondaryBot =
               bots.length > 1 && bots[1].id !== primaryBot.id ? bots[1] : null;
+            const latestAttemptId =
+              thread.attemptIds[thread.attemptIds.length - 1] ?? null;
+            const latestDiff =
+              latestAttemptId !== null
+                ? getAttemptDiff(views, latestAttemptId)
+                : null;
+            const latestTerminal = latestDiff
+              ? isTerminalState(latestDiff.state)
+              : thread.group === "completed";
+            const workspaceId =
+              latestAttemptId !== null
+                ? getAttemptWorkspaceId(views, latestAttemptId)
+                : null;
             return (
-              <QueueItem
-                key={thread.workItemId}
-                selected={selected}
-                onClick={() => onSelect(thread.workItemId)}
-              >
-                <div className="flex min-w-0 items-center gap-1.5">
-                  {primaryBot ? (
-                    <BotAvatar
-                      avatar={primaryBot.avatar}
-                      size={18}
-                      label={primaryBot.name}
-                    />
-                  ) : (
-                    <QueueItemIndicator tone={tone} />
-                  )}
-                  <span className="truncate text-xs font-medium text-fg">
-                    {thread.title}
-                  </span>
-                  {(thread.isRunning || thread.isReviewing) && (
-                    <SpinnerGap className="ml-auto h-3 w-3 shrink-0 animate-spin text-fg-muted" />
-                  )}
-                  {!thread.isRunning &&
-                    !thread.isReviewing &&
-                    thread.needsAttention && (
-                      <WarningCircle className="ml-auto h-3.5 w-3.5 shrink-0 text-status-warn" />
-                    )}
-                </div>
-                <div className="flex items-center justify-between gap-1.5 pl-6">
-                  <div className="flex min-w-0 flex-wrap items-center gap-1">
-                    {primaryBot && (
-                      <span className="inline-flex items-center gap-1 text-[10px] text-fg-subtle">
-                        <span>{primaryBot.name}</span>
-                        {secondaryBot && (
-                          <>
-                            <span>→</span>
-                            <span>{secondaryBot.name}</span>
-                          </>
+              <ContextMenu key={thread.workItemId} modal={false}>
+                <ContextMenuTrigger asChild>
+                  <QueueItem
+                    selected={selected}
+                    onClick={() => onSelect(thread.workItemId)}
+                  >
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {primaryBot ? (
+                        <BotAvatar
+                          avatar={primaryBot.avatar}
+                          size={18}
+                          label={primaryBot.name}
+                        />
+                      ) : (
+                        <QueueItemIndicator tone={tone} />
+                      )}
+                      <span className="truncate text-xs font-medium text-fg">
+                        {thread.title}
+                      </span>
+                      {(thread.isRunning || thread.isReviewing) && (
+                        <SpinnerGap className="ml-auto h-3 w-3 shrink-0 animate-spin text-fg-muted" />
+                      )}
+                      {!thread.isRunning &&
+                        !thread.isReviewing &&
+                        thread.needsAttention && (
+                          <WarningCircle className="ml-auto h-3.5 w-3.5 shrink-0 text-status-warn" />
                         )}
-                      </span>
-                    )}
-                    {thread.isReviewing && (
-                      <span className="rounded border border-border-strong bg-bg-elevated px-1 py-px text-[9px] text-fg-muted">
-                        {reviewBadgeLabel}
-                      </span>
-                    )}
-                  </div>
-                  {thread.changedFilesCount > 0 && (
-                    <span className="shrink-0 font-mono text-[10px] text-fg-subtle">
-                      {thread.changedFilesCount}f
-                    </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-1.5 pl-6">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1">
+                        {primaryBot && (
+                          <span className="inline-flex items-center gap-1 text-[10px] text-fg-subtle">
+                            <span>{primaryBot.name}</span>
+                            {secondaryBot && (
+                              <>
+                                <span>→</span>
+                                <span>{secondaryBot.name}</span>
+                              </>
+                            )}
+                          </span>
+                        )}
+                        {thread.isReviewing && (
+                          <span className="rounded border border-border-strong bg-bg-elevated px-1 py-px text-[9px] text-fg-muted">
+                            {reviewBadgeLabel}
+                          </span>
+                        )}
+                      </div>
+                      {thread.changedFilesCount > 0 && (
+                        <span className="shrink-0 font-mono text-[10px] text-fg-subtle">
+                          {thread.changedFilesCount}f
+                        </span>
+                      )}
+                    </div>
+                  </QueueItem>
+                </ContextMenuTrigger>
+                <ContextMenuContent className="w-48">
+                  <ContextMenuItem
+                    onSelect={() => onSelect(thread.workItemId)}
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    {t("sidebar.taskOpen")}
+                  </ContextMenuItem>
+                  {workspaceId !== null && onOpenTaskEditor && (
+                    <ContextMenuItem
+                      disabled={!hasToken}
+                      onSelect={() => onOpenTaskEditor(workspaceId)}
+                    >
+                      <Code className="h-3.5 w-3.5" />
+                      {t("sidebar.taskOpenEditor")}
+                    </ContextMenuItem>
                   )}
-                </div>
-              </QueueItem>
+                  <ContextMenuItem
+                    onSelect={() => {
+                      void navigator.clipboard
+                        ?.writeText(`#${thread.workItemId} ${thread.title}`)
+                        .then(() => toast.success(t("sidebar.taskCopied")));
+                    }}
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    {t("sidebar.taskCopyTitle")}
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                  {latestAttemptId !== null && onAbortAttempt && (
+                    <ContextMenuItem
+                      disabled={!hasToken || latestTerminal}
+                      onSelect={() => onAbortAttempt(latestAttemptId)}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      {t("sidebar.taskAbort")}
+                    </ContextMenuItem>
+                  )}
+                  {onGcTaskWorkspaces && (
+                    <ContextMenuItem
+                      disabled={!hasToken || thread.group !== "completed"}
+                      onSelect={() => onGcTaskWorkspaces(thread.workItemId)}
+                    >
+                      <Trash className="h-3.5 w-3.5" />
+                      {t("sidebar.taskCleanup")}
+                    </ContextMenuItem>
+                  )}
+                </ContextMenuContent>
+              </ContextMenu>
             );
           })}
         </QueueList>

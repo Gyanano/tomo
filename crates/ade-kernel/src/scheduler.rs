@@ -1805,6 +1805,7 @@ mod tests {
             skills: Vec::new(),
             model_override: String::new(),
             reasoning_effort: String::new(),
+            soft_context_budget: None,
         });
         let pool = RepoPool::new(
             "sched-token-999".to_string(),

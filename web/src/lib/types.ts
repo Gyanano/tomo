@@ -38,6 +38,7 @@ export interface BotProfile {
   skills?: string[];
   model_override?: string;
   reasoning_effort?: "" | ReasoningEffort;
+  soft_context_budget?: number | null;
 }
 
 export interface AttemptMeta {
@@ -836,6 +837,9 @@ export interface ContextBudgetSnapshot {
   total_input_tokens: number;
   total_output_tokens: number;
   auto_compact_threshold: number;
+  budget_kind?: "router" | "channel" | string;
+  model_name?: string;
+  soft_context_budget?: number | null;
 }
 
 export interface CompactChannelResponse {

@@ -5,6 +5,8 @@ use crate::chat::{now_ms_chat, ChatMessage};
 pub const DEFAULT_KEEP_RECENT_MESSAGES: usize = 10;
 pub const AUTO_COMPACT_MIN_UNCOMPACTED: usize = 40;
 pub const MAX_COMPACTED_SUMMARY_CHARS: usize = 4000;
+/// Soft input budget for the stateless SuperAgent router (independent of downstream workers).
+pub const SUPERAGENT_ROUTER_SOFT_BUDGET: u64 = 12_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelCompactionSummary {
@@ -33,6 +35,19 @@ pub struct ContextBudgetSnapshot {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub auto_compact_threshold: u8,
+    /// `"router"` for the stateless SuperAgent channel, `"channel"` for Bot/Group conversations.
+    #[serde(default = "default_budget_kind")]
+    pub budget_kind: String,
+    /// Resolved model name (when explicitly configured or mapped).
+    #[serde(default)]
+    pub model_name: String,
+    /// Effective downward-clamped soft context budget (if configured by the user).
+    #[serde(default)]
+    pub soft_context_budget: Option<u64>,
+}
+
+fn default_budget_kind() -> String {
+    "channel".to_string()
 }
 
 /// Fast CJK-aware token estimator:
@@ -56,28 +71,56 @@ pub fn estimate_tokens(text: &str) -> u64 {
     (ascii_tok + non_ascii_tok).max(1)
 }
 
-/// Returns a realistic context window size (in tokens) for the given driver/model pair.
+/// Returns a realistic physical context window size (in tokens) for the given driver/model pair.
 pub fn model_context_window(driver: &str, model: &str) -> u64 {
     let d = driver.trim().to_ascii_lowercase();
     let m = model.trim().to_ascii_lowercase();
-    if d.contains("gemini") || m.contains("gemini") {
+    // Prefer explicit model ID hints first.
+    if m.contains("gemini") || m.contains("gpt-4.1") {
         return 1_000_000;
     }
-    if d.contains("deepseek") || m.contains("deepseek") {
+    if m.contains("deepseek") {
         return 128_000;
     }
-    if d.contains("claude")
-        || d.contains("anthropic")
-        || m.contains("claude")
-        || d.contains("codex")
-        || d.contains("openai")
+    if m.contains("claude")
         || m.contains("gpt-5")
+        || m.contains("gpt-6")
+        || m.contains("astra")
         || m.contains("o3")
         || m.contains("o4")
     {
         return 200_000;
     }
+    // Fall back to driver defaults when no explicit model override is set.
+    if d.contains("gemini") {
+        return 1_000_000;
+    }
+    if d.contains("deepseek") {
+        return 128_000;
+    }
+    if d.contains("claude")
+        || d.contains("anthropic")
+        || d.contains("codex")
+        || d.contains("openai")
+    {
+        return 200_000;
+    }
     128_000
+}
+
+fn effective_context_window(
+    driver: &str,
+    model: &str,
+    soft_budget_override: Option<u64>,
+) -> (u64, Option<u64>) {
+    let physical = model_context_window(driver, model).max(1);
+    match soft_budget_override {
+        Some(soft) => {
+            let clamped = soft.clamp(8_000, physical);
+            (clamped, Some(clamped))
+        }
+        None => (physical, None),
+    }
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -132,6 +175,7 @@ pub fn build_deterministic_summary(
 }
 
 /// Computes the live context budget snapshot for a single chat channel.
+#[allow(clippy::too_many_arguments)]
 pub fn compute_channel_budget(
     channel_id: &str,
     messages: &[ChatMessage],
@@ -140,6 +184,7 @@ pub fn compute_channel_budget(
     driver: &str,
     model: &str,
     auto_compact_threshold: u8,
+    soft_budget_override: Option<u64>,
 ) -> ContextBudgetSnapshot {
     let cutoff = summary.map(|s| s.compacted_up_to_message_id).unwrap_or(0);
     let mut estimated_tokens = summary
@@ -150,7 +195,12 @@ pub fn compute_channel_budget(
             estimated_tokens = estimated_tokens.saturating_add(estimate_tokens(&msg.content) + 8);
         }
     }
-    let context_window = model_context_window(driver, model).max(1);
+    let is_router = channel_id == "superagent";
+    let (context_window, effective_soft) = if is_router {
+        (SUPERAGENT_ROUTER_SOFT_BUDGET, None)
+    } else {
+        effective_context_window(driver, model, soft_budget_override)
+    };
     let usage_ratio = (estimated_tokens as f64 / context_window as f64).min(1.0);
     let threshold = auto_compact_threshold.clamp(50, 95);
 
@@ -166,11 +216,23 @@ pub fn compute_channel_budget(
         total_input_tokens: usage.map(|u| u.total_input_tokens).unwrap_or(0),
         total_output_tokens: usage.map(|u| u.total_output_tokens).unwrap_or(0),
         auto_compact_threshold: threshold,
+        budget_kind: if is_router {
+            "router".to_string()
+        } else {
+            "channel".to_string()
+        },
+        model_name: if is_router {
+            String::new()
+        } else {
+            model.trim().to_string()
+        },
+        soft_context_budget: effective_soft,
     }
 }
 
 /// Compacts older uncompacted messages while keeping the latest `keep_recent` messages verbatim.
 /// Returns `Some(new_summary)` if compaction ran, or `None` if nothing needed compacting.
+#[allow(clippy::too_many_arguments)]
 pub fn compact_channel_messages(
     messages: &[ChatMessage],
     existing: Option<&ChannelCompactionSummary>,
@@ -179,6 +241,7 @@ pub fn compact_channel_messages(
     model: &str,
     threshold_pct: u8,
     force: bool,
+    soft_budget_override: Option<u64>,
 ) -> Option<ChannelCompactionSummary> {
     if messages.len() <= keep_recent {
         return None;
@@ -199,7 +262,7 @@ pub fn compact_channel_messages(
         for m in messages.iter().filter(|m| m.id > cutoff) {
             active_tokens = active_tokens.saturating_add(estimate_tokens(&m.content) + 8);
         }
-        let window = model_context_window(driver, model).max(1);
+        let (window, _) = effective_context_window(driver, model, soft_budget_override);
         let pct = (active_tokens as f64 / window as f64) * 100.0;
         let total_uncompacted = messages.iter().filter(|m| m.id > cutoff).count();
         if pct < f64::from(threshold_pct.clamp(50, 95))
@@ -286,7 +349,7 @@ mod tests {
         let msgs: Vec<ChatMessage> = (1..=45)
             .map(|i| mk_msg(i, "user", &format!("Decision point number {i}")))
             .collect();
-        let compacted = compact_channel_messages(&msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false)
+        let compacted = compact_channel_messages(&msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false, None)
             .expect("should compact when uncompacted >= 40");
         assert_eq!(compacted.compacted_up_to_message_id, 35);
         assert_eq!(compacted.compacted_message_count, 35);
@@ -302,10 +365,63 @@ mod tests {
             "claude",
             "claude-sonnet-4-6",
             75,
+            None,
         );
         assert!(snap.has_summary);
         assert_eq!(snap.compacted_count, 35);
         assert_eq!(snap.message_count, 45);
+        assert_eq!(snap.budget_kind, "channel");
+        assert_eq!(snap.model_name, "claude-sonnet-4-6");
+    }
+
+    #[test]
+    fn superagent_uses_router_budget_and_bot_clamps_soft_budget_downward() {
+        let msgs = vec![mk_msg(1, "user", "dispatch this task")];
+        let router = compute_channel_budget(
+            "superagent",
+            &msgs,
+            None,
+            None,
+            "claude",
+            "claude-sonnet-4-6",
+            75,
+            None,
+        );
+        assert_eq!(router.budget_kind, "router");
+        assert_eq!(router.context_window, SUPERAGENT_ROUTER_SOFT_BUDGET);
+
+        // Soft cap cannot exceed physical model window (200k for claude).
+        let clamped_up = compute_channel_budget(
+            "bot:arch",
+            &msgs,
+            None,
+            None,
+            "claude",
+            "claude-sonnet-4-6",
+            75,
+            Some(1_000_000),
+        );
+        assert_eq!(clamped_up.context_window, 200_000);
+        assert_eq!(clamped_up.soft_context_budget, Some(200_000));
+
+        // Downward soft cap works cleanly.
+        let clamped_down = compute_channel_budget(
+            "bot:arch",
+            &msgs,
+            None,
+            None,
+            "claude",
+            "claude-sonnet-4-6",
+            75,
+            Some(64_000),
+        );
+        assert_eq!(clamped_down.context_window, 64_000);
+        assert_eq!(clamped_down.soft_context_budget, Some(64_000));
+
+        // Model-specific window detection.
+        assert_eq!(model_context_window("codex", "gpt-4.1"), 1_000_000);
+        assert_eq!(model_context_window("openai_api", "deepseek-chat"), 128_000);
+        assert_eq!(model_context_window("codex", "gpt-6.3-astra"), 200_000);
     }
 
     #[test]

@@ -19,7 +19,6 @@ import {
   CLI_PROVIDER_IDS,
   getInstalledRealProviders,
   isBotProviderAvailable,
-  isDirectApiDriver,
   pickPreferredProvider,
 } from "@/lib/bots";
 import { WarningCircle } from "@phosphor-icons/react";
@@ -35,6 +34,7 @@ import type {
 import { basename, cn } from "@/lib/utils";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { BotAvatar } from "./BotAvatar";
+import { BotModelPicker } from "./BotModelPicker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -204,8 +204,8 @@ export function CreateBotDialog({
         builtin: false,
         default_repo_path:
           repoChoice === FOLLOW_ACTIVE_PROJECT ? null : repoChoice,
-        model_override: isDirectApiDriver(driver) ? modelOverride.trim() : "",
-        reasoning_effort: isDirectApiDriver(driver) ? reasoningEffort : "",
+        model_override: driver === "mock" ? "" : modelOverride.trim(),
+        reasoning_effort: driver === "mock" ? "" : reasoningEffort,
       };
       const ok = await onCreateBot(bot);
       if (ok) {
@@ -370,17 +370,16 @@ export function CreateBotDialog({
               </div>
             </div>
 
-            {isDirectApiDriver(driver) && (
+            {driver !== "mock" && (
               <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2">
                 <div className="flex flex-col gap-1.5">
                   <label className="text-[11px] font-medium text-fg-muted">
                     {t("settings.botModelOverride")}
                   </label>
-                  <Input
+                  <BotModelPicker
+                    driver={driver}
                     value={modelOverride}
-                    onChange={(e) => setModelOverride(e.target.value)}
-                    placeholder={t("settings.botModelOverridePlaceholder")}
-                    className="h-8 font-mono text-[11px]"
+                    onChange={setModelOverride}
                   />
                 </div>
                 <div className="flex flex-col gap-1.5">

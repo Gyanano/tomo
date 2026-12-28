@@ -17,8 +17,8 @@ use ade_harness::{
     TrackerProvider, TurnOutcome, TurnStartSpec,
 };
 use crate::context_budget::{
-    compact_channel_messages, compute_channel_budget, parse_usage_tokens_from_summary,
-    ContextBudgetSnapshot, DEFAULT_KEEP_RECENT_MESSAGES,
+    compact_channel_messages, compute_channel_budget, estimate_tokens, model_context_window,
+    parse_usage_tokens_from_summary, ContextBudgetSnapshot, DEFAULT_KEEP_RECENT_MESSAGES,
 };
 use crate::search_index::{SearchDocument, SearchIndex};
 use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
@@ -3817,6 +3817,19 @@ async fn run_child_worker_and_resume_parent(
     } else {
         DriverRole::ReviewerReadOnly
     };
+    let (child_model, child_effort) = bridge
+        .parent_bot_id
+        .as_deref()
+        .and_then(|bid| settings_snap.bots.iter().find(|b| b.id == bid))
+        .map(|b| {
+            let m = b.model_override.trim();
+            let e = b.reasoning_effort.trim();
+            (
+                (!m.is_empty()).then(|| m.to_string()),
+                (!e.is_empty()).then(|| e.to_string()),
+            )
+        })
+        .unwrap_or((None, None));
     let spec = TurnStartSpec {
         attempt_id: child_id,
         epoch: AttemptEpoch(1),
@@ -3835,6 +3848,8 @@ async fn run_child_worker_and_resume_parent(
         proxy_env_overrides: settings_snap.proxy_env_overrides(),
         mcp_config_path: None,
         extra_env: BTreeMap::new(),
+        model: child_model,
+        reasoning_effort: child_effort,
     };
     let mut worker_output = String::new();
     let mut worker_ok = false;
@@ -4588,6 +4603,19 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             } else {
                 None
             };
+            let (bot_model, bot_effort) = launch
+                .bot_id
+                .as_deref()
+                .and_then(|bid| settings_snap.bots.iter().find(|b| b.id == bid))
+                .map(|b| {
+                    let m = b.model_override.trim();
+                    let e = b.reasoning_effort.trim();
+                    (
+                        (!m.is_empty()).then(|| m.to_string()),
+                        (!e.is_empty()).then(|| e.to_string()),
+                    )
+                })
+                .unwrap_or((None, None));
             let spec = TurnStartSpec {
                 attempt_id,
                 epoch: AttemptEpoch(1),
@@ -4606,6 +4634,8 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 proxy_env_overrides,
                 mcp_config_path,
                 extra_env,
+                model: bot_model,
+                reasoning_effort: bot_effort,
             };
 
             let handler_res = if ApiVendor::from_driver_id(&launch.driver_kind).is_some() {
@@ -6806,6 +6836,18 @@ async fn start_readonly_review_for_attempt_inner(
                 denied_read_paths.push(p);
             }
         }
+        let (rev_model, rev_effort) = reviewer_bot_id_clone
+            .as_deref()
+            .and_then(|bid| settings_snap.bots.iter().find(|b| b.id == bid))
+            .map(|b| {
+                let m = b.model_override.trim();
+                let e = b.reasoning_effort.trim();
+                (
+                    (!m.is_empty()).then(|| m.to_string()),
+                    (!e.is_empty()).then(|| e.to_string()),
+                )
+            })
+            .unwrap_or((None, None));
         let spec = TurnStartSpec {
             attempt_id: aid,
             epoch: AttemptEpoch(1),
@@ -6824,6 +6866,8 @@ async fn start_readonly_review_for_attempt_inner(
             proxy_env_overrides,
             mcp_config_path: None,
             extra_env: BTreeMap::new(),
+            model: rev_model,
+            reasoning_effort: rev_effort,
         };
 
         let handler_res = if ApiVendor::from_driver_id(&reviewer_clone).is_some() {
@@ -7418,8 +7462,25 @@ async fn arbiter_command(
         }
     }
 
-    // F-07, F-03 & F-04: On Abort, cancel reserved Starting ops, signal BOTH coder driver
-    // AND reviewer cancellation & await stop confirmation BEFORE releasing lease!
+    // F-07, F-03 & F-04: On Abort, skip already-terminal attempts cleanly instead of reporting
+    // a no-op abort as newly sent; otherwise cancel reserved Starting ops and await stop!
+    let abort_already_terminal = if let KernelCommand::Abort { attempt_id, .. } = &cmd {
+        let k = state.kernel.lock().await;
+        k.attempts
+            .get(attempt_id)
+            .filter(|a| a.state.is_terminal())
+            .map(|a| format!("{:?}", a.state))
+    } else {
+        None
+    };
+    if let Some(term_state) = abort_already_terminal {
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "already_terminal": true,
+            "state": term_state
+        })));
+    }
+
     let abort_confirmed_stopped = if let KernelCommand::Abort { attempt_id, .. } = &cmd {
         let op_before = {
             let mut ops = state.attempt_ops.lock().unwrap();
@@ -8781,37 +8842,62 @@ pub struct UpdateChatOrganizationRequest {
     pub superagent_auto_dispatch: Option<bool>,
 }
 
-fn resolve_channel_driver_and_model(settings: &UserSettings, channel_id: &str) -> (String, String) {
-    let driver = if let Some(bid) = channel_id.strip_prefix("bot:") {
-        settings
-            .bots
-            .iter()
-            .find(|b| b.id == bid)
-            .map(|b| b.driver.clone())
-            .unwrap_or_else(|| settings.default_driver.clone())
-    } else {
-        settings.default_driver.clone()
-    };
-    let model = if let Some(vendor) = ApiVendor::from_driver_id(&driver) {
-        let bot_override = channel_id
-            .strip_prefix("bot:")
-            .and_then(|bid| settings.bots.iter().find(|b| b.id == bid))
-            .map(|b| b.model_override.trim())
-            .filter(|s| !s.is_empty());
+fn resolve_channel_driver_and_model(
+    settings: &UserSettings,
+    channel_id: &str,
+) -> (String, String, Option<u64>) {
+    let bot = channel_id
+        .strip_prefix("bot:")
+        .and_then(|bid| settings.bots.iter().find(|b| b.id == bid));
+    let driver = bot
+        .map(|b| b.driver.clone())
+        .unwrap_or_else(|| settings.default_driver.clone());
+    let bot_model_override = bot
+        .map(|b| b.model_override.trim())
+        .filter(|s| !s.is_empty());
+    let model = if let Some(m) = bot_model_override {
+        m.to_string()
+    } else if let Some(vendor) = ApiVendor::from_driver_id(&driver) {
         let pcfg = settings.api_providers.get(vendor);
-        bot_override
-            .unwrap_or_else(|| {
-                if pcfg.model.trim().is_empty() {
-                    vendor.default_model()
-                } else {
-                    pcfg.model.trim()
-                }
-            })
-            .to_string()
+        if pcfg.model.trim().is_empty() {
+            vendor.default_model().to_string()
+        } else {
+            pcfg.model.trim().to_string()
+        }
     } else {
         String::new()
     };
-    (driver, model)
+    let soft_budget = bot.and_then(|b| b.soft_context_budget);
+    (driver, model, soft_budget)
+}
+
+fn format_attachment_pointer_block(
+    state_dir: &FsPath,
+    attachments: &[ChatAttachmentRef],
+) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let dir = match chat_attachments_dir(state_dir) {
+        Ok(d) => d,
+        Err(_) => return String::new(),
+    };
+    let mut out = String::from("\n\n[Attached File References - read on demand]\n");
+    for att in attachments {
+        if !is_valid_attachment_file(&att.file) {
+            continue;
+        }
+        let path = dir.join(&att.file);
+        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        out.push_str(&format!(
+            "- {} ({}, {} bytes): `{}`\n",
+            att.filename,
+            att.mime_type,
+            att.bytes,
+            canon.display()
+        ));
+    }
+    out
 }
 
 async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
@@ -8821,7 +8907,7 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
         let msgs = store.messages().clone();
         let mut budgets = BTreeMap::new();
         for (ch_id, ch_msgs) in &msgs {
-            let (drv, mdl) = resolve_channel_driver_and_model(&settings, ch_id);
+            let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings, ch_id);
             budgets.insert(
                 ch_id.clone(),
                 compute_channel_budget(
@@ -8832,11 +8918,12 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
                     &drv,
                     &mdl,
                     settings.context_compaction_threshold,
+                    soft,
                 ),
             );
         }
         if !budgets.contains_key("superagent") {
-            let (drv, mdl) = resolve_channel_driver_and_model(&settings, "superagent");
+            let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings, "superagent");
             budgets.insert(
                 "superagent".to_string(),
                 compute_channel_budget(
@@ -8847,6 +8934,7 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
                     &drv,
                     &mdl,
                     settings.context_compaction_threshold,
+                    soft,
                 ),
             );
         }
@@ -10689,9 +10777,11 @@ async fn chat_post_message(
     let repo_status = build_repo_status_summary(&state).await;
     let attachment_prompt_block =
         format_attachments_prompt_block(&state_dir, &validated_attachments);
+    let attachment_pointer_block =
+        format_attachment_pointer_block(&state_dir, &validated_attachments);
     let mut channel_summary_block = String::new();
     if settings_snap.auto_compact_enabled {
-        let (drv, mdl) = resolve_channel_driver_and_model(&settings_snap, &channel_id);
+        let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings_snap, &channel_id);
         let mut store = state.chat_store.lock().await;
         let ch_msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
         let existing_sum = store.channel_summary(&channel_id).cloned();
@@ -10703,6 +10793,7 @@ async fn chat_post_message(
             &mdl,
             settings_snap.context_compaction_threshold,
             false,
+            soft,
         ) {
             channel_summary_block = format!(
                 "\n[Earlier conversation summary]\n{}\n",
@@ -10751,11 +10842,48 @@ async fn chat_post_message(
     let mut plan_out = plan_dispatch(&plan_req)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    if !attachment_prompt_block.is_empty() {
-        for step in &mut plan_out.plan.steps {
-            if step.action != DispatchAction::DirectReply {
-                step.prompt.push_str(&attachment_prompt_block);
+    let mut context_preflight_note: Option<String> = None;
+    for step in &mut plan_out.plan.steps {
+        if step.action == DispatchAction::DirectReply {
+            continue;
+        }
+        let target_bot = settings_snap.bots.iter().find(|b| b.id == step.bot_id);
+        let target_drv = target_bot
+            .map(|b| b.driver.as_str())
+            .unwrap_or(settings_snap.default_driver.as_str());
+        let target_mdl = target_bot
+            .map(|b| b.model_override.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("");
+        let target_window = model_context_window(target_drv, target_mdl).max(1);
+        let base_prompt = step.prompt.clone();
+        if !attachment_prompt_block.is_empty() {
+            step.prompt.push_str(&attachment_prompt_block);
+            if estimate_tokens(&step.prompt) > target_window / 2 {
+                // Pointerize attachments to keep downstream worker context clean and within budget.
+                step.prompt = format!("{base_prompt}{attachment_pointer_block}");
+                context_preflight_note = Some(format!(
+                    "Attachments were switched to file path references for @{} ({}k window).",
+                    target_bot.map(|b| b.name.as_str()).unwrap_or(&step.bot_id),
+                    target_window / 1000
+                ));
             }
+        }
+        if estimate_tokens(&step.prompt) > (target_window * 80) / 100 {
+            let est = estimate_tokens(&step.prompt);
+            let msg = format!(
+                "ContextBudgetExceeded: dispatch brief (~{est} tokens) exceeds 80% of target model window ({target_window} tokens). Please split the task or switch to a larger-context model."
+            );
+            step.action = DispatchAction::DirectReply;
+            step.prompt = msg.clone();
+            context_preflight_note = Some(msg);
+        }
+    }
+    if let Some(note) = context_preflight_note {
+        if plan_out.plan.rationale.trim().is_empty() {
+            plan_out.plan.rationale = note;
+        } else {
+            plan_out.plan.rationale = format!("{} {note}", plan_out.plan.rationale.trim());
         }
     }
 
@@ -11187,6 +11315,7 @@ async fn confirm_bot_proposal_route(
             skills: spec.skills.clone(),
             model_override: String::new(),
             reasoning_effort: String::new(),
+            soft_context_budget: None,
         };
         let mut to_save = settings.clone();
         to_save.bots.push(bot.clone());
@@ -11451,7 +11580,7 @@ async fn chat_compact_channel(
     crate::chat::validate_channel_id(&channel_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let settings = state.settings.read().await.clone();
-    let (drv, mdl) = resolve_channel_driver_and_model(&settings, &channel_id);
+    let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings, &channel_id);
     let (compacted, budget) = {
         let mut store = state.chat_store.lock().await;
         let msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
@@ -11464,6 +11593,7 @@ async fn chat_compact_channel(
             &mdl,
             settings.context_compaction_threshold,
             req.force,
+            soft,
         ) {
             store.set_channel_summary(channel_id.clone(), new_sum);
             let _ = store.save();
@@ -11479,6 +11609,7 @@ async fn chat_compact_channel(
             &drv,
             &mdl,
             settings.context_compaction_threshold,
+            soft,
         );
         (did_compact, snap)
     };
