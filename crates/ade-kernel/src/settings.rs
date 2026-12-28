@@ -2380,6 +2380,44 @@ pub fn load_settings(path: &Path) -> UserSettings {
             !grp.member_bot_ids.is_empty()
         });
     }
+    // R2-01: Migrate legacy invalid bot fields per-field on load so an old settings file
+    // never drops unrelated user preferences (such as language) back to defaults.
+    for bot in &mut parsed.bots {
+        let model_override = bot.model_override.trim();
+        if model_override.len() > 128
+            || model_override.starts_with('-')
+            || model_override
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            warn!(
+                path = %path.display(),
+                bot_id = %bot.id,
+                "clearing legacy invalid bot model_override during settings load"
+            );
+            bot.model_override.clear();
+        }
+        let effort = bot.reasoning_effort.trim();
+        if !effort.is_empty() && !ALLOWED_REASONING_EFFORTS.contains(&effort) {
+            warn!(
+                path = %path.display(),
+                bot_id = %bot.id,
+                "clearing legacy invalid bot reasoning_effort during settings load"
+            );
+            bot.reasoning_effort.clear();
+        }
+        if bot
+            .soft_context_budget
+            .is_some_and(|soft| !(8_000..=2_000_000).contains(&soft))
+        {
+            warn!(
+                path = %path.display(),
+                bot_id = %bot.id,
+                "clearing legacy invalid bot soft_context_budget during settings load"
+            );
+            bot.soft_context_budget = None;
+        }
+    }
     let normalized = parsed.normalized();
     if let Err(err) = validate_settings(&normalized, validate_verify_program) {
         warn!(
@@ -3104,5 +3142,26 @@ mod tests {
         let mut legacy_lin = UserSettings::default();
         legacy_lin.trackers.linear.team_key = "ENG".to_string();
         assert_eq!(legacy_lin.trackers.linear.effective_team_keys(), vec!["ENG"]);
+    }
+
+    #[test]
+    fn load_settings_migrates_legacy_invalid_model_override_without_resetting_prefs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let mut s = UserSettings {
+            language: "fr".to_string(),
+            ..Default::default()
+        };
+        s.bots[0].model_override = "my model".to_string();
+        s.bots[0].reasoning_effort = "turbo".to_string();
+        s.bots[0].soft_context_budget = Some(100);
+        let raw = serde_json::to_string_pretty(&s).unwrap();
+        std::fs::write(&path, raw).unwrap();
+
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.language, "fr");
+        assert!(loaded.bots[0].model_override.is_empty());
+        assert!(loaded.bots[0].reasoning_effort.is_empty());
+        assert!(loaded.bots[0].soft_context_budget.is_none());
     }
 }

@@ -38,6 +38,7 @@ import { BotModelPicker } from "./BotModelPicker";
 import {
   driverSupportsOffReasoning,
   driverSupportsReasoningEffort,
+  isValidModelIdInput,
 } from "@/lib/models";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -187,10 +188,17 @@ export function CreateBotDialog({
     }
   };
 
+  const modelInvalid =
+    driver !== "" && driver !== "mock" && !isValidModelIdInput(modelOverride);
+
   const handleSubmit = async () => {
     const trimmedName = name.trim();
     if (!trimmedName) {
       toast.error(t("createBot.nameRequired"));
+      return;
+    }
+    if (modelInvalid) {
+      toast.error(t("settings.settingsSaveFailed"));
       return;
     }
     if (!hasToken || creating || !providerReady || !driver) return;
@@ -476,7 +484,13 @@ export function CreateBotDialog({
                 size="sm"
                 type="button"
                 data-testid="create-bot-submit"
-                disabled={!hasToken || creating || !name.trim() || !providerReady}
+                disabled={
+                  !hasToken ||
+                  creating ||
+                  !name.trim() ||
+                  !providerReady ||
+                  modelInvalid
+                }
                 onClick={() => void handleSubmit()}
                 className="px-4"
               >

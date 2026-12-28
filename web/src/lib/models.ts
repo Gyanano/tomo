@@ -92,27 +92,23 @@ export function driverSupportsReasoningEffort(driver: string): boolean {
     d === "codex" ||
     d === "openai_api" ||
     d === "anthropic_api" ||
-    d === "gemini_api" ||
-    d === "deepseek_api"
+    d === "gemini_api"
   );
 }
 
-/** True only for Direct APIs; Claude/Codex CLIs accept low/medium/high only. */
+/** True only for Direct APIs whose adapter accepts `off`; Claude/Codex CLIs accept low/medium/high only. */
 export function driverSupportsOffReasoning(driver: string): boolean {
   const d = driver.trim().toLowerCase();
-  return (
-    d === "openai_api" ||
-    d === "anthropic_api" ||
-    d === "gemini_api" ||
-    d === "deepseek_api"
-  );
+  return d === "openai_api" || d === "anthropic_api" || d === "gemini_api";
 }
 
-/** Matches backend `settings.rs` model_override validation so invalid IDs never save silently. */
+/** Matches backend `settings.rs` model_override validation (UTF-8 byte length <= 128) so invalid IDs never save silently. */
 export function isValidModelIdInput(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return true;
-  if (trimmed.length > 128 || trimmed.startsWith("-")) return false;
+  if (new TextEncoder().encode(trimmed).length > 128 || trimmed.startsWith("-")) {
+    return false;
+  }
   return !/[\s\p{Cc}]/u.test(trimmed);
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -45,8 +45,15 @@ export function BotModelPicker({
     () => trimmed.length > 0 && !inPresets,
   );
   const [draft, setDraft] = useState(value);
+  const prevDriverRef = useRef(driver);
+  const lastEmittedRef = useRef(value);
 
   useEffect(() => {
+    const driverChanged = driver !== prevDriverRef.current;
+    const externalValueChanged = value !== lastEmittedRef.current;
+    if (!driverChanged && !externalValueChanged) return;
+    prevDriverRef.current = driver;
+    lastEmittedRef.current = value;
     const nextTrimmed = value.trim();
     const nextInPresets = getDriverModelPresets(driver).some(
       (p) => p.value === nextTrimmed,
@@ -55,8 +62,8 @@ export function BotModelPicker({
     setCustomOpen(nextTrimmed.length > 0 && !nextInPresets);
   }, [driver, value]);
 
-  const showCustomInput = customOpen || (trimmed.length > 0 && !inPresets);
-  const selectValue = showCustomInput
+  const showCustomInput = customOpen;
+  const selectValue = customOpen
     ? CUSTOM_MODEL_VALUE
     : trimmed.length === 0
       ? DEFAULT_MODEL_VALUE
@@ -66,7 +73,8 @@ export function BotModelPicker({
   const commitDraft = () => {
     const cleaned = draft.trim();
     if (!isValidModelIdInput(cleaned)) return;
-    if (cleaned !== trimmed) {
+    if (cleaned !== lastEmittedRef.current.trim()) {
+      lastEmittedRef.current = cleaned;
       onChange(cleaned);
     }
   };
@@ -80,6 +88,7 @@ export function BotModelPicker({
           if (v === DEFAULT_MODEL_VALUE) {
             setCustomOpen(false);
             setDraft("");
+            lastEmittedRef.current = "";
             onChange("");
           } else if (v === CUSTOM_MODEL_VALUE) {
             setCustomOpen(true);
@@ -87,6 +96,7 @@ export function BotModelPicker({
           } else {
             setCustomOpen(false);
             setDraft(v);
+            lastEmittedRef.current = v;
             onChange(v);
           }
         }}
@@ -121,7 +131,8 @@ export function BotModelPicker({
           onChange={(e) => {
             const next = e.target.value;
             setDraft(next);
-            if (commitMode === "change" && isValidModelIdInput(next)) {
+            if (commitMode === "change") {
+              lastEmittedRef.current = next;
               onChange(next);
             }
           }}
@@ -131,7 +142,6 @@ export function BotModelPicker({
           onKeyDown={(e) => {
             if (commitMode === "blur" && e.key === "Enter") {
               e.preventDefault();
-              commitDraft();
               (e.target as HTMLInputElement).blur();
             }
           }}

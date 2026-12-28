@@ -1227,7 +1227,10 @@ fn build_api_turn_config(
         )
     })?;
     let bot = bot_id.and_then(|id| settings.bots.iter().find(|b| b.id == id));
-    let model = bot
+    // R1-08: Only inherit model_override and reasoning_effort when the bot's configured driver
+    // matches the actual execution driver (prevents cross-driver leakage on child worker overrides).
+    let matched_bot = bot.filter(|b| b.driver == driver_kind);
+    let model = matched_bot
         .map(|b| b.model_override.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
@@ -1239,7 +1242,7 @@ fn build_api_turn_config(
             }
         })
         .to_string();
-    let reasoning_effort = bot
+    let reasoning_effort = matched_bot
         .map(|b| b.reasoning_effort.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
@@ -6163,6 +6166,7 @@ async fn followup_attempt_internal(
     attempt_id: u64,
     prompt: String,
     requested_driver: Option<String>,
+    derived_trust: Option<TrustLevel>,
 ) -> Result<FollowUpOutcome, (StatusCode, String)> {
     reject_if_shutting_down(&state)?;
 
@@ -6245,8 +6249,9 @@ async fn followup_attempt_internal(
             ));
         }
 
-        // F-15: Read trust & admit strict sandbox BEFORE mutating kernel state in resume_attempt_for_followup!
-        let trust = {
+        // F-15 & R1-03(a): Fold live work_item trust with planner-derived memory trust BEFORE
+        // admitting strict sandbox and mutating kernel state in resume_attempt_for_followup!
+        let w_trust = {
             let k = state.kernel.lock().await;
             let a = k
                 .attempts
@@ -6257,6 +6262,15 @@ async fn followup_attempt_internal(
                 .get(&a.work_item_id)
                 .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
             w.trust
+        };
+        let trust = match (w_trust, derived_trust) {
+            (TrustLevel::UntrustedExternal, _) | (_, Some(TrustLevel::UntrustedExternal)) => {
+                TrustLevel::UntrustedExternal
+            }
+            (TrustLevel::InternalDerived, _) | (_, Some(TrustLevel::InternalDerived)) => {
+                TrustLevel::InternalDerived
+            }
+            (base, _) => base,
         };
         let requested_tier = existing_meta
             .as_ref()
@@ -6340,6 +6354,14 @@ async fn followup_attempt_internal(
                         m.bot_avatar = None;
                     }
                     m.driver = driver_kind.clone();
+                    let cur_tier = match m.sandbox_tier.as_str() {
+                        "container" => SandboxTier::ContainerOrRemote,
+                        "native" => SandboxTier::NativeLightweight,
+                        _ => SandboxTier::LocalTrusted,
+                    };
+                    if admitted_tier > cur_tier {
+                        m.sandbox_tier = sandbox_tier_label(admitted_tier).to_string();
+                    }
                     m.workspace_id = Some(ws_id.0);
                     m.workspace_path = Some(ws_path.to_string_lossy().to_string());
                     m.updated_at_ms = m.updated_at_ms.max(ts);
@@ -6439,7 +6461,7 @@ async fn followup_attempt(
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     require_repo_binding_headers(&headers, &state).await?;
-    let outcome = followup_attempt_internal(state, attempt_id, req.prompt, req.driver).await?;
+    let outcome = followup_attempt_internal(state, attempt_id, req.prompt, req.driver, None).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "attempt_id": outcome.attempt_id,
@@ -9420,6 +9442,10 @@ async fn execute_dispatch_plan(
         None
     };
     for step in &mut plan.steps {
+        // R2-02: Never dispatch or reset steps that already failed budget preflight.
+        if step.status == DispatchStepStatus::Failed {
+            continue;
+        }
         if step.action != DispatchAction::DirectReply {
             let Some(bot_cfg) = live_candidates.iter().find(|b| b.id == step.bot_id) else {
                 step.status = DispatchStepStatus::Failed;
@@ -9585,6 +9611,7 @@ async fn execute_dispatch_plan(
                     target_aid,
                     step.prompt.clone(),
                     drv_opt,
+                    parse_derived_trust(plan.derived_trust.as_deref()),
                 )
                 .await
                 {
@@ -11020,26 +11047,26 @@ async fn chat_post_message(
                 ChatRole::Superagent => "superagent",
             };
             let single = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
-            if single.is_empty() {
-                continue;
-            }
             let author = if m.author_name.trim().is_empty() {
                 role
             } else {
                 m.author_name.trim()
             };
-            let approx_line = format!("- [{author}] {}\n", single.chars().take(359).collect::<String>());
-            if len_chars + approx_line.chars().count() > 2_800 {
+            let Some(formatted_line) = crate::chat::format_recent_turn_line(author, &single) else {
+                continue;
+            };
+            if len_chars + formatted_line.chars().count() > 2_800 {
                 break;
             }
-            len_chars += approx_line.chars().count();
+            len_chars += formatted_line.chars().count();
             ids.insert(format!("chat:{}", m.id));
             selected.push(crate::chat::RecentTurnEntry {
                 message_id: m.id,
                 role: role.to_string(),
                 author_name: m.author_name.clone(),
-                content: m.content.chars().take(360).collect(),
+                content: single.chars().take(360).collect(),
                 created_at_ms: m.created_at_ms,
+                trust: m.dispatch.as_ref().and_then(|d| d.derived_trust.clone()),
             });
         }
         selected.reverse();
@@ -11071,8 +11098,7 @@ async fn chat_post_message(
                         || (hit.kind == "bot_file" && hit.bot_id.as_deref() == Some(dm_bid))
                         || (hit.kind == "work_item"
                             && hit.bot_id.as_deref() == Some(dm_bid)
-                            && (hit.channel_id.is_none()
-                                || hit.channel_id.as_deref() == Some(channel_id.as_str())))
+                            && hit.channel_id.as_deref() == Some(channel_id.as_str()))
                 } else {
                     // group:<id>: strictly same group channel only (no cross-group/DM leak via shared bot).
                     hit.channel_id.as_deref() == Some(channel_id.as_str())

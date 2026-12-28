@@ -87,6 +87,7 @@ import {
   driverSupportsOffReasoning,
   driverSupportsReasoningEffort,
   formatContextK,
+  isValidModelIdInput,
   resolveModelContextWindow,
 } from "@/lib/models";
 import { BotModelPicker } from "./BotModelPicker";
@@ -999,6 +1000,9 @@ export function SettingsDialog({
   const linearKeyBlocked = isTrackerKeyBlocked("linear");
   const githubKeyBlocked = isTrackerKeyBlocked("github");
   const anyTrackerKeyBlocked = linearKeyBlocked || githubKeyBlocked;
+  const anyBotModelInvalid = (draft.bots ?? []).some(
+    (b) => b.driver !== "mock" && !isValidModelIdInput(b.model_override ?? ""),
+  );
 
   const handleOpenLogs = async () => {
     setLogsDialogOpen(true);
@@ -1262,6 +1266,10 @@ export function SettingsDialog({
     if (!hasToken || uploading) return;
     if (anyTrackerKeyBlocked) {
       toast.error(t("settings.trackerVerifyRequired"));
+      return;
+    }
+    if (anyBotModelInvalid) {
+      toast.error(t("settings.settingsSaveFailed"));
       return;
     }
     pendingSyncAfterSaveRef.current = true;
@@ -4124,7 +4132,11 @@ export function SettingsDialog({
                                     <Button
                                       variant={isDirty ? "default" : "secondary"}
                                       size="sm"
-                                      disabled={saving || uploading}
+                                      disabled={
+                                        saving ||
+                                        uploading ||
+                                        (isDirty && anyBotModelInvalid)
+                                      }
                                       onClick={() => {
                                         if (isDirty) void handleSave();
                                         else setEditingBotId(null);
@@ -4206,11 +4218,16 @@ export function SettingsDialog({
             {t("settings.discardChanges")}
           </Button>
           <AlertDialogAction
-            disabled={anyTrackerKeyBlocked}
+            disabled={anyTrackerKeyBlocked || anyBotModelInvalid}
             onClick={async (e) => {
               if (anyTrackerKeyBlocked) {
                 e.preventDefault();
                 toast.error(t("settings.trackerVerifyRequired"));
+                return;
+              }
+              if (anyBotModelInvalid) {
+                e.preventDefault();
+                toast.error(t("settings.settingsSaveFailed"));
                 return;
               }
               const act = pendingAction;

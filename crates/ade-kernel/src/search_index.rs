@@ -75,7 +75,8 @@ fn make_snippet(body: &str, query: &str, max_chars: usize) -> String {
         return String::new();
     }
     let chars: Vec<char> = flat.chars().collect();
-    let q_lower = query.trim().to_lowercase();
+    // Match body's per-char Unicode lowercasing so contextual Greek sigma (ΟΣ -> οσ vs ος) aligns.
+    let q_lower: String = query.trim().chars().flat_map(char::to_lowercase).collect();
     let start_char = if !q_lower.is_empty() {
         // Build lowercase string + byte->original-char-index map so Unicode case expansion
         // (e.g. Turkish 'İ' -> "i\u{0307}") can never push slice indices past `chars.len()`.
@@ -643,5 +644,12 @@ mod tests {
         let hits = idx.recall_relevant("needle", 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("needle"));
+    }
+
+    #[test]
+    fn make_snippet_locates_greek_final_sigma_after_long_prefix() {
+        let body = format!("{} ΟΣ tail", "a".repeat(200));
+        let snippet = make_snippet(&body, "ΟΣ", 140);
+        assert!(snippet.contains("ΟΣ"), "snippet missed Greek match: {snippet}");
     }
 }

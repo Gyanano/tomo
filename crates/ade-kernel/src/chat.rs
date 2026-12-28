@@ -971,6 +971,7 @@ pub struct RecentTurnEntry {
     pub author_name: String,
     pub content: String,
     pub created_at_ms: u64,
+    pub trust: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1088,8 +1089,7 @@ pub fn outcome_allowed_in_channel(
     }
     if let Some(dm_bid) = channel_id.strip_prefix("bot:") {
         return outcome.bot_id.as_deref() == Some(dm_bid)
-            && (outcome.origin_channel_id.is_none()
-                || outcome.origin_channel_id.as_deref() == Some(channel_id));
+            && outcome.origin_channel_id.as_deref() == Some(channel_id);
     }
     if channel_id.starts_with("group:") {
         return outcome.origin_channel_id.as_deref() == Some(channel_id);
@@ -1097,40 +1097,30 @@ pub fn outcome_allowed_in_channel(
     false
 }
 
-/// Computes the minimum trust tag across injected memory entries fed into LLM routing.
-/// Returns `None` only when no memory context influenced the route (pure human message).
+/// Shared line formatter for `[Recent conversation]` so pre-filtering in `server.rs` and
+/// final prompt assembly in `chat.rs` count the exact same characters (including `...`).
+pub(crate) fn format_recent_turn_line(author: &str, content: &str) -> Option<String> {
+    let single = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return None;
+    }
+    let label = if author.trim().is_empty() {
+        "user"
+    } else {
+        author.trim()
+    };
+    Some(format!("- [{label}] {}\n", truncate_chars(&single, 359)))
+}
+
+/// Computes the minimum trust tag across ONLY the memory entries actually injected into LLM routing.
+/// Returns `None` when no memory context survived formatting (pure human message).
 pub fn compute_router_memory_trust(
     channel_id: &str,
     mem: &RouterMemoryContext,
     outcomes: &[TaskOutcomeCard],
     candidates: &[BotProfile],
 ) -> Option<String> {
-    let scoped_outcomes: Vec<&TaskOutcomeCard> = outcomes
-        .iter()
-        .filter(|o| outcome_allowed_in_channel(channel_id, o, candidates))
-        .collect();
-    let has_memory = !mem.recent_turns.is_empty()
-        || !mem.recalled_memories.is_empty()
-        || mem
-            .rolling_summary
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        || !scoped_outcomes.is_empty();
-    if !has_memory {
-        return None;
-    }
-    let any_untrusted = scoped_outcomes
-        .iter()
-        .any(|o| o.trust == "untrusted_external")
-        || mem
-            .recalled_memories
-            .iter()
-            .any(|m| m.trust == "untrusted_external");
-    Some(if any_untrusted {
-        "untrusted_external".to_string()
-    } else {
-        "internal_derived".to_string()
-    })
+    format_router_memory_block_with_trust(channel_id, mem, outcomes, candidates).1
 }
 
 /// Formats bounded 3-layer router memory (strictly <= 6,000 chars) so SuperAgent remains
@@ -1141,6 +1131,16 @@ pub fn format_router_memory_block(
     outcomes: &[TaskOutcomeCard],
     candidates: &[BotProfile],
 ) -> String {
+    format_router_memory_block_with_trust(channel_id, mem, outcomes, candidates).0
+}
+
+/// Unified memory formatter + exact trust accumulator over ONLY entries that survive truncation.
+pub fn format_router_memory_block_with_trust(
+    channel_id: &str,
+    mem: &RouterMemoryContext,
+    outcomes: &[TaskOutcomeCard],
+    candidates: &[BotProfile],
+) -> (String, Option<String>) {
     const MAX_TOTAL_CHARS: usize = 6_000;
     const MAX_RECENT_CHARS: usize = 2_800;
     const MAX_OUTCOMES_CHARS: usize = 1_600;
@@ -1149,14 +1149,16 @@ pub fn format_router_memory_block(
 
     let mut sections: Vec<String> = Vec::new();
     let mut used = 0usize;
+    let mut any_injected = false;
+    let mut any_untrusted = false;
 
-    let push_section = |sec: String, sections: &mut Vec<String>, used: &mut usize| {
+    let push_section = |sec: String, sections: &mut Vec<String>, used: &mut usize| -> bool {
         if sec.is_empty() {
-            return;
+            return false;
         }
         let sep_cost = if sections.is_empty() { 0 } else { 1 };
         if *used + sep_cost >= MAX_TOTAL_CHARS {
-            return;
+            return false;
         }
         let remaining = MAX_TOTAL_CHARS - *used - sep_cost;
         let clipped = if sec.chars().count() <= remaining {
@@ -1164,8 +1166,12 @@ pub fn format_router_memory_block(
         } else {
             truncate_chars(&sec, remaining.saturating_sub(1))
         };
+        if clipped.is_empty() {
+            return false;
+        }
         *used += sep_cost + clipped.chars().count();
         sections.push(clipped);
+        true
     };
 
     // Priority 1: Working memory — pack newest turns FIRST so the latest context always survives,
@@ -1174,22 +1180,24 @@ pub fn format_router_memory_block(
         let header = "[Recent conversation]\n";
         let mut selected: Vec<String> = Vec::new();
         let mut len_chars = header.chars().count();
+        let mut sec_untrusted = false;
         for turn in mem.recent_turns.iter().rev().take(8) {
-            let single = turn.content.split_whitespace().collect::<Vec<_>>().join(" ");
-            if single.is_empty() {
-                continue;
-            }
             let author = if turn.author_name.trim().is_empty() {
                 turn.role.as_str()
             } else {
                 turn.author_name.trim()
             };
-            let line = format!("- [{author}] {}\n", truncate_chars(&single, 359));
+            let Some(line) = format_recent_turn_line(author, &turn.content) else {
+                continue;
+            };
             let line_len = line.chars().count();
             if len_chars + line_len > MAX_RECENT_CHARS {
                 break;
             }
             len_chars += line_len;
+            if turn.trust.as_deref() == Some("untrusted_external") {
+                sec_untrusted = true;
+            }
             selected.push(line);
         }
         if !selected.is_empty() {
@@ -1198,11 +1206,14 @@ pub fn format_router_memory_block(
             for line in selected {
                 buf.push_str(&line);
             }
-            push_section(buf, &mut sections, &mut used);
+            if push_section(buf, &mut sections, &mut used) {
+                any_injected = true;
+                any_untrusted |= sec_untrusted;
+            }
         }
     }
 
-    // Priority 2: Task outcome ledger (strictly scoped to current channel).
+    // Priority 2: Task outcome ledger (strictly scoped to current channel, max 8 actually injected).
     let scoped_outcomes: Vec<&TaskOutcomeCard> = outcomes
         .iter()
         .filter(|o| outcome_allowed_in_channel(channel_id, o, candidates))
@@ -1210,6 +1221,8 @@ pub fn format_router_memory_block(
         .collect();
     if !scoped_outcomes.is_empty() {
         let mut buf = String::from("[Recent task outcomes]\n");
+        let mut added = 0usize;
+        let mut sec_untrusted = false;
         for o in scoped_outcomes {
             let bot_label = o
                 .bot_name
@@ -1243,15 +1256,22 @@ pub fn format_router_memory_block(
                 break;
             }
             buf.push_str(&line);
+            added += 1;
+            if o.trust == "untrusted_external" {
+                sec_untrusted = true;
+            }
         }
-        if buf.lines().count() > 1 {
-            push_section(buf, &mut sections, &mut used);
+        if added > 0 && push_section(buf, &mut sections, &mut used) {
+            any_injected = true;
+            any_untrusted |= sec_untrusted;
         }
     }
 
     // Priority 3: On-demand recalled memory snippets.
     if !mem.recalled_memories.is_empty() {
         let mut buf = String::from("[Recalled memory]\n");
+        let mut added = 0usize;
+        let mut sec_untrusted = false;
         for item in mem.recalled_memories.iter().take(5) {
             let snip = item.snippet.split_whitespace().collect::<Vec<_>>().join(" ");
             let line = format!(
@@ -1264,9 +1284,14 @@ pub fn format_router_memory_block(
                 break;
             }
             buf.push_str(&line);
+            added += 1;
+            if item.trust == "untrusted_external" {
+                sec_untrusted = true;
+            }
         }
-        if buf.lines().count() > 1 {
-            push_section(buf, &mut sections, &mut used);
+        if added > 0 && push_section(buf, &mut sections, &mut used) {
+            any_injected = true;
+            any_untrusted |= sec_untrusted;
         }
     }
 
@@ -1278,16 +1303,31 @@ pub fn format_router_memory_block(
                 "[Earlier conversation summary]\n{}\n",
                 truncate_chars(trimmed, MAX_SUMMARY_CHARS.saturating_sub(36))
             );
-            push_section(buf, &mut sections, &mut used);
+            if push_section(buf, &mut sections, &mut used) {
+                any_injected = true;
+            }
         }
     }
 
     let joined = sections.join("\n");
-    if joined.chars().count() <= MAX_TOTAL_CHARS {
+    let block = if joined.chars().count() <= MAX_TOTAL_CHARS {
         joined
     } else {
         joined.chars().take(MAX_TOTAL_CHARS).collect()
-    }
+    };
+    let derived_trust = if any_injected {
+        Some(
+            if any_untrusted {
+                "untrusted_external"
+            } else {
+                "internal_derived"
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    };
+    (block, derived_trust)
 }
 
 /// F-03: Verifies a follow-up `target_attempt` is strictly owned by `step_bot_id` and permitted
@@ -2224,7 +2264,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             .collect();
         if !top_outcomes.is_empty() {
             reply.push_str("\n\n近期结案任务：");
-            for o in top_outcomes {
+            for o in &top_outcomes {
                 let bot_label = o
                     .bot_name
                     .as_deref()
@@ -2248,9 +2288,29 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
                 ));
             }
         }
-        if !req.memory_context.recalled_memories.is_empty() {
+        let cited_recalled: Vec<&RecalledMemoryItem> = req
+            .memory_context
+            .recalled_memories
+            .iter()
+            .take(2)
+            .collect();
+        let status_derived_trust = if !top_outcomes.is_empty() || !cited_recalled.is_empty() {
+            let any_untrusted = top_outcomes.iter().any(|o| o.trust == "untrusted_external")
+                || cited_recalled.iter().any(|m| m.trust == "untrusted_external");
+            Some(
+                if any_untrusted {
+                    "untrusted_external"
+                } else {
+                    "internal_derived"
+                }
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        if !cited_recalled.is_empty() {
             reply.push_str("\n\n相关记忆：");
-            for item in req.memory_context.recalled_memories.iter().take(2) {
+            for item in cited_recalled {
                 reply.push_str(&format!(
                     "\n- {}：{}",
                     truncate_chars(&item.title, 48),
@@ -2266,7 +2326,7 @@ pub fn plan_dispatch_rule(req: &PlanRequest) -> Result<PlanOutput, String> {
             rationale: "识别为状态查询/咨询类对话，直接汇总实时进展，无需创建隔离工作树。"
                 .to_string(),
             fallback_reason: None,
-            derived_trust: None,
+            derived_trust: status_derived_trust,
             steps: Vec::new(),
         };
         return Ok(PlanOutput {
@@ -3514,6 +3574,7 @@ mod tests {
                 author_name: "alice".into(),
                 content: "@小艺 please inspect UI contrast".into(),
                 created_at_ms: 500,
+                trust: None,
             }],
             recalled_memories: vec![RecalledMemoryItem {
                 doc_id: "chat:5".into(),
@@ -3526,7 +3587,20 @@ mod tests {
             }],
         };
 
-        // DM sees ONLY its own unmapped/matching-channel outcomes; group NEVER sees another group/DM!
+        // DM fails closed when origin_channel_id is missing or belongs to another channel (R1-01).
+        let unmapped_outcome = TaskOutcomeCard {
+            work_item_id: 99,
+            title: "Evicted group secret".into(),
+            state: "Succeeded".into(),
+            bot_id: Some("bot-arch".into()),
+            bot_name: Some("阿克".into()),
+            changed_files: vec![],
+            summary: "must not leak".into(),
+            origin_channel_id: None,
+            updated_at_ms: 2500,
+            trust: "internal_derived".into(),
+        };
+        assert!(!outcome_allowed_in_channel("bot:bot-arch", &unmapped_outcome, &bots));
         let dm_block = format_router_memory_block("bot:bot-arch", &mem, &outcomes, &bots);
         assert!(dm_block.contains("[Recent conversation]"));
         assert!(!dm_block.contains("Polish button styles"));
@@ -3544,6 +3618,61 @@ mod tests {
             Some("untrusted_external")
         );
 
+        // R2-03: Only the 8 actually injected outcomes influence derived trust (outcome #9 ignored).
+        let mut nine_outcomes: Vec<TaskOutcomeCard> = (1..=8)
+            .map(|i| TaskOutcomeCard {
+                work_item_id: i,
+                title: format!("Trusted task {i}"),
+                state: "Succeeded".into(),
+                bot_id: Some("bot-arch".into()),
+                bot_name: Some("阿克".into()),
+                changed_files: vec![],
+                summary: "ok".into(),
+                origin_channel_id: Some("superagent".into()),
+                updated_at_ms: 1000 + i,
+                trust: "internal_derived".into(),
+            })
+            .collect();
+        nine_outcomes.push(TaskOutcomeCard {
+            work_item_id: 9,
+            title: "Uninjected untrusted task 9".into(),
+            state: "Succeeded".into(),
+            bot_id: Some("bot-arch".into()),
+            bot_name: Some("阿克".into()),
+            changed_files: vec![],
+            summary: "external".into(),
+            origin_channel_id: Some("superagent".into()),
+            updated_at_ms: 900,
+            trust: "untrusted_external".into(),
+        });
+        assert_eq!(
+            compute_router_memory_trust(
+                "superagent",
+                &RouterMemoryContext::default(),
+                &nine_outcomes,
+                &bots
+            )
+            .as_deref(),
+            Some("internal_derived")
+        );
+
+        // R1-03(b): Untrusted recent turn propagates into derived trust.
+        let untrusted_turn_mem = RouterMemoryContext {
+            recent_turns: vec![RecentTurnEntry {
+                message_id: 2,
+                role: "superagent".into(),
+                author_name: "SuperAgent".into(),
+                content: "cited external work item".into(),
+                created_at_ms: 600,
+                trust: Some("untrusted_external".into()),
+            }],
+            ..RouterMemoryContext::default()
+        };
+        assert_eq!(
+            compute_router_memory_trust("superagent", &untrusted_turn_mem, &[], &bots).as_deref(),
+            Some("untrusted_external")
+        );
+
         // Newest turns survive budget pressure (not oldest!).
         let huge_mem = RouterMemoryContext {
             rolling_summary: Some("S".repeat(5_000)),
@@ -3554,6 +3683,7 @@ mod tests {
                     author_name: "alice".into(),
                     content: format!("TURN-{i}-{}", "X".repeat(600)),
                     created_at_ms: i * 100,
+                    trust: None,
                 })
                 .collect(),
             recalled_memories: Vec::new(),
@@ -3564,12 +3694,13 @@ mod tests {
         assert!(!capped.contains("TURN-5-"), "older turn should be dropped first");
 
         // Stale @小艺 inside recent_turns must NOT hijack current status query,
-        // and status reply surfaces recent task outcomes + recalled memory.
+        // and status reply surfaces recent task outcomes + recalled memory with propagated trust.
         let mut req = sample_req("superagent", "现在进度怎么样？");
         req.repo_status.recent_outcomes = outcomes;
         req.memory_context = mem;
         let out = plan_dispatch_rule(&req).unwrap();
         assert_eq!(out.plan.mode, DispatchMode::DirectReply);
+        assert_eq!(out.plan.derived_trust.as_deref(), Some("untrusted_external"));
         let reply = out.direct_reply_text.unwrap();
         assert!(reply.contains("Refactor auth token"));
         assert!(reply.contains("src/auth.rs"));

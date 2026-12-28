@@ -5025,6 +5025,7 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
 
     // Positive check: asking about ProjectNimbus in bot:bot-arch DM SHOULD surface it.
     let resp_arch = app_a
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -5054,6 +5055,239 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
         "bot:bot-arch DM must recall its own work_item: {body_arch}"
     );
 
+    // R1-01 regression: Evicting a group work item's origin channel must fail closed in bot DM.
+    let (wi_evicted, aid_evicted) = {
+        let mut k = state_a.kernel.lock().await;
+        let tref = k.default_target_ref().clone();
+        let wi = k
+            .create_work_item(
+                "EvictedGroupVault secret",
+                tref,
+                TrustLevel::HumanAuthored,
+                vec![],
+                2,
+                20,
+            )
+            .unwrap();
+        let aid = k
+            .spawn_attempt(wi, None, CapSet::DEFAULT_LOCAL_SAFE, 21)
+            .unwrap();
+        let _ = k.start_attempt(aid, 22).unwrap();
+        (wi, aid)
+    };
+    {
+        let mut meta = state_a.attempt_meta.write().await;
+        meta.insert(
+            aid_evicted.0,
+            ade_kernel::server::AttemptRuntimeMeta {
+                attempt_id: aid_evicted.0,
+                work_item_id: wi_evicted.0,
+                title: "EvictedGroupVault secret".into(),
+                prompt: "evicted group data".into(),
+                driver: "mock".into(),
+                sandbox_tier: "local".into(),
+                workspace_id: None,
+                workspace_path: None,
+                session_id: None,
+                turns_used: 1,
+                started_at_ms: 200,
+                elapsed_ms: 100,
+                verify_program: None,
+                verify_args: vec![],
+                bot_id: Some("bot-arch".into()),
+                bot_name: Some("阿克".into()),
+                bot_role: None,
+                bot_avatar: None,
+                reviewer_bot_id: None,
+                updated_at_ms: 1_000_000,
+            },
+        );
+    }
+    {
+        let mut store = state_a.chat_store.lock().await;
+        store.register_work_item_channel(wi_evicted.0, "group:grp-secret".to_string());
+        for i in 10_000u64..10_505u64 {
+            store.register_work_item_channel(i, "group:grp-noise".to_string());
+        }
+        assert!(
+            store.work_item_channel(wi_evicted.0).is_none(),
+            "old group origin must have been evicted by MAX_TRACKED_WORK_ITEMS"
+        );
+        store.save().unwrap();
+    }
+    state_a
+        .last_search_sync_ms
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let resp_evicted = app_a
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/channels/bot:bot-arch/messages")
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, format!("http://{host}"))
+                .header("x-ade-arbiter-token", "tok-a")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "content": "EvictedGroupVault 状态怎么样？",
+                        "router_mode": "rule_only",
+                        "force_mock": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp_evicted.status(), StatusCode::OK);
+    let body_evicted =
+        String::from_utf8_lossy(&to_bytes(resp_evicted.into_body(), 256 * 1024).await.unwrap())
+            .into_owned();
+    assert!(
+        !body_evicted.contains("EvictedGroupVault secret"),
+        "bot:bot-arch DM must NOT leak evicted group work_item: {body_evicted}"
+    );
+
     state_a.shutdown_gracefully(Duration::from_secs(2)).await;
     state_b.shutdown_gracefully(Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn r2_02_partial_over_budget_dag_step_stays_failed_and_is_not_dispatched() {
+    use ade_kernel::chat::{
+        ChatRole, DispatchAction, DispatchMode, DispatchPlanRecord, DispatchStepRecord,
+        DispatchStepStatus, RouterEngine,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_repo(&repo);
+    let state_dir = tmp.path().join("state");
+    let settings_path = tmp.path().join("settings.json");
+
+    let kernel = Kernel::new(
+        RepoId(1),
+        repo,
+        &state_dir,
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    let state = AppState::new_with_settings(
+        kernel,
+        "tok-r202".to_string(),
+        49203,
+        "code".to_string(),
+        "alice".to_string(),
+        ade_kernel::settings::UserSettings::default(),
+        settings_path,
+    );
+
+    let msg_id = {
+        let mut store = state.chat_store.lock().await;
+        let plan = DispatchPlanRecord {
+            mode: DispatchMode::SplitDag,
+            router_engine: RouterEngine::Rule,
+            denoised_summary: "Two-step budget test".to_string(),
+            rationale: "Test partial over-budget handling".to_string(),
+            fallback_reason: None,
+            derived_trust: None,
+            steps: vec![
+                DispatchStepRecord {
+                    step_index: 1,
+                    bot_id: "bot-arch".to_string(),
+                    bot_name: "阿克".to_string(),
+                    driver: "deepseek_api".to_string(),
+                    action: DispatchAction::CreateWorkItem,
+                    title: "Oversized step".to_string(),
+                    prompt: "a".repeat(420_000),
+                    depends_on_steps: vec![],
+                    best_of_n: 1,
+                    candidate_drivers: vec![],
+                    candidate_attempt_ids: vec![],
+                    target_attempt_id: None,
+                    work_item_id: None,
+                    attempt_id: None,
+                    project_name: None,
+                    created_project_path: None,
+                    status: DispatchStepStatus::Pending,
+                    error: None,
+                },
+                DispatchStepRecord {
+                    step_index: 2,
+                    bot_id: "bot-ui".to_string(),
+                    bot_name: "小艺".to_string(),
+                    driver: "mock".to_string(),
+                    action: DispatchAction::CreateWorkItem,
+                    title: "Normal step".to_string(),
+                    prompt: "Small prompt".to_string(),
+                    depends_on_steps: vec![],
+                    best_of_n: 1,
+                    candidate_drivers: vec![],
+                    candidate_attempt_ids: vec![],
+                    target_attempt_id: None,
+                    work_item_id: None,
+                    attempt_id: None,
+                    project_name: None,
+                    created_project_path: None,
+                    status: DispatchStepStatus::Pending,
+                    error: None,
+                },
+            ],
+        };
+        let msg = store.append_message(
+            "superagent".to_string(),
+            ChatRole::Superagent,
+            None,
+            "SuperAgent".to_string(),
+            "Confirm plan".to_string(),
+            1000,
+            Some(plan),
+            vec![],
+            vec![],
+            true,
+        );
+        store.save().unwrap();
+        msg.id
+    };
+
+    let app = bound_router_for_legacy_test(state.clone());
+    let host = format!("127.0.0.1:{}", state.bound_port);
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/chat/messages/{msg_id}/confirm"))
+                .header(header::HOST, &host)
+                .header(header::ORIGIN, format!("http://{host}"))
+                .header("x-ade-arbiter-token", "tok-r202")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"force_mock":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body_json: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+    let steps = body_json["message"]["dispatch"]["steps"]
+        .as_array()
+        .expect("steps array");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0]["status"], "failed");
+    assert!(steps[0]["work_item_id"].is_null());
+    assert!(steps[0]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("ContextBudgetExceeded"));
+    assert_eq!(steps[1]["status"], "dispatched");
+    assert!(steps[1]["work_item_id"].is_u64());
+
+    let k = state.kernel.lock().await;
+    assert_eq!(k.work_items.len(), 1);
+    assert!(k.work_items.values().all(|w| w.title != "Oversized step"));
+    drop(k);
+
+    state.shutdown_gracefully(Duration::from_secs(2)).await;
 }
