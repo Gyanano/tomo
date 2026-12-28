@@ -40,11 +40,11 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Bot-first workspace (not session sprawl)**: Pin bots, organize teams into drag-and-drop folders and groups, `@mention` bots inline, drop files/images as capsules, or let the optional **SuperAgent** dispatcher route and split requests for you.
 - **Bring your own CLIs or APIs**: Use local coding CLIs first (`Claude Code`, `OpenAI Codex`, `Gemini CLI`, `OpenCode`, `Pi`, `Cursor Agent`) or connect direct APIs (`OpenAI`, `Anthropic`, `Gemini`, `DeepSeek`) from one clean settings UI. No mocks, no lock-in.
 - **Autonomous multi-agent execution**: Bots can spawn isolated parallel or relay workers, run cross-model reviews, compare candidate outputs, and produce structured handoffs before asking for approval.
-- **Connectors (MCP) & Issue Trackers**: Configure external **Connectors** (MCP servers), invoke slash skills directly from chat, and view tickets alongside **Linear** and **GitHub Issues**.
+- **Connectors (MCP) & Issue Trackers**: Configure external **Connectors** (MCP servers), invoke slash skills directly from chat, and connect **Linear** or **GitHub Issues** with one-click API key and token links.
 - **Calm Activity Inbox & Schedules**: Review blocking decisions, diffs, and progress in human-readable language instead of raw logs. Set up recurring scheduled tasks with built-in Cron management.
 - **Isolated Git Worktrees & Strict Safety**: Every task runs inside an isolated Git worktree with SQLite WAL persistence, capability/permission ratchets that never escalate silently, and strict per-repository binding.
 - **Formally Verified Microkernel**: Core state transitions, merge linearization, permission monotonicity, and crash recovery are backed by **Lean 4**, **Quint**, **TLA+ / TLC**, and **Kani** proofs in `specs/`.
-- **Extensible Plugin Workbench**: Ships with the built-in **UI Review Workbench** for side-by-side and drag-divider before/after visual comparisons.
+- **Extensible Plugin Hub**: Manage extensions from the **Plugin Hub** (enable/disable, inspect declared capabilities, pin up to 3 native icons to the left navigation rail, or launch via `⌘K`). Ships with the **UI Review Workbench** for side-by-side and drag-divider before/after visual comparisons.
 - **Native macOS App & 8 Languages**: Built with Tauri v2, React 19, and strict official `shadcn/ui` components, featuring a custom Bot Avatar Studio and full localization for `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `es`, `fr`, and `de`.
 
 ## Visual Tour
@@ -52,14 +52,21 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/settings-models.png" alt="TOMO Models, CLIs, and Connectors settings" />
+      <img src="docs/assets/plugins-hub.png" alt="TOMO Plugin Hub" />
       <br />
-      <sub><strong>Models, CLIs &amp; Connectors</strong>: Manage local coding agents, API providers, and MCP connectors in one place.</sub>
+      <sub><strong>Plugin Hub</strong>: Enable extensions, review declared capabilities, and pin tools as native icons in the left rail.</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/ui-review-plugin.png" alt="TOMO UI Review Workbench plugin" />
       <br />
-      <sub><strong>UI Review Workbench</strong>: Compare before/after screenshots side by side or with an interactive drag divider.</sub>
+      <sub><strong>UI Review Workbench</strong>: Opens full-canvas from its pinned icon with side-by-side and drag-divider comparisons.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/assets/settings-models.png" alt="TOMO Models, CLIs, and Connectors settings" width="85%" />
+      <br />
+      <sub><strong>Models, CLIs &amp; Connectors</strong>: Manage local coding agents, API providers, MCP connectors, and issue trackers in one place.</sub>
     </td>
   </tr>
 </table>

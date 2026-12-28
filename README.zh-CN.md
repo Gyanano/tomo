@@ -40,11 +40,11 @@
 - **以 Bot 为中心的协作体验（告别会话堆砌）**：支持置顶 Bot、拖拽调整分组与文件夹、输入框内嵌 `@` 胶囊标签与图片/文件附件胶囊，也可以开启可选的 **SuperAgent** 自动分发层帮你拆分和转交任务。
 - **自由接入本地 CLI 与直连 API**：优先使用本机已有的编程 CLI（`Claude Code`、`OpenAI Codex`、`Gemini CLI`、`OpenCode`、`Pi`、`Cursor Agent`），同时支持直连 API（`OpenAI`、`Anthropic`、`Gemini`、`DeepSeek`），统一在设置界面管理，零 Mock、零锁定。
 - **自治多 Agent 协作**：Bot 可以按需派生隔离的并行或接力 Worker、发起跨模型审阅、横向对比多份候选方案，并生成结构化交接摘要供你一键确认。
-- **连接器（MCP）与外部工单**：在设置中统一配置 **连接器**（MCP 服务），在对话框中通过 `/` 快捷调用技能，并支持与 **Linear**、`GitHub Issues` 工单视图联动查看。
+- **连接器（MCP）与外部工单**：在设置中统一配置 **连接器**（MCP 服务），在对话框中通过 `/` 快捷调用技能，支持接入 **Linear** 与 **GitHub Issues**（内置一键直达凭证申请链接）。
 - **清晰的动态收件箱与定时任务**：用面向人类的自然语言汇总需要决策的事项、变更差异与执行进度；内置 Cron 定时任务配置页，轻松管理周期任务。
 - **隔离的 Git Worktree 与严格安全边界**：每个任务在独立的 Git Worktree 中运行，结合 SQLite WAL 持久化、单调权限棘轮以及严格的仓库实例绑定，防止越权与跨仓串改。
 - **形式化验证的 Rust 微内核**：核心状态机、合并队列线性化、权限单调性与崩溃恢复协议均由 `specs/` 下的 **Lean 4**、**Quint**、**TLA+ / TLC** 与 **Kani** 证明约束。
-- **可扩展插件工作台**：内置首个插件 **UI 评审工作台**，支持修改前后截图的「并排对比」与「拖动分界线对比」。
+- **可扩展插件中心（Plugin Hub）**：支持按需启停插件、查看声明的能力徽标、将常用插件固定为左侧栏原生图标（最多 3 个），或通过 `⌘K` 快捷直达；内置 **UI 评审工作台**，支持并排与拖动分界线对比。
 - **原生 macOS 应用与 8 语言适配**：基于 Tauri v2、React 19 与严格官方 `shadcn/ui` 组件构建，内置 Bot 头像工作室，完整适配 `en`、`zh-CN`、`zh-TW`、`ja`、`ko`、`es`、`fr`、`de` 共 8 种语言。
 
 ## 界面预览
@@ -52,14 +52,21 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/settings-models.png" alt="TOMO 模型、CLI 与连接器设置" />
+      <img src="docs/assets/plugins-hub.png" alt="TOMO 插件中心" />
       <br />
-      <sub><strong>模型、CLI 与连接器</strong>：一站式管理本地编程 Agent、API 供应商与 MCP 连接器。</sub>
+      <sub><strong>插件中心（Plugin Hub）</strong>：集中管理插件启停、能力声明与左侧栏原生图标固定。</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/ui-review-plugin.png" alt="TOMO UI 评审工作台插件" />
       <br />
-      <sub><strong>UI 评审工作台</strong>：支持并排对比与拖动分界线实时检视修改前后效果。</sub>
+      <sub><strong>UI 评审工作台</strong>：点击左侧原生图标即可全画幅打开，支持并排与拖动分界线对比。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/assets/settings-models.png" alt="TOMO 模型、CLI 与连接器设置" width="85%" />
+      <br />
+      <sub><strong>模型、CLI 与连接器</strong>：一站式管理本地编程 Agent、API 供应商、MCP 连接器与外部工单平台。</sub>
     </td>
   </tr>
 </table>
