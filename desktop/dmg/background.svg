@@ -87,6 +87,15 @@
       <stop offset="0%" stop-color="#2B2F39" stop-opacity="0.86"/>
       <stop offset="100%" stop-color="#1E2128" stop-opacity="0.80"/>
     </linearGradient>
+
+    <!-- Frosted silver-mist pill gradient for Finder's forced black icon labels -->
+    <linearGradient id="labelPillFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#DDE2EC" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#C4CBD8" stop-opacity="0.92"/>
+    </linearGradient>
+    <filter id="pillShadow" x="-30%" y="-60%" width="160%" height="240%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.52"/>
+    </filter>
   </defs>
 
   <!-- 1. Background layers -->
@@ -165,5 +174,12 @@
     <path d="M 323 172 L 337 188 L 323 204" stroke="rgba(255,255,255,0.58)" filter="url(#chevronGlowMid)"/>
     <!-- Right chevron (bright luminous core) -->
     <path d="M 340 172 L 354 188 L 340 204" stroke="#FFFFFF" filter="url(#chevronGlowMax)"/>
+  </g>
+
+  <!-- 5. Symmetrical frosted silver-mist label pills behind Finder's black icon labels -->
+  <!-- Aligned to TOMO.app (x=185) and Applications (x=475), centered vertically at y=260 (below 108px icons ending at y=242) -->
+  <g filter="url(#pillShadow)">
+    <rect x="131" y="248" width="108" height="24" rx="12" fill="url(#labelPillFill)" stroke="rgba(255,255,255,0.45)" stroke-width="0.8"/>
+    <rect x="421" y="248" width="108" height="24" rx="12" fill="url(#labelPillFill)" stroke="rgba(255,255,255,0.45)" stroke-width="0.8"/>
   </g>
 </svg>

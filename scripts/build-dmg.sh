@@ -85,6 +85,11 @@ hdiutil create \
   -ov \
   "$RW_DMG" >/dev/null
 
+if [[ -e "/Volumes/$VOL_NAME" ]]; then
+  echo "Volume '/Volumes/$VOL_NAME' is already mounted. Please eject it first so Finder writes .DS_Store to the new DMG." >&2
+  exit 1
+fi
+
 echo "Mounting temporary DMG to configure Finder layout..."
 ATTACH_OUTPUT="$(hdiutil attach -readwrite -noverify -noautoopen "$RW_DMG")"
 MOUNT_DEV="$(echo "$ATTACH_OUTPUT" | awk '/\/Volumes\// {print $1; exit}')"
@@ -111,15 +116,16 @@ osascript <<EOF
 tell application "Finder"
   tell disk "$VOL_NAME"
     open
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
+    set w to container window
+    set current view of w to icon view
+    set toolbar visible of w to false
+    set statusbar visible of w to false
     try
-      set pathbar visible of container window to false
+      set pathbar visible of w to false
     end try
     delay 0.5
-    set bounds of container window to {200, 140, 860, 568}
-    set viewOptions to the icon view options of container window
+    set bounds of w to {200, 140, 860, 568}
+    set viewOptions to the icon view options of w
     set arrangement of viewOptions to not arranged
     set icon size of viewOptions to 108
     set text size of viewOptions to 13
@@ -127,11 +133,11 @@ tell application "Finder"
     set background picture of viewOptions to file ".background:background.tiff"
     set position of item "TOMO.app" to {185, 188}
     set position of item "Applications" to {475, 188}
-    set bounds of container window to {200, 140, 860, 568}
+    set bounds of w to {200, 140, 860, 568}
     update without registering applications
     delay 1
-    set actualBounds to bounds of container window
-    close
+    set actualBounds to bounds of w
+    close w
     return "Finder configured bounds=" & actualBounds
   end tell
 end tell
