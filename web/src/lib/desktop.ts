@@ -106,6 +106,17 @@ export async function setWebviewZoom(factor: number): Promise<void> {
   }
 }
 
+export type ExternalLinkTarget = "linear_api_key" | "github_token";
+
+export async function openExternalLink(
+  target: ExternalLinkTarget,
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("open_external_link", { target });
+  return true;
+}
+
 export async function listenDesktopMenuEvents(
   handlers: DesktopMenuHandlers,
 ): Promise<() => void> {

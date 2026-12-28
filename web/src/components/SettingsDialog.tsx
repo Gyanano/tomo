@@ -7,11 +7,16 @@ import {
   testTrackerProvider,
   uploadCustomAvatar,
 } from "@/lib/api";
+import {
+  openExternalLink,
+  type ExternalLinkTarget,
+} from "@/lib/desktop";
 import { toast } from "@/components/ui/sonner";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowsClockwise,
+  ArrowSquareOut,
   Check,
   Cpu,
   Eye,
@@ -581,6 +586,25 @@ export function SettingsDialog({
             : { linear: lin, github: { ...gh, ...patch } },
       };
     });
+  };
+
+  const handleOpenExternalLink = async (target: ExternalLinkTarget) => {
+    try {
+      const opened = await openExternalLink(target);
+      if (!opened) {
+        toast.info(
+          target === "linear_api_key"
+            ? "linear.app/settings/api"
+            : "github.com/settings/personal-access-tokens",
+        );
+      }
+    } catch {
+      toast.info(
+        target === "linear_api_key"
+          ? "linear.app/settings/api"
+          : "github.com/settings/personal-access-tokens",
+      );
+    }
   };
 
   const handleTestTracker = async (provider: TrackerProviderId) => {
@@ -1601,9 +1625,23 @@ export function SettingsDialog({
                       />
                     </div>
                     <div className="flex flex-col gap-1.5">
-                      <label className="text-[11px] font-medium text-fg-muted">
-                        {t("settings.apiKeyLabel")}
-                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-[11px] font-medium text-fg-muted">
+                          {t("settings.apiKeyLabel")}
+                        </label>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          onClick={() =>
+                            void handleOpenExternalLink("linear_api_key")
+                          }
+                          className="h-6 gap-1 px-1.5 text-[11px] font-normal text-fg-muted hover:text-fg"
+                        >
+                          <span>{t("settings.linearGetKey")}</span>
+                          <ArrowSquareOut className="h-3 w-3" />
+                        </Button>
+                      </div>
                       <div className="flex items-center gap-1.5">
                         <Input
                           type="password"
@@ -1709,9 +1747,23 @@ export function SettingsDialog({
                       />
                     </div>
                     <div className="flex flex-col gap-1.5">
-                      <label className="text-[11px] font-medium text-fg-muted">
-                        {t("settings.apiKeyLabel")}
-                      </label>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-[11px] font-medium text-fg-muted">
+                          {t("settings.apiKeyLabel")}
+                        </label>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          type="button"
+                          onClick={() =>
+                            void handleOpenExternalLink("github_token")
+                          }
+                          className="h-6 gap-1 px-1.5 text-[11px] font-normal text-fg-muted hover:text-fg"
+                        >
+                          <span>{t("settings.githubGetToken")}</span>
+                          <ArrowSquareOut className="h-3 w-3" />
+                        </Button>
+                      </div>
                       <div className="flex items-center gap-1.5">
                         <Input
                           type="password"

@@ -10,6 +10,7 @@ import {
   Sun,
 } from "@phosphor-icons/react";
 import type { AppView, ResolvedTheme } from "@/lib/types";
+import type { PluginDescriptor } from "@/plugins/registry";
 import { useI18n } from "@/lib/i18n";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -43,6 +44,9 @@ export function IconRail({
   prefs,
   onPrefs,
   onNavigate,
+  pinnedPlugins = [],
+  activePluginId = null,
+  onOpenPlugin,
   unread,
   theme,
   onTheme,
@@ -52,6 +56,9 @@ export function IconRail({
   prefs: RailPreferences;
   onPrefs: (prefs: RailPreferences) => void;
   onNavigate: (view: WorkspaceView) => void;
+  pinnedPlugins?: readonly PluginDescriptor[];
+  activePluginId?: string | null;
+  onOpenPlugin?: (pluginId: string) => void;
   unread: number;
   theme: ResolvedTheme;
   onTheme: () => void;
@@ -81,8 +88,10 @@ export function IconRail({
             if ((id === "schedule" || id === "plugins") && !prefs[id])
               return null;
             const active =
-              id === view ||
-              (id === "threads" && taskTabs.some((tab) => tab === view));
+              id === "plugins"
+                ? view === "plugins" && activePluginId == null
+                : id === view ||
+                  (id === "threads" && taskTabs.some((tab) => tab === view));
             return (
               <SidebarMenuItem key={id}>
                 <Tip label={label} side="right">
@@ -107,6 +116,31 @@ export function IconRail({
               </SidebarMenuItem>
             );
           })}
+          {prefs.plugins &&
+            pinnedPlugins.map((plugin) => {
+              const PluginIcon = plugin.icon;
+              const pluginLabel = t(plugin.nameKey);
+              const isActive =
+                view === "plugins" && activePluginId === plugin.id;
+              return (
+                <SidebarMenuItem key={`plugin:${plugin.id}`}>
+                  <Tip label={pluginLabel} side="right">
+                    <SidebarMenuButton
+                      aria-label={pluginLabel}
+                      aria-current={isActive ? "page" : undefined}
+                      isActive={isActive}
+                      className="relative h-9 w-9"
+                      onClick={() => onOpenPlugin?.(plugin.id)}
+                    >
+                      <PluginIcon
+                        size={20}
+                        weight={isActive ? "fill" : "regular"}
+                      />
+                    </SidebarMenuButton>
+                  </Tip>
+                </SidebarMenuItem>
+              );
+            })}
           <SidebarMenuItem>
             <DropdownMenu>
               <Tip label={t("rail.more")} side="right">

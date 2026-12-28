@@ -1256,6 +1256,49 @@ fn set_dock_badge(window: tauri::WebviewWindow, count: u32) -> Result<(), String
         .map_err(|e| format!("set_badge_count failed: {e}"))
 }
 
+fn resolve_external_link_url(target: &str) -> Option<&'static str> {
+    match target {
+        "linear_api_key" => Some("https://linear.app/settings/api"),
+        "github_token" => Some("https://github.com/settings/personal-access-tokens"),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+fn open_external_link(target: String) -> Result<(), String> {
+    let url = resolve_external_link_url(&target)
+        .ok_or_else(|| "unsupported external link target".to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("failed to open external link: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("failed to open external link: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+            .map_err(|e| format!("failed to open external link: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = url;
+        Err("unsupported platform".to_string())
+    }
+}
+
 #[tauri::command]
 fn send_desktop_notification(title: String, body: String) -> Result<(), String> {
     let safe_title: String = title.chars().take(120).collect();
@@ -1350,6 +1393,7 @@ fn main() {
             remove_recent_repo,
             set_dock_badge,
             set_webview_zoom,
+            open_external_link,
             send_desktop_notification
         ])
         .build(tauri::generate_context!())
@@ -1555,5 +1599,19 @@ mod tests {
         let filtered = filter_valid_recent_entries_excluding(vec![wb_str, repo_str], &wb);
         assert_eq!(filtered.len(), 1);
         assert!(!is_workbench_path_matching(Path::new(&filtered[0]), &wb));
+    }
+
+    #[test]
+    fn external_link_allowlist_resolves_only_known_targets() {
+        assert_eq!(
+            resolve_external_link_url("linear_api_key"),
+            Some("https://linear.app/settings/api")
+        );
+        assert_eq!(
+            resolve_external_link_url("github_token"),
+            Some("https://github.com/settings/personal-access-tokens")
+        );
+        assert_eq!(resolve_external_link_url("https://evil.example"), None);
+        assert_eq!(resolve_external_link_url("unknown"), None);
     }
 }

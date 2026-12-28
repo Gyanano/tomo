@@ -140,7 +140,9 @@ import {
 import { ScheduleView, useSchedule } from "@/components/ScheduleView";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { usePreferences } from "@/lib/preferences";
-import { plugins } from "@/plugins/registry";
+import { type PluginStorage } from "@/plugins/registry";
+import { createPluginStorage, usePluginHost } from "@/plugins/host";
+import { PluginHubView } from "@/components/PluginHubView";
 import { InboxView, useActivity } from "@/components/InboxView";
 import { BoardView } from "@/components/BoardView";
 import { DagView } from "@/components/DagView";
@@ -232,7 +234,16 @@ export function App() {
   const [settingsModelsSubTab, setSettingsModelsSubTab] = useState<
     "cli" | "api"
   >("cli");
-  const [activePluginId, setActivePluginId] = useState<string>(plugins[0].id);
+  const pluginHost = usePluginHost();
+  const pluginStoragesRef = useRef<Map<string, PluginStorage>>(new Map());
+  const getPluginStorage = useCallback((id: string): PluginStorage => {
+    let storage = pluginStoragesRef.current.get(id);
+    if (!storage) {
+      storage = createPluginStorage(id);
+      pluginStoragesRef.current.set(id, storage);
+    }
+    return storage;
+  }, []);
   const [activeBotModal, setActiveBotModal] = useState<
     "create" | "templates" | null
   >(null);
@@ -2032,9 +2043,20 @@ export function App() {
     setSidebarOpen(isDesktop && !rail.autoHide);
   };
 
-  const activePlugin =
-    plugins.find((p) => p.id === activePluginId) ?? plugins[0];
-  const Plugin = activePlugin.component;
+  const openPluginHub = useCallback(() => {
+    pluginHost.openHub();
+    handleSelectView("plugins");
+  }, [pluginHost, handleSelectView]);
+
+  const openPluginView = useCallback(
+    (pluginId: string) => {
+      if (pluginHost.openPlugin(pluginId)) {
+        handleSelectView("plugins");
+      }
+    },
+    [pluginHost, handleSelectView],
+  );
+
   const sidebarElement = (
     <Sidebar
       key={activeView === "chat" ? "channels" : "queue"}
@@ -2642,55 +2664,67 @@ export function App() {
                 setRail(next);
               }}
               onNavigate={(view) => {
-                if (view === activeView && view !== "schedule")
+                if (view === "plugins") {
+                  openPluginHub();
+                } else if (view === activeView && view !== "schedule") {
                   setSidebarOpen((open) => !open);
-                else handleSelectView(view);
+                } else {
+                  handleSelectView(view);
+                }
+              }}
+              pinnedPlugins={pluginHost.pinnedPlugins}
+              activePluginId={pluginHost.effectiveActivePluginId}
+              onOpenPlugin={(pluginId) => {
+                if (
+                  activeView === "plugins" &&
+                  pluginHost.effectiveActivePluginId === pluginId
+                ) {
+                  setSidebarOpen((open) => !open);
+                } else {
+                  openPluginView(pluginId);
+                }
               }}
               unread={blockingAttentionCount}
               theme={resolvedTheme}
               onTheme={handleToggleTheme}
               onSettings={() => openSettings("general")}
             />
-            {/* Keep locally imported comparisons in memory until the repository changes. */}
-            <Activity
-              key={`${backendEpoch}-${activePlugin.id}`}
-              mode={activeView === "plugins" ? "visible" : "hidden"}
-            >
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {plugins.length > 1 && (
-                  <div className="flex h-9 shrink-0 items-center border-b border-border/60 bg-bg-surface px-3">
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button variant="ghost" size="sm" className="h-7 gap-1.5 text-xs">
-                          <activePlugin.icon className="h-3.5 w-3.5" />
-                          <span>{t(activePlugin.nameKey)}</span>
-                          <CaretDown className="h-3 w-3 text-fg-muted" />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="start">
-                        {plugins.map((p) => (
-                          <DropdownMenuItem
-                            key={p.id}
-                            onSelect={() => setActivePluginId(p.id)}
-                          >
-                            <p.icon className="h-3.5 w-3.5" />
-                            <span>{t(p.nameKey)}</span>
-                          </DropdownMenuItem>
-                        ))}
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
-                )}
-                <Plugin
-                  isDesktop={isDesktop}
-                  isTauri={isTauri}
-                  panelOpen={sidebarOpen}
-                  setPanelOpen={setSidebarOpen}
-                  autoHide={rail.autoHide}
-                  onDispatch={(brief) => openDraft(brief, true)}
+            {activeView === "plugins" &&
+              pluginHost.effectiveActivePluginId === null && (
+                <PluginHubView
+                  host={pluginHost}
+                  onOpenPlugin={openPluginView}
                 />
-              </div>
-            </Activity>
+              )}
+            {/* Keep opened plugins mounted in memory (LRU-bounded) until the repository changes. */}
+            {pluginHost.alivePlugins.map((plugin) => {
+              const PluginComponent = plugin.component;
+              const visible =
+                activeView === "plugins" &&
+                pluginHost.effectiveActivePluginId === plugin.id;
+              return (
+                <Activity
+                  key={`${backendEpoch}-${plugin.id}`}
+                  mode={visible ? "visible" : "hidden"}
+                >
+                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                    <PluginComponent
+                      host={{
+                        pluginId: plugin.id,
+                        env: { isDesktop, isTauri },
+                        panel: {
+                          open: sidebarOpen,
+                          setOpen: setSidebarOpen,
+                          autoHide: rail.autoHide,
+                        },
+                        dispatch: (brief) => openDraft(brief, true),
+                        storage: getPluginStorage(plugin.id),
+                      }}
+                    />
+                  </div>
+                </Activity>
+              );
+            })}
             {activeView === "plugins" ? null : isDesktop ? (
               <ResizablePanelGroup className="flex-1" orientation="horizontal">
                 {sidebarOpen && (
@@ -2770,7 +2804,12 @@ export function App() {
               resolvedTheme={resolvedTheme}
               isTauri={isTauri}
               onOpenRepo={() => void handlePickRepositoryFolder()}
-              onSelectView={handleSelectView}
+              onSelectView={(view) => {
+                if (view === "plugins") openPluginHub();
+                else handleSelectView(view);
+              }}
+              enabledPlugins={pluginHost.enabledPlugins}
+              onOpenPlugin={openPluginView}
               onSelectBot={(botId) => handleSelectChannel(`bot:${botId}`)}
               onSelectSearchHit={(hit: GlobalSearchHit) => {
                 if (hit.kind === "work_item" && hit.work_item_id) {

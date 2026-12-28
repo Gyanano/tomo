@@ -273,33 +273,33 @@
 @keyframes tomo-dialog-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.96);
+    transform: scale(0.96);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: scale(1);
   }
 }
 
 @keyframes tomo-dialog-out {
   from {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: scale(1);
   }
   to {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.97);
+    transform: scale(0.97);
   }
 }
 
 @keyframes tomo-palette-in {
   from {
     opacity: 0;
-    transform: translate(-50%, -50%) scale(0.985);
+    transform: scale(0.985);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
+    transform: scale(1);
   }
 }
 
@@ -369,7 +369,7 @@
 }
 
 .tomo-dialog[data-state="open"] {
-  animation: tomo-dialog-in 200ms var(--ease-out) both;
+  animation: tomo-dialog-in 200ms var(--ease-out) backwards;
 }
 .tomo-dialog[data-state="closed"] {
   animation: tomo-dialog-out 140ms var(--ease-out) both;
@@ -383,7 +383,7 @@
   animation: tomo-fade-out 80ms var(--ease-out) both;
 }
 .tomo-palette[data-state="open"] {
-  animation: tomo-palette-in 90ms var(--ease-out) both;
+  animation: tomo-palette-in 90ms var(--ease-out) backwards;
 }
 .tomo-palette[data-state="closed"] {
   animation: tomo-fade-out 70ms var(--ease-out) both;

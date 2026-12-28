@@ -26,6 +26,7 @@ import type {
   ResolvedTheme,
 } from "@/lib/types";
 import type { WorkspaceView } from "@/components/IconRail";
+import type { PluginDescriptor } from "@/plugins/registry";
 import type { ThreadSummary } from "@/lib/selectors";
 import { useI18n } from "@/lib/i18n";
 import { BotAvatar } from "./BotAvatar";
@@ -53,6 +54,8 @@ interface CommandPaletteProps {
   isTauri?: boolean;
   onOpenRepo?: () => void;
   onSelectView: (view: WorkspaceView) => void;
+  enabledPlugins?: readonly PluginDescriptor[];
+  onOpenPlugin?: (pluginId: string) => void;
   onSelectBot?: (botId: string) => void;
   onSelectSearchHit?: (hit: GlobalSearchHit) => void;
   onSelectThread: (workItemId: number) => void;
@@ -77,6 +80,8 @@ export function CommandPalette({
   isTauri = false,
   onOpenRepo,
   onSelectView,
+  enabledPlugins = [],
+  onOpenPlugin,
   onSelectBot,
   onSelectSearchHit,
   onSelectThread,
@@ -283,6 +288,25 @@ export function CommandPalette({
                 {t("palette.goPlugins")}
               </CommandItem>
             </CommandGroup>
+
+            {enabledPlugins.length > 0 && onOpenPlugin && (
+              <CommandGroup heading={t("palette.groupPlugins")}>
+                {enabledPlugins.map((plugin) => {
+                  const PluginIcon = plugin.icon;
+                  const label = t(plugin.nameKey);
+                  return (
+                    <CommandItem
+                      key={plugin.id}
+                      value={`${label} ${t(plugin.descriptionKey)} ${plugin.id}`}
+                      onSelect={() => run(() => onOpenPlugin(plugin.id))}
+                    >
+                      <PluginIcon className="h-3.5 w-3.5" />
+                      <span className="flex-1 truncate">{label}</span>
+                    </CommandItem>
+                  );
+                })}
+              </CommandGroup>
+            )}
 
             {threads.length > 0 && (
               <CommandGroup heading={t("palette.groupThreads")}>

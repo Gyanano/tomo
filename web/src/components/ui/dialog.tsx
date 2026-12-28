@@ -38,25 +38,27 @@ export const DialogContent = React.forwardRef<
   return (
     <DialogPortal>
       <DialogOverlay fast={fast} />
-      <DialogPrimitive.Content
-        ref={ref}
-        className={cn(
-          fast ? "tomo-palette" : "tomo-dialog",
-          "fixed left-1/2 top-1/2 z-50 w-[calc(100vw-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-lg border border-border-strong bg-bg-surface text-fg shadow-panel focus:outline-none",
-          className,
-        )}
-        {...props}
-      >
-        {children}
-        {!hideClose && (
-          <DialogPrimitive.Close
-            aria-label={t("common.closeDialog")}
-            className="press-scale absolute right-3 top-3 inline-flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-bg-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <X className="h-4 w-4" />
-          </DialogPrimitive.Close>
-        )}
-      </DialogPrimitive.Content>
+      <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center p-4">
+        <DialogPrimitive.Content
+          ref={ref}
+          className={cn(
+            fast ? "tomo-palette" : "tomo-dialog",
+            "pointer-events-auto relative w-full max-w-lg rounded-lg border border-border-strong bg-bg-surface text-fg shadow-panel focus:outline-none",
+            className,
+          )}
+          {...props}
+        >
+          {children}
+          {!hideClose && (
+            <DialogPrimitive.Close
+              aria-label={t("common.closeDialog")}
+              className="press-scale absolute right-3 top-3 inline-flex h-7 w-7 items-center justify-center rounded-md text-fg-muted hover:bg-bg-hover hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <X className="h-4 w-4" />
+            </DialogPrimitive.Close>
+          )}
+        </DialogPrimitive.Content>
+      </div>
     </DialogPortal>
   );
 });

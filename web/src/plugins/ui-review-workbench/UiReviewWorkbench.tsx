@@ -26,7 +26,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tip } from "@/components/ui/tooltip";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import type { PluginProps } from "../registry";
+import type { PluginProps, PluginStorage } from "../registry";
 import { ImportDialog, type Pair } from "./ImportDialog";
 import { examples, Preview, type Suggestion } from "./Preview";
 
@@ -43,17 +43,28 @@ const toggleStyle =
   "rounded-md px-2 data-[state=on]:bg-secondary data-[state=on]:shadow-sm";
 const storageKey = "tomo.review.status";
 
-function readStatuses(): Record<string, Status> {
-  try {
-    const data = JSON.parse(localStorage.getItem(storageKey) ?? "{}");
+function readStatuses(storage: PluginStorage): Record<string, Status> {
+  const filterValid = (raw: unknown): Record<string, Status> => {
+    if (!raw || typeof raw !== "object") return {};
     return Object.fromEntries(
-      Object.entries(data).filter(([, v]) =>
+      Object.entries(raw as Record<string, unknown>).filter(([, v]) =>
         statuses.some((status) => v === status),
       ),
     ) as Record<string, Status>;
+  };
+  const scoped = storage.get<Record<string, unknown> | null>("status", null);
+  if (scoped !== null) return filterValid(scoped);
+  try {
+    const legacy = localStorage.getItem(storageKey);
+    if (legacy) {
+      const migrated = filterValid(JSON.parse(legacy));
+      storage.set("status", migrated);
+      return migrated;
+    }
   } catch {
-    return {};
+    /* Ignore legacy migration errors. */
   }
+  return {};
 }
 
 function StatusBadge({ status }: { status: Status }) {
@@ -175,19 +186,15 @@ function Comparison({ item, curtain }: { item: Suggestion; curtain: boolean }) {
   );
 }
 
-export function UiReviewWorkbench({
-  isDesktop,
-  isTauri: _isTauri,
-  panelOpen,
-  setPanelOpen,
-  autoHide,
-  onDispatch,
-}: PluginProps) {
+export function UiReviewWorkbench({ host }: PluginProps) {
+  const { isDesktop } = host.env;
+  const { open: panelOpen, setOpen: setPanelOpen, autoHide } = host.panel;
+  const onDispatch = host.dispatch;
   const { t } = useI18n();
   const [filter, setFilter] = useState<(typeof filters)[number]>("all");
   const [selected, setSelected] = useState<string>(examples[0][0]);
   const [curtain, setCurtain] = useState(false);
-  const [state, setState] = useState(readStatuses);
+  const [state, setState] = useState(() => readStatuses(host.storage));
   const [imports, setImports] = useState<{ id: string; pair: Pair }[]>([]);
   const items: Suggestion[] = [
     ...imports.map(({ id, pair }) => ({
@@ -216,11 +223,7 @@ export function UiReviewWorkbench({
   function mark(status: Status) {
     const next = { ...state, [item.id]: status };
     setState(next);
-    try {
-      localStorage.setItem(storageKey, JSON.stringify(next));
-    } catch {
-      /* Keep the current session usable. */
-    }
+    host.storage.set("status", next);
     if (filter !== "all" && filter !== status)
       setSelected((visible[index + 1] ?? visible[index - 1] ?? item).id);
   }

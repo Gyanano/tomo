@@ -7,7 +7,6 @@ import {
   CheckCircle,
   FolderOpen,
   GearSix,
-  Sparkle,
   Trash,
   WarningCircle,
 } from "@phosphor-icons/react";
@@ -228,100 +227,96 @@ export function OnboardingView({
               </div>
             </div>
 
-            <Card className="relative flex flex-col gap-3.5 overflow-hidden border-border-strong bg-bg-surface p-5">
-              <div className="flex items-center justify-between">
-                <Badge variant="info" className="gap-1 text-[10px]">
-                  <Sparkle className="h-3 w-3" weight="fill" />
-                  {t("onboarding.demoBadge")}
-                </Badge>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 gap-1 px-2 text-[10px] text-fg-muted"
-                  onClick={() => setBeat(0)}
+            <div className="flex flex-col items-center gap-2.5">
+              <Card className="relative flex w-full flex-col gap-3.5 overflow-hidden border-border-strong bg-bg-surface p-5">
+                <motion.div
+                  initial={{ opacity: 0.35, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.3 }}
+                  className="self-end rounded-xl border border-border-strong bg-bg-elevated px-3.5 py-2 text-xs text-fg"
                 >
-                  <ArrowCounterClockwise className="h-3 w-3" />
-                  {t("onboarding.replay")}
-                </Button>
-              </div>
+                  {t("onboarding.demoPrompt")}
+                </motion.div>
 
-              <motion.div
-                initial={{ opacity: 0.35, y: 6 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.3 }}
-                className="self-end rounded-xl border border-border-strong bg-bg-elevated px-3.5 py-2 text-xs text-fg"
-              >
-                {t("onboarding.demoPrompt")}
-              </motion.div>
-
-              <motion.div
-                initial={false}
-                animate={{ opacity: beat >= 1 ? 1 : 0.2, y: beat >= 1 ? 0 : 8 }}
-                transition={{ duration: 0.35 }}
-                className="grid grid-cols-2 gap-2.5"
-              >
-                <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-base/70 px-3 py-2">
-                  <BotAvatar avatar="avatar-arch" size={24} />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[11px] font-medium text-fg">
-                      {t("onboarding.demoBotApi")}
-                    </div>
-                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-bg-elevated">
-                      <motion.div
-                        className="h-full rounded-full bg-accent"
-                        animate={{ width: beat >= 2 ? "100%" : beat >= 1 ? "65%" : "0%" }}
-                        transition={{ duration: 0.6 }}
-                      />
+                <motion.div
+                  initial={false}
+                  animate={{ opacity: beat >= 1 ? 1 : 0.2, y: beat >= 1 ? 0 : 8 }}
+                  transition={{ duration: 0.35 }}
+                  className="grid grid-cols-2 gap-2.5"
+                >
+                  <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-base/70 px-3 py-2">
+                    <BotAvatar avatar="avatar-arch" size={24} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[11px] font-medium text-fg">
+                        {t("onboarding.demoBotApi")}
+                      </div>
+                      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-bg-elevated">
+                        <motion.div
+                          className="h-full rounded-full bg-accent"
+                          animate={{ width: beat >= 2 ? "100%" : beat >= 1 ? "65%" : "0%" }}
+                          transition={{ duration: 0.6 }}
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-                <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-base/70 px-3 py-2">
-                  <BotAvatar avatar="avatar-ui" size={24} />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[11px] font-medium text-fg">
-                      {t("onboarding.demoBotUi")}
-                    </div>
-                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-bg-elevated">
-                      <motion.div
-                        className="h-full rounded-full bg-status-ok"
-                        animate={{ width: beat >= 2 ? "100%" : beat >= 1 ? "55%" : "0%" }}
-                        transition={{ duration: 0.6 }}
-                      />
+                  <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-base/70 px-3 py-2">
+                    <BotAvatar avatar="avatar-ui" size={24} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[11px] font-medium text-fg">
+                        {t("onboarding.demoBotUi")}
+                      </div>
+                      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-bg-elevated">
+                        <motion.div
+                          className="h-full rounded-full bg-status-ok"
+                          animate={{ width: beat >= 2 ? "100%" : beat >= 1 ? "55%" : "0%" }}
+                          transition={{ duration: 0.6 }}
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-              </motion.div>
+                </motion.div>
 
-              <motion.div
-                initial={false}
-                animate={{ opacity: beat >= 2 ? 1 : 0.15, y: beat >= 2 ? 0 : 8 }}
-                transition={{ duration: 0.35 }}
-                className="flex items-center gap-2.5 rounded-lg border border-border bg-bg-base/70 px-3 py-2"
-              >
-                <BotAvatar avatar="avatar-codex" size={24} />
-                <span className="flex-1 text-xs text-fg-muted">
-                  {t("onboarding.demoReview")}
-                </span>
-                <Badge variant="ok" className="text-[10px]">
-                  LGTM
-                </Badge>
-              </motion.div>
+                <motion.div
+                  initial={false}
+                  animate={{ opacity: beat >= 2 ? 1 : 0.15, y: beat >= 2 ? 0 : 8 }}
+                  transition={{ duration: 0.35 }}
+                  className="flex items-center gap-2.5 rounded-lg border border-border bg-bg-base/70 px-3 py-2"
+                >
+                  <BotAvatar avatar="avatar-codex" size={24} />
+                  <span className="flex-1 text-xs text-fg-muted">
+                    {t("onboarding.demoReview")}
+                  </span>
+                  <Badge variant="ok" className="text-[10px]">
+                    LGTM
+                  </Badge>
+                </motion.div>
 
-              <motion.div
-                initial={false}
-                animate={{ opacity: beat >= 3 ? 1 : 0.15, y: beat >= 3 ? 0 : 8 }}
-                transition={{ duration: 0.35 }}
-                className="flex items-center justify-between rounded-lg border border-status-ok/40 bg-status-ok/10 px-3 py-2 text-xs text-fg"
+                <motion.div
+                  initial={false}
+                  animate={{ opacity: beat >= 3 ? 1 : 0.15, y: beat >= 3 ? 0 : 8 }}
+                  transition={{ duration: 0.35 }}
+                  className="flex items-center justify-between rounded-lg border border-status-ok/40 bg-status-ok/10 px-3 py-2 text-xs text-fg"
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <CheckCircle className="h-4 w-4 text-status-ok" weight="fill" />
+                    {t("onboarding.demoReady")}
+                  </span>
+                  <Badge variant="ok" className="text-[10px]">
+                    {t("onboarding.demoApprove")}
+                  </Badge>
+                </motion.div>
+              </Card>
+
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 gap-1 px-2 text-[10px] text-fg-muted hover:text-fg"
+                onClick={() => setBeat(0)}
               >
-                <span className="flex items-center gap-1.5 font-medium">
-                  <CheckCircle className="h-4 w-4 text-status-ok" weight="fill" />
-                  {t("onboarding.demoReady")}
-                </span>
-                <Badge variant="ok" className="text-[10px]">
-                  {t("onboarding.demoApprove")}
-                </Badge>
-              </motion.div>
-            </Card>
+                <ArrowCounterClockwise className="h-3 w-3" />
+                {t("onboarding.replay")}
+              </Button>
+            </div>
           </div>
         ) : (
           <div className="flex w-full max-w-lg flex-col gap-4">
