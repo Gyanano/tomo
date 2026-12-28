@@ -11,6 +11,8 @@ import {
   GitBranch,
   Lock,
   ShieldCheck,
+  SpinnerGap,
+  Stop,
   TerminalWindow,
 } from "@phosphor-icons/react";
 import type {
@@ -63,6 +65,16 @@ interface ComposerProps {
     stage1: CreateTaskBody,
     stage2: CreateTaskBody,
   ) => Promise<void>;
+  /** Cancels a launch in progress. `onSubmit` must then reject, so the draft is restored. */
+  onStop?: () => void;
+}
+
+/** Puts an unsent draft back without losing text typed since. */
+function restoreText(draft: string, separator: string) {
+  return (current: string) =>
+    current.trim() && draft.trim()
+      ? `${draft}${separator}${current}`
+      : draft || current;
 }
 
 function combinePrefix(prefix: string, prompt: string): string {
@@ -81,8 +93,11 @@ export function Composer({
   initialDependsOn = [],
   onSubmit,
   onSubmitFullstackDag,
+  onStop,
 }: ComposerProps) {
   const { t } = useI18n();
+  const [submitting, setSubmitting] = useState(false);
+  const isLaunching = busy || submitting;
 
   const [title, setTitle] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -270,8 +285,37 @@ export function Composer({
         }
       : null;
 
+  /** Clears the form right away and puts the draft back when the launch fails. */
+  const launch = async (send: () => Promise<void>) => {
+    const draft = { title, prompt, stage2Title, stage2Prompt, dependsOn };
+    setTitle("");
+    setPrompt("");
+    if (isDagMode) {
+      setStage2Title("");
+      setStage2Prompt("");
+    }
+    setDependsOn([]);
+    setSubmitting(true);
+    try {
+      await send();
+    } catch {
+      // The caller already reported the error.
+      setTitle((current) => current || draft.title);
+      setPrompt(restoreText(draft.prompt, "\n\n"));
+      if (isDagMode) {
+        setStage2Title((current) => current || draft.stage2Title);
+        setStage2Prompt(restoreText(draft.stage2Prompt, "\n\n"));
+      }
+      setDependsOn((current) =>
+        Array.from(new Set([...draft.dependsOn, ...current])),
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const handleSubmit = async () => {
-    if (!canSubmit || !hasToken || busy) return;
+    if (!canSubmit || !hasToken || isLaunching) return;
 
     const verifyRecipe = buildVerifyRecipe();
     const autoReview = Boolean(activePreset?.auto_review);
@@ -354,12 +398,7 @@ export function Composer({
         auto_review: autoReview || undefined,
       };
 
-      await onSubmitFullstackDag(stage1Body, stage2Body);
-      setTitle("");
-      setPrompt("");
-      setStage2Title("");
-      setStage2Prompt("");
-      setDependsOn([]);
+      await launch(() => onSubmitFullstackDag(stage1Body, stage2Body));
       return;
     }
 
@@ -415,10 +454,7 @@ export function Composer({
       auto_review: autoReview || undefined,
     };
 
-    await onSubmit(body);
-    setTitle("");
-    setPrompt("");
-    setDependsOn([]);
+    await launch(() => onSubmit(body));
   };
 
   return (
@@ -715,32 +751,51 @@ export function Composer({
                   label={
                     !hasToken
                       ? t("common.readonlyTooltip")
-                      : t("composer.runShortcut")
+                      : isLaunching
+                        ? onStop
+                          ? t("chat.stop")
+                          : t("composer.launching")
+                        : t("composer.runShortcut")
                   }
                 >
                   <span>
-                    <Button
-                      variant="default"
-                      size="icon"
-                      className="rounded-full"
-                      disabled={!hasToken || !canSubmit || busy}
-                      onClick={() => void handleSubmit()}
-                    >
-                      {!hasToken ? (
-                        <Lock className="h-3.5 w-3.5" />
-                      ) : (
-                        <ArrowUp className="h-3.5 w-3.5" weight="bold" />
-                      )}
-                      <span className="sr-only">
-                        {busy
-                          ? t("composer.launching")
-                          : isDagMode
-                            ? t("composer.launchDag")
-                            : effectiveCompare
-                              ? t("composer.compareRun")
-                              : t("composer.startTask")}
-                      </span>
-                    </Button>
+                    {isLaunching && onStop && hasToken ? (
+                      <Button
+                        type="button"
+                        variant="danger"
+                        size="icon"
+                        className="rounded-full"
+                        aria-label={t("chat.stop")}
+                        onClick={onStop}
+                      >
+                        <Stop className="h-3.5 w-3.5" weight="fill" />
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="default"
+                        size="icon"
+                        className="rounded-full"
+                        disabled={!hasToken || !canSubmit || isLaunching}
+                        onClick={() => void handleSubmit()}
+                      >
+                        {!hasToken ? (
+                          <Lock className="h-3.5 w-3.5" />
+                        ) : isLaunching ? (
+                          <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ArrowUp className="h-3.5 w-3.5" weight="bold" />
+                        )}
+                        <span className="sr-only">
+                          {isLaunching
+                            ? t("composer.launching")
+                            : isDagMode
+                              ? t("composer.launchDag")
+                              : effectiveCompare
+                                ? t("composer.compareRun")
+                                : t("composer.startTask")}
+                        </span>
+                      </Button>
+                    )}
                   </span>
                 </Tip>
               </div>

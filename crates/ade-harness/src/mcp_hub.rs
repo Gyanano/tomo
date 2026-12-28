@@ -302,6 +302,7 @@ async fn stdio_exchange(
 ) -> Result<BTreeMap<u64, Value>, String> {
     let mut cmd = Command::new(spec.command.trim());
     cmd.args(&spec.args)
+        .env("PATH", crate::sandbox::effective_tool_path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -418,7 +419,7 @@ async fn http_jsonrpc(
     if !status.is_success() {
         return Err(format!(
             "MCP HTTP {status}: {}",
-            truncate_utf8_bytes(&body, 240)
+            truncate_utf8_bytes(&body, 2_000)
         ));
     }
     let parsed = parse_json_or_sse_response(&body, expected_id)?;

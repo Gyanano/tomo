@@ -134,11 +134,24 @@ impl ViewProjector for DiffArtifactProjector {
                 self.state.attempts.insert(aid.0, v.clone());
                 DiffArtifactDelta::AttemptUpdated(Box::new(v))
             }),
-            KernelDomainEvent::AttemptStateChanged { to, .. } => event.attempt_id.and_then(|aid| {
-                let v = self.state.attempts.get_mut(&aid.0)?;
-                v.state = *to;
-                Some(DiffArtifactDelta::AttemptUpdated(Box::new(v.clone())))
-            }),
+            KernelDomainEvent::AttemptStateChanged { from, to, .. } => {
+                event.attempt_id.and_then(|aid| {
+                    let v = self.state.attempts.get_mut(&aid.0)?;
+                    // Clear stale verification outcome and pending approval when resuming for a new turn.
+                    if *to == AttemptState::Executing
+                        && matches!(
+                            from,
+                            AttemptState::WaitingHuman | AttemptState::Failed | AttemptState::Cooldown
+                        )
+                    {
+                        v.verify_outcome = VerifyOutcome::None;
+                        v.pending_manifest = None;
+                        v.pending_protected_paths.clear();
+                    }
+                    v.state = *to;
+                    Some(DiffArtifactDelta::AttemptUpdated(Box::new(v.clone())))
+                })
+            }
             KernelDomainEvent::ApprovalRequested {
                 manifest,
                 protected_paths,

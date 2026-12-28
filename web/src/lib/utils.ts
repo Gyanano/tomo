@@ -50,9 +50,11 @@ export function formatClock(tsMs: number): string {
   }
 }
 
-export function parseArgs(raw: string): string[] {
-  const out: string[] = [];
+function scanArgs(raw: string): { args: string[]; unclosed: boolean } {
+  const args: string[] = [];
   let cur = "";
+  // Tracks quoted empties so that `""` survives as an argument.
+  let started = false;
   let quote: "'" | '"' | null = null;
   let escaping = false;
 
@@ -65,6 +67,7 @@ export function parseArgs(raw: string): string[] {
     }
     if (ch === "\\" && quote !== "'") {
       escaping = true;
+      started = true;
       continue;
     }
     if (quote) {
@@ -77,21 +80,34 @@ export function parseArgs(raw: string): string[] {
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
+      started = true;
       continue;
     }
     if (/\s/.test(ch)) {
-      if (cur.length > 0) {
-        out.push(cur);
+      if (started) {
+        args.push(cur);
         cur = "";
+        started = false;
       }
       continue;
     }
     cur += ch;
+    started = true;
   }
-  if (cur.length > 0) {
-    out.push(cur);
+  if (started) {
+    args.push(cur);
   }
-  return out;
+  return { args, unclosed: quote !== null || escaping };
+}
+
+/** Splits a command line on whitespace, honoring quotes and backslash escapes. No shell expansion. */
+export function parseArgs(raw: string): string[] {
+  return scanArgs(raw).args;
+}
+
+/** True when `raw` ends inside a quote or right after a backslash. */
+export function hasUnclosedQuote(raw: string): boolean {
+  return scanArgs(raw).unclosed;
 }
 
 export function formatArgs(args: string[]): string {
@@ -153,17 +169,16 @@ export function driverLabel(driver: string): string {
   const d = driver.toLowerCase();
   if (d === "claude") return "Claude Code";
   if (d === "codex") return "Codex";
-  if (d === "gemini") return "Gemini CLI";
+  if (d === "agy") return "Antigravity (agy)";
   if (d === "opencode") return "OpenCode";
   if (d === "pi") return "Pi";
-  if (d === "cursor") return "Cursor Agent";
   if (d === "mock") return "Mock";
   return driver || "Unknown";
 }
 
 export function extractAttemptDriverFromLogs(logs: string[]): string | null {
   for (const line of logs) {
-    const m = line.match(/driver[=:\s]+(claude|codex|mock)/i);
+    const m = line.match(/driver[=:\s]+(claude|codex|agy|mock)/i);
     if (m) return m[1].toLowerCase();
   }
   return null;

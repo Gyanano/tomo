@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ade_harness::sandbox::select_sandbox_strict;
 use ade_harness::{
-    allocate_driver_instance_id, describe_effective_proxy, detect_installed_clis,
+    allocate_driver_instance_id, describe_effective_proxy, detect_installed_cli_paths,
     detect_installed_editors, detect_system_proxy_env, fetch_github_issues, fetch_linear_issues,
     is_secret_env_key, parse_editor_spec, probe_mcp_server, test_api_provider_connection,
     write_mcp_config_json, ApiTurnConfig, ApiVendor, ClaudeCodeDriver,
-    CodexDriver, CursorDriver, DetectedEditor, DirectApiDriver, DriverRole, GeminiDriver,
+    AgyDriver, CodexDriver, DetectedEditor, DirectApiDriver, DriverRole,
     KernelToolBridge, McpServerSpec, McpTransport, OpenCodeDriver, PiDriver, SandboxProvider,
     TrackerProvider, TurnOutcome, TurnStartSpec,
 };
@@ -62,13 +62,18 @@ use crate::memory::{
 };
 use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
 use crate::settings::{
-    canonical_settings_deny_paths, check_bot_repo_allowed, ensure_settings_config_dir,
+    canonical_driver_id, canonical_settings_deny_paths, check_bot_repo_allowed, ensure_settings_config_dir,
     load_settings, save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
-    validate_verify_program, ApiProviderStatus, BotProfile, ChatCategory, ChatGroup,
+    validate_verify_program, verify_program_is_resolvable, ApiProviderStatus, BotProfile,
+    ChatCategory, ChatGroup,
     SaveSettingsOutcome, SuperAgentRouterMode, TrackerStatus, UserSettings,
     API_KEY_CLEAR_SENTINEL,
 };
 use crate::verify::VerificationRecipe;
+pub use crate::verify_presets::VerifyRecipePreset;
+use crate::verify_presets::{
+    detect_default_verify_preset, detect_verify_presets, CachedVerifyPresets,
+};
 
 const INDEX_HTML: &str = include_str!("../assets/dist/index.html");
 const APP_JS: &str = include_str!("../assets/dist/app.js");
@@ -198,6 +203,7 @@ pub enum AttemptOpState {
     Running,
     Reviewing,
     Verifying,
+    Cancelling,
     UnknownQuarantined,
 }
 
@@ -384,6 +390,8 @@ pub struct AttemptRuntimeMeta {
     pub reviewer_bot_id: Option<String>,
     #[serde(default)]
     pub updated_at_ms: u64,
+    #[serde(default)]
+    pub state_revision: Option<u64>,
 }
 
 /// Private authenticated attempt output & authoritative diff state (M5/M11/M13).
@@ -469,6 +477,171 @@ pub struct CliOverrides {
     pub max_concurrency: Option<usize>,
 }
 
+/// Detects installed CLIs the way a live turn resolves them, honoring configured binaries.
+pub(crate) fn detect_cli_ids(settings: &UserSettings) -> Vec<String> {
+    detect_installed_cli_paths(&settings.cli_binary_overrides())
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatRequestPhase {
+    /// Nothing was dispatched yet; the request can still be cancelled.
+    Planning,
+    /// Dispatch started or a reply is being written; cancellation is no longer possible.
+    Committed,
+    Cancelled,
+}
+
+struct ChatRequestEntry {
+    phase: ChatRequestPhase,
+    user_message_id: Option<u64>,
+    cancel: Arc<tokio::sync::Notify>,
+}
+
+/// Tracks chat requests by `(channel_id, client_request_id)` so a client can cancel one that has
+/// not been answered. Bounded; the oldest finished requests are forgotten first.
+#[derive(Default)]
+pub struct ChatRequestRegistry {
+    entries: BTreeMap<(String, String), ChatRequestEntry>,
+    order: std::collections::VecDeque<(String, String)>,
+}
+
+impl ChatRequestRegistry {
+    const MAX_ENTRIES: usize = 256;
+
+    fn insert(&mut self, key: (String, String)) -> Option<Arc<tokio::sync::Notify>> {
+        if self.entries.contains_key(&key) {
+            return None;
+        }
+        while self.order.len() >= Self::MAX_ENTRIES {
+            let oldest_finished = self.order.iter().position(|k| {
+                self.entries
+                    .get(k)
+                    .is_none_or(|e| e.phase != ChatRequestPhase::Planning)
+            });
+            let Some(pos) = oldest_finished else { break };
+            if let Some(old) = self.order.remove(pos) {
+                self.entries.remove(&old);
+            }
+        }
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        self.order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            ChatRequestEntry {
+                phase: ChatRequestPhase::Planning,
+                user_message_id: None,
+                cancel: cancel.clone(),
+            },
+        );
+        Some(cancel)
+    }
+
+    fn remove(&mut self, key: &(String, String)) {
+        self.entries.remove(key);
+        self.order.retain(|k| k != key);
+    }
+}
+
+/// Owns the registry entry of one in-flight chat request. A request without a
+/// `client_request_id` has no entry and can never be cancelled.
+struct ChatRequestGuard {
+    registry: Arc<std::sync::Mutex<ChatRequestRegistry>>,
+    entry: Option<((String, String), Arc<tokio::sync::Notify>)>,
+}
+
+impl ChatRequestGuard {
+    fn register(
+        registry: Arc<std::sync::Mutex<ChatRequestRegistry>>,
+        channel_id: &str,
+        client_request_id: Option<&str>,
+    ) -> Result<Self, (StatusCode, String)> {
+        let entry = match client_request_id {
+            None => None,
+            Some(id) => {
+                let id = validate_client_request_id(id)?;
+                let key = (channel_id.to_string(), id.to_string());
+                let cancel = lock_registry(&registry).insert(key.clone()).ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        format!("client_request_id '{id}' was already used in this channel"),
+                    )
+                })?;
+                Some((key, cancel))
+            }
+        };
+        Ok(Self { registry, entry })
+    }
+
+    fn with_entry<T>(&self, f: impl FnOnce(&mut ChatRequestEntry) -> T) -> Option<T> {
+        let (key, _) = self.entry.as_ref()?;
+        lock_registry(&self.registry).entries.get_mut(key).map(f)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.with_entry(|e| e.phase == ChatRequestPhase::Cancelled)
+            .unwrap_or(false)
+    }
+
+    fn set_user_message(&self, message_id: u64) {
+        self.with_entry(|e| e.user_message_id = Some(message_id));
+    }
+
+    /// Passes the point of no return. Returns `false` when the request was cancelled first.
+    fn commit(&self) -> bool {
+        self.with_entry(|e| {
+            if e.phase == ChatRequestPhase::Planning {
+                e.phase = ChatRequestPhase::Committed;
+            }
+            e.phase == ChatRequestPhase::Committed
+        })
+        .unwrap_or(true)
+    }
+
+    async fn cancelled(&self) {
+        match &self.entry {
+            Some((_, cancel)) => cancel.notified().await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+impl Drop for ChatRequestGuard {
+    fn drop(&mut self) {
+        // A request that failed before dispatch may be retried with the same ID.
+        if let Some((key, _)) = &self.entry {
+            let mut reg = lock_registry(&self.registry);
+            if reg
+                .entries
+                .get(key)
+                .is_some_and(|e| e.phase == ChatRequestPhase::Planning)
+            {
+                reg.remove(key);
+            }
+        }
+    }
+}
+
+fn lock_registry(
+    registry: &std::sync::Mutex<ChatRequestRegistry>,
+) -> std::sync::MutexGuard<'_, ChatRequestRegistry> {
+    registry.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn validate_client_request_id(raw: &str) -> Result<&str, (StatusCode, String)> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "client_request_id must be 1..=128 printable ASCII characters without spaces"
+                .to_string(),
+        ));
+    }
+    Ok(id)
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub kernel: Arc<Mutex<Kernel>>,
@@ -478,6 +651,7 @@ pub struct AppState {
     pub verify_waiters: Arc<Mutex<BTreeMap<AttemptId, watch::Receiver<bool>>>>,
     pub review_cancel_requested: Arc<std::sync::Mutex<BTreeSet<AttemptId>>>,
     pub attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
+    pub attempt_op_gen: Arc<std::sync::Mutex<BTreeMap<AttemptId, u64>>>,
     pub active_turn_started_at: Arc<RwLock<BTreeMap<u64, Instant>>>,
     pub attempt_logs: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
     pub attempt_events: Arc<RwLock<BTreeMap<u64, Vec<AttemptLogEntry>>>>,
@@ -490,6 +664,8 @@ pub struct AppState {
     pub pending_dag_launches: Arc<Mutex<Vec<PendingDagLaunch>>>,
     pub active_reviews: Arc<Mutex<BTreeSet<u64>>>,
     pub live_diff_sem: Arc<tokio::sync::Semaphore>,
+    pub verify_presets_cache: Arc<Mutex<Option<CachedVerifyPresets>>>,
+    pub chat_requests: Arc<std::sync::Mutex<ChatRequestRegistry>>,
     pub installed_clis: Arc<RwLock<Vec<String>>>,
     pub detected_editors: Arc<RwLock<Vec<DetectedEditor>>>,
     pub settings: Arc<RwLock<UserSettings>>,
@@ -591,6 +767,7 @@ impl AppState {
             verify_waiters: Arc::new(Mutex::new(BTreeMap::new())),
             review_cancel_requested: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             attempt_ops: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            attempt_op_gen: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             active_turn_started_at: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_logs: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_events: Arc::new(RwLock::new(BTreeMap::new())),
@@ -603,7 +780,9 @@ impl AppState {
             pending_dag_launches: Arc::new(Mutex::new(Vec::new())),
             active_reviews: Arc::new(Mutex::new(BTreeSet::new())),
             live_diff_sem: Arc::new(tokio::sync::Semaphore::new(8)),
-            installed_clis: Arc::new(RwLock::new(detect_installed_clis())),
+            verify_presets_cache: Arc::new(Mutex::new(None)),
+            chat_requests: Arc::new(std::sync::Mutex::new(ChatRequestRegistry::default())),
+            installed_clis: Arc::new(RwLock::new(detect_cli_ids(&settings))),
             detected_editors: Arc::new(RwLock::new(detect_installed_editors())),
             settings: Arc::new(RwLock::new(settings)),
             settings_write_lock: Arc::new(Mutex::new(())),
@@ -777,6 +956,7 @@ fn reserve_attempt_op(
             AttemptOpState::Running => "attempt driver is currently running",
             AttemptOpState::Reviewing => "cross-review is currently running for this attempt",
             AttemptOpState::Verifying => "verification & merge is currently running for this attempt",
+            AttemptOpState::Cancelling => "attempt is currently being cancelled",
             AttemptOpState::UnknownQuarantined => {
                 "attempt is quarantined because a prior process stop could not be confirmed"
             }
@@ -785,6 +965,12 @@ fn reserve_attempt_op(
         return Err((StatusCode::CONFLICT, reason.to_string()));
     }
     ops.insert(aid, target);
+    if target == AttemptOpState::Starting || target == AttemptOpState::Running {
+        if let Ok(mut gens) = state.attempt_op_gen.lock() {
+            let g = gens.entry(aid).or_insert(0);
+            *g = g.wrapping_add(1);
+        }
+    }
     Ok(OpReserveGuard::new(state.attempt_ops.clone(), aid, target))
 }
 
@@ -792,10 +978,9 @@ fn session_matches_driver(sref: &SessionRef, driver_kind: &str) -> bool {
     match driver_kind {
         "claude" => sref.harness == "claude-code" || sref.harness == "claude",
         "codex" => sref.harness == "codex",
-        "gemini" => sref.harness == "gemini",
+        "agy" => sref.harness == "agy",
         "opencode" => sref.harness == "opencode",
         "pi" => sref.harness == "pi",
-        "cursor" => sref.harness == "cursor" || sref.harness == "cursor-agent",
         _ => false,
     }
 }
@@ -820,9 +1005,33 @@ fn is_side_effect_or_output_event(summary: &str) -> bool {
     trimmed.starts_with("[assistant]")
         || trimmed.starts_with("[tool]")
         || trimmed.starts_with("[tool-err]")
+        || trimmed.starts_with("[tool-out]")
         || trimmed.starts_with("[cmd]")
         || trimmed.starts_with("[cmd-done]")
         || trimmed.starts_with("[file]")
+}
+
+/// Splits `Name: arg` or `Name(args)` at whichever delimiter comes first, so JSON arguments
+/// containing `:` never leak into the tool name.
+fn split_tool_call(call: &str) -> (&str, &str) {
+    match call.find([':', '(']) {
+        Some(pos) if !call[..pos].trim().is_empty() => {
+            let arg = call[pos + 1..].trim();
+            let arg = if call.as_bytes()[pos] == b'(' {
+                arg.strip_suffix(')').unwrap_or(arg)
+            } else {
+                arg
+            };
+            (call[..pos].trim(), arg)
+        }
+        _ => (call, ""),
+    }
+}
+
+fn is_driver_lifecycle_note(note: &str) -> bool {
+    note.starts_with("Starting driver")
+        || note.starts_with("Native session resume failed")
+        || (note.starts_with("Driver '") && note.contains("completed turn"))
 }
 
 /// Maps prefixed driver/kernel log lines into structured `(kind, title, detail)` entries.
@@ -831,12 +1040,12 @@ pub fn classify_log_line(line: &str) -> (&'static str, String, String) {
     if let Some(rest) = trimmed.strip_prefix("[tool-err]") {
         return ("tool_error", "Tool error".to_string(), rest.trim().to_string());
     }
+    if let Some(rest) = trimmed.strip_prefix("[tool-out]") {
+        return ("tool_output", "Tool output".to_string(), rest.trim().to_string());
+    }
     if let Some(rest) = trimmed.strip_prefix("[tool]") {
-        let rest = rest.trim();
-        if let Some((name, arg)) = rest.split_once(':') {
-            return ("tool", name.trim().to_string(), arg.trim().to_string());
-        }
-        return ("tool", "Tool".to_string(), rest.to_string());
+        let (name, arg) = split_tool_call(rest.trim());
+        return ("tool", name.to_string(), arg.to_string());
     }
     if let Some(rest) = trimmed.strip_prefix("[cmd-done]") {
         return ("cmd_done", "Command finished".to_string(), rest.trim().to_string());
@@ -854,6 +1063,15 @@ pub fn classify_log_line(line: &str) -> (&'static str, String, String) {
         return ("assistant", "Assistant".to_string(), rest.trim().to_string());
     }
     if let Some(rest) = trimmed.strip_prefix("[review]") {
+        // The reviewer's own event stream is a trace; only kernel-written verdict lines are the
+        // review itself.
+        let inner = rest.trim();
+        if let Some(err) = inner.strip_prefix("[error]") {
+            return ("error", "Cross-Review".to_string(), err.trim().to_string());
+        }
+        if inner.starts_with('[') || inner.starts_with("Starting read-only cross-review") {
+            return ("review_trace", "Cross-Review".to_string(), inner.to_string());
+        }
         return ("review", "Cross-Review".to_string(), rest.trim().to_string());
     }
     if let Some(rest) = trimmed.strip_prefix("[user]") {
@@ -864,6 +1082,24 @@ pub fn classify_log_line(line: &str) -> (&'static str, String, String) {
     }
     if let Some(rest) = trimmed.strip_prefix("[error]") {
         return ("error", "Error".to_string(), rest.trim().to_string());
+    }
+    for (prefix, title) in [
+        ("[api]", "API"),
+        ("[worker]", "Worker"),
+        ("[spawn_worker]", "Worker"),
+        ("[gc]", "Workspace cleanup"),
+        ("[memory]", "Memory"),
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return ("diagnostic", title.to_string(), rest.trim().to_string());
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("[status]")
+        .map(str::trim)
+        .filter(|r| is_driver_lifecycle_note(r))
+    {
+        return ("diagnostic", "Driver".to_string(), rest.to_string());
     }
     if let Some(rest) = trimmed.strip_prefix("[status]") {
         return ("status", "Status".to_string(), rest.trim().to_string());
@@ -891,6 +1127,33 @@ pub fn classify_log_line(line: &str) -> (&'static str, String, String) {
     ("status", "Log".to_string(), trimmed.to_string())
 }
 
+/// Per-attempt byte budgets for retained logs: every `/query/views` poll serializes them.
+const MAX_ATTEMPT_LOG_BYTES: usize = 256 * 1024;
+const MAX_ATTEMPT_EVENT_BYTES: usize = 512 * 1024;
+
+/// Drops the oldest entries until at most `max_items` entries and `max_bytes` remain. The newest
+/// entry is always kept.
+fn trim_oldest<T>(
+    items: &mut Vec<T>,
+    max_items: usize,
+    max_bytes: usize,
+    size: impl Fn(&T) -> usize,
+) {
+    let mut total = 0usize;
+    let keep = items
+        .iter()
+        .rev()
+        .take(max_items)
+        .take_while(|item| {
+            total += size(item);
+            total <= max_bytes
+        })
+        .count()
+        .max(1);
+    let excess = items.len().saturating_sub(keep);
+    items.drain(..excess);
+}
+
 async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
     println!("[TOMO][Attempt #{attempt_id}] {line}");
     let (kind, title, detail) = classify_log_line(&line);
@@ -900,10 +1163,7 @@ async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
         let mut logs = state.attempt_logs.write().await;
         let entry = logs.entry(attempt_id).or_default();
         entry.push(line);
-        if entry.len() > 80 {
-            let drain_count = entry.len() - 80;
-            entry.drain(0..drain_count);
-        }
+        trim_oldest(entry, 80, MAX_ATTEMPT_LOG_BYTES, String::len);
     }
     {
         let mut events = state.attempt_events.write().await;
@@ -915,10 +1175,9 @@ async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
             title,
             detail,
         });
-        if entry.len() > 300 {
-            let drain_count = entry.len() - 300;
-            entry.drain(0..drain_count);
-        }
+        trim_oldest(entry, 300, MAX_ATTEMPT_EVENT_BYTES, |e| {
+            e.detail.len() + e.title.len()
+        });
     }
     {
         let mut meta = state.attempt_meta.write().await;
@@ -1013,6 +1272,13 @@ pub struct LiveDiffResponse {
 pub struct VerifyMergeRequest {
     #[serde(default)]
     pub sandbox_tier: Option<String>,
+    /// Recipe explicitly chosen by the authenticated human for this run. When absent, the recipe
+    /// frozen at WorkItem creation is mandatory (F-01).
+    #[serde(default)]
+    pub verify_recipe: Option<VerifyRecipeInput>,
+    /// Expected `AttemptRecord.state_revision` captured when the user opened the merge dialog (R1-09).
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1027,6 +1293,9 @@ pub struct SettingsQueryResponse {
     pub settings: UserSettings,
     pub settings_path: String,
     pub installed_clis: Vec<String>,
+    /// Resolved absolute executable path of each detected CLI, keyed by driver ID.
+    #[serde(default)]
+    pub installed_cli_paths: BTreeMap<String, String>,
     pub ready_api_providers: Vec<String>,
     pub api_provider_status: BTreeMap<String, ApiProviderStatus>,
     pub tracker_status: BTreeMap<String, TrackerStatus>,
@@ -1058,6 +1327,7 @@ pub struct ViewsResponse {
     pub ready_api_providers: Vec<String>,
     pub active_reviews: Vec<u64>,
     pub attempt_workspaces: BTreeMap<u64, u64>,
+    pub attempt_revisions: BTreeMap<u64, u64>,
     pub attempt_drivers: BTreeMap<u64, String>,
     pub attempt_logs: BTreeMap<u64, Vec<String>>,
     pub attempt_events: BTreeMap<u64, Vec<AttemptLogEntry>>,
@@ -1067,6 +1337,8 @@ pub struct ViewsResponse {
     pub kanban: ade_projector::KanbanBoardSnapshot,
     pub dag: ade_projector::DagTopologySnapshot,
     pub timeline: ade_projector::TimelineSwimlaneSnapshot,
+    #[serde(default)]
+    pub verify_presets: Vec<VerifyRecipePreset>,
 }
 
 fn now_ms() -> u64 {
@@ -1123,10 +1395,9 @@ fn validate_driver_name(driver: &str) -> Result<(), (StatusCode, String)> {
         driver,
         "claude"
             | "codex"
-            | "gemini"
+            | "agy"
             | "opencode"
             | "pi"
-            | "cursor"
             | "openai_api"
             | "anthropic_api"
             | "gemini_api"
@@ -1142,21 +1413,89 @@ fn validate_driver_name(driver: &str) -> Result<(), (StatusCode, String)> {
     }
 }
 
+/// Rejects verification invocations that only print metadata/help instead of verifying code (R1-01).
+fn reject_info_only_recipe(program: &str, args: &[String]) -> Result<(), (StatusCode, String)> {
+    const INFO_ONLY_FLAGS: &[&str] = &["--version", "-version", "-V", "--help", "-h", "--list"];
+    const INFO_ONLY_SUBCMDS: &[&str] = &["help", "version"];
+    const SHORT_V_PRINT_PROGRAMS: &[&str] = &[
+        "node", "deno", "bun", "python", "python3", "ruby", "java", "rustc", "cargo", "git",
+        "npm", "pnpm", "yarn",
+    ];
+    let prog_base = std::path::Path::new(program.trim())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_info_flag = args.iter().any(|a| INFO_ONLY_FLAGS.contains(&a.trim()));
+    // Catch flag-prefixed info subcommands such as `cargo --offline version` or `git -C . help`.
+    let first_subcmd = args
+        .iter()
+        .find(|a| {
+            let t = a.trim();
+            !t.is_empty() && !t.starts_with('-')
+        })
+        .map(|s| s.trim());
+    let is_info_subcmd = first_subcmd.is_some_and(|a| INFO_ONLY_SUBCMDS.contains(&a));
+    let is_short_version = (args.len() == 1 && args[0].trim() == "-v")
+        || (SHORT_V_PRINT_PROGRAMS.contains(&prog_base.as_str())
+            && args.iter().any(|a| a.trim() == "-v"));
+    if has_info_flag || is_info_subcmd || is_short_version {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "verify_recipe '{} {}' does not verify anything",
+                program.trim(),
+                args.join(" ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates and builds a frozen structured `VerificationRecipe` (F-01):
 /// - Rejects empty program names and relative candidate-tree paths (e.g. `./verify`, `scripts/test.sh`)
 /// - Requires either an absolute host executable path OR a bare command name resolved from host `PATH`
 /// - Rejects shell/trampoline/no-op binaries (`sh`, `bash`, `env`, `true`, `false`, `:`, `xargs`, etc.).
-fn build_validated_recipe(input: &VerifyRecipeInput) -> Result<VerificationRecipe, (StatusCode, String)> {
+fn build_validated_recipe(
+    input: &VerifyRecipeInput,
+    timeout: Duration,
+) -> Result<VerificationRecipe, (StatusCode, String)> {
     validate_verify_program(&input.program).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if input.args.iter().any(|a| a.contains('\0')) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "verify_recipe.args must not contain NUL bytes".to_string(),
+        ));
+    }
+    reject_info_only_recipe(&input.program, &input.args)?;
     let prog = input.program.trim();
     let mut recipe = VerificationRecipe::new(
         prog.to_string(),
         input.args.clone(),
-        Duration::from_secs(30),
+        timeout,
         input.min_test_count,
     );
     if input.baseline_rerun_on_failure {
         recipe = recipe.with_baseline_rerun(true);
+    }
+    Ok(recipe)
+}
+
+/// Builds the recipe a human selected for one Verify & Merge run. On top of
+/// [`build_validated_recipe`] it keeps the frozen recipe's stricter checks when the same
+/// program and subcommand are re-selected.
+fn build_verification_recipe(
+    input: &VerifyRecipeInput,
+    frozen: Option<&VerificationRecipe>,
+    timeout: Duration,
+) -> Result<VerificationRecipe, (StatusCode, String)> {
+    let mut recipe = build_validated_recipe(input, timeout)?;
+    if let Some(frozen) = frozen.filter(|f| {
+        f.program == recipe.program && f.args.first() == recipe.args.first()
+    }) {
+        if let Some(min) = frozen.min_test_count.max(recipe.min_test_count) {
+            recipe = recipe.with_min_test_count(min);
+        }
     }
     Ok(recipe)
 }
@@ -1177,19 +1516,17 @@ fn driver_overrides_from_settings(
     let binary_override = match driver_kind {
         "claude" => non_empty_trimmed(&settings.claude_bin),
         "codex" => non_empty_trimmed(&settings.codex_bin),
-        "gemini" => non_empty_trimmed(&settings.gemini_bin),
+        "agy" => non_empty_trimmed(&settings.agy_bin),
         "opencode" => non_empty_trimmed(&settings.opencode_bin),
         "pi" => non_empty_trimmed(&settings.pi_bin),
-        "cursor" => non_empty_trimmed(&settings.cursor_bin),
         _ => None,
     };
     let keep_user_mcp = match driver_kind {
         "claude" => Some(settings.claude_keep_user_mcp),
         "codex" => Some(settings.codex_keep_user_mcp),
-        "gemini" => Some(settings.gemini_keep_user_mcp),
+        "agy" => Some(settings.agy_keep_user_mcp),
         "opencode" => Some(settings.opencode_keep_user_mcp),
         "pi" => Some(settings.pi_keep_user_mcp),
-        "cursor" => Some(settings.cursor_keep_user_mcp),
         _ => None,
     };
     let auto_system_proxy = Some(settings.auto_system_proxy);
@@ -1283,10 +1620,9 @@ fn resolve_auto_review_driver(coder_driver: &str, settings: &UserSettings) -> St
     match settings.default_review_driver.as_str() {
         "claude"
         | "codex"
-        | "gemini"
+        | "agy"
         | "opencode"
         | "pi"
-        | "cursor"
         | "openai_api"
         | "anthropic_api"
         | "gemini_api"
@@ -1468,6 +1804,8 @@ async fn notify_chat_channel_for_event(state: &AppState, ev: &EventEnvelope) {
             ..
         }
         | KernelDomainEvent::AttemptStateChanged {
+            // A failed verification already raises an attention item with the test output.
+            from: AttemptState::Executing | AttemptState::WaitingHuman,
             to: AttemptState::Failed,
             ..
         } => {
@@ -1864,12 +2202,18 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         state_dir,
         workspaces_dir,
         attempt_workspaces,
+        attempt_revisions,
     ) = {
         let k = state.kernel.lock().await;
         let ws_map: BTreeMap<u64, u64> = k
             .attempts
             .iter()
             .filter_map(|(aid, rec)| rec.workspace_id.map(|ws| (aid.0, ws.0)))
+            .collect();
+        let rev_map: BTreeMap<u64, u64> = k
+            .attempts
+            .iter()
+            .map(|(aid, rec)| (aid.0, rec.state_revision))
             .collect();
         (
             k.authoritative_repo.to_string_lossy().to_string(),
@@ -1879,6 +2223,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
             k.state_dir().to_string_lossy().to_string(),
             k.workspaces_dir().to_string_lossy().to_string(),
             ws_map,
+            rev_map,
         )
     };
 
@@ -1910,6 +2255,9 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
                     .elapsed_ms
                     .saturating_add(turn_started.elapsed().as_millis() as u64);
             }
+            if let Some(rev) = attempt_revisions.get(aid) {
+                meta.state_revision = Some(*rev);
+            }
         }
     }
 
@@ -1921,8 +2269,11 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
     let (_, dag) = views.dag.snapshot();
     let (_, timeline) = views.timeline.snapshot();
 
+    drop(views);
+
     let installed_clis = state.installed_clis.read().await.clone();
     let ready_api_providers = state.settings.read().await.ready_api_driver_ids();
+    let verify_presets = cached_verify_presets(&state, &repo_path, &default_target_ref).await;
 
     Json(ViewsResponse {
         cursor,
@@ -1936,6 +2287,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         ready_api_providers,
         active_reviews,
         attempt_workspaces,
+        attempt_revisions: attempt_revisions.clone(),
         attempt_drivers,
         attempt_logs,
         attempt_events,
@@ -1945,7 +2297,51 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         kanban,
         dag,
         timeline,
+        verify_presets,
     })
+}
+
+const VERIFY_PRESETS_TTL: Duration = Duration::from_secs(5);
+
+/// Returns verification presets for the repository, re-detecting at most once per TTL because
+/// clients poll `/query/views` and detection spawns git processes.
+async fn cached_verify_presets(
+    state: &AppState,
+    repo_path: &str,
+    target_ref: &str,
+) -> Vec<VerifyRecipePreset> {
+    let mut cache = state.verify_presets_cache.lock().await;
+    if let Some(c) = cache.as_ref().filter(|c| {
+        c.detected_at.elapsed() < VERIFY_PRESETS_TTL
+            && c.target_ref == target_ref
+            && c.repo_root == FsPath::new(repo_path)
+    }) {
+        return c.presets.clone();
+    }
+    let (root, tref) = (PathBuf::from(repo_path), target_ref.to_string());
+    let detected = tokio::task::spawn_blocking(move || CachedVerifyPresets {
+        presets: detect_verify_presets(&root, &tref),
+        repo_root: root,
+        target_ref: tref,
+        detected_at: Instant::now(),
+    })
+    .await;
+    match detected {
+        Ok(entry) => cache.insert(entry).presets.clone(),
+        Err(err) => {
+            tracing::warn!(error = %err, "verify preset detection failed");
+            Vec::new()
+        }
+    }
+}
+
+async fn resolve_cli_paths(state: &AppState) -> BTreeMap<String, String> {
+    let overrides = state.settings.read().await.cli_binary_overrides();
+    tokio::task::spawn_blocking(move || {
+        detect_installed_cli_paths(&overrides).into_iter().collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 async fn build_settings_response(state: &AppState, redact: bool) -> SettingsQueryResponse {
@@ -1976,11 +2372,13 @@ async fn build_settings_response(state: &AppState, redact: bool) -> SettingsQuer
         )
     };
     let installed_clis = state.installed_clis.read().await.clone();
+    let installed_cli_paths = resolve_cli_paths(state).await;
     let detected_editors = state.detected_editors.read().await.clone();
     SettingsQueryResponse {
         settings,
         settings_path: state.settings_path.to_string_lossy().to_string(),
         installed_clis,
+        installed_cli_paths,
         ready_api_providers,
         api_provider_status,
         tracker_status,
@@ -2024,6 +2422,7 @@ async fn update_settings(
 
     let has_router_mode = raw_val.get("superagent_router_mode").is_some();
     let has_auto_dispatch = raw_val.get("superagent_auto_dispatch").is_some();
+    let has_verify_timeout = raw_val.get("verify_timeout_secs").is_some();
     let req: UserSettings = serde_json::from_value(raw_val)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid settings JSON: {e}")))?;
 
@@ -2047,6 +2446,9 @@ async fn update_settings(
         }
         if !has_auto_dispatch {
             merged.superagent_auto_dispatch = existing.superagent_auto_dispatch;
+        }
+        if !has_verify_timeout {
+            merged.verify_timeout_secs = existing.verify_timeout_secs;
         }
 
         // Prune any preserved group/pin references to bots that were removed in `merged.bots`.
@@ -2120,8 +2522,31 @@ async fn update_settings(
             "settings updated and persisted"
         );
         *state.settings.write().await = req.clone();
+        let settings_for_scan = req.clone();
+        let (cli_paths, unresolved_verify) = tokio::task::spawn_blocking(move || {
+            (
+                detect_installed_cli_paths(&settings_for_scan.cli_binary_overrides()),
+                settings_for_scan.unresolved_verify_programs(),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        let installed_clis: Vec<String> = cli_paths.iter().map(|(id, _)| id.clone()).collect();
+        *state.installed_clis.write().await = installed_clis.clone();
+        let warnings: Vec<String> = unresolved_verify
+            .iter()
+            .map(|p| {
+                tracing::warn!(program = %p, "configured verify program is not on PATH");
+                format!(
+                    "verify program '{p}' was not found on PATH; Verify & Merge stays blocked until it is installed"
+                )
+            })
+            .collect();
         Ok(Json(serde_json::json!({
             "ok": true,
+            "warnings": warnings,
+            "installed_clis": installed_clis,
+            "installed_cli_paths": cli_paths.into_iter().collect::<BTreeMap<_, _>>(),
             "settings": req.stripped_api_keys(),
             "ready_api_providers": req.ready_api_driver_ids(),
             "api_provider_status": req.api_provider_statuses(true),
@@ -2899,42 +3324,64 @@ async fn gc_work_item_workspaces(
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     require_repo_binding_headers(&headers, &state).await?;
+    let _decision = AuthenticatedHumanDecision::from_verified_channel(
+        state.human_principal.clone(),
+        AuthMethod::IpcSessionSecret,
+    )
+    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
     let target_wi = WorkItemId(work_item_id);
-    let ws_candidates: Vec<(u64, WorkspaceId, bool)> = {
-        let k = state.kernel.lock().await;
+    let mut reclaimed = 0usize;
+    let mut skipped = Vec::new();
+    let mut k = state.kernel.lock().await;
+    let candidates: Vec<(AttemptId, WorkspaceId, AttemptState, AttemptOpState)> = {
         let ops = state.attempt_ops.lock().unwrap();
         k.attempts
             .values()
             .filter(|a| a.work_item_id == target_wi)
             .filter_map(|a| {
-                let ws_id = a.workspace_id?;
-                let op_state = ops.get(&a.id).copied().unwrap_or(AttemptOpState::Idle);
-                let is_stopped = op_state == AttemptOpState::Idle
-                    && !matches!(a.state, AttemptState::Executing | AttemptState::Verifying);
-                Some((a.id.0, ws_id, is_stopped))
+                let op = ops.get(&a.id).copied().unwrap_or(AttemptOpState::Idle);
+                Some((a.id, a.workspace_id?, a.state, op))
             })
             .collect()
     };
-    if ws_candidates.is_empty() {
-        return Ok(Json(serde_json::json!({
-            "ok": true,
-            "reclaimed": 0,
-            "skipped": Vec::<String>::new(),
-        })));
-    }
-    let mut reclaimed = 0usize;
-    let mut skipped = Vec::new();
-    let mut k = state.kernel.lock().await;
-    for (aid, ws_id, is_stopped) in ws_candidates {
-        if !is_stopped {
-            skipped.push(format!("attempt #{aid}: still active"));
-            continue;
+    let is_active = |st: AttemptState, op: AttemptOpState| {
+        op != AttemptOpState::Idle
+            || matches!(
+                st,
+                AttemptState::Executing
+                    | AttemptState::Verifying
+                    | AttemptState::Integrating
+                    | AttemptState::Cancelling
+            )
+    };
+    if candidates.iter().any(|(_, _, st, op)| is_active(*st, *op)) {
+        for (aid, _, st, op) in &candidates {
+            if is_active(*st, *op) {
+                skipped.push(format!("attempt #{}: still active", aid.0));
+            }
         }
-        match k.safe_gc_workspace(ws_id, true, now_ms()) {
-            Ok(_) => reclaimed += 1,
-            Err(e) => skipped.push(format!("attempt #{aid}: {e}")),
+    } else {
+        for (aid, ws_id, _, _) in candidates {
+            match k.workspaces.state(ws_id) {
+                Some(WorkspaceState::Absent) | None => continue,
+                Some(WorkspaceState::Leased) => {
+                    // R1-07: Never silently abort a task (or cascade-cancel downstream dependents)
+                    // from a disk-cleanup button. Require an explicit user cancel first.
+                    skipped.push(format!(
+                        "attempt #{}: workspace still leased; cancel task first",
+                        aid.0
+                    ));
+                    continue;
+                }
+                Some(_) => {}
+            }
+            match k.safe_gc_workspace(ws_id, true, now_ms()) {
+                Ok(_) => reclaimed += 1,
+                Err(e) => skipped.push(format!("attempt #{}: {e}", aid.0)),
+            }
         }
     }
+    drop(k);
     Ok(Json(serde_json::json!({
         "ok": true,
         "reclaimed": reclaimed,
@@ -2972,8 +3419,12 @@ async fn redetect_settings(
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
 
-    let (clis, editors) = tokio::task::spawn_blocking(|| {
-        (detect_installed_clis(), detect_installed_editors())
+    let overrides = state.settings.read().await.cli_binary_overrides();
+    let (cli_paths, editors) = tokio::task::spawn_blocking(move || {
+        (
+            detect_installed_cli_paths(&overrides),
+            detect_installed_editors(),
+        )
     })
     .await
     .map_err(|e| {
@@ -2983,12 +3434,14 @@ async fn redetect_settings(
         )
     })?;
 
+    let clis: Vec<String> = cli_paths.iter().map(|(id, _)| id.clone()).collect();
     *state.installed_clis.write().await = clis.clone();
     *state.detected_editors.write().await = editors.clone();
 
     Ok(Json(serde_json::json!({
         "ok": true,
         "installed_clis": clis,
+        "installed_cli_paths": cli_paths.into_iter().collect::<BTreeMap<_, _>>(),
         "detected_editors": editors,
     })))
 }
@@ -3229,6 +3682,15 @@ async fn cancel_and_wait_driver_stop_with_fence(
     attempt_id: AttemptId,
     fenced_verifying_by_caller: bool,
 ) -> bool {
+    cancel_and_wait_driver_stop_inner(state, attempt_id, fenced_verifying_by_caller, false).await
+}
+
+async fn cancel_and_wait_driver_stop_inner(
+    state: &AppState,
+    attempt_id: AttemptId,
+    fenced_verifying_by_caller: bool,
+    fenced_cancelling_by_caller: bool,
+) -> bool {
     // Check sticky quarantine first (F-04(2))
     let op_before = state
         .attempt_ops
@@ -3280,6 +3742,8 @@ async fn cancel_and_wait_driver_stop_with_fence(
     if coder_res.is_none() && reviewer_res.is_none() {
         if fenced_verifying_by_caller {
             op_after == AttemptOpState::Verifying
+        } else if fenced_cancelling_by_caller {
+            op_after == AttemptOpState::Cancelling
         } else {
             op_after == AttemptOpState::Idle
         }
@@ -3288,6 +3752,7 @@ async fn cancel_and_wait_driver_stop_with_fence(
             && op_after != AttemptOpState::Running
             && op_after != AttemptOpState::Reviewing
             && op_after != AttemptOpState::Starting
+            && (fenced_cancelling_by_caller || op_after != AttemptOpState::Cancelling)
     }
 }
 
@@ -3510,6 +3975,7 @@ async fn execute_spawn_worker_async(
         .as_ref()
         .and_then(|s| s.driver_override.clone())
         .filter(|d| !d.trim().is_empty())
+        .map(|d| canonical_driver_id(d.trim()).to_string())
         .unwrap_or_else(|| bridge.parent_driver_kind.clone());
     tokio::spawn(async move {
         run_child_worker_and_resume_parent(bridge_bg, child_id, child_driver, child_prompt).await;
@@ -3821,6 +4287,8 @@ async fn run_child_worker_and_resume_parent(
     };
     let (child_model, child_effort) =
         bot_model_for_driver(&settings_snap, bridge.parent_bot_id.as_deref(), &child_driver);
+    let (child_binary, child_keep_mcp, _, _) =
+        driver_overrides_from_settings(&settings_snap, &child_driver);
     let spec = TurnStartSpec {
         attempt_id: child_id,
         epoch: AttemptEpoch(1),
@@ -3833,8 +4301,8 @@ async fn run_child_worker_and_resume_parent(
         kernel_port: Some(state.bound_port),
         denied_read_paths: child_denied_read_paths,
         extra_writable_paths: Vec::new(),
-        binary_override: None,
-        keep_user_mcp: None,
+        binary_override: child_binary,
+        keep_user_mcp: child_keep_mcp,
         auto_system_proxy: Some(settings_snap.auto_system_proxy),
         proxy_env_overrides: settings_snap.proxy_env_overrides(),
         mcp_config_path: None,
@@ -3914,13 +4382,11 @@ async fn run_child_worker_and_resume_parent(
                 .start_live_turn_with_sandbox(&spec, sb),
             "codex" => CodexDriver::new(bridge.parent_sandbox_iso.clone())
                 .start_live_turn_with_sandbox(&spec, sb),
-            "gemini" => GeminiDriver::new(bridge.parent_sandbox_iso.clone())
+            "agy" => AgyDriver::new(bridge.parent_sandbox_iso.clone())
                 .start_live_turn_with_sandbox(&spec, sb),
             "opencode" => OpenCodeDriver::new(bridge.parent_sandbox_iso.clone())
                 .start_live_turn_with_sandbox(&spec, sb),
             "pi" => PiDriver::new(bridge.parent_sandbox_iso.clone())
-                .start_live_turn_with_sandbox(&spec, sb),
-            "cursor" => CursorDriver::new(bridge.parent_sandbox_iso.clone())
                 .start_live_turn_with_sandbox(&spec, sb),
             other => Err(ade_harness::HarnessError::Driver(format!(
                 "unsupported child worker driver '{other}'"
@@ -4139,9 +4605,10 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (stop_tx, stop_rx) = watch::channel(DriverStopState::Running);
 
-    // F-01 & F-03: Atomically transition Starting -> Running; abort if shutting down,
-    // cancelled, or quarantined before spawn.
+    // F-01 & F-03 & R1-08: Register the driver handle BEFORE transitioning Starting -> Running
+    // so Abort can never observe Running without a handle in `state.drivers`.
     let admitted_to_run = {
+        let mut drivers = state.drivers.lock().await;
         let mut ops = state.attempt_ops.lock().unwrap();
         if state.shutting_down.load(Ordering::SeqCst) {
             if ops.get(&attempt_id).copied() == Some(AttemptOpState::Starting) {
@@ -4151,6 +4618,13 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
         } else {
             match ops.get(&attempt_id).copied() {
                 Some(AttemptOpState::Starting) => {
+                    drivers.insert(
+                        attempt_id,
+                        DriverSupervisorHandle {
+                            cancel_tx: Some(cancel_tx),
+                            stop_rx,
+                        },
+                    );
                     ops.insert(attempt_id, AttemptOpState::Running);
                     if let Ok(mut pending_cancels) = state.review_cancel_requested.lock() {
                         pending_cancels.remove(&attempt_id);
@@ -4165,14 +4639,6 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
         let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
         return;
     }
-
-    state.drivers.lock().await.insert(
-        attempt_id,
-        DriverSupervisorHandle {
-            cancel_tx: Some(cancel_tx),
-            stop_rx,
-        },
-    );
 
     tokio::spawn(async move {
         let mut op_guard = LiveProcessOpGuard::new(
@@ -4224,7 +4690,11 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             };
             let content = format!(
                 "# TOMO Mock Task Summary\n\n- Attempt: {}\n- Turn: {}\n- Title: {}\n- Prompt: {}\n",
-                attempt_id.0, turn_num, launch.title, launch.original_prompt
+                attempt_id.0,
+                turn_num,
+                launch.title,
+                // This file is committed, so its content reaches the public diff views.
+                redact_attachment_excerpts_for_meta(&launch.original_prompt)
             );
             let write_res = write_mock_summary_no_symlink(&launch.ws_path, &file_name, &content);
             let elapsed_ms = started_at.elapsed().as_millis() as u64;
@@ -4573,22 +5043,31 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             let mcp_config_path = if !bot_mcp_specs.is_empty()
                 && ApiVendor::from_driver_id(&launch.driver_kind).is_none()
             {
-                // #8: Include random nonce so concurrent repos with identical attempt/turn IDs never collide.
-                let p = std::env::temp_dir().join(format!(
-                    "tomo-mcp-{}-{}-{}-{}.json",
-                    std::process::id(),
-                    attempt_id.0,
-                    turn_num,
-                    generate_csp_nonce()
-                ));
-                match write_mcp_config_json(&p, &bot_mcp_specs) {
-                    Ok(()) => {
-                        mcp_cfg_guard = Some(TempMcpConfigGuard { path: p.clone() });
-                        Some(p)
-                    }
-                    Err(e) => {
-                        tracing::warn!(attempt_id = attempt_id.0, error = %e, "failed to write temp MCP config");
-                        None
+                if launch.driver_kind != "claude" {
+                    tracing::warn!(
+                        attempt_id = attempt_id.0,
+                        driver = %launch.driver_kind,
+                        "driver does not support per-turn MCP config injection; skipping temp MCP config"
+                    );
+                    None
+                } else {
+                    // #8: Include random nonce so concurrent repos with identical attempt/turn IDs never collide.
+                    let p = std::env::temp_dir().join(format!(
+                        "tomo-mcp-{}-{}-{}-{}.json",
+                        std::process::id(),
+                        attempt_id.0,
+                        turn_num,
+                        generate_csp_nonce()
+                    ));
+                    match write_mcp_config_json(&p, &bot_mcp_specs) {
+                        Ok(()) => {
+                            mcp_cfg_guard = Some(TempMcpConfigGuard { path: p.clone() });
+                            Some(p)
+                        }
+                        Err(e) => {
+                            tracing::warn!(attempt_id = attempt_id.0, error = %e, "failed to write temp MCP config");
+                            None
+                        }
                     }
                 }
             } else {
@@ -4689,13 +5168,11 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                             .start_live_turn_with_sandbox(&spec, sb),
                         "codex" => CodexDriver::new(launch.sandbox_iso.clone())
                             .start_live_turn_with_sandbox(&spec, sb),
-                        "gemini" => GeminiDriver::new(launch.sandbox_iso.clone())
+                        "agy" => AgyDriver::new(launch.sandbox_iso.clone())
                             .start_live_turn_with_sandbox(&spec, sb),
                         "opencode" => OpenCodeDriver::new(launch.sandbox_iso.clone())
                             .start_live_turn_with_sandbox(&spec, sb),
                         "pi" => PiDriver::new(launch.sandbox_iso.clone())
-                            .start_live_turn_with_sandbox(&spec, sb),
-                        "cursor" => CursorDriver::new(launch.sandbox_iso.clone())
                             .start_live_turn_with_sandbox(&spec, sb),
                         _ => {
                             append_attempt_log(
@@ -5036,6 +5513,10 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                     now_ms(),
                 );
             } else {
+                let reply_text = last_verbatim_output
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&final_summary);
                 let commit_and_record = {
                     let mut k = state.kernel.lock().await;
                     match k.commit_working_tree_if_dirty(
@@ -5046,7 +5527,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                             // F-10: Never swallow record_candidate_diff_and_attention errors!
                             match k.record_candidate_diff_and_attention(
                                 attempt_id,
-                                &final_summary,
+                                reply_text,
                                 launch.sandbox_tier,
                                 now_ms(),
                             ) {
@@ -5082,11 +5563,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 match commit_and_record {
                     Ok(committed) => {
                         clean_snapshot_recorded = true;
-                        let excerpt_raw = last_verbatim_output
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or(&final_summary);
-                        record_clean_attempt_output(&state, attempt_id, Some(excerpt_raw)).await;
+                        record_clean_attempt_output(&state, attempt_id, Some(reply_text)).await;
                         let snap_note = if committed {
                             "snapshot committed"
                         } else {
@@ -5492,6 +5969,7 @@ async fn launch_work_item_attempts(
                     bot_avatar: bot_opt.as_ref().map(|b| b.avatar.clone()),
                     reviewer_bot_id: None,
                     updated_at_ms: ts,
+                    state_revision: None,
                 },
             );
         }
@@ -5801,9 +6279,21 @@ async fn create_task_internal(
 ) -> Result<CreateTaskOutcome, (StatusCode, String)> {
     reject_if_shutting_down(state)?;
 
-    let title = req.title.trim().to_string();
-    if title.is_empty() {
+    let mut req = req;
+    req.driver = req.driver.map(|d| canonical_driver_id(&d).to_string());
+    req.drivers = req.drivers.map(|list| {
+        list.iter()
+            .map(|d| canonical_driver_id(d).to_string())
+            .collect()
+    });
+
+    if req.title.trim().is_empty() {
         return Err((StatusCode::BAD_REQUEST, "title must not be empty".to_string()));
+    }
+    // Titles are served by unauthenticated read endpoints and persisted in the WAL.
+    let mut title = redact_attachment_excerpts_for_meta(req.title.trim());
+    if title.trim().is_empty() {
+        title = "附件任务".to_string();
     }
 
     let (driver_list, bot_profiles): (Vec<String>, Vec<Option<BotProfile>>) = match req.bot_ids {
@@ -5960,7 +6450,9 @@ async fn create_task_internal(
     // F-01: Validate and freeze structured verification recipe if provided at task creation.
     let (frozen_recipe, verify_program, verify_args) = match &req.verify_recipe {
         Some(spec) => {
-            let recipe = build_validated_recipe(spec)?;
+            let timeout =
+                Duration::from_secs(state.settings.read().await.verify_timeout_secs);
+            let recipe = build_validated_recipe(spec, timeout)?;
             let prog = Some(recipe.program.clone());
             let args = recipe.args.clone();
             (Some(recipe), prog, args)
@@ -6201,6 +6693,7 @@ async fn followup_attempt_internal(
         }
         let driver_kind = match requested_driver {
             Some(d) => {
+                let d = canonical_driver_id(&d).to_string();
                 validate_driver_name(&d)?;
                 d
             }
@@ -6388,6 +6881,7 @@ async fn followup_attempt_internal(
                     bot_avatar: None,
                     reviewer_bot_id: None,
                     updated_at_ms: ts,
+                    state_revision: None,
                 });
         }
 
@@ -6399,7 +6893,7 @@ async fn followup_attempt_internal(
             }
         }
 
-        append_attempt_log(&state, attempt_id, format!("[user] {prompt}")).await;
+        append_attempt_log(&state, attempt_id, format!("[user] {}", redact_attachment_excerpts_for_meta(&prompt))).await;
 
         op_guard.disarm();
         let preserved_bot_id = existing_meta
@@ -6524,6 +7018,7 @@ async fn start_readonly_review_for_attempt_inner(
 
     let reviewer_driver = match requested_reviewer_driver {
         Some(d) => {
+            let d = canonical_driver_id(&d).to_string();
             validate_driver_name(&d)?;
             // F-08: Reject conflicting explicit reviewer_driver when reviewer_bot_id is specified.
             if let Some(ref bot) = resolved_reviewer_bot {
@@ -6872,13 +7367,11 @@ async fn start_readonly_review_for_attempt_inner(
                     .start_live_turn_with_sandbox(&spec, admitted_sandbox),
                 "codex" => CodexDriver::new(admitted_iso)
                     .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                "gemini" => GeminiDriver::new(admitted_iso)
+                "agy" => AgyDriver::new(admitted_iso)
                     .start_live_turn_with_sandbox(&spec, admitted_sandbox),
                 "opencode" => OpenCodeDriver::new(admitted_iso)
                     .start_live_turn_with_sandbox(&spec, admitted_sandbox),
                 "pi" => PiDriver::new(admitted_iso)
-                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                "cursor" => CursorDriver::new(admitted_iso)
                     .start_live_turn_with_sandbox(&spec, admitted_sandbox),
                 _ => {
                     append_attempt_log(
@@ -6969,11 +7462,15 @@ async fn start_readonly_review_for_attempt_inner(
                             )
                             .await;
                         } else {
+                            let verdict = handler
+                                .verbatim_assistant_output()
+                                .filter(|v| !v.trim().is_empty() && exit_code == Some(0))
+                                .unwrap_or(summary);
                             append_attempt_log(
                                 &state_clone,
                                 attempt_id,
                                 format!(
-                                    "[review] Review finished (exit={exit_code:?}): {summary}"
+                                    "[review] Review finished (exit={exit_code:?}): {verdict}"
                                 ),
                             )
                             .await;
@@ -7091,6 +7588,12 @@ async fn verify_and_merge_attempt(
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
     };
 
+    // F-01: Refuse unsafe, unresolvable, or no-op human-selected recipes before any state change.
+    let verify_timeout = Duration::from_secs(state.settings.read().await.verify_timeout_secs);
+    if let Some(ref input) = req.verify_recipe {
+        build_verification_recipe(input, None, verify_timeout)?;
+    }
+
     // F-01 & F-03(D): Run Verify & Merge inside a detached tokio::spawn task tracked in
     // `verify_waiters` so HTTP disconnect cannot drop `OpReserveGuard` mid-run AND
     // `shutdown_gracefully` awaits/gates verification before any authoritative HEAD commit!
@@ -7150,8 +7653,14 @@ async fn verify_and_merge_attempt(
         // F-01 & F-04 & F-18: Resolve frozen recipe + strict sandbox + Stage 1 under short lock
         append_attempt_log(&state, attempt_id, "[verify] Starting Verify & Merge...".to_string())
             .await;
-        let (mut prepared, sandbox, ws_id_opt, work_item_id) = {
+        let (mut prepared, sandbox, ws_id_opt, work_item_id, candidate_before, rev_before, log_len) = {
             let mut k = state.kernel.lock().await;
+            let log_len = k.event_log().len();
+            let (candidate_before, rev_before) = k
+                .attempts
+                .get(&aid)
+                .map(|a| (a.candidate_oid.clone(), a.state_revision))
+                .unwrap_or_default();
             let (wid, trust, ws_info, frozen_recipe) = {
                 let a = k.attempts.get(&aid).ok_or_else(|| {
                     (
@@ -7159,6 +7668,18 @@ async fn verify_and_merge_attempt(
                         format!("attempt {attempt_id} not found"),
                     )
                 })?;
+                // R1-09: Reject stale merge dialogs if a follow-up advanced the attempt revision.
+                if let Some(exp_rev) = req.expected_revision {
+                    if a.state_revision != exp_rev {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            format!(
+                                "attempt #{attempt_id} changed revision (expected {exp_rev}, current {})",
+                                a.state_revision
+                            ),
+                        ));
+                    }
+                }
                 let w = k
                     .work_items
                     .get(&a.work_item_id)
@@ -7169,8 +7690,17 @@ async fn verify_and_merge_attempt(
                 (w.id, w.trust, ws_info, w.verify_recipe.clone())
             };
 
-            // F-01: Frozen recipe bound at WorkItem creation is mandatory; NO ad-hoc override or default `true`!
-            let mut recipe = match frozen_recipe {
+            // F-01: Without an explicit human choice in this authenticated request, the recipe frozen
+            // at WorkItem creation is mandatory. There is no default and no zero-verify path.
+            let human_recipe = match req.verify_recipe {
+                Some(ref input) => Some(build_verification_recipe(
+                    input,
+                    frozen_recipe.as_ref(),
+                    verify_timeout,
+                )?),
+                None => None,
+            };
+            let mut recipe = match human_recipe.or(frozen_recipe) {
                 Some(r) => r,
                 None => {
                     return Err((
@@ -7180,6 +7710,16 @@ async fn verify_and_merge_attempt(
                     ));
                 }
             };
+            reject_info_only_recipe(&recipe.program, &recipe.args)?;
+            if !verify_program_is_resolvable(&recipe.program) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "verify program '{}' was not found on PATH; install it or choose another recipe",
+                        recipe.program
+                    ),
+                ));
+            }
             // F-02: Eagerly ensure private settings config dir exists (0700, non-symlink) so
             // Seatbelt always compiles `(deny file-read*/file-write* (subpath ".../config"))`.
             ensure_settings_config_dir(&state.settings_path)
@@ -7205,9 +7745,24 @@ async fn verify_and_merge_attempt(
             reject_if_shutting_down(&state)?;
             match k
                 .prepare_candidate_verification(aid, &recipe, now_ms())
-                .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+                .map_err(|e| {
+                    let status = match e {
+                        KernelError::NoCodeChanges(_) => StatusCode::CONFLICT,
+                        _ => StatusCode::BAD_REQUEST,
+                    };
+                    (status, e.to_string())
+                })?
             {
                 PrepareVerifyResult::Blocked(out) => {
+                    let detail = latest_attention_summary(&k, aid, log_len);
+                    drop(k);
+                    refresh_clean_snapshot_after_verify(
+                        &state,
+                        aid,
+                        candidate_before.as_deref(),
+                        rev_before,
+                    )
+                    .await;
                     {
                         let mut meta = state.attempt_meta.write().await;
                         if let Some(m) = meta.get_mut(&attempt_id) {
@@ -7220,11 +7775,20 @@ async fn verify_and_merge_attempt(
                         "attempt_id": attempt_id,
                         "outcome": out,
                         "backup_ref": null,
+                        "detail": detail.unwrap_or_else(|| format!("verification blocked: {out:?}")),
                     })));
                 }
                 PrepareVerifyResult::Ready(p) => {
                     op_guard.mark_side_effects_started();
-                    (*p, sandbox, ws_info.map(|(ws, _)| ws), wid)
+                    (
+                        *p,
+                        sandbox,
+                        ws_info.map(|(ws, _)| ws),
+                        wid,
+                        candidate_before,
+                        rev_before,
+                        log_len,
+                    )
                 }
             }
         };
@@ -7377,13 +7941,36 @@ async fn verify_and_merge_attempt(
             dispatch_unblocked_dag_launches(&state).await;
         }
 
-        let verify_log = if outcome != VerifyOutcome::Passed {
-            match last_evidence.as_deref().filter(|s| !s.is_empty()) {
-                Some(detail) => format!("[verify] Verify & Merge outcome: {outcome:?} ({detail})"),
-                None => format!("[verify] Verify & Merge outcome: {outcome:?}"),
-            }
+        let detail = if outcome == VerifyOutcome::Passed {
+            None
         } else {
-            format!("[verify] Verify & Merge outcome: {outcome:?}")
+            refresh_clean_snapshot_after_verify(
+                &state,
+                aid,
+                candidate_before.as_deref(),
+                rev_before,
+            )
+            .await;
+            // The attention summary also covers causes the test evidence cannot, such as a merge
+            // conflict after a passing run.
+            let raised = latest_attention_summary(&*state.kernel.lock().await, aid, log_len);
+            raised
+                .or_else(|| {
+                    last_evidence
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            if outcome == VerifyOutcome::Failed {
+                                format!("Verification failed: {s}")
+                            } else {
+                                format!("Verification ended with {outcome:?}: {s}")
+                            }
+                        })
+                })
+                .or_else(|| Some(format!("verification ended with {outcome:?}")))
+        };
+        let verify_log = match detail.as_deref() {
+            Some(detail) => format!("[verify] Verify & Merge outcome: {outcome:?} ({detail})"),
+            None => format!("[verify] Verify & Merge outcome: {outcome:?}"),
         };
         append_attempt_log(&state, attempt_id, verify_log).await;
 
@@ -7393,7 +7980,7 @@ async fn verify_and_merge_attempt(
             "attempt_id": attempt_id,
             "outcome": outcome,
             "backup_ref": backup_ref,
-            "detail": if outcome != VerifyOutcome::Passed { last_evidence } else { None },
+            "detail": detail,
         })))
     })
     .await
@@ -7403,6 +7990,16 @@ async fn verify_and_merge_attempt(
             format!("verify-merge task failed: {e}"),
         )
     })?
+}
+
+/// A `Failed` attempt still holds its workspace lease and accepts follow-ups while its WorkItem is
+/// open, so aborting it is how a human closes that WorkItem.
+fn is_abortable(k: &Kernel, attempt: &crate::orchestrator::AttemptRecord) -> bool {
+    !attempt.state.is_terminal()
+        || (attempt.state == AttemptState::Failed
+            && k.work_items
+                .get(&attempt.work_item_id)
+                .is_some_and(|w| !w.state.is_terminal()))
 }
 
 async fn arbiter_command(
@@ -7452,7 +8049,7 @@ async fn arbiter_command(
         let k = state.kernel.lock().await;
         k.attempts
             .get(attempt_id)
-            .filter(|a| a.state.is_terminal())
+            .filter(|a| !is_abortable(&k, a))
             .map(|a| format!("{:?}", a.state))
     } else {
         None
@@ -7465,20 +8062,74 @@ async fn arbiter_command(
         })));
     }
 
+    struct CancelFenceGuard {
+        attempt_ops: Arc<std::sync::Mutex<BTreeMap<AttemptId, AttemptOpState>>>,
+        attempt_id: AttemptId,
+        armed: bool,
+    }
+    impl Drop for CancelFenceGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                if let Ok(mut ops) = self.attempt_ops.lock() {
+                    if ops.get(&self.attempt_id).copied() == Some(AttemptOpState::Cancelling) {
+                        ops.insert(self.attempt_id, AttemptOpState::Idle);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cancel_guard: Option<CancelFenceGuard> = None;
+    let mut abort_gen: Option<u64> = None;
+    let mut abort_fenced_cancelling = false;
     let abort_confirmed_stopped = if let KernelCommand::Abort { attempt_id, .. } = &cmd {
-        let op_before = {
+        let (op_before, fenced_cancelling) = {
             let mut ops = state.attempt_ops.lock().unwrap();
             let cur = ops.get(attempt_id).copied().unwrap_or(AttemptOpState::Idle);
-            if cur == AttemptOpState::Starting {
-                ops.insert(*attempt_id, AttemptOpState::Idle);
+            if cur == AttemptOpState::Cancelling {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "attempt is already being cancelled".to_string(),
+                ));
             }
-            cur
+            // R1-08: Always snapshot generation before awaiting stop (including Reviewing/Verifying)
+            // so a concurrent follow-up starting after Reviewing settles can never lose its lease.
+            let g = state
+                .attempt_op_gen
+                .lock()
+                .map(|gens| gens.get(attempt_id).copied().unwrap_or(0))
+                .unwrap_or(0);
+            abort_gen = Some(g);
+            // Fence concurrent follow-ups/reviews/verifies while awaiting driver stop.
+            let fence = matches!(
+                cur,
+                AttemptOpState::Idle | AttemptOpState::Starting | AttemptOpState::Running
+            );
+            if fence {
+                ops.insert(*attempt_id, AttemptOpState::Cancelling);
+                cancel_guard = Some(CancelFenceGuard {
+                    attempt_ops: state.attempt_ops.clone(),
+                    attempt_id: *attempt_id,
+                    armed: true,
+                });
+            }
+            (cur, fence)
         };
+        abort_fenced_cancelling = fenced_cancelling;
         if op_before == AttemptOpState::UnknownQuarantined {
             false
         } else {
-            let stopped = cancel_and_wait_driver_stop(&state, *attempt_id).await;
+            let stopped = cancel_and_wait_driver_stop_inner(
+                &state,
+                *attempt_id,
+                false,
+                fenced_cancelling,
+            )
+            .await;
             if !stopped {
+                if let Some(ref mut g) = cancel_guard {
+                    g.armed = false;
+                }
                 state
                     .attempt_ops
                     .lock()
@@ -7551,10 +8202,42 @@ async fn arbiter_command(
                 .steer_attempt(&decision, attempt_id, instruction, ts)
                 .map(|seq| serde_json::json!({ "ok": true, "command_seq": seq })),
             KernelCommand::Abort { attempt_id, .. } => {
+                // R1-08: Verify no newer turn started while awaiting stop (covers Reviewing too).
+                if let Some(expected_gen) = abort_gen {
+                    let cur_gen = state
+                        .attempt_op_gen
+                        .lock()
+                        .map(|gens| gens.get(&attempt_id).copied().unwrap_or(0))
+                        .unwrap_or(0);
+                    let op_ok = state
+                        .attempt_ops
+                        .lock()
+                        .map(|ops| {
+                            let cur_op = ops.get(&attempt_id).copied().unwrap_or(AttemptOpState::Idle);
+                            if abort_fenced_cancelling {
+                                cur_op == AttemptOpState::Cancelling
+                            } else {
+                                !matches!(
+                                    cur_op,
+                                    AttemptOpState::Starting
+                                        | AttemptOpState::Running
+                                        | AttemptOpState::Verifying
+                                        | AttemptOpState::Reviewing
+                                )
+                            }
+                        })
+                        .unwrap_or(false);
+                    if cur_gen != expected_gen || !op_ok {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "attempt state changed while cancelling; retry abort".to_string(),
+                        ));
+                    }
+                }
                 // R1-04: Re-check terminal state while holding the kernel lock so concurrent
                 // Abort requests never emit duplicate terminal transitions after driver stop wait.
                 if let Some(a) = k.attempts.get(&attempt_id) {
-                    if a.state.is_terminal() {
+                    if !is_abortable(&k, a) {
                         return Ok(Json(serde_json::json!({
                             "ok": true,
                             "already_terminal": true,
@@ -7707,6 +8390,14 @@ pub struct PostChatMessageRequest {
     pub attachments: Vec<ChatAttachmentRef>,
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// Client-generated ID that lets `/messages/cancel` stop this request before it is answered.
+    #[serde(default)]
+    pub client_request_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CancelChatMessageRequest {
+    pub client_request_id: String,
 }
 
 const MAX_CHAT_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
@@ -7928,13 +8619,88 @@ fn percent_decode_header(raw: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn redact_attachment_excerpts_for_meta(prompt: &str) -> String {
-    if let Some(start) = prompt.find("\n\n[Attached Files]\n") {
-        let prefix = prompt[..start].trim_end();
-        format!("{prefix}\n\n[Attachments omitted from public metadata]")
-    } else {
-        prompt.to_string()
+/// Finds `marker` at the start of a line.
+fn find_line_start(text: &str, marker: &str) -> Option<usize> {
+    text.match_indices(marker)
+        .map(|(pos, _)| pos)
+        .find(|&pos| pos == 0 || text.as_bytes()[pos - 1] == b'\n')
+}
+
+/// Removes `text[start..end]` and joins the remaining parts as separate paragraphs.
+fn cut_block(text: &str, start: usize, end: usize) -> String {
+    let head = text[..start].trim_end();
+    let tail = text[end..].trim_start();
+    match (head.is_empty(), tail.is_empty()) {
+        (_, true) => head.to_string(),
+        (true, false) => tail.to_string(),
+        (false, false) => format!("{head}\n\n{tail}"),
     }
+}
+
+fn redact_known_attachment_names(text: &str, filenames: &[String]) -> String {
+    let mut out = text.to_string();
+    for name in filenames {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let needle = format!("[{trimmed}]");
+        if out.contains(&needle) {
+            out = out.replace(&needle, "[attachment]");
+        }
+    }
+    out
+}
+
+/// Strips attachment excerpts, host file paths, and file names from text that unauthenticated read
+/// endpoints or logs expose: the `[Attached Files]` block, the `[Attached File References]` block,
+/// and the `[Attachments: ...]` / `[attachment: ...]` name lists.
+fn redact_attachment_excerpts_for_meta(prompt: &str) -> String {
+    const FILES_START: &str = "[Attached Files]\n";
+    const FILES_END: &str = "\n[/Attached Files]";
+    const REFS_START: &str = "[Attached File References - read on demand]\n";
+    const NAME_LISTS: [&str; 2] = ["[Attachments: ", "[attachment: "];
+
+    let mut out = prompt.to_string();
+    if let Some(start) = find_line_start(&out, FILES_START) {
+        // Use the last end marker: an attached file may itself contain the marker text.
+        let end = out
+            .rfind(FILES_END)
+            .filter(|&e| e > start)
+            .map_or(out.len(), |e| e + FILES_END.len());
+        out = cut_block(&out, start, end);
+    }
+    while let Some(start) = find_line_start(&out, REFS_START) {
+        let list_start = start + REFS_START.len();
+        let list_len: usize = out[list_start..]
+            .split_inclusive('\n')
+            .take_while(|line| line.starts_with("- "))
+            .map(str::len)
+            .sum();
+        out = cut_block(&out, start, list_start + list_len);
+    }
+    if NAME_LISTS.iter().any(|m| out.contains(m)) {
+        // File names may contain `]`, so cut to the end of the line.
+        out = out
+            .lines()
+            .filter_map(|line| {
+                match NAME_LISTS.iter().filter_map(|m| line.find(m)).min() {
+                    Some(pos) => Some(line[..pos].trim_end()).filter(|l| !l.is_empty()),
+                    None => Some(line),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    // A title cut to its length limit can end inside the marker.
+    if let Some(cut) = out.strip_suffix("...").or_else(|| out.strip_suffix('…')) {
+        if let Some(pos) = cut.rfind('[') {
+            if NAME_LISTS.iter().any(|m| m.starts_with(&cut[pos..])) {
+                out = cut[..pos].trim_end().to_string();
+            }
+        }
+    }
+    out
 }
 
 struct TempMcpConfigGuard {
@@ -9261,93 +10027,6 @@ fn default_chat_sandbox_tier(bot_tier: &str, force_mock: bool) -> String {
     }
 }
 
-/// Detects a safe, non-shell default verification recipe for SuperAgent-dispatched
-/// WorkItems when the user has not configured an explicit global default recipe.
-/// Every returned program is strictly validated via `validate_verify_program`.
-fn detect_default_verify_recipe(repo_root: &std::path::Path) -> Option<VerifyRecipeInput> {
-    let recipe = if repo_root.join("Cargo.toml").is_file() {
-        VerifyRecipeInput {
-            program: "cargo".to_string(),
-            args: vec!["test".to_string()],
-            min_test_count: None,
-            baseline_rerun_on_failure: false,
-        }
-    } else if repo_root.join("package.json").is_file() {
-        let pkg_path = repo_root.join("package.json");
-        let file = std::fs::File::open(&pkg_path).ok()?;
-        let mut buf = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::Read::take(file, 64 * 1024), &mut buf).ok()?;
-        let pkg: serde_json::Value = serde_json::from_slice(&buf).ok()?;
-        let test_script = pkg
-            .get("scripts")
-            .and_then(|s| s.get("test"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)?;
-        if test_script.is_empty()
-            || test_script
-                .to_ascii_lowercase()
-                .contains("no test specified")
-        {
-            return None;
-        }
-        if test_script == "node --test" {
-            VerifyRecipeInput {
-                program: "node".to_string(),
-                args: vec!["--test".to_string()],
-                min_test_count: None,
-                baseline_rerun_on_failure: false,
-            }
-        } else if repo_root.join("pnpm-lock.yaml").is_file() {
-            VerifyRecipeInput {
-                program: "pnpm".to_string(),
-                args: vec!["test".to_string()],
-                min_test_count: None,
-                baseline_rerun_on_failure: false,
-            }
-        } else if repo_root.join("yarn.lock").is_file() {
-            VerifyRecipeInput {
-                program: "yarn".to_string(),
-                args: vec!["test".to_string()],
-                min_test_count: None,
-                baseline_rerun_on_failure: false,
-            }
-        } else if repo_root.join("bun.lockb").is_file() || repo_root.join("bun.lock").is_file() {
-            VerifyRecipeInput {
-                program: "bun".to_string(),
-                args: vec!["test".to_string()],
-                min_test_count: None,
-                baseline_rerun_on_failure: false,
-            }
-        } else {
-            VerifyRecipeInput {
-                program: "npm".to_string(),
-                args: vec!["test".to_string()],
-                min_test_count: None,
-                baseline_rerun_on_failure: false,
-            }
-        }
-    } else if repo_root.join("go.mod").is_file() {
-        VerifyRecipeInput {
-            program: "go".to_string(),
-            args: vec!["test".to_string(), "./...".to_string()],
-            min_test_count: None,
-            baseline_rerun_on_failure: false,
-        }
-    } else if repo_root.join("pyproject.toml").is_file() || repo_root.join("pytest.ini").is_file() {
-        VerifyRecipeInput {
-            program: "pytest".to_string(),
-            args: Vec::new(),
-            min_test_count: None,
-            baseline_rerun_on_failure: false,
-        }
-    } else {
-        return None;
-    };
-
-    validate_verify_program(&recipe.program).ok()?;
-    Some(recipe)
-}
-
 async fn execute_dispatch_plan(
     state: &AppState,
     channel_id: &str,
@@ -9382,8 +10061,20 @@ async fn execute_dispatch_plan(
             baseline_rerun_on_failure: false,
         })
     } else {
-        let repo_root = state.kernel.lock().await.authoritative_repo.clone();
-        detect_default_verify_recipe(&repo_root)
+        let (repo_root, target_ref) = {
+            let k = state.kernel.lock().await;
+            (k.authoritative_repo.clone(), k.default_target_ref().0.clone())
+        };
+        tokio::task::spawn_blocking(move || detect_default_verify_preset(&repo_root, &target_ref))
+            .await
+            .ok()
+            .flatten()
+            .map(|p| VerifyRecipeInput {
+                program: p.program,
+                args: p.args,
+                min_test_count: None,
+                baseline_rerun_on_failure: false,
+            })
     };
 
     let mut step_work_items: BTreeMap<usize, u64> = BTreeMap::new();
@@ -9783,6 +10474,124 @@ fn build_attempt_reveal_map(
     map
 }
 
+/// Characters of assistant output embedded in handoffs and comparison cards. The full reply (up to
+/// `MAX_VERBATIM_ASSISTANT_BYTES`) stays in `PrivateAttemptOutput`.
+const MAX_SUMMARY_EXCERPT_CHARS: usize = 4_000;
+
+/// Returns the first `max_chars` characters and whether anything was cut off.
+fn excerpt_chars(text: &str, max_chars: usize) -> (String, bool) {
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => (format!("{}…", &text[..cut]), true),
+        None => (text.to_string(), false),
+    }
+}
+
+fn truncate_on_char_boundary(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Rebuilds the clean-turn record of a waiting attempt from the WAL after a restart. Returns `None`
+/// when its last turn did not finish cleanly or never recorded a diff.
+fn rebuild_clean_output_from_log(k: &Kernel, aid: AttemptId) -> Option<PrivateAttemptOutput> {
+    let attempt = k.attempts.get(&aid)?;
+    if attempt.state != AttemptState::WaitingHuman {
+        return None;
+    }
+    let mut latest_diff = None;
+    for ev in k.event_log().iter().rev().filter(|e| e.attempt_id == Some(aid)) {
+        match &ev.payload {
+            KernelDomainEvent::DiffUpdated {
+                changed_paths,
+                diff_summary,
+                ..
+            } if latest_diff.is_none() => {
+                latest_diff = Some((changed_paths.clone(), diff_summary.clone()));
+            }
+            KernelDomainEvent::AttemptStateChanged {
+                to: AttemptState::Executing,
+                ..
+            } => break,
+            KernelDomainEvent::AttemptStateChanged {
+                from: AttemptState::Executing,
+                to: AttemptState::WaitingHuman,
+                reason,
+                ..
+            } if *reason != Some(WaitReason::Approval) => return None,
+            _ => {}
+        }
+    }
+    let (changed_files, diff_summary) = latest_diff?;
+    Some(PrivateAttemptOutput {
+        last_output_excerpt: None,
+        clean_snapshot_revision: attempt.state_revision,
+        has_code_diff: Some(!changed_files.is_empty()),
+        changed_files,
+        diff_summary,
+    })
+}
+
+/// A verification that did not merge bumps the attempt revision without touching the candidate.
+/// Carry the clean-turn record and open comparison cards over to the new revision so the unchanged
+/// candidate stays adoptable.
+async fn refresh_clean_snapshot_after_verify(
+    state: &AppState,
+    aid: AttemptId,
+    candidate_before: Option<&str>,
+    revision_before: u64,
+) {
+    let (wid, revision_now) = {
+        let k = state.kernel.lock().await;
+        let Some(a) = k.attempts.get(&aid) else { return };
+        if candidate_before.is_none() || a.candidate_oid.as_deref() != candidate_before {
+            return;
+        }
+        (a.work_item_id.0, a.state_revision)
+    };
+    {
+        let mut outputs = state.attempt_outputs.write().await;
+        match outputs.get_mut(&aid.0) {
+            Some(out) if out.clean_snapshot_revision == revision_before => {
+                out.clean_snapshot_revision = revision_now;
+            }
+            _ => return,
+        }
+    }
+    let refreshed = {
+        let mut store = state.chat_store.lock().await;
+        let changed =
+            store.refresh_comparison_revision(wid, aid.0, revision_before, revision_now);
+        if changed {
+            if let Err(e) = store.save() {
+                tracing::warn!(error = %e, "failed to persist refreshed comparison revision");
+            }
+        }
+        changed
+    };
+    if refreshed {
+        let _ = state.chat_events.send("updated".to_string());
+    }
+}
+
+/// Why the latest verification did not merge: the attention summary raised since `log_len_before`.
+fn latest_attention_summary(k: &Kernel, aid: AttemptId, log_len_before: usize) -> Option<String> {
+    k.event_log()
+        .get(log_len_before..)?
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.payload {
+            KernelDomainEvent::AttentionRaised { attention }
+                if attention.attempt_id == Some(aid) =>
+            {
+                Some(attention.summary.clone())
+            }
+            _ => None,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_handoff_summary_text(
     title: &str,
@@ -9809,7 +10618,7 @@ fn build_handoff_summary_text(
     }
     let trimmed = excerpt.trim();
     if !trimmed.is_empty() {
-        let short: String = trimmed.chars().take(800).collect();
+        let (short, _) = excerpt_chars(trimmed, MAX_SUMMARY_EXCERPT_CHARS);
         lines.push(format!("- Summary:\n{short}"));
     }
     lines.join("\n")
@@ -9847,7 +10656,7 @@ async fn record_clean_attempt_output(
         }
     };
     let excerpt = excerpt_raw
-        .map(|s| s.trim().chars().take(2000).collect::<String>())
+        .map(|s| truncate_on_char_boundary(s.trim(), ade_harness::driver::MAX_VERBATIM_ASSISTANT_BYTES).to_string())
         .filter(|s| !s.is_empty());
     let mut outputs = state.attempt_outputs.write().await;
     outputs.insert(
@@ -10012,14 +10821,15 @@ async fn maybe_post_multi_option_comparison(state: &AppState, finished_aid: Atte
                         .then_some(priv_out.diff_summary.as_str())
                 })
                 .unwrap_or("Completed with no summary text.");
-            let summary: String = summary_src.trim().chars().take(600).collect();
+            let (summary, truncated) =
+                excerpt_chars(summary_src.trim(), MAX_SUMMARY_EXCERPT_CHARS);
             let elapsed_ms = meta_opt.map(|m| m.elapsed_ms.max(active_ms)).unwrap_or(active_ms);
             let started_at_ms = meta_opt.map(|m| m.started_at_ms).unwrap_or(0);
             let sort_key = fnv1a_u64(wid, aid, started_at_ms);
             enriched.push((
                 sort_key,
                 aid,
-                summary,
+                (summary, truncated),
                 changed_files,
                 has_diff,
                 elapsed_ms,
@@ -10037,7 +10847,7 @@ async fn maybe_post_multi_option_comparison(state: &AppState, finished_aid: Atte
         .take(3)
         .enumerate()
         .map(
-            |(idx, (_, aid, summary, changed_files, has_diff, elapsed_ms, rev))| {
+            |(idx, (_, aid, (summary, truncated), changed_files, has_diff, elapsed_ms, rev))| {
                 let letter = match idx {
                     0 => "A",
                     1 => "B",
@@ -10047,6 +10857,7 @@ async fn maybe_post_multi_option_comparison(state: &AppState, finished_aid: Atte
                     label: format!("Option {letter}"),
                     attempt_id: aid,
                     summary,
+                    truncated,
                     changed_files,
                     has_diff,
                     elapsed_ms,
@@ -10371,12 +11182,23 @@ async fn adopt_work_item_option(
         };
 
         // M11: Ensure winner completed a clean snapshot at its current revision (rejects failed turns).
-        let priv_opt = state
+        let mut priv_opt = state
             .attempt_outputs
             .read()
             .await
             .get(&win_aid.0)
             .cloned();
+        if priv_opt.is_none() {
+            priv_opt = rebuild_clean_output_from_log(&*state.kernel.lock().await, win_aid);
+            if let Some(ref rebuilt) = priv_opt {
+                state
+                    .attempt_outputs
+                    .write()
+                    .await
+                    .entry(win_aid.0)
+                    .or_insert_with(|| rebuilt.clone());
+            }
+        }
         if let Some(ref p) = priv_opt {
             if p.clean_snapshot_revision != win_rev {
                 win_op_guard.complete_idle();
@@ -10464,7 +11286,6 @@ async fn adopt_work_item_option(
         };
 
         let has_code_diff = priv_out.has_code_diff.unwrap_or(true);
-        let mut winner_aborted = false;
         let mut winner_adopted_non_code = false;
         let mut winner_gc_ok = false;
         let mut reclaimed_siblings = 0usize;
@@ -10494,64 +11315,84 @@ async fn adopt_work_item_option(
                     .and_then(|a| a.workspace_id)
                     .and_then(|ws| k.workspaces.path(ws))
                     .and_then(|p| ade_workspace::compute_working_tree_oid(p).ok());
-                if let Some(live_tree) = live_tree_opt {
-                    match k.adopt_attempt_non_code(
-                        &decision,
-                        win_aid,
-                        &live_tree,
-                        &live_tree,
-                        &handoff,
-                        now_ms(),
-                    ) {
-                        Ok(cancelled_sibs) => {
-                            winner_adopted_non_code = true;
-                            for (sib, mut sib_guard, sib_stopped) in stopped_sibs.drain(..) {
-                                if !sib_stopped {
-                                    sib_guard.disarm();
-                                    drop(k);
-                                    state
-                                        .attempt_ops
-                                        .lock()
-                                        .unwrap()
-                                        .insert(sib, AttemptOpState::UnknownQuarantined);
-                                    k = state.kernel.lock().await;
-                                    continue;
-                                }
-                                if cancelled_sibs.contains(&sib) {
-                                    if let Some(ws_id) =
-                                        k.attempts.get(&sib).and_then(|a| a.workspace_id)
-                                    {
-                                        if k.safe_gc_workspace(ws_id, true, now_ms()).is_ok() {
-                                            reclaimed_siblings += 1;
-                                        }
+                // A refused adoption must leave the winner and its siblings exactly as they were.
+                let refuse = |reason: String,
+                              stopped: &mut Vec<(AttemptId, OpReserveGuard, bool)>,
+                              win_guard: &mut OpReserveGuard| {
+                    for (sib, mut sib_guard, sib_stopped) in stopped.drain(..) {
+                        if sib_stopped {
+                            sib_guard.complete_idle();
+                        } else {
+                            sib_guard.disarm();
+                            state
+                                .attempt_ops
+                                .lock()
+                                .unwrap()
+                                .insert(sib, AttemptOpState::UnknownQuarantined);
+                        }
+                    }
+                    win_guard.complete_idle();
+                    if let Some(ref path) = contract_path {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Err((
+                        StatusCode::CONFLICT,
+                        format!("non-code adoption failed: {reason}"),
+                    ))
+                };
+                let Some(live_tree) = live_tree_opt else {
+                    return refuse(
+                        format!("attempt #{} workspace is unavailable", win_aid.0),
+                        &mut stopped_sibs,
+                        &mut win_op_guard,
+                    );
+                };
+                match k.adopt_attempt_non_code(
+                    &decision,
+                    win_aid,
+                    &live_tree,
+                    &live_tree,
+                    &handoff,
+                    now_ms(),
+                ) {
+                    Ok(cancelled_sibs) => {
+                        winner_adopted_non_code = true;
+                        for (sib, mut sib_guard, sib_stopped) in stopped_sibs.drain(..) {
+                            if !sib_stopped {
+                                sib_guard.disarm();
+                                drop(k);
+                                state
+                                    .attempt_ops
+                                    .lock()
+                                    .unwrap()
+                                    .insert(sib, AttemptOpState::UnknownQuarantined);
+                                k = state.kernel.lock().await;
+                                continue;
+                            }
+                            if cancelled_sibs.contains(&sib) {
+                                if let Some(ws_id) =
+                                    k.attempts.get(&sib).and_then(|a| a.workspace_id)
+                                {
+                                    if k.safe_gc_workspace(ws_id, true, now_ms()).is_ok() {
+                                        reclaimed_siblings += 1;
                                     }
                                 }
-                                sib_guard.complete_idle();
                             }
-                            if req.reclaim_winner_workspace {
-                                if let Some(ws_id) =
-                                    k.attempts.get(&win_aid).and_then(|a| a.workspace_id)
-                                {
-                                    winner_gc_ok =
-                                        k.safe_gc_workspace(ws_id, true, now_ms()).is_ok();
-                                } else {
-                                    winner_gc_ok = true;
-                                }
+                            sib_guard.complete_idle();
+                        }
+                        if req.reclaim_winner_workspace {
+                            if let Some(ws_id) =
+                                k.attempts.get(&win_aid).and_then(|a| a.workspace_id)
+                            {
+                                winner_gc_ok =
+                                    k.safe_gc_workspace(ws_id, true, now_ms()).is_ok();
+                            } else {
+                                winner_gc_ok = true;
                             }
                         }
-                        Err(crate::error::KernelError::AdoptionRequiresVerifiedMerge(_)) => {
-                            // Workspace differs from authoritative base tree; fall through to code-diff sibling closure.
-                        }
-                        Err(e) => {
-                            for (_sib, mut sib_guard, _sib_stopped) in stopped_sibs.drain(..) {
-                                sib_guard.complete_idle();
-                            }
-                            win_op_guard.complete_idle();
-                            return Err((
-                                StatusCode::CONFLICT,
-                                format!("non-code adoption failed: {e}"),
-                            ));
-                        }
+                    }
+                    Err(e) => {
+                        return refuse(e.to_string(), &mut stopped_sibs, &mut win_op_guard);
                     }
                 }
             }
@@ -10597,40 +11438,10 @@ async fn adopt_work_item_option(
                         }
                     }
                 }
-                if !has_code_diff {
-                    let has_dependents_now =
-                        k.work_items.values().any(|w| w.dependencies.contains(&wid));
-                    if !has_dependents_now && req.reclaim_winner_workspace {
-                        match k.abort_attempt_with_stop_confirmation(
-                            &decision,
-                            win_aid,
-                            true,
-                            now_ms(),
-                        ) {
-                            Ok(()) => {
-                                winner_aborted = true;
-                                winner_gc_ok = true;
-                            }
-                            Err(e) => {
-                                win_op_guard.disarm();
-                                drop(k);
-                                state
-                                    .attempt_ops
-                                    .lock()
-                                    .unwrap()
-                                    .insert(win_aid, AttemptOpState::UnknownQuarantined);
-                                return Err((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    format!("failed to finalize winner archival: {e}"),
-                                ));
-                            }
-                        }
-                    }
-                }
             }
         }
-        // B4: Never report a non-code adopted or cancelled winner as mergeable!
-        let retained_for_merge = !winner_aborted && !winner_adopted_non_code;
+        // B4: Never report a non-code adopted winner as mergeable!
+        let retained_for_merge = !winner_adopted_non_code;
 
         // M17: Stage ChatStore mutation on a clone and persist FIRST so a save failure
         // NEVER leaves half-committed in-memory state or falsely quarantines the winner!
@@ -10895,6 +11706,80 @@ async fn chat_post_message(
     reject_if_shutting_down(&state)?;
 
     validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let guard = ChatRequestGuard::register(
+        state.chat_requests.clone(),
+        &channel_id,
+        req.client_request_id.as_deref(),
+    )?;
+    // Detached so a dropped connection cannot stop dispatch halfway and leave WorkItems without a
+    // reply. Clients stop a pending request through `/messages/cancel` instead.
+    tokio::spawn(process_chat_message(state, channel_id, req, guard))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("chat message task failed: {e}"),
+            )
+        })?
+}
+
+/// Cancels an unanswered chat request and deletes its user message. Reports `cancelled: false` when
+/// the request is unknown, already answered, or already dispatched.
+async fn chat_cancel_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(req): Json<CancelChatMessageRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+    validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let id = validate_client_request_id(&req.client_request_id)?;
+
+    // Lock order `chat_store` -> registry matches `process_chat_message`, so a message is either
+    // seen here with its ID or never appended.
+    let mut store = state.chat_store.lock().await;
+    let (cancelled, user_message_id) = {
+        let mut reg = lock_registry(&state.chat_requests);
+        match reg.entries.get_mut(&(channel_id.clone(), id.to_string())) {
+            Some(entry) if entry.phase == ChatRequestPhase::Planning => {
+                entry.phase = ChatRequestPhase::Cancelled;
+                entry.cancel.notify_one();
+                (true, entry.user_message_id.take())
+            }
+            Some(entry) => (entry.phase == ChatRequestPhase::Cancelled, None),
+            None => (false, None),
+        }
+    };
+    if let Some(message_id) = user_message_id {
+        store.remove_message(&channel_id, message_id);
+        store
+            .save()
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        drop(store);
+        // Rebuild the recall index on next use so the deleted text cannot resurface.
+        state.last_search_sync_ms.store(0, Ordering::Relaxed);
+        let _ = state.chat_events.send(channel_id);
+    }
+    Ok(Json(serde_json::json!({ "ok": true, "cancelled": cancelled })))
+}
+
+fn cancelled_chat_response(user_message: Option<&ChatMessage>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "cancelled": true,
+        "user_message": user_message,
+        "reply_messages": [],
+    }))
+}
+
+async fn process_chat_message(
+    state: AppState,
+    channel_id: String,
+    req: PostChatMessageRequest,
+    guard: ChatRequestGuard,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let content = req.content.trim().to_string();
     if content.is_empty() && req.attachments.is_empty() {
         return Err((
@@ -10960,18 +11845,32 @@ async fn chat_post_message(
         .auto_dispatch
         .unwrap_or(settings_snap.superagent_auto_dispatch);
 
+    let raw_att_names: Vec<String> = validated_attachments
+        .iter()
+        .map(|a| a.filename.clone())
+        .collect();
     let stored_content = if content.is_empty() {
         validated_attachments
             .iter()
-            .map(|a| format!("[attachment: {}]", a.filename))
+            .enumerate()
+            .map(|(idx, a)| {
+                if a.is_image {
+                    format!("[Image #{}]", idx + 1)
+                } else {
+                    format!("[File #{}]", idx + 1)
+                }
+            })
             .collect::<Vec<_>>()
             .join(" ")
     } else {
-        content.clone()
+        redact_known_attachment_names(&content, &raw_att_names)
     };
 
     let user_message = {
         let mut store = state.chat_store.lock().await;
+        if guard.is_cancelled() {
+            return Ok(cancelled_chat_response(None));
+        }
         let msg = store.append_message_with_attachments(
             channel_id.clone(),
             ChatRole::User,
@@ -10985,6 +11884,7 @@ async fn chat_post_message(
             false,
             validated_attachments.clone(),
         );
+        guard.set_user_message(msg.id);
         store
             .save()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -11130,17 +12030,15 @@ async fn chat_post_message(
         recalled_memories,
     };
 
-    // Keep planner_content strictly equal to the current user message so rule routing is never
-    // polluted by stale @mentions from earlier turns.
+    // R1-06: Never pass raw uploaded filenames into planner_content so rule routing can never
+    // split a malicious filename into a public WorkItem title.
     let planner_content = if attachment_prompt_block.is_empty() {
         stored_content.clone()
     } else {
-        let names = validated_attachments
-            .iter()
-            .map(|a| a.filename.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{stored_content}\n[Attachments: {names}]")
+        format!(
+            "{stored_content}\n[Attachments: {} file(s)]",
+            validated_attachments.len()
+        )
     };
     let planner_config = LlmPlannerConfig {
         state_dir: Some(state_dir),
@@ -11164,9 +12062,13 @@ async fn chat_post_message(
         planner_config,
         memory_context,
     };
-    let mut plan_out = plan_dispatch(&plan_req)
-        .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let mut plan_out = tokio::select! {
+        biased;
+        () = guard.cancelled() => return Ok(cancelled_chat_response(Some(&user_message))),
+        planned = plan_dispatch(&plan_req) => {
+            planned.map_err(|e| (StatusCode::BAD_REQUEST, e))?
+        }
+    };
     if let Some(budget_err_reply) = apply_dispatch_budget_preflight(
         &settings_snap,
         &mut plan_out.plan,
@@ -11188,6 +12090,9 @@ async fn chat_post_message(
         (ChatRole::Superagent, None, "SuperAgent".to_string())
     };
 
+    if !guard.commit() {
+        return Ok(cancelled_chat_response(Some(&user_message)));
+    }
     let (pending_confirmation, linked_wids, linked_aids) =
         if plan_out.plan.mode == DispatchMode::DirectReply {
             (false, Vec::new(), Vec::new())
@@ -11220,6 +12125,11 @@ async fn chat_post_message(
             linked_aids,
             pending_confirmation,
         );
+        let msg = if user_message.attachments.is_empty() {
+            msg
+        } else {
+            store.set_source_message(msg.id, user_message.id).unwrap_or(msg)
+        };
         store
             .save()
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -11384,6 +12294,10 @@ async fn chat_confirm_message(
             linked_aids,
             false,
         );
+        let reply = match updated.source_message_id {
+            Some(src) => store.set_source_message(reply.id, src).unwrap_or(reply),
+            None => reply,
+        };
         if let Err(err) = store.save() {
             let _ = store.remove_message(&channel_id, reply.id);
             if let Some(msg) = store.get_message_mut(message_id) {
@@ -11720,6 +12634,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/chat/channels/{channel_id}/messages",
             post(chat_post_message),
+        )
+        .route(
+            "/api/v1/chat/channels/{channel_id}/messages/cancel",
+            post(chat_cancel_message),
         )
         .route(
             "/api/v1/chat/messages/{message_id}/confirm",
@@ -12200,8 +13118,34 @@ mod tests {
         );
         // F-20: Redact raw excerpts from AttemptRuntimeMeta.prompt.
         let redacted = redact_attachment_excerpts_for_meta(&format!("Fix bug{block}"));
-        assert!(redacted.contains("Fix bug"));
-        assert!(!redacted.contains("aaaaaaaaaa"));
+        assert_eq!(redacted, "Fix bug");
+        // Text after the block survives, and an attached file cannot fake the end marker.
+        let spoofed_end = "Fix\n\n[Attached Files]\n- a.md: `/p/a.md`\n[/Attached Files]\nsecret\n[/Attached Files]\n\nThen test";
+        assert_eq!(redact_attachment_excerpts_for_meta(spoofed_end), "Fix\n\nThen test");
+        // Pointer blocks and file-name lists leak host paths and names as well.
+        let pointers = format_attachment_pointer_block(
+            tmp.path(),
+            &[ChatAttachmentRef {
+                id: "0123456789abcdef0123456789abcdef".to_string(),
+                file: fname.to_string(),
+                filename: "salary].txt".to_string(),
+                mime_type: "text/plain; charset=utf-8".to_string(),
+                bytes: 3,
+                is_image: false,
+                url: String::new(),
+            }],
+        );
+        assert!(pointers.contains("salary].txt"));
+        let prompt = format!("Fix bug\n[Attachments: salary].txt, b.png]{pointers}");
+        assert_eq!(redact_attachment_excerpts_for_meta(&prompt), "Fix bug");
+        assert_eq!(
+            redact_attachment_excerpts_for_meta("Fix bug [Attachments: salary].txt, very-lo..."),
+            "Fix bug"
+        );
+        assert_eq!(redact_attachment_excerpts_for_meta("Fix bug [Attachm..."), "Fix bug");
+        assert_eq!(redact_attachment_excerpts_for_meta("[attachment: a.png]"), "");
+        let untouched = "Explain arr[0]...\n\n- keep\n  this";
+        assert_eq!(redact_attachment_excerpts_for_meta(untouched), untouched);
         // F-20: Server-verified metadata overwrites spoofed client fields & rejects missing file.
         let spoofed = ChatAttachmentRef {
             id: "fake".to_string(),

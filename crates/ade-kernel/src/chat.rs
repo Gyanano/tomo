@@ -128,6 +128,9 @@ pub struct ComparisonOptionItem {
     pub label: String,
     pub attempt_id: u64,
     pub summary: String,
+    /// `summary` is only the beginning of a longer reply.
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default)]
     pub changed_files: Vec<String>,
     #[serde(default)]
@@ -205,6 +208,9 @@ pub struct ChatMessage {
     pub attachments: Vec<ChatAttachmentRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comparison: Option<OptionComparisonRecord>,
+    /// On replies: the user message whose attachments this reply answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_message_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -442,6 +448,33 @@ impl ChatStore {
         updated
     }
 
+    /// Moves one candidate of the open comparison cards from revision `from` to `to`.
+    pub fn refresh_comparison_revision(
+        &mut self,
+        work_item_id: u64,
+        attempt_id: u64,
+        from: u64,
+        to: u64,
+    ) -> bool {
+        let mut updated = false;
+        for cmp in self
+            .data
+            .messages
+            .values_mut()
+            .flatten()
+            .filter_map(|m| m.comparison.as_mut())
+            .filter(|c| c.work_item_id == work_item_id && !c.superseded)
+        {
+            for opt in &mut cmp.options {
+                if opt.attempt_id == attempt_id && opt.candidate_revision == from {
+                    opt.candidate_revision = to;
+                    updated = true;
+                }
+            }
+        }
+        updated
+    }
+
     pub fn mark_work_item_compared(&mut self, work_item_id: u64) -> bool {
         if !self.data.compared_work_items.insert(work_item_id) {
             return false;
@@ -582,6 +615,7 @@ impl ChatStore {
             pending_confirmation,
             attachments,
             comparison: None,
+            source_message_id: None,
         };
         self.data
             .messages
@@ -635,6 +669,13 @@ impl ChatStore {
             .values_mut()
             .flat_map(|v| v.iter_mut())
             .find(|m| m.id == message_id)
+    }
+
+    /// Links a reply to the user message it answers and returns the updated reply.
+    pub fn set_source_message(&mut self, reply_id: u64, source_id: u64) -> Option<ChatMessage> {
+        let msg = self.get_message_mut(reply_id)?;
+        msg.source_message_id = Some(source_id);
+        Some(msg.clone())
     }
 
     pub fn remove_message(&mut self, channel_id: &str, message_id: u64) -> Option<ChatMessage> {
@@ -1633,6 +1674,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{collected}...")
     } else {
         collected
+    }
+}
+
+/// Like [`truncate_chars`], but keeps newlines.
+fn truncate_block(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    match trimmed.char_indices().nth(max_chars) {
+        Some((cut, _)) => format!("{}...", &trimmed[..cut]),
+        None => trimmed.to_string(),
     }
 }
 
@@ -2860,8 +2910,8 @@ pub fn parse_and_validate_llm_plan(
     let plan = DispatchPlanRecord {
         mode: parsed.mode,
         router_engine: RouterEngine::Llm,
-        denoised_summary: truncate_chars(parsed.denoised_summary.trim(), 160),
-        rationale: truncate_chars(parsed.rationale.trim(), 240),
+        denoised_summary: truncate_block(&parsed.denoised_summary, 1_000),
+        rationale: truncate_block(&parsed.rationale, 2_000),
         fallback_reason: None,
         derived_trust: None,
         steps,

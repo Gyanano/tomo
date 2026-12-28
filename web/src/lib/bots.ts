@@ -40,10 +40,9 @@ export const BOT_AVATAR_OPTIONS: ReadonlyArray<{
 export const CLI_PROVIDER_IDS: ReadonlyArray<DriverChoice> = [
   "claude",
   "codex",
-  "gemini",
+  "agy",
   "opencode",
   "pi",
-  "cursor",
 ];
 
 export const API_PROVIDER_IDS: ReadonlyArray<DirectApiDriverId> = [

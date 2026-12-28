@@ -998,7 +998,7 @@ fn codex_args_and_rich_event_parser() {
 
     // Rich structured event parsing
     let (_, started) = parse_codex_json_line(r#"{"type":"turn.started"}"#);
-    assert!(matches!(started, Some(ActorEvent::ProgressUpdated { summary, .. }) if summary == "[status] Turn started"));
+    assert!(started.is_none(), "turn.started is lifecycle noise");
 
     let (_, cmd_start) = parse_codex_json_line(
         r#"{"type":"item.started","item":{"id":"i1","type":"command_execution","command":"cargo test -p ade-harness"}}"#,
@@ -1084,7 +1084,15 @@ fn claude_args_tiers_and_multi_block_stream_parser() {
     assert_eq!(build_claude_args(&ro), ro_args);
 
     // Noisy internal system subtypes are suppressed while session_id is still captured
-    for noisy in ["init", "hook_started", "hook_response", "thinking_tokens"] {
+    for noisy in [
+        "init",
+        "hook_started",
+        "hook_response",
+        "thinking_tokens",
+        "task_started",
+        "task_progress",
+        "task_notification",
+    ] {
         let line = format!(r#"{{"type":"system","subtype":"{noisy}","session_id":"s-sys"}}"#);
         let (sid, evs) = parse_claude_stream_json_events(&line);
         assert_eq!(sid.as_deref(), Some("s-sys"));
@@ -1124,8 +1132,9 @@ fn claude_args_tiers_and_multi_block_stream_parser() {
     // User tool_result with is_error=true vs is_error=false
     let user_err_line = r#"{"type":"user","session_id":"s-multi","message":{"content":[{"type":"tool_result","is_error":false,"content":"ok output"},{"type":"tool_result","is_error":true,"content":"Exit code 1: failed"}]}}"#;
     let (_, err_events) = parse_claude_stream_json_events(user_err_line);
-    assert_eq!(err_events.len(), 1);
-    assert!(matches!(&err_events[0], ActorEvent::ProgressUpdated { summary, .. } if summary == "[tool-err] Exit code 1: failed"));
+    assert_eq!(err_events.len(), 2);
+    assert!(matches!(&err_events[0], ActorEvent::ProgressUpdated { summary, .. } if summary == "[tool-out] ok output"));
+    assert!(matches!(&err_events[1], ActorEvent::ProgressUpdated { summary, .. } if summary == "[tool-err] Exit code 1: failed"));
 
     // Public re-export smoke check for parse_scutil_proxy_output
     let parsed = parse_scutil_proxy_output("HTTPEnable : 1\nHTTPProxy : 127.0.0.1\nHTTPPort : 6152\n");

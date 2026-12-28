@@ -10,7 +10,6 @@ import {
   DotsThree,
   FlowArrow,
   GitMerge,
-  Paperclip,
   PencilSimple,
   Play,
   PlugCharging,
@@ -24,7 +23,6 @@ import {
 import {
   adoptWorkItemOption,
   confirmBotProposal,
-  fetchChatAttachmentBlob,
   gcWorkItemWorkspaces,
   listSkills,
   uploadChatAttachment,
@@ -58,6 +56,7 @@ import {
   humanizeAttemptSummary,
   humanizeTimelineState,
 } from "@/lib/humanize";
+import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import {
   getAttemptDiff,
   getAttemptDriverState,
@@ -72,6 +71,8 @@ import { cn, formatClock } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
+import { AttachmentPreview } from "./AttachmentPreview";
+import { RichUserMessage, stripAttachmentMarkers } from "./RichUserMessage";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -128,6 +129,8 @@ import {
   MessageContent,
   MessageCopyAction,
   MessageDivider,
+  SafeMarkdown,
+  stripMarkdown,
 } from "@/components/ai/message";
 import {
   PromptInput,
@@ -164,6 +167,29 @@ interface PendingComposerAttachment {
   kind: "image" | "video" | "file";
   displayIndex?: number;
   previewDataUrl?: string | null;
+}
+
+/** A message shown right after sending, before the server returns the stored one. */
+interface OptimisticSend {
+  text: string;
+  attachments: ChatAttachmentRef[];
+  lastMessageId: number;
+}
+
+/** Numbers images and videos in order, so restored and newer uploads never share a label. */
+function renumberAttachments(list: PendingComposerAttachment[]): {
+  list: PendingComposerAttachment[];
+  seq: { img: number; vid: number };
+} {
+  const seq = { img: 0, vid: 0 };
+  return {
+    list: list.map((att) => {
+      if (att.kind === "image") return { ...att, displayIndex: ++seq.img };
+      if (att.kind === "video") return { ...att, displayIndex: ++seq.vid };
+      return att;
+    }),
+    seq,
+  };
 }
 
 interface PreviewModalState {
@@ -237,6 +263,12 @@ interface ChatViewProps {
   rightSidebarOpen?: boolean;
   onToggleRightSidebar?: () => void;
   onProposalConfirmed?: () => void;
+  /** Cancels the reply in progress. `onSendMessage` must then resolve to `false`. */
+  onStopMessage?: (channelId: string) => void;
+  /** Falls back to a direct adopt request against the repo in `views`. */
+  onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  /** Opens the recipe dialog. Falls back to `onVerifyMerge`. */
+  onOpenVerifyMerge?: (attemptId: number) => void;
 }
 
 export function ChatView({
@@ -273,6 +305,9 @@ export function ChatView({
   rightSidebarOpen = false,
   onToggleRightSidebar,
   onProposalConfirmed,
+  onStopMessage,
+  onAdoptDecision,
+  onOpenVerifyMerge,
 }: ChatViewProps) {
   const { t } = useI18n();
   const [confirmingProposalId, setConfirmingProposalId] = useState<string | null>(
@@ -338,11 +373,29 @@ export function ChatView({
   const channelSeqRef = useRef<Record<string, { img: number; vid: number }>>(
     {},
   );
+  const [optimisticSends, setOptimisticSends] = useState<
+    Record<string, OptimisticSend>
+  >({});
+  const inFlightSendsRef = useRef<Set<string>>(new Set());
+  const slashViewportRef = useRef<HTMLDivElement | null>(null);
+  const mentionViewportRef = useRef<HTMLDivElement | null>(null);
   const activeChannelRef = useRef(channelId);
   activeChannelRef.current = channelId;
+  const activeRepoRef = useRef(repoPath);
+  activeRepoRef.current = repoPath;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const sendScopeKey = `${repoPath ?? ""}::${channelId}`;
 
   const draft = drafts[channelId] ?? "";
-  const sending = Boolean(sendingChannels[channelId]);
+  const optimisticSend = optimisticSends[sendScopeKey];
+  const sending =
+    Boolean(sendingChannels[channelId]) || optimisticSend !== undefined;
   const pendingAttachments = channelAttachments[channelId] ?? [];
   const previewableAttachments = useMemo(
     () =>
@@ -405,6 +458,14 @@ export function ChatView({
   );
 
   const messages = chatState?.messages[channelId] ?? [];
+  // The stored message can arrive before the reply does. Drop the local copy then.
+  const optimisticMessage =
+    optimisticSend &&
+    !messages.some(
+      (m) => m.role === "user" && m.id > optimisticSend.lastMessageId,
+    )
+      ? optimisticSend
+      : null;
   const autoDispatch = chatState?.superagent_auto_dispatch ?? false;
   const routerMode: SuperAgentRouterMode =
     chatState?.superagent_router_mode ?? "auto";
@@ -639,8 +700,18 @@ export function ChatView({
 
   const handleSubmit = async () => {
     const cid = channelId;
+    const originRepo = repoPath;
+    const scopeKey = `${originRepo ?? ""}::${cid}`;
     const rawDraft = drafts[cid] ?? "";
     const attachments = channelAttachments[cid] ?? [];
+    const fileIndexById = new Map<string, number>();
+    let fileSeq = 0;
+    for (const a of attachments) {
+      if (a.kind === "file") {
+        fileSeq += 1;
+        fileIndexById.set(a.ref.id, fileSeq);
+      }
+    }
     const expanded = expandComposerTokens(rawDraft, (kind, id) => {
       if (kind === "mention") {
         const bot = botById.get(id);
@@ -652,32 +723,79 @@ export function ChatView({
       if (kind === "mcp") {
         return `[mcp: ${id}]`;
       }
+      // R1-06: Emit neutral numbered placeholders instead of raw filenames so private
+      // attachment names never leak into public attempt_meta.title or prompt fields.
       const att = attachments.find((a) => a.ref.id === id);
-      return att ? `[${attachmentLabel(att)}]` : "";
+      if (!att) return "";
+      if (att.kind === "image") {
+        return `[${t("chat.inlineImageLabel", { n: att.displayIndex ?? 1 })}]`;
+      }
+      if (att.kind === "video") {
+        return `[${t("chat.inlineVideoLabel", { n: att.displayIndex ?? 1 })}]`;
+      }
+      return `[File #${fileIndexById.get(id) ?? 1}]`;
     }).trim();
     if (
       (!expanded && attachments.length === 0) ||
       !hasToken ||
       isComposerBlocked ||
       sendingChannels[cid] ||
+      inFlightSendsRef.current.has(scopeKey) ||
       (uploadingCounts[cid] ?? 0) > 0
     ) {
       return;
     }
     setMentionOpen(false);
     setMentionQuery(null);
-    if (
-      await onSendMessage(
+    setSlashQuery(null);
+
+    const refs = attachments.map((a) => a.ref);
+    const lastMessageId = (chatState?.messages[cid] ?? []).reduce(
+      (max, m) => Math.max(max, m.id),
+      0,
+    );
+    inFlightSendsRef.current.add(scopeKey);
+    setOptimisticSends((prev) => ({
+      ...prev,
+      [scopeKey]: { text: expanded, attachments: refs, lastMessageId },
+    }));
+    setDraftForChannel(cid, "");
+    setChannelAttachments((prev) => ({ ...prev, [cid]: [] }));
+    channelSeqRef.current[cid] = { img: 0, vid: 0 };
+    setAttachmentVersion((v) => v + 1);
+
+    let sent = false;
+    try {
+      sent = await onSendMessage(
         cid,
         expanded,
-        attachments.length > 0 ? attachments.map((a) => a.ref) : undefined,
-      )
-    ) {
-      setDraftForChannel(cid, (current) => (current === draft ? "" : current));
-      setChannelAttachments((prev) => ({ ...prev, [cid]: [] }));
-      channelSeqRef.current[cid] = { img: 0, vid: 0 };
-      setAttachmentVersion((v) => v + 1);
+        refs.length > 0 ? refs : undefined,
+      );
+    } catch (err) {
+      toast.error(t("chat.sendFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      inFlightSendsRef.current.delete(scopeKey);
+      setOptimisticSends((prev) => {
+        const next = { ...prev };
+        delete next[scopeKey];
+        return next;
+      });
     }
+    // R1-10: Never restore an unsent draft after unmount or repo switch.
+    if (sent || !mountedRef.current || activeRepoRef.current !== originRepo) return;
+
+    // Put the unsent message back in front of anything typed since.
+    setDraftForChannel(cid, (current) =>
+      current.trim() ? `${rawDraft}\n${current}` : rawDraft,
+    );
+    setChannelAttachments((prev) => {
+      const merged = renumberAttachments([...attachments, ...(prev[cid] ?? [])]);
+      channelSeqRef.current[cid] = merged.seq;
+      return { ...prev, [cid]: merged.list };
+    });
+    setAttachmentVersion((v) => v + 1);
   };
 
   const mentionCandidates =
@@ -786,6 +904,20 @@ export function ChatView({
     return out;
   }, [slashQuery, skillsCatalog, settings?.mcp_servers, activeBot?.skills, botSupportsMcpInjection, t]);
 
+  useEffect(() => {
+    if (slashQuery === null) return;
+    slashViewportRef.current
+      ?.querySelector('[data-active="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [slashQuery, slashIndex, slashItems.length]);
+
+  useEffect(() => {
+    if (mentionQuery === null) return;
+    mentionViewportRef.current
+      ?.querySelector('[data-active="true"]')
+      ?.scrollIntoView({ block: "nearest" });
+  }, [mentionQuery, mentionIndex, filteredMentions.length]);
+
   const insertSlashItem = (item: (typeof slashItems)[number]) => {
     if (item.disabled) return;
     const encoded =
@@ -814,14 +946,16 @@ export function ChatView({
     if (!hasToken) return;
     try {
       const res = await gcWorkItemWorkspaces(token, wid, repoPath);
-      if (res.reclaimed > 0) {
-        toast.success(
-          t("chat.gcReclaimed", { id: wid, count: res.reclaimed }),
-        );
+      const summary =
+        res.reclaimed > 0
+          ? t("chat.gcReclaimed", { id: wid, count: res.reclaimed })
+          : t("chat.gcNothing", { id: wid });
+      if (res.skipped.length > 0) {
+        toast.warning(summary, { description: res.skipped.join("\n") });
+      } else if (res.reclaimed > 0) {
+        toast.success(summary);
       } else {
-        toast.info(
-          res.skipped[0] || t("chat.gcNothing", { id: wid }),
-        );
+        toast.info(summary);
       }
     } catch (err) {
       toast.error(t("chat.gcFailed"), {
@@ -887,7 +1021,7 @@ export function ChatView({
     e.preventDefault();
     dragCounterRef.current = 0;
     setIsDraggingFiles(false);
-    if (!hasToken || sending || isUploading || !e.dataTransfer?.files?.length) return;
+    if (!hasToken || isUploading || !e.dataTransfer?.files?.length) return;
     const files: File[] = [];
     const items = Array.from(e.dataTransfer.items ?? []);
     if (items.length > 0) {
@@ -1175,16 +1309,24 @@ export function ChatView({
       ) : (
         <>
           {/* Stream */}
-          <Conversation itemCount={messages.length} autoStick>
+          <Conversation
+            itemCount={messages.length + (optimisticMessage ? 1 : 0)}
+            autoStick
+          >
             <ConversationContent
               key={channelId}
               className={
-                messages.length === 0 && !(isBotDm && botThreads.length > 0)
+                messages.length === 0 &&
+                !optimisticMessage &&
+                !(isBotDm && botThreads.length > 0)
                   ? "min-h-full justify-center"
                   : undefined
               }
             >
-              {messages.length === 0 && isBotDm && botThreads.length > 0 ? (
+              {messages.length === 0 && optimisticMessage ? null : messages.length ===
+                  0 &&
+                isBotDm &&
+                botThreads.length > 0 ? (
                 <div
                   data-testid="bot-pending-sessions"
                   className="mx-auto flex w-full max-w-2xl flex-col gap-3 py-4"
@@ -1211,6 +1353,9 @@ export function ChatView({
                         }}
                         onApprove={onApprove}
                         onVerifyMerge={onVerifyMerge}
+                        onOpenVerifyMerge={onOpenVerifyMerge}
+                        onAdoptDecision={onAdoptDecision}
+                        token={token}
                       />
                     ))}
                   </div>
@@ -1279,6 +1424,7 @@ export function ChatView({
                       views={views}
                       settings={settings}
                       botById={botById}
+                      bots={allBots}
                       token={token}
                       repoPath={repoPath}
                       hasToken={hasToken}
@@ -1288,6 +1434,8 @@ export function ChatView({
                       onOpenWorkItem={onOpenWorkItem}
                       onApprove={onApprove}
                       onVerifyMerge={onVerifyMerge}
+                      onOpenVerifyMerge={onOpenVerifyMerge}
+                      onAdoptDecision={onAdoptDecision}
                       onPreviewImage={(src, filename, bytes) =>
                         setPreviewModal({
                           label: filename,
@@ -1300,6 +1448,24 @@ export function ChatView({
                     />
                   </motion.div>
                 ))
+              )}
+
+              {optimisticMessage && (
+                <Message from="user">
+                  <div
+                    data-testid="optimistic-user-message"
+                    aria-busy="true"
+                    className="flex min-w-0 max-w-full flex-1 flex-col items-end opacity-70"
+                  >
+                    <RichUserMessage
+                      text={optimisticMessage.text}
+                      attachments={optimisticMessage.attachments}
+                      token={token}
+                      repoPath={repoPath}
+                      bots={allBots}
+                    />
+                  </div>
+                </Message>
               )}
 
               {sending && (
@@ -1344,9 +1510,13 @@ export function ChatView({
                           {proposal.specialist.role}
                         </span>
                       </div>
-                      <p className="line-clamp-1 text-[11px] text-fg-subtle">
-                        {proposal.summary || proposal.specialist.instructions}
-                      </p>
+                      <div className="max-h-24 overflow-y-auto text-[11px] text-fg-subtle thin-scroll">
+                        <SafeMarkdown
+                          text={
+                            proposal.summary || proposal.specialist.instructions
+                          }
+                        />
+                      </div>
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-fg-subtle">
                         <Badge variant="neutral" className="text-[10px]">
                           {t("chat.botProposalTier")}: {tierLabel}
@@ -1388,7 +1558,11 @@ export function ChatView({
               data-testid="slash-picker"
               className="absolute bottom-full left-0 z-40 mb-2 w-80 overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-lg"
             >
-              <ScrollArea className="max-h-56" viewportClassName="[&>div]:!block">
+              <ScrollArea
+                className="max-h-56"
+                viewportRef={slashViewportRef}
+                viewportClassName="[&>div]:!block"
+              >
                 {slashItems.length === 0 ? (
                   <div className="px-2.5 py-2 text-[11px] text-fg-subtle">
                     {t("chat.slashEmpty")}
@@ -1400,6 +1574,7 @@ export function ChatView({
                       variant="ghost"
                       type="button"
                       disabled={item.disabled}
+                      data-active={idx === slashIndex ? "true" : undefined}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => insertSlashItem(item)}
                       className={cn(
@@ -1437,7 +1612,11 @@ export function ChatView({
               data-testid="mention-picker"
               className="absolute bottom-full left-0 z-40 mb-2 w-72 overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-lg"
             >
-              <ScrollArea className="max-h-56" viewportClassName="[&>div]:!block">
+              <ScrollArea
+                className="max-h-56"
+                viewportRef={mentionViewportRef}
+                viewportClassName="[&>div]:!block"
+              >
                 {filteredMentions.length === 0 ? (
                   <div className="px-2.5 py-2 text-[11px] text-fg-subtle">
                     {t("common.none")}
@@ -1449,6 +1628,7 @@ export function ChatView({
                       variant="ghost"
                       type="button"
                       data-testid={`mention-option-${bot.id}`}
+                      data-active={idx === mentionIndex ? "true" : undefined}
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={() => insertMentionFromTrigger(bot)}
                       className={cn(
@@ -1577,7 +1757,7 @@ export function ChatView({
               resolveToken={resolveComposerToken}
               onClickToken={handleClickInlineToken}
               onPasteFiles={(files) => {
-                if (hasToken && !sending) void uploadAttachmentFiles(files);
+                if (hasToken) void uploadAttachmentFiles(files);
               }}
               onMentionTriggerChange={(trig) => {
                 setMentionQuery(trig ? trig.query : null);
@@ -1670,7 +1850,7 @@ export function ChatView({
                 setMentionQuery(null);
               }}
               onSubmitShortcut={() => void handleSubmit()}
-              disabled={!hasToken || sending}
+              disabled={!hasToken}
               placeholder={
                 !hasToken ? t("common.readonlyTooltip") : placeholder
               }
@@ -1936,7 +2116,14 @@ export function ChatView({
                   sending ||
                   isUploading
                 }
-                ariaLabel={t("chat.send")}
+                onStop={
+                  sending && hasToken && onStopMessage
+                    ? () => onStopMessage(channelId)
+                    : undefined
+                }
+                ariaLabel={
+                  sending && onStopMessage ? t("chat.stop") : t("chat.send")
+                }
               />
             </PromptInputToolbar>
           </PromptInput>
@@ -2011,6 +2198,7 @@ function ChatMessageRow({
   views,
   settings,
   botById,
+  bots,
   token,
   repoPath,
   hasToken,
@@ -2020,12 +2208,15 @@ function ChatMessageRow({
   onOpenWorkItem,
   onApprove,
   onVerifyMerge,
+  onOpenVerifyMerge,
+  onAdoptDecision,
   onPreviewImage,
 }: {
   message: ChatMessage;
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
   botById: Map<string, BotProfile>;
+  bots: BotProfile[];
   token: string | null;
   repoPath: string | null;
   hasToken: boolean;
@@ -2035,6 +2226,8 @@ function ChatMessageRow({
   onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
   onApprove: (item: InboxItem) => void;
   onVerifyMerge: (attemptId: number) => void;
+  onOpenVerifyMerge?: (attemptId: number) => void;
+  onAdoptDecision?: (attemptId: number) => void | Promise<void>;
   onPreviewImage?: (src: string, filename: string, bytes: number) => void;
 }) {
   const { t } = useI18n();
@@ -2092,48 +2285,44 @@ function ChatMessageRow({
             </span>
           </div>
         )}
-        <MessageContent
-          from={isUser ? "user" : "assistant"}
-          text={message.content}
-        />
-        {message.attachments && message.attachments.length > 0 && (
-          <div
-            data-testid={`message-attachments-${message.id}`}
-            className={cn(
-              "flex flex-wrap gap-2",
-              isUser && "justify-end",
-            )}
-          >
-            {message.attachments.map((att) => {
-              if (att.is_image) {
-                return (
-                  <AuthenticatedAttachmentImage
+        {isUser ? (
+          <RichUserMessage
+            text={message.content}
+            attachments={message.attachments}
+            token={token}
+            repoPath={repoPath}
+            bots={bots}
+          />
+        ) : (
+          <>
+            <MessageContent from="assistant" text={message.content} />
+            {message.attachments && message.attachments.length > 0 && (
+              <div
+                data-testid={`message-attachments-${message.id}`}
+                className="flex flex-wrap gap-2"
+              >
+                {message.attachments.map((att) => (
+                  <AttachmentPreview
                     key={att.id}
                     attachment={att}
                     token={token}
                     repoPath={repoPath}
                     onPreview={onPreviewImage}
                   />
-                );
-              }
-              return (
-                <Badge
-                  key={att.id}
-                  variant="neutral"
-                  className="gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-normal"
-                >
-                  <Paperclip className="h-3 w-3 shrink-0" />
-                  <span className="max-w-[200px] truncate">{att.filename}</span>
-                </Badge>
-              );
-            })}
-          </div>
+                ))}
+              </div>
+            )}
+          </>
         )}
         <MessageActions className="-mt-1 h-5">
           {isUser && (
             <span className="text-[10px] text-muted-foreground">{relTime}</span>
           )}
-          <MessageCopyAction text={message.content} />
+          <MessageCopyAction
+            text={
+              isUser ? stripAttachmentMarkers(message.content) : message.content
+            }
+          />
         </MessageActions>
 
         {/* Inline SuperAgent Dispatch Plan card (F-02 exact schema) */}
@@ -2173,103 +2362,15 @@ function ChatMessageRow({
                 onOpen={(aid) => onOpenWorkItem(wiId, aid)}
                 onApprove={onApprove}
                 onVerifyMerge={onVerifyMerge}
+                onOpenVerifyMerge={onOpenVerifyMerge}
+                onAdoptDecision={onAdoptDecision}
+                token={token}
               />
             ))}
           </div>
         )}
       </div>
     </Message>
-  );
-}
-
-function AuthenticatedAttachmentImage({
-  attachment,
-  token,
-  repoPath,
-  onPreview,
-}: {
-  attachment: ChatAttachmentRef;
-  token: string | null;
-  repoPath: string | null;
-  onPreview?: (src: string, filename: string, bytes: number) => void;
-}) {
-  const [dataUrl, setDataUrl] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    let reader: FileReader | null = null;
-    let cancelled = false;
-    setDataUrl(null);
-    setFailed(false);
-    const url =
-      attachment.url ||
-      `/api/v1/chat/attachments/${encodeURIComponent(attachment.file)}`;
-    fetchChatAttachmentBlob(url, token, repoPath, controller.signal)
-      .then((blob) => {
-        if (cancelled) return;
-        const mime = (blob.type || attachment.mime_type || "").toLowerCase();
-        if (!mime.startsWith("image/") || mime.includes("svg")) {
-          setFailed(true);
-          return;
-        }
-        const safeBlob =
-          blob.type && blob.type.toLowerCase().startsWith("image/")
-            ? blob
-            : new Blob([blob], { type: mime });
-        reader = new FileReader();
-        reader.onload = () => {
-          if (cancelled) return;
-          if (
-            typeof reader?.result === "string" &&
-            reader.result.startsWith("data:image/")
-          ) {
-            setDataUrl(reader.result);
-          } else {
-            setFailed(true);
-          }
-        };
-        reader.onerror = () => {
-          if (!cancelled) setFailed(true);
-        };
-        reader.readAsDataURL(safeBlob);
-      })
-      .catch(() => {
-        if (!cancelled && !controller.signal.aborted) {
-          setFailed(true);
-        }
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-      if (reader && reader.readyState === FileReader.LOADING) {
-        reader.abort();
-      }
-    };
-  }, [attachment.file, attachment.url, attachment.mime_type, token, repoPath]);
-
-  if (failed || !dataUrl) {
-    return (
-      <Badge
-        variant="neutral"
-        className="gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-normal"
-      >
-        <Paperclip className="h-3 w-3 shrink-0" />
-        <span className="max-w-[200px] truncate">{attachment.filename}</span>
-      </Badge>
-    );
-  }
-
-  return (
-    <img
-      src={dataUrl}
-      alt={attachment.filename}
-      onClick={() => onPreview?.(dataUrl, attachment.filename, attachment.bytes)}
-      className={cn(
-        "max-h-56 max-w-full rounded-xl border border-border object-contain",
-        onPreview && "cursor-zoom-in transition-opacity hover:opacity-90",
-      )}
-    />
   );
 }
 
@@ -2301,6 +2402,7 @@ function DispatchPlanCard({
   const engineLabel =
     plan.router_engine === "rule" ? t("chat.engineRule") : t("chat.engineLlm");
 
+  const description = plan.denoised_summary || plan.rationale;
   const steps = plan.steps ?? [];
   const allDispatched =
     steps.length > 0 && steps.every((s) => s.status === "dispatched");
@@ -2322,9 +2424,9 @@ function DispatchPlanCard({
             <FlowArrow size={16} />
             <span className="min-w-0 flex-1 truncate text-left">
               {modeLabel} ·{" "}
-              {plan.denoised_summary ||
-                plan.rationale ||
-                t("chat.denoisedIntent")}
+              {description
+                ? stripMarkdown(description)
+                : t("chat.denoisedIntent")}
             </span>
             {pendingConfirmation && (
               <Badge variant="warn">{t("chat.awaitingConfirm")}</Badge>
@@ -2337,16 +2439,14 @@ function DispatchPlanCard({
         </CollapsibleTrigger>
         <CollapsibleContent className="flex flex-col gap-2.5 px-3 pb-3 text-xs leading-relaxed text-muted-foreground data-[state=closed]:hidden">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span>
-              {engineLabel} ·{" "}
-              {plan.denoised_summary || plan.rationale || modeLabel}
-            </span>
+            <span>{engineLabel}</span>
             {plan.fallback_reason && (
               <Badge variant="neutral" className="font-mono text-[10px]">
                 {t("chat.routerFallback", { reason: plan.fallback_reason })}
               </Badge>
             )}
           </div>
+          {description && <SafeMarkdown text={description} />}
           {steps.length > 0 && (
             <ChainOfThought defaultOpen={pendingConfirmation}>
               <ChainOfThoughtHeader>
@@ -2357,10 +2457,10 @@ function DispatchPlanCard({
                   const bot = botById.get(step.bot_id);
                   const labelName = step.bot_name || bot?.name || step.bot_id;
                   const status =
-                    step.status === "dispatched"
-                      ? "complete"
-                      : step.status === "failed"
-                        ? "pending"
+                    step.status === "failed" || step.error
+                      ? "error"
+                      : step.status === "dispatched"
+                        ? "complete"
                         : pendingConfirmation
                           ? "pending"
                           : "active";
@@ -2555,9 +2655,7 @@ function OptionComparisonCard({
                 </div>
               )}
 
-              <p className="line-clamp-4 whitespace-pre-wrap break-words text-[11px] leading-relaxed text-muted-foreground">
-                {opt.summary}
-              </p>
+              <OptionSummary text={opt.summary} />
 
               {opt.changed_files.length > 0 && (
                 <div className="flex flex-wrap gap-1">
@@ -2612,6 +2710,44 @@ function OptionComparisonCard({
   );
 }
 
+const OPTION_SUMMARY_PREVIEW_CHARS = 220;
+
+function OptionSummary({ text }: { text: string }) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const plain = useMemo(() => stripMarkdown(text), [text]);
+  const bodyClass =
+    "break-words text-[11px] leading-relaxed text-muted-foreground";
+
+  if (plain.length <= OPTION_SUMMARY_PREVIEW_CHARS) {
+    return (
+      <div className={bodyClass}>
+        <SafeMarkdown text={text} />
+      </div>
+    );
+  }
+  return (
+    <Collapsible open={open} onOpenChange={setOpen}>
+      {!open && <p className={cn("line-clamp-4", bodyClass)}>{plain}</p>}
+      <CollapsibleContent className={bodyClass}>
+        <SafeMarkdown text={text} />
+      </CollapsibleContent>
+      <CollapsibleTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="mt-1 h-6 gap-1 px-1.5 text-[10px] font-normal"
+        >
+          <CaretDown
+            className={cn("h-3 w-3 transition-transform", open && "rotate-180")}
+          />
+          {t("inspector.tabDetails")}
+        </Button>
+      </CollapsibleTrigger>
+    </Collapsible>
+  );
+}
+
 function LinkedWorkItemCard({
   workItemId,
   views,
@@ -2621,6 +2757,9 @@ function LinkedWorkItemCard({
   onOpen,
   onApprove,
   onVerifyMerge,
+  onOpenVerifyMerge,
+  onAdoptDecision,
+  token,
 }: {
   workItemId: number;
   views: ViewsSnapshot | null;
@@ -2630,8 +2769,12 @@ function LinkedWorkItemCard({
   onOpen: (attemptId?: number) => void;
   onApprove: (item: InboxItem) => void;
   onVerifyMerge: (attemptId: number) => void;
+  onOpenVerifyMerge?: (attemptId: number) => void;
+  onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  token: string | null;
 }) {
   const { t } = useI18n();
+  const [adopting, setAdopting] = useState(false);
   const wi = views?.diffs.work_items[String(workItemId)];
   const attemptIds = getAttemptIdsForWorkItem(views, workItemId);
   const activeAid =
@@ -2675,21 +2818,42 @@ function LinkedWorkItemCard({
   const isDone = attStateNorm === "integrated" || attStateNorm === "succeeded";
   const isFailed = attStateNorm === "failed";
 
-  // F-14: Strict gating for Verify & Merge (mergeable state AND verify recipe configured).
+  // The recipe dialog can supply a missing recipe. The direct request cannot.
   const hasVerifyRecipe = Boolean(
     meta?.verify_program?.trim() || settings?.default_verify_program?.trim(),
   );
-  const isMergeableState =
-    attStateNorm === "readytomerge" ||
-    attStateNorm === "candidateready" ||
-    attStateNorm === "waitinghuman";
+  const readiness =
+    activeAid !== undefined ? getAttemptMergeReadiness(views, activeAid) : null;
   const canVerifyMerge =
-    activeAid !== undefined &&
-    !isRunning &&
-    !isReviewing &&
-    !approvableAttention &&
-    isMergeableState &&
-    hasVerifyRecipe;
+    Boolean(readiness?.canVerifyMerge) &&
+    (onOpenVerifyMerge !== undefined || hasVerifyRecipe);
+  const canAdopt = Boolean(readiness?.canAdopt);
+
+  const handleAdopt = async (attemptId: number) => {
+    if (adopting) return;
+    setAdopting(true);
+    try {
+      if (onAdoptDecision) {
+        await onAdoptDecision(attemptId);
+      } else if (views) {
+        await adoptWorkItemOption(
+          token,
+          workItemId,
+          attemptId,
+          views.repo_path,
+          true,
+          { expectedRepoPath: views.repo_path },
+        );
+        toast.success(t("thread.adoptedToast", { id: workItemId }));
+      }
+    } catch (err) {
+      toast.error(t("thread.adoptFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setAdopting(false);
+    }
+  };
 
   const spoken = humanizeAttemptSummary(t, {
     state: diff?.state ?? wi?.state ?? "Queued",
@@ -2758,7 +2922,13 @@ function LinkedWorkItemCard({
         )}
       </div>
 
-      {(approvableAttention || canVerifyMerge) && (
+      {canAdopt && (
+        <div className="text-[11px] text-fg-muted">
+          {t("merge.reasonNoCode")}
+        </div>
+      )}
+
+      {(approvableAttention || canVerifyMerge || canAdopt) && (
         <ConfirmationActions>
           {approvableAttention && (
             <ConfirmationAction
@@ -2774,10 +2944,24 @@ function LinkedWorkItemCard({
             <ConfirmationAction
               variant="outline"
               disabled={!hasToken || busyAction !== null}
-              onClick={() => onVerifyMerge(activeAid)}
+              onClick={() => (onOpenVerifyMerge ?? onVerifyMerge)(activeAid)}
             >
               <GitMerge className="h-3.5 w-3.5" />
               {t("inbox.verifyMergeAction")}
+            </ConfirmationAction>
+          )}
+          {canAdopt && activeAid !== undefined && (
+            <ConfirmationAction
+              variant="success"
+              disabled={!hasToken || busyAction !== null || adopting}
+              onClick={() => void handleAdopt(activeAid)}
+            >
+              {adopting ? (
+                <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <CheckCircle className="h-3.5 w-3.5" />
+              )}
+              {adopting ? t("verifyMerge.adopting") : t("verifyMerge.adopt")}
             </ConfirmationAction>
           )}
         </ConfirmationActions>

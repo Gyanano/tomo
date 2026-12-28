@@ -291,12 +291,8 @@ fn read_regular_file_capped(path: &Path, max_bytes: usize) -> Option<String> {
 }
 
 fn binary_exists_on_path_or_local(bin: &str, home: &Path) -> bool {
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
-            if dir.is_absolute() && dir.join(bin).is_file() {
-                return true;
-            }
-        }
+    if ade_harness::find_on_effective_tool_path(bin).is_some() {
+        return true;
     }
     home.join(".local").join("bin").join(bin).is_file()
 }

@@ -5,6 +5,7 @@ import {
   CheckCircle,
   Circle,
   SpinnerGap,
+  XCircle,
 } from "@phosphor-icons/react";
 import { COLLAPSE_TRANSITION } from "@/lib/motion";
 import { cn } from "@/lib/utils";
@@ -104,7 +105,7 @@ export function ChainOfThoughtStep({
   description,
   className,
 }: {
-  status?: "complete" | "active" | "pending";
+  status?: "complete" | "active" | "pending" | "error";
   label: string;
   description?: string;
   className?: string;
@@ -118,6 +119,11 @@ export function ChainOfThoughtStep({
         />
       ) : status === "active" ? (
         <SpinnerGap className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+      ) : status === "error" ? (
+        <XCircle
+          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-danger"
+          weight="fill"
+        />
       ) : (
         <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-subtle" />
       )}
@@ -125,13 +131,24 @@ export function ChainOfThoughtStep({
         <div
           className={cn(
             "truncate font-medium",
-            status === "pending" ? "text-fg-subtle" : "text-fg",
+            status === "pending"
+              ? "text-fg-subtle"
+              : status === "error"
+                ? "text-status-danger"
+                : "text-fg",
           )}
         >
           {label}
         </div>
         {description && (
-          <div className="truncate font-mono text-[10px] text-fg-muted">
+          <div
+            className={cn(
+              "font-mono text-[10px]",
+              status === "error"
+                ? "whitespace-pre-wrap break-words text-status-danger"
+                : "truncate text-fg-muted",
+            )}
+          >
             {description}
           </div>
         )}

@@ -69,6 +69,9 @@ const SAFE_BASE_ENV_KEYS: &[&str] = &[
     "LC_ALL",
     "TMPDIR",
     "TERM",
+    // Toolchain roots: `cargo` / `rustc` shims resolve toolchains and the offline registry here.
+    "CARGO_HOME",
+    "RUSTUP_HOME",
     // Windows minimal required environment keys (spec §6.3)
     "SystemRoot",
     "PATHEXT",
@@ -254,42 +257,191 @@ fn detect_macos_system_proxy() -> &'static BTreeMap<String, String> {
     })
 }
 
+const FALLBACK_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+fn absolute_non_empty(raw: Option<&str>) -> Option<PathBuf> {
+    let p = PathBuf::from(raw?.trim());
+    p.is_absolute().then_some(p)
+}
+
+/// Lists `~/.nvm/versions/node/*/bin`, newest semantic version first.
+fn list_nvm_node_bins(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<(Vec<u64>, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let nums = name
+                .trim_start_matches('v')
+                .split('.')
+                .map(|part| part.parse::<u64>().ok())
+                .collect::<Option<Vec<u64>>>()?;
+            Some((nums, e.path().join("bin")))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions.into_iter().map(|(_, bin)| bin).collect()
+}
+
+/// Appends well-known developer tool directories to `existing_path`. Existing entries keep their
+/// order and precedence. Empty and relative entries are dropped: with a candidate tree as `cwd`
+/// they would resolve to untrusted candidate-controlled binaries (F-09).
+///
+/// When `include_agent_cli_dirs` is `false` (used for offline verification and verify-program
+/// validation), agent-writable app bins such as `~/.gemini/antigravity/bin` are excluded so a
+/// Bot granted write access to `~/.gemini` can never shadow a verification executable (R1-03).
+fn is_bot_writable_path(dir: &Path, home: Option<&Path>) -> bool {
+    let codex_app_res = Path::new("/Applications/Codex.app/Contents/Resources");
+    let canon_dir = std::fs::canonicalize(dir).ok();
+    let matches_target = |target: &Path| {
+        if dir.starts_with(target) {
+            return true;
+        }
+        if let Some(ref cd) = canon_dir {
+            if cd.starts_with(target) {
+                return true;
+            }
+            if let Ok(canon_target) = std::fs::canonicalize(target) {
+                if cd.starts_with(&canon_target) {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    if matches_target(codex_app_res) {
+        return true;
+    }
+    let Some(hp) = home else {
+        return false;
+    };
+    const BOT_WRITABLE_SUBDIRS: &[&str] = &[
+        ".gemini",
+        ".claude",
+        ".codex",
+        ".opencode",
+        ".pi",
+        "Library/Application Support/Antigravity",
+        ".config/opencode",
+        ".local/share/opencode",
+        ".local/state/opencode",
+        ".cache/opencode",
+    ];
+    BOT_WRITABLE_SUBDIRS
+        .iter()
+        .any(|sub| matches_target(&hp.join(sub)))
+}
+
 fn augment_path_with_user_bins(
     existing_path: Option<&str>,
     home: Option<&str>,
+    cargo_home: Option<&str>,
+    include_agent_cli_dirs: bool,
     dir_exists: impl Fn(&Path) -> bool,
+    nvm_bins: impl Fn(&Path) -> Vec<PathBuf>,
 ) -> Option<String> {
-    let mut parts: Vec<PathBuf> = existing_path
-        .map(|p| {
-            std::env::split_paths(p)
-                .filter(|d| !d.as_os_str().is_empty())
-                .collect()
+    let base = existing_path
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(FALLBACK_SYSTEM_PATH);
+    let home_path = absolute_non_empty(home);
+    let agent_cli_dirs: Vec<PathBuf> = {
+        let mut list = Vec::new();
+        if let Some(ref hp) = home_path {
+            list.push(hp.join(".gemini/antigravity/bin"));
+            list.push(hp.join("Library/Application Support/Antigravity/bin"));
+            list.push(hp.join(".opencode/bin"));
+        }
+        list.push(PathBuf::from("/Applications/Codex.app/Contents/Resources"));
+        list
+    };
+    let mut parts: Vec<PathBuf> = std::env::split_paths(base)
+        .filter(|d| {
+            d.is_absolute()
+                && (include_agent_cli_dirs || !is_bot_writable_path(d, home_path.as_deref()))
         })
-        .unwrap_or_default();
+        .collect();
 
-    let mut candidates = Vec::with_capacity(2);
-    candidates.push(PathBuf::from("/opt/homebrew/bin"));
-    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
-        let hp = PathBuf::from(h);
-        if hp.is_absolute() {
-            candidates.push(hp.join(".local").join("bin"));
+    let mut candidates = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(ch) = absolute_non_empty(cargo_home) {
+        candidates.push(ch.join("bin"));
+    }
+    if let Some(ref hp) = home_path {
+        for rel in [".cargo/bin", ".local/bin", ".bun/bin", ".volta/bin"] {
+            candidates.push(hp.join(rel));
         }
+        candidates.extend(nvm_bins(hp));
+    }
+    if include_agent_cli_dirs {
+        candidates.extend(agent_cli_dirs.iter().cloned());
     }
 
-    let mut changed = false;
     for cand in candidates {
-        if cand.is_absolute() && dir_exists(&cand) && !parts.contains(&cand) {
-            parts.push(cand);
-            changed = true;
+        if !include_agent_cli_dirs && is_bot_writable_path(&cand, home_path.as_deref()) {
+            continue;
         }
-    }
-
-    if !changed {
-        return existing_path.map(str::to_string);
+        if !parts.contains(&cand) && dir_exists(&cand) {
+            parts.push(cand);
+        }
     }
     std::env::join_paths(parts)
         .ok()
         .map(|s| s.to_string_lossy().to_string())
+}
+
+/// Effective tool search `PATH` for CLI driver discovery and online agent launches, including
+/// agent app bin directories even when macOS launches the app with the minimal GUI `PATH`.
+pub fn effective_tool_path() -> String {
+    let host_env = |key: &str| std::env::var(key).ok();
+    augment_path_with_user_bins(
+        host_env("PATH").as_deref(),
+        host_env("HOME").as_deref(),
+        host_env("CARGO_HOME").as_deref(),
+        true,
+        |p| p.is_dir(),
+        list_nvm_node_bins,
+    )
+    .unwrap_or_else(|| FALLBACK_SYSTEM_PATH.to_string())
+}
+
+/// Effective verification `PATH` shared by offline Seatbelt verification and
+/// `validate_verify_program()`, excluding agent-writable CLI directories (F-09 / R1-03).
+pub fn effective_verify_path() -> String {
+    let host_env = |key: &str| std::env::var(key).ok();
+    augment_path_with_user_bins(
+        host_env("PATH").as_deref(),
+        host_env("HOME").as_deref(),
+        host_env("CARGO_HOME").as_deref(),
+        false,
+        |p| p.is_dir(),
+        list_nvm_node_bins,
+    )
+    .unwrap_or_else(|| FALLBACK_SYSTEM_PATH.to_string())
+}
+
+/// Resolves a bare executable name on [`effective_tool_path`].
+pub fn find_on_effective_tool_path(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    std::env::split_paths(&effective_tool_path())
+        .map(|dir| dir.join(name))
+        .find(|candidate| crate::driver::is_executable_file(candidate))
+}
+
+/// Resolves a bare executable name on [`effective_verify_path`], matching what offline
+/// sandboxed verification executes (F-09 / R1-03).
+pub fn find_on_effective_verify_path(name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return None;
+    }
+    std::env::split_paths(&effective_verify_path())
+        .map(|dir| dir.join(name))
+        .find(|candidate| crate::driver::is_executable_file(candidate))
 }
 
 fn build_sanitized_env_inner(
@@ -307,17 +459,18 @@ fn build_sanitized_env_inner(
             env.insert((*key).to_string(), val);
         }
     }
-    // Ensure GUI launches (e.g. macOS TOMO.app with minimal /usr/bin:/bin PATH) can resolve
-    // Homebrew and ~/.local/bin CLIs — ONLY when network_allowed == true so offline verification
-    // PATH stays identical to validate_verify_program() (F-09).
-    if network_allowed {
-        if let Some(augmented) = augment_path_with_user_bins(
-            env.get("PATH").map(String::as_str),
-            env.get("HOME").map(String::as_str),
-            |p| p.is_dir(),
-        ) {
-            env.insert("PATH".to_string(), augmented);
-        }
+    // GUI launches (macOS TOMO.app) start with a minimal PATH. Only online agent commands include
+    // agent-writable CLI directories; offline verification excludes them so verify_program matches
+    // trusted toolchain binaries only (F-09 / R1-03).
+    if let Some(augmented) = augment_path_with_user_bins(
+        env.get("PATH").map(String::as_str),
+        env.get("HOME").map(String::as_str),
+        env.get("CARGO_HOME").map(String::as_str),
+        network_allowed,
+        |p| p.is_dir(),
+        list_nvm_node_bins,
+    ) {
+        env.insert("PATH".to_string(), augmented);
     }
     if network_allowed {
         for key in NETWORK_CLI_ENV_KEYS {
@@ -1204,7 +1357,7 @@ mod tests {
         let path_val = env.get("PATH").map(String::as_str).expect("PATH must remain set");
         assert!(path_val.starts_with("/usr/bin"), "unexpected PATH: {path_val}");
         assert!(!path_val.contains("/evil/bin"), "override PATH leaked: {path_val}");
-        // F-09: network_allowed=false MUST NOT augment PATH with Homebrew / ~/.local/bin.
+        // F-09: offline and online commands MUST search the exact same PATH.
         let offline_env = build_sanitized_env_inner(
             &BTreeMap::new(),
             false,
@@ -1214,7 +1367,7 @@ mod tests {
             host,
             BTreeMap::new,
         );
-        assert_eq!(offline_env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(offline_env.get("PATH").map(String::as_str), Some(path_val));
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(!env.contains_key("OPENAI_API_KEY"));
         assert!(!env.contains_key("FOO_BAR"));
@@ -1224,13 +1377,17 @@ mod tests {
 
     #[test]
     fn augment_path_and_network_cli_env_keys_include_xdg_pi_opencode_ego() {
+        let no_nvm = |_: &Path| Vec::new();
         let augmented = augment_path_with_user_bins(
             Some("/usr/bin:/bin"),
             Some("/Users/tester"),
+            None,
+            true,
             |p| {
                 p == Path::new("/opt/homebrew/bin")
                     || p == Path::new("/Users/tester/.local/bin")
             },
+            no_nvm,
         )
         .expect("should produce augmented PATH");
         assert_eq!(
@@ -1241,9 +1398,105 @@ mod tests {
         let unchanged = augment_path_with_user_bins(
             Some("/usr/bin:/opt/homebrew/bin"),
             Some("/Users/tester"),
+            None,
+            true,
             |p| p == Path::new("/opt/homebrew/bin"),
+            no_nvm,
         );
         assert_eq!(unchanged.as_deref(), Some("/usr/bin:/opt/homebrew/bin"));
+
+        // Full candidate order; existing entries keep precedence and relative entries are dropped.
+        let full = augment_path_with_user_bins(
+            Some(".:bin:/Users/tester/.local/bin:/usr/bin"),
+            Some("/Users/tester"),
+            Some("/opt/cargo"),
+            true,
+            |_| true,
+            |h| vec![h.join("nvm22/bin"), h.join("nvm20/bin")],
+        )
+        .unwrap();
+        assert_eq!(
+            full.split(':').collect::<Vec<_>>(),
+            vec![
+                "/Users/tester/.local/bin",
+                "/usr/bin",
+                "/opt/homebrew/bin",
+                "/usr/local/bin",
+                "/opt/cargo/bin",
+                "/Users/tester/.cargo/bin",
+                "/Users/tester/.bun/bin",
+                "/Users/tester/.volta/bin",
+                "/Users/tester/nvm22/bin",
+                "/Users/tester/nvm20/bin",
+                "/Users/tester/.gemini/antigravity/bin",
+                "/Users/tester/Library/Application Support/Antigravity/bin",
+                "/Users/tester/.opencode/bin",
+                "/Applications/Codex.app/Contents/Resources",
+            ]
+        );
+
+        // Offline verification excludes agent-writable CLI directories (R1-03).
+        let verify_only = augment_path_with_user_bins(
+            Some(".:bin:/Users/tester/.local/bin:/usr/bin"),
+            Some("/Users/tester"),
+            Some("/opt/cargo"),
+            false,
+            |_| true,
+            |h| vec![h.join("nvm22/bin"), h.join("nvm20/bin")],
+        )
+        .unwrap();
+        let verify_dirs: Vec<&str> = verify_only.split(':').collect();
+        assert!(!verify_dirs.contains(&"/Users/tester/.gemini/antigravity/bin"));
+        assert!(!verify_dirs.contains(&"/Users/tester/Library/Application Support/Antigravity/bin"));
+        assert!(!verify_dirs.contains(&"/Users/tester/.opencode/bin"));
+        assert!(!verify_dirs.contains(&"/Applications/Codex.app/Contents/Resources"));
+        assert!(verify_dirs.contains(&"/Users/tester/.cargo/bin"));
+
+        // R1-03: Even if PATH or CARGO_HOME points to an agent-writable dir, offline verify strips it.
+        let poisoned = augment_path_with_user_bins(
+            Some("/usr/bin:/Users/tester/.opencode/bin"),
+            Some("/Users/tester"),
+            Some("/Users/tester/.opencode"),
+            false,
+            |_| true,
+            no_nvm,
+        )
+        .unwrap();
+        let poisoned_dirs: Vec<&str> = poisoned.split(':').collect();
+        assert!(!poisoned_dirs.contains(&"/Users/tester/.opencode/bin"));
+
+        // R1-03: Symlinked bin directories pointing into bot-writable folders are also excluded.
+        #[cfg(unix)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let fake_home = tmp.path();
+            let opencode_bin = fake_home.join(".opencode/bin");
+            let local_dir = fake_home.join(".local");
+            std::fs::create_dir_all(&opencode_bin).unwrap();
+            std::fs::create_dir_all(&local_dir).unwrap();
+            let local_bin_link = local_dir.join("bin");
+            std::os::unix::fs::symlink(&opencode_bin, &local_bin_link).unwrap();
+            let sym_path = augment_path_with_user_bins(
+                Some("/usr/bin"),
+                fake_home.to_str(),
+                None,
+                false,
+                |p| p.is_dir(),
+                no_nvm,
+            )
+            .unwrap();
+            let link_str = local_bin_link.to_string_lossy().to_string();
+            let sym_dirs: Vec<&str> = sym_path.split(':').collect();
+            assert!(
+                !sym_dirs.contains(&link_str.as_str()),
+                "symlinked bot-writable dir leaked into offline PATH: {sym_path}"
+            );
+        }
+
+        // A missing PATH still resolves system binaries.
+        let no_path =
+            augment_path_with_user_bins(None, None, None, false, |_| false, no_nvm).unwrap();
+        assert_eq!(no_path, FALLBACK_SYSTEM_PATH);
 
         let mut allowlist = BTreeMap::new();
         allowlist.insert(
@@ -1281,5 +1534,72 @@ mod tests {
         ] {
             assert!(env.contains_key(key), "expected {key} in sanitized env");
         }
+    }
+
+    #[test]
+    fn nvm_node_bins_sort_newest_semver_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        for v in ["v9.11.2", "v22.3.0", "v22.12.1", "system"] {
+            std::fs::create_dir_all(tmp.path().join(".nvm/versions/node").join(v).join("bin"))
+                .unwrap();
+        }
+        let names: Vec<String> = list_nvm_node_bins(tmp.path())
+            .iter()
+            .map(|p| {
+                let version_dir = p.parent().unwrap();
+                version_dir.file_name().unwrap().to_string_lossy().to_string()
+            })
+            .collect();
+        assert_eq!(names, vec!["v22.12.1", "v22.3.0", "v9.11.2"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn offline_seatbelt_env_reaches_cargo_and_homebrew_bins() {
+        let home = tempfile::tempdir().unwrap();
+        let home_str = home.path().to_string_lossy().to_string();
+        let cargo_bin = home.path().join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let gui_host = |k: &str| match k {
+            "PATH" => Some("/usr/bin:/bin:/usr/sbin:/sbin".to_string()),
+            "HOME" => Some(home_str.clone()),
+            "RUSTUP_HOME" => Some("/custom/rustup".to_string()),
+            _ => None,
+        };
+        let env = build_sanitized_env_inner(
+            &BTreeMap::new(),
+            false,
+            false,
+            &BTreeMap::new(),
+            true,
+            gui_host,
+            BTreeMap::new,
+        );
+        let path = env.get("PATH").unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+        assert_eq!(dirs[0], PathBuf::from("/usr/bin"));
+        assert!(dirs.contains(&cargo_bin), "offline PATH misses ~/.cargo/bin: {path}");
+        if Path::new("/opt/homebrew/bin").is_dir() {
+            assert!(dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
+        }
+        assert_eq!(env.get("RUSTUP_HOME").map(String::as_str), Some("/custom/rustup"));
+
+        // The real offline Seatbelt command carries the same PATH validation uses.
+        let ws = tempfile::tempdir().unwrap();
+        let spec = CommandSpec {
+            program: "cargo".to_string(),
+            args: vec!["test".to_string()],
+            cwd: ws.path().to_path_buf(),
+            env_allowlist: BTreeMap::new(),
+            network_allowed: false,
+            writable_paths: vec![],
+            denied_read_paths: vec![],
+            kernel_port: None,
+            read_only_cwd: false,
+            auto_system_proxy: false,
+            proxy_env_overrides: BTreeMap::new(),
+        };
+        let prepared = MacOsSeatbeltSandbox.prepare(&spec).unwrap();
+        assert_eq!(prepared.env.get("PATH"), Some(&effective_verify_path()));
     }
 }

@@ -45,6 +45,7 @@ import { Switch } from "./ui/switch";
 import { Textarea } from "./ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "./ui/toggle-group";
 import { toast } from "./ui/sonner";
+import { SafeMarkdown } from "./ai/message";
 
 const NONE_VALUE = "__none__";
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
@@ -281,9 +282,11 @@ export function ScheduleView({
         toast.warning(t("schedule.runPartial"), {
           description: res.job.last_run_summary || job.name,
         });
+      } else if (normalized === "ok") {
+        toast.success(t("schedule.triggered"), { description: job.name });
       } else {
-        toast.success(t("schedule.triggered"), {
-          description: res.status || job.name,
+        toast.warning(t("schedule.triggered"), {
+          description: res.status || t("common.unknown"),
         });
       }
     } catch (err) {
@@ -803,10 +806,16 @@ export function ScheduleView({
                 </div>
 
                 {(job.last_run_at_ms || job.last_run_summary) && (
-                  <p className="mt-2 text-xs text-fg-muted">
-                    {t("schedule.lastRun")}: {lastRunText}
-                    {job.last_run_summary ? ` · ${job.last_run_summary}` : ""}
-                  </p>
+                  <div className="mt-2 text-xs text-fg-muted">
+                    <div>
+                      {t("schedule.lastRun")}: {lastRunText}
+                    </div>
+                    {job.last_run_summary && (
+                      <div className="mt-1 max-h-48 overflow-y-auto [overflow-wrap:anywhere] thin-scroll">
+                        <SafeMarkdown text={job.last_run_summary} />
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 <Separator className="my-4" />

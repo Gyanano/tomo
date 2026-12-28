@@ -366,6 +366,7 @@ async fn e1_e4_e5_noncode_adoption_commits_wal_and_unlocks_deferred_dag() {
                 label: "Option A".into(),
                 attempt_id: up_aid,
                 summary: "Modular monolith".into(),
+                truncated: false,
                 changed_files: vec![],
                 has_diff: false,
                 elapsed_ms: 100,

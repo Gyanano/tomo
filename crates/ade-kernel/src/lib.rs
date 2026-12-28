@@ -19,6 +19,7 @@ pub mod server;
 pub mod settings;
 pub mod trace_emitter;
 pub mod verify;
+pub mod verify_presets;
 pub mod wal;
 
 pub use connector_client::JsonRpcTicketClient;

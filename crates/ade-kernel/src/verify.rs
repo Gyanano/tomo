@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,6 +43,8 @@ const RECIPE_OR_CI_PREFIXES: &[&str] = &[".github/workflows/"];
 const RECIPE_OR_CI_FILES: &[&str] = &[
     ".ade/verify.json",
     "ade-verify.toml",
+    ".npmrc",
+    "web/.npmrc",
     "pytest.ini",
     "tox.ini",
     "jest.config.js",
@@ -382,19 +384,76 @@ struct TreeExecOutput {
     detail: Option<String>,
 }
 
-async fn read_capped<R: AsyncReadExt + Unpin>(mut reader: R, cap: usize) -> String {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 2048];
+/// Default wall-clock limit for one verification run when settings do not override it.
+pub const DEFAULT_VERIFY_TIMEOUT: Duration = Duration::from_secs(600);
+
+const MAX_EVIDENCE_EXCERPT_BYTES: usize = 4 * 1024;
+
+/// Reads the whole stream, keeping the first and last `cap` bytes. Test runners print failures and
+/// summaries last, so dropping the tail would hide both the error and the passed-test counts.
+async fn read_head_and_tail<R: AsyncReadExt + Unpin>(mut reader: R, cap: usize) -> String {
+    let mut head = Vec::new();
+    let mut tail: VecDeque<u8> = VecDeque::new();
+    let mut omitted = false;
+    let mut chunk = [0u8; 8192];
     while let Ok(n) = reader.read(&mut chunk).await {
         if n == 0 {
             break;
         }
-        if buf.len() < cap {
-            let take = (cap - buf.len()).min(n);
-            buf.extend_from_slice(&chunk[..take]);
+        let to_head = (cap - head.len()).min(n);
+        head.extend_from_slice(&chunk[..to_head]);
+        tail.extend(&chunk[to_head..n]);
+        if tail.len() > cap {
+            tail.drain(..tail.len() - cap);
+            omitted = true;
         }
     }
-    String::from_utf8_lossy(&buf).to_string()
+    if omitted {
+        head.extend_from_slice(b"\n... [output omitted] ...\n");
+    }
+    head.extend(tail);
+    String::from_utf8_lossy(&head).to_string()
+}
+
+/// Returns the last `max_bytes` of `text`, starting at a line boundary when one is available.
+fn tail_excerpt(text: &str, max_bytes: usize) -> &str {
+    let trimmed = text.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed;
+    }
+    let mut start = trimmed.len() - max_bytes;
+    while !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &trimmed[start..];
+    match tail.find('\n') {
+        Some(nl) if nl + 1 < tail.len() => &tail[nl + 1..],
+        _ => tail,
+    }
+}
+
+/// Builds the failure excerpt from both streams: compilers report on stderr while test failures
+/// usually land on stdout. Each stream may use the half the other one leaves unused.
+fn failure_excerpt(stdout: &str, stderr: &str) -> String {
+    let half = MAX_EVIDENCE_EXCERPT_BYTES / 2;
+    let out_len = stdout.trim().len();
+    let err_len = stderr.trim().len();
+    let out = tail_excerpt(stdout, MAX_EVIDENCE_EXCERPT_BYTES - err_len.min(half));
+    let err = tail_excerpt(stderr, MAX_EVIDENCE_EXCERPT_BYTES - out_len.min(half));
+    match (out.is_empty(), err.is_empty()) {
+        (true, _) => err.to_string(),
+        (false, true) => out.to_string(),
+        (false, false) => format!("{out}\n{err}"),
+    }
+}
+
+/// `sandbox-exec` exits with 71 (`EX_OSERR`) when it cannot apply the profile or exec the program.
+/// The recipe never ran, so this is an infrastructure problem rather than a failing candidate.
+fn is_sandbox_launch_failure(exit_code: Option<i32>, stderr: &str) -> bool {
+    exit_code == Some(71)
+        && stderr
+            .lines()
+            .any(|l| l.trim_start().starts_with("sandbox-exec:"))
 }
 
 async fn execute_recipe_on_tree(
@@ -403,16 +462,20 @@ async fn execute_recipe_on_tree(
     recipe: &VerificationRecipe,
     sandbox: &dyn SandboxProvider,
 ) -> Result<TreeExecOutput, KernelError> {
-    let clean_dir = TempDir::new()?;
+    let infra_error = |detail: String| TreeExecOutput {
+        outcome: TerminalVerifyOutcome::InfraError,
+        stdout: String::new(),
+        stderr: String::new(),
+        confirmed_stopped: true,
+        detail: Some(detail),
+    };
+    let clean_dir = match TempDir::new() {
+        Ok(d) => d,
+        Err(e) => return Ok(infra_error(format!("temp dir creation failed: {e}"))),
+    };
     let mat_dir = clean_dir.path().join("tree");
     if let Err(e) = materialize_frozen_tree(private_integration_repo, tree_oid, &mat_dir) {
-        return Ok(TreeExecOutput {
-            outcome: TerminalVerifyOutcome::InfraError,
-            stdout: String::new(),
-            stderr: String::new(),
-            confirmed_stopped: true,
-            detail: Some(format!("materialization failed: {e}")),
-        });
+        return Ok(infra_error(format!("materialization failed: {e}")));
     }
 
     // F-02: Always include global settings.json literal(s) in denied_read_paths for both
@@ -442,38 +505,38 @@ async fn execute_recipe_on_tree(
     let prepared = match sandbox.prepare(&spec) {
         Ok(p) => p,
         Err(e) => {
-            return Ok(TreeExecOutput {
-                outcome: TerminalVerifyOutcome::InfraError,
-                stdout: String::new(),
-                stderr: String::new(),
-                confirmed_stopped: true,
-                detail: Some(format!("sandbox prepare failed: {e}")),
-            });
+            return Ok(infra_error(format!("sandbox prepare failed: {e}")));
         }
     };
 
     let mut proc = match SupervisedProcess::spawn(&prepared) {
         Ok(p) => p,
         Err(e) => {
-            return Ok(TreeExecOutput {
-                outcome: TerminalVerifyOutcome::InfraError,
-                stdout: String::new(),
-                stderr: String::new(),
-                confirmed_stopped: true,
-                detail: Some(format!("spawn failed: {e}")),
-            });
+            return Ok(infra_error(format!("spawn failed: {e}")));
         }
     };
 
     let stdout_task = proc
         .take_stdout()
-        .map(|out| tokio::spawn(read_capped(out, 64 * 1024)));
+        .map(|out| tokio::spawn(read_head_and_tail(out, 256 * 1024)));
     let stderr_task = proc
         .take_stderr()
-        .map(|err| tokio::spawn(read_capped(err, 16 * 1024)));
+        .map(|err| tokio::spawn(read_head_and_tail(err, 64 * 1024)));
 
-    let status_opt = proc.wait_with_timeout(recipe.timeout).await?;
-    let (outcome, confirmed_stopped) = match status_opt {
+    // An early return here would strand the attempt in `Verifying` with its permit held.
+    let status_opt = match proc.wait_with_timeout(recipe.timeout).await {
+        Ok(st) => st,
+        Err(e) => {
+            let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+            return Ok(TreeExecOutput {
+                confirmed_stopped: st == ProcessState::Stopped,
+                ..infra_error(format!("waiting for the verify process failed: {e}"))
+            });
+        }
+    };
+    let exit_code = status_opt.as_ref().and_then(|s| s.code());
+    let mut detail = None;
+    let (mut outcome, confirmed_stopped) = match status_opt {
         Some(status) => {
             if status.success() {
                 (TerminalVerifyOutcome::Passed, true)
@@ -483,6 +546,7 @@ async fn execute_recipe_on_tree(
         }
         None => {
             let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+            detail = Some(format!("timed out after {}s", recipe.timeout.as_secs()));
             (TerminalVerifyOutcome::InfraError, st == ProcessState::Stopped)
         }
     };
@@ -504,13 +568,156 @@ async fn execute_recipe_on_tree(
         None => String::new(),
     };
 
+    if outcome == TerminalVerifyOutcome::Failed && is_sandbox_launch_failure(exit_code, &stderr) {
+        outcome = TerminalVerifyOutcome::InfraError;
+        detail = Some(format!("sandbox could not start '{}'", recipe.program));
+    }
+
     Ok(TreeExecOutput {
         outcome,
         stdout,
         stderr,
         confirmed_stopped,
-        detail: None,
+        detail,
     })
+}
+
+/// Validates a repo-relative subpackage directory preserving original case (git objects are
+/// case-sensitive, R1-02). Rejects absolute paths and `..` traversal.
+fn normalize_relative_dir_preserve_case(raw: &str) -> Option<String> {
+    let replaced = raw.replace('\\', "/");
+    if replaced.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return None,
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Extracts the package directory containing the `package.json` whose scripts a package-manager
+/// verification command invokes:
+/// - `Ok(None)` when the command is not a package-manager recipe (skip script audit).
+/// - `Ok(Some(None))` / `Ok(Some(Some(dir)))` for a valid package-manager recipe.
+/// - `Err(reason)` when the package directory is unsafe (e.g. contains `..` or is absolute),
+///   causing verification to fail closed instead of bypassing the audit (R1-02).
+fn package_json_dir_for_recipe(
+    recipe: &VerificationRecipe,
+) -> Result<Option<Option<String>>, String> {
+    let base = Path::new(&recipe.program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let Some(base) = base else {
+        return Ok(None);
+    };
+    if !matches!(base.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
+        return Ok(None);
+    }
+    let mut subpkg: Option<String> = None;
+    let mut i = 0;
+    while i < recipe.args.len() {
+        let arg = recipe.args[i].as_str();
+        if matches!(arg, "--prefix" | "--dir" | "--cwd" | "-C") {
+            if let Some(val) = recipe.args.get(i + 1) {
+                subpkg = Some(val.trim().to_string());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg
+            .strip_prefix("--prefix=")
+            .or_else(|| arg.strip_prefix("--dir="))
+            .or_else(|| arg.strip_prefix("--cwd="))
+        {
+            subpkg = Some(val.trim().to_string());
+        }
+        i += 1;
+    }
+    if let Some(ref d) = subpkg {
+        let norm = normalize_relative_dir_preserve_case(d)
+            .ok_or_else(|| format!("unsafe package directory `{d}` in verification recipe"))?;
+        return Ok(Some(if norm.is_empty() { None } else { Some(norm) }));
+    }
+    Ok(Some(None))
+}
+
+/// Rejects candidate trees that modify, add, or delete `package.json` `"scripts"` for a
+/// package-manager verification recipe (R1-02 / T7). Dependencies remain editable.
+fn check_package_scripts_unchanged(
+    private_integration_repo: &Path,
+    base_oid: &str,
+    tree_oid: &str,
+    recipe: &VerificationRecipe,
+) -> Option<String> {
+    let subpkg_opt = match package_json_dir_for_recipe(recipe) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return None,
+        Err(reason) => return Some(reason),
+    };
+    let mut rel_paths = BTreeSet::new();
+    rel_paths.insert("package.json".to_string());
+    if let Some(sub) = subpkg_opt {
+        rel_paths.insert(format!("{sub}/package.json"));
+    }
+    // Also inspect any package.json changed between base_oid and tree_oid (catches case variants
+    // and workspace subpackages).
+    if let Ok(changed) = git_stdout(
+        private_integration_repo,
+        GitOpClass::ReadOnly,
+        &["diff", "--name-only", base_oid, tree_oid],
+    ) {
+        for line in changed.lines() {
+            let trimmed = line.trim();
+            if trimmed.eq_ignore_ascii_case("package.json")
+                || trimmed.to_ascii_lowercase().ends_with("/package.json")
+            {
+                rel_paths.insert(trimmed.to_string());
+            }
+        }
+    }
+    let read_scripts = |oid: &str, rel: &str| -> Result<Option<serde_json::Value>, String> {
+        let spec = format!("{oid}:{rel}");
+        // Distinguish missing file (`cat-file -e` fails) from malformed content.
+        if git_stdout(
+            private_integration_repo,
+            GitOpClass::ReadOnly,
+            &["cat-file", "-e", &spec],
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let text = git_stdout(
+            private_integration_repo,
+            GitOpClass::ReadOnly,
+            &["cat-file", "blob", &spec],
+        )
+        .map_err(|e| format!("failed to read {rel}: {e}"))?;
+        let parsed: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| format!("invalid JSON in {rel}: {e}"))?;
+        Ok(parsed.get("scripts").cloned())
+    };
+    for rel in rel_paths {
+        let base_scripts = match read_scripts(base_oid, &rel) {
+            Ok(v) => v,
+            Err(e) => return Some(e),
+        };
+        let cand_scripts = match read_scripts(tree_oid, &rel) {
+            Ok(v) => v,
+            Err(e) => return Some(e),
+        };
+        if base_scripts != cand_scripts {
+            return Some(format!(
+                "candidate modified verification scripts in `{rel}`"
+            ));
+        }
+    }
+    None
 }
 
 /// Crate-internal lock-free sandboxed verification execution (caller acquires/finalizes heavy permit under lock — F-21).
@@ -527,6 +734,21 @@ pub(crate) async fn execute_sandboxed_verification_without_permit(
     sandbox: &dyn SandboxProvider,
     verification_id: String,
 ) -> Result<VerificationExecutionResult, KernelError> {
+    if let Some(reason) = check_package_scripts_unchanged(
+        private_integration_repo,
+        base_oid,
+        tree_oid,
+        recipe,
+    ) {
+        return Ok(VerificationExecutionResult {
+            verification_id,
+            outcome: TerminalVerifyOutcome::Failed,
+            verified: None,
+            evidence_summary: format!("anti-tamper: {reason}"),
+            anti_tamper_reasons: vec![reason],
+            confirmed_stopped: true,
+        });
+    }
     let exec = execute_recipe_on_tree(private_integration_repo, tree_oid, recipe, sandbox).await?;
     let mut outcome = exec.outcome;
     let mut confirmed_stopped = exec.confirmed_stopped;
@@ -604,24 +826,11 @@ pub(crate) async fn execute_sandboxed_verification_without_permit(
         .map(|d| format!(", detail={d}"))
         .unwrap_or_default();
     let failure_snippet = if outcome != TerminalVerifyOutcome::Passed {
-        let raw = if !exec.stderr.trim().is_empty() {
-            exec.stderr.trim()
-        } else {
-            exec.stdout.trim()
-        };
-        if raw.is_empty() {
+        let excerpt = failure_excerpt(&exec.stdout, &exec.stderr);
+        if excerpt.is_empty() {
             String::new()
         } else {
-            let compact: String = raw
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect::<Vec<_>>()
-                .join(" | ")
-                .chars()
-                .take(280)
-                .collect();
-            format!(", output={compact}")
+            format!(", output=\n{excerpt}")
         }
     } else {
         String::new()
@@ -726,5 +935,33 @@ mod tests {
         );
         // Arbitrary spoofed echo lines must NOT inflate test counts
         assert_eq!(parse_observed_test_count("TESTS_PASSED=999\n"), None);
+    }
+
+    #[tokio::test]
+    async fn head_and_tail_reader_keeps_final_summary_lines() {
+        let mut big = "noise line\n".repeat(5_000);
+        big.push_str("test result: ok. 7 passed; 0 failed\n");
+        let out = read_head_and_tail(big.as_bytes(), 1024).await;
+        assert!(out.len() < 2 * 1024 + 64);
+        assert!(out.contains("[output omitted]"));
+        assert_eq!(parse_observed_test_count(&out), Some(7));
+        assert_eq!(read_head_and_tail("short".as_bytes(), 1024).await, "short");
+    }
+
+    #[test]
+    fn failure_excerpt_keeps_newlines_and_both_streams() {
+        let stdout = format!("{}---- my_test stdout ----\nassertion failed", "x\n".repeat(9_000));
+        let excerpt = failure_excerpt(&stdout, "error: test failed\nto rerun pass `--lib`");
+        assert!(excerpt.len() <= MAX_EVIDENCE_EXCERPT_BYTES + 1);
+        assert!(excerpt.contains("---- my_test stdout ----\nassertion failed\nerror: test failed"));
+    }
+
+    #[test]
+    fn sandbox_launch_failure_requires_exit_71_and_sandbox_exec_message() {
+        let msg = "sandbox-exec: execvp() of 'cargo' failed: No such file or directory";
+        assert!(is_sandbox_launch_failure(Some(71), msg));
+        assert!(!is_sandbox_launch_failure(Some(1), msg));
+        assert!(!is_sandbox_launch_failure(Some(71), "test failed"));
+        assert!(!is_sandbox_launch_failure(None, msg));
     }
 }

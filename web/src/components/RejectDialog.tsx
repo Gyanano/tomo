@@ -9,6 +9,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { SafeMarkdown } from "@/components/ai/message";
 import { Textarea } from "@/components/ui/textarea";
 
 export interface RejectTarget {
@@ -53,11 +54,17 @@ export function RejectDialog({
               ? t("reject.approvalTitle")
               : t("reject.abortTitle")}
           </DialogTitle>
-          <DialogDescription>
-            {target?.summary ||
-              (isApprovalReject
-                ? t("reject.approvalDesc")
-                : t("reject.abortDesc"))}
+          <DialogDescription asChild>
+            <div className="max-h-48 overflow-y-auto [overflow-wrap:anywhere] thin-scroll">
+              <SafeMarkdown
+                text={
+                  target?.summary ||
+                  (isApprovalReject
+                    ? t("reject.approvalDesc")
+                    : t("reject.abortDesc"))
+                }
+              />
+            </div>
           </DialogDescription>
         </DialogHeader>
         <div className="p-4">

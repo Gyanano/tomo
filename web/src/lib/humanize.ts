@@ -68,22 +68,7 @@ export function humanizeAttemptSummary(
     };
   }
 
-  if (params.needsAttention || s.includes("waiting")) {
-    return { text: t("human.needsDecision"), category: "decision" };
-  }
-
-  if (ds === "running" || s.includes("running") || s.includes("verifying")) {
-    return { text: t("human.workingParallel"), category: "working" };
-  }
-
-  if (v.includes("flaky") || s.includes("flaky") || s.includes("infra")) {
-    return { text: t("human.envIssue"), category: "issue" };
-  }
-
-  if (s.includes("budget")) {
-    return { text: t("human.budgetStopped"), category: "issue" };
-  }
-
+  // Final states win over leftover attention items and earlier verify outcomes.
   if (s.includes("integrated")) {
     return { text: t("human.mergedDone"), category: "done" };
   }
@@ -92,8 +77,42 @@ export function humanizeAttemptSummary(
     return { text: t("human.stoppedCleanly"), category: "issue" };
   }
 
-  if (s.includes("fail") || v.includes("fail") || s.includes("reject")) {
-    return { text: t("human.failedRetry"), category: "issue" };
+  // A live driver or verify run makes the recorded outcome stale, so skip it then.
+  const isLive =
+    ds === "running" ||
+    s.includes("running") ||
+    s.includes("executing") ||
+    s.includes("verifying");
+
+  if (!isLive) {
+    if (
+      v.includes("flaky") ||
+      v.includes("infra") ||
+      s.includes("flaky") ||
+      s.includes("infra")
+    ) {
+      return { text: t("human.envIssue"), category: "issue" };
+    }
+
+    if (s.includes("budget")) {
+      return { text: t("human.budgetStopped"), category: "issue" };
+    }
+
+    if (s.includes("fail") || v.includes("fail") || s.includes("reject")) {
+      return { text: t("human.failedRetry"), category: "issue" };
+    }
+
+    if (v.includes("invalidated")) {
+      return { text: t("human.verifyInvalidated"), category: "issue" };
+    }
+  }
+
+  if (params.needsAttention || s.includes("waiting")) {
+    return { text: t("human.needsDecision"), category: "decision" };
+  }
+
+  if (isLive) {
+    return { text: t("human.workingParallel"), category: "working" };
   }
 
   if (params.hasReviewEvent && !s.includes("integrated")) {
@@ -105,7 +124,12 @@ export function humanizeAttemptSummary(
     };
   }
 
-  if (s.includes("candidate") || s.includes("succeed") || v.includes("pass")) {
+  if (
+    s.includes("candidate") ||
+    s.includes("readytomerge") ||
+    s.includes("succeed") ||
+    v.includes("pass")
+  ) {
     return { text: t("human.readyForMerge"), category: "decision" };
   }
 

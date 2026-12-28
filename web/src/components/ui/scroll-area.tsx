@@ -28,7 +28,7 @@ export const ScrollArea = React.forwardRef<
     >
       <ScrollAreaPrimitive.Viewport
         ref={viewportRef}
-        className={cn("h-full w-full rounded-[inherit]", viewportClassName)}
+        className={cn("h-full max-h-[inherit] w-full rounded-[inherit]", viewportClassName)}
       >
         {children}
       </ScrollAreaPrimitive.Viewport>

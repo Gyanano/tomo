@@ -51,7 +51,10 @@ export function ConfirmationRequest({
   className?: string;
 }) {
   return (
-    <div className={cn("text-xs leading-relaxed text-fg-muted", className)}>
+    <div className={cn(
+        "min-w-0 text-xs leading-relaxed text-fg-muted [overflow-wrap:anywhere]",
+        className,
+      )}>
       {children}
     </div>
   );

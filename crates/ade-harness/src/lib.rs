@@ -22,20 +22,20 @@ pub use trackers::{
     ExternalIssue, TrackerProvider, TrackerTestResult,
 };
 pub use driver::{
-    allocate_driver_instance_id, build_claude_args, build_claude_args_with_tier, build_codex_args,
-    build_cursor_args,
-    build_gemini_args, build_opencode_args, build_pi_args, detect_installed_clis,
+    allocate_driver_instance_id, build_agy_args, build_claude_args, build_claude_args_with_tier, build_codex_args,
+    build_opencode_args, build_pi_args, detect_installed_cli_paths, detect_installed_clis,
     parse_claude_stream_json_events, parse_claude_stream_json_line,
     parse_claude_stream_json_line_with_session, parse_codex_json_line,
-    parse_generic_harness_json_line, ActorHandler, ClaudeCodeDriver, CodexDriver, CursorDriver,
-    DriverRole, GeminiDriver, HarnessDriver, MockScriptedDriver, OpenCodeDriver, PiDriver,
+    parse_generic_harness_json_line, ActorHandler, AgyDriver, ClaudeCodeDriver, CodexDriver,
+    DriverRole, GenericStreamParser, HarnessDriver, MockScriptedDriver, OpenCodeDriver, PiDriver,
     SteerOutcome, TurnStartSpec,
 };
 pub use filter::{EnvelopeFilter, EnvelopeRejectReason};
 #[cfg(target_os = "macos")]
 pub use sandbox::MacOsSeatbeltSandbox;
 pub use sandbox::{
-    auto_select_sandbox, describe_effective_proxy, detect_system_proxy_env,
+    auto_select_sandbox, describe_effective_proxy, detect_system_proxy_env, effective_tool_path,
+    effective_verify_path, find_on_effective_tool_path, find_on_effective_verify_path,
     parse_scutil_proxy_output, select_sandbox_strict, CommandSpec,
     ContainerOrRemoteProvider, HarnessError, LinuxLightweightProvider, LocalTrustedSandbox,
     PreparedCommand, SandboxProvider, WindowsLightweightProvider,

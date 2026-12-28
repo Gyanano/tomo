@@ -1324,7 +1324,17 @@ fn send_desktop_notification(title: String, body: String) -> Result<(), String> 
     Ok(())
 }
 
+/// macOS starts GUI apps with a minimal `PATH`. Append the user's tool directories before any
+/// thread exists, so every child process (git helpers, connectors, CLIs) can find them. Existing
+/// entries keep their order and precedence.
+#[cfg(target_os = "macos")]
+fn enrich_gui_path() {
+    std::env::set_var("PATH", ade_harness::effective_tool_path());
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    enrich_gui_path();
     let settings_path = default_settings_path();
     let logs_dir = ade_kernel::logging::default_logs_dir_from_settings(&settings_path);
     ade_kernel::logging::init_tomo_logging(&logs_dir);

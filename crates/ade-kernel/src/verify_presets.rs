@@ -1,0 +1,405 @@
+//! Detects verification recipes a human can pick for a repository from its build manifests.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use ade_proto::GitOpClass;
+use ade_workspace::git_stdout;
+use serde::{Deserialize, Serialize};
+
+use crate::settings::validate_verify_program;
+
+const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+const MAX_SCRIPT_PRESETS_PER_PACKAGE: usize = 8;
+
+const ROOT_CARGO: &str = "Cargo.toml";
+const KERNEL_CARGO: &str = "crates/ade-kernel/Cargo.toml";
+const ROOT_PACKAGE: &str = "package.json";
+const WEB_PACKAGE: &str = "web/package.json";
+const LOCKFILES: &[(&str, &str)] = &[
+    ("pnpm-lock.yaml", "pnpm"),
+    ("yarn.lock", "yarn"),
+    ("bun.lock", "bun"),
+    ("bun.lockb", "bun"),
+];
+
+/// Script names that check a candidate, matched exactly or as a `name:` prefix.
+const VERIFY_SCRIPT_NAMES: &[&str] =
+    &["test", "typecheck", "type-check", "check", "lint", "build"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyRecipePreset {
+    pub id: String,
+    pub label: String,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl VerifyRecipePreset {
+    /// Returns `None` when `program` fails the verification program policy (F-01).
+    fn new(id: impl Into<String>, program: &str, args: &[&str]) -> Option<Self> {
+        validate_verify_program(program).ok()?;
+        Some(Self {
+            id: id.into(),
+            label: std::iter::once(program)
+                .chain(args.iter().copied())
+                .collect::<Vec<_>>()
+                .join(" "),
+            program: program.to_string(),
+            args: args.iter().map(|a| (*a).to_string()).collect(),
+        })
+    }
+}
+
+/// Where manifests are read from. The target branch is preferred because a candidate is verified
+/// against it; uncommitted files in the working tree would not exist in the frozen tree.
+enum ManifestSource<'a> {
+    TargetRef {
+        repo: &'a Path,
+        target_ref: &'a str,
+        present: BTreeSet<String>,
+    },
+    WorkingTree(&'a Path),
+}
+
+impl<'a> ManifestSource<'a> {
+    fn from_target_ref(repo: &'a Path, target_ref: &'a str) -> Option<Self> {
+        if target_ref.is_empty() || target_ref.starts_with('-') {
+            return None;
+        }
+        let mut args = vec![
+            "ls-tree".to_string(),
+            "--name-only".to_string(),
+            "--full-tree".to_string(),
+            target_ref.to_string(),
+            "--".to_string(),
+        ];
+        args.extend(
+            [
+                ROOT_CARGO,
+                KERNEL_CARGO,
+                ROOT_PACKAGE,
+                WEB_PACKAGE,
+                "go.mod",
+                "pyproject.toml",
+                "pytest.ini",
+            ]
+            .map(str::to_string),
+        );
+        for (lock, _) in LOCKFILES {
+            args.push((*lock).to_string());
+            args.push(format!("web/{lock}"));
+        }
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let listing = git_stdout(repo, GitOpClass::ReadOnly, &arg_refs).ok()?;
+        Some(Self::TargetRef {
+            repo,
+            target_ref,
+            present: listing.lines().map(str::to_string).collect(),
+        })
+    }
+
+    fn exists(&self, rel: &str) -> bool {
+        match self {
+            Self::TargetRef { present, .. } => present.contains(rel),
+            Self::WorkingTree(root) => root.join(rel).is_file(),
+        }
+    }
+
+    fn read_json(&self, rel: &str) -> Option<serde_json::Value> {
+        if !self.exists(rel) {
+            return None;
+        }
+        let text = match self {
+            Self::TargetRef {
+                repo, target_ref, ..
+            } => {
+                let spec = format!("{target_ref}:{rel}");
+                git_stdout(repo, GitOpClass::ReadOnly, &["cat-file", "blob", &spec]).ok()?
+            }
+            Self::WorkingTree(root) => {
+                let mut buf = String::new();
+                std::fs::File::open(root.join(rel))
+                    .ok()?
+                    .take(MAX_MANIFEST_BYTES as u64 + 1)
+                    .read_to_string(&mut buf)
+                    .ok()?;
+                buf
+            }
+        };
+        if text.len() > MAX_MANIFEST_BYTES {
+            return None;
+        }
+        serde_json::from_str(&text).ok()
+    }
+
+    fn package_manager(&self, dir_prefix: &str) -> &'static str {
+        LOCKFILES
+            .iter()
+            .find(|(lock, _)| self.exists(&format!("{dir_prefix}{lock}")))
+            .map_or("npm", |(_, pm)| *pm)
+    }
+}
+
+/// Rejects placeholder scripts that always succeed or never check anything.
+fn is_noop_script(body: &str) -> bool {
+    let lower = body.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("no test specified")
+        || matches!(lower.as_str(), "true" | ":" | "exit 0")
+        || (lower.starts_with("echo ") && !lower.contains("&&") && !lower.contains(';'))
+}
+
+fn is_verify_script(name: &str) -> bool {
+    let known = VERIFY_SCRIPT_NAMES
+        .iter()
+        .any(|k| name == *k || name.strip_prefix(k).is_some_and(|rest| rest.starts_with(':')));
+    known
+        && !name.contains("watch")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+}
+
+/// Verification scripts of one `package.json`, ordered by [`VERIFY_SCRIPT_NAMES`].
+fn verify_scripts(pkg: &serde_json::Value) -> Vec<String> {
+    let Some(scripts) = pkg.get("scripts").and_then(|s| s.as_object()) else {
+        return Vec::new();
+    };
+    let rank = |name: &str| {
+        VERIFY_SCRIPT_NAMES
+            .iter()
+            .position(|k| name.starts_with(k))
+            .unwrap_or(usize::MAX)
+    };
+    let mut names: Vec<String> = scripts
+        .iter()
+        .filter(|(name, body)| {
+            is_verify_script(name) && body.as_str().is_some_and(|b| !is_noop_script(b))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    names.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.cmp(b)));
+    names.truncate(MAX_SCRIPT_PRESETS_PER_PACKAGE);
+    names
+}
+
+fn root_script_preset(
+    pm: &str,
+    script: &str,
+    pkg: &serde_json::Value,
+) -> Option<VerifyRecipePreset> {
+    let id = format!("root-{script}");
+    let body = pkg
+        .pointer("/scripts")
+        .and_then(|s| s.get(script))
+        .and_then(|b| b.as_str())
+        .map(str::trim);
+    match script {
+        "test" if body == Some("node --test") => VerifyRecipePreset::new(id, "node", &["--test"]),
+        "test" => VerifyRecipePreset::new(id, pm, &["test"]),
+        _ => VerifyRecipePreset::new(id, pm, &["run", script]),
+    }
+}
+
+fn web_script_preset(pm: &str, script: &str) -> Option<VerifyRecipePreset> {
+    let id = format!("web-{script}");
+    match pm {
+        "pnpm" => VerifyRecipePreset::new(id, pm, &["--dir", "web", "run", script]),
+        "yarn" => VerifyRecipePreset::new(id, pm, &["--cwd", "web", "run", script]),
+        "bun" => VerifyRecipePreset::new(id, pm, &["run", "--cwd", "web", script]),
+        _ => VerifyRecipePreset::new(id, pm, &["--prefix", "web", "run", script]),
+    }
+}
+
+fn presets_from(source: &ManifestSource<'_>) -> Vec<VerifyRecipePreset> {
+    let mut out = Vec::new();
+    if source.exists(ROOT_CARGO) {
+        out.extend(VerifyRecipePreset::new("cargo-test", "cargo", &["test"]));
+        out.extend(VerifyRecipePreset::new("cargo-check", "cargo", &["check"]));
+        if source.exists(KERNEL_CARGO) {
+            out.extend(VerifyRecipePreset::new(
+                "cargo-test-ade-kernel",
+                "cargo",
+                &["test", "-p", "ade-kernel", "--all-features"],
+            ));
+        }
+    }
+    if let Some(pkg) = source.read_json(WEB_PACKAGE) {
+        let pm = source.package_manager("web/");
+        out.extend(
+            verify_scripts(&pkg)
+                .iter()
+                .filter_map(|s| web_script_preset(pm, s)),
+        );
+    }
+    if let Some(pkg) = source.read_json(ROOT_PACKAGE) {
+        let pm = source.package_manager("");
+        out.extend(
+            verify_scripts(&pkg)
+                .iter()
+                .filter_map(|s| root_script_preset(pm, s, &pkg)),
+        );
+    }
+    if source.exists("go.mod") {
+        out.extend(VerifyRecipePreset::new("go-test", "go", &["test", "./..."]));
+    }
+    if source.exists("pyproject.toml") || source.exists("pytest.ini") {
+        out.extend(VerifyRecipePreset::new("pytest", "pytest", &[]));
+    }
+    out
+}
+
+/// The single recipe used when a dispatched WorkItem has no configured default. It only considers
+/// test commands of the repository's primary ecosystem.
+fn default_from(source: &ManifestSource<'_>) -> Option<VerifyRecipePreset> {
+    if source.exists(ROOT_CARGO) {
+        return VerifyRecipePreset::new("cargo-test", "cargo", &["test"]);
+    }
+    if source.exists(ROOT_PACKAGE) {
+        let pkg = source.read_json(ROOT_PACKAGE)?;
+        let has_test = verify_scripts(&pkg).iter().any(|s| s == "test");
+        return has_test
+            .then(|| root_script_preset(source.package_manager(""), "test", &pkg))
+            .flatten();
+    }
+    presets_from(source)
+        .into_iter()
+        .find(|p| matches!(p.id.as_str(), "go-test" | "pytest"))
+}
+
+/// Lists selectable verification presets, reading manifests from `target_ref` and falling back to
+/// the working tree when that branch has none (e.g. an unborn or freshly created branch).
+pub fn detect_verify_presets(repo_root: &Path, target_ref: &str) -> Vec<VerifyRecipePreset> {
+    ManifestSource::from_target_ref(repo_root, target_ref)
+        .map(|src| presets_from(&src))
+        .filter(|presets| !presets.is_empty())
+        .unwrap_or_else(|| presets_from(&ManifestSource::WorkingTree(repo_root)))
+}
+
+/// Detects the default test recipe with the same source precedence as [`detect_verify_presets`].
+pub fn detect_default_verify_preset(
+    repo_root: &Path,
+    target_ref: &str,
+) -> Option<VerifyRecipePreset> {
+    ManifestSource::from_target_ref(repo_root, target_ref)
+        .and_then(|src| default_from(&src))
+        .or_else(|| default_from(&ManifestSource::WorkingTree(repo_root)))
+}
+
+/// Cache key material for [`detect_verify_presets`]: detection spawns several git processes, so
+/// callers that poll should reuse a recent result.
+#[derive(Clone, Debug)]
+pub struct CachedVerifyPresets {
+    pub repo_root: PathBuf,
+    pub target_ref: String,
+    pub detected_at: std::time::Instant,
+    pub presets: Vec<VerifyRecipePreset>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn commands(presets: &[VerifyRecipePreset]) -> Vec<&str> {
+        presets.iter().map(|p| p.label.as_str()).collect()
+    }
+
+    #[test]
+    fn presets_cover_cargo_web_scripts_and_skip_noops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("crates/ade-kernel")).unwrap();
+        std::fs::create_dir_all(root.join("web")).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[workspace]").unwrap();
+        std::fs::write(root.join("crates/ade-kernel/Cargo.toml"), "[package]").unwrap();
+        std::fs::write(root.join("web/pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            root.join("web/package.json"),
+            r#"{"scripts":{"dev":"vite","build":"vite build","typecheck":"tsc --noEmit",
+                "lint:i18n":"node lint.mjs","test":"echo \"Error: no test specified\" && exit 1",
+                "check":"true","test:watch":"vitest","lint;rm":"x"}}"#,
+        )
+        .unwrap();
+        let presets = detect_verify_presets(root, "refs/heads/main");
+        assert_eq!(
+            commands(&presets),
+            vec![
+                "cargo test",
+                "cargo check",
+                "cargo test -p ade-kernel --all-features",
+                "pnpm --dir web run typecheck",
+                "pnpm --dir web run lint:i18n",
+                "pnpm --dir web run build",
+            ]
+        );
+        let ids: BTreeSet<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids.len(), presets.len(), "preset ids must be unique");
+        for p in &presets {
+            validate_verify_program(&p.program).unwrap();
+        }
+        assert_eq!(
+            detect_default_verify_preset(root, "refs/heads/main").unwrap().label,
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn target_branch_manifests_win_over_uncommitted_working_tree_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(root)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("go.mod"), "module x").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(root.join("Cargo.toml"), "[package]").unwrap();
+        assert_eq!(
+            commands(&detect_verify_presets(root, "refs/heads/main")),
+            vec!["go test ./..."]
+        );
+        // An unresolvable ref falls back to the working tree.
+        assert_eq!(
+            commands(&detect_verify_presets(root, "refs/heads/missing"))[0],
+            "cargo test"
+        );
+    }
+
+    #[test]
+    fn root_package_uses_lockfile_manager_and_default_requires_real_test() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"vitest run","lint":"eslint ."}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("yarn.lock"), "").unwrap();
+        assert_eq!(
+            commands(&detect_verify_presets(root, "main")),
+            vec!["yarn test", "yarn run lint"]
+        );
+        std::fs::write(root.join("package.json"), r#"{"scripts":{"lint":"eslint ."}}"#).unwrap();
+        assert!(detect_default_verify_preset(root, "main").is_none());
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_default_verify_preset(root, "main").unwrap().label,
+            "node --test"
+        );
+    }
+}

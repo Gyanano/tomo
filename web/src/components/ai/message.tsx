@@ -1,12 +1,19 @@
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { CaretLeft, CaretRight, Check, Copy } from "@phosphor-icons/react";
 import { useI18n } from "@/lib/i18n";
+import {
+  parseMarkdownBlocks,
+  tokenizeInline,
+  type MdBlock,
+} from "@/lib/markdown";
 import { cn, copyText } from "@/lib/utils";
 import { BotAvatar } from "@/components/BotAvatar";
 import { Button } from "@/components/ui/button";
 import { CodeBlock } from "./code-block";
+
+export { stripMarkdown } from "@/lib/markdown";
 
 export function MessageDivider({ children }: { children: ReactNode }) {
   return (
@@ -208,129 +215,45 @@ export function MessageBranch({
   );
 }
 
-type MdBlock =
-  | { kind: "code"; lang: string; content: string }
-  | { kind: "heading"; level: number; content: string }
-  | { kind: "list"; items: string[] }
-  | { kind: "para"; content: string };
-
-function parseMarkdownBlocks(raw: string): MdBlock[] {
-  const lines = raw.replace(/\r\n/g, "\n").split("\n");
-  const blocks: MdBlock[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i];
-
-    // Fenced code block
-    const fence = line.match(/^```([A-Za-z0-9_+-]*)\s*$/);
-    if (fence) {
-      const lang = fence[1] || "text";
-      const codeLines: string[] = [];
-      i += 1;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
-        codeLines.push(lines[i]);
-        i += 1;
-      }
-      if (i < lines.length) i += 1;
-      blocks.push({ kind: "code", lang, content: codeLines.join("\n") });
-      continue;
-    }
-
-    // Blank line
-    if (!line.trim()) {
-      i += 1;
-      continue;
-    }
-
-    // Heading
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      blocks.push({
-        kind: "heading",
-        level: heading[1].length,
-        content: heading[2].trim(),
-      });
-      i += 1;
-      continue;
-    }
-
-    // Bullet list
-    if (/^\s*[-*]\s+/.test(line)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        items.push(lines[i].replace(/^\s*[-*]\s+/, ""));
-        i += 1;
-      }
-      blocks.push({ kind: "list", items });
-      continue;
-    }
-
-    // Paragraph (gather consecutive plain lines)
-    const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() !== "" &&
-      !/^```/.test(lines[i]) &&
-      !/^#{1,4}\s+/.test(lines[i]) &&
-      !/^\s*[-*]\s+/.test(lines[i])
-    ) {
-      paraLines.push(lines[i]);
-      i += 1;
-    }
-    blocks.push({ kind: "para", content: paraLines.join("\n") });
-  }
-
-  return blocks;
-}
-
 function renderInline(text: string): ReactNode[] {
-  const parts: ReactNode[] = [];
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*)/g;
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  let idx = 0;
-
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      parts.push(
-        <Fragment key={`t-${idx++}`}>
-          {text.slice(lastIndex, match.index)}
-        </Fragment>,
-      );
+  return tokenizeInline(text).map((tok, idx) => {
+    switch (tok.kind) {
+      case "code":
+        return (
+          <code
+            key={idx}
+            className="rounded border border-border bg-bg-elevated px-1 py-px font-mono text-[11.5px] text-fg"
+          >
+            {tok.text}
+          </code>
+        );
+      case "strong":
+        return (
+          <strong key={idx} className="font-semibold text-fg">
+            {renderInline(tok.text)}
+          </strong>
+        );
+      case "em":
+        return <em key={idx}>{renderInline(tok.text)}</em>;
+      case "link":
+        // Shown as text plus URL: a real anchor would navigate the desktop webview away.
+        return (
+          <Fragment key={idx}>
+            {tok.text === tok.url ? null : <>{renderInline(tok.text)} </>}
+            <span className="select-all break-all font-mono text-[11.5px] text-fg-muted">
+              {tok.text === tok.url ? tok.url : `(${tok.url})`}
+            </span>
+          </Fragment>
+        );
+      default:
+        return <Fragment key={idx}>{tok.text}</Fragment>;
     }
-    const token = match[0];
-    if (token.startsWith("`") && token.endsWith("`")) {
-      parts.push(
-        <code
-          key={`c-${idx++}`}
-          className="rounded border border-border bg-bg-elevated px-1 py-px font-mono text-[11.5px] text-fg"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    } else if (token.startsWith("**") && token.endsWith("**")) {
-      parts.push(
-        <strong key={`b-${idx++}`} className="font-semibold text-fg">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    }
-    lastIndex = match.index + token.length;
-  }
-
-  if (lastIndex < text.length) {
-    parts.push(<Fragment key={`t-${idx++}`}>{text.slice(lastIndex)}</Fragment>);
-  }
-  return parts;
+  });
 }
 
-export function SafeMarkdown({ text }: { text: string }) {
-  const blocks = parseMarkdownBlocks(text);
-  if (blocks.length === 0) return null;
-
+function MarkdownBlocks({ blocks }: { blocks: MdBlock[] }) {
   return (
-    <div className="flex flex-col gap-2 break-words">
+    <div className="flex min-w-0 flex-col gap-2 break-words">
       {blocks.map((block, idx) => {
         if (block.kind === "code") {
           return (
@@ -356,14 +279,33 @@ export function SafeMarkdown({ text }: { text: string }) {
           );
         }
         if (block.kind === "list") {
-          return (
+          const items = block.items.map((item, j) => (
+            <li key={j} className="whitespace-pre-wrap leading-relaxed">
+              {renderInline(item)}
+            </li>
+          ));
+          return block.ordered ? (
+            <ol
+              key={idx}
+              start={block.start}
+              className="flex list-decimal flex-col gap-1 pl-6"
+            >
+              {items}
+            </ol>
+          ) : (
             <ul key={idx} className="flex list-disc flex-col gap-1 pl-5">
-              {block.items.map((item, j) => (
-                <li key={j} className="leading-relaxed">
-                  {renderInline(item)}
-                </li>
-              ))}
+              {items}
             </ul>
+          );
+        }
+        if (block.kind === "quote") {
+          return (
+            <blockquote
+              key={idx}
+              className="border-l-2 border-border-strong pl-3 text-fg-muted"
+            >
+              <MarkdownBlocks blocks={block.blocks} />
+            </blockquote>
           );
         }
         return (
@@ -374,4 +316,10 @@ export function SafeMarkdown({ text }: { text: string }) {
       })}
     </div>
   );
+}
+
+export function SafeMarkdown({ text }: { text: string }) {
+  const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
+  if (blocks.length === 0) return null;
+  return <MarkdownBlocks blocks={blocks} />;
 }

@@ -217,6 +217,18 @@ fn sanitize_diff_for_event(diff_text: &str) -> String {
     }
 }
 
+/// Upper bound for free-form text copied into an `AttentionRequired.summary` WAL event.
+const MAX_ATTENTION_NOTE_CHARS: usize = 4_000;
+
+/// Bounds `text` to [`MAX_ATTENTION_NOTE_CHARS`], keeping newlines.
+fn bound_attention_note(text: &str) -> String {
+    let trimmed = text.trim();
+    match trimmed.char_indices().nth(MAX_ATTENTION_NOTE_CHARS) {
+        Some((cut, _)) => format!("{}…", &trimmed[..cut]),
+        None => trimmed.to_string(),
+    }
+}
+
 impl Kernel {
     pub fn new(
         repo_id: RepoId,
@@ -1710,6 +1722,9 @@ impl Kernel {
         Ok(true)
     }
 
+    /// Moves a `Running` WorkItem to `WaitingHuman` once no attempt can make progress without a
+    /// human. A `Failed` attempt still accepts follow-ups, so it also leaves the WorkItem waiting
+    /// instead of stranding it in `Running`.
     fn sync_work_item_waiting_human(
         &mut self,
         wid: WorkItemId,
@@ -1725,16 +1740,18 @@ impl Kernel {
         }) else {
             return Ok(());
         };
-        let non_terminal: Vec<AttemptState> = self
+        let mut open_states = self
             .attempts
             .values()
-            .filter(|a| a.work_item_id == wid && !a.state.is_terminal())
+            .filter(|a| {
+                a.work_item_id == wid
+                    && (!a.state.is_terminal() || a.state == AttemptState::Failed)
+            })
             .map(|a| a.state)
-            .collect();
-        if non_terminal.is_empty()
-            || !non_terminal
-                .iter()
-                .all(|s| *s == AttemptState::WaitingHuman)
+            .peekable();
+        if open_states.peek().is_none()
+            || !open_states
+                .all(|s| matches!(s, AttemptState::WaitingHuman | AttemptState::Failed))
         {
             return Ok(());
         }
@@ -2024,10 +2041,18 @@ impl Kernel {
                         work_item_id: Some(wid),
                         attempt_id: Some(attempt_id),
                         request_id: None,
-                        summary: format!(
-                            "Ready for review & merge ({} changed file(s)): {summary_note}",
-                            fetched.changed_paths.len()
-                        ),
+                        summary: if fetched.changed_paths.is_empty() {
+                            format!(
+                                "Finished without code changes; nothing to merge: {}",
+                                bound_attention_note(summary_note)
+                            )
+                        } else {
+                            format!(
+                                "Ready for review & merge ({} changed file(s)): {}",
+                                fetched.changed_paths.len(),
+                                bound_attention_note(summary_note)
+                            )
+                        },
                         manifest_digest_hex: None,
                         protected_paths: Vec::new(),
                     },
@@ -2747,7 +2772,9 @@ impl Kernel {
             },
         );
         self.emit(e2)?;
-        if !fail_attempt {
+        if fail_attempt {
+            self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
+        } else {
             self.sync_work_item_running(wid, attempt_id, now_ms)?;
         }
         Ok(())
@@ -3044,6 +3071,8 @@ impl Kernel {
             },
         );
         self.emit(e_res)?;
+        // The new turn also supersedes failed-verify, conflict, and driver-error notices.
+        self.resolve_all_open_attentions_for_attempt(attempt_id, "resumed-for-followup", now_ms)?;
 
         if work_was_runnable || matches!(self.work_items.get(&wid).map(|w| w.state), Some(WorkState::WaitingHuman)) {
             self.sync_work_item_running(wid, attempt_id, now_ms)?;
@@ -3420,7 +3449,73 @@ impl Kernel {
     /// Fetches/validates candidate, checks exact protected-path approval & A6 diff rules,
     /// acquires a heavy permit, transitions `Executing -> Verifying`, and returns a frozen
     /// `PreparedVerification` that executes outside the `Kernel` mutex.
+    ///
+    /// Returns [`KernelError::NoCodeChanges`] before any state change when the candidate diff is
+    /// empty.
     pub fn prepare_candidate_verification(
+        &mut self,
+        attempt_id: AttemptId,
+        recipe: &VerificationRecipe,
+        now_ms: u64,
+    ) -> Result<PrepareVerifyResult, KernelError> {
+        let stale = self.wal.peek_open_attentions(attempt_id.0)?;
+        let log_len = self.event_log.len();
+        let res = self.prepare_candidate_verification_inner(attempt_id, recipe, now_ms)?;
+        if matches!(res, PrepareVerifyResult::Blocked(_)) {
+            self.settle_unmerged_verification(attempt_id, &stale, log_len, now_ms)?;
+        }
+        Ok(res)
+    }
+
+    /// Runs after a verification that did not merge: closes the attention items it superseded
+    /// (keeping any it raised itself) and moves the WorkItem out of `Running`.
+    fn settle_unmerged_verification(
+        &mut self,
+        attempt_id: AttemptId,
+        stale_keys: &[String],
+        log_len_before: usize,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        let Some((wid, rev)) = self
+            .attempts
+            .get(&attempt_id)
+            .filter(|a| matches!(a.state, AttemptState::WaitingHuman | AttemptState::Failed))
+            .map(|a| (a.work_item_id, a.state_revision))
+        else {
+            return Ok(());
+        };
+        let raised_since: BTreeSet<String> = self.event_log[log_len_before..]
+            .iter()
+            .filter_map(|ev| match &ev.payload {
+                KernelDomainEvent::AttentionRaised { attention }
+                    if attention.attempt_id == Some(attempt_id) =>
+                {
+                    Some(attention.dedupe_key.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let target_ref = self.work_items.get(&wid).map(|w| w.target_ref.clone());
+        for key in stale_keys.iter().filter(|k| !raised_since.contains(*k)) {
+            let ev = self.build_envelope(
+                Principal::Kernel,
+                target_ref.clone(),
+                Some(wid),
+                Some(attempt_id),
+                rev,
+                rev,
+                now_ms,
+                KernelDomainEvent::AttentionResolved {
+                    dedupe_key: key.clone(),
+                    resolution: "superseded-by-verification".to_string(),
+                },
+            );
+            self.emit(ev)?;
+        }
+        self.sync_work_item_waiting_human(wid, attempt_id, now_ms)
+    }
+
+    fn prepare_candidate_verification_inner(
         &mut self,
         attempt_id: AttemptId,
         recipe: &VerificationRecipe,
@@ -3561,6 +3656,10 @@ impl Kernel {
                 fetched.diff_text,
             )
         };
+
+        if changed_paths.is_empty() {
+            return Err(KernelError::NoCodeChanges(attempt_id.0));
+        }
 
         let (protected_hits, pre_tamper_reasons) = self.evaluate_candidate_tamper_and_protected(
             attempt_id,
@@ -3824,6 +3923,11 @@ impl Kernel {
                 },
             );
             let _ = self.emit(e_st);
+            let _ = self.sync_work_item_waiting_human(
+                prepared.work_item_id,
+                prepared.attempt_id,
+                now_ms,
+            );
         }
         Ok(())
     }
@@ -3878,6 +3982,43 @@ impl Kernel {
     }
 
     fn finalize_prepared_verification_inner(
+        &mut self,
+        prepared: PreparedVerification,
+        vres: VerificationExecutionResult,
+        env_tier: SandboxTier,
+        release_sibling_leases_immediately: bool,
+        now_ms: u64,
+        shutting_down: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<FinalizeVerifyStep, KernelError> {
+        let attempt_id = prepared.attempt_id;
+        let stale = self
+            .wal
+            .peek_open_attentions(attempt_id.0)
+            .unwrap_or_default();
+        let log_len = self.event_log.len();
+        let step = self.apply_verification_result(
+            prepared,
+            vres,
+            env_tier,
+            release_sibling_leases_immediately,
+            now_ms,
+            shutting_down,
+        );
+        match &step {
+            Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Passed))
+            | Ok(FinalizeVerifyStep::NeedsReverify(_)) => {}
+            Ok(FinalizeVerifyStep::Completed(_)) => {
+                self.settle_unmerged_verification(attempt_id, &stale, log_len, now_ms)?;
+            }
+            Err(_) => {
+                // Keep the original error; settling is best effort when the WAL itself failed.
+                let _ = self.settle_unmerged_verification(attempt_id, &stale, log_len, now_ms);
+            }
+        }
+        step
+    }
+
+    fn apply_verification_result(
         &mut self,
         prepared: PreparedVerification,
         mut vres: VerificationExecutionResult,
@@ -4011,7 +4152,7 @@ impl Kernel {
                 outcome: effective_outcome,
                 policy_revision: self.policy_revision,
                 env_id: format!("{env_tier:?}"),
-                evidence_ref: vres.evidence_summary,
+                evidence_ref: vres.evidence_summary.clone(),
             },
         );
         self.emit(e_vdone)?;
@@ -4024,10 +4165,6 @@ impl Kernel {
                 }
                 _ => AttemptState::Failed,
             };
-            if let Some(a) = self.attempts.get_mut(&attempt_id) {
-                a.state = target_state;
-                a.state_revision = rev_after_ver;
-            }
             let e_st = self.build_envelope(
                 Principal::Kernel,
                 Some(target_ref.clone()),
@@ -4047,8 +4184,41 @@ impl Kernel {
                     },
                 },
             );
-            self.emit(e_st)?;
-            if target_state == AttemptState::WaitingHuman {
+            if target_state == AttemptState::Failed {
+                // T9.5: Commit AttemptState::Failed AND clear all open attentions in ONE atomic
+                // WAL transaction so a crash between them can never leave an orphan attention.
+                let mut batch_envs = vec![e_st];
+                for dedupe_key in self.wal.peek_open_attentions(attempt_id.0)? {
+                    batch_envs.push(self.build_envelope(
+                        Principal::Kernel,
+                        Some(target_ref.clone()),
+                        Some(wid),
+                        Some(attempt_id),
+                        rev_after_ver,
+                        rev_after_ver,
+                        now_ms,
+                        KernelDomainEvent::AttentionResolved {
+                            dedupe_key,
+                            resolution: "verify-failed".to_string(),
+                        },
+                    ));
+                }
+                self.wal
+                    .append_events_and_clear_attentions_atomic(&batch_envs, &[attempt_id.0])?;
+                for env in batch_envs {
+                    self.record_already_persisted(env);
+                }
+                self.open_attentions.remove(&attempt_id);
+                if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                    a.state = target_state;
+                    a.state_revision = rev_after_ver;
+                }
+            } else {
+                if let Some(a) = self.attempts.get_mut(&attempt_id) {
+                    a.state = target_state;
+                    a.state_revision = rev_after_ver;
+                }
+                self.emit(e_st)?;
                 let e_att = self.build_envelope(
                     Principal::Kernel,
                     Some(target_ref),
@@ -4065,14 +4235,16 @@ impl Kernel {
                             work_item_id: Some(wid),
                             attempt_id: Some(attempt_id),
                             request_id: None,
-                            summary: format!("Verification ended with {effective_outcome:?}"),
+                            summary: format!(
+                                "Verification ended with {effective_outcome:?}: {}",
+                                bound_attention_note(&vres.evidence_summary)
+                            ),
                             manifest_digest_hex: None,
                             protected_paths: Vec::new(),
                         },
                     },
                 );
                 self.emit(e_att)?;
-                self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
             }
             return Ok(FinalizeVerifyStep::Completed(effective_outcome));
         };

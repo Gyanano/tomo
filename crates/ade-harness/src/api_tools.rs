@@ -735,7 +735,8 @@ async fn run_sandboxed_shell(ctx: &ToolExecutionContext, cmd_str: &str) -> Strin
         Err(e) => return format!("error: sandbox unavailable: {e}"),
     };
     let mut env_allowlist = BTreeMap::new();
-    for key in ["PATH", "HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"] {
+    // PATH is intentionally absent: an allowlist entry would overwrite the augmented sandbox PATH.
+    for key in ["HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"] {
         if let Ok(val) = std::env::var(key) {
             env_allowlist.insert(key.to_string(), val);
         }

@@ -92,7 +92,7 @@ pub fn model_context_window(driver: &str, model: &str) -> u64 {
         return 200_000;
     }
     // Fall back to driver defaults when no explicit model override is set.
-    if d.contains("gemini") {
+    if d.contains("gemini") || d == "agy" {
         return 1_000_000;
     }
     if d.contains("deepseek") {
@@ -338,6 +338,7 @@ mod tests {
             pending_confirmation: false,
             attachments: vec![],
             comparison: None,
+            source_message_id: None,
         }
     }
 

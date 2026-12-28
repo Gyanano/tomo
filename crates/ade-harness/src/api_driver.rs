@@ -26,7 +26,9 @@ const TEST_CONNECTION_TIMEOUT_SECS: u64 = 15;
 const DEFAULT_MAX_TOOL_STEPS: usize = 12;
 const HARD_MAX_TOOL_STEPS: usize = 24;
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
-const MAX_ERROR_BODY_CHARS: usize = 240;
+const MAX_ERROR_BODY_CHARS: usize = 2_000;
+const MAX_THINKING_PREVIEW_CHARS: usize = 8_000;
+const MAX_TOOL_ARGS_CHARS: usize = 2_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -806,7 +808,7 @@ fn build_loop_payload(
 
 fn summarize_tool_args(args: &Value) -> String {
     let raw = args.to_string();
-    truncate_chars(&raw, 90)
+    truncate_chars(&raw, MAX_TOOL_ARGS_CHARS)
 }
 
 fn build_auth_headers(vendor: ApiVendor, api_key: &str) -> Result<HeaderMap, String> {
@@ -1377,7 +1379,10 @@ impl DirectApiDriver {
                 };
 
                 if let Some(thinking) = parsed.thinking {
-                    let preview = truncate_chars(&redact_secret(&thinking, &api_key), 200);
+                    let preview = truncate_chars(
+                        &redact_secret(&thinking, &api_key),
+                        MAX_THINKING_PREVIEW_CHARS,
+                    );
                     push_envelope(
                         &events_bg,
                         attempt_id,
@@ -1407,6 +1412,29 @@ impl DirectApiDriver {
                 if tool_calls.is_empty() {
                     final_reply = redact_secret(&parsed.text, &api_key);
                     break;
+                }
+
+                // Text that accompanies tool calls is part of the reply; surface it before the tools.
+                let step_text = redact_secret(&parsed.text, &api_key);
+                if !step_text.trim().is_empty() {
+                    push_envelope(
+                        &events_bg,
+                        attempt_id,
+                        epoch,
+                        turn_id,
+                        driver_instance_id,
+                        &mut next_seq,
+                        ActorEvent::ProgressUpdated {
+                            summary: format!(
+                                "[assistant] {}",
+                                truncate_utf8_bytes(
+                                    step_text.trim(),
+                                    MAX_VERBATIM_ASSISTANT_BYTES
+                                )
+                            ),
+                            percent: Some((15 + (step * 70 / max_iters)).min(85) as u8),
+                        },
+                    );
                 }
 
                 // Append assistant tool-call message to history in vendor-native shape.
@@ -1519,11 +1547,11 @@ impl DirectApiDriver {
                 }
             }
 
+            let bounded_reply = truncate_utf8_bytes(&final_reply, MAX_VERBATIM_ASSISTANT_BYTES);
             if let Ok(mut slot) = verbatim_bg.lock() {
-                *slot = Some(truncate_utf8_bytes(&final_reply, MAX_VERBATIM_ASSISTANT_BYTES));
+                *slot = Some(bounded_reply.clone());
             }
-            let summary_preview = truncate_chars(&final_reply, 200);
-            if !summary_preview.trim().is_empty() {
+            if !bounded_reply.trim().is_empty() {
                 push_envelope(
                     &events_bg,
                     attempt_id,
@@ -1532,7 +1560,7 @@ impl DirectApiDriver {
                     driver_instance_id,
                     &mut next_seq,
                     ActorEvent::ProgressUpdated {
-                        summary: format!("[assistant] {summary_preview}"),
+                        summary: format!("[assistant] {bounded_reply}"),
                         percent: Some(95),
                     },
                 );
@@ -1553,10 +1581,10 @@ impl DirectApiDriver {
                 &mut next_seq,
                 ActorEvent::TurnTerminated {
                     exit_code: Some(0),
-                    summary: if summary_preview.trim().is_empty() {
+                    summary: if bounded_reply.trim().is_empty() {
                         format!("{} turn completed{usage_suffix}", vendor.display_name())
                     } else {
-                        format!("{summary_preview}{usage_suffix}")
+                        format!("{bounded_reply}{usage_suffix}")
                     },
                     candidate_branch: None,
                 },

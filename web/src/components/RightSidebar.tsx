@@ -51,7 +51,11 @@ import type {
 import type { ThreadSummary } from "@/lib/selectors";
 import type { SettingsTab } from "@/components/SettingsDialog";
 import { useI18n } from "@/lib/i18n";
-import { getAvailableBots, resolveBotForAttempt } from "@/lib/bots";
+import {
+  getAvailableBots,
+  isBotProviderAvailable,
+  resolveBotForAttempt,
+} from "@/lib/bots";
 import { basename, driverLabel, shortRef } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
@@ -81,6 +85,7 @@ interface RightSidebarProps {
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
   installedClis: string[];
+  readyApiProviders?: string[];
   threads: ThreadSummary[];
   attemptId: number | null;
   liveDiff: LiveDiffResponse | null;
@@ -107,7 +112,8 @@ export function RightSidebar({
   chatState,
   views,
   settings,
-  installedClis: _installedClis,
+  installedClis,
+  readyApiProviders = [],
   threads,
   attemptId,
   liveDiff,
@@ -451,9 +457,29 @@ export function RightSidebar({
                       </div>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      <Badge variant="neutral">
-                        {driverLabel(activeBot.driver)}
-                      </Badge>
+                      {isBotProviderAvailable(
+                        activeBot.driver,
+                        installedClis,
+                        readyApiProviders,
+                      ) ? (
+                        <Badge variant="neutral">
+                          {driverLabel(activeBot.driver)}
+                        </Badge>
+                      ) : (
+                        <Tip
+                          label={t("settings.driverUnavailableHint", {
+                            driver: driverLabel(activeBot.driver),
+                          })}
+                        >
+                          <span className="inline-flex">
+                            <Badge variant="warn">
+                              {t("settings.driverUnavailable", {
+                                driver: driverLabel(activeBot.driver),
+                              })}
+                            </Badge>
+                          </span>
+                        </Tip>
+                      )}
                       {activeBot.model_override?.trim() && (
                         <Badge
                           variant="neutral"

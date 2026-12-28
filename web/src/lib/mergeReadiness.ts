@@ -1,34 +1,128 @@
+import type { TranslationKey } from "./i18n";
+import {
+  getAttemptDiff,
+  getAttemptPendingAttention,
+  isAttemptReviewing,
+} from "./selectors";
+import type { ViewsSnapshot } from "./types";
+
 export interface MergeReadinessResult {
+  /** The kernel would accept a verify-merge request now. Callers still gate on the token. */
   canVerifyMerge: boolean;
-  labelKey:
-    | "thread.verifyMerge"
-    | "state.running"
-    | "state.integrated"
-    | "state.blocked";
+  /** The attempt finished without code changes and its result can be adopted instead. */
+  canAdopt: boolean;
+  isNoCode: boolean;
+  /** Tooltip or hint explaining the current state. */
+  reasonKey: TranslationKey;
 }
 
+export interface MergeReadinessInput {
+  attemptState?: string | null;
+  workState?: string | null;
+  driverState?: string | null;
+  isReviewing?: boolean;
+  hasPendingApproval?: boolean;
+  isNoCode?: boolean;
+}
+
+/** True once a candidate commit exists and it changes no files. */
+export function isNoCodeAttempt(
+  diff?: {
+    candidate_oid?: string | null;
+    changed_paths?: string[];
+  } | null,
+): boolean {
+  return (
+    Boolean(diff?.candidate_oid) && (diff?.changed_paths?.length ?? 0) === 0
+  );
+}
+
+function normalizeState(raw?: string | null): string {
+  return (raw ?? "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+const TERMINAL_ATTEMPT_STATES = new Set([
+  "integrated",
+  "returned",
+  "failed",
+  "cancelled",
+  "canceled",
+]);
+const TERMINAL_WORK_STATES = new Set([
+  "succeeded",
+  "failed",
+  "cancelled",
+  "canceled",
+]);
+
+/**
+ * Mirrors the kernel precondition for verify-merge: the attempt is `Executing` with an idle
+ * driver, or `WaitingHuman` without a pending approval.
+ */
 export function getMergeReadiness(
-  attemptState?: string | null,
-  workState?: string | null,
-  hasToken = false,
+  input: MergeReadinessInput,
 ): MergeReadinessResult {
-  const a = (attemptState ?? "").toLowerCase();
-  const w = (workState ?? "").toLowerCase();
-  if (w === "integrated" || a === "integrated") {
-    return { canVerifyMerge: false, labelKey: "state.integrated" };
+  const attempt = normalizeState(input.attemptState);
+  const work = normalizeState(input.workState);
+  const driver = normalizeState(input.driverState);
+  const isNoCode = Boolean(input.isNoCode);
+  const blocked = (reasonKey: TranslationKey): MergeReadinessResult => ({
+    canVerifyMerge: false,
+    canAdopt: false,
+    isNoCode,
+    reasonKey,
+  });
+
+  if (TERMINAL_ATTEMPT_STATES.has(attempt) || TERMINAL_WORK_STATES.has(work)) {
+    return blocked("thread.alreadyTerminalTooltip");
   }
-  if (a === "running" || a === "executing" || a === "verifying") {
-    return { canVerifyMerge: false, labelKey: "state.running" };
+  if (input.isReviewing) return blocked("thread.waitReviewBeforeMerge");
+  if (driver === "running") return blocked("thread.waitDriverBeforeMerge");
+  if (attempt === "verifying" || attempt === "integrating") {
+    return blocked("merge.reasonInProgress");
   }
-  const ready =
-    hasToken &&
-    (a === "candidateready" ||
-      a === "waitinghuman" ||
-      a === "failed" ||
-      w === "runnable" ||
-      w === "succeeded");
-  if (ready) {
-    return { canVerifyMerge: true, labelKey: "thread.verifyMerge" };
+  if (driver === "unknown") return blocked("human.recoveryUnknown");
+  if (input.hasPendingApproval) return blocked("merge.reasonApproval");
+  if (attempt !== "waitinghuman" && attempt !== "executing") {
+    return blocked("merge.reasonNotReady");
   }
-  return { canVerifyMerge: false, labelKey: "state.blocked" };
+  if (isNoCode) {
+    return {
+      canVerifyMerge: false,
+      canAdopt: attempt === "waitinghuman",
+      isNoCode,
+      reasonKey: "merge.reasonNoCode",
+    };
+  }
+  return {
+    canVerifyMerge: true,
+    canAdopt: false,
+    isNoCode,
+    reasonKey: "thread.verifyMergeTooltip",
+  };
+}
+
+/** Shared entry point for every view that shows a Verify & Merge or Adopt action. */
+export function getAttemptMergeReadiness(
+  views: ViewsSnapshot | null,
+  attemptId: number,
+): MergeReadinessResult {
+  const diff = getAttemptDiff(views, attemptId);
+  const work =
+    diff?.work_item_id !== undefined
+      ? views?.diffs.work_items[String(diff.work_item_id)]
+      : undefined;
+  return getMergeReadiness({
+    attemptState: diff?.state,
+    workState: work?.state,
+    // Read the raw map: a missing entry means no driver was started, which does not block a
+    // merge, while an explicit `Unknown` means the attempt is quarantined.
+    driverState: views?.attempt_drivers[String(attemptId)],
+    isReviewing: isAttemptReviewing(views, attemptId),
+    // `diff.pending_manifest` is not cleared after a decision, so use the open inbox request.
+    hasPendingApproval: getAttemptPendingAttention(views, attemptId).some(
+      (item) => typeof item.attention.request_id === "number",
+    ),
+    isNoCode: isNoCodeAttempt(diff),
+  });
 }

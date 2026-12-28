@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ade_harness::{detect_installed_clis, detect_installed_editors, DetectedEditor};
+use ade_harness::{detect_installed_editors, DetectedEditor};
 use ade_projector::{ArbiterInboxProjector, ViewProjector};
 use ade_proto::{AttemptId, RepoId, WorkItemId};
 use ade_workspace::{CloneStrategy, WorkspaceLayout};
@@ -24,7 +24,7 @@ use crate::ensure_git_repo_ready;
 use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
 use crate::server::{
-    build_router, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
+    build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
 use crate::settings::{
     ensure_settings_config_dir, settings_path_overlaps_repo, BotProfile, UserSettings,
@@ -190,6 +190,7 @@ impl RepoPool {
         let schedules_path = scheduler::schedules_path_from_settings(&settings_path);
         let schedule_store = ScheduleStore::load_or_default(&schedules_path);
         let max_concurrency = settings.max_concurrency.clamp(1, 8);
+        let installed_clis = detect_cli_ids(&settings);
         Self {
             repos: Arc::new(RwLock::new(BTreeMap::new())),
             active_repo: Arc::new(RwLock::new(String::new())),
@@ -197,7 +198,7 @@ impl RepoPool {
             settings: Arc::new(RwLock::new(settings)),
             settings_write_lock: Arc::new(Mutex::new(())),
             settings_path,
-            installed_clis: Arc::new(RwLock::new(detect_installed_clis())),
+            installed_clis: Arc::new(RwLock::new(installed_clis)),
             detected_editors: Arc::new(RwLock::new(detect_installed_editors())),
             session_token: Arc::new(session_token),
             bound_port,
@@ -2251,6 +2252,7 @@ mod tests {
                         bot_avatar: None,
                         reviewer_bot_id: None,
                         updated_at_ms: ts,
+                        state_revision: None,
                     },
                 );
             }

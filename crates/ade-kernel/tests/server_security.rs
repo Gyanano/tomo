@@ -983,6 +983,33 @@ async fn live_diff_followup_and_readonly_review() {
     assert_eq!(classify_log_line("[plan] step 1").0, "plan");
     assert_eq!(classify_log_line("[rate-limit/auth=false] 429").0, "rate_limit");
     assert_eq!(classify_log_line("[exit=Some(0)] ok").0, "exit");
+    assert_eq!(classify_log_line("[tool-out] 3 passed").0, "tool_output");
+    assert_eq!(
+        classify_log_line(r#"[tool] run_shell({"command":"ls: x"})"#),
+        ("tool", "run_shell".into(), r#"{"command":"ls: x"}"#.into())
+    );
+    assert_eq!(
+        classify_log_line("[tool] Bash: echo (hi)"),
+        ("tool", "Bash".into(), "echo (hi)".into())
+    );
+    assert_eq!(classify_log_line("[tool] docs/search").1, "docs/search");
+    for line in [
+        "[api] OpenAI / gpt-5.4 (thinking=high, tools=3)",
+        "[worker] Parent attempt yielded turn",
+        "[spawn_worker] yielded turn to child worker #2",
+        "[gc] Reclaimed 1 losing candidate workspace(s)",
+        "[memory] saved 1 note(s) for bot 'bot-arch'",
+        "[status] Starting driver 'claude' (turn #1, fresh) in /tmp/ws",
+        "[status] Driver 'claude' completed turn #1 in 9ms; snapshot committed",
+    ] {
+        assert_eq!(classify_log_line(line).0, "diagnostic", "{line}");
+    }
+    assert_eq!(classify_log_line("[review] [tool] Read: a.rs").0, "review_trace");
+    assert_eq!(classify_log_line("[review] [error] config check failed").0, "error");
+    assert_eq!(
+        classify_log_line("[review] Review finished (exit=Some(0)): LGTM").0,
+        "review"
+    );
 
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
@@ -4390,6 +4417,7 @@ async fn wave_d_adopt_reclaims_sibling_reveals_attribution_and_contracts_roundtr
                     bot_avatar: None,
                     reviewer_bot_id: None,
                     updated_at_ms: 200,
+                    state_revision: None,
                 },
             );
             outputs.insert(
@@ -4440,6 +4468,7 @@ async fn wave_d_adopt_reclaims_sibling_reveals_attribution_and_contracts_roundtr
                     label: "Option A".into(),
                     attempt_id: a2.0,
                     summary: "Option 2".into(),
+                    truncated: false,
                     changed_files: vec![],
                     has_diff: false,
                     elapsed_ms: 500,
@@ -4451,6 +4480,7 @@ async fn wave_d_adopt_reclaims_sibling_reveals_attribution_and_contracts_roundtr
                     label: "Option B".into(),
                     attempt_id: a1.0,
                     summary: "Option 1".into(),
+                    truncated: false,
                     changed_files: vec![],
                     has_diff: false,
                     elapsed_ms: 500,
@@ -4962,6 +4992,7 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
                 bot_avatar: None,
                 reviewer_bot_id: None,
                 updated_at_ms: 999_999,
+                state_revision: None,
             },
         );
     }
@@ -5100,6 +5131,7 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
                 bot_avatar: None,
                 reviewer_bot_id: None,
                 updated_at_ms: 1_000_000,
+                state_revision: None,
             },
         );
     }
@@ -5461,4 +5493,464 @@ async fn r1_03_followup_downgrades_execution_trust_and_chat_recall_keeps_untrust
     );
 
     state.shutdown_gracefully(Duration::from_secs(2)).await;
+}
+
+/// Authenticated JSON client for one in-process router.
+struct TestApi {
+    app: axum::Router,
+    state: AppState,
+    repo: std::path::PathBuf,
+    _tmp: TempDir,
+}
+
+impl TestApi {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let layout =
+            WorkspaceLayout::resolve(&repo, Some(&tmp.path().join("tomo-home")), None, None)
+                .unwrap();
+        let kernel =
+            Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4)
+                .unwrap();
+        let state =
+            AppState::new(kernel, generate_session_token(), 49_777, "echo".into(), "alice".into());
+        let _pump = spawn_projector_pump(state.clone());
+        Self {
+            app: bound_router_for_legacy_test(state.clone()),
+            state,
+            repo,
+            _tmp: tmp,
+        }
+    }
+
+    /// Error bodies are plain text and come back as a JSON string.
+    async fn call(
+        &self,
+        method: &str,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let resp = self
+            .app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "127.0.0.1:49777")
+                    .header(header::ORIGIN, "http://127.0.0.1:49777")
+                    .header("x-ade-arbiter-token", self.state.session_token.as_str())
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(if body.is_null() { Body::empty() } else { Body::from(body.to_string()) })
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).to_string().into());
+        (status, value)
+    }
+
+    /// Launches a mock task and waits until its turn has settled. Returns `(work item, attempt)`.
+    async fn mock_task(&self, recipe: serde_json::Value) -> (u64, u64) {
+        let mut body = serde_json::json!({
+            "title": "Mock task", "prompt": "do it", "driver": "mock",
+            "sandbox_tier": test_sandbox_tier()
+        });
+        if !recipe.is_null() {
+            body["verify_recipe"] = recipe;
+        }
+        let (status, json) = self.call("POST", "/api/v1/arbiter/tasks", body).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let aid = json["attempt_ids"][0].as_u64().unwrap();
+        self.settle(aid).await;
+        (json["work_item_id"].as_u64().unwrap(), aid)
+    }
+
+    async fn settle(&self, aid: u64) {
+        for _ in 0..200 {
+            let waiting = self.attempt_state(aid).await == ade_proto::AttemptState::WaitingHuman;
+            let idle = self
+                .state
+                .attempt_ops
+                .lock()
+                .unwrap()
+                .get(&ade_proto::AttemptId(aid))
+                .is_none_or(|op| *op == ade_kernel::server::AttemptOpState::Idle);
+            if waiting && idle {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("attempt {aid} did not settle");
+    }
+
+    async fn attempt_state(&self, aid: u64) -> ade_proto::AttemptState {
+        self.state.kernel.lock().await.attempts[&ade_proto::AttemptId(aid)].state
+    }
+
+    async fn work_state(&self, wid: u64) -> ade_proto::WorkState {
+        self.state.kernel.lock().await.work_items[&ade_proto::WorkItemId(wid)].state
+    }
+
+    async fn verify(&self, aid: u64, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let uri = format!("/api/v1/arbiter/attempts/{aid}/verify-merge");
+        self.call("POST", &uri, body).await
+    }
+
+    /// Dedupe keys of unresolved attention items as the notification bell sees them.
+    async fn open_attentions(&self) -> Vec<String> {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let views = self.state.views.read().await;
+        let (_, inbox) = ade_projector::ViewProjector::snapshot(&views.inbox);
+        inbox
+            .items
+            .iter()
+            .filter(|(_, item)| !item.resolved)
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    fn head(&self) -> String {
+        PrivateIntegrationRepo::target_head_oid(&self.repo, "refs/heads/main").unwrap()
+    }
+}
+
+#[tokio::test]
+async fn failed_verify_leaves_no_zombie_and_allows_abort_followup_and_gc() {
+    use ade_proto::{AttemptState, WorkState};
+    let api = TestApi::new();
+    let init_head = api.head();
+    let failing = serde_json::json!({ "program": "test", "args": ["-f", "missing.txt"] });
+
+    let (wid, aid) = api.mock_task(failing.clone()).await;
+    assert_eq!(api.open_attentions().await, vec![format!("review-ready:{aid}")]);
+    let (status, json) = api.verify(aid, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json["ok"], false);
+    assert_eq!(json["outcome"], "Failed");
+    assert!(json["detail"].as_str().unwrap().contains("Verification failed"), "{json}");
+    assert!(json["backup_ref"].is_null());
+    assert_eq!(api.head(), init_head);
+    assert_eq!(api.attempt_state(aid).await, AttemptState::Failed);
+    assert_eq!(api.work_state(wid).await, WorkState::WaitingHuman);
+    // T9.5: Failed is terminal, so the attempt must have zero open attentions.
+    assert!(api.open_attentions().await.is_empty());
+
+    // Aborting the failed attempt closes the WorkItem and frees its workspace for GC.
+    let abort = serde_json::to_value(KernelCommand::Abort {
+        attempt_id: ade_proto::AttemptId(aid),
+        reason: "test".into(),
+    })
+    .unwrap();
+    let (status, json) = api.call("POST", "/api/v1/arbiter/command", abort.clone()).await;
+    assert_eq!((status, &json["confirmed_stopped"]), (StatusCode::OK, &true.into()), "{json}");
+    assert_eq!(api.work_state(wid).await, WorkState::Cancelled);
+    assert!(api.open_attentions().await.is_empty());
+    let (_, json) = api.call("POST", "/api/v1/arbiter/command", abort).await;
+    assert_eq!(json["already_terminal"], true);
+    let gc_uri = format!("/api/v1/arbiter/work-items/{wid}/gc");
+    let (_, json) = api.call("POST", &gc_uri, serde_json::Value::Null).await;
+    assert_eq!(json["reclaimed"], 1, "{json}");
+
+    // A follow-up clears the failure notice and reopens the WorkItem.
+    let (wid, aid) = api.mock_task(failing).await;
+    api.verify(aid, serde_json::json!({})).await;
+    let (status, json) = api
+        .call(
+            "POST",
+            &format!("/api/v1/arbiter/attempts/{aid}/followup"),
+            serde_json::json!({ "prompt": "fix it" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    api.settle(aid).await;
+    assert_eq!(api.open_attentions().await, vec![format!("review-ready:{aid}")]);
+
+    // R1-07: GC must NOT silently cancel a leased attempt; it skips it until the user cancels.
+    let gc_uri = format!("/api/v1/arbiter/work-items/{wid}/gc");
+    let (_, json) = api.call("POST", &gc_uri, serde_json::Value::Null).await;
+    assert_eq!(json["reclaimed"], 0, "{json}");
+    assert_eq!(api.attempt_state(aid).await, AttemptState::WaitingHuman);
+    assert_eq!(api.work_state(wid).await, WorkState::WaitingHuman);
+
+    let abort = serde_json::to_value(KernelCommand::Abort {
+        attempt_id: ade_proto::AttemptId(aid),
+        reason: "explicit cancel before gc".into(),
+    })
+    .unwrap();
+    let (status, _) = api.call("POST", "/api/v1/arbiter/command", abort).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, json) = api.call("POST", &gc_uri, serde_json::Value::Null).await;
+    assert_eq!(json["reclaimed"], 1, "{json}");
+    assert_eq!(api.work_state(wid).await, WorkState::Cancelled);
+}
+
+#[tokio::test]
+async fn human_verify_recipe_is_validated_and_never_weakens_the_frozen_gate() {
+    let api = TestApi::new();
+    let init_head = api.head();
+    let (_, aid) = api.mock_task(serde_json::Value::Null).await;
+
+    let (status, _) = api.verify(aid, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for bad in [
+        serde_json::json!({ "program": "sh", "args": ["-c", "true"] }),
+        serde_json::json!({ "program": "true" }),
+        serde_json::json!({ "program": "./verify" }),
+        serde_json::json!({ "program": "git", "args": ["--version"] }),
+        serde_json::json!({ "program": "tomo-missing-tool", "args": ["x"] }),
+    ] {
+        let (status, json) = api.verify(aid, serde_json::json!({ "verify_recipe": bad })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} -> {json}");
+        assert_eq!(api.attempt_state(aid).await, ade_proto::AttemptState::WaitingHuman);
+    }
+    assert_eq!(api.head(), init_head);
+
+    let good = serde_json::json!({
+        "verify_recipe": { "program": "test", "args": ["-f", "app.txt"] },
+        "sandbox_tier": test_sandbox_tier()
+    });
+    let (status, json) = api.verify(aid, good).await;
+    assert_eq!((status, &json["ok"]), (StatusCode::OK, &true.into()), "{json}");
+    assert!(json["detail"].is_null());
+    assert_ne!(api.head(), init_head);
+}
+
+#[tokio::test]
+async fn zero_diff_attempt_returns_conflict_and_refused_adoption_keeps_winner() {
+    use ade_proto::AttemptState;
+    let api = TestApi::new();
+    let (wid, aid) = {
+        let mut k = api.state.kernel.lock().await;
+        let tref = k.default_target_ref().clone();
+        let wid = k
+            .create_work_item("Question", tref, TrustLevel::HumanAuthored, vec![], 2, 10)
+            .unwrap();
+        let aid = k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 11).unwrap();
+        k.start_attempt(aid, 12).unwrap();
+        k.record_candidate_diff_and_attention(aid, "Just an answer", SandboxTier::LocalTrusted, 13)
+            .unwrap();
+        (wid, aid)
+    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let (_, views) = api.call("GET", "/api/v1/query/views", serde_json::Value::Null).await;
+    let summary = views["inbox"]["items"][format!("review-ready:{}", aid.0)]["attention"]
+        ["summary"]
+        .as_str()
+        .unwrap();
+    assert!(summary.contains("without code changes") && !summary.contains("Ready for review"));
+
+    let rev = || async { api.state.kernel.lock().await.attempts[&aid].state_revision };
+    let rev_before = rev().await;
+    let body = serde_json::json!({ "verify_recipe": { "program": "test", "args": ["-f", "app.txt"] } });
+    let (status, json) = api.verify(aid.0, body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(json.as_str().unwrap().contains("no code changes"));
+    assert_eq!(rev().await, rev_before, "a zero-diff refusal must not change state");
+
+    // The workspace gained a file after the clean turn, so "no code" adoption must be refused.
+    let ws_path = {
+        let k = api.state.kernel.lock().await;
+        let ws = k.attempts[&aid].workspace_id.unwrap();
+        k.workspaces.path(ws).unwrap().to_path_buf()
+    };
+    fs::write(ws_path.join("late.txt"), "x").unwrap();
+    let adopt_uri = format!("/api/v1/arbiter/work-items/{}/adopt", wid.0);
+    let adopt = serde_json::json!({
+        "attempt_id": aid.0, "expected_repo_path": api.repo.to_string_lossy()
+    });
+    let (status, _) = api.call("POST", &adopt_uri, adopt.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(api.attempt_state(aid.0).await, AttemptState::WaitingHuman);
+    assert!(ws_path.join("late.txt").exists());
+
+    // `attempt_outputs` was never filled (as after a restart) and is rebuilt from the WAL.
+    fs::remove_file(ws_path.join("late.txt")).unwrap();
+    let (status, json) = api.call("POST", &adopt_uri, adopt).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["retained_for_merge"], false);
+    assert_eq!(api.attempt_state(aid.0).await, AttemptState::Integrated);
+}
+
+#[tokio::test]
+async fn infra_verify_failure_keeps_unchanged_candidate_adoptable() {
+    let api = TestApi::new();
+    let (wid, aid) = api
+        .mock_task(serde_json::json!({
+            "program": "test", "args": ["-f", "app.txt"], "min_test_count": 3
+        }))
+        .await;
+    // Passing without the required test count is Invalidated, which bumps the revision.
+    let (_, json) = api.verify(aid, serde_json::json!({})).await;
+    assert_eq!(json["outcome"], "Invalidated", "{json}");
+    assert!(json["detail"].as_str().unwrap().contains("observed test count"), "{json}");
+    assert_eq!(api.work_state(wid).await, ade_proto::WorkState::WaitingHuman);
+    assert_eq!(api.open_attentions().await, vec![format!("anti-tamper:{aid}")]);
+
+    // Re-selecting the same command must not drop the frozen minimum test count.
+    let same = serde_json::json!({ "verify_recipe": { "program": "test", "args": ["-f", "app.txt"] } });
+    let (_, json) = api.verify(aid, same).await;
+    assert_eq!(json["outcome"], "Invalidated", "{json}");
+
+    let (status, json) = api
+        .call(
+            "POST",
+            &format!("/api/v1/arbiter/work-items/{wid}/adopt"),
+            serde_json::json!({ "attempt_id": aid, "expected_repo_path": api.repo.to_string_lossy() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["retained_for_merge"], true);
+}
+
+#[tokio::test]
+async fn views_expose_presets_and_settings_expose_cli_paths_and_verify_warnings() {
+    let api = TestApi::new();
+    fs::write(api.repo.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+    let (_, views) = api.call("GET", "/api/v1/query/views", serde_json::Value::Null).await;
+    let presets = views["verify_presets"].as_array().unwrap();
+    assert_eq!(presets[0]["id"], "cargo-test");
+    assert_eq!(presets[0]["program"], "cargo");
+    assert_eq!(presets[0]["args"], serde_json::json!(["test"]));
+
+    let uri = "/api/v1/arbiter/settings";
+    let (_, current) = api.call("GET", uri, serde_json::Value::Null).await;
+    assert!(current["installed_cli_paths"].is_object());
+    let mut settings = current["settings"].clone();
+    settings["agy_bin"] = "/bin/ls".into();
+    settings["default_driver"] = "gemini".into();
+    settings["default_verify_program"] = "tomo-missing-tool".into();
+    let (status, saved) = api.call("PUT", uri, settings).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["settings"]["default_driver"], "agy");
+    assert!(saved["warnings"][0].as_str().unwrap().contains("tomo-missing-tool"));
+    let (_, reread) = api.call("GET", uri, serde_json::Value::Null).await;
+    assert!(reread["installed_cli_paths"]["agy"].as_str().unwrap().ends_with("/ls"));
+    assert!(reread["installed_clis"].as_array().unwrap().iter().any(|c| c == "agy"));
+}
+
+#[tokio::test]
+async fn chat_cancel_removes_only_unanswered_messages() {
+    let api = std::sync::Arc::new(TestApi::new());
+    let post = "/api/v1/chat/channels/superagent/messages";
+    let cancel = "/api/v1/chat/channels/superagent/messages/cancel";
+    let id = |s: &str| serde_json::json!({ "client_request_id": s });
+
+    let (status, json) = api.call("POST", cancel, id("never-sent")).await;
+    assert_eq!((status, json), (StatusCode::OK, serde_json::json!({"ok": true, "cancelled": false})));
+    assert_eq!(api.call("POST", cancel, id("")).await.0, StatusCode::BAD_REQUEST);
+
+    // An answered request can no longer be cancelled and keeps its messages.
+    let (status, json) = api
+        .call(
+            "POST",
+            post,
+            serde_json::json!({
+                "content": "进展如何？", "force_mock": true, "client_request_id": "req-1"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json["reply_messages"][0].get("source_message_id").is_none());
+    let (_, json) = api.call("POST", cancel, id("req-1")).await;
+    assert_eq!(json["cancelled"], false);
+    assert_eq!(api.state.chat_store.lock().await.total_messages(), 2);
+
+    // Hold the request in planning with a CLI planner that never answers.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = api.repo.parent().unwrap().join("slow-claude");
+        fs::write(&shim, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        api.state.settings.write().await.claude_bin = shim.to_string_lossy().to_string();
+        *api.state.installed_clis.write().await = vec!["claude".to_string()];
+
+        let bg = {
+            let api = api.clone();
+            tokio::spawn(async move {
+                let body = serde_json::json!({
+                    "content": "build a thing", "router_mode": "auto", "client_request_id": "req-2"
+                });
+                api.call("POST", post, body).await
+            })
+        };
+        for _ in 0..200 {
+            if api.state.chat_store.lock().await.total_messages() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(api.state.chat_store.lock().await.total_messages(), 3);
+        let started = std::time::Instant::now();
+        let (_, json) = api.call("POST", cancel, id("req-2")).await;
+        assert_eq!(json["cancelled"], true);
+        let (status, json) = bg.await.unwrap();
+        assert_eq!((status, &json["cancelled"]), (StatusCode::OK, &true.into()), "{json}");
+        assert!(json["reply_messages"].as_array().unwrap().is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5), "cancel must interrupt planning");
+        assert_eq!(api.state.chat_store.lock().await.total_messages(), 2);
+        assert!(api.state.kernel.lock().await.work_items.is_empty());
+        // Repeating the cancel is harmless.
+        let (_, json) = api.call("POST", cancel, id("req-2")).await;
+        assert_eq!(json["cancelled"], true);
+    }
+}
+
+#[tokio::test]
+async fn attachment_replies_link_to_source_and_public_views_hide_names_and_paths() {
+    let api = TestApi::new();
+    let resp = api
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/chat/attachments")
+                .header(header::HOST, "127.0.0.1:49777")
+                .header(header::ORIGIN, "http://127.0.0.1:49777")
+                .header("x-ade-arbiter-token", api.state.session_token.as_str())
+                .header("x-tomo-filename", "payroll-secret.md")
+                .header(header::CONTENT_TYPE, "text/markdown")
+                .body(Body::from("classified body"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let att: serde_json::Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let stored_file = att["file"].as_str().unwrap().to_string();
+
+    let (status, json) = api
+        .call(
+            "POST",
+            "/api/v1/chat/channels/superagent/messages",
+            serde_json::json!({
+                "content": "实现一个新的导出按钮", "force_mock": true, "auto_dispatch": true,
+                "attachments": [att]
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let reply = &json["reply_messages"][0];
+    assert_eq!(reply["source_message_id"], json["user_message"]["id"], "{json}");
+    let aid = reply["linked_attempt_ids"][0].as_u64().expect("mock task must be dispatched");
+    api.settle(aid).await;
+    api.open_attentions().await;
+
+    let (_, views) = api.call("GET", "/api/v1/query/views", serde_json::Value::Null).await;
+    let public = views.to_string();
+    for secret in ["payroll-secret", "classified body", stored_file.as_str(), "source_message_id"] {
+        if let Some(pos) = public.find(secret) {
+            let from = (0..=pos.saturating_sub(300)).rev().find(|&i| public.is_char_boundary(i));
+            panic!("public views leaked {secret:?}: {}", &public[from.unwrap_or(0)..pos]);
+        }
+    }
 }

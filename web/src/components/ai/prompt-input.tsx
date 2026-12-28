@@ -820,7 +820,7 @@ export function PromptInputSubmit({
   const isSubmitted = status === "submitted";
   const isError = status === "error";
 
-  if (isStreaming && onStop) {
+  if ((isStreaming || isSubmitted) && onStop) {
     return (
       <Button
         type="button"

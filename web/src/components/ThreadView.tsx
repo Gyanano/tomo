@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import {
   CaretDown,
@@ -7,6 +7,7 @@ import {
   Code,
   GitDiff,
   GitMerge,
+  Info,
   ShieldCheck,
   ShieldWarning,
   SpinnerGap,
@@ -16,6 +17,8 @@ import {
 } from "@phosphor-icons/react";
 import type {
   AttemptEvent,
+  BotProfile,
+  ChatAttachmentRef,
   InboxItem,
   UserSettings,
   ViewsSnapshot,
@@ -23,9 +26,13 @@ import type {
 import { translateDriver, translateState, useI18n } from "@/lib/i18n";
 import {
   getAvailableBots,
+  isBotProviderAvailable,
+  isDirectApiDriver,
   resolveBotForAttempt,
   resolveReviewerBot,
 } from "@/lib/bots";
+import { humanizeTimelineState } from "@/lib/humanize";
+import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import {
   getAttemptDiff,
   getAttemptDriver,
@@ -41,11 +48,19 @@ import {
 import { LIVE_EVENT_TRANSITION, SPRING_SMOOTH } from "@/lib/motion";
 import { cn, formatClock, formatElapsed, stateTone } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
+import { RichUserMessage, stripAttachmentMarkers } from "./RichUserMessage";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -66,6 +81,7 @@ import {
   MessageContent,
   MessageCopyAction,
   MessageDivider,
+  SafeMarkdown,
 } from "@/components/ai/message";
 import {
   PromptInput,
@@ -84,7 +100,6 @@ import {
   ChainOfThought,
   ChainOfThoughtContent,
   ChainOfThoughtHeader,
-  ChainOfThoughtStep,
 } from "@/components/ai/chain-of-thought";
 import {
   Tool,
@@ -148,7 +163,45 @@ interface ThreadViewProps {
   ) => void;
   onApprove: (item: InboxItem) => void;
   onOpenReject: (target: RejectTarget) => void;
+  /** Used to load attachment images. */
+  token?: string | null;
+  repoPath?: string | null;
+  /** Bots whose `@name` is shown as a mention. Defaults to the bots in `settings`. */
+  bots?: BotProfile[];
+  promptAttachments?: ChatAttachmentRef[];
+  /** Attachments of each follow-up, keyed by the `seq` of its `user` event. */
+  followUpAttachments?: Record<number, ChatAttachmentRef[]>;
+  /** Default to the lists in `views`. */
+  installedClis?: string[];
+  readyApiProviders?: string[];
+  /** Stops the current turn or review. Falls back to `onAbort`. */
+  onStopFollowUp?: () => void;
+  onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  /** Opens the recipe dialog. Falls back to `onVerifyMerge`. */
+  onOpenVerifyMerge?: (attemptId: number) => void;
 }
+
+/** Attempt states that must win over a work item that still says `Running`. */
+const SETTLED_ATTEMPT_STATES = new Set([
+  "waitinghuman",
+  "integrated",
+  "returned",
+  "failed",
+  "cancelled",
+  "canceled",
+  "abandoned",
+]);
+
+function normalizeState(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+const VERIFY_ISSUE_TITLES = {
+  failed: "thread.verifyFailedTitle",
+  flaky: "thread.verifyFlakyTitle",
+  infraerror: "thread.verifyInfraTitle",
+  invalidated: "thread.verifyInvalidatedTitle",
+} as const;
 
 export function ThreadView({
   views,
@@ -168,9 +221,24 @@ export function ThreadView({
   onEditorAction,
   onApprove,
   onOpenReject,
+  token = null,
+  repoPath = null,
+  bots,
+  promptAttachments,
+  followUpAttachments,
+  installedClis,
+  readyApiProviders,
+  onStopFollowUp,
+  onAdoptDecision,
+  onOpenVerifyMerge,
 }: ThreadViewProps) {
   const { t } = useI18n();
-  const [followUp, setFollowUp] = useState("");
+  // Keyed by attempt, so a failed send restores its draft to the attempt it came from.
+  const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const [pendingFollowUps, setPendingFollowUps] = useState<
+    Record<number, { text: string; lastSeq: number }>
+  >({});
+  const followUpRef = useRef<HTMLTextAreaElement | null>(null);
   const seenAttemptRef = useRef<number | null>(null);
   const initialSeqsRef = useRef<Set<string>>(new Set());
 
@@ -206,12 +274,22 @@ export function ThreadView({
     activeAttemptId !== null
       ? getAttemptDriverState(views, activeAttemptId)
       : "Unknown";
-  const isRunning = driverState === "Running";
+  const attemptState =
+    diff?.state ??
+    dagNode?.attempts.find((a) => a.attempt_id === activeAttemptId)?.state ??
+    "";
+  const isAttemptTerminal = isTerminalState(attemptState);
+  const isAttemptSettled = SETTLED_ATTEMPT_STATES.has(
+    normalizeState(attemptState),
+  );
+  const isRunning = driverState === "Running" && !isAttemptTerminal;
   const isReviewing =
     activeAttemptId !== null
       ? isAttemptReviewing(views, activeAttemptId)
       : false;
   const isBusy = isRunning || isReviewing;
+  const showRunning = isRunning && !isAttemptSettled;
+  const headerState = isAttemptSettled ? attemptState : wiState;
   const workspaceId =
     activeAttemptId !== null
       ? getAttemptWorkspaceId(views, activeAttemptId)
@@ -223,7 +301,6 @@ export function ThreadView({
     activeAttemptId !== null
       ? (views?.attempt_logs[String(activeAttemptId)] ?? [])
       : [];
-  const isAttemptTerminal = diff ? isTerminalState(diff.state) : false;
   const pendingAttention =
     activeAttemptId !== null && !isAttemptTerminal
       ? getAttemptPendingAttention(views, activeAttemptId)
@@ -251,10 +328,52 @@ export function ThreadView({
     if (otherId === undefined) return null;
     return resolveBotForAttempt(views, settings, otherId);
   }, [attemptIds, activeAttemptId, activeBot, views, settings]);
-  const enabledBots = useMemo(
-    () => getAvailableBots(settings).filter((b) => b.enabled),
-    [settings],
+  const mentionBots = useMemo(
+    () => bots ?? getAvailableBots(settings),
+    [bots, settings],
   );
+
+  const readyClis = installedClis ?? views?.installed_clis ?? [];
+  const readyApis = readyApiProviders ?? views?.ready_api_providers ?? [];
+  const reviewCandidates = getAvailableBots(settings).filter(
+    (b) =>
+      b.enabled && isBotProviderAvailable(b.driver, readyClis, readyApis),
+  );
+  const reviewGroups = [
+    {
+      label: t("settings.groupCli"),
+      bots: reviewCandidates.filter((b) => !isDirectApiDriver(b.driver)),
+    },
+    {
+      label: t("settings.groupApi"),
+      bots: reviewCandidates.filter((b) => isDirectApiDriver(b.driver)),
+    },
+  ].filter((group) => group.bots.length > 0);
+  const savedReviewDriver = meta?.reviewer_bot_id
+    ? reviewerBot?.driver
+    : settings?.default_review_driver;
+  const missingReviewDriver =
+    savedReviewDriver &&
+    savedReviewDriver !== "auto" &&
+    !isBotProviderAvailable(savedReviewDriver, readyClis, readyApis)
+      ? savedReviewDriver
+      : null;
+
+  const readiness =
+    activeAttemptId !== null
+      ? getAttemptMergeReadiness(views, activeAttemptId)
+      : null;
+  const isNoCode = Boolean(readiness?.isNoCode) && !isAttemptTerminal;
+  const hasPendingApproval = pendingAttention.some(needsApproval);
+  const canAdopt = Boolean(readiness?.canAdopt && onAdoptDecision);
+  const isAdopting = busyAction === `adopt-${activeAttemptId}`;
+  const openVerifyMerge = onOpenVerifyMerge ?? onVerifyMerge;
+
+  const verifyOutcome = normalizeState(diff?.verify_outcome ?? "");
+  const verifyIssueTitle =
+    verifyOutcome in VERIFY_ISSUE_TITLES
+      ? VERIFY_ISSUE_TITLES[verifyOutcome as keyof typeof VERIFY_ISSUE_TITLES]
+      : null;
 
   // Snapshot existing event keys on switch so historical loads render instantly
   // while newly arriving stream events fade/slide gently.
@@ -266,49 +385,80 @@ export function ThreadView({
   }
   const initialKeys = useMemo(() => initialSeqsRef.current, [activeAttemptId]);
 
-  // Gather tool/cmd/think events for ChainOfThought overview
-  const stepEvents = useMemo(
-    () =>
-      events.filter((ev) => {
-        const k = ev.kind.toLowerCase();
-        return (
-          k.includes("tool") ||
-          k.includes("cmd") ||
-          k.includes("command") ||
-          k.includes("exec") ||
-          k.includes("think") ||
-          k.includes("reason") ||
-          k.includes("file")
-        );
-      }),
-    [events],
+  const streamItems = useMemo(() => buildStream(events), [events]);
+  const visibleLogs = rawLogs.filter((line) => !NOISE_RE.test(line.trim()));
+  const lastContentIdx = streamItems.reduce(
+    (last, item, idx) => (item.type === "details" ? last : idx),
+    -1,
   );
 
+  const followUp =
+    activeAttemptId !== null ? (drafts[activeAttemptId] ?? "") : "";
+  const setFollowUp = (next: string) => {
+    if (activeAttemptId === null) return;
+    setDrafts((prev) => ({ ...prev, [activeAttemptId]: next }));
+  };
+
+  const pendingFollowUp =
+    activeAttemptId !== null ? pendingFollowUps[activeAttemptId] : undefined;
+  const isSending =
+    pendingFollowUp !== undefined ||
+    busyAction === `followup-${activeAttemptId}`;
+  // The kernel logs the follow-up before the request resolves, so drop the local copy then.
+  const optimisticFollowUp =
+    pendingFollowUp &&
+    !events.some(
+      (ev) => ev.seq > pendingFollowUp.lastSeq && isUserKind(ev.kind),
+    )
+      ? pendingFollowUp.text
+      : null;
+
   const handleSendFollowUp = async () => {
+    const text = followUp.trim();
     if (
       activeAttemptId === null ||
-      !followUp.trim() ||
+      !text ||
       !hasToken ||
       isBusy ||
+      isSending ||
       busyAction !== null
     ) {
       return;
     }
-    const text = followUp.trim();
+    const attemptId = activeAttemptId;
+    const lastSeq = events.reduce((max, ev) => Math.max(max, ev.seq), -1);
+    setDrafts((prev) => ({ ...prev, [attemptId]: "" }));
+    setPendingFollowUps((prev) => ({ ...prev, [attemptId]: { text, lastSeq } }));
     try {
-      await onFollowUp(activeAttemptId, text);
-      setFollowUp((prev) => (prev.trim() === text ? "" : prev));
+      await onFollowUp(attemptId, text);
     } catch {
-      // Preserve draft text on failure so the user can retry without retyping.
+      setDrafts((prev) => {
+        const typedSince = prev[attemptId]?.trim();
+        return {
+          ...prev,
+          [attemptId]: typedSince ? `${text}\n\n${typedSince}` : text,
+        };
+      });
+    } finally {
+      setPendingFollowUps((prev) => {
+        const next = { ...prev };
+        delete next[attemptId];
+        return next;
+      });
     }
   };
 
-  const submitStatus: PromptSubmitStatus =
-    busyAction === `followup-${activeAttemptId}`
-      ? "submitted"
-      : isBusy
-        ? "streaming"
-        : "ready";
+  const submitStatus: PromptSubmitStatus = isSending
+    ? "submitted"
+    : isBusy
+      ? "streaming"
+      : "ready";
+  const canStop = hasToken && (isBusy || isSending);
+  const stopLabel = onStopFollowUp ? t("chat.stop") : t("thread.abort");
+  const handleStop = () => {
+    if (onStopFollowUp) onStopFollowUp();
+    else if (activeAttemptId !== null) onAbort(activeAttemptId);
+  };
 
   const disabledReason = !hasToken ? t("common.readonlyTooltip") : undefined;
 
@@ -329,10 +479,10 @@ export function ThreadView({
               #{workItemId}
             </span>
             <h1 className="truncate text-sm font-semibold text-fg">{title}</h1>
-            <Badge variant={stateTone(wiState)}>
-              {translateState(t, wiState)}
+            <Badge variant={stateTone(headerState)}>
+              {humanizeTimelineState(t, headerState)}
             </Badge>
-            {isRunning && (
+            {showRunning && (
               <Badge variant="info">
                 <SpinnerGap className="h-3 w-3 animate-spin" />
                 <Shimmer active>{t("thread.running")}</Shimmer>
@@ -458,73 +608,106 @@ export function ThreadView({
                     align="end"
                     className="max-h-72 w-60 overflow-y-auto thin-scroll"
                   >
-                    {enabledBots.map((b) => {
-                      const isAuthor = activeBot?.id === b.id;
-                      const isSameDriver =
-                        !isAuthor && activeBot?.driver === b.driver;
-                      return (
-                        <DropdownMenuItem
-                          key={b.id}
-                          disabled={isAuthor}
-                          onSelect={() => {
-                            if (isAuthor) return;
-                            onReview(activeAttemptId, b.driver, b.id);
-                          }}
-                          className="gap-2"
-                        >
-                          <BotAvatar avatar={b.avatar} size={16} />
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs">
-                              {b.name} ({b.role})
-                            </div>
-                            {isAuthor && (
-                              <div className="text-[10px] text-fg-subtle">
-                                {t("thread.cannotSelfReview")}
+                    {reviewGroups.map((group) => (
+                      <DropdownMenuGroup key={group.label}>
+                        <DropdownMenuLabel>{group.label}</DropdownMenuLabel>
+                        {group.bots.map((b) => {
+                          const isAuthor = activeBot?.id === b.id;
+                          const isSameDriver =
+                            !isAuthor && activeBot?.driver === b.driver;
+                          return (
+                            <DropdownMenuItem
+                              key={b.id}
+                              disabled={isAuthor}
+                              onSelect={() => {
+                                if (isAuthor) return;
+                                onReview(activeAttemptId, b.driver, b.id);
+                              }}
+                              className="gap-2"
+                            >
+                              <BotAvatar avatar={b.avatar} size={16} />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate text-xs">
+                                  {b.name} ({b.role})
+                                </div>
+                                {isAuthor && (
+                                  <div className="text-[10px] text-fg-subtle">
+                                    {t("thread.cannotSelfReview")}
+                                  </div>
+                                )}
+                                {isSameDriver && (
+                                  <div className="text-[10px] text-status-warn">
+                                    {t("thread.sameDriverReviewWarn")}
+                                  </div>
+                                )}
                               </div>
-                            )}
-                            {isSameDriver && (
-                              <div className="text-[10px] text-status-warn">
-                                {t("thread.sameDriverReviewWarn")}
-                              </div>
-                            )}
-                          </div>
-                        </DropdownMenuItem>
-                      );
-                    })}
+                            </DropdownMenuItem>
+                          );
+                        })}
+                      </DropdownMenuGroup>
+                    ))}
+                    {missingReviewDriver && (
+                      <DropdownMenuItem disabled>
+                        {t("settings.driverUnavailable", {
+                          driver: translateDriver(t, missingReviewDriver),
+                        })}
+                      </DropdownMenuItem>
+                    )}
+                    {reviewGroups.length === 0 && !missingReviewDriver && (
+                      <DropdownMenuItem disabled className="whitespace-normal">
+                        {t("provider.noneInstalledDesc")}
+                      </DropdownMenuItem>
+                    )}
                   </DropdownMenuContent>
                 </DropdownMenu>
 
-                <Tip
-                  label={
-                    disabledReason ??
-                    (isAttemptTerminal
-                      ? t("thread.alreadyTerminalTooltip")
-                      : isReviewing
-                        ? t("thread.waitReviewBeforeMerge")
-                        : isRunning
-                          ? t("thread.waitDriverBeforeMerge")
-                          : t("thread.verifyMergeTooltip"))
-                  }
-                >
-                  <span>
-                    <Button
-                      variant="success"
-                      size="sm"
-                      disabled={
-                        !hasToken ||
-                        isAttemptTerminal ||
-                        isBusy ||
-                        busyAction !== null
-                      }
-                      onClick={() => onVerifyMerge(activeAttemptId)}
-                    >
-                      <GitMerge className="h-3.5 w-3.5" />
-                      {busyAction === `verify-${activeAttemptId}`
-                        ? t("thread.verifying")
-                        : t("thread.verifyAndMerge")}
-                    </Button>
-                  </span>
-                </Tip>
+                {isNoCode && onAdoptDecision ? (
+                  <Tip
+                    label={
+                      disabledReason ??
+                      t(readiness?.reasonKey ?? "merge.reasonNoCode")
+                    }
+                  >
+                    <span>
+                      <Button
+                        variant="success"
+                        size="sm"
+                        disabled={!hasToken || !canAdopt || busyAction !== null}
+                        onClick={() => void onAdoptDecision(activeAttemptId)}
+                      >
+                        <CheckCircle className="h-3.5 w-3.5" />
+                        {isAdopting
+                          ? t("verifyMerge.adopting")
+                          : t("verifyMerge.adopt")}
+                      </Button>
+                    </span>
+                  </Tip>
+                ) : isNoCode || hasPendingApproval ? null : (
+                  <Tip
+                    label={
+                      disabledReason ??
+                      t(readiness?.reasonKey ?? "merge.reasonNotReady")
+                    }
+                  >
+                    <span>
+                      <Button
+                        variant="success"
+                        size="sm"
+                        disabled={
+                          !hasToken ||
+                          !readiness?.canVerifyMerge ||
+                          busyAction !== null
+                        }
+                        onClick={() => openVerifyMerge(activeAttemptId)}
+                      >
+                        <GitMerge className="h-3.5 w-3.5" />
+                        {busyAction === `verify-${activeAttemptId}`
+                          ? t("thread.verifying")
+                          : t("thread.verifyAndMerge")}
+                      </Button>
+                    </span>
+                  </Tip>
+                )}
 
                 <Tip
                   label={
@@ -620,7 +803,11 @@ export function ThreadView({
             <div className="flex items-center gap-1.5">
               {attemptIds.map((aid) => {
                 const aBot = resolveBotForAttempt(views, settings, aid);
-                const aRun = getAttemptDriverState(views, aid) === "Running";
+                const aRun =
+                  getAttemptDriverState(views, aid) === "Running" &&
+                  !SETTLED_ATTEMPT_STATES.has(
+                    normalizeState(getAttemptDiff(views, aid)?.state ?? ""),
+                  );
                 const aReview = isAttemptReviewing(views, aid);
                 const aSelected = aid === activeAttemptId;
                 const isWinner = wiDiff?.winner_attempt_id === aid;
@@ -690,7 +877,9 @@ export function ThreadView({
 
       {/* Conversation stream with smart stick-to-bottom + floating jump button */}
       <Conversation
-        itemCount={events.length + rawLogs.length}
+        itemCount={
+          events.length + rawLogs.length + (optimisticFollowUp !== null ? 1 : 0)
+        }
         autoStick={isRunning}
       >
         <ConversationContent>
@@ -705,86 +894,53 @@ export function ThreadView({
               {meta?.prompt && (
                 <Message from="user">
                   <div className="flex max-w-[85%] flex-col items-end">
-                    <MessageContent
-                      from="user"
-                      className="max-w-full whitespace-pre-wrap"
-                    >
-                      {meta.prompt}
-                    </MessageContent>
+                    <RichUserMessage
+                      text={meta.prompt}
+                      attachments={promptAttachments}
+                      token={token}
+                      repoPath={repoPath}
+                      bots={mentionBots}
+                      className="max-w-full"
+                    />
                     <MessageActions>
                       <span className="text-[11px] text-muted-foreground">
                         {t("thread.prompt")} · {translateDriver(t, driver)} /{" "}
                         {meta.sandbox_tier}
                       </span>
-                      <MessageCopyAction text={meta.prompt} />
+                      <MessageCopyAction
+                        text={stripAttachmentMarkers(meta.prompt)}
+                      />
                     </MessageActions>
                   </div>
                 </Message>
               )}
 
-              {/* Verify outcome banner */}
-              {diff &&
-                diff.verify_outcome &&
-                diff.verify_outcome.toLowerCase() !== "none" &&
-                diff.verify_outcome.toLowerCase() !== "notrun" && (
-                  <MessageDivider>
-                    <ShieldCheck className="h-4 w-4 shrink-0" />
-                    {t("thread.verificationLabel", {
-                      outcome: translateState(t, diff.verify_outcome),
-                    })}
-                    {t("thread.changedCount", {
-                      count: diff.changed_paths.length,
-                    })}
-                  </MessageDivider>
-                )}
-
-              {/* ChainOfThought summary when multiple steps ran */}
-              {stepEvents.length >= 2 && (
-                <ChainOfThought defaultOpen={false}>
-                  <ChainOfThoughtHeader>
-                    <Shimmer active={isRunning}>
-                      {t("ai.cotHeader", { count: stepEvents.length })}
-                    </Shimmer>
-                  </ChainOfThoughtHeader>
-                  <ChainOfThoughtContent>
-                    {stepEvents.map((ev, idx) => {
-                      const isLastActive =
-                        isRunning && idx === stepEvents.length - 1;
-                      return (
-                        <ChainOfThoughtStep
-                          key={`${ev.seq}-${idx}`}
-                          status={isLastActive ? "active" : "complete"}
-                          label={ev.title || ev.kind}
-                          description={formatClock(ev.ts_ms)}
-                        />
-                      );
-                    })}
-                  </ChainOfThoughtContent>
-                </ChainOfThought>
-              )}
-
-              {/* Structured AI Elements event stream */}
-              {events.length > 0 ? (
-                events.map((ev, idx) => {
-                  const key = `${ev.seq}-${ev.ts_ms}`;
-                  const isLiveArrival = !initialKeys.has(key);
-                  const isLastEvent = idx === events.length - 1;
-                  return (
-                    <EventCard
-                      key={key}
-                      event={ev}
-                      botAvatar={activeBot?.avatar}
-                      botName={activeBot?.name}
-                      reviewerAvatar={reviewerBot?.avatar}
-                      reviewerName={reviewerBot?.name}
-                      isStreaming={isRunning && isLastEvent}
-                      animateIn={isLiveArrival}
-                    />
-                  );
-                })
-              ) : rawLogs.length > 0 ? (
-                rawLogs.map((line, i) => <LogLineCard key={i} line={line} />)
-              ) : (
+              {streamItems.length > 0 ? (
+                streamItems.map((item, idx) => (
+                  <StreamItemView
+                    key={item.key}
+                    item={item}
+                    botAvatar={activeBot?.avatar}
+                    botName={activeBot?.name}
+                    reviewerAvatar={reviewerBot?.avatar}
+                    reviewerName={reviewerBot?.name}
+                    isStreaming={isRunning && idx === lastContentIdx}
+                    animateIn={!initialKeys.has(item.eventKey)}
+                    renderUser={(text, seq) => (
+                      <RichUserMessage
+                        text={text}
+                        attachments={followUpAttachments?.[seq]}
+                        token={token}
+                        repoPath={repoPath}
+                        bots={mentionBots}
+                        className="max-w-full"
+                      />
+                    )}
+                  />
+                ))
+              ) : visibleLogs.length > 0 ? (
+                visibleLogs.map((line, i) => <LogLineCard key={i} line={line} />)
+              ) : optimisticFollowUp !== null ? null : (
                 <ConversationEmptyState
                   icon={
                     isRunning ? (
@@ -799,6 +955,60 @@ export function ThreadView({
                       : t("thread.noEvents")
                   }
                 />
+              )}
+
+              {optimisticFollowUp !== null && (
+                <Message from="user">
+                  <div
+                    data-testid="optimistic-follow-up"
+                    aria-busy="true"
+                    className="flex max-w-[85%] flex-col items-end gap-1 opacity-70"
+                  >
+                    <RichUserMessage
+                      text={optimisticFollowUp}
+                      bots={mentionBots}
+                      className="max-w-full"
+                    />
+                    <SpinnerGap className="h-3 w-3 animate-spin text-fg-subtle" />
+                  </div>
+                </Message>
+              )}
+
+              {/* Outcome of the last verification. A new turn makes it stale. */}
+              {diff && !isRunning && verifyOutcome === "passed" && (
+                <MessageDivider>
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-status-ok" />
+                  {t("thread.verificationLabel", {
+                    outcome: translateState(t, diff.verify_outcome),
+                  })}
+                  {t("thread.changedCount", {
+                    count: diff.changed_paths.length,
+                  })}
+                </MessageDivider>
+              )}
+              {!isRunning && verifyIssueTitle && (
+                <Alert variant={verifyOutcome === "failed" ? "danger" : "warn"}>
+                  <ShieldWarning className="h-4 w-4 shrink-0" />
+                  <AlertTitle className="leading-4">
+                    {t(verifyIssueTitle)}
+                  </AlertTitle>
+                </Alert>
+              )}
+              {normalizeState(attemptState) === "failed" && (
+                <Alert variant="danger">
+                  <XCircle className="h-4 w-4 shrink-0" />
+                  <AlertTitle className="leading-4">
+                    {t("thread.failedTitle")}
+                  </AlertTitle>
+                </Alert>
+              )}
+              {/^cancell?ed$/.test(normalizeState(attemptState)) && (
+                <Alert>
+                  <StopCircle className="h-4 w-4 shrink-0" />
+                  <AlertTitle className="leading-4">
+                    {t("thread.cancelledTitle")}
+                  </AlertTitle>
+                </Alert>
               )}
 
               {/* Inline pending Confirmation cards */}
@@ -817,12 +1027,53 @@ export function ThreadView({
                       summary: item.attention.summary,
                     })
                   }
-                  onVerifyMerge={() =>
-                    item.attention.attempt_id !== undefined &&
-                    onVerifyMerge(item.attention.attempt_id)
+                  onVerifyMerge={
+                    readiness?.canVerifyMerge
+                      ? () => openVerifyMerge(activeAttemptId)
+                      : undefined
                   }
                 />
               ))}
+
+              {isNoCode && !isBusy && !isSending && !hasPendingApproval && (
+                <Alert variant="info" data-testid="no-code-decision">
+                  <Info className="h-4 w-4 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <AlertTitle className="leading-4">
+                      {t("verifyMerge.noCodeTitle")}
+                    </AlertTitle>
+                    {canAdopt && (
+                      <AlertDescription>
+                        {t("verifyMerge.noCodeDesc")}
+                      </AlertDescription>
+                    )}
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      {canAdopt && (
+                        <ConfirmationAction
+                          variant="success"
+                          disabled={!hasToken || busyAction !== null}
+                          onClick={() => void onAdoptDecision?.(activeAttemptId)}
+                          tooltip={disabledReason}
+                        >
+                          <CheckCircle className="h-3.5 w-3.5" />
+                          {isAdopting
+                            ? t("verifyMerge.adopting")
+                            : t("verifyMerge.adopt")}
+                        </ConfirmationAction>
+                      )}
+                      <ConfirmationAction
+                        variant="outline"
+                        disabled={!hasToken}
+                        onClick={() => followUpRef.current?.focus()}
+                        tooltip={disabledReason}
+                      >
+                        <ChatText className="h-3.5 w-3.5" />
+                        {t("thread.followUpAria")}
+                      </ConfirmationAction>
+                    </div>
+                  </div>
+                </Alert>
+              )}
             </>
           )}
         </ConversationContent>
@@ -833,8 +1084,8 @@ export function ThreadView({
       {activeAttemptId !== null && (
         <div className="px-4 pb-5 pt-2">
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
-            {hasToken && !isBusy && !followUp.trim() && (
-              <Suggestions>
+            {hasToken && !isBusy && !isSending && !followUp.trim() && (
+              <Suggestions className="flex-wrap overflow-x-visible">
                 {followUpSuggestions.map((s) => (
                   <Suggestion
                     key={s}
@@ -850,10 +1101,11 @@ export function ThreadView({
               className={cn(isRunning && "border-accent/35")}
             >
               <PromptInputTextarea
+                ref={followUpRef}
                 value={followUp}
                 onChange={(e) => setFollowUp(e.target.value)}
                 onSubmitShortcut={() => void handleSendFollowUp()}
-                disabled={!hasToken || isBusy || busyAction !== null}
+                disabled={!hasToken}
                 placeholder={
                   !hasToken
                     ? t("common.readonlyTooltip")
@@ -888,8 +1140,8 @@ export function ThreadView({
                   label={
                     !hasToken
                       ? t("common.readonlyTooltip")
-                      : isRunning
-                        ? t("thread.abortTooltip")
+                      : canStop
+                        ? stopLabel
                         : t("thread.followUpSendTooltip")
                   }
                 >
@@ -898,18 +1150,10 @@ export function ThreadView({
                       status={submitStatus}
                       locked={!hasToken}
                       disabled={
-                        !hasToken ||
-                        (!isRunning &&
-                          (!followUp.trim() || busyAction !== null))
+                        !hasToken || !followUp.trim() || busyAction !== null
                       }
-                      onStop={
-                        isRunning && hasToken
-                          ? () => onAbort(activeAttemptId)
-                          : undefined
-                      }
-                      ariaLabel={
-                        isRunning ? t("thread.abort") : t("thread.followUpAria")
-                      }
+                      onStop={canStop ? handleStop : undefined}
+                      ariaLabel={canStop ? stopLabel : t("thread.followUpAria")}
                     />
                   </span>
                 </Tip>
@@ -922,74 +1166,607 @@ export function ThreadView({
   );
 }
 
-function EventCard({
-  event,
+function needsApproval(item: InboxItem): boolean {
+  const att = item.attention;
+  return Boolean(att.manifest_digest_hex) || typeof att.request_id === "number";
+}
+
+type EventRole =
+  | "assistant"
+  | "user"
+  | "thinking"
+  | "plan"
+  | "review"
+  | "verify"
+  | "divider"
+  | "tool"
+  | "file"
+  | "result"
+  | "result_error"
+  | "cmd"
+  | "cmd_done"
+  | "error"
+  | "rate_limit"
+  | "exit"
+  | "diagnostic"
+  | "noise";
+
+interface ToolCard {
+  key: string;
+  kind: "tool" | "cmd" | "file";
+  title: string;
+  input: string;
+  output: string;
+  state: "pending" | "ok" | "error";
+  meta: string;
+}
+
+interface StreamItemBase {
+  key: string;
+  /** Key of the first event, used to animate only new arrivals. */
+  eventKey: string;
+}
+
+type StreamItem = StreamItemBase &
+  (
+    | {
+        type: "event";
+        role: "assistant" | "user" | "thinking" | "plan" | "review" | "verify" | "divider";
+        event: AttemptEvent;
+        text: string;
+      }
+    | { type: "tools"; cards: ToolCard[] }
+    | { type: "alert"; tone: "danger" | "warn"; text: string; tsMs: number }
+    | { type: "details"; events: AttemptEvent[] }
+  );
+
+type ToolGroup = Extract<StreamItem, { type: "tools" }>;
+
+/** Harness lifecycle lines that older kernels logged as status events. */
+const NOISE_RE =
+  /^(?:\[status\]\s*)?(?:task_started|task_progress|task_notification)\b/;
+/** Reviewer output keeps its own log prefix inside the review event. */
+const NESTED_PREFIX_RE = /^\[([a-z-]+)[^\]]*\]\s*([\s\S]*)$/;
+/** Only a clean exit is dropped, so a failed review still shows its exit code. */
+const REVIEW_DONE_RE = /^Review finished \(exit=(?:Some\(0\)|0)\):\s*/;
+const CMD_EXIT_RE = /\s*\(exit=(-?\d+|\?)\)\s*$/;
+
+function isUserKind(kind: string): boolean {
+  const k = kind.toLowerCase();
+  return k.includes("user") || k.includes("prompt");
+}
+
+function classifyEvent(event: AttemptEvent): { role: EventRole; text: string } {
+  const k = event.kind.toLowerCase();
+  const title = event.title.toLowerCase();
+  const text = event.detail;
+  const as = (role: EventRole, body = text) => ({ role, text: body });
+
+  if (k === "status" || k === "review_trace") {
+    if (NOISE_RE.test(text)) return as("noise");
+    if (k === "status" && text.startsWith("[tool-out]")) {
+      return as("result", text.slice("[tool-out]".length).trim());
+    }
+    return as("diagnostic");
+  }
+  if (k === "exit") return as("exit");
+  if (k.includes("review") || title.startsWith("[review]")) {
+    const nested = text.match(NESTED_PREFIX_RE);
+    if (nested) {
+      const body = nested[2].trim();
+      if (nested[1] === "assistant") return as("review", body);
+      if (nested[1] === "error") return as("error", body);
+      if (nested[1] === "rate-limit") return as("rate_limit", body);
+      if (NOISE_RE.test(text)) return as("noise");
+      return as("diagnostic");
+    }
+    if (text.startsWith("Starting read-only cross-review")) {
+      return as("diagnostic");
+    }
+    return as("review");
+  }
+  if (k.includes("verify") || title.startsWith("[verify]")) return as("verify");
+  if (k.includes("plan") || title.startsWith("[plan]")) return as("plan");
+  if (k.includes("rate_limit")) return as("rate_limit");
+  if (k === "tool_error") return as("result_error");
+  if (/^tool_(?:out|output|result|done)$/.test(k)) return as("result");
+  if (k === "cmd_done") return as("cmd_done");
+  if (/cmd|command|exec/.test(k)) return as("cmd");
+  if (k.includes("file")) return as("file");
+  if (k.includes("tool")) return as("tool");
+  if (k.includes("error")) return as("error");
+  if (k.includes("think") || k.includes("reason")) return as("thinking");
+  if (isUserKind(k)) return as("user", text || event.title);
+  if (k.includes("assistant")) return as("assistant");
+  if (/checkpoint|milestone|context|state_change/.test(k)) return as("divider");
+  return as("diagnostic");
+}
+
+function firstLine(text: string): string {
+  return text.split("\n", 1)[0].trim();
+}
+
+/** Folds the flat event log into what the conversation shows, one turn at a time. */
+function buildStream(events: AttemptEvent[]): StreamItem[] {
+  const items: StreamItem[] = [];
+
+  let group: ToolGroup | null = null;
+  let diagnostics: AttemptEvent[] = [];
+  let pendingCmds: ToolCard[] = [];
+  let batch: { group: ToolGroup; calls: ToolCard[]; results: ToolCard[] } | null =
+    null;
+  let hasAnswer = false;
+  let hasAlert = false;
+  let exit: { event: AttemptEvent; at: number } | null = null;
+  let reviewTexts = new Set<string>();
+
+  const eventKey = (ev: AttemptEvent) => `${ev.seq}-${ev.ts_ms}`;
+
+  const ensureGroup = (ev: AttemptEvent): ToolGroup => {
+    if (!group) {
+      group = {
+        type: "tools",
+        key: `tools-${ev.seq}`,
+        eventKey: eventKey(ev),
+        cards: [],
+      };
+      items.push(group);
+    }
+    return group;
+  };
+
+  /**
+   * Log lines carry no call id. Results pair with calls only when the counts match; otherwise
+   * they stay separate cards, so no call is blamed for another call's error.
+   */
+  const settleBatch = () => {
+    if (!batch) return;
+    const { group: owner, calls, results } = batch;
+    if (calls.length === results.length) {
+      calls.forEach((call, i) => {
+        call.output = results[i].output;
+        call.state = results[i].state;
+      });
+    } else {
+      const last = calls[calls.length - 1];
+      const at = last ? owner.cards.indexOf(last) + 1 : owner.cards.length;
+      owner.cards.splice(at, 0, ...results);
+    }
+    batch = null;
+  };
+
+  const closeTurn = () => {
+    settleBatch();
+    const exitCode = exit?.event.title.match(/-?\d+/)?.[0];
+    // A failed exit repeats the error that was already shown.
+    if (
+      exit &&
+      !hasAnswer &&
+      exit.event.detail.trim() &&
+      (exitCode === "0" || !hasAlert)
+    ) {
+      const { event, at } = exit;
+      const base = { key: `exit-${eventKey(event)}`, eventKey: eventKey(event) };
+      items.splice(
+        at,
+        0,
+        exitCode === "0"
+          ? { ...base, type: "event", role: "assistant", event, text: event.detail }
+          : {
+              ...base,
+              type: "alert",
+              tone: "danger",
+              text: event.detail,
+              tsMs: event.ts_ms,
+            },
+      );
+    }
+    if (diagnostics.length > 0) {
+      items.push({
+        type: "details",
+        key: `details-${diagnostics[0].seq}`,
+        eventKey: eventKey(diagnostics[0]),
+        events: diagnostics,
+      });
+    }
+    group = null;
+    diagnostics = [];
+    pendingCmds = [];
+    hasAnswer = false;
+    hasAlert = false;
+    exit = null;
+    reviewTexts = new Set();
+  };
+
+  for (const event of events) {
+    const { role, text } = classifyEvent(event);
+    const key = eventKey(event);
+    const card = (init: Partial<ToolCard>): ToolCard => ({
+      key: `card-${event.seq}`,
+      kind: "tool",
+      title: event.title || event.kind,
+      input: text,
+      output: "",
+      state: "pending",
+      meta: formatClock(event.ts_ms),
+      ...init,
+    });
+
+    switch (role) {
+      case "noise":
+        break;
+
+      case "exit":
+        exit = { event, at: items.length };
+        diagnostics.push(event);
+        break;
+
+      case "diagnostic":
+        diagnostics.push(event);
+        break;
+
+      case "tool": {
+        const owner = ensureGroup(event);
+        const name = event.title || event.kind;
+        const call = card({
+          title: text ? `${name}: ${firstLine(text)}` : name,
+        });
+        if (batch && batch.results.length > 0) settleBatch();
+        if (batch) {
+          batch.group = owner;
+          batch.calls.push(call);
+        } else {
+          batch = { group: owner, calls: [call], results: [] };
+        }
+        owner.cards.push(call);
+        break;
+      }
+
+      case "result":
+      case "result_error": {
+        batch ??= { group: ensureGroup(event), calls: [], results: [] };
+        batch.results.push(
+          card({
+            title: firstLine(text) || event.title || event.kind,
+            input: "",
+            output: text,
+            state: role === "result_error" ? "error" : "ok",
+          }),
+        );
+        break;
+      }
+
+      case "cmd": {
+        const cmd = card({ kind: "cmd", title: firstLine(text) || event.title });
+        ensureGroup(event).cards.push(cmd);
+        pendingCmds.push(cmd);
+        break;
+      }
+
+      case "cmd_done": {
+        const code = text.match(CMD_EXIT_RE)?.[1];
+        const command = text.replace(CMD_EXIT_RE, "").trim();
+        let cmd = pendingCmds.find((c) => c.input.trim() === command);
+        if (cmd) {
+          pendingCmds = pendingCmds.filter((c) => c !== cmd);
+        } else {
+          cmd = card({
+            kind: "cmd",
+            title: firstLine(command) || event.title,
+            input: command,
+          });
+          ensureGroup(event).cards.push(cmd);
+        }
+        if (code !== undefined && code !== "0" && code !== "?") {
+          cmd.state = "error";
+          cmd.output = `exit=${code}`;
+        } else {
+          cmd.state = "ok";
+          if (code === "?") cmd.meta = `exit=? · ${cmd.meta}`;
+        }
+        break;
+      }
+
+      case "file": {
+        const owner = ensureGroup(event);
+        const previous = owner.cards[owner.cards.length - 1];
+        // Codex logs a file change when it starts and again when it completes.
+        if (
+          previous?.kind === "file" &&
+          previous.state === "pending" &&
+          previous.input === text
+        ) {
+          previous.state = "ok";
+        } else {
+          owner.cards.push(
+            card({ kind: "file", title: firstLine(text) || event.title }),
+          );
+        }
+        break;
+      }
+
+      case "error":
+      case "rate_limit":
+        group = null;
+        hasAlert = true;
+        items.push({
+          type: "alert",
+          key: `alert-${key}`,
+          eventKey: key,
+          tone: role === "error" ? "danger" : "warn",
+          text: text || event.title,
+          tsMs: event.ts_ms,
+        });
+        break;
+
+      default: {
+        if (role === "user") closeTurn();
+        if (role === "review") {
+          // The closing verdict usually repeats the reviewer's last message.
+          const verdict = text.replace(REVIEW_DONE_RE, "").trim() || text;
+          if (reviewTexts.has(verdict)) {
+            diagnostics.push(event);
+            break;
+          }
+          reviewTexts.add(verdict);
+          group = null;
+          items.push({
+            type: "event",
+            key,
+            eventKey: key,
+            role,
+            event,
+            text: verdict,
+          });
+          break;
+        }
+        if (role === "assistant") hasAnswer = true;
+        group = null;
+        items.push({ type: "event", key, eventKey: key, role, event, text });
+      }
+    }
+  }
+  closeTurn();
+  return items;
+}
+
+/** Only an explicit `Passed` is green. A line without an outcome is progress output. */
+function verifyStatus(text: string): "ok" | "error" | "neutral" {
+  const outcome =
+    text.match(/outcome:\s*([a-z]+)/i)?.[1] ??
+    text.trim().match(/^(passed|failed|flaky|infraerror|invalidated)\b/i)?.[1];
+  if (outcome) return outcome.toLowerCase() === "passed" ? "ok" : "error";
+  return /\b(?:fail(?:ed|ure)?|error)\b/i.test(text) ? "error" : "neutral";
+}
+
+function parseExitCode(text: string): number | undefined {
+  const code = text.match(/exit(?:[ _]code)?[=:]\s*(?:Some\()?(-?\d+)/i)?.[1];
+  return code === undefined ? undefined : Number(code);
+}
+
+function StreamItemView({
+  item,
   botAvatar,
   botName,
   reviewerAvatar,
   reviewerName,
-  isStreaming = false,
-  animateIn = false,
+  isStreaming,
+  animateIn,
+  renderUser,
 }: {
-  event: AttemptEvent;
+  item: StreamItem;
   botAvatar?: string | null;
   botName?: string;
   reviewerAvatar?: string | null;
   reviewerName?: string;
-  isStreaming?: boolean;
-  animateIn?: boolean;
+  isStreaming: boolean;
+  animateIn: boolean;
+  renderUser: (text: string, seq: number) => ReactNode;
 }) {
-  const { t } = useI18n();
-  const k = event.kind.toLowerCase();
-  const titleLower = event.title.toLowerCase();
-
-  const isReview = k.includes("review") || titleLower.startsWith("[review]");
-  const isVerify = k.includes("verify") || titleLower.startsWith("[verify]");
-  const isPlan = k.includes("plan") || titleLower.startsWith("[plan]");
-  const isReasoning = k.includes("think") || k.includes("reason");
-  const isTerminal =
-    k.includes("cmd") || k.includes("command") || k.includes("exec");
-  const isTool = k.includes("tool") || k.includes("file");
-  const isUser = k.includes("user") || k.includes("prompt");
-
-  const wrapMotion = (node: React.ReactNode) =>
-    animateIn ? (
-      <motion.div
-        initial={{ opacity: 0, y: 6 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={LIVE_EVENT_TRANSITION}
-      >
-        {node}
-      </motion.div>
+  const node =
+    item.type === "tools" ? (
+      <ToolGroupCard cards={item.cards} isActive={isStreaming} />
+    ) : item.type === "details" ? (
+      <TechnicalDetails events={item.events} />
+    ) : item.type === "alert" ? (
+      <StreamAlert tone={item.tone} text={item.text} tsMs={item.tsMs} />
     ) : (
-      node
+      <EventCard
+        role={item.role}
+        event={item.event}
+        text={item.text}
+        botAvatar={botAvatar}
+        botName={botName}
+        reviewerAvatar={reviewerAvatar}
+        reviewerName={reviewerName}
+        isStreaming={isStreaming}
+        renderUser={renderUser}
+      />
     );
 
-  if (/checkpoint|milestone|context|state_change/.test(k)) {
-    return wrapMotion(
+  // Decided once per item, so a card keeps its open state while its group grows.
+  const [animated] = useState(animateIn);
+  if (!animated) return node;
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={LIVE_EVENT_TRANSITION}
+    >
+      {node}
+    </motion.div>
+  );
+}
+
+function ToolGroupCard({
+  cards,
+  isActive,
+}: {
+  cards: ToolCard[];
+  isActive: boolean;
+}) {
+  const { t } = useI18n();
+  const errorCount = cards.filter((c) => c.state === "error").length;
+
+  return (
+    <ChainOfThought>
+      <ChainOfThoughtHeader>
+        <Shimmer active={isActive}>
+          {t("ai.cotHeader", { count: cards.length })}
+        </Shimmer>
+        {errorCount > 0 && (
+          <Badge variant="danger">
+            <XCircle className="h-3 w-3" weight="fill" />
+            {errorCount}
+          </Badge>
+        )}
+      </ChainOfThoughtHeader>
+      <ChainOfThoughtContent>
+        {cards.map((card, idx) => {
+          const isError = card.state === "error";
+          const isLive =
+            isActive &&
+            card.state === "pending" &&
+            (card.kind === "cmd" || idx === cards.length - 1);
+          return (
+            <Tool key={card.key}>
+              <ToolHeader
+                title={card.title}
+                state={isError ? "error" : isLive ? "running" : "complete"}
+                meta={card.meta}
+              />
+              <ToolContent>
+                {card.input && (
+                  <ToolInput label={t("ai.toolInput")} value={card.input} />
+                )}
+                {card.output && (
+                  <ToolOutput
+                    label={t("ai.toolOutput")}
+                    value={card.output}
+                    error={isError}
+                  />
+                )}
+              </ToolContent>
+            </Tool>
+          );
+        })}
+      </ChainOfThoughtContent>
+    </ChainOfThought>
+  );
+}
+
+function TechnicalDetails({ events }: { events: AttemptEvent[] }) {
+  const { t } = useI18n();
+  return (
+    <Collapsible>
+      <CollapsibleTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          className="group h-6 gap-1.5 px-1.5 text-[11px] font-normal text-fg-subtle"
+        >
+          <CaretDown className="h-3 w-3 transition-transform group-data-[state=open]:rotate-180" />
+          {t("thread.technicalDetails")}
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <div className="mt-1 flex max-h-72 flex-col gap-1.5 overflow-y-auto rounded-md border border-border bg-bg-surface px-3 py-2 font-mono text-[11px] leading-relaxed text-fg-muted thin-scroll">
+          {events.map((ev) => (
+            <div
+              key={`${ev.seq}-${ev.ts_ms}`}
+              className="whitespace-pre-wrap break-words"
+            >
+              <span className="text-fg-subtle">
+                {formatClock(ev.ts_ms)} {ev.title || ev.kind}
+              </span>{" "}
+              {ev.detail}
+            </div>
+          ))}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+function StreamAlert({
+  tone,
+  text,
+  tsMs,
+}: {
+  tone: "danger" | "warn";
+  text: string;
+  tsMs: number;
+}) {
+  const { t } = useI18n();
+  return (
+    <Alert variant={tone}>
+      <WarningCircle className="h-4 w-4 shrink-0" />
+      <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+        {tone === "warn" && (
+          <AlertTitle className="leading-4">{t("human.rateLimit")}</AlertTitle>
+        )}
+        <AlertDescription className={cn(tone === "danger" && "mt-0")}>
+          <SafeMarkdown text={text} />
+        </AlertDescription>
+      </div>
+      <span className="shrink-0 font-mono text-[10px] opacity-70">
+        {formatClock(tsMs)}
+      </span>
+    </Alert>
+  );
+}
+
+function EventCard({
+  role,
+  event,
+  text,
+  botAvatar,
+  botName,
+  reviewerAvatar,
+  reviewerName,
+  isStreaming,
+  renderUser,
+}: {
+  role: Extract<StreamItem, { type: "event" }>["role"];
+  event: AttemptEvent;
+  text: string;
+  botAvatar?: string | null;
+  botName?: string;
+  reviewerAvatar?: string | null;
+  reviewerName?: string;
+  isStreaming: boolean;
+  renderUser: (text: string, seq: number) => ReactNode;
+}) {
+  const { t } = useI18n();
+  const clock = formatClock(event.ts_ms);
+
+  if (role === "divider") {
+    return (
       <MessageDivider>
-        {event.title || event.kind} {event.detail} · {formatClock(event.ts_ms)}
-      </MessageDivider>,
+        {event.title || event.kind} {text} · {clock}
+      </MessageDivider>
     );
   }
 
-  if (isPlan) {
-    return wrapMotion(
+  if (role === "plan") {
+    return (
       <Plan defaultOpen>
         <PlanHeader>
           <div className="min-w-0 flex-1">
             <PlanTitle>{event.title || event.kind}</PlanTitle>
-            <PlanDescription>{formatClock(event.ts_ms)}</PlanDescription>
+            <PlanDescription>{clock}</PlanDescription>
           </div>
           <PlanTrigger />
         </PlanHeader>
-        <PlanContent>{event.detail}</PlanContent>
-      </Plan>,
+        <PlanContent>
+          <SafeMarkdown text={text} />
+        </PlanContent>
+      </Plan>
     );
   }
 
-  if (isReview) {
-    return wrapMotion(
+  if (role === "review") {
+    return (
       <Message from="assistant">
         <MessageAvatar
           variant={reviewerAvatar}
@@ -999,109 +1776,63 @@ function EventCard({
         <MessageContent>
           <div className="mb-1 flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-[11px] font-semibold text-accent">
-              <CheckCircle className="h-3.5 w-3.5" />
-              {reviewerName} · {event.title || t("thread.defaultReviewTitle")}
+              <ChatText className="h-3.5 w-3.5" />
+              {reviewerName} · {t("thread.defaultReviewTitle")}
             </span>
             <span className="font-mono text-[10px] text-fg-subtle">
-              {formatClock(event.ts_ms)}
+              {clock}
             </span>
           </div>
-          <MessageContent
-            from="assistant"
-            text={event.detail}
-            className="border-0 bg-transparent p-0"
-          />
+          <SafeMarkdown text={text} />
           <MessageActions>
-            <MessageCopyAction text={event.detail} />
+            <MessageCopyAction text={text} />
           </MessageActions>
         </MessageContent>
-      </Message>,
+      </Message>
     );
   }
 
-  if (isVerify) {
-    const fail =
-      event.detail.toLowerCase().includes("fail") ||
-      event.title.toLowerCase().includes("fail");
-    return wrapMotion(
-      <Terminal output={event.detail} status={fail ? "error" : "ok"}>
+  if (role === "verify") {
+    return (
+      <Terminal output={text} status={verifyStatus(text)}>
         <TerminalHeader
-          title={event.title || t("thread.defaultVerifyTitle")}
-          exitCode={fail ? 1 : 0}
-          meta={formatClock(event.ts_ms)}
+          title={t("thread.defaultVerifyTitle")}
+          exitCode={parseExitCode(text)}
+          meta={clock}
         >
           <TerminalCopyButton />
         </TerminalHeader>
         <TerminalContent />
-      </Terminal>,
+      </Terminal>
     );
   }
 
-  if (isReasoning) {
-    return wrapMotion(
+  if (role === "thinking") {
+    return (
       <Reasoning isStreaming={isStreaming} startedAtMs={event.ts_ms}>
-        <ReasoningTrigger title={event.title || t("ai.reasoningDone")} />
-        <ReasoningContent>{event.detail}</ReasoningContent>
-      </Reasoning>,
+        <ReasoningTrigger title={t("ai.reasoningDone")} />
+        <ReasoningContent>
+          <SafeMarkdown text={text} />
+        </ReasoningContent>
+      </Reasoning>
     );
   }
 
-  if (isTerminal) {
-    const fail = event.detail.toLowerCase().includes("error:");
-    return wrapMotion(
-      <Terminal output={event.detail} status={fail ? "error" : "neutral"}>
-        <TerminalHeader
-          title={event.title || event.kind}
-          meta={formatClock(event.ts_ms)}
-        >
-          <TerminalCopyButton />
-        </TerminalHeader>
-        {event.detail && <TerminalContent />}
-      </Terminal>,
-    );
-  }
-
-  if (isTool) {
-    return wrapMotion(
-      <Tool>
-        <ToolHeader
-          title={event.title || event.kind}
-          state={isStreaming ? "running" : "complete"}
-          meta={formatClock(event.ts_ms)}
-        />
-        <ToolContent>
-          {event.title && (
-            <ToolInput label={t("ai.toolInput")} value={event.title} />
-          )}
-          {event.detail && (
-            <ToolOutput label={t("ai.toolOutput")} value={event.detail} />
-          )}
-        </ToolContent>
-      </Tool>,
-    );
-  }
-
-  if (isUser) {
-    return wrapMotion(
+  if (role === "user") {
+    return (
       <Message from="user">
         <div className="flex max-w-[85%] flex-col items-end">
-          <MessageContent
-            from="user"
-            text={event.detail || event.title}
-            className="max-w-full"
-          />
+          {renderUser(text, event.seq)}
           <MessageActions>
-            <span className="text-[11px] text-muted-foreground">
-              {event.title} · {formatClock(event.ts_ms)}
-            </span>
-            <MessageCopyAction text={event.detail || event.title} />
+            <span className="text-[11px] text-muted-foreground">{clock}</span>
+            <MessageCopyAction text={stripAttachmentMarkers(text)} />
           </MessageActions>
         </div>
-      </Message>,
+      </Message>
     );
   }
 
-  return wrapMotion(
+  return (
     <Message from="assistant">
       <MessageAvatar variant={botAvatar} label={botName} size={24} />
       <MessageContent>
@@ -1109,38 +1840,29 @@ function EventCard({
           <span className="font-semibold text-foreground">
             {botName || event.title || event.kind}
           </span>
-          <span className="font-mono normal-case">
-            {formatClock(event.ts_ms)}
-          </span>
+          <span className="font-mono normal-case">{clock}</span>
         </div>
-        <MessageContent
-          from="assistant"
-          text={event.detail}
-          className="border-0 bg-transparent p-0"
-        />
+        <SafeMarkdown text={text} />
         <MessageActions>
-          <MessageCopyAction text={event.detail} />
+          <MessageCopyAction text={text} />
         </MessageActions>
       </MessageContent>
-    </Message>,
+    </Message>
   );
 }
 
 function LogLineCard({ line }: { line: string }) {
-  const isReview = line.includes("[review]");
-  const isVerify = line.includes("[verify]");
-
-  if (isReview) {
+  if (line.includes("[review]")) {
     return (
-      <div className="whitespace-pre-wrap break-words rounded-lg border border-accent/35 bg-accent-soft px-3.5 py-2.5 text-xs text-fg">
-        {line}
+      <div className="break-words rounded-lg border border-accent/35 bg-accent-soft px-3.5 py-2.5 text-xs text-fg">
+        <SafeMarkdown text={line} />
       </div>
     );
   }
-  if (isVerify) {
+  if (line.includes("[verify]")) {
     return (
-      <Terminal output={line} status="ok">
-        <TerminalHeader title="[verify]">
+      <Terminal output={line} status={verifyStatus(line)}>
+        <TerminalHeader title="[verify]" exitCode={parseExitCode(line)}>
           <TerminalCopyButton />
         </TerminalHeader>
         <TerminalContent />
@@ -1167,11 +1889,11 @@ function AttentionCard({
   busy: boolean;
   onApprove: () => void;
   onReject: () => void;
-  onVerifyMerge: () => void;
+  onVerifyMerge?: () => void;
 }) {
   const { t } = useI18n();
   const att = item.attention;
-  const hasApprovalDigest = Boolean(att.manifest_digest_hex || att.request_id);
+  const hasApprovalDigest = needsApproval(item);
   const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
 
   return (
@@ -1187,7 +1909,9 @@ function AttentionCard({
         {t("thread.attentionTitle", { reason: att.reason })}
       </ConfirmationTitle>
 
-      <ConfirmationRequest>{att.summary}</ConfirmationRequest>
+      <ConfirmationRequest>
+        <SafeMarkdown text={att.summary} />
+      </ConfirmationRequest>
 
       {att.protected_paths.length > 0 && (
         <div className="flex flex-col gap-1 rounded-md border border-status-warn/25 bg-bg-base/70 p-2.5">
@@ -1224,7 +1948,7 @@ function AttentionCard({
           <XCircle className="h-3.5 w-3.5" />
           {t("thread.reject")}
         </ConfirmationAction>
-        {typeof att.attempt_id === "number" && (
+        {onVerifyMerge && !hasApprovalDigest && (
           <ConfirmationAction
             variant="outline"
             disabled={!hasToken || busy}

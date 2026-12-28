@@ -196,10 +196,9 @@ export function translateDriver(t: TranslateFn, rawDriver: string): string {
   const d = rawDriver.toLowerCase();
   if (d === "claude") return t("composer.driverClaude");
   if (d === "codex") return t("composer.driverCodex");
-  if (d === "gemini") return t("composer.driverGemini");
+  if (d === "agy") return t("composer.driverAgy");
   if (d === "opencode") return t("composer.driverOpenCode");
   if (d === "pi") return t("composer.driverPi");
-  if (d === "cursor") return t("composer.driverCursor");
   if (d === "openai_api") return "OpenAI API";
   if (d === "anthropic_api") return "Anthropic API";
   if (d === "gemini_api") return "Gemini API";

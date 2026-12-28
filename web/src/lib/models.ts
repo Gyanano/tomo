@@ -21,14 +21,12 @@ export const DRIVER_MODEL_PRESETS: Record<string, ModelPreset[]> = {
     { label: "gpt-5.4-mini", value: "gpt-5.4-mini", contextK: 200 },
     { label: "o3", value: "o3", contextK: 200 },
   ],
-  gemini: [
-    { label: "gemini-2.5-pro", value: "gemini-2.5-pro", contextK: 1000 },
-    { label: "gemini-2.5-flash", value: "gemini-2.5-flash", contextK: 1000 },
-    {
-      label: "gemini-2.5-flash-lite",
-      value: "gemini-2.5-flash-lite",
-      contextK: 1000,
-    },
+  agy: [
+    { label: "gemini-4-neon-high", value: "gemini-4-neon-high", contextK: 1000 },
+    { label: "gemini-4-carbon-high", value: "gemini-4-carbon-high", contextK: 1000 },
+    { label: "gemini-helium-high", value: "gemini-helium-high", contextK: 1000 },
+    { label: "gemini-4-neon-medium", value: "gemini-4-neon-medium", contextK: 1000 },
+    { label: "gemini-helium-medium", value: "gemini-helium-medium", contextK: 1000 },
   ],
   opencode: [
     {
@@ -44,11 +42,6 @@ export const DRIVER_MODEL_PRESETS: Record<string, ModelPreset[]> = {
     },
   ],
   pi: [
-    { label: "claude-sonnet-4-6", value: "claude-sonnet-4-6", contextK: 200 },
-    { label: "gpt-5.4", value: "gpt-5.4", contextK: 200 },
-    { label: "gemini-2.5-pro", value: "gemini-2.5-pro", contextK: 1000 },
-  ],
-  cursor: [
     { label: "claude-sonnet-4-6", value: "claude-sonnet-4-6", contextK: 200 },
     { label: "gpt-5.4", value: "gpt-5.4", contextK: 200 },
     { label: "gemini-2.5-pro", value: "gemini-2.5-pro", contextK: 1000 },
@@ -90,16 +83,22 @@ export function driverSupportsReasoningEffort(driver: string): boolean {
   return (
     d === "claude" ||
     d === "codex" ||
+    d === "agy" ||
     d === "openai_api" ||
     d === "anthropic_api" ||
     d === "gemini_api"
   );
 }
 
-/** True only for Direct APIs whose adapter accepts `off`; Claude/Codex CLIs accept low/medium/high only. */
+/** True only for adapters that accept `off` (`agy` and Direct APIs); Claude/Codex CLIs accept low/medium/high only. */
 export function driverSupportsOffReasoning(driver: string): boolean {
   const d = driver.trim().toLowerCase();
-  return d === "openai_api" || d === "anthropic_api" || d === "gemini_api";
+  return (
+    d === "agy" ||
+    d === "openai_api" ||
+    d === "anthropic_api" ||
+    d === "gemini_api"
+  );
 }
 
 /** Matches backend `settings.rs` model_override validation (UTF-8 byte length <= 128) so invalid IDs never save silently. */
@@ -131,7 +130,7 @@ export function resolveModelContextWindow(
   ) {
     return 200_000;
   }
-  if (d.includes("gemini")) return 1_000_000;
+  if (d === "agy" || d.includes("gemini")) return 1_000_000;
   if (d.includes("deepseek")) return 128_000;
   if (
     d.includes("claude") ||

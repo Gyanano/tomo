@@ -304,7 +304,7 @@ fn find_cli_editor_command_in(
 fn find_cli_editor_command(bin: &str) -> Option<String> {
     find_cli_editor_command_in(
         bin,
-        std::env::var_os("PATH").as_deref(),
+        Some(std::ffi::OsStr::new(&crate::sandbox::effective_tool_path())),
         std::env::var_os("HOME").as_deref(),
     )
 }

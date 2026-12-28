@@ -24,11 +24,14 @@ import type {
   BotProfile,
   GlobalSearchHit,
   ResolvedTheme,
+  ViewsSnapshot,
 } from "@/lib/types";
 import type { WorkspaceView } from "@/components/IconRail";
 import type { PluginDescriptor } from "@/plugins/registry";
 import type { ThreadSummary } from "@/lib/selectors";
 import { useI18n } from "@/lib/i18n";
+import { stripMarkdown } from "@/lib/markdown";
+import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import { BotAvatar } from "./BotAvatar";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
@@ -66,6 +69,11 @@ interface CommandPaletteProps {
   onVerifyMerge: (attemptId: number) => void;
   onReview: (attemptId: number) => void;
   onAbort: (attemptId: number) => void;
+  /** Without it, Verify & Merge is offered for every attempt. */
+  views?: ViewsSnapshot | null;
+  onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  /** Opens the recipe dialog. Falls back to `onVerifyMerge`. */
+  onOpenVerifyMerge?: (attemptId: number) => void;
 }
 
 export function CommandPalette({
@@ -92,8 +100,15 @@ export function CommandPalette({
   onVerifyMerge,
   onReview,
   onAbort,
+  views,
+  onAdoptDecision,
+  onOpenVerifyMerge,
 }: CommandPaletteProps) {
   const { t } = useI18n();
+  const readiness =
+    views !== undefined && selectedAttemptId !== null
+      ? getAttemptMergeReadiness(views, selectedAttemptId)
+      : null;
   const [searchQuery, setSearchQuery] = useState("");
   const [searchHits, setSearchHits] = useState<GlobalSearchHit[]>([]);
 
@@ -157,11 +172,11 @@ export function CommandPalette({
                     <FileText className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-xs font-medium">
-                        {hit.title}
+                        {stripMarkdown(hit.title)}
                       </div>
                       {hit.snippet && (
                         <div className="truncate text-[11px] text-fg-muted">
-                          {hit.snippet}
+                          {stripMarkdown(hit.snippet)}
                         </div>
                       )}
                     </div>
@@ -233,12 +248,28 @@ export function CommandPalette({
               <CommandGroup
                 heading={t("palette.groupAttempt", { id: selectedAttemptId })}
               >
-                <CommandItem
-                  onSelect={() => run(() => onVerifyMerge(selectedAttemptId))}
-                >
-                  <GitMerge className="h-3.5 w-3.5 text-status-ok" />
-                  {t("palette.verifyMerge", { id: selectedAttemptId })}
-                </CommandItem>
+                {(!readiness || readiness.canVerifyMerge) && (
+                  <CommandItem
+                    onSelect={() =>
+                      run(() =>
+                        (onOpenVerifyMerge ?? onVerifyMerge)(selectedAttemptId),
+                      )
+                    }
+                  >
+                    <GitMerge className="h-3.5 w-3.5 text-status-ok" />
+                    {t("palette.verifyMerge", { id: selectedAttemptId })}
+                  </CommandItem>
+                )}
+                {readiness?.canAdopt && onAdoptDecision && (
+                  <CommandItem
+                    onSelect={() =>
+                      run(() => void onAdoptDecision(selectedAttemptId))
+                    }
+                  >
+                    <CheckCircle className="h-3.5 w-3.5 text-status-ok" />
+                    {t("verifyMerge.adopt")}
+                  </CommandItem>
+                )}
                 <CommandItem
                   onSelect={() => run(() => onReview(selectedAttemptId))}
                 >

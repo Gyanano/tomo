@@ -55,6 +55,7 @@ export interface AttemptMeta {
   started_at_ms: number;
   updated_at_ms?: number | null;
   elapsed_ms: number;
+  state_revision?: number | null;
   verify_program: string | null;
   verify_args: string[];
   bot_id?: string | null;
@@ -126,9 +127,17 @@ export interface DagNode {
 
 export interface TimelineTransition {
   seq_id: number;
+  timestamp_ms?: number;
   from: string;
   to: string;
   reason?: string;
+}
+
+export interface VerifyRecipePreset {
+  id: string;
+  label: string;
+  program: string;
+  args: string[];
 }
 
 export interface ViewsSnapshot {
@@ -142,11 +151,13 @@ export interface ViewsSnapshot {
   installed_clis: string[];
   ready_api_providers?: string[];
   attempt_workspaces: Record<string, number>;
+  attempt_revisions?: Record<string, number>;
   attempt_drivers: Record<string, DriverStopState>;
   attempt_logs: Record<string, string[]>;
   attempt_events?: Record<string, AttemptEvent[]>;
   attempt_meta?: Record<string, AttemptMeta>;
   active_reviews?: number[];
+  verify_presets?: VerifyRecipePreset[];
   inbox: {
     items: Record<string, InboxItem>;
   };
@@ -216,7 +227,8 @@ export interface VerifyMergeResponse {
   ok: boolean;
   attempt_id: number;
   outcome: string;
-  backup_ref?: string | null;
+  backup_ref: string | null;
+  detail?: string;
 }
 
 export type ArbiterCommandBody =
@@ -383,6 +395,7 @@ export interface ChatMessage {
   pending_confirmation: boolean;
   attachments?: ChatAttachmentRef[];
   comparison?: OptionComparisonRecord | null;
+  source_message_id?: number;
 }
 
 export interface SpecialistSpec {
@@ -426,6 +439,13 @@ export interface SendChatMessageBody {
   force_mock?: boolean;
   attachments?: ChatAttachmentRef[];
   repo_path?: string;
+  /** Lets `cancelChatMessage` stop this request while the reply is still running. */
+  client_request_id?: string;
+}
+
+export interface CancelChatMessageResponse {
+  ok: boolean;
+  cancelled?: boolean;
 }
 
 export interface SendChatMessageResponse {
@@ -498,10 +518,9 @@ export interface ApiConnectionTestResult {
 export type DriverChoice =
   | "claude"
   | "codex"
-  | "gemini"
+  | "agy"
   | "opencode"
   | "pi"
-  | "cursor"
   | DirectApiDriverId
   | "compare"
   | "mock";
@@ -509,10 +528,9 @@ export type ReviewDriverChoice =
   | "auto"
   | "claude"
   | "codex"
-  | "gemini"
+  | "agy"
   | "opencode"
   | "pi"
-  | "cursor"
   | DirectApiDriverId
   | "mock";
 export type SandboxChoice = "native" | "local";
@@ -879,16 +897,14 @@ export interface UserSettings {
   max_concurrency: number;
   claude_bin: string;
   codex_bin: string;
-  gemini_bin?: string;
+  agy_bin?: string;
   opencode_bin?: string;
   pi_bin?: string;
-  cursor_bin?: string;
   claude_keep_user_mcp: boolean;
   codex_keep_user_mcp: boolean;
-  gemini_keep_user_mcp?: boolean;
+  agy_keep_user_mcp?: boolean;
   opencode_keep_user_mcp?: boolean;
   pi_keep_user_mcp?: boolean;
-  cursor_keep_user_mcp?: boolean;
   mcp_servers?: McpServerEntry[];
   auto_compact_enabled?: boolean;
   context_compaction_threshold?: number;
@@ -917,6 +933,7 @@ export interface SettingsResponse {
   settings: UserSettings;
   settings_path: string;
   installed_clis: string[];
+  installed_cli_paths?: Record<string, string>;
   ready_api_providers?: string[];
   api_provider_status?: Record<string, ApiProviderStatus>;
   tracker_status?: Record<string, TrackerStatus>;
@@ -939,5 +956,6 @@ export interface SaveSettingsResponse {
 export interface RedetectResponse {
   ok: boolean;
   installed_clis: string[];
+  installed_cli_paths?: Record<string, string>;
   detected_editors: DetectedEditor[];
 }

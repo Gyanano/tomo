@@ -8,13 +8,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ade_harness::{
-    detect_installed_editors, is_secret_env_key, parse_editor_spec, validate_mcp_server_spec,
+    detect_installed_editors, find_on_effective_verify_path, is_secret_env_key, parse_editor_spec, validate_mcp_server_spec,
     ApiVendor, McpServerSpec, McpTransport,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(not(unix))]
 use tempfile::NamedTempFile;
 use tracing::warn;
+
+use crate::verify::DEFAULT_VERIFY_TIMEOUT;
 
 #[cfg(unix)]
 static SETTINGS_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -26,10 +28,9 @@ pub const ALLOWED_THEMES: &[&str] = &["dark", "light", "system"];
 pub const ALLOWED_DRIVERS: &[&str] = &[
     "claude",
     "codex",
-    "gemini",
+    "agy",
     "opencode",
     "pi",
-    "cursor",
     "openai_api",
     "anthropic_api",
     "gemini_api",
@@ -41,16 +42,24 @@ pub const ALLOWED_REVIEW_DRIVERS: &[&str] = &[
     "auto",
     "claude",
     "codex",
-    "gemini",
+    "agy",
     "opencode",
     "pi",
-    "cursor",
     "openai_api",
     "anthropic_api",
     "gemini_api",
     "deepseek_api",
     "mock",
 ];
+/// Maps retired CLI driver IDs to their replacement: `gemini` and `cursor` are now served by `agy`.
+/// `gemini_api` (Direct API) is a separate driver and stays unchanged.
+pub fn canonical_driver_id(driver: &str) -> &str {
+    match driver {
+        "gemini" | "cursor" => "agy",
+        other => other,
+    }
+}
+
 pub const ALLOWED_SANDBOX_TIERS: &[&str] = &["native", "local"];
 pub const ALLOWED_WORKFLOW_MODES: &[&str] = &["single", "compare", "fullstack_dag"];
 pub const ALLOWED_BOT_AVATARS: &[&str] = &[
@@ -117,10 +126,9 @@ pub fn is_valid_bot_avatar(avatar: &str) -> bool {
 pub const ALLOWED_BOT_DRIVERS: &[&str] = &[
     "claude",
     "codex",
-    "gemini",
+    "agy",
     "opencode",
     "pi",
-    "cursor",
     "openai_api",
     "anthropic_api",
     "gemini_api",
@@ -580,16 +588,14 @@ pub struct UserSettings {
     pub max_concurrency: usize,
     pub claude_bin: String,
     pub codex_bin: String,
-    pub gemini_bin: String,
+    pub agy_bin: String,
     pub opencode_bin: String,
     pub pi_bin: String,
-    pub cursor_bin: String,
     pub claude_keep_user_mcp: bool,
     pub codex_keep_user_mcp: bool,
-    pub gemini_keep_user_mcp: bool,
+    pub agy_keep_user_mcp: bool,
     pub opencode_keep_user_mcp: bool,
     pub pi_keep_user_mcp: bool,
-    pub cursor_keep_user_mcp: bool,
     #[serde(default)]
     pub mcp_servers: Vec<McpServerEntry>,
     #[serde(default = "default_true")]
@@ -611,6 +617,8 @@ pub struct UserSettings {
     pub no_proxy: String,
     pub default_verify_program: String,
     pub default_verify_args: Vec<String>,
+    /// Wall-clock limit for one verification run, in seconds.
+    pub verify_timeout_secs: u64,
     pub workflows: Vec<WorkflowPreset>,
     #[serde(default = "default_bots")]
     pub bots: Vec<BotProfile>,
@@ -785,16 +793,14 @@ impl Default for UserSettings {
             max_concurrency: 4,
             claude_bin: String::new(),
             codex_bin: String::new(),
-            gemini_bin: String::new(),
+            agy_bin: String::new(),
             opencode_bin: String::new(),
             pi_bin: String::new(),
-            cursor_bin: String::new(),
             claude_keep_user_mcp: false,
             codex_keep_user_mcp: false,
-            gemini_keep_user_mcp: false,
+            agy_keep_user_mcp: false,
             opencode_keep_user_mcp: false,
             pi_keep_user_mcp: false,
-            cursor_keep_user_mcp: false,
             mcp_servers: Vec::new(),
             auto_compact_enabled: true,
             context_compaction_threshold: 75,
@@ -809,6 +815,7 @@ impl Default for UserSettings {
             no_proxy: String::new(),
             default_verify_program: String::new(),
             default_verify_args: Vec::new(),
+            verify_timeout_secs: DEFAULT_VERIFY_TIMEOUT.as_secs(),
             workflows: default_workflows(),
             bots: default_bots(),
             superagent_router_mode: SuperAgentRouterMode::Auto,
@@ -848,6 +855,7 @@ impl UserSettings {
     /// stay strictly consistent (F-10).
     pub fn normalized(&self) -> Self {
         let mut copy = self.clone();
+        copy.migrate_retired_drivers();
         for bot in &mut copy.bots {
             bot.id = bot.id.trim().to_string();
             bot.name = bot.name.trim().to_string();
@@ -974,6 +982,51 @@ impl UserSettings {
         }
         copy.pinned_channel_ids = cleaned_pins;
         copy
+    }
+
+    fn migrate_retired_drivers(&mut self) {
+        self.default_driver = canonical_driver_id(&self.default_driver).to_string();
+        self.default_review_driver = canonical_driver_id(&self.default_review_driver).to_string();
+        for wf in &mut self.workflows {
+            wf.driver = canonical_driver_id(&wf.driver).to_string();
+        }
+        for bot in &mut self.bots {
+            let canonical = canonical_driver_id(&bot.driver);
+            if canonical != bot.driver {
+                bot.driver = canonical.to_string();
+                // `agy` exits with an error on model names it does not know, and the retired CLIs
+                // used a different model catalog.
+                bot.model_override.clear();
+            }
+        }
+    }
+
+    /// User-configured CLI binaries keyed by driver ID; empty entries are omitted.
+    pub fn cli_binary_overrides(&self) -> BTreeMap<String, String> {
+        [
+            ("claude", &self.claude_bin),
+            ("codex", &self.codex_bin),
+            ("agy", &self.agy_bin),
+            ("opencode", &self.opencode_bin),
+            ("pi", &self.pi_bin),
+        ]
+        .into_iter()
+        .filter(|(_, bin)| !bin.trim().is_empty())
+        .map(|(id, bin)| (id.to_string(), bin.trim().to_string()))
+        .collect()
+    }
+
+    /// Lists configured verify programs that no executable on the tool `PATH` satisfies.
+    pub fn unresolved_verify_programs(&self) -> Vec<String> {
+        let mut missing: Vec<String> = std::iter::once(&self.default_verify_program)
+            .chain(self.workflows.iter().map(|w| &w.verify_program))
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty() && !verify_program_is_resolvable(p))
+            .map(str::to_string)
+            .collect();
+        missing.sort();
+        missing.dedup();
+        missing
     }
 
     /// Merges write-only API key updates from an incoming Settings PUT against `existing`:
@@ -1505,18 +1558,18 @@ pub fn ensure_settings_config_dir(settings_path: &Path) -> Result<PathBuf, Strin
     }
 }
 
-fn find_on_absolute_path(name: &str) -> Option<PathBuf> {
-    let path_os = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_os) {
-        if !dir.is_absolute() {
-            continue;
-        }
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+/// Returns whether `program` names an executable that offline verification can start: an absolute
+/// executable file, or a bare name found on the same `PATH` the sandbox uses (F-09).
+pub fn verify_program_is_resolvable(program: &str) -> bool {
+    resolve_verify_program(program.trim()).is_some()
+}
+
+fn resolve_verify_program(program: &str) -> Option<PathBuf> {
+    let path = Path::new(program);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
     }
-    None
+    find_on_effective_verify_path(program)
 }
 
 fn is_forbidden_verify_basename(path: &Path) -> bool {
@@ -1549,13 +1602,9 @@ pub fn validate_verify_program(program: &str) -> Result<(), String> {
             "verify_recipe.program '{prog}' is forbidden (no shells, trampolines, interpreters, or no-op commands)"
         ));
     }
-    // F-05: Also inspect canonical symlink target when absolute or present on PATH.
-    let candidate = if prog_path.is_absolute() {
-        Some(prog_path.to_path_buf())
-    } else {
-        find_on_absolute_path(prog)
-    };
-    if let Some(cand) = candidate {
+    // F-05: Also inspect canonical symlink target when absolute or present on PATH. Unresolved
+    // programs are accepted here (the tool may be installed later); verification refuses them.
+    if let Some(cand) = resolve_verify_program(prog) {
         if let Ok(resolved) = std::fs::canonicalize(&cand) {
             if is_forbidden_verify_basename(&resolved) {
                 return Err(format!(
@@ -1702,10 +1751,9 @@ pub fn validate_settings(
     }
     validate_driver_bin_field("claude_bin", &settings.claude_bin)?;
     validate_driver_bin_field("codex_bin", &settings.codex_bin)?;
-    validate_driver_bin_field("gemini_bin", &settings.gemini_bin)?;
+    validate_driver_bin_field("agy_bin", &settings.agy_bin)?;
     validate_driver_bin_field("opencode_bin", &settings.opencode_bin)?;
     validate_driver_bin_field("pi_bin", &settings.pi_bin)?;
-    validate_driver_bin_field("cursor_bin", &settings.cursor_bin)?;
 
     for vendor in ApiVendor::ALL {
         let cfg = settings.api_providers.get(*vendor);
@@ -1751,6 +1799,12 @@ pub fn validate_settings(
 
     if !settings.default_verify_program.trim().is_empty() {
         recipe_validator(settings.default_verify_program.trim())?;
+    }
+    if !(10..=7_200).contains(&settings.verify_timeout_secs) {
+        return Err(format!(
+            "invalid verify_timeout_secs {} (expected 10..=7200)",
+            settings.verify_timeout_secs
+        ));
     }
     for arg in &settings.default_verify_args {
         if arg.contains('\0') {
@@ -2418,6 +2472,25 @@ pub fn load_settings(path: &Path) -> UserSettings {
             );
             bot.soft_context_budget = None;
         }
+    }
+    // Verify programs are re-resolved on every load, so a tool that changed on disk must only drop
+    // that one field, never reset every other preference. An empty program blocks merging.
+    let clear_invalid_program = |program: &mut String, args: &mut Vec<String>| {
+        if program.trim().is_empty() {
+            return;
+        }
+        if let Err(err) = validate_verify_program(program) {
+            warn!(path = %path.display(), error = %err, "clearing invalid verify program");
+            program.clear();
+            args.clear();
+        }
+    };
+    clear_invalid_program(
+        &mut normalized.default_verify_program,
+        &mut normalized.default_verify_args,
+    );
+    for wf in &mut normalized.workflows {
+        clear_invalid_program(&mut wf.verify_program, &mut wf.verify_args);
     }
     if let Err(err) = validate_settings(&normalized, validate_verify_program) {
         warn!(
@@ -3165,5 +3238,58 @@ mod tests {
         assert!(loaded.bots[0].reasoning_effort.is_empty());
         assert!(loaded.bots[0].soft_context_budget.is_none());
         assert_eq!(loaded.bots[1].reasoning_effort, "high");
+    }
+
+    #[test]
+    fn load_settings_migrates_retired_cli_drivers_to_agy_without_resetting_prefs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let mut raw = serde_json::to_value(UserSettings {
+            language: "ja".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        raw["default_driver"] = "gemini".into();
+        raw["default_review_driver"] = "cursor".into();
+        raw["gemini_bin"] = "/old/gemini".into();
+        raw["cursor_keep_user_mcp"] = true.into();
+        raw["bots"][0]["driver"] = "cursor".into();
+        raw["bots"][0]["model_override"] = "cursor-only-model".into();
+        raw["bots"][1]["driver"] = "gemini_api".into();
+        raw["bots"][1]["model_override"] = "gemini-2.5-pro".into();
+        raw["workflows"][0]["driver"] = "gemini".into();
+        std::fs::write(&path, raw.to_string()).unwrap();
+
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.language, "ja", "unrelated prefs must survive");
+        assert_eq!(loaded.default_driver, "agy");
+        assert_eq!(loaded.default_review_driver, "agy");
+        assert_eq!(loaded.workflows[0].driver, "agy");
+        assert_eq!(loaded.bots[0].driver, "agy");
+        assert!(loaded.bots[0].model_override.is_empty());
+        assert_eq!(loaded.bots[1].driver, "gemini_api");
+        assert_eq!(loaded.bots[1].model_override, "gemini-2.5-pro");
+        assert_eq!(loaded.verify_timeout_secs, 600);
+    }
+
+    #[test]
+    fn verify_program_resolution_reports_missing_tools_and_load_drops_only_invalid_ones() {
+        let mut s = UserSettings {
+            language: "fr".to_string(),
+            default_verify_program: "tomo-missing-tool".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_settings(&s, validate_verify_program).is_ok());
+        assert_eq!(s.unresolved_verify_programs(), vec!["tomo-missing-tool"]);
+        s.default_verify_program = "ls".to_string();
+        assert!(s.unresolved_verify_programs().is_empty());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        s.default_verify_program = "bash".to_string();
+        std::fs::write(&path, serde_json::to_string(&s).unwrap()).unwrap();
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.language, "fr");
+        assert!(loaded.default_verify_program.is_empty());
     }
 }

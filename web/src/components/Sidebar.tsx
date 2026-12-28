@@ -1,4 +1,11 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 import type { WorkspaceView } from "./IconRail";
 import {
   ArrowDown,
@@ -14,6 +21,7 @@ import {
   MagnifyingGlass,
   PencilSimple,
   Plus,
+  Prohibit,
   PushPin,
   SidebarSimple,
   SlidersHorizontal,
@@ -42,11 +50,21 @@ import { toast } from "@/components/ui/sonner";
 import { useI18n } from "@/lib/i18n";
 import { getAvailableBots, resolveBotForAttempt } from "@/lib/bots";
 import { formatRelativeTime } from "@/lib/humanize";
+import { stripMarkdown } from "@/lib/markdown";
 import { basename, cn, shortRef } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
-import { Badge } from "@/components/ui/badge";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -123,7 +141,8 @@ interface SidebarProps {
   onCreateBot?: () => void;
   onEditBot?: (bot: BotProfile) => void;
   onOpenSuperagentSettings?: () => void;
-  onOpenBotWorkspace?: (botId: string) => void;
+  onDeleteBot?: (botId: string) => void;
+  onOpenChannelWorkspace?: (channelId: string) => void;
   onSelectChannel?: (channelId: string) => void;
   activeSessionWorkItemId?: number | null;
   onSelectChannelSession?: (channelId: string, workItemId: number | null) => void;
@@ -151,12 +170,59 @@ interface SidebarProps {
   chatOrgBusy?: boolean;
   onSelectThread: (workItemId: number) => void;
   onAbortAttempt?: (attemptId: number) => void;
+  onCancelTask?: (workItemId: number) => void;
   onOpenTaskEditor?: (workspaceId: number) => void;
   onGcTaskWorkspaces?: (workItemId: number) => void;
   onCollapse: () => void;
 }
 
+interface PendingConfirm {
+  title: string;
+  description: string;
+  confirmLabel: string;
+  cancelLabel: string;
+  onConfirm: () => void;
+}
+
+interface ChannelCounts {
+  attention: number;
+  active: number;
+}
+
+interface ChannelRow {
+  cid: string;
+  testId: string;
+  pinnedTestId: string;
+  badgeTestId: string;
+  pinTestId: string;
+  name: string;
+  subtitle: string;
+  renderAvatar: (size: number) => ReactNode;
+  counts: ChannelCounts;
+  isPinned: boolean;
+  /** Category the channel is filed under, which stays set while it is pinned. */
+  assignedCategoryId: string | null;
+  editLabel: string;
+  /** Set when editing changes the chat organization instead of opening settings. */
+  editNeedsOrganize?: boolean;
+  onEdit: () => void;
+  deleteLabel?: string;
+  onDelete?: () => void;
+}
+
 const DRAG_THRESHOLD_PX = 5;
+const PREVIEW_SOURCE_CHARS = 400;
+const NO_COUNTS: ChannelCounts = { attention: 0, active: 0 };
+
+function previewText(content: string): string {
+  return stripMarkdown(content.slice(0, PREVIEW_SOURCE_CHARS))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isClosedState(state: string): boolean {
+  return isTerminalState(state) || state.toLowerCase().includes("abandoned");
+}
 
 export function Sidebar({
   views,
@@ -178,7 +244,8 @@ export function Sidebar({
   onCreateBot,
   onEditBot,
   onOpenSuperagentSettings,
-  onOpenBotWorkspace,
+  onDeleteBot,
+  onOpenChannelWorkspace,
   onSelectChannel,
   activeSessionWorkItemId: _activeSessionWorkItemId = null,
   onSelectChannelSession: _onSelectChannelSession,
@@ -196,6 +263,7 @@ export function Sidebar({
   chatOrgBusy = false,
   onSelectThread,
   onAbortAttempt,
+  onCancelTask,
   onOpenTaskEditor,
   onGcTaskWorkspaces,
   onCollapse,
@@ -215,6 +283,10 @@ export function Sidebar({
   const [botsCollapsed, setBotsCollapsed] = useState(false);
   const [activeDrag, setActiveDrag] = useState<ActiveDrag | null>(null);
   const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
+
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(
+    null,
+  );
 
   const canOrganize = hasToken && !chatOrgBusy && Boolean(chatState);
   const effectiveRepoPath = activeRepoPath || views?.repo_path || "";
@@ -240,35 +312,46 @@ export function Sidebar({
     [allBots],
   );
 
-  const botCounts = useMemo(() => {
-    const counts = new Map<string, { attention: number; active: number }>();
+  const channelCounts = useMemo(() => {
+    const counts = new Map<string, ChannelCounts>();
+    // A group counts the tasks that were dispatched from its own channel.
+    const groupsByWorkItem = new Map<number, Set<string>>();
+    for (const g of chatState?.chat_groups ?? []) {
+      const cid = `group:${g.id}`;
+      for (const msg of chatState?.messages[cid] ?? []) {
+        for (const wid of msg.linked_work_item_ids ?? []) {
+          const cids = groupsByWorkItem.get(wid) ?? new Set<string>();
+          cids.add(cid);
+          groupsByWorkItem.set(wid, cids);
+        }
+      }
+    }
     for (const th of threads) {
       const isAttn = th.group === "attention" || th.needsAttention;
       const isAct = th.group === "active" || th.isRunning || th.isReviewing;
       if (!isAttn && !isAct) continue;
-      const seenBots = new Set<string>();
-      for (const aid of th.attemptIds) {
-        const bot = resolveBotForAttempt(views, settings, aid);
-        if (!bot || seenBots.has(bot.id)) continue;
-        seenBots.add(bot.id);
-        const cur = counts.get(bot.id) ?? { attention: 0, active: 0 };
+      const cids = new Set<string>([
+        "superagent",
+        ...(groupsByWorkItem.get(th.workItemId) ?? []),
+        ...th.attemptIds.map(
+          (aid) => `bot:${resolveBotForAttempt(views, settings, aid).id}`,
+        ),
+      ]);
+      for (const cid of cids) {
+        const cur = counts.get(cid) ?? { ...NO_COUNTS };
         if (isAttn) cur.attention += 1;
-        else if (isAct) cur.active += 1;
-        counts.set(bot.id, cur);
+        else cur.active += 1;
+        counts.set(cid, cur);
       }
     }
     return counts;
-  }, [threads, views, settings]);
+  }, [threads, views, settings, chatState?.chat_groups, chatState?.messages]);
 
   const grouped = {
     attention: threads.filter((th) => th.group === "attention"),
     active: threads.filter((th) => th.group === "active"),
     completed: threads.filter((th) => th.group === "completed"),
   };
-
-  const runningWorkers = threads.filter(
-    (th) => th.isRunning || th.isReviewing,
-  ).length;
 
   const categories = chatState?.chat_categories ?? [];
   const sortedCategories = useMemo(
@@ -607,39 +690,31 @@ export function Sidebar({
     />
   );
 
-  const renderGroupRow = (
-    group: ChatGroup,
-    pinnedCard = false,
-    categoryId: string | null = null,
+  const renderChannelRow = (
+    row: ChannelRow,
+    pinnedCard: boolean,
+    categoryId: string | null,
   ) => {
-    const cid = `group:${group.id}`;
+    const { cid, isPinned, counts } = row;
     const selected = activeView === "chat" && activeChannelId === cid;
-    const members = (group.member_bot_ids ?? [])
-      .map((id) => botById.get(id))
-      .filter((b): b is BotProfile => Boolean(b));
     const last = lastMessageFor(cid);
-    const isPinned = group.pinned || pinnedSet.has(cid);
+    const badgeCount = counts.attention > 0 ? counts.attention : counts.active;
+    const pinLabel = isPinned ? t("chat.unpinChannel") : t("chat.pinChannel");
     const isDragging = activeDrag?.kind === "channel" && activeDrag.id === cid;
-    const lineBefore =
+    const dropPosition =
       !pinnedCard &&
       dropTarget?.kind === "item-reorder" &&
-      dropTarget.targetId === cid &&
-      dropTarget.position === "before";
-    const lineAfter =
-      !pinnedCard &&
-      dropTarget?.kind === "item-reorder" &&
-      dropTarget.targetId === cid &&
-      dropTarget.position === "after";
+      dropTarget.targetId === cid
+        ? dropTarget.position
+        : null;
 
     return (
-      <div key={group.id} className="flex flex-col gap-0.5">
-        {lineBefore && renderDropLine()}
+      <div key={cid} className="flex flex-col gap-0.5">
+        {dropPosition === "before" && renderDropLine()}
         <ContextMenu>
           <ContextMenuTrigger asChild>
             <div
-              data-testid={
-                pinnedCard ? `pinned-group-${group.id}` : `group-${group.id}`
-              }
+              data-testid={pinnedCard ? row.pinnedTestId : row.testId}
               data-dnd-item={pinnedCard ? undefined : cid}
               data-dnd-item-cat={
                 pinnedCard ? undefined : (categoryId ?? "__uncat__")
@@ -648,7 +723,7 @@ export function Sidebar({
                 startPointerDrag(e, {
                   kind: "channel",
                   id: cid,
-                  label: group.name,
+                  label: row.name,
                   pinned: isPinned,
                 })
               }
@@ -673,210 +748,14 @@ export function Sidebar({
                   pinnedCard ? "gap-2.5" : "gap-2",
                 )}
               >
-                <GroupAvatarMosaic bots={members} size={pinnedCard ? 26 : 24} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span
-                      className={cn(
-                        "truncate text-xs text-fg",
-                        pinnedCard ? "font-semibold" : "font-medium",
-                      )}
-                    >
-                      {group.name}
-                    </span>
-                    {!pinnedCard && last ? (
-                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle transition-opacity group-hover/ch:opacity-0">
-                        {formatRelativeTime(last.created_at_ms, t)}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="flex items-center gap-1.5 text-[10px] text-fg-subtle">
-                    <span className="truncate">
-                      {last
-                        ? last.content
-                        : `${members.length} ${t("chat.groupsSection")}`}
-                    </span>
-                  </div>
-                </div>
-              </Button>
-
-              <div className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center">
-                <Tip
-                  label={isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-                  side="right"
-                >
-                  <Button
-                    data-no-dnd
-                    data-no-press-scale
-                    data-testid={`quick-pin-group-${group.id}`}
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={!canOrganize}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onTogglePinChannel?.(cid);
-                    }}
-                    className={cn(
-                      "pointer-events-auto h-6 w-6 text-fg-subtle transition-opacity hover:text-fg",
-                      isPinned
-                        ? "opacity-80 group-hover/ch:opacity-100"
-                        : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
-                    )}
-                    aria-label={
-                      isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")
-                    }
-                  >
-                    <PushPin
-                      weight={isPinned ? "fill" : "regular"}
-                      className="h-3.5 w-3.5"
-                    />
-                  </Button>
-                </Tip>
-              </div>
-            </div>
-          </ContextMenuTrigger>
-          <ContextMenuContent className="w-44">
-            <ContextMenuItem
-              disabled={!canOrganize}
-              onSelect={() => onTogglePinChannel?.(cid)}
-            >
-              <PushPin
-                weight={isPinned ? "fill" : "regular"}
-                className="h-3.5 w-3.5"
-              />
-              {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-            </ContextMenuItem>
-            <ContextMenuItem
-              disabled={!canOrganize}
-              onSelect={() => onEditGroup?.(group)}
-            >
-              <UsersThree className="h-3.5 w-3.5" />
-              {t("chat.editGroup")}
-            </ContextMenuItem>
-            {sortedCategories.length > 0 && (
-              <ContextMenuSub>
-                <ContextMenuSubTrigger disabled={!canOrganize}>
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  {t("chat.moveToCategory")}
-                </ContextMenuSubTrigger>
-                <ContextMenuSubContent>
-                  <ContextMenuItem
-                    disabled={!canOrganize}
-                    onSelect={() =>
-                      onMoveChannelToCategory?.(cid, null, isPinned)
-                    }
-                  >
-                    {t("chat.noCategory")}
-                    {!group.category_id && (
-                      <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
-                    )}
-                  </ContextMenuItem>
-                  {sortedCategories.map((cat) => (
-                    <ContextMenuItem
-                      key={cat.id}
-                      disabled={!canOrganize}
-                      onSelect={() =>
-                        onMoveChannelToCategory?.(cid, cat.id, isPinned)
-                      }
-                    >
-                      <span className="truncate">{cat.name}</span>
-                      {group.category_id === cat.id && (
-                        <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
-                      )}
-                    </ContextMenuItem>
-                  ))}
-                </ContextMenuSubContent>
-              </ContextMenuSub>
-            )}
-            <ContextMenuSeparator />
-            <ContextMenuItem
-              disabled={!canOrganize}
-              onSelect={() => onDeleteGroup?.(group.id)}
-              className="text-status-danger data-[highlighted]:text-status-danger"
-            >
-              <Trash className="h-3.5 w-3.5" />
-              {t("chat.deleteGroup")}
-            </ContextMenuItem>
-          </ContextMenuContent>
-        </ContextMenu>
-        {lineAfter && renderDropLine()}
-      </div>
-    );
-  };
-
-  const renderBotRow = (
-    bot: BotProfile,
-    pinnedCard = false,
-    categoryId: string | null = null,
-  ) => {
-    const cid = `bot:${bot.id}`;
-    const selected = activeView === "chat" && activeChannelId === cid;
-    const last = lastMessageFor(cid);
-    const isPinned = pinnedSet.has(cid);
-    const countInfo = botCounts.get(bot.id);
-    const attentionCount = countInfo?.attention ?? 0;
-    const activeCount = countInfo?.active ?? 0;
-    const badgeCount = attentionCount > 0 ? attentionCount : activeCount;
-    const isDragging = activeDrag?.kind === "channel" && activeDrag.id === cid;
-    const lineBefore =
-      !pinnedCard &&
-      dropTarget?.kind === "item-reorder" &&
-      dropTarget.targetId === cid &&
-      dropTarget.position === "before";
-    const lineAfter =
-      !pinnedCard &&
-      dropTarget?.kind === "item-reorder" &&
-      dropTarget.targetId === cid &&
-      dropTarget.position === "after";
-
-    return (
-      <div key={bot.id} className="flex flex-col gap-0.5">
-        {lineBefore && renderDropLine()}
-        <ContextMenu>
-          <ContextMenuTrigger asChild>
-            <div
-              data-testid={pinnedCard ? `pinned-bot-${bot.id}` : `bot-${bot.id}`}
-              data-dnd-item={pinnedCard ? undefined : cid}
-              data-dnd-item-cat={
-                pinnedCard ? undefined : (categoryId ?? "__uncat__")
-              }
-              onPointerDown={(e) =>
-                startPointerDrag(e, {
-                  kind: "channel",
-                  id: cid,
-                  label: bot.name,
-                  pinned: isPinned,
-                })
-              }
-              className={cn(
-                "group/ch relative flex select-none items-center gap-2 border transition-colors",
-                pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
-                isDragging && "opacity-45",
-                selected
-                  ? "border-transparent bg-sidebar-accent text-fg"
-                  : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
-              )}
-            >
-              <Button
-                variant="ghost"
-                type="button"
-                onClick={() => {
-                  if (suppressClickRef.current) return;
-                  onSelectChannel?.(cid);
-                }}
-                className={cn(
-                  "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-7",
-                  pinnedCard ? "gap-2.5" : "gap-2",
-                )}
-              >
-                <div className="relative shrink-0">
-                  <BotAvatar avatar={bot.avatar} size={pinnedCard ? 26 : 24} />
+                <div className="relative flex shrink-0">
+                  {row.renderAvatar(pinnedCard ? 26 : 24)}
                   {badgeCount > 0 && (
                     <span
-                      data-testid={`bot-badge-${bot.id}`}
+                      data-testid={row.badgeTestId}
                       className={cn(
                         "absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full px-1 font-mono text-[9px] font-semibold leading-none ring-2 ring-bg-surface tabular-nums",
-                        attentionCount > 0
+                        counts.attention > 0
                           ? "bg-status-warn text-black"
                           : "bg-muted-foreground text-background",
                       )}
@@ -893,7 +772,7 @@ export function Sidebar({
                         pinnedCard ? "font-semibold" : "font-medium",
                       )}
                     >
-                      {bot.name}
+                      {row.name}
                     </span>
                     {!pinnedCard && last ? (
                       <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle transition-opacity group-hover/ch:opacity-0">
@@ -902,20 +781,17 @@ export function Sidebar({
                     ) : null}
                   </div>
                   <div className="truncate text-[10px] text-fg-subtle">
-                    {last ? last.content : bot.role}
+                    {row.subtitle}
                   </div>
                 </div>
               </Button>
 
-              <div className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center">
-                <Tip
-                  label={isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
-                  side="right"
-                >
+              <div className="pointer-events-none absolute inset-y-0 right-1.5 flex shrink-0 items-center">
+                <Tip label={pinLabel} side="right">
                   <Button
                     data-no-dnd
                     data-no-press-scale
-                    data-testid={`quick-pin-bot-${bot.id}`}
+                    data-testid={row.pinTestId}
                     variant="ghost"
                     size="icon-sm"
                     disabled={!canOrganize}
@@ -924,18 +800,16 @@ export function Sidebar({
                       onTogglePinChannel?.(cid);
                     }}
                     className={cn(
-                      "pointer-events-auto h-6 w-6 text-fg-subtle transition-opacity hover:text-fg",
+                      "pointer-events-auto h-6 w-6 shrink-0 text-fg-subtle transition-opacity hover:text-fg",
                       isPinned
                         ? "opacity-80 group-hover/ch:opacity-100"
                         : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
                     )}
-                    aria-label={
-                      isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")
-                    }
+                    aria-label={pinLabel}
                   >
                     <PushPin
                       weight={isPinned ? "fill" : "regular"}
-                      className="h-3.5 w-3.5"
+                      className="h-3.5 w-3.5 shrink-0"
                     />
                   </Button>
                 </Tip>
@@ -951,15 +825,18 @@ export function Sidebar({
                 weight={isPinned ? "fill" : "regular"}
                 className="h-3.5 w-3.5"
               />
-              {isPinned ? t("chat.unpinChannel") : t("chat.pinChannel")}
+              {pinLabel}
             </ContextMenuItem>
-            <ContextMenuItem onSelect={() => onOpenBotWorkspace?.(bot.id)}>
+            <ContextMenuItem onSelect={() => onOpenChannelWorkspace?.(cid)}>
               <FolderOpen className="h-3.5 w-3.5" />
               {t("chat.openBotWorkspace")}
             </ContextMenuItem>
-            <ContextMenuItem onSelect={() => onEditBot?.(bot)}>
+            <ContextMenuItem
+              disabled={row.editNeedsOrganize && !canOrganize}
+              onSelect={row.onEdit}
+            >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              {t("rightSidebar.editBot")}
+              {row.editLabel}
             </ContextMenuItem>
             {sortedCategories.length > 0 && (
               <ContextMenuSub>
@@ -975,7 +852,7 @@ export function Sidebar({
                     }
                   >
                     {t("chat.noCategory")}
-                    {!botCatMap[bot.id] && (
+                    {!row.assignedCategoryId && (
                       <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
                     )}
                   </ContextMenuItem>
@@ -988,7 +865,7 @@ export function Sidebar({
                       }
                     >
                       <span className="truncate">{cat.name}</span>
-                      {botCatMap[bot.id] === cat.id && (
+                      {row.assignedCategoryId === cat.id && (
                         <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
                       )}
                     </ContextMenuItem>
@@ -996,209 +873,132 @@ export function Sidebar({
                 </ContextMenuSubContent>
               </ContextMenuSub>
             )}
+            {row.onDelete && (
+              <>
+                <ContextMenuSeparator />
+                <ContextMenuItem
+                  disabled={!canOrganize}
+                  onSelect={row.onDelete}
+                  className="text-status-danger data-[highlighted]:text-status-danger"
+                >
+                  <Trash className="h-3.5 w-3.5" />
+                  {row.deleteLabel}
+                </ContextMenuItem>
+              </>
+            )}
           </ContextMenuContent>
         </ContextMenu>
-        {lineAfter && renderDropLine()}
+        {dropPosition === "after" && renderDropLine()}
       </div>
+    );
+  };
+
+  const requestDelete = (label: string, name: string, onConfirm: () => void) =>
+    setPendingConfirm({
+      title: label,
+      description: name,
+      confirmLabel: t("common.delete"),
+      cancelLabel: t("common.cancel"),
+      onConfirm,
+    });
+
+  const renderGroupRow = (
+    group: ChatGroup,
+    pinnedCard = false,
+    categoryId: string | null = null,
+  ) => {
+    const cid = `group:${group.id}`;
+    const members = (group.member_bot_ids ?? [])
+      .map((id) => botById.get(id))
+      .filter((b): b is BotProfile => Boolean(b));
+    const last = lastMessageFor(cid);
+    return renderChannelRow(
+      {
+        cid,
+        testId: `group-${group.id}`,
+        pinnedTestId: `pinned-group-${group.id}`,
+        badgeTestId: `group-badge-${group.id}`,
+        pinTestId: `quick-pin-group-${group.id}`,
+        name: group.name,
+        subtitle: last
+          ? previewText(last.content)
+          : `${members.length} ${t("chat.groupsSection")}`,
+        renderAvatar: (size) => <GroupAvatarMosaic bots={members} size={size} />,
+        counts: channelCounts.get(cid) ?? NO_COUNTS,
+        isPinned: group.pinned || pinnedSet.has(cid),
+        assignedCategoryId: group.category_id,
+        editLabel: t("chat.editGroup"),
+        editNeedsOrganize: true,
+        onEdit: () => onEditGroup?.(group),
+        deleteLabel: t("chat.deleteGroup"),
+        onDelete: () =>
+          requestDelete(t("chat.deleteGroup"), group.name, () =>
+            onDeleteGroup?.(group.id),
+          ),
+      },
+      pinnedCard,
+      categoryId,
+    );
+  };
+
+  const renderBotRow = (
+    bot: BotProfile,
+    pinnedCard = false,
+    categoryId: string | null = null,
+  ) => {
+    const cid = `bot:${bot.id}`;
+    const last = lastMessageFor(cid);
+    return renderChannelRow(
+      {
+        cid,
+        testId: `bot-${bot.id}`,
+        pinnedTestId: `pinned-bot-${bot.id}`,
+        badgeTestId: `bot-badge-${bot.id}`,
+        pinTestId: `quick-pin-bot-${bot.id}`,
+        name: bot.name,
+        subtitle: last ? previewText(last.content) : bot.role,
+        renderAvatar: (size) => <BotAvatar avatar={bot.avatar} size={size} />,
+        counts: channelCounts.get(cid) ?? NO_COUNTS,
+        isPinned: pinnedSet.has(cid),
+        assignedCategoryId: botCatMap[bot.id] ?? null,
+        editLabel: t("rightSidebar.editBot"),
+        onEdit: () => onEditBot?.(bot),
+        deleteLabel: t("common.delete"),
+        onDelete: () =>
+          requestDelete(t("common.delete"), bot.name, () =>
+            onDeleteBot?.(bot.id),
+          ),
+      },
+      pinnedCard,
+      categoryId,
     );
   };
 
   const renderSuperagentRow = (
     pinnedCard = false,
     categoryId: string | null = null,
-  ) => {
-    const cid = "superagent";
-    const selected = activeView === "chat" && activeChannelId === cid;
-    const isDragging = activeDrag?.kind === "channel" && activeDrag.id === cid;
-    const lineBefore =
-      !pinnedCard &&
-      dropTarget?.kind === "item-reorder" &&
-      dropTarget.targetId === cid &&
-      dropTarget.position === "before";
-    const lineAfter =
-      !pinnedCard &&
-      dropTarget?.kind === "item-reorder" &&
-      dropTarget.targetId === cid &&
-      dropTarget.position === "after";
-
-    return (
-      <div key="superagent" className="flex flex-col gap-0.5">
-        {lineBefore && renderDropLine()}
-        <ContextMenu>
-          <ContextMenuTrigger asChild>
-            <div
-              data-testid={pinnedCard ? "pinned-superagent" : "superagent-row"}
-              data-dnd-item={pinnedCard ? undefined : cid}
-              data-dnd-item-cat={
-                pinnedCard ? undefined : (categoryId ?? "__uncat__")
-              }
-              onPointerDown={(e) =>
-                startPointerDrag(e, {
-                  kind: "channel",
-                  id: cid,
-                  label: t("chat.superagentTitle"),
-                  pinned: isSuperagentPinned,
-                })
-              }
-              className={cn(
-                "group/ch relative flex select-none items-center gap-2 border transition-colors",
-                pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
-                isDragging && "opacity-45",
-                selected
-                  ? "border-transparent bg-sidebar-accent text-fg"
-                  : "border-transparent text-fg-muted hover:bg-bg-hover hover:text-fg",
-              )}
-            >
-              <Button
-                variant="ghost"
-                type="button"
-                onClick={() => {
-                  if (suppressClickRef.current) return;
-                  onSelectChannel?.(cid);
-                }}
-                className={cn(
-                  "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-7",
-                  pinnedCard ? "gap-2.5" : "gap-2",
-                )}
-              >
-                <TomoLogo size={pinnedCard ? 26 : 24} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-1.5">
-                    <span
-                      className={cn(
-                        "truncate text-xs text-fg",
-                        pinnedCard ? "font-semibold" : "font-medium",
-                      )}
-                    >
-                      {t("chat.superagentTitle")}
-                    </span>
-                    {runningWorkers > 0 && (
-                      <Badge
-                        variant="info"
-                        className="shrink-0 gap-1 py-0 text-[9px] font-mono transition-opacity group-hover/ch:opacity-0"
-                      >
-                        <SpinnerGap className="h-2.5 w-2.5 animate-spin" />
-                        {runningWorkers}
-                      </Badge>
-                    )}
-                  </div>
-                  <div className="truncate text-[10px] text-fg-subtle">
-                    {chatState?.superagent_auto_dispatch
-                      ? t("chat.superagentSubtitleAuto")
-                      : t("chat.superagentSubtitleManual")}
-                  </div>
-                </div>
-              </Button>
-
-              <div className="pointer-events-none absolute inset-y-0 right-1.5 flex items-center">
-                <Tip
-                  label={
-                    isSuperagentPinned
-                      ? t("chat.unpinChannel")
-                      : t("chat.pinChannel")
-                  }
-                  side="right"
-                >
-                  <Button
-                    data-no-dnd
-                    data-no-press-scale
-                    data-testid="quick-pin-superagent"
-                    variant="ghost"
-                    size="icon-sm"
-                    disabled={!canOrganize}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onTogglePinChannel?.(cid);
-                    }}
-                    className={cn(
-                      "pointer-events-auto h-6 w-6 text-fg-subtle transition-opacity hover:text-fg",
-                      isSuperagentPinned
-                        ? "opacity-80 group-hover/ch:opacity-100"
-                        : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
-                    )}
-                    aria-label={
-                      isSuperagentPinned
-                        ? t("chat.unpinChannel")
-                        : t("chat.pinChannel")
-                    }
-                  >
-                    <PushPin
-                      weight={isSuperagentPinned ? "fill" : "regular"}
-                      className="h-3.5 w-3.5"
-                    />
-                  </Button>
-                </Tip>
-              </div>
-            </div>
-          </ContextMenuTrigger>
-          <ContextMenuContent className="w-44">
-            <ContextMenuItem
-              disabled={!canOrganize}
-              onSelect={() => onTogglePinChannel?.(cid)}
-            >
-              <PushPin
-                weight={isSuperagentPinned ? "fill" : "regular"}
-                className="h-3.5 w-3.5"
-              />
-              {isSuperagentPinned
-                ? t("chat.unpinChannel")
-                : t("chat.pinChannel")}
-            </ContextMenuItem>
-            {sortedCategories.length > 0 && (
-              <ContextMenuSub>
-                <ContextMenuSubTrigger disabled={!canOrganize}>
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  {t("chat.moveToCategory")}
-                </ContextMenuSubTrigger>
-                <ContextMenuSubContent>
-                  <ContextMenuItem
-                    disabled={!canOrganize}
-                    onSelect={() =>
-                      onMoveChannelToCategory?.(cid, null, isSuperagentPinned)
-                    }
-                  >
-                    {t("chat.noCategory")}
-                    {!superagentCategoryId && (
-                      <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
-                    )}
-                  </ContextMenuItem>
-                  {sortedCategories.map((cat) => (
-                    <ContextMenuItem
-                      key={cat.id}
-                      disabled={!canOrganize}
-                      onSelect={() =>
-                        onMoveChannelToCategory?.(
-                          cid,
-                          cat.id,
-                          isSuperagentPinned,
-                        )
-                      }
-                    >
-                      <span className="truncate">{cat.name}</span>
-                      {superagentCategoryId === cat.id && (
-                        <Check className="ml-auto h-3.5 w-3.5 text-fg-subtle" />
-                      )}
-                    </ContextMenuItem>
-                  ))}
-                </ContextMenuSubContent>
-              </ContextMenuSub>
-            )}
-            <ContextMenuSeparator />
-            <ContextMenuItem
-              onSelect={() => {
-                if (onOpenSuperagentSettings) onOpenSuperagentSettings();
-                else onCreateBot?.();
-              }}
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              {t("rightSidebar.editBot")}
-            </ContextMenuItem>
-          </ContextMenuContent>
-        </ContextMenu>
-        {lineAfter && renderDropLine()}
-      </div>
+  ) =>
+    renderChannelRow(
+      {
+        cid: "superagent",
+        testId: "superagent-row",
+        pinnedTestId: "pinned-superagent",
+        badgeTestId: "superagent-badge",
+        pinTestId: "quick-pin-superagent",
+        name: t("chat.superagentTitle"),
+        subtitle: chatState?.superagent_auto_dispatch
+          ? t("chat.superagentSubtitleAuto")
+          : t("chat.superagentSubtitleManual"),
+        renderAvatar: (size) => <TomoLogo size={size} />,
+        counts: channelCounts.get("superagent") ?? NO_COUNTS,
+        isPinned: isSuperagentPinned,
+        assignedCategoryId: superagentCategoryId,
+        editLabel: t("rightSidebar.editBot"),
+        onEdit: () => onOpenSuperagentSettings?.(),
+      },
+      pinnedCard,
+      categoryId,
     );
-  };
 
   const renderCategoryHeader = (cat: ChatCategory, index: number) => {
     const catGroups = unpinnedGroups.filter((g) => g.category_id === cat.id);
@@ -1338,9 +1138,45 @@ export function Sidebar({
     });
   };
 
+  const requestCancelTask = (workItemId: number) =>
+    setPendingConfirm({
+      title: t("sidebar.taskCancelConfirmTitle", { id: workItemId }),
+      description: t("sidebar.taskCancelConfirmDesc"),
+      confirmLabel: t("sidebar.taskCancel"),
+      cancelLabel: t("sidebar.taskKeep"),
+      onConfirm: () => onCancelTask?.(workItemId),
+    });
+
+  const confirmDialog = (
+    <AlertDialog
+      open={pendingConfirm !== null}
+      onOpenChange={(open) => {
+        if (!open) setPendingConfirm(null);
+      }}
+    >
+      {pendingConfirm && (
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{pendingConfirm.title}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingConfirm.description}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{pendingConfirm.cancelLabel}</AlertDialogCancel>
+            <AlertDialogAction onClick={pendingConfirm.onConfirm}>
+              {pendingConfirm.confirmLabel}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      )}
+    </AlertDialog>
+  );
+
   if (activeView !== "chat") {
     return (
       <aside className="flex h-full w-full min-w-0 flex-col bg-bg-surface">
+        {confirmDialog}
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-3">
           <span className="truncate text-xs font-semibold tracking-tight text-fg">
             {t("rail.tasks")}
@@ -1385,6 +1221,7 @@ export function Sidebar({
                   selectedAttemptId={selectedAttemptId}
                   onSelect={onSelectThread}
                   onAbortAttempt={onAbortAttempt}
+                  onCancelTask={onCancelTask ? requestCancelTask : undefined}
                   onOpenTaskEditor={onOpenTaskEditor}
                   onGcTaskWorkspaces={onGcTaskWorkspaces}
                 />
@@ -1404,6 +1241,7 @@ export function Sidebar({
                   selectedAttemptId={selectedAttemptId}
                   onSelect={onSelectThread}
                   onAbortAttempt={onAbortAttempt}
+                  onCancelTask={onCancelTask ? requestCancelTask : undefined}
                   onOpenTaskEditor={onOpenTaskEditor}
                   onGcTaskWorkspaces={onGcTaskWorkspaces}
                 />
@@ -1427,6 +1265,7 @@ export function Sidebar({
                   selectedAttemptId={selectedAttemptId}
                   onSelect={onSelectThread}
                   onAbortAttempt={onAbortAttempt}
+                  onCancelTask={onCancelTask ? requestCancelTask : undefined}
                   onOpenTaskEditor={onOpenTaskEditor}
                   onGcTaskWorkspaces={onGcTaskWorkspaces}
                 />
@@ -1449,6 +1288,7 @@ export function Sidebar({
       }}
       className="flex h-full w-full min-w-0 flex-col bg-bg-surface"
     >
+      {confirmDialog}
       {/* Pane 1 Header: Members + Search + Create Menu (+ Collapse in browser mode) */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-1 border-b border-border/60 px-2.5">
         <Button
@@ -1876,6 +1716,7 @@ function ThreadGroup({
   selectedAttemptId = null,
   onSelect,
   onAbortAttempt,
+  onCancelTask,
   onOpenTaskEditor,
   onGcTaskWorkspaces,
 }: {
@@ -1891,6 +1732,7 @@ function ThreadGroup({
   selectedAttemptId?: number | null;
   onSelect: (workItemId: number) => void;
   onAbortAttempt?: (attemptId: number) => void;
+  onCancelTask?: (workItemId: number) => void;
   onOpenTaskEditor?: (workspaceId: number) => void;
   onGcTaskWorkspaces?: (workItemId: number) => void;
 }) {
@@ -1924,8 +1766,11 @@ function ThreadGroup({
                 ? getAttemptDiff(views, targetAttemptId)
                 : null;
             const targetTerminal = targetDiff
-              ? isTerminalState(targetDiff.state)
+              ? isClosedState(targetDiff.state)
               : thread.group === "completed";
+            const isTaskOpen = !isClosedState(thread.state);
+            const canAbort =
+              thread.isRunning || thread.isReviewing || isTaskOpen;
             const workspaceId =
               targetAttemptId !== null
                 ? getAttemptWorkspaceId(views, targetAttemptId)
@@ -2015,16 +1860,28 @@ function ThreadGroup({
                   <ContextMenuSeparator />
                   {targetAttemptId !== null && onAbortAttempt && (
                     <ContextMenuItem
-                      disabled={!hasToken || targetTerminal}
+                      disabled={!hasToken || !canAbort}
                       onSelect={() => onAbortAttempt(targetAttemptId)}
                     >
                       <X className="h-3.5 w-3.5" />
                       {t("sidebar.taskAbort")} #{targetAttemptId}
                     </ContextMenuItem>
                   )}
+                  {targetAttemptId !== null && onCancelTask && (
+                    <ContextMenuItem
+                      disabled={!hasToken || !canAbort}
+                      onSelect={() => onCancelTask(thread.workItemId)}
+                    >
+                      <Prohibit className="h-3.5 w-3.5" />
+                      {t("sidebar.taskCancel")}
+                    </ContextMenuItem>
+                  )}
                   {onGcTaskWorkspaces && (
                     <ContextMenuItem
-                      disabled={!hasToken || thread.group !== "completed"}
+                      disabled={
+                        !hasToken ||
+                        !(thread.group === "completed" || targetTerminal)
+                      }
                       onSelect={() => onGcTaskWorkspaces(thread.workItemId)}
                     >
                       <Trash className="h-3.5 w-3.5" />

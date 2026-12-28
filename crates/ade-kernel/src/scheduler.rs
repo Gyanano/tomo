@@ -974,16 +974,24 @@ async fn resolve_job_target_repo(
         .ok_or_else(|| "no mounted repository available for scheduled job".to_string())
 }
 
+const MAX_RUN_SUMMARY_CHARS: usize = 4_000;
+
+/// Bounds a stored run summary, keeping newlines.
+fn bound_run_summary(text: &str) -> String {
+    match text.char_indices().nth(MAX_RUN_SUMMARY_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_string(),
+    }
+}
+
 fn evaluate_chat_dispatch_response(
     status_code: StatusCode,
     body_bytes: &[u8],
 ) -> (String, String, Option<u64>, Option<u64>) {
     if !status_code.is_success() {
         let err_text = String::from_utf8_lossy(body_bytes);
-        let summary: String = format!("HTTP {}: {}", status_code.as_u16(), err_text.trim())
-            .chars()
-            .take(500)
-            .collect();
+        let summary =
+            bound_run_summary(&format!("HTTP {}: {}", status_code.as_u16(), err_text.trim()));
         return ("error".to_string(), summary, None, None);
     }
 
@@ -1018,7 +1026,7 @@ fn evaluate_chat_dispatch_response(
 
     let msg_id = Some(reply.id);
     let wid = reply.linked_work_item_ids.first().copied();
-    let summary: String = reply.content.chars().take(500).collect();
+    let summary = bound_run_summary(&reply.content);
 
     if let Some(ref plan) = reply.dispatch {
         let failed_steps: Vec<&ChatDispatchStep> = plan
@@ -1044,7 +1052,7 @@ fn evaluate_chat_dispatch_response(
                 .collect::<Vec<_>>()
                 .join("; ");
             let final_summary = if !detail.is_empty() {
-                format!("{summary} ({detail})").chars().take(500).collect()
+                bound_run_summary(&format!("{summary} ({detail})"))
             } else {
                 summary
             };

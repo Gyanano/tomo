@@ -34,6 +34,9 @@ pub enum KernelError {
     WinnerAlreadySelected(u64),
     #[error("verification failed or ineligible: {0}")]
     VerificationRejected(String),
+    /// The candidate has no file changes, so there is nothing to verify or merge.
+    #[error("attempt {0} has no code changes to verify or merge")]
+    NoCodeChanges(u64),
     #[error("connector error: {0}")]
     Connector(String),
     #[error("recovery blocked: {0}")]

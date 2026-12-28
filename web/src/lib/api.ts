@@ -10,6 +10,7 @@ import type {
   BotWorkspaceFileContent,
   BotWorkspaceListing,
   BotWorkspaceSearchResult,
+  CancelChatMessageResponse,
   ChatAttachmentRef,
   ChatStateResponse,
   CloseProjectBody,
@@ -38,6 +39,7 @@ import type {
   UpdateScheduleBody,
   UserSettings,
   VerifyMergeResponse,
+  VerifyRecipeBody,
   ViewsSnapshot,
 } from "./types";
 
@@ -203,6 +205,7 @@ async function sendJson<T>(
   token: string | null,
   body?: unknown,
   repoPath?: string | null,
+  signal?: AbortSignal,
 ): Promise<T> {
   const headers: Record<string, string> = {
     Accept: "application/json",
@@ -219,7 +222,7 @@ async function sendJson<T>(
     const attached = applyRepoBindingHeaders(headers, repoPath);
     if (!attached && authToken) {
       try {
-        await fetchViews(undefined, repoPath ?? undefined);
+        await fetchViews(signal, repoPath ?? undefined);
       } catch {
         // Let the server return its explicit 409/auth error if binding cannot be fetched.
       }
@@ -230,6 +233,7 @@ async function sendJson<T>(
     method,
     headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   if (!res.ok) {
     throw new ApiError(res.status, await parseError(res));
@@ -250,8 +254,9 @@ function postJson<T>(
   token: string | null,
   body: unknown,
   repoPath?: string | null,
+  signal?: AbortSignal,
 ): Promise<T> {
-  return sendJson<T>("POST", url, token, body, repoPath);
+  return sendJson<T>("POST", url, token, body, repoPath, signal);
 }
 
 function putJson<T>(
@@ -442,11 +447,14 @@ export function sendFollowUp(
   token: string | null,
   attemptId: number,
   body: { prompt: string; driver?: string },
+  signal?: AbortSignal,
 ): Promise<FollowUpResponse> {
   return postJson<FollowUpResponse>(
     `/api/v1/arbiter/attempts/${attemptId}/followup`,
     token,
     body,
+    undefined,
+    signal,
   );
 }
 
@@ -469,22 +477,31 @@ export function requestReview(
 export function verifyAndMerge(
   token: string | null,
   attemptId: number,
+  opts?: {
+    sandbox_tier?: string;
+    verify_recipe?: VerifyRecipeBody;
+    expected_revision?: number;
+  },
+  repoPath?: string | null,
 ): Promise<VerifyMergeResponse> {
   return postJson<VerifyMergeResponse>(
     `/api/v1/arbiter/attempts/${attemptId}/verify-merge`,
     token,
-    {},
+    opts ?? {},
+    repoPath,
   );
 }
 
 export function sendCommand(
   token: string | null,
   body: ArbiterCommandBody,
+  repoPath?: string | null,
 ): Promise<Record<string, unknown>> {
   return postJson<Record<string, unknown>>(
     "/api/v1/arbiter/command",
     token,
     body,
+    repoPath,
   );
 }
 
@@ -512,12 +529,29 @@ export function sendChatMessage(
   channelId: string,
   body: SendChatMessageBody,
   repoPath?: string | null,
+  signal?: AbortSignal,
 ): Promise<SendChatMessageResponse> {
   return postJson<SendChatMessageResponse>(
     `/api/v1/chat/channels/${encodeURIComponent(channelId)}/messages`,
     token,
     body,
     repoPath !== undefined ? repoPath : body.repo_path,
+    signal,
+  );
+}
+
+/** Stops the in-flight reply that was sent with the same `client_request_id`. */
+export function cancelChatMessage(
+  token: string | null,
+  channelId: string,
+  clientRequestId: string,
+  repoPath?: string | null,
+): Promise<CancelChatMessageResponse> {
+  return postJson<CancelChatMessageResponse>(
+    `/api/v1/chat/channels/${encodeURIComponent(channelId)}/messages/cancel`,
+    token,
+    { client_request_id: clientRequestId },
+    repoPath,
   );
 }
 

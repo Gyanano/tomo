@@ -65,6 +65,66 @@ import { Tip } from "@/components/ui/tooltip";
 
 const FOLLOW_ACTIVE_PROJECT = "__follow__";
 
+/**
+ * Select items for a driver dropdown. Lists only drivers that work on this machine, plus the
+ * current value when it is unavailable, so the trigger never goes blank.
+ */
+export function DriverOptions({
+  value,
+  installedClis,
+  readyApiProviders = [],
+  includeCompare = false,
+}: {
+  value: string;
+  installedClis: readonly string[];
+  readyApiProviders?: readonly string[];
+  includeCompare?: boolean;
+}) {
+  const { t } = useI18n();
+  const ready = getInstalledRealProviders(installedClis, readyApiProviders);
+  const groups = [
+    { label: t("settings.groupCli"), ids: CLI_PROVIDER_IDS },
+    { label: t("settings.groupApi"), ids: API_PROVIDER_IDS },
+  ]
+    .map(({ label, ids }) => ({
+      label,
+      ids: ids.filter((id) => ready.includes(id)),
+    }))
+    .filter((group) => group.ids.length > 0);
+  // Compare runs Claude and Codex side by side.
+  const canCompare =
+    includeCompare && ready.includes("claude") && ready.includes("codex");
+  const isListed =
+    ready.includes(value as DriverChoice) ||
+    value === "auto" ||
+    (value === "compare" && canCompare);
+
+  return (
+    <>
+      {groups.map((group) => (
+        <SelectGroup key={group.label}>
+          <SelectLabel>{group.label}</SelectLabel>
+          {group.ids.map((id) => (
+            <SelectItem key={id} value={id}>
+              {translateDriver(t, id)}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      ))}
+      {canCompare && (
+        <SelectItem value="compare">{t("composer.driverCompare")}</SelectItem>
+      )}
+      {value && !isListed && (
+        <SelectItem value={value}>
+          {t("settings.driverUnavailable", {
+            driver: translateDriver(t, value),
+          })}
+        </SelectItem>
+      )}
+    </>
+  );
+}
+
 interface CreateBotDialogProps {
   open: boolean;
   initialDraft?: Partial<BotProfile> | null;
@@ -318,6 +378,7 @@ export function CreateBotDialog({
                 </label>
                 <Select
                   value={driver}
+                  disabled={installedReal.length === 0}
                   onValueChange={(v) => {
                     const next = v as DriverChoice;
                     setDriver(next);
@@ -331,38 +392,11 @@ export function CreateBotDialog({
                     <SelectValue placeholder={t("provider.missingBadge")} />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectGroup>
-                      <SelectLabel>{t("settings.groupCli")}</SelectLabel>
-                      {CLI_PROVIDER_IDS.map((d) => {
-                        const ready = installedReal.includes(d);
-                        return (
-                          <SelectItem key={d} value={d}>
-                            {translateDriver(t, d)} ·{" "}
-                            {t(
-                              ready
-                                ? "provider.installedTag"
-                                : "provider.notInstalledTag",
-                            )}
-                          </SelectItem>
-                        );
-                      })}
-                    </SelectGroup>
-                    <SelectGroup>
-                      <SelectLabel>{t("settings.groupApi")}</SelectLabel>
-                      {API_PROVIDER_IDS.map((d) => {
-                        const ready = installedReal.includes(d);
-                        return (
-                          <SelectItem key={d} value={d}>
-                            {translateDriver(t, d)} ·{" "}
-                            {t(
-                              ready
-                                ? "settings.apiStatusReady"
-                                : "provider.notInstalledTag",
-                            )}
-                          </SelectItem>
-                        );
-                      })}
-                    </SelectGroup>
+                    <DriverOptions
+                      value={driver}
+                      installedClis={installedClis}
+                      readyApiProviders={readyApiProviders}
+                    />
                   </SelectContent>
                 </Select>
               </div>

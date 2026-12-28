@@ -76,8 +76,6 @@ import {
   useI18n,
 } from "@/lib/i18n";
 import {
-  API_PROVIDER_IDS,
-  CLI_PROVIDER_IDS,
   DEFAULT_BOTS,
   getInstalledRealProviders,
   isBotProviderAvailable,
@@ -122,14 +120,12 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { DriverSelect } from "./DriverSelect";
+import { DriverOptions } from "./BotCreateDialogs";
 import { Tip } from "@/components/ui/tooltip";
 import {
   Select,
   SelectContent,
-  SelectGroup,
   SelectItem,
-  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -505,6 +501,7 @@ const PROVIDER_CARDS = [
     defaultBin: "claude",
     binKey: "claude_bin",
     mcpKey: "claude_keep_user_mcp",
+    supportsKeepMcp: true,
   },
   {
     id: "codex",
@@ -513,14 +510,16 @@ const PROVIDER_CARDS = [
     defaultBin: "codex",
     binKey: "codex_bin",
     mcpKey: "codex_keep_user_mcp",
+    supportsKeepMcp: true,
   },
   {
-    id: "gemini",
-    name: "Gemini CLI",
+    id: "agy",
+    nameKey: "composer.driverAgy",
     vendor: "Google",
-    defaultBin: "gemini",
-    binKey: "gemini_bin",
-    mcpKey: "gemini_keep_user_mcp",
+    defaultBin: "agy",
+    binKey: "agy_bin",
+    mcpKey: "agy_keep_user_mcp",
+    supportsKeepMcp: false,
   },
   {
     id: "opencode",
@@ -529,6 +528,7 @@ const PROVIDER_CARDS = [
     defaultBin: "opencode",
     binKey: "opencode_bin",
     mcpKey: "opencode_keep_user_mcp",
+    supportsKeepMcp: false,
   },
   {
     id: "pi",
@@ -537,14 +537,7 @@ const PROVIDER_CARDS = [
     defaultBin: "pi",
     binKey: "pi_bin",
     mcpKey: "pi_keep_user_mcp",
-  },
-  {
-    id: "cursor",
-    name: "Cursor Agent",
-    vendor: "Cursor",
-    defaultBin: "cursor-agent",
-    binKey: "cursor_bin",
-    mcpKey: "cursor_keep_user_mcp",
+    supportsKeepMcp: false,
   },
 ] as const;
 
@@ -581,16 +574,14 @@ function makeFallbackSettings(
     max_concurrency: 4,
     claude_bin: "",
     codex_bin: "",
-    gemini_bin: "",
+    agy_bin: "",
     opencode_bin: "",
     pi_bin: "",
-    cursor_bin: "",
     claude_keep_user_mcp: false,
     codex_keep_user_mcp: false,
-    gemini_keep_user_mcp: false,
+    agy_keep_user_mcp: false,
     opencode_keep_user_mcp: false,
     pi_keep_user_mcp: false,
-    cursor_keep_user_mcp: false,
     mcp_servers: [],
     auto_compact_enabled: true,
     context_compaction_threshold: 75,
@@ -638,6 +629,8 @@ interface SettingsDialogProps {
   settings: UserSettings | null;
   settingsPath: string;
   installedClis: string[];
+  /** Resolved binary of each detected CLI, keyed by driver ID. */
+  installedCliPaths?: Record<string, string>;
   readyApiProviders?: string[];
   apiProviderStatus?: Record<string, ApiProviderStatus>;
   trackerStatus?: Record<string, TrackerStatus>;
@@ -672,6 +665,7 @@ export function SettingsDialog({
   settings,
   settingsPath: _settingsPath,
   installedClis,
+  installedCliPaths = {},
   readyApiProviders = [],
   apiProviderStatus = {},
   trackerStatus = {},
@@ -896,21 +890,17 @@ export function SettingsDialog({
   };
 
   const handleOpenExternalLink = async (target: ExternalLinkTarget) => {
+    const fallbackAddress =
+      target === "linear_api_key"
+        ? "linear.app/settings/api"
+        : "github.com/settings/personal-access-tokens";
     try {
       const opened = await openExternalLink(target);
-      if (!opened) {
-        toast.info(
-          target === "linear_api_key"
-            ? "linear.app/settings/api"
-            : "github.com/settings/personal-access-tokens",
-        );
-      }
-    } catch {
-      toast.info(
-        target === "linear_api_key"
-          ? "linear.app/settings/api"
-          : "github.com/settings/personal-access-tokens",
-      );
+      if (!opened) toast.error(fallbackAddress);
+    } catch (err) {
+      toast.error(fallbackAddress, {
+        description: err instanceof Error ? err.message : String(err),
+      });
     }
   };
 
@@ -2439,25 +2429,12 @@ export function SettingsDialog({
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
-                        <SelectGroup>
-                          <SelectLabel>{t("settings.groupCli")}</SelectLabel>
-                          {CLI_PROVIDER_IDS.map((id) => (
-                            <SelectItem key={id} value={id}>
-                              {translateDriver(t, id)}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                        <SelectGroup>
-                          <SelectLabel>{t("settings.groupApi")}</SelectLabel>
-                          {API_PROVIDER_IDS.map((id) => (
-                            <SelectItem key={id} value={id}>
-                              {translateDriver(t, id)}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                        <SelectItem value="compare">
-                          {t("composer.driverCompare")}
-                        </SelectItem>
+                        <DriverOptions
+                          value={draft.default_driver}
+                          installedClis={installedClis}
+                          readyApiProviders={readyApiProviders}
+                          includeCompare
+                        />
                       </SelectContent>
                     </Select>
                     <p className="text-[11px] text-fg-muted">
@@ -2488,22 +2465,11 @@ export function SettingsDialog({
                         <SelectItem value="auto">
                           {t("settings.reviewAuto")}
                         </SelectItem>
-                        <SelectGroup>
-                          <SelectLabel>{t("settings.groupCli")}</SelectLabel>
-                          {CLI_PROVIDER_IDS.map((id) => (
-                            <SelectItem key={id} value={id}>
-                              {translateDriver(t, id)}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
-                        <SelectGroup>
-                          <SelectLabel>{t("settings.groupApi")}</SelectLabel>
-                          {API_PROVIDER_IDS.map((id) => (
-                            <SelectItem key={id} value={id}>
-                              {translateDriver(t, id)}
-                            </SelectItem>
-                          ))}
-                        </SelectGroup>
+                        <DriverOptions
+                          value={draft.default_review_driver}
+                          installedClis={installedClis}
+                          readyApiProviders={readyApiProviders}
+                        />
                       </SelectContent>
                     </Select>
                     <p className="text-[11px] text-fg-muted">
@@ -2965,6 +2931,16 @@ export function SettingsDialog({
                         const available = cliSet.has(provider.id);
                         const binVal = (draft[provider.binKey] ?? "") as string;
                         const mcpVal = Boolean(draft[provider.mcpKey]);
+                        const providerName =
+                          "nameKey" in provider
+                            ? t(provider.nameKey)
+                            : provider.name;
+                        const detectedPath = installedCliPaths[provider.id];
+                        const pathLabel = detectedPath
+                          ? t("settings.cliDetectedPath", { path: detectedPath })
+                          : available
+                            ? null
+                            : t("settings.cliNotFound");
                         return (
                           <Card
                             key={provider.id}
@@ -2979,7 +2955,7 @@ export function SettingsDialog({
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0">
                                 <div className="truncate text-xs font-semibold text-fg">
-                                  {provider.name}
+                                  {providerName}
                                 </div>
                                 <div className="truncate text-[10px] text-fg-subtle">
                                   {provider.vendor}
@@ -3012,20 +2988,29 @@ export function SettingsDialog({
                               })}
                               className="h-8 font-mono text-[11px]"
                             />
+                            {pathLabel && (
+                              <Tip label={pathLabel}>
+                                <div className="truncate text-[10px] text-fg-subtle">
+                                  {pathLabel}
+                                </div>
+                              </Tip>
+                            )}
 
-                            <div className="flex items-center justify-between gap-2 pt-0.5">
-                              <span className="truncate text-[11px] text-fg-muted">
-                                {t("settings.providerKeepMcp")}
-                              </span>
-                              <Switch
-                                checked={mcpVal}
-                                disabled={!canEditServerFields}
-                                onCheckedChange={(checked) =>
-                                  patchInstant(provider.mcpKey, checked)
-                                }
-                                aria-label={`${provider.name} ${t("settings.providerKeepMcp")}`}
-                              />
-                            </div>
+                            {provider.supportsKeepMcp && (
+                              <div className="flex items-center justify-between gap-2 pt-0.5">
+                                <span className="truncate text-[11px] text-fg-muted">
+                                  {t("settings.providerKeepMcp")}
+                                </span>
+                                <Switch
+                                  checked={mcpVal}
+                                  disabled={!canEditServerFields}
+                                  onCheckedChange={(checked) =>
+                                    patchInstant(provider.mcpKey, checked)
+                                  }
+                                  aria-label={`${providerName} ${t("settings.providerKeepMcp")}`}
+                                />
+                              </div>
+                            )}
                           </Card>
                         );
                       })}
@@ -3474,17 +3459,28 @@ export function SettingsDialog({
                                   <label className="text-[11px] font-medium text-fg-muted">
                                     {t("settings.wfDriver")}
                                   </label>
-                                  <DriverSelect
+                                  <Select
                                     value={wf.driver}
-                                    installedClis={installedClis}
-                                    readyApiProviders={readyApiProviders}
-                                    includeCompare
                                     onValueChange={(v) =>
                                       updateWorkflow(wf.id, {
                                         driver: v as DriverChoice,
                                       })
                                     }
-                                  />
+                                  >
+                                    <SelectTrigger
+                                      aria-label={t("settings.wfDriver")}
+                                    >
+                                      <SelectValue />
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <DriverOptions
+                                        value={wf.driver}
+                                        installedClis={installedClis}
+                                        readyApiProviders={readyApiProviders}
+                                        includeCompare
+                                      />
+                                    </SelectContent>
+                                  </Select>
                                 </div>
                               </div>
 
@@ -3851,26 +3847,11 @@ export function SettingsDialog({
                                           <SelectValue />
                                         </SelectTrigger>
                                         <SelectContent>
-                                          <SelectGroup>
-                                            <SelectLabel>
-                                              {t("settings.groupCli")}
-                                            </SelectLabel>
-                                            {CLI_PROVIDER_IDS.map((id) => (
-                                              <SelectItem key={id} value={id}>
-                                                {translateDriver(t, id)}
-                                              </SelectItem>
-                                            ))}
-                                          </SelectGroup>
-                                          <SelectGroup>
-                                            <SelectLabel>
-                                              {t("settings.groupApi")}
-                                            </SelectLabel>
-                                            {API_PROVIDER_IDS.map((id) => (
-                                              <SelectItem key={id} value={id}>
-                                                {translateDriver(t, id)}
-                                              </SelectItem>
-                                            ))}
-                                          </SelectGroup>
+                                          <DriverOptions
+                                            value={bot.driver}
+                                            installedClis={installedClis}
+                                            readyApiProviders={readyApiProviders}
+                                          />
                                         </SelectContent>
                                       </Select>
                                     </div>

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,11 @@ use tokio::sync::oneshot;
 const MAX_LIVE_EVENT_QUEUE: usize = 1024;
 const MAX_NDJSON_LINE_BYTES: usize = 256 * 1024;
 pub const MAX_VERBATIM_ASSISTANT_BYTES: usize = 32 * 1024;
+const MAX_TERMINAL_SUMMARY_BYTES: usize = 32 * 1024;
+const MAX_THINKING_BLOCK_BYTES: usize = 8 * 1024;
+const MAX_TOOL_BLOCK_BYTES: usize = 4 * 1024;
+const MAX_ERROR_TEXT_BYTES: usize = 4 * 1024;
+const MAX_UNPARSED_STDOUT_TAIL_BYTES: usize = 4 * 1024;
 
 static NEXT_DRIVER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -165,7 +170,7 @@ fn cli_search_dirs_from(
 
 fn cli_search_dirs() -> Vec<PathBuf> {
     cli_search_dirs_from(
-        std::env::var_os("PATH").as_deref(),
+        Some(std::ffi::OsStr::new(&crate::sandbox::effective_tool_path())),
         std::env::var_os("HOME").as_deref(),
     )
 }
@@ -277,21 +282,35 @@ fn resolve_driver_binary_with_override(
     canonical_executable_path(default_name, &found)
 }
 
-/// Detects which supported coding agent CLIs are installed in `PATH` or `~/.local/bin`,
-/// returning canonical driver IDs (`claude`, `codex`, `gemini`, `opencode`, `pi`, `cursor`).
-pub fn detect_installed_clis() -> Vec<String> {
-    const PROVIDERS: &[(&str, &str)] = &[
-        ("claude", "claude"),
-        ("codex", "codex"),
-        ("gemini", "gemini"),
-        ("opencode", "opencode"),
-        ("pi", "pi"),
-        ("cursor", "cursor-agent"),
-    ];
-    PROVIDERS
+/// Supported coding agent CLIs as `(driver id, binary override env var, default binary)`.
+const CLI_PROVIDERS: &[(&str, &str, &str)] = &[
+    ("claude", "ADE_CLAUDE_BIN", "claude"),
+    ("codex", "ADE_CODEX_BIN", "codex"),
+    ("agy", "ADE_AGY_BIN", "agy"),
+    ("opencode", "ADE_OPENCODE_BIN", "opencode"),
+    ("pi", "ADE_PI_BIN", "pi"),
+];
+
+/// Resolves every supported CLI exactly as a live turn would, returning `(driver id, absolute
+/// path)` in canonical order. `overrides` maps driver IDs to user-configured binaries.
+pub fn detect_installed_cli_paths(overrides: &BTreeMap<String, String>) -> Vec<(String, String)> {
+    CLI_PROVIDERS
         .iter()
-        .filter(|(_, bin)| find_binary_in_search_paths(bin).is_some())
-        .map(|(id, _)| (*id).to_string())
+        .filter_map(|(id, env_var, bin)| {
+            let user_bin = overrides.get(*id).map(String::as_str);
+            resolve_driver_binary_with_override(user_bin, env_var, bin)
+                .ok()
+                .map(|path| ((*id).to_string(), path))
+        })
+        .collect()
+}
+
+/// Detects installed coding agent CLIs without user overrides, returning canonical driver IDs
+/// (`claude`, `codex`, `agy`, `opencode`, `pi`).
+pub fn detect_installed_clis() -> Vec<String> {
+    detect_installed_cli_paths(&BTreeMap::new())
+        .into_iter()
+        .map(|(id, _)| id)
         .collect()
 }
 
@@ -327,7 +346,7 @@ fn classify_rate_limit_or_auth(msg: &str) -> Option<ActorEvent> {
         || lower.trim() == "429";
     if is_rate_limit {
         return Some(ActorEvent::RateLimitedOrOffline {
-            reason: msg.chars().take(200).collect(),
+            reason: bounded_block(msg, MAX_ERROR_TEXT_BYTES),
             retry_after_ms: Some(5_000),
             auth_expired: false,
         });
@@ -350,7 +369,7 @@ fn classify_rate_limit_or_auth(msg: &str) -> Option<ActorEvent> {
         || lower.contains("use /login");
     if is_auth {
         return Some(ActorEvent::RateLimitedOrOffline {
-            reason: msg.chars().take(200).collect(),
+            reason: bounded_block(msg, MAX_ERROR_TEXT_BYTES),
             retry_after_ms: None,
             auth_expired: true,
         });
@@ -361,8 +380,39 @@ fn classify_rate_limit_or_auth(msg: &str) -> Option<ActorEvent> {
 fn classify_error_event(msg: &str) -> ActorEvent {
     classify_rate_limit_or_auth(msg).unwrap_or_else(|| ActorEvent::ClarificationNeeded {
         request_id: RequestId(0),
-        question: msg.chars().take(240).collect(),
+        question: bounded_block(msg, MAX_ERROR_TEXT_BYTES),
     })
+}
+
+/// Trims `s` and bounds it to `max_bytes`, keeping newlines and Markdown structure intact.
+fn bounded_block(s: &str, max_bytes: usize) -> String {
+    const MARKER: &str = "\n… [truncated]";
+    let trimmed = s.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes.saturating_sub(MARKER.len());
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{MARKER}", &trimmed[..end])
+}
+
+/// Like [`format_prefixed`], but preserves newlines for multi-line Markdown, output, and errors.
+fn format_prefixed_block(prefix: &str, body: &str, max_bytes: usize) -> String {
+    let block = bounded_block(body, max_bytes);
+    if block.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix} {block}")
+    }
+}
+
+fn progress(summary: String) -> ActorEvent {
+    ActorEvent::ProgressUpdated {
+        summary,
+        percent: None,
+    }
 }
 
 fn compact_excerpt(s: &str, max_chars: usize) -> String {
@@ -392,6 +442,21 @@ fn format_prefixed(prefix: &str, body: &str, max_total_chars: usize) -> String {
     }
 }
 
+/// Maps a finished tool call to `[tool-err]` or `[tool-out]`. Successful empty output is dropped.
+fn tool_result_event(raw: &str, is_error: bool) -> Option<ActorEvent> {
+    let (prefix, body) = match (is_error, raw.trim().is_empty()) {
+        (true, true) => ("[tool-err]", "tool error"),
+        (true, false) => ("[tool-err]", raw),
+        (false, true) => return None,
+        (false, false) => ("[tool-out]", raw),
+    };
+    Some(progress(format_prefixed_block(
+        prefix,
+        body,
+        MAX_TOOL_BLOCK_BYTES,
+    )))
+}
+
 fn extract_tool_result_text(content: Option<&serde_json::Value>) -> String {
     let Some(val) = content else {
         return String::new();
@@ -409,7 +474,7 @@ fn extract_tool_result_text(content: Option<&serde_json::Value>) -> String {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .collect();
-        return parts.join(" ");
+        return parts.join("\n");
     }
     String::new()
 }
@@ -439,11 +504,9 @@ pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<Actor
                 .and_then(|s| s.as_str())
                 .unwrap_or("system")
                 .trim();
-            if !matches!(
-                subtype,
-                "hook_started" | "hook_response" | "init" | "thinking_tokens"
-            ) && !subtype.is_empty()
-            {
+            // Allowlist: every other subtype (task_started, task_progress, hooks, init, ...) is
+            // internal lifecycle noise.
+            if subtype == "compact_boundary" {
                 events.push(ActorEvent::ProgressUpdated {
                     summary: format_prefixed("[status]", subtype, 240),
                     percent: None,
@@ -471,7 +534,11 @@ pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<Actor
                                     })
                             });
                             let summary = match key_arg {
-                                Some(arg) => format_prefixed(&format!("[tool] {name}:"), arg, 240),
+                                Some(arg) => format_prefixed_block(
+                                    &format!("[tool] {name}:"),
+                                    arg,
+                                    MAX_TOOL_BLOCK_BYTES,
+                                ),
                                 None => format_prefixed("[tool]", name, 240),
                             };
                             events.push(ActorEvent::ProgressUpdated {
@@ -488,7 +555,11 @@ pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<Actor
                                 .trim();
                             if !thinking.is_empty() {
                                 events.push(ActorEvent::ProgressUpdated {
-                                    summary: format_prefixed("[thinking]", thinking, 240),
+                                    summary: format_prefixed_block(
+                                        "[thinking]",
+                                        thinking,
+                                        MAX_THINKING_BLOCK_BYTES,
+                                    ),
                                     percent: None,
                                 });
                             }
@@ -501,7 +572,11 @@ pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<Actor
                                 .trim();
                             if !text.is_empty() {
                                 events.push(ActorEvent::ProgressUpdated {
-                                    summary: format_prefixed("[assistant]", text, 240),
+                                    summary: format_prefixed_block(
+                                        "[assistant]",
+                                        text,
+                                        MAX_VERBATIM_ASSISTANT_BYTES,
+                                    ),
                                     percent: None,
                                 });
                             }
@@ -516,7 +591,11 @@ pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<Actor
                 .filter(|s| !s.is_empty())
             {
                 events.push(ActorEvent::ProgressUpdated {
-                    summary: format_prefixed("[assistant]", text, 240),
+                    summary: format_prefixed_block(
+                        "[assistant]",
+                        text,
+                        MAX_VERBATIM_ASSISTANT_BYTES,
+                    ),
                     percent: None,
                 });
             }
@@ -530,17 +609,12 @@ pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<Actor
                         .get("is_error")
                         .and_then(|b| b.as_bool())
                         .unwrap_or(false);
-                    if is_tool_result && is_err {
-                        let raw = extract_tool_result_text(block.get("content"));
-                        let body = if raw.trim().is_empty() {
-                            "tool error"
-                        } else {
-                            raw.as_str()
-                        };
-                        events.push(ActorEvent::ProgressUpdated {
-                            summary: format_prefixed("[tool-err]", body, 240),
-                            percent: None,
-                        });
+                    if !is_tool_result {
+                        continue;
+                    }
+                    let raw = extract_tool_result_text(block.get("content"));
+                    if let Some(ev) = tool_result_event(&raw, is_err) {
+                        events.push(ev);
                     }
                 }
             }
@@ -559,7 +633,7 @@ pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<Actor
             }
             events.push(ActorEvent::TurnTerminated {
                 exit_code: Some(if is_error { 1 } else { 0 }),
-                summary: result_text.chars().take(240).collect(),
+                summary: bounded_block(&result_text, MAX_TERMINAL_SUMMARY_BYTES),
                 candidate_branch: None,
             });
         }
@@ -664,7 +738,7 @@ fn extract_codex_reasoning(item: &serde_json::Value) -> Option<String> {
             .filter(|s| !s.is_empty())
             .collect();
         if !joined.is_empty() {
-            return Some(joined.join(" "));
+            return Some(joined.join("\n\n"));
         }
     }
     None
@@ -713,10 +787,6 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
             }
             None
         }
-        "turn.started" => Some(ActorEvent::ProgressUpdated {
-            summary: "[status] Turn started".to_string(),
-            percent: None,
-        }),
         "item.started" => {
             let item = val.get("item");
             let item_type = item.and_then(|i| i.get("type")).and_then(|s| s.as_str());
@@ -724,19 +794,23 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
                 (Some(it), Some("command_execution")) => {
                     let cmd = extract_codex_command(it);
                     Some(ActorEvent::ProgressUpdated {
-                        summary: format_prefixed("[cmd]", &cmd, 240),
+                        summary: format_prefixed_block("[cmd]", &cmd, MAX_TOOL_BLOCK_BYTES),
                         percent: None,
                     })
                 }
                 (Some(it), Some("file_change")) => {
                     format_codex_file_change(it).map(|detail| ActorEvent::ProgressUpdated {
-                        summary: format_prefixed("[file]", &detail, 240),
+                        summary: format_prefixed("[file]", &detail, 1024),
                         percent: None,
                     })
                 }
                 (Some(it), Some("reasoning")) => {
                     extract_codex_reasoning(it).map(|text| ActorEvent::ProgressUpdated {
-                        summary: format_prefixed("[thinking]", &text, 240),
+                        summary: format_prefixed_block(
+                            "[thinking]",
+                            &text,
+                            MAX_THINKING_BLOCK_BYTES,
+                        ),
                         percent: None,
                     })
                 }
@@ -761,7 +835,11 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
                         .or_else(|| it.get("message").and_then(|s| s.as_str()))
                         .unwrap_or("agent message");
                     Some(ActorEvent::ProgressUpdated {
-                        summary: format_prefixed("[assistant]", text, 240),
+                        summary: format_prefixed_block(
+                            "[assistant]",
+                            text,
+                            MAX_VERBATIM_ASSISTANT_BYTES,
+                        ),
                         percent: None,
                     })
                 }
@@ -775,11 +853,10 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
                         Some(code) => format!("(exit={code})"),
                         None => "(exit=?)".to_string(),
                     };
-                    let prefix = "[cmd-done]";
-                    let budget = 240usize.saturating_sub(prefix.len() + 2 + exit_str.len());
-                    let cmd_excerpt = compact_excerpt(&cmd, budget);
+                    let cmd_block =
+                        format_prefixed_block("[cmd-done]", &cmd, MAX_TOOL_BLOCK_BYTES);
                     Some(ActorEvent::ProgressUpdated {
-                        summary: format!("{prefix} {cmd_excerpt} {exit_str}"),
+                        summary: format!("{cmd_block} {exit_str}"),
                         percent: None,
                     })
                 }
@@ -787,13 +864,17 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
                     let detail =
                         format_codex_file_change(it).unwrap_or_else(|| "file_change".to_string());
                     Some(ActorEvent::ProgressUpdated {
-                        summary: format_prefixed("[file]", &detail, 240),
+                        summary: format_prefixed("[file]", &detail, 1024),
                         percent: None,
                     })
                 }
                 (Some(it), Some("reasoning")) => {
                     extract_codex_reasoning(it).map(|text| ActorEvent::ProgressUpdated {
-                        summary: format_prefixed("[thinking]", &text, 240),
+                        summary: format_prefixed_block(
+                            "[thinking]",
+                            &text,
+                            MAX_THINKING_BLOCK_BYTES,
+                        ),
                         percent: None,
                     })
                 }
@@ -832,13 +913,15 @@ pub fn parse_codex_json_line(line: &str) -> (Option<String>, Option<ActorEvent>)
                     (None, None) => None,
                 }
             });
-            let summary_full = match usage_note {
-                Some(note) => format!("{base} ({note})"),
-                None => base.to_string(),
+            // Bound the text first so the usage suffix always survives.
+            let bounded = bounded_block(base, MAX_TERMINAL_SUMMARY_BYTES);
+            let summary = match usage_note {
+                Some(note) => format!("{bounded} ({note})"),
+                None => bounded,
             };
             Some(ActorEvent::TurnTerminated {
                 exit_code: Some(0),
-                summary: summary_full.chars().take(240).collect(),
+                summary,
                 candidate_branch: None,
             })
         }
@@ -998,7 +1081,28 @@ pub fn build_codex_args(spec: &TurnStartSpec, outer_tier: SandboxTier) -> Vec<St
     build_codex_args_inner(spec, outer_tier, keep_user_config)
 }
 
-/// Extracts untruncated assistant text from a single Claude/Codex NDJSON line for structured
+/// Joins the assistant `text` blocks of a pi `message_end` payload.
+fn pi_message_text(val: &serde_json::Value) -> Option<String> {
+    let msg = val.get("message")?;
+    if msg.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+        return None;
+    }
+    let text = match msg.get("content")? {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.is_empty()).then_some(text)
+}
+
+/// Extracts untruncated assistant text from a single CLI harness NDJSON line for structured
 /// read-only planner consumers (F-23), preserving full JSON payloads without 240-char truncation.
 pub fn extract_verbatim_assistant_text(harness_name: &str, line: &str) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
@@ -1055,12 +1159,24 @@ pub fn extract_verbatim_assistant_text(harness_name: &str, line: &str) -> Option
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        // The terminal `result` carries the complete reply; `step_update` only streams deltas.
+        ("agy", "result") => val
+            .get("response")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        ("pi", "message_end") => pi_message_text(&val),
         _ => None,
     }
 }
 
 fn append_bounded_verbatim(buf: &mut String, chunk: &str) {
     if chunk.is_empty() || buf.len() >= MAX_VERBATIM_ASSISTANT_BYTES {
+        return;
+    }
+    // Claude repeats its last assistant message in the terminal `result` line.
+    if buf.ends_with(chunk) {
         return;
     }
     if !buf.is_empty() && buf.len() + 1 < MAX_VERBATIM_ASSISTANT_BYTES {
@@ -1300,6 +1416,41 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     Ok(Some(String::from_utf8_lossy(&buf).to_string()))
 }
 
+type StatelessLineParser = fn(&str) -> (Option<String>, Vec<ActorEvent>);
+
+/// Maps one CLI's NDJSON stdout stream into domain events across a whole turn.
+trait TurnStreamParser: Send {
+    fn push_line(&mut self, line: &str) -> (Option<String>, Vec<ActorEvent>);
+    /// Flushes text buffered from streaming deltas once stdout closes.
+    fn finish(&mut self) -> Vec<ActorEvent> {
+        Vec::new()
+    }
+}
+
+impl TurnStreamParser for StatelessLineParser {
+    fn push_line(&mut self, line: &str) -> (Option<String>, Vec<ActorEvent>) {
+        self(line)
+    }
+}
+
+fn append_unparsed_tail(tail: &mut String, line: &str) {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('{') {
+        return;
+    }
+    if !tail.is_empty() {
+        tail.push('\n');
+    }
+    tail.push_str(line);
+    if tail.len() > MAX_UNPARSED_STDOUT_TAIL_BYTES {
+        let mut cut = tail.len() - MAX_UNPARSED_STDOUT_TAIL_BYTES;
+        while !tail.is_char_boundary(cut) {
+            cut += 1;
+        }
+        tail.drain(..cut);
+    }
+}
+
 fn spawn_live_turn(
     harness_name: &'static str,
     dot_config_dir: &str,
@@ -1307,7 +1458,7 @@ fn spawn_live_turn(
     args: Vec<String>,
     spec: &TurnStartSpec,
     sandbox: Box<dyn SandboxProvider>,
-    parser: fn(&str) -> (Option<String>, Vec<ActorEvent>),
+    mut parser: Box<dyn TurnStreamParser>,
 ) -> Result<Box<dyn ActorHandler>, HarnessError> {
     let rt = tokio::runtime::Handle::try_current().map_err(|_| {
         HarnessError::Driver("live harness turn requires an active tokio runtime".to_string())
@@ -1362,6 +1513,7 @@ fn spawn_live_turn(
         let mut next_seq: u64 = 1;
         let mut deferred_terminated: Option<ActorEvent> = None;
         let mut cancelled = false;
+        let mut unparsed_tail = String::new();
 
         loop {
             tokio::select! {
@@ -1383,7 +1535,10 @@ fn spawn_live_turn(
                                     append_bounded_verbatim(&mut buf, &raw_text);
                                 }
                             }
-                            let (maybe_sid, parsed_events) = parser(&line);
+                            // Plain-text stdout is not a chat event, but it is often the only
+                            // explanation when a CLI exits with an error and an empty stderr.
+                            append_unparsed_tail(&mut unparsed_tail, &line);
+                            let (maybe_sid, parsed_events) = parser.push_line(&line);
                             if let Some(sid) = maybe_sid {
                                 // Validate SessionRef immutability & safe format (F-11):
                                 // bind once per turn; ignore unexpected session_id drift or flag-like values.
@@ -1425,6 +1580,18 @@ fn spawn_live_turn(
                     }
                 }
             }
+        }
+
+        for ev in parser.finish() {
+            push_envelope(
+                &events_bg,
+                attempt_id,
+                epoch,
+                turn_id,
+                driver_instance_id,
+                &mut next_seq,
+                ev,
+            );
         }
 
         if cancelled {
@@ -1511,7 +1678,9 @@ fn spawn_live_turn(
         } else if exit_code == Some(0) {
             "turn completed".to_string()
         } else if !stderr_note.is_empty() {
-            stderr_note.chars().take(240).collect()
+            stderr_note
+        } else if !unparsed_tail.is_empty() {
+            unparsed_tail
         } else {
             format!("process exited with code {exit_code:?}")
         };
@@ -1574,7 +1743,7 @@ impl ClaudeCodeDriver {
             args,
             spec,
             sandbox,
-            parse_claude_stream_json_events,
+            Box::new(parse_claude_stream_json_events as StatelessLineParser),
         )
     }
 
@@ -1665,7 +1834,7 @@ impl CodexDriver {
             args,
             spec,
             sandbox,
-            parse_codex_json_events,
+            Box::new(parse_codex_json_events as StatelessLineParser),
         )
     }
 
@@ -1723,130 +1892,570 @@ impl HarnessDriver for CodexDriver {
     }
 }
 
-/// Shared NDJSON parser for mainstream coding agent CLIs (`gemini`, `opencode`, `pi`, `cursor`).
-/// Extracts session IDs, assistant messages, tool calls, and rate-limit/auth errors cleanly.
-pub fn parse_generic_harness_json_line(line: &str) -> (Option<String>, Vec<ActorEvent>) {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return (None, Vec::new());
-    }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        let mut events = Vec::new();
-        if let Some(rl) = classify_rate_limit_or_auth(trimmed) {
-            events.push(rl);
-        } else {
-            events.push(ActorEvent::ProgressUpdated {
-                percent: None,
-                summary: format_prefixed("[assistant]", trimmed, 240),
-            });
-        }
-        return (None, events);
-    };
-
-    let ev_type = val
-        .get("type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    let session_id = val
-        .get("session_id")
-        .or_else(|| val.get("sessionId"))
-        .or_else(|| val.get("sessionID"))
-        .or_else(|| val.get("session").and_then(|s| s.get("id")))
-        .or_else(|| {
-            if ev_type == "session" {
-                val.get("id")
-            } else {
-                None
-            }
-        })
-        .and_then(|v| v.as_str())
+fn non_empty_str(val: Option<&serde_json::Value>) -> Option<&str> {
+    val.and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+}
 
-    let mut events = Vec::new();
-
-    if ev_type.contains("error") {
-        let msg = val
-            .get("error")
-            .and_then(|e| e.as_str().or_else(|| e.get("message").and_then(|m| m.as_str())))
-            .or_else(|| val.get("message").and_then(|m| m.as_str()))
-            .unwrap_or(trimmed);
-        events.push(classify_error_event(msg));
-        return (session_id, events);
+/// Picks the most descriptive argument of a tool call, falling back to compact JSON.
+fn summarize_generic_tool_input(input: Option<&serde_json::Value>) -> Option<String> {
+    let input = input?;
+    if let Some(s) = input.as_str() {
+        return Some(s.trim().to_string()).filter(|s| !s.is_empty());
     }
-
-    if ev_type.contains("tool") {
-        let name = val
-            .get("name")
-            .or_else(|| val.get("tool_name"))
-            .or_else(|| val.get("tool").and_then(|t| t.get("name")))
-            .and_then(|v| v.as_str())
-            .unwrap_or("tool");
-        events.push(ActorEvent::ProgressUpdated {
-            percent: None,
-            summary: format_prefixed("[tool]", name, 240),
-        });
-        return (session_id, events);
-    }
-
-    let text_opt = val
-        .get("text")
-        .and_then(|v| v.as_str())
-        .or_else(|| val.get("delta").and_then(|v| v.as_str()))
-        .or_else(|| {
-            val.get("content")
-                .and_then(|v| v.as_str())
-                .or_else(|| val.get("part").and_then(|p| p.get("text")).and_then(|v| v.as_str()))
+    let obj = input.as_object().filter(|o| !o.is_empty())?;
+    // Tool argument names differ per CLI in case and separators (`filePath`, `file_path`,
+    // `CommandLine`), so compare them normalized.
+    let find = |wanted: &str| {
+        obj.iter().find_map(|(k, v)| {
+            let norm: String = k
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            (norm == wanted).then(|| non_empty_str(Some(v))).flatten()
         })
-        .or_else(|| {
-            val.get("message").and_then(|m| {
-                m.as_str()
-                    .or_else(|| m.get("text").and_then(|v| v.as_str()))
-                    .or_else(|| {
-                        m.get("content")
-                            .and_then(|c| c.as_array())
-                            .and_then(|arr| {
-                                arr.iter()
-                                    .find_map(|item| item.get("text").and_then(|t| t.as_str()))
-                            })
-                    })
-            })
-        });
+    };
+    [
+        "command", "commandline", "filepath", "absolutepath", "targetfile", "path", "pattern",
+        "query", "url",
+    ]
+    .into_iter()
+    .find_map(find)
+    .map(str::to_string)
+    .or_else(|| Some(input.to_string()))
+}
 
-    if let Some(txt) = text_opt {
-        if !txt.trim().is_empty() {
-            events.push(ActorEvent::ProgressUpdated {
-                percent: None,
-                summary: format_prefixed("[assistant]", txt, 240),
-            });
+fn generic_tool_output(val: Option<&serde_json::Value>) -> String {
+    match val {
+        Some(serde_json::Value::Object(obj)) => ["content", "output", "text", "error", "message"]
+            .into_iter()
+            .map(|k| extract_tool_result_text(obj.get(k)))
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or_default(),
+        other => extract_tool_result_text(other),
+    }
+}
+
+fn generic_error_text(val: &serde_json::Value) -> Option<String> {
+    let err = val.get("error");
+    non_empty_str(err)
+        .or_else(|| non_empty_str(val.pointer("/error/message")))
+        .or_else(|| non_empty_str(val.pointer("/error/data/message")))
+        .or_else(|| non_empty_str(val.get("message")))
+        .or_else(|| non_empty_str(val.pointer("/error/name")))
+        .map(str::to_string)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeltaKind {
+    Text,
+    Thinking,
+}
+
+/// Stateful NDJSON parser shared by the `agy`, `opencode`, and `pi` CLIs.
+///
+/// These CLIs repeat themselves: streaming deltas precede the complete message, and one tool call
+/// spans start/update/end events. The parser buffers deltas into whole messages and reports each
+/// tool call and each tool result exactly once.
+#[derive(Default)]
+pub struct GenericStreamParser {
+    pending: Option<(DeltaKind, String, String)>,
+    started_tools: BTreeSet<String>,
+    finished_tools: BTreeSet<String>,
+    emitted_assistant_text: bool,
+}
+
+impl GenericStreamParser {
+    fn flush_pending(&mut self, events: &mut Vec<ActorEvent>) {
+        if let Some((kind, _, text)) = self.pending.take() {
+            self.emit_text(kind, &text, events);
         }
     }
 
+    fn emit_text(&mut self, kind: DeltaKind, text: &str, events: &mut Vec<ActorEvent>) {
+        if text.trim().is_empty() {
+            return;
+        }
+        events.push(progress(match kind {
+            DeltaKind::Text => {
+                self.emitted_assistant_text = true;
+                format_prefixed_block("[assistant]", text, MAX_VERBATIM_ASSISTANT_BYTES)
+            }
+            DeltaKind::Thinking => {
+                format_prefixed_block("[thinking]", text, MAX_THINKING_BLOCK_BYTES)
+            }
+        }));
+    }
+
+    fn push_delta(
+        &mut self,
+        kind: DeltaKind,
+        step: &str,
+        delta: &str,
+        events: &mut Vec<ActorEvent>,
+    ) {
+        let same_step = self
+            .pending
+            .as_ref()
+            .is_some_and(|(k, s, _)| *k == kind && s == step);
+        if !same_step {
+            self.flush_pending(events);
+            self.pending = Some((kind, step.to_string(), String::new()));
+        }
+        if let Some((_, _, buf)) = self.pending.as_mut() {
+            if buf.len() < MAX_VERBATIM_ASSISTANT_BYTES {
+                buf.push_str(delta);
+            }
+        }
+    }
+
+    fn start_tool(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        input: Option<&serde_json::Value>,
+        events: &mut Vec<ActorEvent>,
+    ) {
+        if let Some(id) = id {
+            if !self.started_tools.insert(id.to_string()) {
+                return;
+            }
+        }
+        events.push(progress(match summarize_generic_tool_input(input) {
+            Some(arg) => {
+                format_prefixed_block(&format!("[tool] {name}:"), &arg, MAX_TOOL_BLOCK_BYTES)
+            }
+            None => format_prefixed("[tool]", name, 240),
+        }));
+    }
+
+    fn finish_tool(
+        &mut self,
+        id: Option<&str>,
+        output: &str,
+        is_error: bool,
+        events: &mut Vec<ActorEvent>,
+    ) {
+        if let Some(id) = id {
+            if !self.finished_tools.insert(id.to_string()) {
+                return;
+            }
+        }
+        events.extend(tool_result_event(output, is_error));
+    }
+
+    /// `agy` `step_update`: `text_delta` streams text, `tool_info` describes a tool call.
+    fn push_agy_step(&mut self, val: &serde_json::Value, events: &mut Vec<ActorEvent>) {
+        let step = val
+            .get("step_index")
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let step_type = non_empty_str(val.get("step_type"))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if step_type.contains("user") {
+            return;
+        }
+        let info = val.get("tool_info").filter(|v| v.is_object());
+        let tool_name = non_empty_str(val.get("tool_name")).or_else(|| {
+            let info = info?;
+            non_empty_str(info.get("name")).or_else(|| non_empty_str(info.get("tool_name")))
+        });
+        if let Some(name) = tool_name {
+            self.flush_pending(events);
+            let field = |keys: &[&str]| {
+                info.and_then(|i| keys.iter().find_map(|k| i.get(k)))
+                    .filter(|v| !v.is_null())
+            };
+            let id = non_empty_str(field(&["id", "call_id"]))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{step}:{name}"));
+            self.start_tool(
+                Some(&id),
+                name,
+                field(&["parameters", "args", "input"]),
+                events,
+            );
+            let error = field(&["error"]).map(|e| match e.as_str() {
+                Some(s) => s.to_string(),
+                None => generic_tool_output(Some(e)),
+            });
+            let status = non_empty_str(val.get("status"))
+                .or_else(|| non_empty_str(val.get("state")))
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if let Some(err) = error.filter(|e| !e.trim().is_empty()) {
+                self.finish_tool(Some(&id), &err, true, events);
+            } else {
+                let output = generic_tool_output(field(&["output", "result"]));
+                let failed = status.contains("error") || status.contains("fail");
+                let still_running = status.contains("running")
+                    || status.contains("progress")
+                    || status.contains("pending")
+                    || status.contains("active");
+                if failed || (!still_running && !output.trim().is_empty()) {
+                    self.finish_tool(Some(&id), &output, failed, events);
+                }
+            }
+            return;
+        }
+        let kind = if step_type.contains("think") || step_type.contains("reason") {
+            DeltaKind::Thinking
+        } else {
+            DeltaKind::Text
+        };
+        if let Some(delta) = val.get("text_delta").and_then(|v| v.as_str()) {
+            self.push_delta(kind, &step, delta, events);
+        }
+        if let Some(delta) = val
+            .get("thinking_delta")
+            .or_else(|| val.get("thinking"))
+            .and_then(|v| v.as_str())
+        {
+            self.push_delta(DeltaKind::Thinking, &step, delta, events);
+        }
+    }
+
+    /// `agy` terminal `result` event.
+    fn push_agy_result(&mut self, val: &serde_json::Value, events: &mut Vec<ActorEvent>) {
+        self.flush_pending(events);
+        let failed = val
+            .get("is_error")
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+            || non_empty_str(val.get("status")).is_some_and(|s| {
+                let s = s.to_ascii_lowercase();
+                s.contains("error") || s.contains("fail")
+            });
+        let response = non_empty_str(val.get("response"))
+            .or_else(|| non_empty_str(val.get("result")))
+            .unwrap_or("");
+        if failed {
+            let msg = generic_error_text(val)
+                .or_else(|| Some(response.to_string()).filter(|s| !s.is_empty()))
+                .unwrap_or_else(|| "agent run failed".to_string());
+            events.push(
+                classify_rate_limit_or_auth(&msg).unwrap_or_else(|| ActorEvent::TurnTerminated {
+                    exit_code: Some(1),
+                    summary: bounded_block(&msg, MAX_TERMINAL_SUMMARY_BYTES),
+                    candidate_branch: None,
+                }),
+            );
+            return;
+        }
+        if !self.emitted_assistant_text {
+            self.emit_text(DeltaKind::Text, response, events);
+        }
+        let usage = |key: &str| val.pointer(&format!("/usage/{key}")).and_then(|v| v.as_u64());
+        let mut summary = if response.is_empty() {
+            "turn completed".to_string()
+        } else {
+            bounded_block(response, MAX_TERMINAL_SUMMARY_BYTES)
+        };
+        if let (Some(i), Some(o)) = (usage("input_tokens"), usage("output_tokens")) {
+            summary.push_str(&format!(" (in={i}, out={o})"));
+        }
+        events.push(ActorEvent::TurnTerminated {
+            exit_code: Some(0),
+            summary,
+            candidate_branch: None,
+        });
+    }
+
+    /// Tool lifecycle events: pi `tool_execution_*`, opencode `tool_use` with `part.state`, and
+    /// flat `tool_use` / `tool_call` / `tool_result` lines.
+    fn push_tool_event(
+        &mut self,
+        ev_type: &str,
+        val: &serde_json::Value,
+        events: &mut Vec<ActorEvent>,
+    ) {
+        self.flush_pending(events);
+        let part = val.get("part");
+        let state = part.and_then(|p| p.get("state"));
+        let name = [
+            val.get("name"),
+            val.get("toolName"),
+            val.get("tool_name"),
+            val.get("tool"),
+            val.pointer("/tool/name"),
+            part.and_then(|p| p.get("tool")),
+            part.and_then(|p| p.get("name")),
+        ]
+        .into_iter()
+        .find_map(non_empty_str)
+        .unwrap_or("tool");
+        let id = [
+            val.get("toolCallId"),
+            val.get("tool_call_id"),
+            val.get("call_id"),
+            val.get("tool_id"),
+            part.and_then(|p| p.get("callID")),
+        ]
+        .into_iter()
+        .find_map(non_empty_str);
+        let is_result = ev_type.ends_with("_end") || ev_type.contains("result");
+        if ev_type.ends_with("_update") {
+            return;
+        }
+        if !is_result {
+            let input = [
+                val.get("args"),
+                val.get("input"),
+                val.get("parameters"),
+                val.get("arguments"),
+                state.and_then(|s| s.get("input")),
+            ]
+            .into_iter()
+            .flatten()
+            .next();
+            self.start_tool(id, name, input, events);
+        }
+        let status = non_empty_str(state.and_then(|s| s.get("status")))
+            .or_else(|| non_empty_str(val.get("status")))
+            .unwrap_or("");
+        let is_error = [val.get("isError"), val.get("is_error")]
+            .into_iter()
+            .flatten()
+            .any(|b| b.as_bool() == Some(true))
+            || status == "error";
+        if is_result || is_error || status == "completed" {
+            let output = [
+                val.get("result"),
+                val.get("output"),
+                val.get("content"),
+                val.get("error"),
+                state.and_then(|s| s.get("error")),
+                state.and_then(|s| s.get("output")),
+            ]
+            .into_iter()
+            .map(generic_tool_output)
+            .find(|s| !s.trim().is_empty())
+            .unwrap_or_default();
+            self.finish_tool(id, &output, is_error, events);
+        }
+    }
+
+    /// Complete (non-streaming) message content: a string or an array of typed blocks.
+    fn push_message_content(
+        &mut self,
+        content: &serde_json::Value,
+        events: &mut Vec<ActorEvent>,
+    ) {
+        if let Some(text) = content.as_str() {
+            self.emit_text(DeltaKind::Text, text, events);
+            return;
+        }
+        for block in content.as_array().into_iter().flatten() {
+            let text = non_empty_str(block.get("text"));
+            match block.get("type").and_then(|t| t.as_str()) {
+                Some("thinking" | "reasoning") => {
+                    let thinking = non_empty_str(block.get("thinking")).or(text);
+                    self.emit_text(DeltaKind::Thinking, thinking.unwrap_or(""), events);
+                }
+                Some("text" | "output_text") | None => {
+                    self.emit_text(DeltaKind::Text, text.unwrap_or(""), events);
+                }
+                // Tool blocks are reported by their own lifecycle events.
+                _ => {}
+            }
+        }
+    }
+
+    pub fn push(&mut self, line: &str) -> (Option<String>, Vec<ActorEvent>) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return (None, Vec::new());
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            // Plain-text banners and progress bars are not assistant output.
+            return (None, classify_rate_limit_or_auth(trimmed).into_iter().collect());
+        };
+        let ev_type = non_empty_str(val.get("type"))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let session_id = [
+            val.get("session_id"),
+            val.get("sessionId"),
+            val.get("sessionID"),
+            val.get("conversation_id"),
+            val.pointer("/session/id"),
+            val.get("id").filter(|_| ev_type == "session"),
+        ]
+        .into_iter()
+        .find_map(non_empty_str)
+        .map(str::to_string);
+
+        let mut events = Vec::new();
+        self.push_value(&ev_type, &val, trimmed, &mut events);
+        (session_id, events)
+    }
+
+    fn push_value(
+        &mut self,
+        ev_type: &str,
+        val: &serde_json::Value,
+        raw: &str,
+        events: &mut Vec<ActorEvent>,
+    ) {
+        if ev_type == "step_update" {
+            return self.push_agy_step(val, events);
+        }
+        if ev_type == "result" {
+            return self.push_agy_result(val, events);
+        }
+        if ev_type.contains("error") {
+            self.flush_pending(events);
+            let msg = generic_error_text(val).unwrap_or_else(|| raw.to_string());
+            events.push(classify_error_event(&msg));
+            return;
+        }
+        if ev_type.contains("tool") {
+            return self.push_tool_event(ev_type, val, events);
+        }
+
+        let role = non_empty_str(val.get("role"))
+            .or_else(|| non_empty_str(val.pointer("/message/role")));
+        if role.is_some_and(|r| r != "assistant" && r != "model") {
+            return;
+        }
+        // pi echoes complete messages in `message_start`, `turn_end`, and `agent_end`;
+        // `message_end` is the single authoritative copy.
+        if matches!(ev_type, "message_start" | "turn_end" | "agent_end" | "init" | "session") {
+            return;
+        }
+        if ev_type == "message_update" {
+            if let Some(ev) = val.get("assistantMessageEvent") {
+                let kind = match ev.get("type").and_then(|t| t.as_str()) {
+                    Some("text_delta") => DeltaKind::Text,
+                    Some("thinking_delta") => DeltaKind::Thinking,
+                    _ => return,
+                };
+                let step = ev
+                    .get("contentIndex")
+                    .map(ToString::to_string)
+                    .unwrap_or_default();
+                if let Some(delta) = ev.get("delta").and_then(|d| d.as_str()) {
+                    // Buffer only: `message_end` replaces the buffer with the full message, and
+                    // the buffer surfaces only when the stream dies first.
+                    let mut unused = Vec::new();
+                    self.push_delta(kind, &step, delta, &mut unused);
+                }
+            }
+            return;
+        }
+        if ev_type == "message_end" {
+            self.pending = None;
+            if let Some(content) = val.pointer("/message/content") {
+                self.push_message_content(content, events);
+            }
+            let stopped_on_error =
+                val.pointer("/message/stopReason").and_then(|s| s.as_str()) == Some("error");
+            if let Some(err) =
+                non_empty_str(val.pointer("/message/errorMessage")).filter(|_| stopped_on_error)
+            {
+                events.push(classify_error_event(err));
+            }
+            return;
+        }
+
+        let kind = if ev_type.contains("think") || ev_type.contains("reason") {
+            DeltaKind::Thinking
+        } else {
+            DeltaKind::Text
+        };
+        let delta = val
+            .get("delta")
+            .and_then(|d| d.as_str().or_else(|| d.get("text").and_then(|t| t.as_str())));
+        if let Some(delta) = delta {
+            self.push_delta(kind, "", delta, events);
+            return;
+        }
+        let text = [
+            val.get("text"),
+            val.get("thinking"),
+            val.pointer("/part/text"),
+            val.pointer("/message/text"),
+            val.get("message"),
+        ]
+        .into_iter()
+        .find_map(non_empty_str);
+        if let Some(text) = text {
+            self.flush_pending(events);
+            self.emit_text(kind, text, events);
+        } else if let Some(content) = val
+            .get("content")
+            .or_else(|| val.pointer("/message/content"))
+        {
+            self.flush_pending(events);
+            self.push_message_content(content, events);
+        }
+    }
+}
+
+impl TurnStreamParser for GenericStreamParser {
+    fn push_line(&mut self, line: &str) -> (Option<String>, Vec<ActorEvent>) {
+        self.push(line)
+    }
+
+    fn finish(&mut self) -> Vec<ActorEvent> {
+        let mut events = Vec::new();
+        self.flush_pending(&mut events);
+        events
+    }
+}
+
+/// Parses a single NDJSON line in isolation. Live turns use [`GenericStreamParser`] so that
+/// deltas and repeated tool events are merged across lines.
+pub fn parse_generic_harness_json_line(line: &str) -> (Option<String>, Vec<ActorEvent>) {
+    let mut parser = GenericStreamParser::default();
+    let (session_id, mut events) = parser.push(line);
+    events.extend(parser.finish());
     (session_id, events)
 }
 
-pub fn build_gemini_args(spec: &TurnStartSpec) -> Vec<String> {
+/// Builds CLI arguments for `agy` (Antigravity CLI) print mode.
+pub fn build_agy_args(spec: &TurnStartSpec) -> Vec<String> {
+    let mode = match spec.role {
+        DriverRole::ReviewerReadOnly => "plan",
+        DriverRole::Coder => "accept-edits",
+    };
     let mut args = vec![
-        "-p".to_string(),
-        spec.prompt.clone(),
+        // A shared server would run tools outside this process tree and escape the sandbox.
+        "--no-server".to_string(),
         "--output-format".to_string(),
         "stream-json".to_string(),
+        "--mode".to_string(),
+        mode.to_string(),
     ];
     if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
         args.push("--model".to_string());
         args.push(m);
     }
+    let effort = match spec.reasoning_effort.as_deref().map(str::trim) {
+        Some(e) if e.eq_ignore_ascii_case("off") => Some("none"),
+        other => sanitize_reasoning_effort_arg(other),
+    };
+    if let Some(effort) = effort {
+        args.push("--effort".to_string());
+        args.push(effort.to_string());
+    }
     if let Some(ref s) = spec.resume {
-        if s.harness == "gemini" && !s.session_id.trim().is_empty() {
+        let sid = s.session_id.trim();
+        if s.harness == "agy" && !sid.is_empty() && !sid.starts_with('-') {
             args.push("--resume".to_string());
-            args.push(s.session_id.clone());
+            args.push(sid.to_string());
         }
     }
-    if spec.role == DriverRole::Coder {
-        args.push("--yolo".to_string());
+    // `-p` takes the prompt as its value, so it must come last; `=` keeps a prompt that starts
+    // with `-` from being read as another flag.
+    if spec.prompt.starts_with('-') {
+        args.push(format!("--print={}", spec.prompt));
+    } else {
+        args.push("-p".to_string());
+        args.push(spec.prompt.clone());
     }
     args
 }
@@ -1904,29 +2513,6 @@ pub fn build_pi_args(spec: &TurnStartSpec) -> Vec<String> {
     args
 }
 
-pub fn build_cursor_args(spec: &TurnStartSpec) -> Vec<String> {
-    let mut args = vec![
-        "-p".to_string(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-    ];
-    if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
-        args.push("--model".to_string());
-        args.push(m);
-    }
-    if let Some(ref s) = spec.resume {
-        if s.harness == "cursor" && !s.session_id.trim().is_empty() {
-            args.push("--resume".to_string());
-            args.push(s.session_id.clone());
-        }
-    }
-    if spec.prompt.starts_with('-') {
-        args.push("--".to_string());
-    }
-    args.push(spec.prompt.clone());
-    args
-}
-
 macro_rules! define_generic_cli_driver {
     ($name:ident, $harness:literal, $dot_dir:literal, $env_var:literal, $bin:literal, $proto:literal, $builder:ident) => {
         pub struct $name {
@@ -1959,7 +2545,7 @@ macro_rules! define_generic_cli_driver {
                     args,
                     spec,
                     sandbox,
-                    parse_generic_harness_json_line,
+                    Box::new(GenericStreamParser::default()),
                 )
             }
 
@@ -2023,13 +2609,13 @@ macro_rules! define_generic_cli_driver {
 }
 
 define_generic_cli_driver!(
-    GeminiDriver,
-    "gemini",
+    AgyDriver,
+    "agy",
     ".gemini",
-    "ADE_GEMINI_BIN",
-    "gemini",
-    "gemini-stream-json-v1",
-    build_gemini_args
+    "ADE_AGY_BIN",
+    "agy",
+    "agy-stream-json-v1",
+    build_agy_args
 );
 define_generic_cli_driver!(
     OpenCodeDriver,
@@ -2049,16 +2635,6 @@ define_generic_cli_driver!(
     "pi-json-v1",
     build_pi_args
 );
-define_generic_cli_driver!(
-    CursorDriver,
-    "cursor",
-    ".cursor",
-    "ADE_CURSOR_BIN",
-    "cursor-agent",
-    "cursor-stream-json-v1",
-    build_cursor_args
-);
-
 /// Deterministic scripted driver for integration and adversarial tests.
 pub struct MockScriptedDriver {
     isolation: IsolationCapabilities,
@@ -2468,7 +3044,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_harness_arg_builders_and_json_parser_cover_four_providers() {
+    fn generic_harness_arg_builders_and_json_parser_cover_three_providers() {
         let mk_spec = |role: DriverRole, harness: &str, sid: &str| TurnStartSpec {
             attempt_id: AttemptId(1),
             epoch: AttemptEpoch(1),
@@ -2496,11 +3072,35 @@ mod tests {
             reasoning_effort: None,
         };
 
-        let g_args = build_gemini_args(&mk_spec(DriverRole::Coder, "gemini", "g-123"));
-        assert!(g_args.contains(&"--output-format".to_string()));
-        assert!(g_args.contains(&"--resume".to_string()));
-        assert!(g_args.contains(&"g-123".to_string()));
-        assert!(g_args.contains(&"--yolo".to_string()));
+        let mut agy_spec = mk_spec(DriverRole::Coder, "agy", "g-123");
+        agy_spec.reasoning_effort = Some("off".to_string());
+        assert_eq!(
+            build_agy_args(&agy_spec),
+            vec![
+                "--no-server",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "accept-edits",
+                "--effort",
+                "none",
+                "--resume",
+                "g-123",
+                "-p",
+                "refactor sidebar",
+            ]
+        );
+        agy_spec.role = DriverRole::ReviewerReadOnly;
+        agy_spec.prompt = "--flag-like prompt".to_string();
+        // A session from another harness must never be resumed.
+        agy_spec.resume = mk_spec(DriverRole::Coder, "gemini", "old").resume;
+        let ro_args = build_agy_args(&agy_spec);
+        assert!(ro_args.windows(2).any(|w| w == ["--mode", "plan"]));
+        assert!(!ro_args.contains(&"--resume".to_string()));
+        assert_eq!(
+            ro_args.last().map(String::as_str),
+            Some("--print=--flag-like prompt")
+        );
 
         let o_args = build_opencode_args(&mk_spec(DriverRole::Coder, "opencode", "oc-456"));
         assert_eq!(o_args[0], "run");
@@ -2513,11 +3113,6 @@ mod tests {
         assert!(p_args.contains(&"--session".to_string()));
         assert!(p_args.contains(&"--tools".to_string()));
         assert!(p_args.contains(&"read".to_string()));
-
-        let c_args = build_cursor_args(&mk_spec(DriverRole::Coder, "cursor", "cur-1"));
-        assert!(c_args.contains(&"--output-format".to_string()));
-        assert!(c_args.contains(&"--resume".to_string()));
-        assert!(c_args.contains(&"cur-1".to_string()));
 
         let (sid, evs) = parse_generic_harness_json_line(
             r#"{"session_id":"s-42","type":"message","text":"All checks passed"}"#,
@@ -2629,16 +3224,13 @@ mod tests {
             .any(|w| w == ["-c", "model_reasoning_effort=\"medium\""]));
 
         spec.model = Some("gemini-2.5-pro".to_string());
-        assert!(build_gemini_args(&spec)
+        assert!(build_agy_args(&spec)
             .windows(2)
             .any(|w| w == ["--model", "gemini-2.5-pro"]));
         assert!(build_opencode_args(&spec)
             .windows(2)
             .any(|w| w == ["--model", "gemini-2.5-pro"]));
         assert!(build_pi_args(&spec)
-            .windows(2)
-            .any(|w| w == ["--model", "gemini-2.5-pro"]));
-        assert!(build_cursor_args(&spec)
             .windows(2)
             .any(|w| w == ["--model", "gemini-2.5-pro"]));
 
@@ -2650,5 +3242,186 @@ mod tests {
         let bad_codex = build_codex_args_inner(&spec, SandboxTier::NativeLightweight, false);
         assert!(!bad_codex.contains(&"-m".to_string()));
         assert!(!bad_codex.contains(&"-c".to_string()));
+    }
+
+    fn summaries(events: Vec<ActorEvent>) -> Vec<String> {
+        events
+            .into_iter()
+            .map(|e| match e {
+                ActorEvent::ProgressUpdated { summary, .. } => summary,
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn run_stream(lines: &[&str]) -> Vec<String> {
+        let mut parser = GenericStreamParser::default();
+        let mut events = Vec::new();
+        for line in lines {
+            events.extend(parser.push(line).1);
+        }
+        events.extend(parser.finish());
+        summaries(events)
+    }
+
+    #[test]
+    fn long_markdown_and_errors_keep_newlines_beyond_240_chars() {
+        let md = format!("# Plan\n\n- one\n- two\n\n```rust\n{}\n```", "let x = 1;\n".repeat(60));
+        let line = serde_json::json!({
+            "type": "assistant",
+            "message": { "content": [{ "type": "text", "text": md }] }
+        })
+        .to_string();
+        let (_, evs) = parse_claude_stream_json_events(&line);
+        assert_eq!(summaries(evs), vec![format!("[assistant] {md}")]);
+
+        let done = serde_json::json!({
+            "type": "turn.completed",
+            "summary": "x".repeat(MAX_TERMINAL_SUMMARY_BYTES * 2),
+            "usage": { "input_tokens": 7, "output_tokens": 9 }
+        })
+        .to_string();
+        let Some(ActorEvent::TurnTerminated { summary, .. }) = parse_codex_json_line(&done).1
+        else {
+            panic!("expected TurnTerminated");
+        };
+        assert!(summary.ends_with("(in=7, out=9)"), "usage suffix must survive bounding");
+        assert!(summary.len() <= MAX_TERMINAL_SUMMARY_BYTES + 32);
+
+        let err = format!("line one\n{}\nlast line", "detail ".repeat(100));
+        assert!(matches!(
+            classify_error_event(&err),
+            ActorEvent::ClarificationNeeded { question, .. } if question == err
+        ));
+
+        // Bounding never splits a multi-byte character.
+        let bounded = bounded_block(&"汉".repeat(100), 64);
+        assert!(bounded.len() <= 64 && bounded.ends_with("[truncated]"));
+    }
+
+    #[test]
+    fn claude_system_lifecycle_noise_is_suppressed_by_allowlist() {
+        for subtype in ["task_started", "task_progress", "task_notification", "status", "future"] {
+            let line = format!(r#"{{"type":"system","subtype":"{subtype}"}}"#);
+            assert!(parse_claude_stream_json_events(&line).1.is_empty(), "{subtype}");
+        }
+    }
+
+    #[test]
+    fn verbatim_buffer_skips_repeated_terminal_result() {
+        let mut buf = String::new();
+        append_bounded_verbatim(&mut buf, "checking");
+        append_bounded_verbatim(&mut buf, "All done.");
+        append_bounded_verbatim(&mut buf, "All done.");
+        assert_eq!(buf, "checking\nAll done.");
+    }
+
+    #[test]
+    fn agy_stream_merges_deltas_and_reports_each_tool_once() {
+        let out = run_stream(&[
+            r#"{"type":"init","conversation_id":"c-1"}"#,
+            r#"{"type":"step_update","step_index":0,"step_type":"user_input","text_delta":"the prompt"}"#,
+            r#"{"type":"step_update","step_index":1,"step_type":"thinking","text_delta":"plan "}"#,
+            r#"{"type":"step_update","step_index":1,"step_type":"thinking","text_delta":"it"}"#,
+            r#"{"type":"step_update","step_index":2,"step_type":"agent_response","text_delta":"Hello\n"}"#,
+            r#"{"type":"step_update","step_index":2,"step_type":"agent_response","text_delta":"world"}"#,
+            r#"{"type":"step_update","step_index":3,"step_type":"tool_call","tool_name":"run_command","status":"running","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"}}}"#,
+            r#"{"type":"step_update","step_index":3,"step_type":"tool_call","tool_name":"run_command","status":"done","tool_info":{"name":"run_command","parameters":{"CommandLine":"cargo test"},"output":"3 passed"}}"#,
+            r#"{"type":"result","status":"SUCCESS","response":"Hello\nworld","usage":{"input_tokens":5,"output_tokens":6},"conversation_id":"c-1"}"#,
+        ]);
+        assert_eq!(
+            out[..5],
+            [
+                "[thinking] plan it",
+                "[assistant] Hello\nworld",
+                "[tool] run_command: cargo test",
+                "[tool-out] 3 passed",
+                out[4].as_str(),
+            ]
+        );
+        assert_eq!(out.len(), 5, "the result must not repeat the assistant text: {out:?}");
+        assert!(out[4].contains("TurnTerminated") && out[4].contains("(in=5, out=6)"));
+
+        let (sid, _) = parse_generic_harness_json_line(r#"{"type":"init","conversation_id":"c-1"}"#);
+        assert_eq!(sid.as_deref(), Some("c-1"));
+        assert_eq!(
+            extract_verbatim_assistant_text("agy", r#"{"type":"result","response":"a\nb"}"#)
+                .as_deref(),
+            Some("a\nb")
+        );
+        let (_, failed) = parse_generic_harness_json_line(
+            r#"{"type":"result","status":"ERROR","error":"model not found"}"#,
+        );
+        assert!(matches!(
+            failed.as_slice(),
+            [ActorEvent::TurnTerminated { exit_code: Some(1), summary, .. }]
+                if summary == "model not found"
+        ));
+    }
+
+    #[test]
+    fn pi_stream_ignores_user_echo_and_deduplicates_messages_and_tools() {
+        let end = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"Done **now**"},{"type":"toolCall","id":"t1","name":"bash","arguments":{}}]}}"#;
+        let out = run_stream(&[
+            r#"{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"prompt"}]}}"#,
+            r#"{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"prompt"}]}}"#,
+            r#"{"type":"message_update","message":{"role":"assistant"},"assistantMessageEvent":{"type":"text_delta","contentIndex":1,"delta":"Done"}}"#,
+            end,
+            r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"ls"}}"#,
+            r#"{"type":"tool_execution_update","toolCallId":"t1","toolName":"bash","args":{"command":"ls"}}"#,
+            r#"{"type":"tool_execution_end","toolCallId":"t1","toolName":"bash","result":{"content":[{"type":"text","text":"no such dir"}]},"isError":true}"#,
+            r#"{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"Done **now**"}]}}"#,
+        ]);
+        assert_eq!(
+            out,
+            vec![
+                "[thinking] hmm",
+                "[assistant] Done **now**",
+                "[tool] bash: ls",
+                "[tool-err] no such dir",
+            ]
+        );
+        assert_eq!(
+            extract_verbatim_assistant_text("pi", end).as_deref(),
+            Some("Done **now**")
+        );
+        // A stream that dies before `message_end` still surfaces what was generated.
+        assert_eq!(
+            run_stream(&[
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"par"}}"#,
+                r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"tial"}}"#,
+            ]),
+            vec!["[assistant] partial"]
+        );
+    }
+
+    #[test]
+    fn opencode_tool_part_and_plain_stdout_are_handled() {
+        let out = run_stream(&[
+            "Downloading model 42%",
+            r#"{"type":"tool_use","part":{"type":"tool","tool":"read","callID":"c1","state":{"status":"completed","input":{"filePath":"src/lib.rs"},"output":"fn main() {}"}}}"#,
+            r#"{"type":"reasoning","part":{"type":"reasoning","text":"think"}}"#,
+        ]);
+        assert_eq!(
+            out,
+            vec!["[tool] read: src/lib.rs", "[tool-out] fn main() {}", "[thinking] think"]
+        );
+        let mut tail = String::new();
+        append_unparsed_tail(&mut tail, "fatal: bad config");
+        append_unparsed_tail(&mut tail, r#"{"type":"text"}"#);
+        assert_eq!(tail, "fatal: bad config");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_cli_paths_honors_user_override() {
+        let overrides = BTreeMap::from([
+            ("agy".to_string(), "/bin/ls".to_string()),
+            ("claude".to_string(), "/definitely/missing".to_string()),
+        ]);
+        let found = detect_installed_cli_paths(&overrides);
+        let agy = found.iter().find(|(id, _)| id == "agy").expect("agy override resolves");
+        assert!(Path::new(&agy.1).is_absolute() && agy.1.ends_with("/ls"));
+        assert!(!found.iter().any(|(id, _)| id == "claude" || id == "gemini" || id == "cursor"));
     }
 }

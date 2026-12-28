@@ -37,6 +37,7 @@ import {
   readActivityReadKeys,
   writeActivityReadKeys,
 } from "@/lib/humanize";
+import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import {
   getAttemptDriverState,
   getAttemptEvents,
@@ -62,6 +63,7 @@ import {
   ConfirmationAction,
   ConfirmationActions,
 } from "@/components/ai/confirmation";
+import { SafeMarkdown, stripMarkdown } from "@/components/ai/message";
 import type { RejectTarget } from "./RejectDialog";
 
 type StatusFilter = "all" | "decision" | "working" | "issue";
@@ -76,7 +78,10 @@ interface ActivityEntry {
   summary: string;
   category: "decision" | "working" | "issue" | "done";
   attentionItem?: InboxItem;
+  /** Markdown shown when the card is expanded. */
+  body?: string;
   canVerifyMerge?: boolean;
+  canAdopt?: boolean;
   canAbort?: boolean;
   isUnread: boolean;
 }
@@ -118,7 +123,11 @@ export function useActivity(
         att.work_item_id !== undefined
           ? views.diffs.work_items[String(att.work_item_id)]?.title ||
             t("thread.workItemFallback", { id: att.work_item_id })
-          : att.summary;
+          : stripMarkdown(att.summary);
+      const readiness =
+        typeof attemptId === "number"
+          ? getAttemptMergeReadiness(views, attemptId)
+          : null;
       const key = `att-${att.dedupe_key}`;
       list.push({
         key,
@@ -130,7 +139,9 @@ export function useActivity(
         summary: humanizeAttentionReason(t, att.reason),
         category: "decision",
         attentionItem: item,
-        canVerifyMerge: typeof attemptId === "number",
+        body: att.summary,
+        canVerifyMerge: readiness?.canVerifyMerge,
+        canAdopt: readiness?.canAdopt,
         canAbort: typeof attemptId === "number",
         isUnread: !readKeys.has(key),
       });
@@ -178,8 +189,7 @@ export function useActivity(
           : t("inbox.attemptBadge", { id: att.attempt_id });
       const key = `run-${att.attempt_id}-${att.state}-${att.verify_outcome}-${isReviewing ? "r" : "n"}`;
       const isRunning = driverState === "Running";
-      const isDone = att.state.toLowerCase().includes("integrated");
-      const isCancelled = att.state.toLowerCase().includes("cancel");
+      const readiness = getAttemptMergeReadiness(views, att.attempt_id);
       list.push({
         key,
         tsMs: lastTs,
@@ -189,7 +199,8 @@ export function useActivity(
         title: wiTitle,
         summary: humanized.text,
         category: humanized.category,
-        canVerifyMerge: !isRunning && !isDone && !isCancelled && !isReviewing,
+        canVerifyMerge: readiness.canVerifyMerge,
+        canAdopt: readiness.canAdopt,
         canAbort: isRunning || isReviewing,
         isUnread: !readKeys.has(key),
       });
@@ -240,6 +251,9 @@ interface InboxViewProps {
   onOpenReject: (target: RejectTarget) => void;
   onVerifyMerge: (attemptId: number) => void;
   onAbort: (attemptId: number) => void;
+  onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  /** Opens the recipe dialog. Falls back to `onVerifyMerge`. */
+  onOpenVerifyMerge?: (attemptId: number) => void;
 }
 
 export function InboxView({
@@ -252,6 +266,8 @@ export function InboxView({
   onOpenReject,
   onVerifyMerge,
   onAbort,
+  onAdoptDecision,
+  onOpenVerifyMerge,
 }: InboxViewProps) {
   const { t } = useI18n();
   const { entries, unreadCount, markRead, handleMarkAllRead } = activity;
@@ -575,6 +591,18 @@ export function InboxView({
                         className="relative overflow-hidden"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        {(entry.body || entry.canAdopt) && (
+                          <div className="flex flex-col gap-1.5 pl-8 pt-1 text-xs leading-relaxed text-fg-muted">
+                            {entry.body && (
+                              <div className="max-h-64 overflow-y-auto [overflow-wrap:anywhere] thin-scroll">
+                                <SafeMarkdown text={entry.body} />
+                              </div>
+                            )}
+                            {entry.canAdopt && (
+                              <span>{t("merge.reasonNoCode")}</span>
+                            )}
+                          </div>
+                        )}
                         <ConfirmationActions className="pl-8 pt-2">
                           {entry.attentionItem &&
                             typeof entry.attentionItem.attention.request_id ===
@@ -622,11 +650,33 @@ export function InboxView({
                                   entry.attentionItem ? "outline" : "success"
                                 }
                                 disabled={!hasToken || busyAction !== null}
-                                onClick={() => onVerifyMerge(entry.attemptId!)}
+                                onClick={() =>
+                                  (onOpenVerifyMerge ?? onVerifyMerge)(
+                                    entry.attemptId!,
+                                  )
+                                }
                                 tooltip={readonlyTip}
                               >
                                 <GitMerge className="h-3.5 w-3.5" />
                                 {t("inbox.verifyMergeAction")}
+                              </ConfirmationAction>
+                            )}
+
+                          {entry.canAdopt &&
+                            onAdoptDecision &&
+                            typeof entry.attemptId === "number" && (
+                              <ConfirmationAction
+                                variant="success"
+                                disabled={!hasToken || busyAction !== null}
+                                onClick={() =>
+                                  void onAdoptDecision(entry.attemptId!)
+                                }
+                                tooltip={readonlyTip}
+                              >
+                                <CheckCircle className="h-3.5 w-3.5" />
+                                {busyAction === `adopt-${entry.attemptId}`
+                                  ? t("verifyMerge.adopting")
+                                  : t("verifyMerge.adopt")}
                               </ConfirmationAction>
                             )}
 

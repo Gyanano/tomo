@@ -35,6 +35,107 @@ export function isTerminalState(state: string): boolean {
   );
 }
 
+const SETTLED_ATTEMPT_STATES = new Set([
+  "waitinghuman",
+  "integrated",
+  "returned",
+  "failed",
+  "cancelled",
+  "canceled",
+  "abandoned",
+]);
+
+export function normalizeLifecycleState(raw: string): string {
+  return raw.trim().toLowerCase().replace(/[\s_-]+/g, "");
+}
+
+/**
+ * Computes a single consistent display state for a WorkItem across Board,
+ * Task Flow, Timeline, and Thread headers so a settled attempt never leaves
+ * the parent card stuck displaying `Running`.
+ */
+export function resolveEffectiveWorkItemState(
+  views: ViewsSnapshot | null,
+  workItemId: number,
+  fallbackState?: string,
+): string {
+  const wiState =
+    views?.diffs.work_items[String(workItemId)]?.state ||
+    views?.dag.nodes[String(workItemId)]?.state ||
+    fallbackState ||
+    "Unknown";
+  if (!views) return wiState;
+
+  const attemptIds = getAttemptIdsForWorkItem(views, workItemId);
+  if (attemptIds.length === 0) return wiState;
+
+  const ACTIVE_ATTEMPT_STATES = new Set([
+    "executing",
+    "verifying",
+    "integrating",
+    "cancelling",
+    "running",
+    "ready",
+  ]);
+  let anyRunning = false;
+  let anyWaitingHuman = false;
+  let activeAttemptState: string | null = null;
+  for (const aid of attemptIds) {
+    const attStateRaw =
+      views.diffs.attempts[String(aid)]?.state ??
+      views.dag.nodes[String(workItemId)]?.attempts.find(
+        (a) => a.attempt_id === aid,
+      )?.state ??
+      "";
+    const norm = normalizeLifecycleState(attStateRaw);
+    if (norm === "waitinghuman") {
+      anyWaitingHuman = true;
+    }
+    const driverState = getAttemptDriverState(views, aid);
+    if (driverState === "Running" && !isTerminalState(attStateRaw)) {
+      anyRunning = true;
+    }
+    if (ACTIVE_ATTEMPT_STATES.has(norm)) {
+      activeAttemptState = attStateRaw;
+    }
+  }
+
+  if (anyWaitingHuman && !isTerminalState(wiState)) {
+    return "WaitingHuman";
+  }
+  if (anyRunning || activeAttemptState !== null) {
+    return isTerminalState(wiState) ? wiState : (activeAttemptState ?? wiState);
+  }
+
+  const winnerId = views.diffs.work_items[String(workItemId)]?.winner_attempt_id;
+  const latestId =
+    typeof winnerId === "number" && attemptIds.includes(winnerId)
+      ? winnerId
+      : attemptIds[attemptIds.length - 1];
+  const latestRaw =
+    views.diffs.attempts[String(latestId)]?.state ??
+    views.dag.nodes[String(workItemId)]?.attempts.find(
+      (a) => a.attempt_id === latestId,
+    )?.state ??
+    "";
+  const latestNorm = normalizeLifecycleState(latestRaw);
+  const wiNorm = normalizeLifecycleState(wiState);
+
+  if (
+    !isTerminalState(wiState) &&
+    SETTLED_ATTEMPT_STATES.has(latestNorm) &&
+    (wiNorm === "running" ||
+      wiNorm === "executing" ||
+      wiNorm === "verifying" ||
+      wiNorm === "ready" ||
+      wiNorm === "runnable" ||
+      wiNorm === "unknown")
+  ) {
+    return latestRaw;
+  }
+  return wiState;
+}
+
 export function getAttemptIdsForWorkItem(
   views: ViewsSnapshot | null,
   workItemId: number,

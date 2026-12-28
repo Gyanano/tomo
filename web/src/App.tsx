@@ -39,11 +39,14 @@ import type {
   UnifiedInboxResponse,
   UpdateChatOrganizationBody,
   UserSettings,
+  VerifyRecipeBody,
   ViewsSnapshot,
   WsStatus,
 } from "@/lib/types";
 import {
   ApiError,
+  adoptWorkItemOption,
+  cancelChatMessage,
   compactChatChannel,
   confirmChatDispatch,
   createTask,
@@ -80,15 +83,25 @@ import {
   setDockBadge,
   setWebviewZoom,
 } from "@/lib/desktop";
-import { LANG_STORAGE_KEY, isLanguageSetting, useI18n, type TranslationKey } from "@/lib/i18n";
+import {
+  LANG_STORAGE_KEY,
+  isLanguageSetting,
+  translateState,
+  useI18n,
+  type TranslationKey,
+} from "@/lib/i18n";
 import { getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider } from "@/lib/bots";
 import type { BotRolePreset } from "@/lib/avatar-kit";
 import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
 import { VIEW_TRANSITION } from "@/lib/motion";
+import { isNoCodeAttempt } from "@/lib/mergeReadiness";
 import {
   buildThreadSummaries,
   getAttemptDiff,
   getAttemptDriverState,
+  getAttemptEvents,
+  getAttemptIdsForWorkItem,
+  getAttemptMeta,
   getAttemptWorkspaceId,
   getPendingAttentionItems,
   getPrimaryAttemptId,
@@ -124,6 +137,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "@/components/ui/sonner";
+import { stripMarkdown } from "@/components/ai/message";
 import { Sidebar } from "@/components/Sidebar";
 import { OnboardingView, WelcomeView } from "@/components/WelcomeView";
 import { ExternalTicketsView } from "@/components/ExternalTicketsView";
@@ -151,6 +165,7 @@ import { TimelineView } from "@/components/TimelineView";
 import { CommandPalette } from "@/components/CommandPalette";
 import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
 import { RejectDialog, type RejectTarget } from "@/components/RejectDialog";
+import { VerifyMergeDialog } from "@/components/VerifyMergeDialog";
 
 const THEME_STORAGE_KEY = "tomo.theme";
 const BACKOFF_MS = [1000, 2000, 5000];
@@ -178,6 +193,98 @@ function getSystemTheme(): ResolvedTheme {
 function getIsDesktop(): boolean {
   if (typeof window === "undefined" || !window.matchMedia) return true;
   return window.matchMedia(DESKTOP_MEDIA).matches;
+}
+
+interface InFlightChatSend {
+  controller: AbortController;
+  clientRequestId: string;
+  repoPath: string | null;
+  /** Set once the user stops the send. Resolves to `null` when the cancel request failed. */
+  cancellation: Promise<boolean | null> | null;
+}
+
+function createClientRequestId(): string {
+  // `randomUUID` only exists in secure contexts.
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
+function lastChannelMessageId(
+  state: ChatStateResponse | null,
+  channelId: string,
+): number {
+  return (state?.messages[channelId] ?? []).reduce(
+    (max, m) => Math.max(max, m.id),
+    0,
+  );
+}
+
+const VERIFY_OUTCOME_KEYS: Record<string, TranslationKey> = {
+  Failed: "thread.verifyFailedTitle",
+  Flaky: "thread.verifyFlakyTitle",
+  InfraError: "thread.verifyInfraTitle",
+  Invalidated: "thread.verifyInvalidatedTitle",
+};
+const MAX_TOAST_DETAIL_CHARS = 600;
+
+interface ThreadAttachments {
+  promptAttachments?: ChatAttachmentRef[];
+  followUpAttachments?: Record<number, ChatAttachmentRef[]>;
+}
+
+/**
+ * Finds the files the user attached in chat to the messages that created or continued a task.
+ * The kernel links each reply to its user message through `source_message_id`.
+ */
+function collectThreadAttachments(
+  chatState: ChatStateResponse | null,
+  views: ViewsSnapshot | null,
+  workItemId: number | null,
+  preferredAttemptId: number | null,
+): ThreadAttachments {
+  if (!chatState || workItemId === null) return {};
+  const messages = Object.values(chatState.messages).flat();
+  const byId = new Map(messages.map((m) => [m.id, m]));
+  const attemptId = getPrimaryAttemptId(views, workItemId, preferredAttemptId);
+  const userEvents =
+    attemptId !== null
+      ? getAttemptEvents(views, attemptId).filter((ev) =>
+          ev.kind.toLowerCase().includes("user"),
+        )
+      : [];
+
+  const out: ThreadAttachments = {};
+  const replies = messages
+    .filter((m) => m.linked_work_item_ids?.includes(workItemId))
+    .sort((a, b) => a.id - b.id);
+  for (const reply of replies) {
+    if (reply.source_message_id === undefined) continue;
+    const source = byId.get(reply.source_message_id);
+    if (!source?.attachments?.length) continue;
+
+    const followUpSteps = (reply.dispatch?.steps ?? []).filter(
+      (step) =>
+        step.work_item_id === workItemId && step.action === "followup_attempt",
+    );
+    if (followUpSteps.length === 0) {
+      out.promptAttachments ??= source.attachments;
+      continue;
+    }
+    if (!followUpSteps.some((step) => step.attempt_id === attemptId)) continue;
+    // The kernel logs the follow-up after it stores the user message and before it replies.
+    for (const ev of userEvents) {
+      if (ev.ts_ms < source.created_at_ms || ev.ts_ms > reply.created_at_ms) {
+        continue;
+      }
+      out.followUpAttachments = {
+        ...out.followUpAttachments,
+        [ev.seq]: source.attachments,
+      };
+    }
+  }
+  return out;
 }
 
 export function App() {
@@ -211,6 +318,9 @@ export function App() {
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [settingsPath, setSettingsPath] = useState("~/.tomo/settings.json");
   const [settingsClis, setSettingsClis] = useState<string[] | null>(null);
+  const [installedCliPaths, setInstalledCliPaths] = useState<
+    Record<string, string>
+  >({});
   const [readyApiProviders, setReadyApiProviders] = useState<string[] | null>(
     null,
   );
@@ -328,6 +438,11 @@ export function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [rejectTarget, setRejectTarget] = useState<RejectTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [verifyMergeTarget, setVerifyMergeTarget] = useState<{
+    attemptId: number;
+    expectedRevision?: number;
+    repoPath: string | null;
+  } | null>(null);
 
   const [liveDiff, setLiveDiff] = useState<LiveDiffResponse | null>(null);
   const [liveDiffLoading, setLiveDiffLoading] = useState(false);
@@ -345,6 +460,7 @@ export function App() {
   });
   const chatStateRef = useRef<ChatStateResponse | null>(null);
   chatStateRef.current = chatState;
+  const inFlightChatRef = useRef<Map<string, InFlightChatSend>>(new Map());
   const settingsRef = useRef<UserSettings | null>(null);
   settingsRef.current = settings;
   const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -534,6 +650,7 @@ export function App() {
       setLoadError(null);
       setSelectedWorkItemId(null);
       setSelectedAttemptId(null);
+      setVerifyMergeTarget(null);
       setComposing(true);
       setComposerDeps([]);
       setLiveDiff(null);
@@ -719,6 +836,7 @@ export function App() {
       setSettings(data.settings);
       setSettingsPath(data.settings_path);
       setSettingsClis(data.installed_clis);
+      setInstalledCliPaths(data.installed_cli_paths ?? {});
       if (data.ready_api_providers) {
         setReadyApiProviders(data.ready_api_providers);
       }
@@ -1094,6 +1212,23 @@ export function App() {
     [views],
   );
   const blockingAttentionCount = blockingAttentionItems.length;
+  // Counts tasks, like the member badges do, plus requests that belong to no listed task.
+  const pendingHumanCount = useMemo(() => {
+    const workItemIds = new Set(threads.map((th) => th.workItemId));
+    const attemptIds = new Set(threads.flatMap((th) => th.attemptIds));
+    const orphans = getPendingAttentionItems(views).filter(
+      ({ attention }) =>
+        !(
+          attention.work_item_id !== undefined &&
+          workItemIds.has(attention.work_item_id)
+        ) &&
+        !(
+          attention.attempt_id !== undefined &&
+          attemptIds.has(attention.attempt_id)
+        ),
+    );
+    return threads.filter((th) => th.needsAttention).length + orphans.length;
+  }, [threads, views]);
   const runningThreadCount = useMemo(
     () => threads.filter((th) => th.isRunning || th.isReviewing).length,
     [threads],
@@ -1123,7 +1258,7 @@ export function App() {
       const first = newlyAdded[0];
       const body =
         newlyAdded.length === 1
-          ? first.attention.summary || t("inbox.needsDecision")
+          ? stripMarkdown(first.attention.summary) || t("inbox.needsDecision")
           : t("desktop.blockingNotificationMany", {
               count: newlyAdded.length,
             });
@@ -1236,6 +1371,7 @@ export function App() {
     try {
       const res = await redetectSettings(token);
       setSettingsClis(res.installed_clis);
+      setInstalledCliPaths(res.installed_cli_paths ?? {});
       setDetectedEditors(res.detected_editors);
       toast.success(t("settings.redetectDone"));
     } catch (err) {
@@ -1252,19 +1388,21 @@ export function App() {
       setBusyAction("create-task");
       try {
         const res = await createTask(token, body);
-        toast.success(
-          res.status === "blocked"
-            ? t("toast.taskBlocked", { id: res.work_item_id })
-            : t("toast.taskStarted", { id: res.work_item_id }),
-          {
-            description:
-              res.attempt_ids.length > 0
-                ? t("toast.attemptsList", {
-                    list: res.attempt_ids.map((id) => `#${id}`).join(", "),
-                  })
-                : undefined,
-          },
-        );
+        const description =
+          res.attempt_ids.length > 0
+            ? t("toast.attemptsList", {
+                list: res.attempt_ids.map((id) => `#${id}`).join(", "),
+              })
+            : undefined;
+        if (res.status === "blocked") {
+          toast.warning(t("toast.taskBlocked", { id: res.work_item_id }), {
+            description,
+          });
+        } else {
+          toast.success(t("toast.taskStarted", { id: res.work_item_id }), {
+            description,
+          });
+        }
         setSelectedWorkItemId(res.work_item_id);
         setSelectedAttemptId(res.attempt_ids[0] ?? null);
         setComposing(false);
@@ -1406,6 +1544,8 @@ export function App() {
         toast.error(t("toast.followUpFailed", { id: attemptId }), {
           description: err instanceof Error ? err.message : String(err),
         });
+        // ThreadView restores the draft when this rejects.
+        throw err;
       } finally {
         setBusyAction(null);
       }
@@ -1444,18 +1584,67 @@ export function App() {
     [token, refreshViews, t],
   );
 
+  const openVerifyMerge = useCallback(
+    (attemptId: number) => {
+      // R1-09: Capture authoritative attempt revision & repository binding when opening the dialog.
+      setVerifyMergeTarget({
+        attemptId,
+        expectedRevision:
+          views?.attempt_revisions?.[String(attemptId)] ??
+          getAttemptMeta(views, attemptId)?.state_revision ??
+          undefined,
+        repoPath: views?.repo_path ?? null,
+      });
+    },
+    [views],
+  );
+
+  const closeVerifyMerge = useCallback((attemptId: number) => {
+    setVerifyMergeTarget((cur) => (cur?.attemptId === attemptId ? null : cur));
+  }, []);
+
   const handleVerifyMerge = useCallback(
-    async (attemptId: number) => {
+    async (
+      attemptId: number,
+      opts: { verify_recipe?: VerifyRecipeBody },
+      expectedRevision?: number,
+      repoPath?: string | null,
+    ) => {
       setBusyAction(`verify-${attemptId}`);
       try {
-        const res = await verifyAndMerge(token, attemptId);
-        toast.success(t("toast.verifyResult", { outcome: res.outcome }), {
-          description: res.backup_ref
+        const res = await verifyAndMerge(
+          token,
+          attemptId,
+          {
+            ...opts,
+            expected_revision: expectedRevision,
+          },
+          repoPath ?? views?.repo_path ?? null,
+        );
+        const outcomeKey = VERIFY_OUTCOME_KEYS[res.outcome];
+        const outcome = outcomeKey
+          ? t(outcomeKey)
+          : translateState(t, res.outcome);
+        const description =
+          res.detail?.slice(0, MAX_TOAST_DETAIL_CHARS) ||
+          (res.backup_ref
             ? t("toast.backupRef", { ref: res.backup_ref })
-            : undefined,
-        });
+            : undefined);
+        if (res.ok && res.outcome === "Passed") {
+          toast.success(t("toast.verifyResult", { outcome }), { description });
+        } else {
+          const notify =
+            res.outcome === "Flaky" || res.outcome === "Invalidated"
+              ? toast.warning
+              : toast.error;
+          notify(t("toast.verifyNotMerged", { id: attemptId, outcome }), {
+            description,
+          });
+        }
+        closeVerifyMerge(attemptId);
         await refreshViews();
       } catch (err) {
+        // The dialog stays open so another recipe can be chosen.
         toast.error(t("toast.verifyFailed", { id: attemptId }), {
           description: err instanceof Error ? err.message : String(err),
         });
@@ -1463,18 +1652,61 @@ export function App() {
         setBusyAction(null);
       }
     },
-    [token, refreshViews, t],
+    [token, views?.repo_path, refreshViews, closeVerifyMerge, t],
+  );
+
+  const handleAdoptDecision = useCallback(
+    async (attemptId: number, expectedRevision?: number): Promise<void> => {
+      const workItemId =
+        getAttemptDiff(views, attemptId)?.work_item_id ??
+        getAttemptMeta(views, attemptId)?.work_item_id;
+      if (!views || workItemId === undefined) {
+        toast.error(t("thread.adoptFailed"));
+        return;
+      }
+      setBusyAction(`adopt-${attemptId}`);
+      try {
+        const rev =
+          expectedRevision ??
+          views?.attempt_revisions?.[String(attemptId)] ??
+          getAttemptMeta(views, attemptId)?.state_revision ??
+          undefined;
+        await adoptWorkItemOption(
+          token,
+          workItemId,
+          attemptId,
+          views.repo_path,
+          true,
+          { expectedRepoPath: views.repo_path, expectedRevision: rev },
+        );
+        toast.success(t("thread.adoptedToast", { id: workItemId }));
+        closeVerifyMerge(attemptId);
+        await Promise.all([refreshViews(), refreshChatState()]);
+      } catch (err) {
+        toast.error(t("thread.adoptFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setBusyAction(null);
+      }
+    },
+    [token, views, refreshViews, refreshChatState, closeVerifyMerge, t],
   );
 
   const handleAbort = useCallback(
     async (attemptId: number, reason?: string) => {
+      const boundRepo = views?.repo_path ?? null;
       setBusyAction(`abort-${attemptId}`);
       try {
-        const res = await sendCommand(token, {
-          kind: "Abort",
-          attempt_id: attemptId,
-          reason: reason?.trim() || "Aborted by user",
-        });
+        const res = await sendCommand(
+          token,
+          {
+            kind: "Abort",
+            attempt_id: attemptId,
+            reason: reason?.trim() || "Aborted by user",
+          },
+          boundRepo,
+        );
         if ((res as { already_terminal?: boolean } | null)?.already_terminal) {
           toast.info(t("toast.alreadyTerminal", { id: attemptId }));
         } else {
@@ -1489,7 +1721,72 @@ export function App() {
         setBusyAction(null);
       }
     },
-    [token, refreshViews, t],
+    [token, views?.repo_path, refreshViews, t],
+  );
+
+  const handleCancelTask = useCallback(
+    async (workItemId: number) => {
+      // R1-05: Snapshot the repository binding for the whole batch abort loop so switching
+      // repositories mid-loop can never send an Abort against another repo's attempt ID.
+      const boundRepo = views?.repo_path ?? null;
+      setBusyAction(`cancel-task-${workItemId}`);
+      try {
+        let stoppedAny = false;
+        for (const attemptId of getAttemptIdsForWorkItem(views, workItemId)) {
+          const res = await sendCommand(
+            token,
+            {
+              kind: "Abort",
+              attempt_id: attemptId,
+              reason: "Task cancelled by user",
+            },
+            boundRepo,
+          );
+          // The kernel ignores attempts that already finished.
+          if (res.already_terminal !== true) stoppedAny = true;
+        }
+        if (stoppedAny) {
+          toast.info(t("sidebar.taskCancelled", { id: workItemId }));
+        } else {
+          toast.warning(t("sidebar.taskCancelFailed", { id: workItemId }));
+        }
+      } catch (err) {
+        toast.error(t("sidebar.taskCancelFailed", { id: workItemId }), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setBusyAction(null);
+        void refreshViews();
+      }
+    },
+    [token, views, refreshViews, t],
+  );
+
+  const handleGcTaskWorkspaces = useCallback(
+    async (workItemId: number) => {
+      try {
+        const res = await gcWorkItemWorkspaces(
+          token,
+          workItemId,
+          activeRepoPath,
+        );
+        if (res.skipped.length > 0) {
+          toast.warning(t("toast.gcDone", { count: res.reclaimed }), {
+            description: res.skipped.join("\n"),
+          });
+        } else if (res.reclaimed === 0) {
+          toast.info(t("sidebar.taskCleanupNothing", { id: workItemId }));
+        } else {
+          toast.success(t("toast.gcDone", { count: res.reclaimed }));
+        }
+        await refreshViews();
+      } catch (err) {
+        toast.error(t("toast.gcFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [token, activeRepoPath, refreshViews, t],
   );
 
   const handleApprove = useCallback(
@@ -1680,9 +1977,50 @@ export function App() {
     ) => {
       if (!hasToken) return false;
       const targetRepo = resolveChatTargetRepo(channelId);
-      setSendingChannels((prev) => ({ ...prev, [channelId]: true }));
+      const lastMessageId = lastChannelMessageId(
+        chatStateRef.current,
+        channelId,
+      );
+      const inFlight: InFlightChatSend = {
+        controller: new AbortController(),
+        clientRequestId: createClientRequestId(),
+        repoPath: targetRepo,
+        cancellation: null,
+      };
+
+      /** Reports a stopped send. Resolves to `true` when the kernel had already accepted it. */
+      const settleStopped = async (
+        cancellation: Promise<boolean | null>,
+      ): Promise<boolean> => {
+        const cancelled = await cancellation;
+        let delivered = false;
+        // Restoring the draft of an accepted message would invite sending it twice.
+        if (targetRepo && targetRepo !== activeRepoPath) {
+          // Each repository has its own chat store, so the message is not visible from here.
+          delivered = cancelled === false;
+        } else if (cancelled !== true) {
+          try {
+            const latest = await getChatState(token);
+            delivered =
+              lastChannelMessageId(latest, channelId) > lastMessageId;
+          } catch {
+            // Unknown. Keep the draft rather than lose it.
+          }
+        }
+        if (delivered) {
+          if (cancelled === false) toast.warning(t("chat.stopFailed"));
+        } else if (cancelled !== null) {
+          toast.info(t("chat.stopped"));
+        }
+        await Promise.all([refreshChatState(), refreshViews()]);
+        return delivered;
+      };
+
+      const sendScopeKey = `${targetRepo ?? ""}::${channelId}`;
+      inFlightChatRef.current.set(sendScopeKey, inFlight);
+      setSendingChannels((prev) => ({ ...prev, [sendScopeKey]: true }));
       try {
-        await sendChatMessage(
+        const res = await sendChatMessage(
           token,
           channelId,
           {
@@ -1691,29 +2029,67 @@ export function App() {
             auto_dispatch: chatState?.superagent_auto_dispatch ?? false,
             attachments,
             repo_path: targetRepo ?? undefined,
+            client_request_id: inFlight.clientRequestId,
           },
           targetRepo,
+          inFlight.controller.signal,
         );
+        // The kernel answers a cancelled request normally and flags it.
+        if ((res as { cancelled?: boolean }).cancelled) {
+          return await settleStopped(Promise.resolve(true));
+        }
         await Promise.all([refreshChatState(), refreshViews()]);
         return true;
       } catch (err) {
+        if (inFlight.cancellation) {
+          return await settleStopped(inFlight.cancellation);
+        }
         toast.error(t("chat.sendFailed"), {
           description: err instanceof Error ? err.message : String(err),
         });
         return false;
       } finally {
-        setSendingChannels((prev) => ({ ...prev, [channelId]: false }));
+        if (inFlightChatRef.current.get(sendScopeKey) === inFlight) {
+          inFlightChatRef.current.delete(sendScopeKey);
+        }
+        setSendingChannels((prev) => ({ ...prev, [sendScopeKey]: false }));
       }
     },
     [
       hasToken,
       token,
       chatState,
+      activeRepoPath,
       resolveChatTargetRepo,
       refreshChatState,
       refreshViews,
       t,
     ],
+  );
+
+  const handleStopMessage = useCallback(
+    (channelId: string) => {
+      const targetRepo = resolveChatTargetRepo(channelId);
+      const sendScopeKey = `${targetRepo ?? ""}::${channelId}`;
+      const inFlight = inFlightChatRef.current.get(sendScopeKey);
+      if (!inFlight || inFlight.cancellation) return;
+      inFlight.cancellation = cancelChatMessage(
+        token,
+        channelId,
+        inFlight.clientRequestId,
+        inFlight.repoPath,
+      ).then(
+        (res) => res.cancelled === true,
+        (err) => {
+          toast.error(t("chat.stopFailed"), {
+            description: err instanceof Error ? err.message : String(err),
+          });
+          return null;
+        },
+      );
+      inFlight.controller.abort();
+    },
+    [token, resolveChatTargetRepo, t],
   );
 
   const handleConfirmChatDispatch = useCallback(
@@ -1821,6 +2197,22 @@ export function App() {
       }
     },
     [activeChannelId, handleUpdateChatOrg],
+  );
+
+  const handleDeleteBot = useCallback(
+    async (botId: string) => {
+      const latest = settingsRef.current;
+      if (!latest) return;
+      const ok = await handleSaveSettings({
+        ...latest,
+        bots: getAvailableBots(latest).filter((b) => b.id !== botId),
+      });
+      if (ok && activeChannelId === `bot:${botId}`) {
+        setActiveChannelId("superagent");
+        setActiveBotSessionId(null);
+      }
+    },
+    [activeChannelId, handleSaveSettings],
   );
 
   const handleSaveCategory = useCallback(
@@ -2051,6 +2443,62 @@ export function App() {
     setSidebarOpen(isDesktop && !rail.autoHide);
   };
 
+  // Memoized because App re-renders on every composer keystroke.
+  const attachmentChatState = token ? chatState : null;
+  const threadAttachments = useMemo(
+    () =>
+      collectThreadAttachments(
+        attachmentChatState,
+        views,
+        selectedWorkItemId,
+        effectiveAttemptId,
+      ),
+    [attachmentChatState, views, selectedWorkItemId, effectiveAttemptId],
+  );
+  const sessionAttachments = useMemo(
+    () =>
+      collectThreadAttachments(
+        attachmentChatState,
+        views,
+        activeBotSessionId,
+        effectiveAttemptId,
+      ),
+    [attachmentChatState, views, activeBotSessionId, effectiveAttemptId],
+  );
+
+  const sharedThreadProps = {
+    token,
+    repoPath: activeRepoPath,
+    bots: settings?.bots,
+    installedClis,
+    readyApiProviders: effectiveReadyApiProviders,
+    onOpenVerifyMerge: openVerifyMerge,
+    onAdoptDecision: handleAdoptDecision,
+  };
+
+  const activeSendingChannels = useMemo(() => {
+    const prefix = `${activeChatTargetRepo ?? ""}::`;
+    const out: Record<string, boolean> = {};
+    for (const [key, val] of Object.entries(sendingChannels)) {
+      if (val && key.startsWith(prefix)) {
+        out[key.slice(prefix.length)] = true;
+      }
+    }
+    return out;
+  }, [sendingChannels, activeChatTargetRepo]);
+
+  const verifyMergeMeta =
+    verifyMergeTarget !== null
+      ? getAttemptMeta(views, verifyMergeTarget.attemptId)
+      : null;
+  const verifyMergeRecipe: VerifyRecipeBody | null =
+    verifyMergeMeta?.verify_program
+      ? {
+          program: verifyMergeMeta.verify_program,
+          args: verifyMergeMeta.verify_args,
+        }
+      : null;
+
   const openPluginHub = useCallback(() => {
     pluginHost.openHub();
     handleSelectView("plugins");
@@ -2087,8 +2535,9 @@ export function App() {
       onCreateBot={() => openCreateBotModal(null)}
       onEditBot={() => openSettings("team")}
       onOpenSuperagentSettings={() => openSettings("team")}
-      onOpenBotWorkspace={(botId) => {
-        handleSelectChannel(`bot:${botId}`);
+      onDeleteBot={(botId) => void handleDeleteBot(botId)}
+      onOpenChannelWorkspace={(channelId) => {
+        handleSelectChannel(channelId);
         setRightSidebarTab("workspace");
         setInspectorOpen(true);
       }}
@@ -2122,20 +2571,8 @@ export function App() {
       onSelectThread={handleSelectThread}
       onAbortAttempt={(aid) => void handleAbort(aid)}
       onOpenTaskEditor={(wsId) => void handleEditorAction(wsId, "read_only")}
-      onGcTaskWorkspaces={(wid) => {
-        void gcWorkItemWorkspaces(token, wid, activeRepoPath)
-          .then((res) => {
-            toast.success(
-              t("toast.gcDone", { count: res.reclaimed }),
-            );
-            void refreshViews();
-          })
-          .catch((err) => {
-            toast.error(t("toast.gcFailed"), {
-              description: err instanceof Error ? err.message : String(err),
-            });
-          });
-      }}
+      onCancelTask={(wid) => void handleCancelTask(wid)}
+      onGcTaskWorkspaces={(wid) => void handleGcTaskWorkspaces(wid)}
       onCollapse={() => setSidebarOpen(false)}
     />
   );
@@ -2149,6 +2586,7 @@ export function App() {
       views={views}
       settings={settings}
       installedClis={installedClis}
+      readyApiProviders={effectiveReadyApiProviders}
       threads={threads}
       attemptId={effectiveAttemptId}
       liveDiff={liveDiff}
@@ -2406,11 +2844,12 @@ export function App() {
               token={token}
               repoPath={activeChatTargetRepo}
               hasToken={hasToken}
-              sendingChannels={sendingChannels}
+              sendingChannels={activeSendingChannels}
               confirmingIds={confirmingIds}
               busyAction={busyAction}
               chatOrgBusy={chatOrgBusy}
               onSendMessage={handleSendChatMessage}
+              onStopMessage={handleStopMessage}
               onConfirmDispatch={handleConfirmChatDispatch}
               onToggleAutoDispatch={(next) =>
                 void handleUpdateChatOrg({ superagent_auto_dispatch: next })
@@ -2419,7 +2858,11 @@ export function App() {
                 try {
                   const res = await compactChatChannel(token, chId, true);
                   setChatState(res.chat_state);
-                  toast.success(t("chat.compactDone"));
+                  if (res.compacted) {
+                    toast.success(t("chat.compactDone"));
+                  } else {
+                    toast.info(t("chat.contextCompacted", { count: 0 }));
+                  }
                 } catch (err) {
                   toast.error(t("chat.compactFailed"), {
                     description:
@@ -2440,7 +2883,9 @@ export function App() {
               }}
               onOpenWorkItem={handleOpenWorkItemFromChat}
               onApprove={(item) => void handleApprove(item)}
-              onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+              onVerifyMerge={openVerifyMerge}
+              onOpenVerifyMerge={openVerifyMerge}
+              onAdoptDecision={handleAdoptDecision}
               threads={threads}
               activeSessionWorkItemId={activeBotSessionId}
               onSelectSession={(wid) =>
@@ -2450,6 +2895,8 @@ export function App() {
                 activeBotSessionId !== null ? (
                   <ThreadView
                     embedded
+                    {...sharedThreadProps}
+                    {...sessionAttachments}
                     views={views}
                     settings={settings}
                     workItemId={activeBotSessionId}
@@ -2463,7 +2910,7 @@ export function App() {
                     onReview={(aid, d, botId) =>
                       void handleReview(aid, d, botId)
                     }
-                    onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+                    onVerifyMerge={openVerifyMerge}
                     onAbort={(aid) => void handleAbort(aid)}
                     onEditorAction={(wsId, act) =>
                       void handleEditorAction(wsId, act)
@@ -2500,6 +2947,8 @@ export function App() {
               />
             ) : (
               <ThreadView
+                {...sharedThreadProps}
+                {...threadAttachments}
                 views={views}
                 settings={settings}
                 workItemId={selectedWorkItemId}
@@ -2511,7 +2960,7 @@ export function App() {
                 onToggleInspector={() => setInspectorOpen((p) => !p)}
                 onFollowUp={handleFollowUp}
                 onReview={(aid, d, botId) => void handleReview(aid, d, botId)}
-                onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+                onVerifyMerge={openVerifyMerge}
                 onAbort={(aid) => void handleAbort(aid)}
                 onEditorAction={(wsId, act) =>
                   void handleEditorAction(wsId, act)
@@ -2529,7 +2978,9 @@ export function App() {
               onOpenAttempt={handleOpenAttempt}
               onApprove={(item) => void handleApprove(item)}
               onOpenReject={setRejectTarget}
-              onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+              onVerifyMerge={openVerifyMerge}
+              onOpenVerifyMerge={openVerifyMerge}
+              onAdoptDecision={handleAdoptDecision}
               onAbort={(aid) => void handleAbort(aid)}
             />
           ) : activeView === "board" ? (
@@ -2547,7 +2998,11 @@ export function App() {
               onAddDependentTask={(parentId) => handleNewThread([parentId])}
             />
           ) : (
-            <TimelineView views={views} onOpenAttempt={handleOpenAttempt} />
+            <TimelineView
+              views={views}
+              settings={settings}
+              onOpenAttempt={handleOpenAttempt}
+            />
           )}
         </motion.div>
       </AnimatePresence>
@@ -2709,7 +3164,7 @@ export function App() {
                   openPluginView(pluginId);
                 }
               }}
-              unread={blockingAttentionCount}
+              unread={pendingHumanCount}
               theme={resolvedTheme}
               onTheme={handleToggleTheme}
               onSettings={() => openSettings("general")}
@@ -2852,7 +3307,10 @@ export function App() {
               onToggleInspector={() => setInspectorOpen((p) => !p)}
               onOpenSettings={() => openSettings("general")}
               onToggleTheme={handleToggleTheme}
-              onVerifyMerge={(aid) => void handleVerifyMerge(aid)}
+              onVerifyMerge={openVerifyMerge}
+              onOpenVerifyMerge={openVerifyMerge}
+              onAdoptDecision={handleAdoptDecision}
+              views={views}
               onReview={(aid) => void handleReview(aid)}
               onAbort={(aid) => void handleAbort(aid)}
             />
@@ -2872,6 +3330,7 @@ export function App() {
               trackerStatus={trackerStatus}
               effectiveCliProxy={effectiveCliProxy}
               effectiveApiProxy={effectiveApiProxy}
+              installedCliPaths={installedCliPaths}
               detectedEditors={detectedEditors}
               projects={projects}
               kernelLocks={kernelLocks}
@@ -2988,6 +3447,45 @@ export function App() {
                 ) + 1
               }
               onSave={handleSaveCategory}
+            />
+
+            <VerifyMergeDialog
+              open={verifyMergeTarget !== null}
+              onOpenChange={(open) => {
+                if (!open) setVerifyMergeTarget(null);
+              }}
+              attemptId={verifyMergeTarget?.attemptId ?? null}
+              currentRecipe={verifyMergeRecipe}
+              presets={views?.verify_presets}
+              isNoCode={
+                verifyMergeTarget !== null &&
+                isNoCodeAttempt(
+                  getAttemptDiff(views, verifyMergeTarget.attemptId),
+                )
+              }
+              isSubmitting={
+                verifyMergeTarget !== null &&
+                (busyAction === `verify-${verifyMergeTarget.attemptId}` ||
+                  busyAction === `adopt-${verifyMergeTarget.attemptId}`)
+              }
+              onConfirm={(opts) => {
+                if (verifyMergeTarget !== null) {
+                  return handleVerifyMerge(
+                    verifyMergeTarget.attemptId,
+                    opts,
+                    verifyMergeTarget.expectedRevision,
+                    verifyMergeTarget.repoPath,
+                  );
+                }
+              }}
+              onAdopt={() => {
+                if (verifyMergeTarget !== null) {
+                  return handleAdoptDecision(
+                    verifyMergeTarget.attemptId,
+                    verifyMergeTarget.expectedRevision,
+                  );
+                }
+              }}
             />
 
             <RejectDialog

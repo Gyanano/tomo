@@ -10,6 +10,7 @@ import { Brain, CaretDown } from "@phosphor-icons/react";
 import { useI18n } from "@/lib/i18n";
 import { COLLAPSE_TRANSITION } from "@/lib/motion";
 import { cn } from "@/lib/utils";
+import { SafeMarkdown } from "./message";
 import { Shimmer } from "./shimmer";
 
 interface ReasoningContextValue {
@@ -132,11 +133,15 @@ export function ReasoningContent({
         >
           <div
             className={cn(
-              "max-h-64 overflow-y-auto whitespace-pre-wrap break-words border-t border-border bg-bg-base/70 px-3 py-2.5 text-xs leading-relaxed text-fg-muted thin-scroll",
+              "max-h-64 overflow-y-auto break-words border-t border-border bg-bg-base/70 px-3 py-2.5 text-xs leading-relaxed text-fg-muted thin-scroll",
               className,
             )}
           >
-            {children}
+            {typeof children === "string" ? (
+              <SafeMarkdown text={children} />
+            ) : (
+              children
+            )}
           </div>
         </motion.div>
       )}
