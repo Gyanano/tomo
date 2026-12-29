@@ -8,9 +8,10 @@
 use std::marker::PhantomData;
 
 use ade_proto::{
-    ActionClass, ActionPredicate, AttemptEpoch, AttemptId, AuthMethod, BotId, EffectId, GrantId,
-    HumanLeaseHolder, InterruptionId, PolicyDecisionKind, PolicyDeps, PolicyProofRef, RequestId,
-    RootBudget, RuleBots, RuleId, TargetRef, UserId, WorkItemId, WorkspaceId,
+    ActionClass, ActionPredicate, AnswerChoice, AskId, AttemptEpoch, AttemptId, AuthMethod,
+    AutoMergeMode, AutonomyGrantId, BotId, EffectId, GrantId, HumanLeaseHolder, InterruptionId,
+    MergeOperationId, PolicyDecisionKind, PolicyDeps, PolicyProofRef, RequestId, RootBudget,
+    RuleBots, RuleId, TargetRef, UserId, WorkItemId, WorkspaceId,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -65,6 +66,8 @@ arbiter_commands! {
         expected_revision: u64, cap_after_bits: u64, summary: String,
         protected_paths: Option<Vec<String>>, protected_branches: Option<Vec<String>>,
         auto_continue: Option<bool>,
+        auto_complete_noncode: Option<bool>,
+        auto_merge: Option<AutoMergeMode>,
     }
     CreateStandingRule {
         expected_revision: u64, predicate: ActionPredicate, bots: RuleBots,
@@ -356,6 +359,20 @@ pub enum DecisionAuthority<C: ArbiterCommand> {
     Human(AuthenticatedHumanDecision<C>),
     Policy(PolicyDecisionProof),
     Kernel(KernelCleanupReason),
+}
+
+arbiter_commands! {
+    AnswerQuestion { attempt_id: AttemptId, ask_id: AskId, choice: AnswerChoice }
+    CreateAutonomyGrant { bot_id: BotId, text: String }
+    RevokeAutonomyGrant { grant_id: AutonomyGrantId }
+    ConfirmAutonomyProposal { proposal_id: AutonomyGrantId, text_digest: [u8; 32] }
+    RejectAutonomyProposal { proposal_id: AutonomyGrantId }
+    ResolveMergeIntent {
+        merge_operation_id: MergeOperationId,
+        mark_committed: bool,
+        resolution: String,
+    }
+    VerifyMerge { attempt_id: AttemptId, expected_revision: u64 }
 }
 
 #[cfg(test)]

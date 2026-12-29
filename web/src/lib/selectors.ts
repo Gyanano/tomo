@@ -27,7 +27,12 @@ export interface ThreadSummary {
   group: "attention" | "active" | "completed";
 }
 
-export type AttentionClass = "permission" | "review" | "result" | "incident";
+export type AttentionClass =
+  | "permission"
+  | "question"
+  | "review"
+  | "result"
+  | "incident";
 
 /** True once a candidate commit exists and it changes no files. */
 export function isNoCodeAttempt(
@@ -46,6 +51,16 @@ export function isRuleProposal(item: InboxItem): boolean {
   return item.attention.dedupe_key.startsWith("rule-proposal:");
 }
 
+/** A Bot proposes a natural-language autonomy preference. Decided on the preferences section. */
+export function isAutonomyProposal(item: InboxItem): boolean {
+  return item.attention.dedupe_key.startsWith("autonomy-proposal:");
+}
+
+/** A merge intent could not be automatically reconciled after restart. */
+export function isMergeReconcile(item: InboxItem): boolean {
+  return item.attention.dedupe_key.startsWith("merge-reconcile:");
+}
+
 /** Separates delivered answers (`result`) from items that need a human decision. */
 export function classifyAttention(
   views: ViewsSnapshot | null,
@@ -54,6 +69,12 @@ export function classifyAttention(
   const att = item.attention;
   if (typeof att.request_id === "number" || Boolean(att.manifest_digest_hex)) {
     return "permission";
+  }
+  if (
+    att.dedupe_key.startsWith("clarification:") ||
+    waitReasonName(att.reason).toLowerCase() === "clarification"
+  ) {
+    return "question";
   }
   if (att.dedupe_key.startsWith("review-ready:")) {
     const diff =

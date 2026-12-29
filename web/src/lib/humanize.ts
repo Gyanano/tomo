@@ -1,7 +1,12 @@
 import type { TranslateFn } from "./i18n";
 import type { AttentionClass } from "./selectors";
 import { waitReasonName } from "./selectors";
-import type { ScheduleKind, WaitReason } from "./types";
+import type {
+  BlockerReason,
+  PanoramaUsage,
+  ScheduleKind,
+  WaitReason,
+} from "./types";
 
 export const ACTIVITY_READ_STORAGE_KEY = "tomo.activity.read";
 
@@ -206,6 +211,7 @@ export function humanizeAttentionReason(
 ): string {
   if (attentionClass === "review") return t("human.attentionReviewReady");
   if (attentionClass === "result") return t("human.attentionResult");
+  if (attentionClass === "question") return t("human.clarification");
   const key = normalizeEnumKey(waitReasonName(reason));
   switch (key) {
     case "interrupted":
@@ -423,4 +429,38 @@ export function humanizeTimelineReason(
     default:
       return waitReasonName(reason);
   }
+}
+
+export function humanizeBlocker(t: TranslateFn, blocker: BlockerReason): string {
+  switch (blocker.kind) {
+    case "none":
+      return "";
+    case "waiting_upstream":
+      return t("panorama.blockedUpstream", {
+        ids: blocker.work_item_ids.map((id) => `#${id}`).join(", "),
+      });
+    case "waiting_slot":
+      return t("panorama.blockedSlot");
+    case "waiting_human":
+      return t("panorama.blockedHuman");
+    case "interrupted":
+      return t("panorama.blockedInterrupted");
+    case "rate_limited":
+      return t("panorama.blockedRateLimited");
+    case "budget_exhausted":
+      return t("panorama.blockedBudget");
+    case "waiting_workers":
+      return t("panorama.blockedWorkers", { count: blocker.count });
+  }
+}
+
+export function formatUsageTokens(
+  t: TranslateFn,
+  usage: PanoramaUsage,
+  locale?: string,
+): string {
+  const formatted = new Intl.NumberFormat(locale).format(usage.tokens_reported);
+  return usage.is_estimated
+    ? t("panorama.tokensAtLeast", { n: formatted })
+    : t("panorama.tokens", { n: formatted });
 }

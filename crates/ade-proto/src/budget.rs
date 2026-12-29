@@ -98,6 +98,8 @@ pub enum BudgetTurnKind {
     Worker,
     /// Read-only cross-review of an attempt.
     Review,
+    /// Read-only teammate consultation (v2.2 B19).
+    Teammate,
 }
 
 #[cfg(test)]

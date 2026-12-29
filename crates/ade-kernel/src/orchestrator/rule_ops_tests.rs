@@ -89,6 +89,8 @@ fn amend_terms(k: &Kernel, cap: CapSet) -> arbiter::AmendPolicy {
         protected_paths: None,
         protected_branches: None,
         auto_continue: None,
+        auto_complete_noncode: None,
+        auto_merge: None,
     }
 }
 

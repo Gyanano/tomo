@@ -163,6 +163,8 @@ fn amend(
         protected_paths: paths,
         protected_branches: branches,
         auto_continue: None,
+        auto_complete_noncode: None,
+        auto_merge: None,
     };
     let decision = decide(k, &terms);
     k.amend_policy(decision, terms, 50).map(|(revision, _)| revision)

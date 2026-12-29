@@ -1,4 +1,5 @@
 pub mod amendment;
+pub mod autonomy;
 pub mod capset;
 pub mod envelope;
 pub mod evaluator;
@@ -16,6 +17,10 @@ mod kani_proofs;
 
 pub use amendment::{
     check_amendment, check_cap_change, review_amendment, AmendmentReview, AutoDelta,
+};
+pub use autonomy::{
+    prove_complete_noncode, prove_continue_turn, prove_enqueue_auto_merge, AutoMergeFacts,
+    ContinueFacts, NonCodeFacts,
 };
 pub use capset::{CapSet, CapabilityTree, PolicyError};
 pub use envelope::{dep_keys, DepObject, PolicyChange, PolicyEnvelope};

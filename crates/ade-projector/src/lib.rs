@@ -55,6 +55,7 @@ pub mod dag;
 pub mod diff;
 pub mod inbox;
 pub mod kanban;
+pub mod panorama;
 pub mod timeline;
 
 pub use ade_proto::{AttentionRequired, AttemptState};
@@ -66,6 +67,10 @@ pub use diff::{
 };
 pub use inbox::{ArbiterInboxDelta, ArbiterInboxProjector, ArbiterInboxSnapshot, InboxItem};
 pub use kanban::{KanbanBoardDelta, KanbanBoardProjector, KanbanBoardSnapshot, KanbanCard};
+pub use panorama::{
+    BlockerReason, PanoramaAttempt, PanoramaBucket, PanoramaDelta, PanoramaProducer,
+    PanoramaProjector, PanoramaSnapshot, PanoramaTask, PanoramaUsage, PanoramaWorker,
+};
 pub use timeline::{
     TimelineEntry, TimelineSwimlaneDelta, TimelineSwimlaneProjector, TimelineSwimlaneSnapshot,
 };

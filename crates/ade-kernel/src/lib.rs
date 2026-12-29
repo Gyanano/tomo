@@ -44,10 +44,9 @@ pub use orchestrator::{
 };
 pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, RevalidatedRuntimeState};
 pub use chat::{
-    attempt_allowed_in_channel, denoise_user_message, detect_compare_options_intent,
-    parse_and_validate_llm_plan, plan_dispatch, plan_dispatch_rule, resolve_channel_candidates,
-    validate_channel_id, validate_dispatch_plan, ActionProposalKind, ActionProposalRecord,
-    ActionProposalStatus, ActiveAttemptSummary, ChatMessage, ChatRole, ChatStateResponse,
+    attempt_allowed_in_channel, denoise_user_message, parse_and_validate_llm_plan, plan_dispatch,
+    plan_dispatch_fallback, resolve_channel_candidates, validate_channel_id,
+    validate_dispatch_plan, ActionProposalKind, ActionProposalRecord, ActionProposalStatus, ActiveAttemptSummary, ChatMessage, ChatRole, ChatStateResponse,
     ChatStore, ChatSystemEvent, ComparisonOptionItem, DispatchAction, DispatchMode,
     DispatchPlanRecord, DispatchStepRecord, DispatchStepStatus, LlmPlannerConfig,
     OptionComparisonRecord, PlanOutput, PlanRequest, RepoStatusSummary, RouterEngine,

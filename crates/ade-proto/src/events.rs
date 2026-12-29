@@ -1,19 +1,23 @@
 use serde::{Deserialize, Serialize};
 
 use crate::attention::AttentionKey;
+use crate::autonomy::{AutonomyGrant, AutonomyGrantId};
 use crate::budget::{BudgetTurnKind, RootBudget};
+use crate::delegation::ConsultId;
 use crate::ids::{
     ArtifactRef, AttemptEpoch, AttemptId, AuthMethod, DelegationGen, EffectId, GrantId,
     InterruptionId, PolicyDeps, Principal, RepoId, RepoInstanceId, RequestId, RuleId, SpanId, TargetRef, TokenId, TurnId, WorkItemId, WorkspaceId,
 };
 use crate::interruption::{DispatchOrigin, InterruptionFact, ResumeAuthority, ResumeRejection};
 use crate::manifest::{ActionClass, ActionManifest, RiskLevel};
+use crate::merge::{AutoMergeMode, DurableMergeIntent, MergeAuthorization, MergeOperationId, ReviewRecord};
 use crate::policy::{BotId, DenyReason, GrantScope, PolicyProofRef, SectionKey};
 use crate::rules::{ActionPredicate, ApprovalTier, RuleBots, RuleProposalRefusal, StandingRule, TierSet};
 use crate::states::{
     AttemptState, CompletionKind, DeferredLaunchPhase, EffectPhase, TrustLevel, VerifyOutcome,
     WaitReason, WorkState, WorkspaceState,
 };
+use crate::turn::{AnswerChoice, AskId, AskOption, OptionId, TurnDowngrade, TurnOutcome};
 
 /// Unified 7-variant closed ActorEvent (`docs/ade-spec.md` v2.0 §3 Domain 3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -417,6 +421,78 @@ pub enum KernelDomainEvent {
         interruption_id: InterruptionId,
         reason: ResumeRejection,
     },
+    // v2.2 stages 6-9: turn outcomes, soft preferences, teammate consults, review & durable merge
+    TurnOutcomeResolved {
+        turn_id: TurnId,
+        outcome: TurnOutcome,
+        #[serde(default)]
+        downgrade: Option<TurnDowngrade>,
+    },
+    AskRaised {
+        ask_id: AskId,
+        question: String,
+        #[serde(default)]
+        options: Vec<AskOption>,
+        #[serde(default)]
+        recommended: Option<OptionId>,
+    },
+    HumanAnswered {
+        ask_id: AskId,
+        choice: AnswerChoice,
+        answer_trust: TrustLevel,
+    },
+    AutonomyGrantProposed {
+        proposal_id: AutonomyGrantId,
+        bot_id: BotId,
+        text: String,
+        text_digest: [u8; 32],
+    },
+    AutonomyGrantProposalRejected {
+        proposal_id: AutonomyGrantId,
+        bot_id: BotId,
+        /// `None` when a human rejected the proposal; `Some` when the kernel refused it.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    AutonomyGrantCreated {
+        grant: AutonomyGrant,
+    },
+    AutonomyGrantRevoked {
+        grant_id: AutonomyGrantId,
+    },
+    TeammateConsultStarted {
+        consult_id: ConsultId,
+        asker_attempt_id: AttemptId,
+        answerer_bot_id: BotId,
+        effective_cap_bits: u64,
+    },
+    TeammateConsultFinished {
+        consult_id: ConsultId,
+        asker_attempt_id: AttemptId,
+        answerer_bot_id: BotId,
+        succeeded: bool,
+    },
+    ReviewRecorded {
+        review: ReviewRecord,
+    },
+    MergeIntentRecorded {
+        intent: DurableMergeIntent,
+    },
+    MergeIntentCancelled {
+        merge_operation_id: MergeOperationId,
+        reason: String,
+    },
+    MergeReceiptRecorded {
+        merge_operation_id: MergeOperationId,
+        old_oid: String,
+        new_oid: String,
+        tree_oid: String,
+        authorization_source: MergeAuthorization,
+    },
+    MergeIntentResolved {
+        merge_operation_id: MergeOperationId,
+        resolution: String,
+    },
 }
 
 /// Versioned WAL & event-stream envelope (`docs/ade-spec.md` v2.0 §5.2).
@@ -491,6 +567,10 @@ pub enum KernelCommand {
         protected_branches: Option<Vec<String>>,
         #[serde(default)]
         auto_continue: Option<bool>,
+        #[serde(default)]
+        auto_complete_noncode: Option<bool>,
+        #[serde(default)]
+        auto_merge: Option<AutoMergeMode>,
     },
     /// Creates a rule from the rules page.
     CreateStandingRule {
@@ -554,6 +634,30 @@ pub enum KernelCommand {
         workspace_id: WorkspaceId,
         /// Ignored. Kept only for wire compatibility; the principal comes from the channel.
         human_id: String,
+    },
+    AnswerQuestion {
+        attempt_id: AttemptId,
+        ask_id: AskId,
+        choice: AnswerChoice,
+    },
+    CreateAutonomyGrant {
+        bot_id: BotId,
+        text: String,
+    },
+    RevokeAutonomyGrant {
+        grant_id: AutonomyGrantId,
+    },
+    ConfirmAutonomyProposal {
+        proposal_id: AutonomyGrantId,
+        text_digest: String,
+    },
+    RejectAutonomyProposal {
+        proposal_id: AutonomyGrantId,
+    },
+    ResolveMergeIntent {
+        merge_operation_id: MergeOperationId,
+        mark_committed: bool,
+        resolution: String,
     },
 }
 

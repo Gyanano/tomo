@@ -6,14 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ade_proto::{
-    BotId, CapScope, PolicyDeps, RuleBots, RuleId, SectionKey, StandingRule, TargetRef, UserId,
+    AutoMergeMode, BotId, CapScope, PolicyDeps, RuleBots, RuleId, SectionKey, StandingRule,
+    TargetRef, UserId,
 };
 use sha2::{Digest, Sha256};
 
 use crate::capset::{CapSet, PolicyError};
 use crate::protected_paths::{
-    canonical_branch, normalize_branch_name, normalize_repo_path, DEFAULT_PROTECTED_BRANCHES,
-    PROTECTED_BRANCH_FLOOR,
+    canonical_branch, normalize_branch_name, normalize_repo_path, pattern_may_hit_protected_branch,
+    DEFAULT_PROTECTED_BRANCHES, PROTECTED_BRANCH_FLOOR,
 };
 
 /// Kinds of objects that carry `PolicyDeps`.
@@ -23,7 +24,10 @@ pub enum DepObject {
     Action,
     VerifiedCandidate(TargetRef),
     ExecuteStandingRule(RuleId),
+    ContinueTurn,
+    CompleteNonCode,
     ResumeInterrupted,
+    EnqueueAutoMerge(TargetRef),
 }
 
 /// Closed dependency table. No wildcard arm: a new object kind does not compile without a row.
@@ -53,7 +57,14 @@ pub fn dep_keys(object: &DepObject, cap_chain: &BTreeSet<BotId>) -> Option<BTree
             keys.insert(SectionKey::Rule(*rule));
             Some(keys)
         }
-        DepObject::ResumeInterrupted => Some(BTreeSet::from([SectionKey::Autonomy])),
+        DepObject::ContinueTurn
+        | DepObject::CompleteNonCode
+        | DepObject::ResumeInterrupted => Some(BTreeSet::from([SectionKey::Autonomy])),
+        DepObject::EnqueueAutoMerge(target) => Some(BTreeSet::from([
+            SectionKey::Protected,
+            SectionKey::Recipe(recipe_key(target)),
+            SectionKey::Autonomy,
+        ])),
     }
 }
 
@@ -69,6 +80,8 @@ pub struct PolicyChange {
     pub protected_paths: Option<Vec<String>>,
     pub protected_branches: Option<Vec<String>>,
     pub auto_continue: Option<bool>,
+    pub auto_complete_noncode: Option<bool>,
+    pub auto_merge: Option<AutoMergeMode>,
     pub recipe: Option<(TargetRef, [u8; 32])>,
     pub revoke_rule: Option<(RuleId, UserId, u64)>,
     pub create_rule: Option<StandingRule>,
@@ -87,6 +100,8 @@ pub struct PolicyEnvelope {
     /// Revoked rules stay, so that no ID is used twice.
     rules: BTreeMap<RuleId, StandingRule>,
     auto_continue: bool,
+    auto_complete_noncode: bool,
+    auto_merge: AutoMergeMode,
 }
 
 struct SectionHasher(Sha256);
@@ -131,6 +146,8 @@ impl PolicyEnvelope {
             recipes: BTreeMap::new(),
             rules: BTreeMap::new(),
             auto_continue: false,
+            auto_complete_noncode: false,
+            auto_merge: AutoMergeMode::Off,
         };
         policy.set_bot(BotId::unassigned(), [0; 32]);
         policy.protect_default_branch(default_branch);
@@ -188,6 +205,16 @@ impl PolicyEnvelope {
     /// Off by default. Lets an attempt be resumed after an interruption without its owner.
     pub fn auto_continue(&self) -> bool {
         self.auto_continue
+    }
+
+    /// Off by default. Lets a root attempt finish a clean non-code task without human adoption.
+    pub fn auto_complete_noncode(&self) -> bool {
+        self.auto_complete_noncode
+    }
+
+    /// Off by default. Optional auto-merge into non-protected target patterns.
+    pub fn auto_merge(&self) -> &AutoMergeMode {
+        &self.auto_merge
     }
 
     pub fn rule_active(&self, rule: RuleId) -> bool {
@@ -250,6 +277,37 @@ impl PolicyEnvelope {
         }
         if let Some(on) = change.auto_continue {
             next.auto_continue = on;
+        }
+        if let Some(on) = change.auto_complete_noncode {
+            next.auto_complete_noncode = on;
+        }
+        if let Some(mode) = change.auto_merge {
+            next.auto_merge = match mode {
+                AutoMergeMode::Off => AutoMergeMode::Off,
+                AutoMergeMode::On { target_patterns } => {
+                    if target_patterns.is_empty() {
+                        return Err(PolicyError::AmendmentRejected(
+                            "auto_merge target_patterns must not be empty",
+                        ));
+                    }
+                    let mut normalized = Vec::with_capacity(target_patterns.len());
+                    for raw in target_patterns {
+                        let pat = normalize_branch_name(&raw);
+                        if pat.is_empty()
+                            || pattern_may_hit_protected_branch(&pat, &next.protected_branches)
+                        {
+                            return Err(PolicyError::AutoMergeProtectedBranchDenied(raw));
+                        }
+                        if !normalized.contains(&pat) {
+                            normalized.push(pat);
+                        }
+                    }
+                    normalized.sort();
+                    AutoMergeMode::On {
+                        target_patterns: normalized,
+                    }
+                }
+            };
         }
         if let Some((target, digest)) = change.recipe {
             next.recipes.insert(recipe_key(&target), Some(digest));
@@ -349,6 +407,64 @@ impl PolicyEnvelope {
         if let Some(on) = change.auto_continue {
             self.auto_continue = on && (presence || self.auto_continue);
         }
+        if let Some(on) = change.auto_complete_noncode {
+            self.auto_complete_noncode = on && (presence || self.auto_complete_noncode);
+        }
+        if let Some(mode) = change.auto_merge {
+            self.auto_merge = match (mode, presence) {
+                (AutoMergeMode::Off, _) => AutoMergeMode::Off,
+                (AutoMergeMode::On { target_patterns }, true) => {
+                    let mut normalized = Vec::with_capacity(target_patterns.len());
+                    for raw in target_patterns {
+                        let pat = normalize_branch_name(&raw);
+                        if !pat.is_empty()
+                            && !pattern_may_hit_protected_branch(&pat, &self.protected_branches)
+                            && !normalized.contains(&pat)
+                        {
+                            normalized.push(pat);
+                        }
+                    }
+                    if normalized.is_empty() {
+                        AutoMergeMode::Off
+                    } else {
+                        normalized.sort();
+                        AutoMergeMode::On {
+                            target_patterns: normalized,
+                        }
+                    }
+                }
+                (AutoMergeMode::On { target_patterns }, false) => match &self.auto_merge {
+                    AutoMergeMode::Off => AutoMergeMode::Off,
+                    AutoMergeMode::On {
+                        target_patterns: current,
+                    } => {
+                        let cur_lower: BTreeSet<String> =
+                            current.iter().map(|p| p.to_ascii_lowercase()).collect();
+                        let kept: Vec<String> = target_patterns
+                            .into_iter()
+                            .map(|p| normalize_branch_name(&p))
+                            .filter(|p| {
+                                cur_lower.contains(&p.to_ascii_lowercase())
+                                    && !pattern_may_hit_protected_branch(
+                                        p,
+                                        &self.protected_branches,
+                                    )
+                            })
+                            .collect();
+                        if kept.is_empty() {
+                            AutoMergeMode::Off
+                        } else {
+                            let mut kept = kept;
+                            kept.sort();
+                            kept.dedup();
+                            AutoMergeMode::On {
+                                target_patterns: kept,
+                            }
+                        }
+                    }
+                },
+            };
+        }
     }
 
     /// `None` if the section does not exist.
@@ -380,7 +496,18 @@ impl PolicyEnvelope {
             }
             SectionKey::Autonomy => {
                 let mut h = SectionHasher::new("autonomy");
-                h.put(&[u8::from(self.auto_continue)]);
+                h.put(&[
+                    u8::from(self.auto_continue),
+                    u8::from(self.auto_complete_noncode),
+                ]);
+                match &self.auto_merge {
+                    AutoMergeMode::Off => h.put(&[0]),
+                    AutoMergeMode::On { target_patterns } => {
+                        h.put(&[1]);
+                        let sorted: BTreeSet<&String> = target_patterns.iter().collect();
+                        h.put_all(sorted.into_iter());
+                    }
+                }
                 h
             }
             SectionKey::Rule(rule) => match self.rules.get(rule)? {

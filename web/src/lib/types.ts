@@ -432,15 +432,212 @@ export type ArbiterCommandBody =
   | {
       kind: "TakeOverWorkspace";
       workspace_id: number;
+    }
+  | {
+      kind: "AmendPolicy";
+      expected_revision: number;
+      cap_after_bits: number;
+      summary: string;
+      protected_paths?: string[];
+      protected_branches?: string[];
+      auto_continue?: boolean;
+      auto_complete_noncode?: boolean;
+      auto_merge?: AutoMergeMode;
+    }
+  | {
+      kind: "AnswerQuestion";
+      attempt_id: number;
+      ask_id: number;
+      choice: AnswerChoice;
+    }
+  | {
+      kind: "CreateAutonomyGrant";
+      bot_id: string;
+      text: string;
+    }
+  | {
+      kind: "RevokeAutonomyGrant";
+      grant_id: number;
+    }
+  | {
+      kind: "ConfirmAutonomyProposal";
+      proposal_id: number;
+      text_digest: string;
+    }
+  | {
+      kind: "RejectAutonomyProposal";
+      proposal_id: number;
+    }
+  | {
+      kind: "ResolveMergeIntent";
+      merge_operation_id: number;
+      mark_committed: boolean;
+      resolution: string;
     };
 
 export type AppView =
   | "chat"
+  | "panorama"
   | "threads"
   | "inbox"
   | "board"
   | "dag"
   | "timeline";
+
+export type BlockerReason =
+  | { kind: "none" }
+  | { kind: "waiting_upstream"; work_item_ids: number[] }
+  | { kind: "waiting_slot" }
+  | { kind: "waiting_human" }
+  | { kind: "interrupted"; attempt_id: number; interruption_id: number }
+  | { kind: "rate_limited" }
+  | { kind: "budget_exhausted" }
+  | { kind: "waiting_workers"; count: number };
+
+export type PanoramaBucket = "needs_you" | "active" | "failed" | "done";
+
+export type PanoramaProducer =
+  | { kind: "human" }
+  | { kind: "bot"; bot_id: string; plan_id: number }
+  | { kind: "external"; source: string };
+
+export interface PanoramaUsage {
+  turns: number;
+  tokens_reported: number;
+  is_estimated: boolean;
+}
+
+export interface PanoramaWorker {
+  attempt_id: number;
+  parent_attempt_id: number;
+  state: string;
+  usage: PanoramaUsage;
+  bot_id?: string | null;
+  driver?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
+}
+
+export interface PanoramaAttempt {
+  attempt_id: number;
+  state: string;
+  usage: PanoramaUsage;
+  workers: PanoramaWorker[];
+  bot_id?: string | null;
+  driver?: string | null;
+  model?: string | null;
+  reasoning_effort?: string | null;
+}
+
+export interface PanoramaTask {
+  work_item_id: number;
+  title: string;
+  state: string;
+  bucket: PanoramaBucket;
+  blocker: BlockerReason;
+  producer: PanoramaProducer;
+  usage: PanoramaUsage;
+  attempts: PanoramaAttempt[];
+  bot_id?: string | null;
+  created_at_ms?: number | null;
+  updated_at_ms?: number | null;
+  archived?: boolean;
+}
+
+export interface PanoramaBotLoad {
+  bot_id: string;
+  name?: string | null;
+  active: number;
+  needs_you: number;
+  failed: number;
+  done: number;
+  total_turns: number;
+  tokens_reported: number;
+  is_estimated: boolean;
+}
+
+export interface PanoramaResponse {
+  cursor: number;
+  tasks: PanoramaTask[];
+  team: PanoramaBotLoad[];
+  totals: {
+    all: number;
+    needs_you: number;
+    active: number;
+    failed: number;
+    done: number;
+    turns: number;
+    tokens_reported: number;
+    is_estimated: boolean;
+  };
+}
+
+export type AnswerChoice =
+  | { Option: string }
+  | { FreeText: string };
+
+export interface AskOption {
+  id: string;
+  label: string;
+  effect?: string | null;
+  future_tradeoff?: string | null;
+}
+
+export interface QuestionCardData {
+  attempt_id: number;
+  ask_id: number;
+  question: string;
+  options: AskOption[];
+  recommended?: string | null;
+  execution_trust?: string;
+  tainted?: boolean;
+  bot_id?: string | null;
+  answered?: boolean;
+}
+
+export interface AutonomyGrant {
+  grant_id: number;
+  bot_id: string;
+  text: string;
+  text_digest: string;
+  issued_by: string;
+  auth_method: string;
+  command_id: number;
+  policy_rev_at_issue: number;
+  created_at_ms: number;
+  revoked_at_ms: number | null;
+}
+
+export interface AutonomyProposal {
+  proposal_id: number;
+  bot_id: string;
+  attempt_id?: number | null;
+  text: string;
+  created_at_ms: number;
+}
+
+export type AutoMergeMode =
+  | { kind: "Off" }
+  | { kind: "On"; target_patterns: string[] };
+
+export interface PolicySwitches {
+  auto_continue: boolean;
+  auto_complete_noncode: boolean;
+  auto_merge: AutoMergeMode;
+  protected_branches?: string[];
+}
+
+export interface PreferencesPageData {
+  policy_revision: number;
+  presence_available: boolean;
+  max_grants: number;
+  max_proposals_per_bot: number;
+  max_text_chars: number;
+  grants: AutonomyGrant[];
+  proposals: AutonomyProposal[];
+  projection_path?: string | null;
+  switches?: PolicySwitches;
+}
 
 export type SuperAgentRouterMode = "auto" | "rule_only";
 

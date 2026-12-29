@@ -1,5 +1,10 @@
 mod authorization;
+mod autonomy;
+mod delegation;
 mod interruption;
+mod merge_api;
+mod outcome;
+mod panorama;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -9442,6 +9447,15 @@ async fn arbiter_command(
     if authorization::handles(&cmd) {
         return authorization::run(&state, &session, cmd).await;
     }
+    if outcome::handles(&cmd) {
+        return outcome::run(&state, &session, cmd).await;
+    }
+    if autonomy::handles(&cmd) {
+        return autonomy::run(&state, &session, cmd).await;
+    }
+    if merge_api::handles(&cmd) {
+        return merge_api::run(&state, &session, cmd).await;
+    }
 
     // F-07, F-03 & F-04: On Abort, skip already-terminal attempts cleanly instead of reporting
     // a no-op abort as newly sent; otherwise cancel reserved Starting ops and await stop!
@@ -9674,7 +9688,13 @@ async fn arbiter_command(
             | KernelCommand::CreateStandingRule { .. }
             | KernelCommand::RevokeStandingRule { .. }
             | KernelCommand::ConfirmRuleProposal { .. }
-            | KernelCommand::RejectRuleProposal { .. } => Err(KernelError::InvalidState(
+            | KernelCommand::RejectRuleProposal { .. }
+            | KernelCommand::AnswerQuestion { .. }
+            | KernelCommand::CreateAutonomyGrant { .. }
+            | KernelCommand::RevokeAutonomyGrant { .. }
+            | KernelCommand::ConfirmAutonomyProposal { .. }
+            | KernelCommand::RejectAutonomyProposal { .. }
+            | KernelCommand::ResolveMergeIntent { .. } => Err(KernelError::InvalidState(
                 "this command is handled before this point".to_string(),
             )),
             KernelCommand::AbandonInterrupted {
@@ -14232,6 +14252,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/arbiter/avatars", post(upload_custom_avatar))
         .route("/api/v1/query/snapshot", get(query_snapshot))
         .route("/api/v1/query/views", get(query_views))
+        .route("/api/v1/query/panorama", get(panorama::get_panorama))
         .route("/api/v1/query/settings", get(query_settings))
         .route("/api/v1/query/inbox", get(query_inbox))
         .route("/api/v1/query/diffs/{attempt_id}", get(query_diff))
@@ -14294,7 +14315,12 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/arbiter/attempts/{attempt_id}/approval-card",
             get(authorization::get_card),
         )
+        .route(
+            "/api/v1/arbiter/attempts/{attempt_id}/question",
+            get(outcome::get_question),
+        )
         .route("/api/v1/arbiter/rules", get(authorization::get_rules))
+        .route("/api/v1/arbiter/preferences", get(autonomy::get_preferences))
         .route("/api/v1/arbiter/open-editor", post(open_editor))
         // Wave E: Ephemeral per-turn CLI worker-bridge endpoints (256-bit single-use token auth)
         .route(

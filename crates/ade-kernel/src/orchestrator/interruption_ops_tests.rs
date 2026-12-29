@@ -31,6 +31,8 @@ fn switch_on_auto_continue(k: &mut Kernel) {
         protected_paths: None,
         protected_branches: None,
         auto_continue: Some(true),
+        auto_complete_noncode: None,
+        auto_merge: None,
     };
     let without_presence = decide(k, &terms);
     assert!(matches!(

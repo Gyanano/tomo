@@ -24,7 +24,10 @@ import type {
   FollowUpResponse,
   LiveDiffResponse,
   OpenProjectBody,
+  PanoramaResponse,
+  PreferencesPageData,
   ProjectsResponse,
+  QuestionCardData,
   RedetectResponse,
   ReviewResponse,
   RunScheduleNowResponse,
@@ -529,6 +532,45 @@ export function getRulesPage(
   signal?: AbortSignal,
 ): Promise<RulesPageData> {
   return getJson<RulesPageData>("/api/v1/arbiter/rules", signal, token, repoPath);
+}
+
+export function getPanorama(
+  repoPath?: string | null,
+  signal?: AbortSignal,
+): Promise<PanoramaResponse> {
+  return getJson<PanoramaResponse>(
+    "/api/v1/query/panorama",
+    signal,
+    undefined,
+    repoPath,
+  );
+}
+
+export function getQuestionCard(
+  token: string | null,
+  attemptId: number,
+  repoPath?: string | null,
+  signal?: AbortSignal,
+): Promise<QuestionCardData> {
+  return getJson<QuestionCardData>(
+    `/api/v1/arbiter/attempts/${attemptId}/question`,
+    signal,
+    token,
+    repoPath,
+  );
+}
+
+export function getPreferences(
+  token: string | null,
+  repoPath?: string | null,
+  signal?: AbortSignal,
+): Promise<PreferencesPageData> {
+  return getJson<PreferencesPageData>(
+    "/api/v1/arbiter/preferences",
+    signal,
+    token,
+    repoPath,
+  );
 }
 
 export function openEditor(

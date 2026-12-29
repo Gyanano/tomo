@@ -433,6 +433,8 @@ impl Kernel {
             protected_paths: terms.protected_paths.clone(),
             protected_branches: terms.protected_branches.clone(),
             auto_continue: terms.auto_continue,
+            auto_complete_noncode: terms.auto_complete_noncode,
+            auto_merge: terms.auto_merge.clone(),
             ..Default::default()
         })
     }

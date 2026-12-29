@@ -215,6 +215,8 @@ pub(super) async fn run(
             protected_paths,
             protected_branches,
             auto_continue,
+            auto_complete_noncode,
+            auto_merge,
         } => {
             let payload = arbiter::AmendPolicy {
                 expected_revision,
@@ -223,6 +225,8 @@ pub(super) async fn run(
                 protected_paths,
                 protected_branches,
                 auto_continue,
+                auto_complete_noncode,
+                auto_merge,
             };
             let presence = |k: &Kernel, p: &arbiter::AmendPolicy, _| {
                 let review = k.review_policy_change(p)?;
@@ -242,6 +246,8 @@ pub(super) async fn run(
                 "delta_auto": {
                     "rules": review.delta_auto.rules,
                     "auto_continue": review.delta_auto.auto_continue,
+                    "auto_complete_noncode": review.delta_auto.auto_complete_noncode,
+                    "auto_merge": review.delta_auto.auto_merge,
                 },
             })
         }

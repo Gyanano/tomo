@@ -8,9 +8,8 @@ use std::collections::BTreeSet;
 
 use ade_proto::{
     AttemptId, AttentionKey, AttentionKind, AttentionRequired, AttentionScope, EffectId,
-    EffectPhase, EventEnvelope, KernelDomainEvent, PolicyDecisionKind, Principal, ResumeAuthority,
-    WaitReason,
-    WorkItemId,
+    EffectPhase, EventEnvelope, KernelDomainEvent, MergeAuthorization, PolicyDecisionKind,
+    Principal, ResumeAuthority, WaitReason, WorkItemId,
 };
 use serde_json::Value;
 
@@ -233,6 +232,20 @@ fn is_v4_only_event(payload: &KernelDomainEvent) -> bool {
             | KernelDomainEvent::AttemptResumed { .. }
             | KernelDomainEvent::InterruptedAbandoned { .. }
             | KernelDomainEvent::ResumeRejected { .. }
+            | KernelDomainEvent::TurnOutcomeResolved { .. }
+            | KernelDomainEvent::AskRaised { .. }
+            | KernelDomainEvent::HumanAnswered { .. }
+            | KernelDomainEvent::AutonomyGrantProposed { .. }
+            | KernelDomainEvent::AutonomyGrantProposalRejected { .. }
+            | KernelDomainEvent::AutonomyGrantCreated { .. }
+            | KernelDomainEvent::AutonomyGrantRevoked { .. }
+            | KernelDomainEvent::TeammateConsultStarted { .. }
+            | KernelDomainEvent::TeammateConsultFinished { .. }
+            | KernelDomainEvent::ReviewRecorded { .. }
+            | KernelDomainEvent::MergeIntentRecorded { .. }
+            | KernelDomainEvent::MergeIntentCancelled { .. }
+            | KernelDomainEvent::MergeReceiptRecorded { .. }
+            | KernelDomainEvent::MergeIntentResolved { .. }
             | KernelDomainEvent::AttemptStateChanged {
                 reason: Some(WaitReason::Interrupted(_)),
                 ..
@@ -363,6 +376,53 @@ fn validate_rule_event(env: &EventEnvelope) -> Result<(), &'static str> {
     }
 }
 
+fn validate_stage_6_to_9_event(env: &EventEnvelope) -> Result<(), &'static str> {
+    let kernel = env.principal == Principal::Kernel;
+    let human = matches!(env.principal, Principal::Human(_));
+    let auth_matches = |source: &MergeAuthorization| match source {
+        MergeAuthorization::Human { command_id } => human && env.command_id == Some(*command_id),
+        MergeAuthorization::AutoMerge(_) | MergeAuthorization::Unattributed => kernel,
+    };
+    let ok = match &env.payload {
+        KernelDomainEvent::TurnOutcomeResolved { .. } | KernelDomainEvent::AskRaised { .. } => {
+            kernel && env.attempt_id.is_some()
+        }
+        KernelDomainEvent::HumanAnswered { .. } => human && env.attempt_id.is_some(),
+        KernelDomainEvent::AutonomyGrantProposed { .. } => {
+            matches!(env.principal, Principal::Attempt(a) if env.attempt_id == Some(a))
+        }
+        KernelDomainEvent::AutonomyGrantProposalRejected { reason, .. } => match reason {
+            Some(_) => kernel,
+            None => human,
+        },
+        KernelDomainEvent::AutonomyGrantCreated { grant } => {
+            env.principal == Principal::Human(grant.issued_by.0.clone())
+                && env.command_id == Some(grant.command_id)
+                && env.auth_method == Some(grant.auth_method)
+                && grant.revoked_at_ms.is_none()
+        }
+        KernelDomainEvent::AutonomyGrantRevoked { .. } => human,
+        KernelDomainEvent::TeammateConsultStarted { .. }
+        | KernelDomainEvent::TeammateConsultFinished { .. } => kernel,
+        KernelDomainEvent::ReviewRecorded { .. } => kernel && env.attempt_id.is_some(),
+        KernelDomainEvent::MergeIntentRecorded { intent } => {
+            auth_matches(&intent.authorization_source)
+        }
+        KernelDomainEvent::MergeIntentCancelled { .. } => kernel,
+        KernelDomainEvent::MergeReceiptRecorded {
+            authorization_source,
+            ..
+        } => auth_matches(authorization_source),
+        KernelDomainEvent::MergeIntentResolved { .. } => human,
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err("stage 6-9 event is not bound to its authority")
+    }
+}
+
 /// Invariants of an event written by a v4 kernel (T4.7). Checked on append and again on replay.
 pub fn validate_v4_envelope(env: &EventEnvelope) -> Result<(), &'static str> {
     if env.origin_mount_generation.is_none() {
@@ -382,7 +442,9 @@ pub fn validate_v4_envelope(env: &EventEnvelope) -> Result<(), &'static str> {
                 KernelDomainEvent::TokenIssued { .. }
                 | KernelDomainEvent::TokenConsumedAndEffectIntent { .. }
                 | KernelDomainEvent::ScopedGrantIssued { .. }
-                | KernelDomainEvent::PolicyAmended { .. } => true,
+                | KernelDomainEvent::PolicyAmended { .. }
+                | KernelDomainEvent::AutonomyGrantCreated { .. }
+                | KernelDomainEvent::AutonomyGrantRevoked { .. } => true,
                 KernelDomainEvent::AttentionResolved { key, .. } => {
                     key.kind == AttentionKind::Approval
                 }
@@ -411,6 +473,7 @@ pub fn validate_v4_envelope(env: &EventEnvelope) -> Result<(), &'static str> {
     validate_budget_event(env)?;
     validate_interruption_event(env)?;
     validate_rule_event(env)?;
+    validate_stage_6_to_9_event(env)?;
     if let KernelDomainEvent::AttentionRaised { attention } = &env.payload {
         if attention.key.kind == AttentionKind::Legacy {
             return Err("v4 attention must use a typed key");

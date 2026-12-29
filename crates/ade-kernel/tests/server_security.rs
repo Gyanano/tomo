@@ -3563,7 +3563,7 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
         serde_json::json!(["superagent", "group:grp-core"])
     );
 
-    // 3. DirectReply: status question creates ZERO kernel work items
+    // 3. DirectReply: unmentioned message in multi-bot channel creates ZERO kernel work items
     let direct_resp = app
         .clone()
         .oneshot(
@@ -3599,7 +3599,7 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
         "direct_reply MUST NOT create any kernel WorkItems"
     );
 
-    // 4. SingleTicket (`force_mock: true`): dispatches 1 real WorkItem + Attempt routed to bot-ui
+    // 4. SingleTicket (`force_mock: true`): explicit @小艺 dispatches 1 real WorkItem + Attempt to bot-ui
     let single_resp = app
         .clone()
         .oneshot(
@@ -3612,7 +3612,7 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "content": "嗯，麻烦帮我实现一个新的 React 按钮组件并优化 CSS 间距",
+                        "content": "@小艺 嗯，麻烦帮我实现一个新的 React 按钮组件并优化 CSS 间距",
                         "force_mock": true,
                         "auto_dispatch": true
                     })
@@ -3660,26 +3660,67 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
     }
     assert!(single_settled, "single_ticket mock attempt did not settle");
 
-    // 5. MergeFollowup: follow-up cue reuses existing attempt instead of spawning a new WorkItem
+    // 5. MergeFollowup via structured plan confirmation reuses existing attempt instead of spawning a new WorkItem
     let wi_count_before_followup = state.kernel.lock().await.work_items.len();
+    let followup_msg_id = {
+        use ade_kernel::chat::{
+            ChatRole, DispatchAction, DispatchMode, DispatchPlanRecord, DispatchStepRecord,
+            DispatchStepStatus, RouterEngine,
+        };
+        let mut store = state.chat_store.lock().await;
+        let msg = store.append_message(
+            "superagent".to_string(),
+            ChatRole::Superagent,
+            None,
+            "SuperAgent".to_string(),
+            "Confirm followup plan".to_string(),
+            1000,
+            Some(DispatchPlanRecord {
+                mode: DispatchMode::MergeFollowup,
+                router_engine: RouterEngine::Llm,
+                denoised_summary: "补充按钮 hover 状态和键盘焦点环".to_string(),
+                rationale: "Structured follow-up plan".to_string(),
+                fallback_reason: None,
+                derived_trust: None,
+                steps: vec![DispatchStepRecord {
+                    step_index: 0,
+                    bot_id: "bot-ui".to_string(),
+                    bot_name: "小艺".to_string(),
+                    driver: "mock".to_string(),
+                    action: DispatchAction::FollowupAttempt,
+                    title: format!("Follow up #{single_aid}"),
+                    prompt: "补充按钮 hover 状态和键盘焦点环".to_string(),
+                    depends_on_steps: vec![],
+                    best_of_n: 1,
+                    candidate_drivers: vec![],
+                    candidate_attempt_ids: vec![],
+                    target_attempt_id: Some(single_aid),
+                    work_item_id: Some(single_wid),
+                    attempt_id: Some(single_aid),
+                    project_name: None,
+                    created_project_path: None,
+                    status: DispatchStepStatus::Pending,
+                    error: None,
+                }],
+            }),
+            vec![],
+            vec![],
+            true,
+        );
+        store.save().unwrap();
+        msg.id
+    };
     let followup_resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/chat/channels/superagent/messages")
+                .uri(format!("/api/v1/chat/messages/{followup_msg_id}/confirm"))
                 .header(header::HOST, format!("127.0.0.1:{port}"))
                 .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
                 .header("x-ade-arbiter-token", &token)
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "content": "继续顺便补充按钮 hover 状态和键盘焦点环",
-                        "force_mock": true,
-                        "auto_dispatch": true
-                    })
-                    .to_string(),
-                ))
+                .body(Body::from(serde_json::json!({ "force_mock": true }).to_string()))
                 .unwrap(),
         )
         .await
@@ -3689,7 +3730,7 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
         &to_bytes(followup_resp.into_body(), 256 * 1024).await.unwrap(),
     )
     .unwrap();
-    let f_reply = &followup_json["reply_messages"][0];
+    let f_reply = &followup_json["message"];
     assert_eq!(f_reply["dispatch"]["mode"], "merge_followup");
     assert_eq!(f_reply["dispatch"]["steps"][0]["action"], "followup_attempt");
     assert_eq!(
@@ -3703,8 +3744,8 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
         "merge_followup MUST reuse existing WorkItem/Attempt"
     );
 
-    // 6. SplitDag (`force_mock: true`): creates 2 real Kernel WorkItems with real `depends_on` edge!
-    let dag_resp = app
+    // 6a. Multi-@ fallback (`force_mock: true`): creates 2 independent Kernel WorkItems (empty depends_on)
+    let parallel_resp = app
         .clone()
         .oneshot(
             Request::builder()
@@ -3716,7 +3757,7 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "content": "先实现后端 /api/v1/chat 接口，再实现前端聊天界面组件",
+                        "content": "@阿克 @小艺 实现后端 /api/v1/chat 接口与前端聊天界面组件",
                         "force_mock": true,
                         "auto_dispatch": true
                     })
@@ -3726,12 +3767,113 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
         )
         .await
         .unwrap();
+    assert_eq!(parallel_resp.status(), StatusCode::OK);
+    let parallel_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(parallel_resp.into_body(), 256 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    let p_steps = parallel_json["reply_messages"][0]["dispatch"]["steps"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parallel_json["reply_messages"][0]["dispatch"]["mode"], "split_dag");
+    assert_eq!(p_steps.len(), 2);
+    assert_eq!(p_steps[0]["status"], "dispatched");
+    assert_eq!(p_steps[1]["status"], "dispatched");
+    assert_eq!(p_steps[0]["depends_on_steps"], serde_json::json!([]));
+    assert_eq!(p_steps[1]["depends_on_steps"], serde_json::json!([]));
+
+    // 6b. Structured SplitDag confirmation: creates 2 real Kernel WorkItems with real `depends_on` edge!
+    let dag_msg_id = {
+        use ade_kernel::chat::{
+            ChatRole, DispatchAction, DispatchMode, DispatchPlanRecord, DispatchStepRecord,
+            DispatchStepStatus, RouterEngine,
+        };
+        let mut store = state.chat_store.lock().await;
+        let msg = store.append_message(
+            "group:grp-delivery".to_string(),
+            ChatRole::Superagent,
+            None,
+            "SuperAgent".to_string(),
+            "Confirm DAG plan".to_string(),
+            1001,
+            Some(DispatchPlanRecord {
+                mode: DispatchMode::SplitDag,
+                router_engine: RouterEngine::Llm,
+                denoised_summary: "后端先行 + 前端依赖".to_string(),
+                rationale: "Structured DAG plan".to_string(),
+                fallback_reason: None,
+                derived_trust: None,
+                steps: vec![
+                    DispatchStepRecord {
+                        step_index: 0,
+                        bot_id: "bot-arch".to_string(),
+                        bot_name: "阿克".to_string(),
+                        driver: "mock".to_string(),
+                        action: DispatchAction::CreateWorkItem,
+                        title: "Backend API".to_string(),
+                        prompt: "Build backend /api/v1/chat".to_string(),
+                        depends_on_steps: vec![],
+                        best_of_n: 1,
+                        candidate_drivers: vec![],
+                        candidate_attempt_ids: vec![],
+                        target_attempt_id: None,
+                        work_item_id: None,
+                        attempt_id: None,
+                        project_name: None,
+                        created_project_path: None,
+                        status: DispatchStepStatus::Pending,
+                        error: None,
+                    },
+                    DispatchStepRecord {
+                        step_index: 1,
+                        bot_id: "bot-ui".to_string(),
+                        bot_name: "小艺".to_string(),
+                        driver: "mock".to_string(),
+                        action: DispatchAction::CreateWorkItem,
+                        title: "Frontend UI".to_string(),
+                        prompt: "Build frontend chat drawer".to_string(),
+                        depends_on_steps: vec![0],
+                        best_of_n: 1,
+                        candidate_drivers: vec![],
+                        candidate_attempt_ids: vec![],
+                        target_attempt_id: None,
+                        work_item_id: None,
+                        attempt_id: None,
+                        project_name: None,
+                        created_project_path: None,
+                        status: DispatchStepStatus::Pending,
+                        error: None,
+                    },
+                ],
+            }),
+            vec![],
+            vec![],
+            true,
+        );
+        store.save().unwrap();
+        msg.id
+    };
+    let dag_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/chat/messages/{dag_msg_id}/confirm"))
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::ORIGIN, format!("http://127.0.0.1:{port}"))
+                .header("x-ade-arbiter-token", &token)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "force_mock": true }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(dag_resp.status(), StatusCode::OK);
     let dag_json: serde_json::Value = serde_json::from_slice(
         &to_bytes(dag_resp.into_body(), 256 * 1024).await.unwrap(),
     )
     .unwrap();
-    let dag_reply = &dag_json["reply_messages"][0];
+    let dag_reply = &dag_json["message"];
     assert_eq!(dag_reply["dispatch"]["mode"], "split_dag");
     let steps = dag_reply["dispatch"]["steps"].as_array().unwrap();
     assert_eq!(steps.len(), 2);
@@ -4044,7 +4186,7 @@ async fn superagent_auto_binds_node_test_recipe_and_kanban_tracks_waiting_human(
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "content": "Add GET /api/stats returning top tags (sorted desc by count then asc by tag) first with tests",
+                        "content": "@阿克 Add GET /api/stats returning top tags (sorted desc by count then asc by tag) first with tests",
                         "force_mock": true
                     })
                     .to_string(),
@@ -4842,22 +4984,67 @@ async fn wave_d_mock_compare_dispatch_publishes_anonymous_card_automatically() {
     let host = format!("127.0.0.1:{port}");
     let origin = format!("http://127.0.0.1:{port}");
 
-    // Send a real comparative question via chat with force_mock=true
+    // Confirm a structured best_of_n=2 plan with force_mock=true
+    let compare_msg_id = {
+        use ade_kernel::chat::{
+            ChatRole, DispatchAction, DispatchMode, DispatchPlanRecord, DispatchStepRecord,
+            DispatchStepStatus, RouterEngine,
+        };
+        let mut store = state.chat_store.lock().await;
+        let msg = store.append_message(
+            "superagent".to_string(),
+            ChatRole::Superagent,
+            None,
+            "SuperAgent".to_string(),
+            "Confirm compare plan".to_string(),
+            1000,
+            Some(DispatchPlanRecord {
+                mode: DispatchMode::SingleTicket,
+                router_engine: RouterEngine::Llm,
+                denoised_summary: "Compare approaches for caching".to_string(),
+                rationale: "Structured best_of_n=2 plan".to_string(),
+                fallback_reason: None,
+                derived_trust: None,
+                steps: vec![DispatchStepRecord {
+                    step_index: 0,
+                    bot_id: "bot-ui".to_string(),
+                    bot_name: "小艺".to_string(),
+                    driver: "mock".to_string(),
+                    action: DispatchAction::CreateWorkItem,
+                    title: "Compare approaches for caching".to_string(),
+                    prompt: "Can you compare approaches for caching?".to_string(),
+                    depends_on_steps: vec![],
+                    best_of_n: 2,
+                    candidate_drivers: vec!["mock".to_string(), "mock".to_string()],
+                    candidate_attempt_ids: vec![],
+                    target_attempt_id: None,
+                    work_item_id: None,
+                    attempt_id: None,
+                    project_name: None,
+                    created_project_path: None,
+                    status: DispatchStepStatus::Pending,
+                    error: None,
+                }],
+            }),
+            vec![],
+            vec![],
+            true,
+        );
+        store.save().unwrap();
+        msg.id
+    };
     let resp = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/api/v1/chat/channels/superagent/messages")
+                .uri(format!("/api/v1/chat/messages/{compare_msg_id}/confirm"))
                 .header(header::HOST, &host)
                 .header(header::ORIGIN, &origin)
                 .header("x-ade-arbiter-token", &token)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "content": "Can you compare approaches for caching?",
-                        "router_mode": "rule_only",
-                        "auto_dispatch": true,
                         "force_mock": true
                     })
                     .to_string(),
@@ -5078,36 +5265,40 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
         assert!(hits_b.is_empty(), "repo B must not recall repo A documents");
     }
 
-    // Positive check: asking about ProjectNimbus in bot:bot-arch DM SHOULD surface it.
-    let resp_arch = app_a
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/v1/chat/channels/bot:bot-arch/messages")
-                .header(header::HOST, &host)
-                .header(header::ORIGIN, format!("http://{host}"))
-                .header("x-ade-arbiter-token", "tok-a")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    serde_json::json!({
-                        "content": "ProjectNimbus 状态怎么样？",
-                        "router_mode": "rule_only",
-                        "force_mock": true
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_arch.status(), StatusCode::OK);
-    let body_arch =
-        String::from_utf8_lossy(&to_bytes(resp_arch.into_body(), 256 * 1024).await.unwrap())
-            .into_owned();
+    // Positive check: bot:bot-arch DM scope recalls its own work_item via router memory block,
+    // while bot:bot-ui DM scope does not.
+    let arch_outcome = ade_kernel::chat::TaskOutcomeCard {
+        work_item_id: wi_arch.0,
+        title: "ProjectNimbus secret".into(),
+        state: "Executing".into(),
+        bot_id: Some("bot-arch".into()),
+        bot_name: Some("阿克".into()),
+        changed_files: vec![],
+        summary: "confidential architecture diff".into(),
+        origin_channel_id: Some("bot:bot-arch".into()),
+        updated_at_ms: 999_999,
+        trust: "untrusted_external".into(),
+    };
+    let bots_snap = state_a.settings.read().await.bots.clone();
+    let arch_mem = ade_kernel::chat::format_router_memory_block(
+        "bot:bot-arch",
+        &ade_kernel::chat::RouterMemoryContext::default(),
+        &[arch_outcome.clone()],
+        &bots_snap,
+    );
     assert!(
-        body_arch.contains("ProjectNimbus secret"),
-        "bot:bot-arch DM must recall its own work_item: {body_arch}"
+        arch_mem.contains("ProjectNimbus secret"),
+        "bot:bot-arch DM router memory must recall its own work_item: {arch_mem}"
+    );
+    let ui_mem = ade_kernel::chat::format_router_memory_block(
+        "bot:bot-ui",
+        &ade_kernel::chat::RouterMemoryContext::default(),
+        &[arch_outcome],
+        &bots_snap,
+    );
+    assert!(
+        !ui_mem.contains("ProjectNimbus secret"),
+        "bot:bot-ui DM router memory must not leak bot-arch work_item: {ui_mem}"
     );
 
     // R1-01 regression: Evicting a group work item's origin channel must fail closed in bot DM.
@@ -5508,12 +5699,40 @@ async fn r1_03_followup_downgrades_execution_trust_and_chat_recall_keeps_untrust
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    let body_json: serde_json::Value =
-        serde_json::from_slice(&to_bytes(resp.into_body(), 256 * 1024).await.unwrap()).unwrap();
-    assert_eq!(
-        body_json["reply_messages"][0]["dispatch"]["derived_trust"],
-        "untrusted_external"
+    // Confirm the aged-out unlinked message was indexed with untrusted_external trust
+    // and propagates untrusted_external through compute_router_memory_trust.
+    let recalled_items: Vec<ade_kernel::chat::RecalledMemoryItem> = {
+        let idx = state.search_index.lock().await;
+        idx.recall_relevant("ExternalBeaconToken", 5)
+            .unwrap()
+            .into_iter()
+            .filter(|h| h.snippet.contains("ExternalBeaconToken"))
+            .map(|hit| ade_kernel::chat::RecalledMemoryItem {
+                doc_id: hit.doc_id,
+                kind: hit.kind,
+                title: hit.title,
+                snippet: hit.snippet,
+                channel_id: hit.channel_id,
+                work_item_id: hit.work_item_id,
+                trust: hit.trust.unwrap_or_else(|| "internal_derived".to_string()),
+            })
+            .collect()
+    };
+    assert!(
+        recalled_items.iter().any(|i| i.trust == "untrusted_external"),
+        "aged-out untrusted chat message must retain untrusted_external tag in SearchIndex: {recalled_items:?}"
     );
+    let bots_snap = state.settings.read().await.bots.clone();
+    let derived = ade_kernel::chat::compute_router_memory_trust(
+        "superagent",
+        &ade_kernel::chat::RouterMemoryContext {
+            recalled_memories: recalled_items,
+            ..Default::default()
+        },
+        &[],
+        &bots_snap,
+    );
+    assert_eq!(derived.as_deref(), Some("untrusted_external"));
 
     state.shutdown_gracefully(Duration::from_secs(2)).await;
 }
@@ -5962,7 +6181,7 @@ async fn attachment_replies_link_to_source_and_public_views_hide_names_and_paths
             "POST",
             "/api/v1/chat/channels/superagent/messages",
             serde_json::json!({
-                "content": "实现一个新的导出按钮", "force_mock": true, "auto_dispatch": true,
+                "content": "@小艺 实现一个新的导出按钮", "force_mock": true, "auto_dispatch": true,
                 "attachments": [att]
             }),
         )
@@ -6423,7 +6642,7 @@ async fn exhausted_budget_blocks_followup_and_review_until_a_human_tops_up() {
 async fn confirmed_dispatch_plan_fixes_the_total_of_all_its_work_items() {
     use ade_proto::{KernelDomainEvent, Principal, RootBudget};
     let api = TestApi::new();
-    let content = "1. 实现导出接口\n2. 实现导出按钮";
+    let content = "@阿克 @小艺 实现导出接口与导出按钮";
     for auto_dispatch in [false, true] {
         let from = api.state.kernel.lock().await.event_log().len();
         let (status, json) = api

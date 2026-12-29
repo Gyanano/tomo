@@ -3,7 +3,9 @@
 //! The kernel builds the policy after the change and derives every fact from the two policies. A
 //! request cannot state any of them.
 
-use ade_proto::{AuthMethod, RuleBots, RuleId, SectionKey, StandingRule};
+use std::collections::BTreeSet;
+
+use ade_proto::{AuthMethod, AutoMergeMode, RuleBots, RuleId, SectionKey, StandingRule};
 
 use crate::capset::{CapSet, PolicyError};
 use crate::envelope::PolicyEnvelope;
@@ -13,6 +15,8 @@ use crate::envelope::PolicyEnvelope;
 pub struct AutoDelta {
     pub rules: Vec<RuleId>,
     pub auto_continue: bool,
+    pub auto_complete_noncode: bool,
+    pub auto_merge: bool,
 }
 
 /// Facts about one change.
@@ -60,6 +64,29 @@ fn relaxes(old: &StandingRule, new: &StandingRule) -> bool {
         || (old.scope != new.scope && old.scope.bots != RuleBots::AllBots)
 }
 
+fn auto_merge_widens(before: &AutoMergeMode, after: &AutoMergeMode) -> bool {
+    match (before, after) {
+        (_, AutoMergeMode::Off) => false,
+        (AutoMergeMode::Off, AutoMergeMode::On { .. }) => true,
+        (
+            AutoMergeMode::On {
+                target_patterns: old_pats,
+            },
+            AutoMergeMode::On {
+                target_patterns: new_pats,
+            },
+        ) => {
+            let old_set: BTreeSet<String> = old_pats
+                .iter()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .collect();
+            new_pats
+                .iter()
+                .any(|p| !old_set.contains(&p.trim().to_ascii_lowercase()))
+        }
+    }
+}
+
 /// `PresenceRequired(P, Δ, P')` with `ΔCap` and `ΔAuto`. `presence_free` names the one new rule
 /// that satisfies T4.8 (c) without presence.
 pub fn review_amendment(
@@ -78,9 +105,13 @@ pub fn review_amendment(
             .map(|r| r.rule_id)
             .collect(),
         auto_continue: after.auto_continue() && !before.auto_continue(),
+        auto_complete_noncode: after.auto_complete_noncode() && !before.auto_complete_noncode(),
+        auto_merge: auto_merge_widens(before.auto_merge(), after.auto_merge()),
     };
     let presence_required = delta_cap != CapSet::BOTTOM
         || delta_auto.auto_continue
+        || delta_auto.auto_complete_noncode
+        || delta_auto.auto_merge
         || delta_auto.rules.iter().any(|r| Some(*r) != presence_free || before.rule(*r).is_some())
         || !before.protection_is_kept_by(after)
         || before.recipes_differ(after);

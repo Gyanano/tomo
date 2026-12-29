@@ -29,10 +29,13 @@ const KERNEL_INVARIANT_DIRS = [
   "crates/ade-workspace/src",
   "crates/ade-harness/src",
   "crates/ade-projector/src",
+  "crates/ade-kernel/src/orchestrator",
 ];
 
 const KERNEL_INVARIANT_FILES = [
   "crates/ade-kernel/src/orchestrator.rs",
+  "crates/ade-kernel/src/budget.rs",
+  "crates/ade-kernel/src/history.rs",
   "crates/ade-kernel/src/merge_queue.rs",
   "crates/ade-kernel/src/recovery.rs",
   "crates/ade-kernel/src/wal.rs",

@@ -74,3 +74,31 @@ pub struct ChildrenDigest {
     pub delegation_gen: DelegationGen,
     pub children: Vec<ChildReturnSummary>,
 }
+
+/// Identifier of one read-only `ask_teammate` consultation (`docs/ade-spec.md` v2.2 B19).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ConsultId(pub u64);
+
+/// One child worker specification inside a batch `spawn_workers(k)` request (v2.2 B02).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnWorkerItem {
+    pub prompt: String,
+    #[serde(default)]
+    pub specialist: Option<SpecialistSpec>,
+    #[serde(default)]
+    pub persist_bot_proposal: bool,
+}
+
+/// Atomic batch spawn request (`docs/ade-spec.md` v2.2 B02).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnWorkersRequest {
+    pub caller: ActorToolCaller,
+    pub workers: Vec<SpawnWorkerItem>,
+}
+
+/// Result returned synchronously after atomic `spawn_workers(k)` allocation and parent yield.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnWorkersOutcome {
+    pub child_attempt_ids: Vec<AttemptId>,
+    pub delegation_gen: DelegationGen,
+}

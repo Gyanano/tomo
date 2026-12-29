@@ -134,7 +134,9 @@ impl Kernel {
         };
         let mut wall = match kind {
             BudgetTurnKind::Coding => self.turn_caps.coding_wall_ms,
-            BudgetTurnKind::Worker | BudgetTurnKind::Review => self.turn_caps.assist_wall_ms,
+            BudgetTurnKind::Worker | BudgetTurnKind::Review | BudgetTurnKind::Teammate => {
+                self.turn_caps.assist_wall_ms
+            }
         };
         if kind != BudgetTurnKind::Review {
             if a.turns_used >= a.max_turns {

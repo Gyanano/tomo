@@ -60,6 +60,10 @@ pub enum PolicyError {
     RuleNotApplicable(&'static str),
     #[error("trust violation: {0}")]
     TrustViolation(&'static str),
+    #[error("AutoMergeProtectedBranchDenied: target pattern '{0}' may hit a protected branch")]
+    AutoMergeProtectedBranchDenied(String),
+    #[error("autonomy guard rejected: {0}")]
+    AutonomyDenied(&'static str),
 }
 
 /// Independent capability-atom powerset lattice (`docs/ade-spec.md` v2.0 §3 Domain 5).

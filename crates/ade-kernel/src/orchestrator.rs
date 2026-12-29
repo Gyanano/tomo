@@ -1,20 +1,26 @@
+mod autonomy_ops;
 mod budget_ops;
+mod delegation_ops;
 mod interruption_ops;
 #[cfg(test)]
 mod interruption_ops_tests;
+mod merge_ops;
 mod policy_ops;
 #[cfg(test)]
 mod policy_ops_tests;
 mod rule_ops;
 #[cfg(test)]
 mod rule_ops_tests;
+mod turn_ops;
 
+pub use autonomy_ops::AutonomyProposal;
+pub use delegation_ops::ConsultRecord;
 pub use interruption_ops::{
     InterruptOutcome, InterruptionCause, InterruptionTarget, ResumeNote, ResumeRequester,
     ResumedTurn,
 };
-
 pub use rule_ops::{ApprovalCard, RuleProposal, SessionTerms};
+pub use turn_ops::PendingQuestion;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -42,8 +48,8 @@ use ade_workspace::{
     git_safe::verify_no_untrusted_local_git_config, git_stdout, is_ignored_path, resolve_branch_ref,
     run_safe_git, working_blob_oid,
     CloneStrategy,
-    ExclusiveWorktreeLease, PrivateIntegrationRepo, WorkspaceError, WorkspaceLayout,
-    WorkspaceManager,
+    ExclusiveWorktreeLease, FetchedCandidate, PrivateIntegrationRepo, WorkspaceError,
+    WorkspaceLayout, WorkspaceManager,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
@@ -151,6 +157,20 @@ pub enum PrepareVerifyResult {
 pub enum FinalizeVerifyStep {
     Completed(VerifyOutcome),
     NeedsReverify(Box<PreparedVerification>),
+}
+
+/// Snapshot returned by `Kernel::capture_candidate` after persisting `DiffUpdated`.
+pub(super) struct CapturedCandidate {
+    pub(super) work_item_id: WorkItemId,
+    pub(super) target_ref: TargetRef,
+    pub(super) workspace_id: WorkspaceId,
+    pub(super) base_oid: String,
+    pub(super) rev_from: u64,
+    pub(super) epoch: AttemptEpoch,
+    pub(super) state: AttemptState,
+    pub(super) branch: String,
+    pub(super) fetched: FetchedCandidate,
+    pub(super) protected_hits: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -270,6 +290,10 @@ pub struct Kernel {
     /// Open presence challenges. Memory only, so a restart ends them all.
     presence_challenges: Vec<PresenceChallenge>,
     proposals: rule_ops::ProposalBook,
+    turns: turn_ops::TurnBook,
+    autonomy: autonomy_ops::AutonomyBook,
+    delegation: delegation_ops::DelegationBook,
+    merge_ops: merge_ops::MergeBook,
     /// Isolation enforced for the current process of each attempt. Not persisted: after a restart
     /// nothing is known to be enforced.
     isolation: BTreeMap<AttemptId, IsolationCapabilities>,
@@ -605,6 +629,10 @@ impl Kernel {
             own_bots: BTreeMap::new(),
             presence_challenges: Vec::new(),
             proposals: rule_ops::ProposalBook::default(),
+            turns: turn_ops::TurnBook::default(),
+            autonomy: autonomy_ops::AutonomyBook::default(),
+            delegation: delegation_ops::DelegationBook::default(),
+            merge_ops: merge_ops::MergeBook::default(),
             isolation: BTreeMap::new(),
             turn_caps: TurnCaps::default(),
             root_budget_default: ROOT_BUDGET_DEFAULT,
@@ -1012,6 +1040,10 @@ impl Kernel {
             self.fold_attention(&ev.payload);
             self.fold_budget(&ev);
             self.fold_rules(&ev);
+            self.fold_turns(&ev);
+            self.fold_autonomy(&ev);
+            self.fold_delegation(&ev);
+            self.fold_merge(&ev);
             self.event_log.push(ev);
         }
         self.forfeit_interrupted_turns();
@@ -1112,6 +1144,10 @@ impl Kernel {
         self.fold_attention(&env.payload);
         self.fold_budget(&env);
         self.fold_rules(&env);
+        self.fold_turns(&env);
+        self.fold_autonomy(&env);
+        self.fold_delegation(&env);
+        self.fold_merge(&env);
         self.event_log.push(env.clone());
         // Non-blocking send: slow read-plane consumers NEVER block kernel writes (T9).
         let _ = self.events_tx.send(env);
@@ -2313,14 +2349,13 @@ impl Kernel {
         Ok(())
     }
 
-    /// Fetches the current candidate commit from an Attempt's isolated workspace, emits `DiffUpdated`,
-    /// and raises `AttentionRequired` ONLY when the Attempt is still `Executing` (F-14).
-    pub fn record_candidate_diff_and_attention(
+    /// Fetches the current candidate commit from an Attempt's isolated workspace and persists
+    /// `DiffUpdated` without transitioning the Attempt out of `Executing`.
+    pub(super) fn capture_candidate(
         &mut self,
         attempt_id: AttemptId,
-        summary_note: &str,
         now_ms: u64,
-    ) -> Result<Vec<String>, KernelError> {
+    ) -> Result<CapturedCandidate, KernelError> {
         let (wid, target_ref, ws_id, base_oid, rev_from, epoch, state) = {
             let a = self
                 .attempts
@@ -2404,6 +2439,41 @@ impl Kernel {
             a.candidate_tree_oid = Some(fetched.tree_oid.clone());
             a.last_diff_summary = Some(safe_diff);
         }
+
+        Ok(CapturedCandidate {
+            work_item_id: wid,
+            target_ref,
+            workspace_id: ws_id,
+            base_oid,
+            rev_from,
+            epoch,
+            state,
+            branch,
+            fetched,
+            protected_hits,
+        })
+    }
+
+    /// Fetches the current candidate commit from an Attempt's isolated workspace, emits `DiffUpdated`,
+    /// and raises `AttentionRequired` ONLY when the Attempt is still `Executing` (F-14).
+    pub fn record_candidate_diff_and_attention(
+        &mut self,
+        attempt_id: AttemptId,
+        summary_note: &str,
+        now_ms: u64,
+    ) -> Result<Vec<String>, KernelError> {
+        let CapturedCandidate {
+            work_item_id: wid,
+            target_ref,
+            workspace_id: ws_id,
+            base_oid,
+            rev_from,
+            epoch,
+            state,
+            branch,
+            fetched,
+            protected_hits,
+        } = self.capture_candidate(attempt_id, now_ms)?;
 
         if !protected_hits.is_empty() && state == AttemptState::Executing {
             let req_id = self.next_request_id();

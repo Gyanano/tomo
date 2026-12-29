@@ -33,6 +33,12 @@ pub enum AttentionKind {
     Interrupted,
     /// A Bot pointed at one of its approved actions and asks for a standing rule (B32).
     RuleProposal,
+    /// A Bot asked the human a question; local_id `{ask}` (dedupe key `clarification:{aid}:{ask}`).
+    Clarification,
+    /// A Bot proposed a soft autonomy preference; scope `System`, dedupe key `autonomy-proposal:{id}`.
+    AutonomyProposal,
+    /// A merge intent needs manual reconciliation; dedupe key `merge-reconcile:{op}`.
+    MergeReconcile,
     /// Decoded from a v2/v3 string key. Never written by a v4 kernel.
     Legacy,
 }
