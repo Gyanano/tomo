@@ -2387,29 +2387,81 @@ struct LlmStepPayload {
     project_name: Option<String>,
 }
 
-fn extract_json_object(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let start = trimmed.find('{')?;
-    let end = trimmed.rfind('}')?;
-    if end > start {
-        Some(&trimmed[start..=end])
-    } else {
-        None
+fn extract_json_object_candidates(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut candidates = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escape = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_string {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_string = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                candidates.push(&raw[start..=j]);
+                                i = j;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
     }
+    candidates
 }
 
 /// Strictly parses & validates an LLM JSON plan response against channel scope, eligible
-/// attempts, and DAG invariants (F-03 / F-05).
+/// attempts, and DAG invariants (F-03 / F-05). Handles extra JSON objects or trailing text
+/// emitted by CLI drivers by scanning balanced top-level `{...}` candidates (preferring the last
+/// valid `LlmPlanPayload`).
 pub fn parse_and_validate_llm_plan(
     raw_output: &str,
     channel_id: &str,
     candidates: &[BotProfile],
     recent_active: &[ActiveAttemptSummary],
 ) -> Result<PlanOutput, String> {
-    let json_slice =
-        extract_json_object(raw_output).ok_or_else(|| "no JSON object found in LLM output".to_string())?;
-    let parsed: LlmPlanPayload =
-        serde_json::from_str(json_slice).map_err(|e| format!("strict LLM plan JSON parse failed: {e}"))?;
+    let json_candidates = extract_json_object_candidates(raw_output);
+    if json_candidates.is_empty() {
+        return Err("no JSON object found in LLM output".to_string());
+    }
+    let mut parsed_opt: Option<LlmPlanPayload> = None;
+    let mut last_err: Option<String> = None;
+    for slice in json_candidates.into_iter().rev() {
+        match serde_json::from_str::<LlmPlanPayload>(slice) {
+            Ok(p) => {
+                parsed_opt = Some(p);
+                break;
+            }
+            Err(e) => {
+                if last_err.is_none() {
+                    last_err = Some(format!("strict LLM plan JSON parse failed: {e}"));
+                }
+            }
+        }
+    }
+    let parsed = parsed_opt
+        .ok_or_else(|| last_err.unwrap_or_else(|| "no valid LLM plan JSON found".to_string()))?;
 
     let mut steps = Vec::with_capacity(parsed.steps.len());
     for (idx, s) in parsed.steps.into_iter().enumerate() {
@@ -2635,7 +2687,7 @@ async fn try_llm_plan_dispatch(
         mcp_config_path: None,
         extra_env: BTreeMap::new(),
         model: None,
-        reasoning_effort: None,
+        reasoning_effort: Some("low".to_string()),
     };
 
     let mut handler = match planner_cli {
@@ -2648,7 +2700,7 @@ async fn try_llm_plan_dispatch(
         _ => return Err("no_cli_installed".to_string()),
     };
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + Duration::from_secs(45);
     let mut assistant_chunks: Vec<String> = Vec::new();
     let mut final_summary: Option<String> = None;
     let mut exit_ok = false;
@@ -2694,7 +2746,7 @@ async fn try_llm_plan_dispatch(
     }
 
     if !saw_terminated {
-        return Err("llm_timeout_15s".to_string());
+        return Err("llm_timeout_45s".to_string());
     }
     if !exit_ok {
         return Err("llm_nonzero_exit".to_string());
@@ -2722,6 +2774,22 @@ async fn try_llm_plan_dispatch(
     .map_err(|e| format!("llm_invalid_json: {}", truncate_chars(&e, 120)))
 }
 
+fn humanize_planner_fallback_reason(reason: &str) -> &'static str {
+    if reason.starts_with("llm_timeout_") {
+        "规划器响应超时（45 秒）"
+    } else if reason == "no_cli_installed" {
+        "未检测到可用的本地规划引擎"
+    } else if reason == "sandbox_unavailable" {
+        "规划沙箱不可用"
+    } else if reason == "llm_nonzero_exit" {
+        "规划引擎异常退出"
+    } else if reason.starts_with("llm_invalid_json") {
+        "规划器返回格式异常"
+    } else {
+        "当前规划器不可用"
+    }
+}
+
 /// Smart Hybrid SuperAgent planner: attempts short-timeout sandboxed read-only LLM routing when
 /// `router_mode == Auto && !force_mock` with an available CLI, falling back seamlessly to the
 /// structured-only fallback router on any error/timeout or when `RuleOnly`/`force_mock`.
@@ -2746,6 +2814,12 @@ pub async fn plan_dispatch(req: &PlanRequest) -> Result<PlanOutput, String> {
                     "SuperAgent LLM planner fell back to structured fallback router"
                 );
                 let mut out = plan_dispatch_fallback(req)?;
+                if out.plan.mode == DispatchMode::DirectReply {
+                    if let Some(ref mut text) = out.direct_reply_text {
+                        let label = humanize_planner_fallback_reason(&reason);
+                        *text = text.replace("当前规划器不可用", label);
+                    }
+                }
                 out.plan.fallback_reason = Some(reason);
                 return Ok(out);
             }
@@ -3518,6 +3592,25 @@ mod tests {
         assert_eq!(
             format_recent_turn_line("alice", &single),
             format_recent_turn_line("alice", &bounded)
+        );
+    }
+
+    #[test]
+    fn parse_and_validate_llm_plan_handles_extra_json_and_trailing_text() {
+        let bots = sample_req("superagent", "hi").bots;
+        let noisy = r#"{"debug":"ignore me"}
+{"mode":"direct_reply","denoised_summary":"hi","rationale":"answer directly","direct_reply":"hello","steps":[]}
+trailing status note {not json}"#;
+        let out = parse_and_validate_llm_plan(noisy, "superagent", &bots, &[]).unwrap();
+        assert_eq!(out.plan.mode, DispatchMode::DirectReply);
+        assert_eq!(out.direct_reply_text.as_deref(), Some("hello"));
+        assert_eq!(
+            humanize_planner_fallback_reason("llm_timeout_45s"),
+            "规划器响应超时（45 秒）"
+        );
+        assert_eq!(
+            humanize_planner_fallback_reason("llm_invalid_json: trailing"),
+            "规划器返回格式异常"
         );
     }
 }

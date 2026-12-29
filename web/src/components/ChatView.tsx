@@ -836,23 +836,11 @@ export function ChatView({
   };
 
   const handleTokensRemoved = (
-    removed: Array<{ kind: ComposerTokenKind; id: string }>,
+    _removed: Array<{ kind: ComposerTokenKind; id: string }>,
   ) => {
-    const removedAttIds = new Set(
-      removed.filter((r) => r.kind === "att").map((r) => r.id),
-    );
-    if (removedAttIds.size === 0) return;
-    const cid = activeChannelRef.current;
-    setChannelAttachments((prev) => {
-      const list = prev[cid];
-      if (!list || list.length === 0) return prev;
-      const filtered = list.filter((a) => !removedAttIds.has(a.ref.id));
-      if (filtered.length === list.length) return prev;
-      return { ...prev, [cid]: filtered };
-    });
-    setPreviewModal((prev) =>
-      prev?.pendingAttId && removedAttIds.has(prev.pendingAttId) ? null : prev,
-    );
+    // Ref-counted removal is handled in `handleDraftChange` using the live serialized text so
+    // deleting one duplicate placeholder pill keeps the attachment preview alive while another
+    // pill referencing the same attachment id remains in the draft.
   };
 
   const uploadAttachmentFiles = async (files: File[]) => {
@@ -882,6 +870,9 @@ export function ChatView({
       ...prev,
       [cid]: (prev[cid] ?? 0) + validFiles.length,
     }));
+    const seenBatchIds = new Set<string>(
+      (channelAttachments[cid] ?? []).map((a) => a.ref.id),
+    );
     await Promise.all(
       validFiles.map(async (file) => {
         try {
@@ -891,32 +882,37 @@ export function ChatView({
             uploadChatAttachment(token, file, repoPath),
             isPreviewMedia ? readFileAsDataUrl(file) : Promise.resolve(null),
           ]);
-          const kind: "image" | "video" | "file" = ref.is_image
-            ? "image"
-            : ref.mime_type.startsWith("video/")
-              ? "video"
-              : "file";
-          const seq = channelSeqRef.current[cid] ?? { img: 0, vid: 0 };
-          let displayIndex: number | undefined;
-          if (kind === "image") {
-            seq.img += 1;
-            displayIndex = seq.img;
-          } else if (kind === "video") {
-            seq.vid += 1;
-            displayIndex = seq.vid;
+          const isDuplicate = seenBatchIds.has(ref.id);
+          if (!isDuplicate) {
+            seenBatchIds.add(ref.id);
+            const kind: "image" | "video" | "file" = ref.is_image
+              ? "image"
+              : ref.mime_type.startsWith("video/")
+                ? "video"
+                : "file";
+            setChannelAttachments((prev) => {
+              const existing = prev[cid] ?? [];
+              if (existing.some((a) => a.ref.id === ref.id)) return prev;
+              const seq = channelSeqRef.current[cid] ?? { img: 0, vid: 0 };
+              let displayIndex: number | undefined;
+              if (kind === "image") {
+                seq.img += 1;
+                displayIndex = seq.img;
+              } else if (kind === "video") {
+                seq.vid += 1;
+                displayIndex = seq.vid;
+              }
+              channelSeqRef.current[cid] = seq;
+              const entry: PendingComposerAttachment = {
+                ref,
+                kind,
+                displayIndex,
+                previewDataUrl,
+              };
+              return { ...prev, [cid]: [...existing, entry] };
+            });
+            setAttachmentVersion((v) => v + 1);
           }
-          channelSeqRef.current[cid] = seq;
-          const entry: PendingComposerAttachment = {
-            ref,
-            kind,
-            displayIndex,
-            previewDataUrl,
-          };
-          setChannelAttachments((prev) => ({
-            ...prev,
-            [cid]: [...(prev[cid] ?? []), entry],
-          }));
-          setAttachmentVersion((v) => v + 1);
           const tok = encodeAttachmentToken(ref.id);
           if (activeChannelRef.current === cid && editorRef.current) {
             editorRef.current.insertTokenAtCaret(tok);
@@ -2820,7 +2816,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
             bots={bots}
           />
         ) : classified.kind === "error_trace" ? (
-          <div className="flex w-full max-w-2xl flex-col gap-1.5">
+          <div className="flex w-full flex-col gap-1.5">
             <span className="text-xs text-fg-muted">
               {t("chat.taskErrorOccurred")}
             </span>

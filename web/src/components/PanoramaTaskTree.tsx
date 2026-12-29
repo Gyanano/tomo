@@ -119,10 +119,7 @@ export function PanoramaTaskTree({
               return (
                 <div
                   key={task.work_item_id}
-                  className={cn(
-                    "relative flex min-w-0 items-stretch",
-                    !isLast && "pb-2.5",
-                  )}
+                  className="relative flex min-w-0 items-stretch"
                 >
                   <div
                     className="relative hidden w-10 shrink-0 select-none md:block"
@@ -140,6 +137,7 @@ export function PanoramaTaskTree({
                           y2={ROW_ANCHOR_Y}
                           stroke="currentColor"
                           strokeWidth={1.5}
+                          strokeLinecap="square"
                           className="text-border-strong"
                         />
                       )}
@@ -151,6 +149,7 @@ export function PanoramaTaskTree({
                           y2="100%"
                           stroke="currentColor"
                           strokeWidth={1.5}
+                          strokeLinecap="square"
                           className="text-border-strong"
                         />
                       )}
@@ -162,6 +161,7 @@ export function PanoramaTaskTree({
                           y2="100%"
                           stroke="currentColor"
                           strokeWidth={1.5}
+                          strokeLinecap="square"
                           className="text-border-strong"
                         />
                       )}
@@ -173,6 +173,7 @@ export function PanoramaTaskTree({
                           y2={ROW_ANCHOR_Y - 12}
                           stroke="currentColor"
                           strokeWidth={1.5}
+                          strokeLinecap="square"
                           className="text-border-strong"
                         />
                       )}
@@ -191,7 +192,12 @@ export function PanoramaTaskTree({
                     </svg>
                   </div>
 
-                  <div className="min-w-0 flex-1 overflow-hidden">
+                  <div
+                    className={cn(
+                      "min-w-0 flex-1 overflow-hidden",
+                      !isLast && "pb-2.5",
+                    )}
+                  >
                     <PanoramaTaskCard
                       task={task}
                       botMap={botMap}
