@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import {
   Select,
@@ -11,11 +12,15 @@ import { useI18n } from "@/lib/i18n";
 import {
   CUSTOM_MODEL_VALUE,
   DEFAULT_MODEL_VALUE,
+  EFFORT_LABELS,
   formatContextK,
   getDriverModelPresets,
+  getSupportedReasoningEfforts,
   isValidModelIdInput,
+  normalizeBotEffort,
   resolveModelContextWindow,
 } from "@/lib/models";
+import type { ReasoningEffort } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 interface BotModelPickerProps {
@@ -111,10 +116,14 @@ export function BotModelPicker({
           </SelectItem>
           {presets.map((p) => (
             <SelectItem key={p.value} value={p.value}>
-              <span className="font-mono text-[11px]">{p.label}</span>
-              <span className="ml-1.5 text-[10px] text-fg-subtle">
-                {formatContextK(resolveModelContextWindow(driver, p.value))}
+              <span
+                className={p.label === p.value ? "font-mono text-[11px]" : "font-sans text-xs"}
+              >
+                {p.label}
               </span>
+              <Badge className="ml-1.5 text-[10px]">
+                {formatContextK(resolveModelContextWindow(driver, p.value))}
+              </Badge>
             </SelectItem>
           ))}
           <SelectItem value={CUSTOM_MODEL_VALUE}>
@@ -151,6 +160,50 @@ export function BotModelPicker({
             draftInvalid && "border-status-danger",
           )}
         />
+      )}
+    </div>
+  );
+}
+
+export function BotReasoningSelect({
+  driver,
+  model,
+  value,
+  onChange,
+}: {
+  driver: string;
+  model: string;
+  value?: "" | ReasoningEffort;
+  onChange: (effort: "" | ReasoningEffort) => void;
+}) {
+  const { t } = useI18n();
+  const levels = getSupportedReasoningEfforts(driver, model);
+  return (
+    <div className="flex flex-col gap-1">
+      <label className="text-[11px] font-medium text-fg-muted">
+        {t("settings.botThinkingOverride")}
+      </label>
+      {levels.length === 0 ? (
+        <span className="flex min-h-8 items-center text-xs text-fg-muted">
+          {t("settings.effortManagedByModel")}
+        </span>
+      ) : (
+        <Select
+          value={normalizeBotEffort(driver, model, value) || "__inherit__"}
+          onValueChange={(v) => onChange(levels.find((level) => level === v) ?? "")}
+        >
+          <SelectTrigger className="h-8 text-xs" aria-label={t("settings.botThinkingOverride")}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="__inherit__">{t("settings.apiThinkingInherit")}</SelectItem>
+            {levels.map((level) => (
+              <SelectItem key={level} value={level}>
+                {t(EFFORT_LABELS[level])}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       )}
     </div>
   );

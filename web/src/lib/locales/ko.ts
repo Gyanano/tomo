@@ -889,6 +889,8 @@ export const ko: Messages = {
   "settings.apiThinkingLow": "낮음",
   "settings.apiThinkingMedium": "중간",
   "settings.apiThinkingHigh": "높음",
+  "settings.apiThinkingXHigh": "매우 높음",
+  "settings.effortManagedByModel": "모델이 자동으로 조절",
   "settings.apiTestConnection": "연결 테스트",
   "settings.apiTesting": "테스트 중...",
   "settings.apiTestOk": "연결됨 ({ms} ms)",

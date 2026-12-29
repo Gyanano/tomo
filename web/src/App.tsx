@@ -3383,6 +3383,7 @@ export function App() {
             <CreateBotDialog
               open={activeBotModal === "create"}
               initialDraft={createBotSeed}
+              apiProviders={settings?.api_providers}
               token={token}
               hasToken={hasToken}
               defaultDriver={

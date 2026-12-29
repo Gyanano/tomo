@@ -889,6 +889,8 @@ export const ja: Messages = {
   "settings.apiThinkingLow": "低",
   "settings.apiThinkingMedium": "中",
   "settings.apiThinkingHigh": "高",
+  "settings.apiThinkingXHigh": "最高",
+  "settings.effortManagedByModel": "モデルが自動調整",
   "settings.apiTestConnection": "接続テスト",
   "settings.apiTesting": "テスト中...",
   "settings.apiTestOk": "接続成功 ({ms} ms)",

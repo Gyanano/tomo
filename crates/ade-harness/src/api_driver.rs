@@ -217,6 +217,7 @@ fn normalize_effort(raw: &str) -> &'static str {
         "off" | "none" => "off",
         "low" => "low",
         "high" => "high",
+        "xhigh" => "xhigh",
         _ => "medium",
     }
 }
@@ -227,6 +228,8 @@ fn is_openai_reasoning_model(model: &str) -> bool {
         || lower.starts_with("o3")
         || lower.starts_with("o4")
         || lower.starts_with("gpt-5")
+        || lower.starts_with("gpt-6")
+        || lower.contains("astra")
 }
 
 fn anthropic_thinking_budget(effort: &str) -> Option<u32> {
@@ -234,6 +237,7 @@ fn anthropic_thinking_budget(effort: &str) -> Option<u32> {
         "low" => Some(2048),
         "medium" => Some(8192),
         "high" => Some(16384),
+        "xhigh" => Some(32768),
         _ => None,
     }
 }
@@ -243,6 +247,7 @@ fn gemini_thinking_budget(effort: &str) -> Option<u32> {
         "low" => Some(1024),
         "medium" => Some(8192),
         "high" => Some(24576),
+        "xhigh" => Some(32768),
         _ => None,
     }
 }
@@ -401,7 +406,9 @@ pub fn build_request_payload(
                 "model": m,
                 "messages": messages,
             });
-            if matches!(effort, "low" | "medium" | "high") && is_openai_reasoning_model(&m) {
+            if matches!(effort, "low" | "medium" | "high" | "xhigh")
+                && is_openai_reasoning_model(&m)
+            {
                 body["reasoning_effort"] = json!(effort);
             }
             body
@@ -419,7 +426,7 @@ pub fn build_request_payload(
         }
         ApiVendor::Anthropic => {
             let budget = anthropic_thinking_budget(effort);
-            let max_tokens = if budget.is_some() { 16384 } else { 8192 };
+            let max_tokens = budget.map_or(8192, |b| b + 8192);
             let mut body = json!({
                 "model": m,
                 "max_tokens": max_tokens,
@@ -737,7 +744,9 @@ fn build_loop_payload(
                 "model": model,
                 "messages": messages,
             });
-            if matches!(effort, "low" | "medium" | "high") && is_openai_reasoning_model(model) {
+            if matches!(effort, "low" | "medium" | "high" | "xhigh")
+                && is_openai_reasoning_model(model)
+            {
                 body["reasoning_effort"] = json!(effort);
             }
             if !tools.is_empty() {
@@ -762,7 +771,7 @@ fn build_loop_payload(
         }
         ApiVendor::Anthropic => {
             let budget = anthropic_thinking_budget(effort);
-            let max_tokens = if budget.is_some() { 16384 } else { 8192 };
+            let max_tokens = budget.map_or(8192, |b| b + 8192);
             let mut body = json!({
                 "model": model,
                 "max_tokens": max_tokens,
@@ -1626,6 +1635,33 @@ mod tests {
         assert_eq!(ApiVendor::Anthropic.primary_env_var(), "ANTHROPIC_API_KEY");
         assert_eq!(ApiVendor::Gemini.primary_env_var(), "GEMINI_API_KEY");
         assert_eq!(ApiVendor::DeepSeek.primary_env_var(), "DEEPSEEK_API_KEY");
+    }
+
+    #[test]
+    fn reasoning_budgets_match_for_plain_and_tool_loop_requests() {
+        let payloads = |vendor, model: &str, effort: &str| {
+            [
+                build_request_payload(vendor, model, "hello", None, effort),
+                build_loop_payload(vendor, model, None, normalize_effort(effort), &[], &[]),
+            ]
+        };
+        for model in ["gpt-6.3-astra", "gpt-6", "custom-astra"] {
+            for body in payloads(ApiVendor::OpenAi, model, "xhigh") {
+                assert_eq!(body["reasoning_effort"], "xhigh");
+            }
+        }
+        for body in payloads(ApiVendor::OpenAi, "gpt-4.1", "xhigh") {
+            assert!(body.get("reasoning_effort").is_none());
+        }
+        for (effort, budget) in [("low", 2048), ("high", 16384), ("xhigh", 32768)] {
+            for body in payloads(ApiVendor::Anthropic, "claude-opus-5-6", effort) {
+                assert_eq!(body["thinking"]["budget_tokens"], budget);
+                assert_eq!(body["max_tokens"], budget + 8192);
+            }
+        }
+        for body in payloads(ApiVendor::Gemini, "gemini-2.5-pro", "xhigh") {
+            assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 32768);
+        }
     }
 
     #[test]

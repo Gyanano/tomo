@@ -915,6 +915,8 @@ export const es: Messages = {
   "settings.apiThinkingLow": "Bajo",
   "settings.apiThinkingMedium": "Medio",
   "settings.apiThinkingHigh": "Alto",
+  "settings.apiThinkingXHigh": "Muy alto",
+  "settings.effortManagedByModel": "El modelo lo ajusta automáticamente",
   "settings.apiTestConnection": "Probar conexion",
   "settings.apiTesting": "Probando...",
   "settings.apiTestOk": "Conectado ({ms} ms)",

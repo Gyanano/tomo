@@ -474,7 +474,7 @@ export type WsStatus = "connected" | "reconnecting" | "offline";
 export type ThemeMode = "dark" | "light" | "system";
 export type ResolvedTheme = "dark" | "light";
 export type ApiVendorId = "openai" | "anthropic" | "gemini" | "deepseek";
-export type ReasoningEffort = "off" | "low" | "medium" | "high";
+export type ReasoningEffort = "off" | "low" | "medium" | "high" | "xhigh";
 export type DirectApiDriverId =
   | "openai_api"
   | "anthropic_api"

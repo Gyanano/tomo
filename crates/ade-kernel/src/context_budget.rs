@@ -472,6 +472,9 @@ mod tests {
             ("codex", "o3", 200_000),
             ("codex", "", 272_000),
             ("agy", "", 1_000_000),
+            // Use a driver with a different fallback to verify the Gemini prefix.
+            ("pi", "gemini-pro-orchestrator-neon", 1_000_000),
+            ("pi", "gemini-pro-orchestrator", 1_000_000),
             ("claude", "", 200_000),
             ("openai_api", "", 200_000),
             ("deepseek_api", "", 1_000_000),

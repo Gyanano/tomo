@@ -54,7 +54,6 @@ import {
   type McpServerEntry,
   type McpTransport,
   type ProjectSummary,
-  type ReasoningEffort,
   type ReviewDriverChoice,
   type SandboxChoice,
   type ThemeMode,
@@ -80,13 +79,16 @@ import {
 } from "@/lib/bots";
 import {
   SOFT_CONTEXT_BUDGET_OPTIONS,
-  driverSupportsOffReasoning,
-  driverSupportsReasoningEffort,
+  EFFORT_LABELS,
   formatContextK,
+  getDriverModelPresets,
+  getSupportedReasoningEfforts,
   isValidModelIdInput,
+  normalizeBotEffort,
+  resolveBotModel,
   resolveModelContextWindow,
 } from "@/lib/models";
-import { BotModelPicker } from "./BotModelPicker";
+import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import {
@@ -413,7 +415,6 @@ const API_VENDORS: ReadonlyArray<{
   name: string;
   envVar: string;
   defaultModel: string;
-  models: ReadonlyArray<string>;
 }> = [
   {
     id: "openai",
@@ -421,7 +422,6 @@ const API_VENDORS: ReadonlyArray<{
     name: "OpenAI",
     envVar: "OPENAI_API_KEY",
     defaultModel: "gpt-5.4",
-    models: ["gpt-5.4", "gpt-5.4-mini", "o3", "o4-mini", "gpt-4.1"],
   },
   {
     id: "anthropic",
@@ -429,14 +429,6 @@ const API_VENDORS: ReadonlyArray<{
     name: "Anthropic",
     envVar: "ANTHROPIC_API_KEY",
     defaultModel: "claude-sonnet-4-6",
-    models: [
-      "claude-opus-5-6",
-      "claude-sonnet-5-6",
-      "claude-haiku-5-5",
-      "claude-opus-4-6",
-      "claude-sonnet-4-6",
-      "claude-haiku-4-5",
-    ],
   },
   {
     id: "gemini",
@@ -444,11 +436,6 @@ const API_VENDORS: ReadonlyArray<{
     name: "Gemini",
     envVar: "GEMINI_API_KEY",
     defaultModel: "gemini-2.5-pro",
-    models: [
-      "gemini-2.5-pro",
-      "gemini-2.5-flash",
-      "gemini-2.5-flash-lite",
-    ],
   },
   {
     id: "deepseek",
@@ -456,7 +443,6 @@ const API_VENDORS: ReadonlyArray<{
     name: "DeepSeek",
     envVar: "DEEPSEEK_API_KEY",
     defaultModel: "deepseek-reasoner",
-    models: ["deepseek-v4-flash", "deepseek-reasoner", "deepseek-chat"],
   },
 ];
 
@@ -1389,7 +1375,28 @@ export function SettingsDialog({
       return false;
     }
     pendingSyncAfterSaveRef.current = true;
-    const ok = await onSave(normalizedDraft);
+    // Only clear overrides for a committed model change, never a partial custom ID.
+    const next = { ...normalizedDraft };
+    for (const { id, driverId } of API_VENDORS) {
+      const cfg = next.api_providers?.[id];
+      if (
+        !cfg ||
+        cfg.model === effectiveBaseline.api_providers?.[id]?.model ||
+        getSupportedReasoningEfforts(driverId, cfg.model).length > 0
+      ) {
+        continue;
+      }
+      next.api_providers = {
+        ...(next.api_providers ?? apiProviders),
+        [id]: { ...cfg, reasoning_effort: "off" },
+      };
+      next.bots = next.bots?.map((bot) =>
+        bot.driver === driverId && !bot.model_override?.trim() && bot.reasoning_effort
+          ? { ...bot, reasoning_effort: "" }
+          : bot,
+      );
+    }
+    const ok = await onSave(next);
     if (ok === false) {
       pendingSyncAfterSaveRef.current = false;
       return false;
@@ -2748,11 +2755,13 @@ export function SettingsDialog({
                         API_VENDORS[0];
                       const cfg = apiProviders[vendor.id];
                       const st = apiProviderStatus[vendor.id];
+                      const models = getDriverModelPresets(vendor.driverId);
+                      const levels = getSupportedReasoningEfforts(vendor.driverId, cfg.model);
                       const isClearing = cfg.api_key === API_KEY_CLEAR_SENTINEL;
                       const isCustomModel =
                         customModelMode[vendor.id] ||
                         (cfg.model.trim().length > 0 &&
-                          !vendor.models.includes(cfg.model));
+                          !models.some((p) => p.value === cfg.model));
                       const showKey = Boolean(showKeyMap[vendor.id]);
                       const hasSavedKey =
                         !isClearing &&
@@ -2840,13 +2849,13 @@ export function SettingsDialog({
                                   <SelectValue />
                                 </SelectTrigger>
                                 <SelectContent>
-                                  {vendor.models.map((m) => (
+                                  {models.map(({ value, label }) => (
                                     <SelectItem
-                                      key={m}
-                                      value={m}
+                                      key={value}
+                                      value={value}
                                       className="font-mono text-xs"
                                     >
-                                      {m}
+                                      {label}
                                     </SelectItem>
                                   ))}
                                   <SelectItem value={CUSTOM_MODEL_VALUE}>
@@ -2871,40 +2880,36 @@ export function SettingsDialog({
                               )}
                             </div>
 
-                            <div className="flex flex-col gap-1.5">
-                              <label className="text-[11px] font-medium text-fg-muted">
-                                {t("settings.apiThinkingLabel")}
-                              </label>
-                              <ToggleGroup
-                                type="single"
-                                value={cfg.reasoning_effort || "medium"}
-                                onValueChange={(v) => {
-                                  if (!v) return;
-                                  updateApiVendor(vendor.id, {
-                                    reasoning_effort: v as ReasoningEffort,
-                                  });
-                                }}
-                                disabled={!canEditServerFields}
-                                className="h-8 w-full justify-between"
-                              >
-                                {(
-                                  [
-                                    ["off", "settings.apiThinkingOff"],
-                                    ["low", "settings.apiThinkingLow"],
-                                    ["medium", "settings.apiThinkingMedium"],
-                                    ["high", "settings.apiThinkingHigh"],
-                                  ] as const
-                                ).map(([val, key]) => (
-                                  <ToggleGroupItem
-                                    key={val}
-                                    value={val}
-                                    className="flex-1 px-2 text-[11px] data-[state=on]:border-border-strong data-[state=on]:bg-bg-elevated data-[state=on]:text-fg"
-                                  >
-                                    {t(key)}
-                                  </ToggleGroupItem>
-                                ))}
-                              </ToggleGroup>
-                            </div>
+                            {levels.length > 0 && (
+                              <div className="flex flex-col gap-1.5">
+                                <label className="text-[11px] font-medium text-fg-muted">
+                                  {t("settings.apiThinkingLabel")}
+                                </label>
+                                <ToggleGroup
+                                  type="single"
+                                  aria-label={t("settings.apiThinkingLabel")}
+                                  value={cfg.reasoning_effort || "medium"}
+                                  onValueChange={(v) => {
+                                    const level = levels.find((item) => item === v);
+                                    if (level) {
+                                      updateApiVendor(vendor.id, { reasoning_effort: level });
+                                    }
+                                  }}
+                                  disabled={!canEditServerFields}
+                                  className="min-h-8 w-full flex-wrap justify-between"
+                                >
+                                  {levels.map((level) => (
+                                    <ToggleGroupItem
+                                      key={level}
+                                      value={level}
+                                      className="flex-1 px-1.5 text-[11px] data-[state=on]:border-border-strong data-[state=on]:bg-bg-elevated data-[state=on]:text-fg"
+                                    >
+                                      {t(EFFORT_LABELS[level])}
+                                    </ToggleGroupItem>
+                                  ))}
+                                </ToggleGroup>
+                              </div>
+                            )}
                           </div>
 
                           <div className="flex flex-col gap-1.5">
@@ -3920,20 +3925,11 @@ export function SettingsDialog({
                                   </div>
 
                                   {bot.driver !== "mock" && (() => {
-                                    const providerDefaultModel =
-                                      bot.driver === "openai_api"
-                                        ? apiProviders.openai?.model
-                                        : bot.driver === "anthropic_api"
-                                          ? apiProviders.anthropic?.model
-                                          : bot.driver === "gemini_api"
-                                            ? apiProviders.gemini?.model
-                                            : bot.driver === "deepseek_api"
-                                              ? apiProviders.deepseek?.model
-                                              : "";
-                                    const effectiveModel =
-                                      bot.model_override?.trim() ||
-                                      providerDefaultModel ||
-                                      "";
+                                    const effectiveModel = resolveBotModel(
+                                      bot.driver,
+                                      bot.model_override,
+                                      apiProviders,
+                                    );
                                     const physicalWindow =
                                       resolveModelContextWindow(
                                         bot.driver,
@@ -3959,88 +3955,37 @@ export function SettingsDialog({
                                       savedLimit === null
                                         ? physicalWindow
                                         : Math.max(savedLimit, MIN_CONTEXT_LIMIT);
-                                    const showEffort =
-                                      driverSupportsReasoningEffort(bot.driver);
                                     return (
                                       <>
-                                      <div
-                                        className={cn(
-                                          "grid grid-cols-1 gap-3",
-                                          showEffort &&
-                                            "min-[520px]:grid-cols-2",
-                                        )}
-                                      >
-                                        <div className="flex flex-col gap-1">
-                                          <label className="text-[11px] font-medium text-fg-muted">
-                                            {t("settings.botModelOverride")}
-                                          </label>
-                                          <BotModelPicker
+                                        <div className="grid grid-cols-1 gap-3 min-[520px]:grid-cols-2">
+                                          <div className="flex flex-col gap-1">
+                                            <label className="text-[11px] font-medium text-fg-muted">
+                                              {t("settings.botModelOverride")}
+                                            </label>
+                                            <BotModelPicker
+                                              driver={bot.driver}
+                                              value={bot.model_override ?? ""}
+                                              onChange={(model) =>
+                                                updateBot(bot.id, {
+                                                  model_override: model,
+                                                  reasoning_effort: normalizeBotEffort(
+                                                    bot.driver,
+                                                    resolveBotModel(bot.driver, model, apiProviders),
+                                                    bot.reasoning_effort,
+                                                  ),
+                                                })
+                                              }
+                                            />
+                                          </div>
+                                          <BotReasoningSelect
                                             driver={bot.driver}
-                                            value={bot.model_override ?? ""}
-                                            onChange={(nextModel) =>
-                                              updateBot(bot.id, {
-                                                model_override: nextModel,
-                                              })
+                                            model={effectiveModel}
+                                            value={bot.reasoning_effort}
+                                            onChange={(reasoning_effort) =>
+                                              updateBot(bot.id, { reasoning_effort })
                                             }
                                           />
                                         </div>
-                                        {showEffort && (
-                                          <div className="flex flex-col gap-1">
-                                            <label className="text-[11px] font-medium text-fg-muted">
-                                              {t(
-                                                "settings.botThinkingOverride",
-                                              )}
-                                            </label>
-                                            <Select
-                                              value={
-                                                bot.reasoning_effort ||
-                                                "__inherit__"
-                                              }
-                                              onValueChange={(v) =>
-                                                updateBot(bot.id, {
-                                                  reasoning_effort:
-                                                    v === "__inherit__"
-                                                      ? ""
-                                                      : (v as ReasoningEffort),
-                                                })
-                                              }
-                                            >
-                                              <SelectTrigger className="h-8 text-xs">
-                                                <SelectValue />
-                                              </SelectTrigger>
-                                              <SelectContent>
-                                                <SelectItem value="__inherit__">
-                                                  {t(
-                                                    "settings.apiThinkingInherit",
-                                                  )}
-                                                </SelectItem>
-                                                {driverSupportsOffReasoning(
-                                                  bot.driver,
-                                                ) && (
-                                                  <SelectItem value="off">
-                                                    {t(
-                                                      "settings.apiThinkingOff",
-                                                    )}
-                                                  </SelectItem>
-                                                )}
-                                                <SelectItem value="low">
-                                                  {t("settings.apiThinkingLow")}
-                                                </SelectItem>
-                                                <SelectItem value="medium">
-                                                  {t(
-                                                    "settings.apiThinkingMedium",
-                                                  )}
-                                                </SelectItem>
-                                                <SelectItem value="high">
-                                                  {t(
-                                                    "settings.apiThinkingHigh",
-                                                  )}
-                                                </SelectItem>
-                                              </SelectContent>
-                                            </Select>
-                                          </div>
-                                        )}
-                                      </div>
                                         <div className="flex flex-col gap-1">
                                           <label className="text-[11px] font-medium text-fg-muted">
                                             {t("settings.botSoftContextBudget")}

@@ -24,6 +24,7 @@ import {
 import { WarningCircle } from "@phosphor-icons/react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import type {
+  ApiProvidersSettings,
   BotAvatarId,
   BotProfile,
   DriverChoice,
@@ -34,11 +35,11 @@ import type {
 import { basename, cn } from "@/lib/utils";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { BotAvatar } from "./BotAvatar";
-import { BotModelPicker } from "./BotModelPicker";
+import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import {
-  driverSupportsOffReasoning,
-  driverSupportsReasoningEffort,
   isValidModelIdInput,
+  normalizeBotEffort,
+  resolveBotModel,
 } from "@/lib/models";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -128,6 +129,7 @@ export function DriverOptions({
 interface CreateBotDialogProps {
   open: boolean;
   initialDraft?: Partial<BotProfile> | null;
+  apiProviders?: ApiProvidersSettings;
   token: string | null;
   hasToken: boolean;
   defaultDriver: DriverChoice;
@@ -144,6 +146,7 @@ interface CreateBotDialogProps {
 export function CreateBotDialog({
   open,
   initialDraft = null,
+  apiProviders,
   token,
   hasToken,
   defaultDriver,
@@ -248,6 +251,7 @@ export function CreateBotDialog({
     }
   };
 
+  const effectiveModel = resolveBotModel(driver, modelOverride, apiProviders);
   const modelInvalid =
     driver !== "" && driver !== "mock" && !isValidModelIdInput(modelOverride);
 
@@ -277,7 +281,7 @@ export function CreateBotDialog({
         default_repo_path:
           repoChoice === FOLLOW_ACTIVE_PROJECT ? null : repoChoice,
         model_override: driver === "mock" ? "" : modelOverride.trim(),
-        reasoning_effort: driver === "mock" ? "" : reasoningEffort,
+        reasoning_effort: normalizeBotEffort(driver, effectiveModel, reasoningEffort),
       };
       const ok = await onCreateBot(bot);
       if (ok) {
@@ -432,47 +436,20 @@ export function CreateBotDialog({
                   <BotModelPicker
                     driver={driver}
                     value={modelOverride}
-                    onChange={setModelOverride}
+                    onChange={(model) => {
+                      setModelOverride(model);
+                      setReasoningEffort((effort) =>
+                        normalizeBotEffort(driver, resolveBotModel(driver, model, apiProviders), effort),
+                      );
+                    }}
                   />
                 </div>
-                {driverSupportsReasoningEffort(driver) && (
-                  <div className="flex flex-col gap-1.5">
-                    <label className="text-[11px] font-medium text-fg-muted">
-                      {t("settings.botThinkingOverride")}
-                    </label>
-                    <Select
-                      value={reasoningEffort || "__inherit__"}
-                      onValueChange={(v) =>
-                        setReasoningEffort(
-                          v === "__inherit__" ? "" : (v as ReasoningEffort),
-                        )
-                      }
-                    >
-                      <SelectTrigger className="h-8 text-xs">
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="__inherit__">
-                          {t("settings.apiThinkingInherit")}
-                        </SelectItem>
-                        {driverSupportsOffReasoning(driver) && (
-                          <SelectItem value="off">
-                            {t("settings.apiThinkingOff")}
-                          </SelectItem>
-                        )}
-                        <SelectItem value="low">
-                          {t("settings.apiThinkingLow")}
-                        </SelectItem>
-                        <SelectItem value="medium">
-                          {t("settings.apiThinkingMedium")}
-                        </SelectItem>
-                        <SelectItem value="high">
-                          {t("settings.apiThinkingHigh")}
-                        </SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
+                <BotReasoningSelect
+                  driver={driver}
+                  model={effectiveModel}
+                  value={reasoningEffort}
+                  onChange={setReasoningEffort}
+                />
               </div>
             )}
 

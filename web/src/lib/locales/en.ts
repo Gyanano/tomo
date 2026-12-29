@@ -912,6 +912,8 @@ export const en = {
   "settings.apiThinkingLow": "Low",
   "settings.apiThinkingMedium": "Medium",
   "settings.apiThinkingHigh": "High",
+  "settings.apiThinkingXHigh": "Extra High",
+  "settings.effortManagedByModel": "Managed by model",
   "settings.apiTestConnection": "Test connection",
   "settings.apiTesting": "Testing...",
   "settings.apiTestOk": "Connected ({ms} ms)",

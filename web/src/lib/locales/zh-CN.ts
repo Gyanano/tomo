@@ -888,6 +888,8 @@ export const zhCN: Messages = {
   "settings.apiThinkingLow": "低",
   "settings.apiThinkingMedium": "中",
   "settings.apiThinkingHigh": "高",
+  "settings.apiThinkingXHigh": "极高",
+  "settings.effortManagedByModel": "由模型自动调节",
   "settings.apiTestConnection": "测试连接",
   "settings.apiTesting": "测试中...",
   "settings.apiTestOk": "连接成功（{ms} ms）",

@@ -888,6 +888,8 @@ export const zhTW: Messages = {
   "settings.apiThinkingLow": "低",
   "settings.apiThinkingMedium": "中",
   "settings.apiThinkingHigh": "高",
+  "settings.apiThinkingXHigh": "極高",
+  "settings.effortManagedByModel": "由模型自動調節",
   "settings.apiTestConnection": "測試連線",
   "settings.apiTesting": "測試中...",
   "settings.apiTestOk": "連線成功（{ms} ms）",

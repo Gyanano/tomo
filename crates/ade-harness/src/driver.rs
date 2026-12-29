@@ -58,7 +58,7 @@ pub struct TurnStartSpec {
     pub extra_env: BTreeMap<String, String>,
     /// Optional per-Bot model override passed to the CLI harness (e.g. `--model` / `-m`).
     pub model: Option<String>,
-    /// Optional reasoning effort (`low` | `medium` | `high`) passed where supported.
+    /// Optional reasoning effort (`off` | `low` | `medium` | `high` | `xhigh`) where supported.
     pub reasoning_effort: Option<String>,
 }
 
@@ -79,7 +79,17 @@ fn sanitize_reasoning_effort_arg(raw: Option<&str>) -> Option<&'static str> {
         "low" => Some("low"),
         "medium" => Some("medium"),
         "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
         _ => None,
+    }
+}
+
+fn thinking_arg(raw: Option<&str>, off: &'static str) -> Option<&'static str> {
+    let value = raw?.trim();
+    if value.eq_ignore_ascii_case("off") || value.eq_ignore_ascii_case("none") {
+        Some(off)
+    } else {
+        sanitize_reasoning_effort_arg(Some(value))
     }
 }
 
@@ -1019,8 +1029,8 @@ fn build_codex_args_inner(
         common_flags.push(m);
     }
     if let Some(effort) = sanitize_reasoning_effort_arg(spec.reasoning_effort.as_deref()) {
-        common_flags.push("-c".to_string());
-        common_flags.push(format!("model_reasoning_effort=\"{effort}\""));
+        common_flags.push("--effort".to_string());
+        common_flags.push(effort.to_string());
     }
 
     // On Tier 0 (no outer Seatbelt), `codex exec resume` cannot accept `--sandbox read-only`,
@@ -2434,6 +2444,18 @@ pub fn parse_generic_harness_json_line(line: &str) -> (Option<String>, Vec<Actor
     (session_id, events)
 }
 
+/// Split only known legacy presets, preserving custom IDs ending in an effort name.
+pub fn split_legacy_agy_model(model: &str) -> Option<(&str, &str)> {
+    let (base, suffix) = model.rsplit_once('-')?;
+    match (base, suffix) {
+        (
+            "gemini-4-neon" | "gemini-4-carbon" | "gemini-helium" | "gemini-4-hydrogen",
+            "low" | "medium" | "high" | "xhigh",
+        ) => Some((base, suffix)),
+        _ => None,
+    }
+}
+
 /// Builds CLI arguments for `agy` (Antigravity CLI) print mode.
 pub fn build_agy_args(spec: &TurnStartSpec) -> Vec<String> {
     let mode = match spec.role {
@@ -2448,13 +2470,25 @@ pub fn build_agy_args(spec: &TurnStartSpec) -> Vec<String> {
         "--mode".to_string(),
         mode.to_string(),
     ];
-    if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
+    let model = sanitize_model_arg(spec.model.as_deref());
+    let (model, suffix) = match model.as_deref().and_then(split_legacy_agy_model) {
+        Some((base, suffix)) => (Some(base), Some(suffix)),
+        None => (model.as_deref(), None),
+    };
+    let effort = spec
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(suffix);
+    if let Some(m) = model {
         args.push("--model".to_string());
-        args.push(m);
+        args.push(m.to_string());
     }
-    let effort = match spec.reasoning_effort.as_deref().map(str::trim) {
-        Some(e) if e.eq_ignore_ascii_case("off") => Some("none"),
-        other => sanitize_reasoning_effort_arg(other),
+    let effort = match (model, thinking_arg(effort, "none")) {
+        (Some(m), _) if m.starts_with("gemini-pro-orchestrator") => None,
+        (Some("gemini-4-carbon"), Some("xhigh")) => Some("high"),
+        (_, level) => level,
     };
     if let Some(effort) = effort {
         args.push("--effort".to_string());
@@ -2488,6 +2522,10 @@ pub fn build_opencode_args(spec: &TurnStartSpec) -> Vec<String> {
         args.push("--model".to_string());
         args.push(m);
     }
+    if let Some(effort) = sanitize_reasoning_effort_arg(spec.reasoning_effort.as_deref()) {
+        args.push("--variant".to_string());
+        args.push(effort.to_string());
+    }
     if let Some(ref s) = spec.resume {
         if s.harness == "opencode" && !s.session_id.trim().is_empty() {
             args.push("--session".to_string());
@@ -2513,6 +2551,10 @@ pub fn build_pi_args(spec: &TurnStartSpec) -> Vec<String> {
     if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
         args.push("--model".to_string());
         args.push(m);
+    }
+    if let Some(effort) = thinking_arg(spec.reasoning_effort.as_deref(), "off") {
+        args.push("--thinking".to_string());
+        args.push(effort.to_string());
     }
     if let Some(ref s) = spec.resume {
         if s.harness == "pi" && !s.session_id.trim().is_empty() {
@@ -3224,6 +3266,60 @@ mod tests {
     }
 
     #[test]
+    fn agy_normalizes_legacy_models_and_applies_model_effort_limits() {
+        let mut spec = sample_spec(DriverRole::Coder, None);
+        for (id, effort, model, expected) in [
+            ("gemini-4-neon", "xhigh", "gemini-4-neon", Some("xhigh")),
+            ("gemini-4-neon", "off", "gemini-4-neon", Some("none")),
+            ("gemini-4-carbon", "xhigh", "gemini-4-carbon", Some("high")),
+            ("gemini-pro-orchestrator-neon", "high", "gemini-pro-orchestrator-neon", None),
+            ("gemini-pro-orchestrator", "off", "gemini-pro-orchestrator", None),
+            ("gemini-helium-high", "", "gemini-helium", Some("high")),
+            ("gemini-4-carbon-xhigh", " ", "gemini-4-carbon", Some("high")),
+            ("gemini-4-hydrogen-medium", "low", "gemini-4-hydrogen", Some("low")),
+            ("custom-high", "none", "custom-high", Some("none")),
+        ] {
+            spec.model = Some(id.into());
+            spec.reasoning_effort = (!effort.is_empty()).then(|| effort.into());
+            let args = build_agy_args(&spec);
+            assert!(args.windows(2).any(|w| w == ["--model", model]), "{id}");
+            let levels: Vec<_> = args
+                .windows(2)
+                .filter(|w| w[0] == "--effort")
+                .map(|w| w[1].as_str())
+                .collect();
+            assert_eq!(levels, expected.as_slice(), "{id}");
+        }
+    }
+
+    #[test]
+    fn cli_builders_forward_provider_specific_efforts() {
+        let mut spec = sample_spec(DriverRole::Coder, None);
+        spec.reasoning_effort = Some("xhigh".into());
+        assert!(build_claude_args(&spec).windows(2).any(|w| w == ["--effort", "xhigh"]));
+        let fresh = build_codex_args(&spec, SandboxTier::NativeLightweight);
+        assert_eq!(fresh[0], "exec");
+        assert!(fresh.windows(2).any(|w| w == ["--effort", "xhigh"]));
+        spec.resume = Some(SessionRef {
+            harness: "codex".into(),
+            cli_version: "stream-v1".into(),
+            session_id: "thr-1".into(),
+            last_turn: TurnId(1),
+        });
+        let resumed = build_codex_args(&spec, SandboxTier::NativeLightweight);
+        assert_eq!(&resumed[..2], ["exec", "resume"]);
+        assert!(resumed.windows(2).any(|w| w == ["--effort", "xhigh"]));
+
+        spec.resume = None;
+        spec.reasoning_effort = Some("high".into());
+        assert!(build_opencode_args(&spec).windows(2).any(|w| w == ["--variant", "high"]));
+        for (effort, expected) in [("off", "off"), ("none", "off"), ("xhigh", "xhigh")] {
+            spec.reasoning_effort = Some(effort.into());
+            assert!(build_pi_args(&spec).windows(2).any(|w| w == ["--thinking", expected]));
+        }
+    }
+
+    #[test]
     fn cli_builders_forward_safe_model_and_effort_and_reject_unsafe_values() {
         let mut spec = sample_spec(DriverRole::Coder, None);
         spec.model = Some("claude-opus-5-6".to_string());
@@ -3237,9 +3333,7 @@ mod tests {
         spec.reasoning_effort = Some("medium".to_string());
         let codex = build_codex_args_inner(&spec, SandboxTier::NativeLightweight, false);
         assert!(codex.windows(2).any(|w| w == ["-m", "gpt-6.3-astra"]));
-        assert!(codex
-            .windows(2)
-            .any(|w| w == ["-c", "model_reasoning_effort=\"medium\""]));
+        assert!(codex.windows(2).any(|w| w == ["--effort", "medium"]));
 
         spec.model = Some("gemini-2.5-pro".to_string());
         assert!(build_agy_args(&spec)
@@ -3259,7 +3353,7 @@ mod tests {
         assert!(!bad.contains(&"--effort".to_string()));
         let bad_codex = build_codex_args_inner(&spec, SandboxTier::NativeLightweight, false);
         assert!(!bad_codex.contains(&"-m".to_string()));
-        assert!(!bad_codex.contains(&"-c".to_string()));
+        assert!(!bad_codex.contains(&"--effort".to_string()));
     }
 
     fn summaries(events: Vec<ActorEvent>) -> Vec<String> {

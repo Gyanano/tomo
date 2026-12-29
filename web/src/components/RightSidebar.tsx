@@ -73,6 +73,12 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tip } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/sonner";
+import {
+  EFFORT_LABELS,
+  formatModelDisplayLabel,
+  normalizeBotEffort,
+  resolveBotModel,
+} from "@/lib/models";
 import { BotModelPicker } from "./BotModelPicker";
 
 export type RightSidebarTab = "overview" | "workspace" | "skills" | "diff";
@@ -143,6 +149,12 @@ export function RightSidebar({
   const activeBot: BotProfile | null = isBotDm
     ? (botById.get(channelId.slice(4)) ?? null)
     : null;
+
+  const activeEffort = activeBot && normalizeBotEffort(
+    activeBot.driver,
+    resolveBotModel(activeBot.driver, activeBot.model_override, settings?.api_providers),
+    activeBot.reasoning_effort,
+  );
 
   const activeGroup: ChatGroup | null = isGroup
     ? (chatState?.chat_groups.find((g) => `group:${g.id}` === channelId) ??
@@ -483,9 +495,14 @@ export function RightSidebar({
                       {activeBot.model_override?.trim() && (
                         <Badge
                           variant="neutral"
-                          className="max-w-full truncate font-mono text-[10px]"
+                          className="max-w-full truncate text-[10px]"
                         >
-                          {activeBot.model_override.trim()}
+                          {formatModelDisplayLabel(activeBot.driver, activeBot.model_override)}
+                        </Badge>
+                      )}
+                      {activeEffort && (
+                        <Badge variant="neutral">
+                          {t("settings.apiThinkingLabel")} · {t(EFFORT_LABELS[activeEffort])}
                         </Badge>
                       )}
                       <Badge variant="neutral">{activeBot.sandbox_tier}</Badge>
@@ -514,7 +531,15 @@ export function RightSidebar({
                               if (!latest) return;
                               const nextBots = (latest.bots ?? []).map((b) =>
                                 b.id === activeBot.id
-                                  ? { ...b, model_override: nextModel }
+                                  ? {
+                                      ...b,
+                                      model_override: nextModel,
+                                      reasoning_effort: normalizeBotEffort(
+                                        b.driver,
+                                        resolveBotModel(b.driver, nextModel, latest.api_providers),
+                                        b.reasoning_effort,
+                                      ),
+                                    }
                                   : b,
                               );
                               void Promise.resolve(

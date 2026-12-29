@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ade_harness::driver::split_legacy_agy_model;
 use ade_harness::{
     detect_installed_editors, find_on_effective_verify_path, is_secret_env_key, parse_editor_spec, validate_mcp_server_spec,
     ApiVendor, McpServerSpec, McpTransport,
@@ -135,7 +136,7 @@ pub const ALLOWED_BOT_DRIVERS: &[&str] = &[
     "deepseek_api",
     "mock",
 ];
-pub const ALLOWED_REASONING_EFFORTS: &[&str] = &["off", "low", "medium", "high"];
+pub const ALLOWED_REASONING_EFFORTS: &[&str] = &["off", "low", "medium", "high", "xhigh"];
 pub const API_KEY_CLEAR_SENTINEL: &str = "__TOMO_CLEAR_KEY__";
 pub const MAX_MCP_SERVERS: usize = 32;
 pub const MAX_WORKFLOWS: usize = 20;
@@ -1785,7 +1786,7 @@ pub fn validate_settings(
         let effort = cfg.reasoning_effort.trim();
         if !effort.is_empty() && !ALLOWED_REASONING_EFFORTS.contains(&effort) {
             return Err(format!(
-                "api_providers.{key_name}.reasoning_effort '{effort}' is invalid (expected off, low, medium, or high)"
+                "api_providers.{key_name}.reasoning_effort '{effort}' is invalid (expected off, low, medium, high, or xhigh)"
             ));
         }
     }
@@ -1973,7 +1974,7 @@ pub fn validate_settings(
         let effort = bot.reasoning_effort.trim();
         if !effort.is_empty() && !ALLOWED_REASONING_EFFORTS.contains(&effort) {
             return Err(format!(
-                "bot '{id}' reasoning_effort '{effort}' is invalid (expected empty, off, low, medium, or high)"
+                "bot '{id}' reasoning_effort '{effort}' is invalid (expected empty, off, low, medium, high, or xhigh)"
             ));
         }
         if let Some(soft) = bot.soft_context_budget {
@@ -2517,6 +2518,15 @@ pub fn load_settings(path: &Path) -> UserSettings {
                 "clearing legacy invalid bot reasoning_effort during settings load"
             );
             bot.reasoning_effort.clear();
+        }
+        if bot.driver == "agy" {
+            if let Some((base, suffix)) = split_legacy_agy_model(&bot.model_override) {
+                if bot.reasoning_effort.is_empty() {
+                    bot.reasoning_effort = suffix.to_string();
+                }
+                tracing::info!(bot_id = %bot.id, model = base, "migrated legacy agy model suffix");
+                bot.model_override = base.to_string();
+            }
         }
         if bot
             .soft_context_budget
@@ -3272,6 +3282,36 @@ mod tests {
         let mut legacy_lin = UserSettings::default();
         legacy_lin.trackers.linear.team_key = "ENG".to_string();
         assert_eq!(legacy_lin.trackers.linear.effective_team_keys(), vec!["ENG"]);
+    }
+
+    #[test]
+    fn settings_accept_xhigh_for_bots_and_api_providers() {
+        let mut settings = UserSettings::default();
+        settings.bots[0].reasoning_effort = "xhigh".into();
+        settings.api_providers.openai.reasoning_effort = "xhigh".into();
+        validate_settings(&settings, validate_verify_program).unwrap();
+    }
+
+    #[test]
+    fn load_settings_splits_legacy_agy_models_and_preserves_explicit_effort() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let mut settings = UserSettings::default();
+        for (driver, model, effort, expected_model, expected_effort) in [
+            ("agy", "gemini-helium-high", "", "gemini-helium", "high"),
+            ("agy", "gemini-4-neon-low", "xhigh", "gemini-4-neon", "xhigh"),
+            ("agy", "custom-high", "", "custom-high", ""),
+            ("gemini_api", "gemini-helium-high", "", "gemini-helium-high", ""),
+        ] {
+            let bot = &mut settings.bots[0];
+            bot.driver = driver.into();
+            bot.model_override = model.into();
+            bot.reasoning_effort = effort.into();
+            std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+            let loaded = load_settings(&path);
+            assert_eq!(loaded.bots[0].model_override, expected_model);
+            assert_eq!(loaded.bots[0].reasoning_effort, expected_effort);
+        }
     }
 
     #[test]
