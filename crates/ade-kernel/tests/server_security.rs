@@ -2693,6 +2693,7 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
             model_override: String::new(),
             reasoning_effort: String::new(),
             soft_context_budget: None,
+            disabled_builtin_skills: Vec::new(),
         });
     }
 

@@ -197,6 +197,35 @@ export function getAvailableBots(settings: UserSettings | null): BotProfile[] {
   return DEFAULT_BOTS;
 }
 
+/** `DiscoveredSkill.source` of the skills that ship with TOMO. */
+export const BUILTIN_SKILL_SOURCE = "builtin";
+
+/** User skills are opt-in per Bot. Built-in skills are on unless the Bot disables them. */
+export function isBotSkillEnabled(
+  bot: BotProfile,
+  skillName: string,
+  builtin: boolean,
+): boolean {
+  return builtin
+    ? !(bot.disabled_builtin_skills ?? []).includes(skillName)
+    : (bot.skills ?? []).includes(skillName);
+}
+
+export function withBotSkill(
+  bot: BotProfile,
+  skillName: string,
+  enabled: boolean,
+  builtin: boolean,
+): BotProfile {
+  const list = new Set(builtin ? bot.disabled_builtin_skills : bot.skills);
+  if (enabled === builtin) list.delete(skillName);
+  else list.add(skillName);
+  // Sorted so that switching a skill off and on again leaves no unsaved change.
+  return builtin
+    ? { ...bot, disabled_builtin_skills: Array.from(list).sort() }
+    : { ...bot, skills: Array.from(list) };
+}
+
 export function getEnabledBots(settings: UserSettings | null): BotProfile[] {
   return getAvailableBots(settings).filter((b) => b.enabled);
 }

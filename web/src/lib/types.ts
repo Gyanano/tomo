@@ -39,6 +39,8 @@ export interface BotProfile {
   model_override?: string;
   reasoning_effort?: "" | ReasoningEffort;
   soft_context_budget?: number | null;
+  /** Built-in skills switched off for this Bot. Empty or missing means all are on. */
+  disabled_builtin_skills?: string[];
 }
 
 export interface AttemptMeta {
@@ -397,6 +399,67 @@ export interface ChatMessage {
   attachments?: ChatAttachmentRef[];
   comparison?: OptionComparisonRecord | null;
   source_message_id?: number;
+  /** Set on slash command feedback cards. Such messages never enter a model prompt. */
+  system_event?: ChatSystemEvent | null;
+}
+
+export type ContextResetCommand = "new" | "clear";
+
+export type ChatSystemEvent =
+  | {
+      kind: "compact";
+      compacted_count: number;
+      tokens_before: number;
+      tokens_after: number;
+      summary: string;
+    }
+  | {
+      kind: "context_reset";
+      command: ContextResetCommand;
+      previous_floor_id: number | null;
+      previous_summary: string | null;
+      previous_compacted_up_to_message_id: number | null;
+      previous_compacted_count: number | null;
+      restored: boolean;
+    }
+  | { kind: "context_restored"; restored_from_message_id: number }
+  | { kind: "remembered"; bot_id: string; note: string };
+
+export type ActionProposalKind =
+  | {
+      type: "contract_update";
+      contract_id: string;
+      title: string;
+      content: string;
+      expected_sha256: string;
+    }
+  | {
+      type: "request_review";
+      attempt_id: number;
+      reviewer_bot_id: string | null;
+      reason: string;
+    }
+  | {
+      type: "create_schedule";
+      name: string;
+      prompt: string;
+      schedule_kind: ScheduleKind;
+      bot_id: string | null;
+    };
+
+/** An action a Bot asked for. It takes effect only after the user confirms it. */
+export interface ActionProposalRecord {
+  id: string;
+  channel_id: string;
+  work_item_id?: number | null;
+  attempt_id?: number | null;
+  creator_bot_id?: string | null;
+  kind: ActionProposalKind;
+  summary: string;
+  status: "pending" | "confirmed" | "dismissed";
+  /** Why the last confirmation failed. The proposal stays pending in that case. */
+  error?: string | null;
+  created_at_ms: number;
 }
 
 export interface SpecialistSpec {
@@ -431,6 +494,9 @@ export interface ChatStateResponse {
   messages: Record<string, ChatMessage[]>;
   channel_budgets?: Record<string, ContextBudgetSnapshot>;
   bot_proposals?: BotProposalRecord[];
+  /** Last message ID excluded from each channel's context by `/new` or `/clear`. */
+  channel_context_floor?: Record<string, number>;
+  action_proposals?: ActionProposalRecord[];
 }
 
 export interface SendChatMessageBody {
@@ -864,7 +930,30 @@ export interface ContextBudgetSnapshot {
 export interface CompactChannelResponse {
   ok: boolean;
   compacted: boolean;
+  /** Messages folded into the summary by this call. */
+  compacted_now: number;
+  tokens_before: number;
+  tokens_after: number;
+  summary: string | null;
   budget: ContextBudgetSnapshot;
+  chat_state: ChatStateResponse;
+}
+
+export interface ResetChatResponse {
+  ok: boolean;
+  reset_message: ChatMessage;
+  chat_state: ChatStateResponse;
+}
+
+export interface RestoreChatContextResponse {
+  ok: boolean;
+  restored_message: ChatMessage;
+  chat_state: ChatStateResponse;
+}
+
+export interface ActionProposalResponse {
+  ok: boolean;
+  proposal: ActionProposalRecord | null;
   chat_state: ChatStateResponse;
 }
 

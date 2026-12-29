@@ -158,7 +158,7 @@ pub fn build_deterministic_summary(
     if let Some(prev) = existing_summary.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(prev.to_string());
     }
-    for msg in messages {
+    for msg in messages.iter().filter(|m| m.system_event.is_none()) {
         let single_line = msg
             .content
             .split_whitespace()
@@ -187,7 +187,14 @@ pub fn build_deterministic_summary(
     format!("...[earlier compacted]\n{trimmed}")
 }
 
-/// Computes the live context budget snapshot for a single chat channel.
+/// True when `msg` may enter a model prompt: it is newer than the channel's context floor and is
+/// not a system event card.
+pub fn is_context_message(msg: &ChatMessage, context_floor_id: u64) -> bool {
+    msg.id > context_floor_id && msg.system_event.is_none()
+}
+
+/// Computes the live context budget snapshot for a single chat channel. Messages at or below
+/// `context_floor_id` and system events are ignored.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_channel_budget(
     channel_id: &str,
@@ -198,12 +205,18 @@ pub fn compute_channel_budget(
     model: &str,
     auto_compact_threshold: u8,
     soft_budget_override: Option<u64>,
+    context_floor_id: u64,
 ) -> ContextBudgetSnapshot {
     let cutoff = summary.map(|s| s.compacted_up_to_message_id).unwrap_or(0);
     let mut estimated_tokens = summary
         .map(|s| estimate_tokens(&s.summary))
         .unwrap_or(0);
-    for msg in messages {
+    let mut message_count = 0usize;
+    for msg in messages
+        .iter()
+        .filter(|m| is_context_message(m, context_floor_id))
+    {
+        message_count += 1;
         if msg.id > cutoff {
             estimated_tokens = estimated_tokens.saturating_add(estimate_tokens(&msg.content) + 8);
         }
@@ -222,7 +235,7 @@ pub fn compute_channel_budget(
         estimated_tokens,
         context_window,
         usage_ratio,
-        message_count: messages.len(),
+        message_count,
         compacted_count: summary.map(|s| s.compacted_message_count).unwrap_or(0),
         has_summary: summary.is_some(),
         summary_updated_at_ms: summary.map(|s| s.updated_at_ms),
@@ -245,6 +258,7 @@ pub fn compute_channel_budget(
 
 /// Compacts older uncompacted messages while keeping the latest `keep_recent` messages verbatim.
 /// Returns `Some(new_summary)` if compaction ran, or `None` if nothing needed compacting.
+/// Messages at or below `context_floor_id` and system events are ignored.
 #[allow(clippy::too_many_arguments)]
 pub fn compact_channel_messages(
     channel_id: &str,
@@ -256,7 +270,12 @@ pub fn compact_channel_messages(
     threshold_pct: u8,
     force: bool,
     soft_budget_override: Option<u64>,
+    context_floor_id: u64,
 ) -> Option<ChannelCompactionSummary> {
+    let messages: Vec<&ChatMessage> = messages
+        .iter()
+        .filter(|m| is_context_message(m, context_floor_id))
+        .collect();
     if messages.len() <= keep_recent {
         return None;
     }
@@ -265,7 +284,7 @@ pub fn compact_channel_messages(
     let uncompacted_slice: Vec<ChatMessage> = messages[..eligible_end]
         .iter()
         .filter(|m| m.id > cutoff)
-        .cloned()
+        .map(|m| (*m).clone())
         .collect();
     if uncompacted_slice.is_empty() {
         return None;
@@ -334,7 +353,7 @@ pub fn parse_usage_tokens_from_summary(summary: &str) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::ChatRole;
+    use crate::chat::{ChatRole, ChatSystemEvent};
 
     fn mk_msg(id: u64, author: &str, content: &str) -> ChatMessage {
         ChatMessage {
@@ -352,7 +371,41 @@ mod tests {
             attachments: vec![],
             comparison: None,
             source_message_id: None,
+            system_event: None,
         }
+    }
+
+    #[test]
+    fn context_floor_and_system_events_are_excluded_from_budget_and_compaction() {
+        let mut msgs: Vec<ChatMessage> = (1..=30)
+            .map(|i| mk_msg(i, "user", &format!("Decision number {i:02}")))
+            .collect();
+        msgs[24].system_event = Some(ChatSystemEvent::Remembered {
+            bot_id: "arch".into(),
+            note: "event".into(),
+        });
+        let budget = |floor: u64| {
+            compute_channel_budget(
+                "bot:arch", &msgs, None, None, "claude", "", 75, None, floor,
+            )
+        };
+        assert_eq!(budget(0).message_count, 29);
+        assert_eq!(budget(20).message_count, 9);
+        assert!(budget(20).estimated_tokens < budget(0).estimated_tokens);
+        assert_eq!(budget(30).estimated_tokens, 0);
+
+        let compact = |floor: u64| {
+            compact_channel_messages(
+                "bot:arch", &msgs, None, 2, "claude", "", 75, true, None, floor,
+            )
+        };
+        let compacted = compact(20).expect("7 messages above the floor are eligible");
+        assert_eq!(compacted.compacted_message_count, 7);
+        assert_eq!(compacted.compacted_up_to_message_id, 28);
+        assert!(!compacted.summary.contains("Decision number 20"));
+        assert!(compacted.summary.contains("Decision number 21"));
+        assert!(!compacted.summary.contains("Decision number 25"));
+        assert!(compact(30).is_none());
     }
 
     #[test]
@@ -368,7 +421,7 @@ mod tests {
         let msgs: Vec<ChatMessage> = (1..=45)
             .map(|i| mk_msg(i, "user", &format!("Decision point number {i}")))
             .collect();
-        let compacted = compact_channel_messages("bot:arch", &msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false, None)
+        let compacted = compact_channel_messages("bot:arch", &msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false, None, 0)
             .expect("should compact when uncompacted >= 40");
         assert_eq!(compacted.compacted_up_to_message_id, 35);
         assert_eq!(compacted.compacted_message_count, 35);
@@ -385,6 +438,7 @@ mod tests {
             "claude-sonnet-4-6",
             75,
             None,
+            0,
         );
         assert!(snap.has_summary);
         assert_eq!(snap.compacted_count, 35);
@@ -405,6 +459,7 @@ mod tests {
             "claude-sonnet-4-6",
             75,
             None,
+            0,
         );
         assert_eq!(router.budget_kind, "router");
         assert_eq!(router.context_window, SUPERAGENT_ROUTER_SOFT_BUDGET);
@@ -419,6 +474,7 @@ mod tests {
             "claude-sonnet-4-6",
             75,
             Some(2_000_000),
+            0,
         );
         assert_eq!(clamped_up.context_window, 1_000_000);
         assert_eq!(clamped_up.soft_context_budget, Some(1_000_000));
@@ -433,6 +489,7 @@ mod tests {
             "claude-sonnet-4-6",
             75,
             Some(64_000),
+            0,
         );
         assert_eq!(clamped_down.context_window, 64_000);
         assert_eq!(clamped_down.soft_context_budget, Some(64_000));
@@ -451,6 +508,7 @@ mod tests {
             75,
             false,
             None,
+            0,
         );
         assert!(router_compacted.is_some());
     }

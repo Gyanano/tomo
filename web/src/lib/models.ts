@@ -235,6 +235,11 @@ export const SOFT_CONTEXT_BUDGET_OPTIONS = [
   64_000, 128_000, 200_000, 400_000,
 ] as const;
 
+/** Token count for usage labels, e.g. `950` or `12.3k`. */
+export function formatTokenCount(tokens: number): string {
+  return tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : String(tokens);
+}
+
 export function formatContextK(tokens: number): string {
   if (tokens >= 1_000_000) {
     return `${(tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1)}M`;

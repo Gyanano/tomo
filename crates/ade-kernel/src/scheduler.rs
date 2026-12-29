@@ -32,13 +32,7 @@ const SCHEDULER_TICK_SECS: u64 = 15;
 #[cfg(unix)]
 static SCHEDULES_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ScheduleKind {
-    Daily { hour: u8, minute: u8 },
-    Weekly { weekday: u8, hour: u8, minute: u8 },
-    IntervalMinutes { every_minutes: u32 },
-}
+pub use crate::schedule_kind::ScheduleKind;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledJob {
@@ -1434,9 +1428,29 @@ pub async fn create_schedule(
         ));
     }
 
+    let job = build_job(generate_schedule_id(), req)?;
+    let mounted = pool.mounted_repo_paths().await;
+    let job = insert_job(
+        &pool.schedules,
+        &pool.schedules_write_lock,
+        &pool.schedules_path,
+        mounted,
+        job,
+    )
+    .await?;
+    Ok(Json(ScheduleJobResponse { job }))
+}
+
+/// Builds and validates a job from a create request.
+pub(crate) fn build_job(
+    id: String,
+    req: CreateScheduleRequest,
+) -> Result<ScheduledJob, (StatusCode, String)> {
     let now = now_ms();
+    // Validate before computing the next run, which assumes in-range times.
+    validate_schedule_kind(&req.schedule_kind).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let job = ScheduledJob {
-        id: generate_schedule_id(),
+        id,
         name: req.name.trim().to_string(),
         enabled: req.enabled,
         prompt: req.prompt.trim().to_string(),
@@ -1456,10 +1470,24 @@ pub async fn create_schedule(
         created_at_ms: now,
     };
     validate_job(&job).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    Ok(job)
+}
 
-    let _write_guard = pool.schedules_write_lock.lock().await;
+/// Persists `job` and publishes it to the live store. A job whose ID already exists is returned
+/// unchanged, so callers with a stable ID can retry safely.
+pub(crate) async fn insert_job(
+    schedules: &tokio::sync::Mutex<ScheduleStore>,
+    write_lock: &tokio::sync::Mutex<()>,
+    path: &Path,
+    mounted_repos: Vec<PathBuf>,
+    job: ScheduledJob,
+) -> Result<ScheduledJob, (StatusCode, String)> {
+    let _write_guard = write_lock.lock().await;
     let next_store = {
-        let store = pool.schedules.lock().await;
+        let store = schedules.lock().await;
+        if let Some(existing) = store.jobs.iter().find(|j| j.id == job.id) {
+            return Ok(existing.clone());
+        }
         if store.jobs.len() >= MAX_SCHEDULE_JOBS {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -1471,12 +1499,19 @@ pub async fn create_schedule(
         next
     };
 
-    persist_schedules(&pool, next_store.clone())
+    let to_save = next_store.clone();
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || to_save.save_atomic(&path, &mounted_repos))
         .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("schedule save task failed: {e}"),
+            )
+        })?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    *pool.schedules.lock().await = next_store;
-
-    Ok(Json(ScheduleJobResponse { job }))
+    *schedules.lock().await = next_store;
+    Ok(job)
 }
 
 pub async fn update_schedule(
@@ -1814,6 +1849,7 @@ mod tests {
             model_override: String::new(),
             reasoning_effort: String::new(),
             soft_context_budget: None,
+            disabled_builtin_skills: Vec::new(),
         });
         let pool = RepoPool::new(
             "sched-token-999".to_string(),

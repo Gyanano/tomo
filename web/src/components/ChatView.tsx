@@ -1,8 +1,17 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { motion } from "motion/react";
 import {
   Archive,
   ArrowRight,
+  ArrowUp,
   Plus,
   CaretDown,
   CheckCircle,
@@ -15,6 +24,7 @@ import {
   PlugCharging,
   Sparkle,
   SpinnerGap,
+  Terminal,
   Trash,
   UploadSimple,
   WarningCircle,
@@ -35,10 +45,12 @@ import type {
   ChatGroup,
   ChatMessage,
   ChatStateResponse,
+  ContextResetCommand,
   DispatchPlanRecord,
   DiscoveredSkill,
   InboxItem,
   OptionComparisonRecord,
+  ReasoningEffort,
   SuperAgentRouterMode,
   UserSettings,
   ViewsSnapshot,
@@ -46,11 +58,20 @@ import type {
 import { toast } from "@/components/ui/sonner";
 import { translateDriver, useI18n } from "@/lib/i18n";
 import {
+  BUILTIN_SKILL_SOURCE,
   getAvailableBots,
   getInstalledRealProviders,
   isBotProviderAvailable,
+  isBotSkillEnabled,
   resolveBotForAttempt,
 } from "@/lib/bots";
+import { formatTokenCount } from "@/lib/models";
+import {
+  filterSlashCommands,
+  isSlashCommandAvailable,
+  matchSlashCommand,
+  type SlashCommand,
+} from "@/lib/slashCommands";
 import {
   formatRelativeTime,
   humanizeAttemptSummary,
@@ -72,6 +93,12 @@ import { cn, formatClock } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
+import {
+  ActionProposalCard,
+  BotModelDialog,
+  ChannelStatusCard,
+  SystemEventCard,
+} from "./ChatCommandCards";
 import { AttachmentPreview } from "./AttachmentPreview";
 import { RichUserMessage, stripAttachmentMarkers } from "./RichUserMessage";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -102,8 +129,10 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { Kbd } from "@/components/ui/kbd";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { Separator } from "@/components/ui/separator";
 import { Tip } from "@/components/ui/tooltip";
 import {
   Collapsible,
@@ -122,6 +151,7 @@ import {
   ConversationContent,
   ConversationEmptyState,
   ConversationScrollButton,
+  useConversation,
 } from "@/components/ai/conversation";
 import {
   Message,
@@ -226,6 +256,49 @@ function formatByteSize(bytes: number): string {
 const MAX_ATTACHMENTS = 8;
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
+/** Messages shown at first, and added by each "load earlier" click. */
+const MESSAGE_PAGE_SIZE = 30;
+
+const EMPTY_MESSAGES: ChatMessage[] = [];
+
+type SlashItem = {
+  key: string;
+  label: string;
+  subtitle: string;
+  disabled: boolean;
+  badge?: string;
+} & (
+  | { kind: "command"; command: SlashCommand }
+  | { kind: "skill" | "mcp"; id: string }
+);
+
+const SLASH_GROUP_LABELS = {
+  command: "chat.slashGroupCommands",
+  skill: "chat.slashGroupSkills",
+  mcp: "chat.slashGroupConnectors",
+} as const;
+
+/** Row callbacks with a stable identity, so memoized rows skip re-renders while the user types. */
+interface ChatRowHandlers {
+  onConfirmDispatch: (messageId: number) => void;
+  onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
+  onApprove: (item: InboxItem) => void;
+  onVerifyMerge: (attemptId: number) => void;
+  onOpenVerifyMerge?: (attemptId: number) => void;
+  onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  onPreviewImage: (src: string, filename: string, bytes: number) => void;
+  onRestoreContext?: (channelId: string, messageId: number) => Promise<void>;
+}
+
+function hasLinkedWorkItems(message: ChatMessage): boolean {
+  return (
+    (message.linked_work_item_ids ?? []).length > 0 ||
+    (message.dispatch?.steps ?? []).some(
+      (step) => typeof step.work_item_id === "number",
+    )
+  );
+}
+
 interface ChatViewProps {
   drafts: Record<string, string>;
   setDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
@@ -257,6 +330,25 @@ interface ChatViewProps {
   onApprove: (item: InboxItem) => void;
   onVerifyMerge: (attemptId: number) => void;
   onCompactChannel?: (channelId: string) => Promise<void>;
+  onResetChannel?: (
+    channelId: string,
+    command: ContextResetCommand,
+  ) => Promise<void>;
+  onRestoreContext?: (channelId: string, messageId: number) => Promise<void>;
+  /** Resolves to `false` when the note was not saved. */
+  onRememberNote?: (
+    botId: string,
+    note: string,
+    channelId: string,
+  ) => Promise<boolean>;
+  /** Resolves to `false` when the settings were not saved. */
+  onUpdateBotModel?: (
+    botId: string,
+    model: string,
+    effort: "" | ReasoningEffort,
+  ) => Promise<boolean>;
+  onConfirmActionProposal?: (proposalId: string) => Promise<void>;
+  onDismissActionProposal?: (proposalId: string) => Promise<void>;
   threads?: ThreadSummary[];
   activeSessionWorkItemId?: number | null;
   onSelectSession?: (workItemId: number | null) => void;
@@ -299,6 +391,12 @@ export function ChatView({
   onApprove,
   onVerifyMerge,
   onCompactChannel,
+  onResetChannel,
+  onRestoreContext,
+  onRememberNote,
+  onUpdateBotModel,
+  onConfirmActionProposal,
+  onDismissActionProposal,
   threads = [],
   activeSessionWorkItemId = null,
   onSelectSession,
@@ -335,6 +433,23 @@ export function ChatView({
       setConfirmingProposalId(null);
     }
   };
+  const channelActionProposals = useMemo(
+    () =>
+      (chatState?.action_proposals ?? []).filter(
+        (p) => p.status === "pending" && p.channel_id === channelId,
+      ),
+    [chatState?.action_proposals, channelId],
+  );
+  /** Channels whose local `/status` card is open. */
+  const [statusOpen, setStatusOpen] = useState<Record<string, boolean>>({});
+  const showStatus = Boolean(statusOpen[channelId]);
+  const [modelDialogBotId, setModelDialogBotId] = useState<string | null>(null);
+  // Rows are memoized, so relative timestamps need their own refresh signal.
+  const [minuteTick, setMinuteTick] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setMinuteTick((n) => n + 1), 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
   // Per-channel draft & inline token state (F-20) so switching channels never leaks state.
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -458,7 +573,70 @@ export function ChatView({
     [isBotDm, botById, channelId],
   );
 
-  const messages = chatState?.messages[channelId] ?? [];
+  // The header and composer follow `channelId` at once. The message list renders in the background,
+  // also on first mount, so a long history never blocks the click.
+  const deferredChannelId = useDeferredValue<string | null>(channelId, null);
+  // Without a token the state can never load, so show the empty channel instead of a spinner.
+  const isLoadingChannel =
+    deferredChannelId !== channelId || (chatState === null && hasToken);
+  const messages = chatState?.messages[channelId] ?? EMPTY_MESSAGES;
+
+  const [messageWindow, setMessageWindow] = useState({
+    channelId,
+    count: MESSAGE_PAGE_SIZE,
+  });
+  const visibleCount =
+    messageWindow.channelId === channelId
+      ? messageWindow.count
+      : MESSAGE_PAGE_SIZE;
+  const hiddenCount = Math.max(0, messages.length - visibleCount);
+  const visibleMessages = useMemo(
+    () => (hiddenCount > 0 ? messages.slice(hiddenCount) : messages),
+    [messages, hiddenCount],
+  );
+
+  const latestHandlers: ChatRowHandlers = {
+    onConfirmDispatch: (messageId) => void onConfirmDispatch(messageId),
+    onOpenWorkItem,
+    onApprove,
+    onVerifyMerge,
+    onOpenVerifyMerge,
+    onAdoptDecision,
+    onPreviewImage: (src, filename, bytes) =>
+      setPreviewModal({ label: filename, filename, bytes, kind: "image", src }),
+    onRestoreContext,
+  };
+  const latestHandlersRef = useRef(latestHandlers);
+  useLayoutEffect(() => {
+    latestHandlersRef.current = latestHandlers;
+  });
+  // Rows check whether an optional handler exists, so a missing one must stay missing.
+  const hasOpenVerifyMerge = onOpenVerifyMerge !== undefined;
+  const hasAdoptDecision = onAdoptDecision !== undefined;
+  const hasRestoreContext = onRestoreContext !== undefined;
+  const rowHandlers = useMemo<ChatRowHandlers>(() => {
+    const latest = () => latestHandlersRef.current;
+    return {
+      onConfirmDispatch: (id) => latest().onConfirmDispatch(id),
+      onOpenWorkItem: (wid, aid) => latest().onOpenWorkItem(wid, aid),
+      onApprove: (item) => latest().onApprove(item),
+      onVerifyMerge: (aid) => latest().onVerifyMerge(aid),
+      onOpenVerifyMerge: hasOpenVerifyMerge
+        ? (aid) => latest().onOpenVerifyMerge?.(aid)
+        : undefined,
+      onAdoptDecision: hasAdoptDecision
+        ? (aid) => latest().onAdoptDecision?.(aid)
+        : undefined,
+      onPreviewImage: (src, filename, bytes) =>
+        latest().onPreviewImage(src, filename, bytes),
+      onRestoreContext: hasRestoreContext
+        ? async (cid, id) => {
+            await latest().onRestoreContext?.(cid, id);
+          }
+        : undefined,
+    };
+  }, [hasOpenVerifyMerge, hasAdoptDecision, hasRestoreContext]);
+
   // The stored message can arrive before the reply does. Drop the local copy then.
   const optimisticMessage =
     optimisticSend &&
@@ -699,12 +877,72 @@ export function ChatView({
     setPreviewModal((prev) => (prev?.pendingAttId === attId ? null : prev));
   };
 
+  const rememberNote = async (botId: string, note: string) => {
+    if (!onRememberNote) return;
+    const cid = channelId;
+    const originRepo = repoPath;
+    setDraftForChannel(cid, "");
+    const saved = await onRememberNote(botId, note, cid);
+    if (saved || !mountedRef.current || activeRepoRef.current !== originRepo) {
+      return;
+    }
+    setDraftForChannel(cid, (current) =>
+      current.trim() ? current : `/remember ${note}`,
+    );
+  };
+
+  /** Runs a native command. It never reaches the model. */
+  const runSlashCommand = (command: SlashCommand, argument = "") => {
+    const cid = channelId;
+    setSlashQuery(null);
+    if (!hasToken) return;
+    if (!isSlashCommandAvailable(command, cid)) {
+      toast.info(t("chat.cmdBotOnly", { command: `/${command.id}` }));
+      return;
+    }
+    if (command.id === "remember") {
+      if (argument && activeBot) {
+        void rememberNote(activeBot.id, argument);
+      } else {
+        toast.info(t("chat.cmdRememberHint"));
+      }
+      return;
+    }
+    // Only a draft that holds the command itself is cleared, never text typed for a message.
+    setDraftForChannel(cid, (prev) => (prev.trim().startsWith("/") ? "" : prev));
+    switch (command.id) {
+      case "compact":
+        void onCompactChannel?.(cid);
+        break;
+      case "new":
+      case "clear":
+        void onResetChannel?.(cid, command.id);
+        break;
+      case "stop":
+        if (sending && onStopMessage) onStopMessage(cid);
+        else toast.info(t("chat.cmdStopIdle"));
+        break;
+      case "status":
+        setStatusOpen((prev) => ({ ...prev, [cid]: true }));
+        break;
+      case "model":
+        if (activeBot) setModelDialogBotId(activeBot.id);
+        break;
+    }
+  };
+
   const handleSubmit = async () => {
     const cid = channelId;
     const originRepo = repoPath;
     const scopeKey = `${originRepo ?? ""}::${cid}`;
     const rawDraft = drafts[cid] ?? "";
     const attachments = channelAttachments[cid] ?? [];
+    // Checked before the busy guards below, because `/stop` has to work during a reply.
+    const native = attachments.length === 0 ? matchSlashCommand(rawDraft) : null;
+    if (native) {
+      runSlashCommand(native.command, native.argument);
+      return;
+    }
     const fileIndexById = new Map<string, number>();
     let fileSeq = 0;
     for (const a of attachments) {
@@ -848,19 +1086,33 @@ export function ChatView({
     );
   }, [activeBot?.driver, settings?.default_driver]);
 
-  const slashItems = useMemo(() => {
+  // A command replaces the whole message, so none are offered in the middle of other text.
+  const trimmedDraft = draft.trim();
+  const canOfferCommands =
+    slashQuery !== null &&
+    (trimmedDraft === "" || trimmedDraft === `/${slashQuery}`);
+
+  const slashItems = useMemo<SlashItem[]>(() => {
     if (slashQuery === null) return [];
     const q = slashQuery.trim().toLowerCase();
-    const out: Array<{
-      key: string;
-      kind: "skill" | "mcp";
-      id: string;
-      label: string;
-      subtitle: string;
-      disabled: boolean;
-      badge?: string;
-    }> = [];
+    const out: SlashItem[] = [];
+    if (canOfferCommands) {
+      for (const command of filterSlashCommands(channelId, slashQuery, t)) {
+        out.push({
+          key: `command:${command.id}`,
+          kind: "command",
+          command,
+          label: `/${command.id}`,
+          subtitle: t(command.descriptionKey),
+          disabled: false,
+        });
+      }
+    }
     for (const sk of skillsCatalog) {
+      const builtin = sk.source === BUILTIN_SKILL_SOURCE;
+      const isEnabledOnBot =
+        activeBot !== null && isBotSkillEnabled(activeBot, sk.name, builtin);
+      if (builtin && activeBot && !isEnabledOnBot) continue;
       if (
         q &&
         !sk.name.toLowerCase().includes(q) &&
@@ -868,9 +1120,6 @@ export function ChatView({
       ) {
         continue;
       }
-      const isEnabledOnBot = Boolean(
-        activeBot?.skills?.includes(sk.name),
-      );
       out.push({
         key: `skill:${sk.name}`,
         kind: "skill",
@@ -878,7 +1127,11 @@ export function ChatView({
         label: `/${sk.name}`,
         subtitle: sk.description || sk.source,
         disabled: false,
-        badge: isEnabledOnBot ? undefined : t("chat.slashPromptOnly"),
+        badge: builtin
+          ? t("skills.builtinBadge")
+          : isEnabledOnBot
+            ? undefined
+            : t("chat.slashPromptOnly"),
       });
     }
     for (const srv of settings?.mcp_servers ?? []) {
@@ -903,7 +1156,16 @@ export function ChatView({
       });
     }
     return out;
-  }, [slashQuery, skillsCatalog, settings?.mcp_servers, activeBot?.skills, botSupportsMcpInjection, t]);
+  }, [
+    slashQuery,
+    canOfferCommands,
+    channelId,
+    skillsCatalog,
+    settings?.mcp_servers,
+    activeBot,
+    botSupportsMcpInjection,
+    t,
+  ]);
 
   useEffect(() => {
     if (slashQuery === null) return;
@@ -919,8 +1181,19 @@ export function ChatView({
       ?.scrollIntoView({ block: "nearest" });
   }, [mentionQuery, mentionIndex, filteredMentions.length]);
 
-  const insertSlashItem = (item: (typeof slashItems)[number]) => {
+  const pickSlashItem = (item: SlashItem) => {
     if (item.disabled) return;
+    if (item.kind === "command") {
+      if (!item.command.takesArgument) {
+        runSlashCommand(item.command);
+        return;
+      }
+      // Focus first: the editor moves the caret to the end only while it is focused.
+      editorRef.current?.focus();
+      setDraftForChannel(channelId, `/${item.command.id} `);
+      setSlashQuery(null);
+      return;
+    }
     const encoded =
       item.kind === "skill"
         ? encodeSkillToken(item.id)
@@ -1310,12 +1583,24 @@ export function ChatView({
       ) : (
         <>
           {/* Stream */}
+          {isLoadingChannel ? (
+            <div
+              data-testid="chat-loading"
+              role="status"
+              className="flex min-h-0 flex-1 items-center justify-center gap-2 text-xs text-fg-muted"
+            >
+              <SpinnerGap className="h-4 w-4 animate-spin" />
+              <span>{t("chat.loadingMessages")}</span>
+            </div>
+          ) : (
           <Conversation
-            itemCount={messages.length + (optimisticMessage ? 1 : 0)}
+            key={channelId}
+            itemCount={
+              messages.length + (optimisticMessage ? 1 : 0) + (showStatus ? 1 : 0)
+            }
             autoStick
           >
             <ConversationContent
-              key={channelId}
               className={
                 messages.length === 0 &&
                 !optimisticMessage &&
@@ -1324,6 +1609,15 @@ export function ChatView({
                   : undefined
               }
             >
+              <LoadEarlierMessages
+                hiddenCount={hiddenCount}
+                onLoad={() =>
+                  setMessageWindow({
+                    channelId,
+                    count: visibleCount + MESSAGE_PAGE_SIZE,
+                  })
+                }
+              />
               {messages.length === 0 && optimisticMessage ? null : messages.length ===
                   0 &&
                 isBotDm &&
@@ -1413,60 +1707,73 @@ export function ChatView({
                   </div>
                 </div>
               ) : (
-                messages.map((msg) => (
-                  <motion.div
-                    key={msg.id}
-                    initial={{ opacity: 0, y: 5 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={LIVE_EVENT_TRANSITION}
-                  >
+                visibleMessages.map((msg) => {
+                  if (msg.system_event) {
+                    return (
+                      <SystemEventCard
+                        key={msg.id}
+                        message={msg}
+                        botById={botById}
+                        hasToken={hasToken}
+                        onRestoreContext={rowHandlers.onRestoreContext}
+                      />
+                    );
+                  }
+                  // Only rows with task cards read live task state, so only they follow it.
+                  const linked = hasLinkedWorkItems(msg);
+                  return (
                     <ChatMessageRow
+                      key={msg.id}
                       message={msg}
-                      views={views}
-                      settings={settings}
+                      views={linked ? views : null}
+                      settings={linked ? settings : null}
                       botById={botById}
                       bots={allBots}
                       token={token}
                       repoPath={repoPath}
                       hasToken={hasToken}
                       confirming={Boolean(confirmingIds[msg.id])}
-                      busyAction={busyAction}
-                      onConfirmDispatch={() => void onConfirmDispatch(msg.id)}
-                      onOpenWorkItem={onOpenWorkItem}
-                      onApprove={onApprove}
-                      onVerifyMerge={onVerifyMerge}
-                      onOpenVerifyMerge={onOpenVerifyMerge}
-                      onAdoptDecision={onAdoptDecision}
-                      onPreviewImage={(src, filename, bytes) =>
-                        setPreviewModal({
-                          label: filename,
-                          filename,
-                          bytes,
-                          kind: "image",
-                          src,
-                        })
-                      }
+                      busyAction={linked ? busyAction : null}
+                      minuteTick={minuteTick}
+                      handlers={rowHandlers}
                     />
-                  </motion.div>
-                ))
+                  );
+                })
               )}
 
               {optimisticMessage && (
-                <Message from="user">
-                  <div
-                    data-testid="optimistic-user-message"
-                    aria-busy="true"
-                    className="flex min-w-0 max-w-full flex-1 flex-col items-end opacity-70"
-                  >
-                    <RichUserMessage
-                      text={optimisticMessage.text}
-                      attachments={optimisticMessage.attachments}
-                      token={token}
-                      repoPath={repoPath}
-                      bots={allBots}
-                    />
-                  </div>
-                </Message>
+                <motion.div
+                  initial={{ opacity: 0, y: 5 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={LIVE_EVENT_TRANSITION}
+                >
+                  <Message from="user">
+                    <div
+                      data-testid="optimistic-user-message"
+                      aria-busy="true"
+                      className="flex min-w-0 max-w-full flex-1 flex-col items-end opacity-70"
+                    >
+                      <RichUserMessage
+                        text={optimisticMessage.text}
+                        attachments={optimisticMessage.attachments}
+                        token={token}
+                        repoPath={repoPath}
+                        bots={allBots}
+                      />
+                    </div>
+                  </Message>
+                </motion.div>
+              )}
+
+              {showStatus && (
+                <ChannelStatusCard
+                  bot={activeBot}
+                  budget={chatState?.channel_budgets?.[channelId] ?? null}
+                  settings={settings}
+                  onDismiss={() =>
+                    setStatusOpen((prev) => ({ ...prev, [channelId]: false }))
+                  }
+                />
               )}
 
               {sending && (
@@ -1478,6 +1785,7 @@ export function ChatView({
             </ConversationContent>
             <ConversationScrollButton />
           </Conversation>
+          )}
 
       {/* Omni-Composer */}
       <div className="shrink-0 px-3 pb-5 pt-2 sm:px-6">
@@ -1554,13 +1862,29 @@ export function ChatView({
               })}
             </div>
           )}
+          {channelActionProposals.length > 0 &&
+            onConfirmActionProposal &&
+            onDismissActionProposal && (
+              <div className="flex max-h-[40vh] flex-col gap-2 overflow-y-auto thin-scroll">
+                {channelActionProposals.map((proposal) => (
+                  <ActionProposalCard
+                    key={proposal.id}
+                    proposal={proposal}
+                    botById={botById}
+                    hasToken={hasToken}
+                    onConfirm={onConfirmActionProposal}
+                    onDismiss={onDismissActionProposal}
+                  />
+                ))}
+              </div>
+            )}
           {slashQuery !== null && (
             <div
               data-testid="slash-picker"
-              className="absolute bottom-full left-0 z-40 mb-2 w-80 overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-lg"
+              className="absolute bottom-full left-0 z-40 mb-2 w-96 max-w-full overflow-hidden rounded-xl border border-border bg-popover p-1 shadow-lg"
             >
               <ScrollArea
-                className="max-h-56"
+                className="max-h-80"
                 viewportRef={slashViewportRef}
                 viewportClassName="[&>div]:!block"
               >
@@ -1569,40 +1893,73 @@ export function ChatView({
                     {t("chat.slashEmpty")}
                   </div>
                 ) : (
-                  slashItems.map((item, idx) => (
-                    <Button
-                      key={item.key}
-                      variant="ghost"
-                      type="button"
-                      disabled={item.disabled}
-                      data-active={idx === slashIndex ? "true" : undefined}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => insertSlashItem(item)}
-                      className={cn(
-                        "h-auto flex w-full items-center justify-start gap-2 whitespace-normal rounded-md px-2 py-1.5 text-left text-xs",
-                        idx === slashIndex
-                          ? "bg-sidebar-accent text-fg"
-                          : "text-fg hover:bg-bg-hover",
-                      )}
-                    >
-                      {item.kind === "mcp" ? (
-                        <PlugCharging className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                      ) : (
-                        <Sparkle className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                      )}
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate font-medium">{item.label}</div>
-                        <div className="truncate text-[10px] text-fg-subtle">
-                          {item.subtitle}
-                        </div>
+                  slashItems.map((item, idx) => {
+                    const startsGroup =
+                      idx === 0 || slashItems[idx - 1].kind !== item.kind;
+                    const isActive = idx === slashIndex;
+                    const runsNow =
+                      item.kind === "command" && !item.command.takesArgument;
+                    return (
+                      // The marker wraps the group label too, so scrolling reveals both.
+                      <div
+                        key={item.key}
+                        data-active={isActive ? "true" : undefined}
+                      >
+                        {startsGroup && (
+                          <>
+                            {idx > 0 && <Separator className="my-1" />}
+                            <div className="px-2 pb-0.5 pt-1 text-[10px] font-semibold text-fg-subtle">
+                              {t(SLASH_GROUP_LABELS[item.kind])}
+                            </div>
+                          </>
+                        )}
+                        <Button
+                          variant="ghost"
+                          type="button"
+                          disabled={item.disabled}
+                          data-testid={`slash-item-${item.key}`}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => pickSlashItem(item)}
+                          className={cn(
+                            "h-auto flex w-full items-center justify-start gap-2 whitespace-normal rounded-md px-2 py-1.5 text-left text-xs",
+                            isActive
+                              ? "bg-sidebar-accent text-fg"
+                              : "text-fg hover:bg-bg-hover",
+                          )}
+                        >
+                          {item.kind === "command" ? (
+                            <Terminal className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                          ) : item.kind === "mcp" ? (
+                            <PlugCharging className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                          ) : (
+                            <Sparkle className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-medium">
+                              {item.label}
+                            </div>
+                            <div className="truncate text-[10px] text-fg-subtle">
+                              {item.subtitle}
+                            </div>
+                          </div>
+                          {item.badge && (
+                            <Badge
+                              variant="neutral"
+                              className="shrink-0 text-[9px]"
+                            >
+                              {item.badge}
+                            </Badge>
+                          )}
+                          {isActive && runsNow && (
+                            <span className="flex shrink-0 items-center gap-1 text-[10px] text-fg-subtle">
+                              {t("chat.slashRunNow")}
+                              <Kbd>Enter</Kbd>
+                            </span>
+                          )}
+                        </Button>
                       </div>
-                      {item.badge && (
-                        <Badge variant="neutral" className="shrink-0 text-[9px]">
-                          {item.badge}
-                        </Badge>
-                      )}
-                    </Button>
-                  ))
+                    );
+                  })
                 )}
               </ScrollArea>
             </div>
@@ -1782,7 +2139,7 @@ export function ChatView({
                     const picked =
                       slashItems[Math.min(slashIndex, slashItems.length - 1)];
                     if (picked && !picked.disabled) {
-                      insertSlashItem(picked);
+                      pickSlashItem(picked);
                     } else if (e.key === "Enter") {
                       setSlashQuery(null);
                     }
@@ -1950,8 +2307,7 @@ export function ChatView({
                     channelId === "superagent" ||
                     budget.budget_kind === "router";
                   const pct = Math.min(100, Math.round(budget.usage_ratio * 100));
-                  const fmtTok = (n: number) =>
-                    n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+                  const fmtTok = formatTokenCount;
                   const toneClass = isRouter
                     ? "border-border-strong text-muted-foreground"
                     : pct >= 85
@@ -2131,6 +2487,18 @@ export function ChatView({
         </div>
       </div>
 
+      {activeBot && onUpdateBotModel && (
+        <BotModelDialog
+          bot={activeBot}
+          settings={settings}
+          open={modelDialogBotId === activeBot.id}
+          onOpenChange={(open) =>
+            setModelDialogBotId(open ? activeBot.id : null)
+          }
+          onSave={onUpdateBotModel}
+        />
+      )}
+
       <Dialog
         open={previewModal !== null}
         onOpenChange={(open) => {
@@ -2194,25 +2562,48 @@ export function ChatView({
   );
 }
 
-function ChatMessageRow({
-  message,
-  views,
-  settings,
-  botById,
-  bots,
-  token,
-  repoPath,
-  hasToken,
-  confirming,
-  busyAction,
-  onConfirmDispatch,
-  onOpenWorkItem,
-  onApprove,
-  onVerifyMerge,
-  onOpenVerifyMerge,
-  onAdoptDecision,
-  onPreviewImage,
+/** Reveals older messages and keeps the ones on screen in place. */
+function LoadEarlierMessages({
+  hiddenCount,
+  onLoad,
 }: {
+  hiddenCount: number;
+  onLoad: () => void;
+}) {
+  const { t } = useI18n();
+  const { viewportRef } = useConversation();
+  // Distance from the bottom, saved before older rows appear. WebKit has no scroll anchoring.
+  const distanceRef = useRef<number | null>(null);
+
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (el && distanceRef.current !== null) {
+      el.scrollTop = el.scrollHeight - distanceRef.current;
+    }
+    distanceRef.current = null;
+  }, [hiddenCount, viewportRef]);
+
+  if (hiddenCount === 0) return null;
+  return (
+    <Button
+      variant="ghost"
+      size="sm"
+      type="button"
+      data-testid="load-earlier-messages"
+      onClick={() => {
+        const el = viewportRef.current;
+        distanceRef.current = el ? el.scrollHeight - el.scrollTop : null;
+        onLoad();
+      }}
+      className="self-center rounded-full font-normal"
+    >
+      <ArrowUp className="h-3 w-3" />
+      {t("chat.loadEarlierMessages", { count: hiddenCount })}
+    </Button>
+  );
+}
+
+interface ChatMessageRowProps {
   message: ChatMessage;
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
@@ -2223,14 +2614,47 @@ function ChatMessageRow({
   hasToken: boolean;
   confirming: boolean;
   busyAction: string | null;
-  onConfirmDispatch: () => void;
-  onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
-  onApprove: (item: InboxItem) => void;
-  onVerifyMerge: (attemptId: number) => void;
-  onOpenVerifyMerge?: (attemptId: number) => void;
-  onAdoptDecision?: (attemptId: number) => void | Promise<void>;
-  onPreviewImage?: (src: string, filename: string, bytes: number) => void;
-}) {
+  /** Changes every minute to refresh the relative timestamp. */
+  minuteTick: number;
+  handlers: ChatRowHandlers;
+}
+
+/** Every refresh parses new message objects, so messages are compared by content. */
+function areRowPropsEqual(
+  prev: ChatMessageRowProps,
+  next: ChatMessageRowProps,
+): boolean {
+  const { message: prevMessage, ...prevRest } = prev;
+  const { message: nextMessage, ...nextRest } = next;
+  const keys = Object.keys(nextRest) as Array<keyof typeof nextRest>;
+  return (
+    keys.every((key) => Object.is(prevRest[key], nextRest[key])) &&
+    (prevMessage === nextMessage ||
+      JSON.stringify(prevMessage) === JSON.stringify(nextMessage))
+  );
+}
+
+const ChatMessageRow = memo(function ChatMessageRow({
+  message,
+  views,
+  settings,
+  botById,
+  bots,
+  token,
+  repoPath,
+  hasToken,
+  confirming,
+  busyAction,
+  handlers,
+}: ChatMessageRowProps) {
+  const {
+    onOpenWorkItem,
+    onApprove,
+    onVerifyMerge,
+    onOpenVerifyMerge,
+    onAdoptDecision,
+    onPreviewImage,
+  } = handlers;
   const { t } = useI18n();
   const isUser = message.role === "user";
   const isSuper = message.role === "superagent";
@@ -2333,7 +2757,7 @@ function ChatMessageRow({
             pendingConfirmation={Boolean(message.pending_confirmation)}
             hasToken={hasToken}
             confirming={confirming}
-            onConfirm={onConfirmDispatch}
+            onConfirm={() => handlers.onConfirmDispatch(message.id)}
           />
         )}
 
@@ -2372,7 +2796,7 @@ function ChatMessageRow({
       </div>
     </Message>
   );
-}
+}, areRowPropsEqual);
 
 function DispatchPlanCard({
   plan,

@@ -52,9 +52,12 @@ import type { ThreadSummary } from "@/lib/selectors";
 import type { SettingsTab } from "@/components/SettingsDialog";
 import { useI18n } from "@/lib/i18n";
 import {
+  BUILTIN_SKILL_SOURCE,
   getAvailableBots,
   isBotProviderAvailable,
+  isBotSkillEnabled,
   resolveBotForAttempt,
+  withBotSkill,
 } from "@/lib/bots";
 import { basename, driverLabel, shortRef } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
@@ -103,6 +106,7 @@ interface RightSidebarProps {
     botId: string,
     skillName: string,
     enabled: boolean,
+    builtin: boolean,
   ) => Promise<void>;
   onClose: () => void;
   onSelectChannel: (channelId: string) => void;
@@ -299,6 +303,7 @@ export function RightSidebar({
   const handleToggleBotSkill = async (
     skillName: string,
     nextEnabled: boolean,
+    builtin: boolean,
   ) => {
     if (!hasToken || !activeBot) return;
     const botId = activeBot.id;
@@ -306,20 +311,16 @@ export function RightSidebar({
     const run = async () => {
       try {
         if (onToggleBotSkill) {
-          await onToggleBotSkill(botId, skillName, nextEnabled);
+          await onToggleBotSkill(botId, skillName, nextEnabled, builtin);
           return;
         }
         const latest = settingsRef.current;
         if (!latest || !onSaveSettings) return;
         const currentBots =
           latest.bots && latest.bots.length > 0 ? latest.bots : allBots;
-        const updatedBots = currentBots.map((b) => {
-          if (b.id !== botId) return b;
-          const set = new Set(b.skills ?? []);
-          if (nextEnabled) set.add(skillName);
-          else set.delete(skillName);
-          return { ...b, skills: Array.from(set) };
-        });
+        const updatedBots = currentBots.map((b) =>
+          b.id === botId ? withBotSkill(b, skillName, nextEnabled, builtin) : b,
+        );
         await onSaveSettings({ ...latest, bots: updatedBots });
       } catch (err) {
         toast.error(t("rightSidebar.skillSaveFailed"), {
@@ -332,6 +333,58 @@ export function RightSidebar({
     const next = skillQueueRef.current.then(run, run);
     skillQueueRef.current = next;
     await next;
+  };
+
+  const builtinSkills = localSkills.filter(
+    (skill) => skill.source === BUILTIN_SKILL_SOURCE,
+  );
+  const userSkills = localSkills.filter(
+    (skill) => skill.source !== BUILTIN_SKILL_SOURCE,
+  );
+
+  const renderSkillCard = (skill: DiscoveredSkill) => {
+    const builtin = skill.source === BUILTIN_SKILL_SOURCE;
+    return (
+      <Card
+        key={skill.name}
+        data-testid={`skill-card-${skill.name}`}
+        className="flex flex-col gap-1.5 p-2.5"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <span className="truncate font-mono text-xs font-medium text-fg">
+              {skill.name}
+            </span>
+            <Badge
+              variant={skill.source === "bot" ? "info" : "neutral"}
+              className="text-[9px]"
+            >
+              {builtin ? t("skills.builtinBadge") : skill.source}
+            </Badge>
+          </div>
+          {activeBot && (
+            <Switch
+              checked={isBotSkillEnabled(activeBot, skill.name, builtin)}
+              disabled={
+                !hasToken ||
+                !settings ||
+                !onSaveSettings ||
+                savingSkill === skill.name
+              }
+              aria-label={skill.name}
+              onCheckedChange={(checked) =>
+                void handleToggleBotSkill(skill.name, checked, builtin)
+              }
+            />
+          )}
+        </div>
+        {skill.description && (
+          <p className="line-clamp-2 text-[10px] leading-relaxed text-fg-muted">
+            {skill.description}
+          </p>
+        )}
+      </Card>
+    );
   };
 
   const handleOpenBotFolder = async () => {
@@ -874,60 +927,26 @@ export function RightSidebar({
                   <div className="rounded-md border border-status-danger/30 bg-status-danger-soft px-2.5 py-2 text-[11px] text-status-danger">
                     {t("rightSidebar.localSkillsLoadFailed")}: {skillsError}
                   </div>
-                ) : localSkills.length === 0 ? (
+                ) : userSkills.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
                     {t("rightSidebar.noLocalSkills")}
                   </div>
                 ) : (
-                  localSkills.map((skill) => {
-                    const enabledForBot = Boolean(
-                      activeBot?.skills?.includes(skill.name),
-                    );
-                    const isBusy = savingSkill === skill.name;
-                    return (
-                      <Card
-                        key={skill.name}
-                        data-testid={`skill-card-${skill.name}`}
-                        className="flex flex-col gap-1.5 p-2.5"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex min-w-0 items-center gap-1.5">
-                            <span className="truncate font-mono text-xs font-medium text-fg">
-                              {skill.name}
-                            </span>
-                            <Badge
-                              variant={skill.source === "bot" ? "info" : "neutral"}
-                              className="text-[9px]"
-                            >
-                              {skill.source}
-                            </Badge>
-                          </div>
-                          {isBotDm && activeBot && (
-                            <Switch
-                              checked={enabledForBot}
-                              disabled={
-                                !hasToken ||
-                                !settings ||
-                                !onSaveSettings ||
-                                isBusy
-                              }
-                              aria-label={skill.name}
-                              onCheckedChange={(checked) =>
-                                void handleToggleBotSkill(skill.name, checked)
-                              }
-                            />
-                          )}
-                        </div>
-                        {skill.description && (
-                          <p className="line-clamp-2 text-[10px] leading-relaxed text-fg-muted">
-                            {skill.description}
-                          </p>
-                        )}
-                      </Card>
-                    );
-                  })
+                  userSkills.map(renderSkillCard)
                 )}
               </div>
+
+              {!skillsLoading && !skillsError && builtinSkills.length > 0 && (
+                <div
+                  data-testid="builtin-skills-section"
+                  className="flex flex-col gap-1.5"
+                >
+                  <span className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
+                    {t("skills.builtinTitle")}
+                  </span>
+                  {builtinSkills.map(renderSkillCard)}
+                </div>
+              )}
 
               <Separator />
 

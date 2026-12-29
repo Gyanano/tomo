@@ -81,6 +81,8 @@ function isRepoScopedMutation(url: string): boolean {
   if (url.startsWith("/api/v1/contracts/") || url.startsWith("/api/v1/chat/")) {
     return true;
   }
+  // The append route can also post a card to the repo's chat store.
+  if (/^\/api\/v1\/bots\/[^/]+\/memory\/append$/.test(url)) return true;
   if (!url.startsWith("/api/v1/arbiter/")) return false;
   return !(
     url.startsWith("/api/v1/arbiter/settings") ||
@@ -724,6 +726,21 @@ export function saveBotMemory(
   );
 }
 
+/** Appends a note to the Bot's MEMORY.md. `channelId` also posts a `remembered` card there. */
+export function appendBotMemory(
+  botId: string,
+  note: string,
+  token: string | null,
+  channelId?: string,
+): Promise<BotMemoryResponse> {
+  return postJson<BotMemoryResponse>(
+    `/api/v1/bots/${encodeURIComponent(botId)}/memory/append`,
+    token,
+    { note, channel_id: channelId },
+    null,
+  );
+}
+
 export function listSkills(
   signal?: AbortSignal,
   token?: string | null,
@@ -913,6 +930,57 @@ export function compactChatChannel(
     "/api/v1/chat/compact",
     token,
     { channel_id: channelId, force },
+    null,
+  );
+}
+
+/** Clears the channel's context without a summary. Messages stay in the history. */
+export function resetChatChannel(
+  token: string | null,
+  channelId: string,
+  command: import("./types").ContextResetCommand,
+): Promise<import("./types").ResetChatResponse> {
+  return postJson<import("./types").ResetChatResponse>(
+    "/api/v1/chat/reset",
+    token,
+    { channel_id: channelId, command },
+    null,
+  );
+}
+
+export function restoreChatContext(
+  token: string | null,
+  channelId: string,
+  messageId: number,
+): Promise<import("./types").RestoreChatContextResponse> {
+  return postJson<import("./types").RestoreChatContextResponse>(
+    "/api/v1/chat/restore-context",
+    token,
+    { channel_id: channelId, message_id: messageId },
+    null,
+  );
+}
+
+export function confirmActionProposal(
+  token: string | null,
+  proposalId: string,
+): Promise<import("./types").ActionProposalResponse> {
+  return postJson<import("./types").ActionProposalResponse>(
+    `/api/v1/chat/action-proposals/${encodeURIComponent(proposalId)}/confirm`,
+    token,
+    undefined,
+    null,
+  );
+}
+
+export function dismissActionProposal(
+  token: string | null,
+  proposalId: string,
+): Promise<import("./types").ActionProposalResponse> {
+  return postJson<import("./types").ActionProposalResponse>(
+    `/api/v1/chat/action-proposals/${encodeURIComponent(proposalId)}/dismiss`,
+    token,
+    undefined,
     null,
   );
 }

@@ -17,8 +17,9 @@ use ade_harness::{
     TrackerProvider, TurnOutcome, TurnStartSpec,
 };
 use crate::context_budget::{
-    compact_channel_messages, compute_channel_budget, estimate_tokens, model_context_window,
-    parse_usage_tokens_from_summary, ContextBudgetSnapshot, DEFAULT_KEEP_RECENT_MESSAGES,
+    compact_channel_messages, compute_channel_budget, estimate_tokens, is_context_message,
+    model_context_window, parse_usage_tokens_from_summary, ContextBudgetSnapshot,
+    DEFAULT_KEEP_RECENT_MESSAGES,
 };
 use crate::search_index::{SearchDocument, SearchIndex};
 use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
@@ -45,14 +46,19 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 
+use crate::builtin_skills::{build_tomo_skills_prompt_block, builtin_skills_are_readable};
 use crate::chat::{
     attempt_allowed_in_channel, plan_dispatch, resolve_channel_candidates, validate_channel_id,
-    ActiveAttemptSummary, ChatAttachmentRef, ChatMessage, ChatRole, ChatStateResponse, ChatStore,
+    ActionProposalKind, ActionProposalRecord, ActionProposalStatus, ActiveAttemptSummary,
+    ChatAttachmentRef, ChatMessage, ChatRole, ChatStateResponse, ChatStore, ChatSystemEvent,
     ComparisonOptionItem, DispatchAction, DispatchMode, DispatchPlanRecord, DispatchStepStatus,
     LlmPlannerConfig, OptionComparisonRecord, PlanRequest, RepoStatusSummary,
     MAX_CHAT_MESSAGE_BYTES,
 };
-use crate::contracts::{ContractDetail, ContractError, ContractStore, ContractSummary};
+use crate::contracts::{
+    validate_contract_id, ContractDetail, ContractError, ContractStore, ContractSummary,
+    MAX_CONTRACT_BYTES,
+};
 use crate::error::KernelError;
 use crate::logging::{default_logs_dir_from_settings, read_recent_log_lines};
 use crate::memory::{
@@ -61,6 +67,7 @@ use crate::memory::{
     BotWorkspaceFileContent, BotWorkspaceListing, BotWorkspaceSearchResult, BotWorkspaceStore,
 };
 use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
+use crate::scheduler::{self, CreateScheduleRequest, ScheduleKind, ScheduleStore};
 use crate::settings::{
     canonical_driver_id, canonical_settings_deny_paths, check_bot_repo_allowed, ensure_settings_config_dir,
     load_settings, save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
@@ -506,6 +513,8 @@ struct ChatRequestEntry {
 pub struct ChatRequestRegistry {
     entries: BTreeMap<(String, String), ChatRequestEntry>,
     order: std::collections::VecDeque<(String, String)>,
+    /// Requests still being processed per channel, including those without a `client_request_id`.
+    in_flight: BTreeMap<String, usize>,
 }
 
 impl ChatRequestRegistry {
@@ -543,12 +552,17 @@ impl ChatRequestRegistry {
         self.entries.remove(key);
         self.order.retain(|k| k != key);
     }
+
+    fn is_channel_busy(&self, channel_id: &str) -> bool {
+        self.in_flight.contains_key(channel_id)
+    }
 }
 
 /// Owns the registry entry of one in-flight chat request. A request without a
 /// `client_request_id` has no entry and can never be cancelled.
 struct ChatRequestGuard {
     registry: Arc<std::sync::Mutex<ChatRequestRegistry>>,
+    channel_id: String,
     entry: Option<((String, String), Arc<tokio::sync::Notify>)>,
 }
 
@@ -572,7 +586,15 @@ impl ChatRequestGuard {
                 Some((key, cancel))
             }
         };
-        Ok(Self { registry, entry })
+        *lock_registry(&registry)
+            .in_flight
+            .entry(channel_id.to_string())
+            .or_insert(0) += 1;
+        Ok(Self {
+            registry,
+            channel_id: channel_id.to_string(),
+            entry,
+        })
     }
 
     fn with_entry<T>(&self, f: impl FnOnce(&mut ChatRequestEntry) -> T) -> Option<T> {
@@ -610,9 +632,18 @@ impl ChatRequestGuard {
 
 impl Drop for ChatRequestGuard {
     fn drop(&mut self) {
+        let mut reg = lock_registry(&self.registry);
+        let remaining = reg
+            .in_flight
+            .get(&self.channel_id)
+            .map_or(0, |count| count.saturating_sub(1));
+        if remaining == 0 {
+            reg.in_flight.remove(&self.channel_id);
+        } else {
+            reg.in_flight.insert(self.channel_id.clone(), remaining);
+        }
         // A request that failed before dispatch may be retried with the same ID.
         if let Some((key, _)) = &self.entry {
-            let mut reg = lock_registry(&self.registry);
             if reg
                 .entries
                 .get(key)
@@ -676,6 +707,12 @@ pub struct AppState {
     pub search_index: Arc<Mutex<SearchIndex>>,
     pub last_search_sync_ms: Arc<AtomicU64>,
     pub in_flight_confirms: Arc<std::sync::Mutex<BTreeSet<u64>>>,
+    /// IDs of action proposals that are being confirmed or dismissed right now.
+    pub in_flight_proposals: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    /// Daemon-wide schedule store. `RepoPool` replaces these with its own shared handles.
+    pub schedules: Arc<Mutex<ScheduleStore>>,
+    pub schedules_write_lock: Arc<Mutex<()>>,
+    pub schedules_path: PathBuf,
     pub cli_overrides: CliOverrides,
     pub next_log_seq: Arc<AtomicU64>,
     pub log_version: Arc<AtomicU64>,
@@ -759,6 +796,8 @@ impl AppState {
             );
         }
         let (chat_events, _) = broadcast::channel(128);
+        let schedules_path = scheduler::schedules_path_from_settings(&settings_path);
+        let schedules = ScheduleStore::load_or_default(&schedules_path);
         Self {
             kernel: Arc::new(Mutex::new(kernel)),
             views: Arc::new(RwLock::new(ProjectedViews::new())),
@@ -792,6 +831,10 @@ impl AppState {
             search_index: Arc::new(Mutex::new(search_index)),
             last_search_sync_ms: Arc::new(AtomicU64::new(0)),
             in_flight_confirms: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            in_flight_proposals: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
+            schedules: Arc::new(Mutex::new(schedules)),
+            schedules_write_lock: Arc::new(Mutex::new(())),
+            schedules_path,
             cli_overrides: CliOverrides::default(),
             next_log_seq: Arc::new(AtomicU64::new(1)),
             log_version: Arc::new(AtomicU64::new(0)),
@@ -4094,7 +4137,524 @@ struct BridgeSpawnToolArgs {
     call_id: Option<String>,
 }
 
-/// Loopback MCP JSON-RPC 2.0 endpoint for CLI harnesses (`initialize`, `tools/list`, single-use `tools/call`).
+const MAX_BRIDGE_LISTED_CONTRACTS: usize = 100;
+const MAX_BRIDGE_CHANGED_FILES: usize = 100;
+const MAX_PROPOSAL_TITLE_CHARS: usize = 160;
+const MAX_PROPOSAL_REASON_CHARS: usize = 1_000;
+
+fn worker_bridge_tool_specs() -> serde_json::Value {
+    let schedule_kind_schema = serde_json::json!({
+        "type": "object",
+        "description": "{\"kind\":\"daily\",\"hour\":9,\"minute\":0}, {\"kind\":\"weekly\",\"weekday\":1,\"hour\":9,\"minute\":0} (0 = Sunday), or {\"kind\":\"interval_minutes\",\"every_minutes\":120}. Times are local.",
+        "properties": {
+            "kind": { "type": "string", "enum": ["daily", "weekly", "interval_minutes"] },
+            "hour": { "type": "integer" },
+            "minute": { "type": "integer" },
+            "weekday": { "type": "integer" },
+            "every_minutes": { "type": "integer" }
+        },
+        "required": ["kind"]
+    });
+    // One `json!` per tool: a single literal this large would exceed the macro recursion limit.
+    serde_json::Value::Array(vec![
+        serde_json::json!({
+            "name": "spawn_worker",
+            "description": "Delegate one independent subtask to a child worker. This can be called once per turn and ends your turn immediately: save your own edits first. You resume in a new turn with the child's result. The child cannot see this conversation, so the prompt must be self-contained: goal, relevant files, constraints, how to verify, and what to report. Call list_team first when you want to match an existing teammate's role or driver.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string", "description": "Self-contained task instructions for the child worker" },
+                    "specialist": { "type": "object", "description": "Optional distinct role for the child. Required fields: name, role, instructions, requested_cap_bits (7 = read, write, run tools; 1 = read-only), requested_tier (\"NativeLightweight\" or \"LocalTrusted\"). Optional: driver_override, skills." },
+                    "persist_bot_proposal": { "type": "boolean", "description": "Also propose the specialist as a permanent Bot. The user must confirm it." }
+                },
+                "required": ["prompt"]
+            }
+        }),
+        serde_json::json!({
+            "name": "list_team",
+            "description": "List the enabled Bots with their role, driver, model, and skills. Read-only.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        serde_json::json!({
+            "name": "read_contract",
+            "description": "Read a shared contract of this repository. Without contract_id, lists the available contracts. With contract_id, returns the content and content_sha256. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "contract_id": { "type": "string", "description": "Contract ID from the list" }
+                }
+            }
+        }),
+        serde_json::json!({
+            "name": "read_attempt_result",
+            "description": "Read the state, verification outcome, changed files, and output excerpt of an attempt that belongs to the same task as yours. Read-only.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "attempt_id": { "type": "integer", "description": "Attempt ID within the same task" }
+                },
+                "required": ["attempt_id"]
+            }
+        }),
+        serde_json::json!({
+            "name": "propose_contract_update",
+            "description": "Propose new content for a shared contract. Nothing is written until the user confirms, and confirmation fails if the contract changed after you read it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "contract_id": { "type": "string", "description": "1 to 64 letters, digits, '-', or '_'" },
+                    "title": { "type": "string", "description": "Short description of the change" },
+                    "content": { "type": "string", "description": "Complete new Markdown content, not a diff" },
+                    "expected_sha256": { "type": "string", "description": "content_sha256 from read_contract, or an empty string for a new contract" }
+                },
+                "required": ["contract_id", "title", "content", "expected_sha256"]
+            }
+        }),
+        serde_json::json!({
+            "name": "request_review",
+            "description": "Propose a read-only cross-review of an attempt by another Bot or model. The review starts only after the user confirms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "attempt_id": { "type": "integer", "description": "Attempt to review" },
+                    "reviewer_bot_id": { "type": "string", "description": "Optional Bot ID from list_team. Omit it to use the default reviewer." },
+                    "reason": { "type": "string", "description": "What to check and why" }
+                },
+                "required": ["attempt_id", "reason"]
+            }
+        }),
+        serde_json::json!({
+            "name": "propose_schedule",
+            "description": "Propose a recurring task in this repository. Nothing runs until the user confirms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short label" },
+                    "prompt": { "type": "string", "description": "Self-contained instructions for each run" },
+                    "schedule_kind": schedule_kind_schema,
+                    "bot_id": { "type": "string", "description": "Optional Bot ID from list_team. Omit it to let the SuperAgent route each run." }
+                },
+                "required": ["name", "prompt", "schedule_kind"]
+            }
+        }),
+    ])
+}
+
+/// Bridge tools other than `spawn_worker`. None of them yields the turn or consumes the token.
+fn is_worker_bridge_aux_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_team"
+            | "read_contract"
+            | "read_attempt_result"
+            | "propose_contract_update"
+            | "request_review"
+            | "propose_schedule"
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadContractToolArgs {
+    #[serde(default)]
+    contract_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadAttemptResultToolArgs {
+    attempt_id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProposeContractUpdateToolArgs {
+    contract_id: String,
+    title: String,
+    content: String,
+    expected_sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RequestReviewToolArgs {
+    attempt_id: u64,
+    #[serde(default)]
+    reviewer_bot_id: Option<String>,
+    reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProposeScheduleToolArgs {
+    name: String,
+    prompt: String,
+    schedule_kind: ScheduleKind,
+    #[serde(default)]
+    bot_id: Option<String>,
+}
+
+fn parse_tool_args<T: serde::de::DeserializeOwned>(args: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))
+}
+
+fn bounded_tool_text(field: &str, raw: &str, max_chars: usize) -> Result<String, String> {
+    let text = raw.trim();
+    if text.is_empty() || text.chars().count() > max_chars || text.contains('\0') {
+        return Err(format!(
+            "{field} must be 1..={max_chars} characters without NUL bytes"
+        ));
+    }
+    Ok(text.to_string())
+}
+
+/// Runs a read-only or proposal tool on behalf of the bridge's own attempt. Everything is scoped
+/// to the bridge's repository; the caller never supplies its identity.
+async fn execute_worker_bridge_aux_tool(
+    bridge: &ServerKernelToolBridge,
+    tool_name: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    match tool_name {
+        "list_team" => Ok(bridge_list_team(bridge).await),
+        "read_contract" => bridge_read_contract(bridge, parse_tool_args(args)?).await,
+        "read_attempt_result" => bridge_read_attempt_result(bridge, parse_tool_args(args)?).await,
+        "propose_contract_update" => {
+            bridge_propose_contract_update(bridge, parse_tool_args(args)?).await
+        }
+        "request_review" => bridge_request_review(bridge, parse_tool_args(args)?).await,
+        "propose_schedule" => bridge_propose_schedule(bridge, parse_tool_args(args)?).await,
+        other => Err(format!("unknown tool '{other}'")),
+    }
+}
+
+async fn bridge_list_team(bridge: &ServerKernelToolBridge) -> serde_json::Value {
+    let settings = bridge.state.settings.read().await;
+    let bots: Vec<serde_json::Value> = settings
+        .bots
+        .iter()
+        .filter(|b| b.enabled)
+        .map(|b| {
+            serde_json::json!({
+                "id": b.id,
+                "name": b.name,
+                "role": b.role,
+                "driver": b.driver,
+                "model_override": b.model_override,
+                "skills": b.skills,
+            })
+        })
+        .collect();
+    serde_json::json!({ "bots": bots })
+}
+
+async fn bridge_read_contract(
+    bridge: &ServerKernelToolBridge,
+    args: ReadContractToolArgs,
+) -> Result<serde_json::Value, String> {
+    let contracts = ContractStore::new(&bridge.state_dir);
+    let Some(contract_id) = args.contract_id.as_deref().and_then(non_empty_trimmed) else {
+        let items: Vec<serde_json::Value> = contracts
+            .list(&BTreeMap::new())
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .take(MAX_BRIDGE_LISTED_CONTRACTS)
+            .map(|c| {
+                serde_json::json!({
+                    "id": c.id,
+                    "title": c.title,
+                    "bytes": c.bytes,
+                    "updated_at_ms": c.updated_at_ms,
+                })
+            })
+            .collect();
+        return Ok(serde_json::json!({ "contracts": items }));
+    };
+    // `ContractStore::read` refuses files larger than `MAX_CONTRACT_BYTES`.
+    let detail = contracts
+        .read(&contract_id, Vec::new())
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "id": detail.id,
+        "title": detail.title,
+        "content": detail.content,
+        "content_sha256": detail.content_sha256,
+        "bytes": detail.bytes,
+        "updated_at_ms": detail.updated_at_ms,
+    }))
+}
+
+async fn bridge_read_attempt_result(
+    bridge: &ServerKernelToolBridge,
+    args: ReadAttemptResultToolArgs,
+) -> Result<serde_json::Value, String> {
+    let target = AttemptId(args.attempt_id);
+    let (work_item_id, attempt_state, verify_outcome) = {
+        let k = bridge.state.kernel.lock().await;
+        let own_work_item = k
+            .attempts
+            .get(&bridge.parent_attempt_id)
+            .map(|a| a.work_item_id)
+            .ok_or_else(|| "calling attempt no longer exists".to_string())?;
+        // The same message covers unknown attempts, so other tasks cannot be probed.
+        let attempt = k
+            .attempts
+            .get(&target)
+            .filter(|a| a.work_item_id == own_work_item)
+            .ok_or_else(|| {
+                format!(
+                    "attempt {} does not belong to your task #{}; only attempts of the same task can be read",
+                    args.attempt_id, own_work_item.0
+                )
+            })?;
+        let outcome = k
+            .event_log()
+            .iter()
+            .rev()
+            .filter(|ev| ev.attempt_id == Some(target))
+            .find_map(|ev| match &ev.payload {
+                KernelDomainEvent::VerificationCompleted { outcome, .. } => Some(*outcome),
+                _ => None,
+            })
+            .unwrap_or(VerifyOutcome::None);
+        (own_work_item.0, attempt.state, outcome)
+    };
+    let output = bridge
+        .state
+        .attempt_outputs
+        .read()
+        .await
+        .get(&args.attempt_id)
+        .cloned()
+        .unwrap_or_default();
+    let (excerpt, truncated) = match output.last_output_excerpt.as_deref() {
+        Some(text) if crate::wal::patch_contains_secret_indicator(text) => (
+            Some("[withheld: the output may contain a credential]".to_string()),
+            false,
+        ),
+        Some(text) => {
+            let (short, cut) = excerpt_chars(text, MAX_SUMMARY_EXCERPT_CHARS);
+            (Some(short), cut)
+        }
+        None => (None, false),
+    };
+    Ok(serde_json::json!({
+        "attempt_id": args.attempt_id,
+        "work_item_id": work_item_id,
+        "state": format!("{attempt_state:?}"),
+        "verify_outcome": format!("{verify_outcome:?}"),
+        "changed_file_count": output.changed_files.len(),
+        "changed_files": output
+            .changed_files
+            .iter()
+            .take(MAX_BRIDGE_CHANGED_FILES)
+            .collect::<Vec<_>>(),
+        "last_output_excerpt": excerpt,
+        "excerpt_truncated": truncated,
+    }))
+}
+
+async fn bridge_propose_contract_update(
+    bridge: &ServerKernelToolBridge,
+    args: ProposeContractUpdateToolArgs,
+) -> Result<serde_json::Value, String> {
+    let contract_id = args.contract_id.trim().to_string();
+    validate_contract_id(&contract_id)?;
+    let title = bounded_tool_text("title", &args.title, MAX_PROPOSAL_TITLE_CHARS)?;
+    if args.content.trim().is_empty()
+        || args.content.len() > MAX_CONTRACT_BYTES
+        || args.content.contains('\0')
+    {
+        return Err(format!(
+            "content must be 1..={MAX_CONTRACT_BYTES} bytes without NUL bytes"
+        ));
+    }
+    let expected_sha256 = args.expected_sha256.trim().to_ascii_lowercase();
+    if !expected_sha256.is_empty()
+        && (expected_sha256.len() != 64 || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("expected_sha256 must be 64 hex characters or empty".to_string());
+    }
+    // Report a stale read now. The confirmation repeats this check under the contracts lock.
+    let current = match ContractStore::new(&bridge.state_dir).read(&contract_id, Vec::new()) {
+        Ok(detail) => detail.content_sha256,
+        Err(ContractError::NotFound(_)) => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    if current != expected_sha256 {
+        return Err(format!(
+            "contract '{contract_id}' does not match expected_sha256; call read_contract again"
+        ));
+    }
+    let summary = format!("更新共享契约「{contract_id}」：{title}");
+    submit_action_proposal(
+        bridge,
+        ActionProposalKind::ContractUpdate {
+            contract_id,
+            title,
+            content: args.content,
+            expected_sha256,
+        },
+        summary,
+    )
+    .await
+}
+
+async fn bridge_request_review(
+    bridge: &ServerKernelToolBridge,
+    args: RequestReviewToolArgs,
+) -> Result<serde_json::Value, String> {
+    let reason = bounded_tool_text("reason", &args.reason, MAX_PROPOSAL_REASON_CHARS)?;
+    if !bridge
+        .state
+        .kernel
+        .lock()
+        .await
+        .attempts
+        .contains_key(&AttemptId(args.attempt_id))
+    {
+        return Err(format!("attempt {} not found", args.attempt_id));
+    }
+    let reviewer_bot_id = args.reviewer_bot_id.as_deref().and_then(non_empty_trimmed);
+    if let Some(ref bid) = reviewer_bot_id {
+        require_enabled_team_bot(bridge, bid).await?;
+    }
+    let (short_reason, _) = excerpt_chars(&reason, 200);
+    let summary = format!("交叉评审 Attempt #{}：{short_reason}", args.attempt_id);
+    submit_action_proposal(
+        bridge,
+        ActionProposalKind::RequestReview {
+            attempt_id: args.attempt_id,
+            reviewer_bot_id,
+            reason,
+        },
+        summary,
+    )
+    .await
+}
+
+async fn bridge_propose_schedule(
+    bridge: &ServerKernelToolBridge,
+    args: ProposeScheduleToolArgs,
+) -> Result<serde_json::Value, String> {
+    let bot_id = args.bot_id.as_deref().and_then(non_empty_trimmed);
+    if let Some(ref bid) = bot_id {
+        require_enabled_team_bot(bridge, bid).await?;
+    }
+    // Reuse the scheduler's own bounds, so a confirmed proposal cannot fail validation later.
+    let job = scheduler::build_job(
+        "proposal-check".to_string(),
+        CreateScheduleRequest {
+            name: args.name,
+            prompt: args.prompt,
+            bot_id: bot_id.clone(),
+            repo_path: Some(bridge.auth_repo.to_string_lossy().to_string()),
+            enabled: true,
+            schedule_kind: args.schedule_kind.clone(),
+        },
+    )
+    .map_err(|(_, msg)| msg)?;
+    let summary = format!("创建定时任务「{}」", job.name);
+    submit_action_proposal(
+        bridge,
+        ActionProposalKind::CreateSchedule {
+            name: job.name,
+            prompt: job.prompt,
+            schedule_kind: args.schedule_kind,
+            bot_id,
+        },
+        summary,
+    )
+    .await
+}
+
+async fn require_enabled_team_bot(
+    bridge: &ServerKernelToolBridge,
+    bot_id: &str,
+) -> Result<(), String> {
+    let settings = bridge.state.settings.read().await;
+    let bot = settings
+        .bots
+        .iter()
+        .find(|b| b.id == bot_id && b.enabled)
+        .ok_or_else(|| format!("bot '{bot_id}' does not exist or is disabled; call list_team"))?;
+    check_bot_repo_allowed(bot, &bridge.auth_repo)
+}
+
+/// Stores a pending proposal and posts a message to the task's origin channel. This is the only
+/// effect a proposal tool has: the action itself runs in `confirm_action_proposal_route`.
+async fn submit_action_proposal(
+    bridge: &ServerKernelToolBridge,
+    kind: ActionProposalKind,
+    summary: String,
+) -> Result<serde_json::Value, String> {
+    let state = &bridge.state;
+    let attempt_id = bridge.parent_attempt_id.0;
+    let work_item_id = state
+        .kernel
+        .lock()
+        .await
+        .attempts
+        .get(&bridge.parent_attempt_id)
+        .map(|a| a.work_item_id.0);
+    let creator = match bridge.parent_bot_id.as_deref() {
+        Some(bid) => state
+            .settings
+            .read()
+            .await
+            .bots
+            .iter()
+            .find(|b| b.id == bid)
+            .map(|b| (b.id.clone(), b.name.clone())),
+        None => None,
+    };
+    let proposal_id = format!("act-{}", generate_csp_nonce());
+    let channel_id = {
+        let mut store = state.chat_store.lock().await;
+        let channel_id = work_item_id
+            .and_then(|wid| store.work_item_channel(wid).map(str::to_string))
+            .or_else(|| creator.as_ref().map(|(bid, _)| format!("bot:{bid}")))
+            .unwrap_or_else(|| "superagent".to_string());
+        let backup = store.clone();
+        store.add_action_proposal(ActionProposalRecord {
+            id: proposal_id.clone(),
+            channel_id: channel_id.clone(),
+            work_item_id,
+            attempt_id: Some(attempt_id),
+            creator_bot_id: bridge.parent_bot_id.clone(),
+            kind,
+            summary: summary.clone(),
+            status: ActionProposalStatus::Pending,
+            error: None,
+            created_at_ms: now_ms(),
+        })?;
+        let (role, bot_id, author) = match creator {
+            Some((bid, name)) => (ChatRole::Bot, Some(bid), name),
+            None => (ChatRole::Superagent, None, "SuperAgent".to_string()),
+        };
+        store.append_message(
+            channel_id.clone(),
+            role,
+            bot_id,
+            author,
+            format!("我提交了一项提议，你确认后才会执行：{summary}"),
+            now_ms(),
+            None,
+            work_item_id.into_iter().collect(),
+            vec![attempt_id],
+            false,
+        );
+        if let Err(e) = store.save() {
+            *store = backup;
+            return Err(format!("failed to save the proposal: {e}"));
+        }
+        channel_id
+    };
+    let _ = state.chat_events.send(channel_id);
+    Ok(serde_json::json!({
+        "proposal_id": proposal_id,
+        "status": "pending",
+        "note": "Saved as a proposal. Nothing happens until the user confirms it.",
+    }))
+}
+
+/// Loopback MCP JSON-RPC 2.0 endpoint for CLI harnesses (`initialize`, `tools/list`, `tools/call`).
+/// Only `spawn_worker` consumes the token.
 async fn mcp_worker_bridge_route(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -4135,21 +4695,7 @@ async fn mcp_worker_bridge_route(
         "tools/list" => Json(serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": {
-                "tools": [{
-                    "name": "spawn_worker",
-                    "description": "Delegate a subtask to a child worker attempt (immediately yields this turn until all children finish).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "prompt": { "type": "string", "description": "Task instructions for the child worker" },
-                            "specialist": { "type": "object", "description": "Optional high-freedom SpecialistSpec override" },
-                            "persist_bot_proposal": { "type": "boolean", "description": "Optional proposal for 1-click persistent Bot creation" }
-                        },
-                        "required": ["prompt"]
-                    }
-                }]
-            }
+            "result": { "tools": worker_bridge_tool_specs() }
         }))
         .into_response(),
         "tools/call" => {
@@ -4157,6 +4703,40 @@ async fn mcp_worker_bridge_route(
                 .pointer("/params/name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if is_worker_bridge_aux_tool(tool_name) {
+                // These tools may be called repeatedly, so the single-use token stays registered.
+                let Some(bridge) = state
+                    .worker_bridge_sessions
+                    .lock()
+                    .ok()
+                    .and_then(|m| m.get(&bridge_token).map(|s| s.bridge.clone()))
+                else {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        "Worker bridge token already consumed",
+                    )
+                        .into_response();
+                };
+                let args = rpc
+                    .pointer("/params/arguments")
+                    .filter(|v| !v.is_null())
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let (text, is_error) =
+                    match execute_worker_bridge_aux_tool(&bridge, tool_name, args).await {
+                        Ok(value) => (value.to_string(), false),
+                        Err(e) => (format!("error: {e}"), true),
+                    };
+                return Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": is_error
+                    }
+                }))
+                .into_response();
+            }
             if tool_name != "spawn_worker" {
                 return Json(serde_json::json!({
                     "jsonrpc": "2.0",
@@ -5026,6 +5606,14 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             }
             if let Some(ref bid) = launch.bot_id {
                 if let Some(bot_cfg) = settings_snap.bots.iter().find(|b| b.id == *bid) {
+                    // API turns can only read files inside the workspace, so they get the skill
+                    // text itself. The CLI sandboxes allow reads of `~/.tomo/builtin-skills`.
+                    let disabled = &bot_cfg.disabled_builtin_skills;
+                    let inline_bodies = ApiVendor::from_driver_id(&launch.driver_kind).is_some()
+                        || launch.sandbox_tier > SandboxTier::NativeLightweight
+                        || !builtin_skills_are_readable(disabled);
+                    prompt_preamble
+                        .push_str(&build_tomo_skills_prompt_block(disabled, inline_bodies));
                     if !bot_cfg.skills.is_empty() {
                         if let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
                             let home_path = PathBuf::from(home_os);
@@ -9319,6 +9907,9 @@ pub struct PutBotMemoryRequest {
 #[derive(Debug, Deserialize)]
 pub struct AppendBotMemoryRequest {
     pub note: String,
+    /// When set, a `remembered` event card is also posted to this channel.
+    #[serde(default)]
+    pub channel_id: Option<String>,
 }
 
 /// Formats Unix epoch ms as `("YYYY-MM-DD", "HH:MM")` UTC using Hinnant's civil-from-days math.
@@ -9461,6 +10052,11 @@ async fn bot_append_memory(
     if trimmed.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "memory note must not be empty".to_string()));
     }
+    let event_channel = req.channel_id.as_deref().and_then(non_empty_trimmed);
+    if let Some(ref ch) = event_channel {
+        validate_channel_id(ch).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        check_optional_repo_binding_headers(&headers, &state).await?;
+    }
     let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
     let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -9480,6 +10076,25 @@ async fn bot_append_memory(
     let fc = store
         .write_text_file(&bot_id, "MEMORY.md", &combined)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    if let Some(ch) = event_channel {
+        {
+            let mut chat = state.chat_store.lock().await;
+            chat.append_system_event(
+                ch.clone(),
+                ChatSystemEvent::Remembered {
+                    bot_id: bot_id.clone(),
+                    note: trimmed.to_string(),
+                },
+                "Saved to memory.".to_string(),
+                now_ms(),
+            );
+            // The note itself is saved, so a missing card must not fail the request.
+            if let Err(e) = chat.save() {
+                tracing::warn!(error = %e, "failed to persist remembered event");
+            }
+        }
+        let _ = state.chat_events.send(ch);
+    }
     let content = fc.content.unwrap_or_default();
     let bytes = content.len();
     Ok(Json(BotMemoryRecord {
@@ -9892,7 +10507,7 @@ fn format_attachment_pointer_block(
 
 async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
     let settings = state.settings.read().await.clone();
-    let (messages, channel_budgets, bot_proposals) = {
+    let (messages, channel_budgets, bot_proposals, channel_context_floor, action_proposals) = {
         let store = state.chat_store.lock().await;
         let msgs = store.messages().clone();
         let mut budgets = BTreeMap::new();
@@ -9909,6 +10524,7 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
                     &mdl,
                     settings.context_compaction_threshold,
                     soft,
+                    store.context_floor(ch_id),
                 ),
             );
         }
@@ -9925,10 +10541,17 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
                     &mdl,
                     settings.context_compaction_threshold,
                     soft,
+                    store.context_floor("superagent"),
                 ),
             );
         }
-        (msgs, budgets, store.bot_proposals().to_vec())
+        (
+            msgs,
+            budgets,
+            store.bot_proposals().to_vec(),
+            store.channel_context_floor().clone(),
+            store.action_proposals().to_vec(),
+        )
     };
     ChatStateResponse {
         superagent_router_mode: settings.superagent_router_mode,
@@ -9940,6 +10563,8 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
         messages,
         channel_budgets,
         bot_proposals,
+        channel_context_floor,
+        action_proposals,
     }
 }
 
@@ -11902,6 +12527,19 @@ async fn chat_cancel_message(
     Ok(Json(serde_json::json!({ "ok": true, "cancelled": cancelled })))
 }
 
+/// True when `doc_id` is a chat message that `/new` or `/clear` removed from its channel's context.
+fn is_below_context_floor(
+    doc_id: &str,
+    channel_id: Option<&str>,
+    floors: &BTreeMap<String, u64>,
+) -> bool {
+    let message_id = doc_id
+        .strip_prefix("chat:")
+        .and_then(|id| id.parse::<u64>().ok());
+    let floor = channel_id.and_then(|ch| floors.get(ch)).copied();
+    matches!((message_id, floor), (Some(id), Some(floor)) if id <= floor)
+}
+
 fn cancelled_chat_response(user_message: Option<&ChatMessage>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
@@ -12035,9 +12673,10 @@ async fn process_chat_message(
     let attachment_pointer_block =
         format_attachment_pointer_block(&state_dir, &validated_attachments);
     let mut rolling_summary: Option<String> = None;
-    let (recent_turns, recent_doc_ids) = {
+    let (recent_turns, recent_doc_ids, context_floors) = {
         let mut store = state.chat_store.lock().await;
         let ch_msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
+        let context_floor = store.context_floor(&channel_id);
         if settings_snap.auto_compact_enabled {
             let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings_snap, &channel_id);
             let existing_sum = store.channel_summary(&channel_id).cloned();
@@ -12051,6 +12690,7 @@ async fn process_chat_message(
                 settings_snap.context_compaction_threshold,
                 false,
                 soft,
+                context_floor,
             ) {
                 rolling_summary = Some(new_sum.summary.chars().take(1_200).collect());
                 store.set_channel_summary(channel_id.clone(), new_sum);
@@ -12063,7 +12703,7 @@ async fn process_chat_message(
         }
         let prior: Vec<&ChatMessage> = ch_msgs
             .iter()
-            .filter(|m| m.id != user_message.id)
+            .filter(|m| m.id != user_message.id && is_context_message(m, context_floor))
             .collect();
         let start = prior.len().saturating_sub(8);
         let mut selected: Vec<crate::chat::RecentTurnEntry> = Vec::new();
@@ -12102,7 +12742,7 @@ async fn process_chat_message(
             });
         }
         selected.reverse();
-        (selected, ids)
+        (selected, ids, store.channel_context_floor().clone())
     };
 
     // On-demand recall from this repo's isolated SQLite FTS5 SearchIndex, strictly scoped by channel (R1-01).
@@ -12121,6 +12761,10 @@ async fn process_chat_message(
             .unwrap_or_default()
             .into_iter()
             .filter(|hit| hit.doc_id != current_doc_id && !recent_doc_ids.contains(&hit.doc_id))
+            // Cleared messages stay searchable for the user but must not return to a prompt.
+            .filter(|hit| {
+                !is_below_context_floor(&hit.doc_id, hit.channel_id.as_deref(), &context_floors)
+            })
             .filter(|hit| {
                 if channel_id == "superagent" {
                     true
@@ -12662,6 +13306,7 @@ async fn confirm_bot_proposal_route(
             model_override: String::new(),
             reasoning_effort: String::new(),
             soft_context_budget: None,
+            disabled_builtin_skills: Vec::new(),
         };
         let mut to_save = settings.clone();
         to_save.bots.push(bot.clone());
@@ -12786,6 +13431,16 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/chat/organization", put(chat_update_organization))
         .route("/api/v1/chat/compact", post(chat_compact_channel))
+        .route("/api/v1/chat/reset", post(chat_reset_context))
+        .route("/api/v1/chat/restore-context", post(chat_restore_context))
+        .route(
+            "/api/v1/chat/action-proposals/{proposal_id}/confirm",
+            post(confirm_action_proposal_route),
+        )
+        .route(
+            "/api/v1/chat/action-proposals/{proposal_id}/dismiss",
+            post(dismiss_action_proposal_route),
+        )
         .route(
             "/api/v1/chat/attachments",
             post(upload_chat_attachment)
@@ -12919,6 +13574,11 @@ struct CompactChannelRequest {
 struct CompactChannelResponse {
     ok: bool,
     compacted: bool,
+    /// Messages folded into the summary by this call.
+    compacted_now: usize,
+    tokens_before: u64,
+    tokens_after: u64,
+    summary: Option<String>,
     budget: ContextBudgetSnapshot,
     chat_state: ChatStateResponse,
 }
@@ -12930,16 +13590,33 @@ async fn chat_compact_channel(
 ) -> Result<Json<CompactChannelResponse>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+    reject_if_shutting_down(&state)?;
     let channel_id = req.channel_id.trim().to_string();
     crate::chat::validate_channel_id(&channel_id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let settings = state.settings.read().await.clone();
     let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings, &channel_id);
-    let (compacted, budget) = {
+    let (compacted_now, tokens_before, summary, budget) = {
         let mut store = state.chat_store.lock().await;
         let msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
         let existing = store.channel_summary(&channel_id).cloned();
-        let did_compact = if let Some(new_sum) = compact_channel_messages(
+        let floor = store.context_floor(&channel_id);
+        let budget_with = |store: &ChatStore| {
+            compute_channel_budget(
+                &channel_id,
+                &msgs,
+                store.channel_summary(&channel_id),
+                store.channel_token_usage(&channel_id),
+                &drv,
+                &mdl,
+                settings.context_compaction_threshold,
+                soft,
+                floor,
+            )
+        };
+        let tokens_before = budget_with(&store).estimated_tokens;
+        let new_summary = compact_channel_messages(
             &channel_id,
             &msgs,
             existing.as_ref(),
@@ -12949,33 +13626,383 @@ async fn chat_compact_channel(
             settings.context_compaction_threshold,
             req.force,
             soft,
-        ) {
-            store.set_channel_summary(channel_id.clone(), new_sum);
-            let _ = store.save();
-            true
-        } else {
-            false
-        };
-        let snap = compute_channel_budget(
-            &channel_id,
-            &msgs,
-            store.channel_summary(&channel_id),
-            store.channel_token_usage(&channel_id),
-            &drv,
-            &mdl,
-            settings.context_compaction_threshold,
-            soft,
+            floor,
         );
-        (did_compact, snap)
+        let mut compacted_now = 0;
+        if let Some(new_summary) = new_summary {
+            compacted_now = new_summary.compacted_message_count.saturating_sub(
+                existing.as_ref().map_or(0, |s| s.compacted_message_count),
+            );
+            let backup = store.clone();
+            let summary_text = new_summary.summary.clone();
+            store.set_channel_summary(channel_id.clone(), new_summary);
+            let tokens_after = budget_with(&store).estimated_tokens;
+            store.append_system_event(
+                channel_id.clone(),
+                ChatSystemEvent::Compact {
+                    compacted_count: compacted_now,
+                    tokens_before,
+                    tokens_after,
+                    summary: summary_text,
+                },
+                format!("Compacted {compacted_now} earlier messages."),
+                now_ms(),
+            );
+            save_chat_store_or_restore(&mut store, backup)?;
+        }
+        (
+            compacted_now,
+            tokens_before,
+            store.channel_summary(&channel_id).map(|s| s.summary.clone()),
+            budget_with(&store),
+        )
     };
     let _ = state.chat_events.send("updated".to_string());
     let chat_state = build_chat_state_response(&state).await;
     Ok(Json(CompactChannelResponse {
         ok: true,
-        compacted,
+        compacted: compacted_now > 0,
+        compacted_now,
+        tokens_before,
+        tokens_after: budget.estimated_tokens,
+        summary,
         budget,
         chat_state,
     }))
+}
+
+/// Saves the store. When that fails, puts `backup` back so memory matches the file on disk.
+fn save_chat_store_or_restore(
+    store: &mut ChatStore,
+    backup: ChatStore,
+) -> Result<(), (StatusCode, String)> {
+    store.save().map_err(|e| {
+        *store = backup;
+        (StatusCode::INTERNAL_SERVER_ERROR, e)
+    })
+}
+
+/// Refuses to change a channel's context while a reply that uses that context is being prepared.
+/// Call this with the `chat_store` lock held: a request that registers later has to wait for that
+/// lock before it can append its message, so the message lands after the change.
+fn reject_if_channel_busy(state: &AppState, channel_id: &str) -> Result<(), (StatusCode, String)> {
+    if lock_registry(&state.chat_requests).is_channel_busy(channel_id) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("channel '{channel_id}' is still generating a reply; wait for it or stop it first"),
+        ));
+    }
+    Ok(())
+}
+
+fn default_reset_command() -> String {
+    "clear".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetContextRequest {
+    channel_id: String,
+    #[serde(default = "default_reset_command")]
+    command: String,
+}
+
+/// `/new` and `/clear`: starts the channel from an empty context and keeps all messages.
+async fn chat_reset_context(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ResetContextRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+    reject_if_shutting_down(&state)?;
+    let channel_id = req.channel_id.trim().to_string();
+    validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let command = req.command.trim();
+    if !matches!(command, "new" | "clear") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid command '{command}' (expected 'new' or 'clear')"),
+        ));
+    }
+    let reset_message = {
+        let mut store = state.chat_store.lock().await;
+        reject_if_channel_busy(&state, &channel_id)?;
+        let backup = store.clone();
+        let msg = store.reset_context(&channel_id, command, now_ms());
+        save_chat_store_or_restore(&mut store, backup)?;
+        msg
+    };
+    let _ = state.chat_events.send(channel_id);
+    let chat_state = build_chat_state_response(&state).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "reset_message": reset_message,
+        "chat_state": chat_state,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct RestoreContextRequest {
+    channel_id: String,
+    message_id: u64,
+}
+
+/// Undoes the `/new` or `/clear` recorded in `message_id`.
+async fn chat_restore_context(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RestoreContextRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+    reject_if_shutting_down(&state)?;
+    let channel_id = req.channel_id.trim().to_string();
+    validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let restored_message = {
+        let mut store = state.chat_store.lock().await;
+        reject_if_channel_busy(&state, &channel_id)?;
+        let exists = store
+            .get_message(req.message_id)
+            .is_some_and(|m| m.channel_id == channel_id);
+        let backup = store.clone();
+        let msg = store
+            .restore_context(&channel_id, req.message_id, now_ms())
+            .map_err(|e| {
+                let code = if exists {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::NOT_FOUND
+                };
+                (code, e)
+            })?;
+        save_chat_store_or_restore(&mut store, backup)?;
+        msg
+    };
+    let _ = state.chat_events.send(channel_id);
+    let chat_state = build_chat_state_response(&state).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "restored_message": restored_message,
+        "chat_state": chat_state,
+    })))
+}
+
+/// Exclusive claim on one action proposal, so two requests cannot resolve it at the same time.
+struct ProposalClaim {
+    set: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    id: String,
+}
+
+impl ProposalClaim {
+    fn acquire(state: &AppState, proposal_id: &str) -> Result<Self, (StatusCode, String)> {
+        let set = state.in_flight_proposals.clone();
+        let inserted = set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(proposal_id.to_string());
+        if !inserted {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("action proposal '{proposal_id}' is already being processed"),
+            ));
+        }
+        Ok(Self {
+            set,
+            id: proposal_id.to_string(),
+        })
+    }
+}
+
+impl Drop for ProposalClaim {
+    fn drop(&mut self) {
+        self.set
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+    }
+}
+
+async fn load_pending_action_proposal(
+    state: &AppState,
+    proposal_id: &str,
+) -> Result<ActionProposalRecord, (StatusCode, String)> {
+    let proposal = state
+        .chat_store
+        .lock()
+        .await
+        .action_proposal(proposal_id)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("action proposal '{proposal_id}' not found"),
+            )
+        })?;
+    if proposal.status != ActionProposalStatus::Pending {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("action proposal '{proposal_id}' was already resolved"),
+        ));
+    }
+    Ok(proposal)
+}
+
+/// Performs the confirmed action. Only the arbiter-authenticated confirm route calls this.
+async fn execute_action_proposal(
+    state: &AppState,
+    proposal: &ActionProposalRecord,
+) -> Result<(), (StatusCode, String)> {
+    match &proposal.kind {
+        ActionProposalKind::ContractUpdate {
+            contract_id,
+            content,
+            expected_sha256,
+            ..
+        } => {
+            let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
+            let _lock = state.contracts_lock.lock().await;
+            let expected = (!expected_sha256.is_empty()).then_some(expected_sha256.as_str());
+            ContractStore::new(&state_dir)
+                .write_atomic_strict_cas(contract_id, content, expected)
+                .map_err(contract_err_to_http)?;
+            Ok(())
+        }
+        ActionProposalKind::RequestReview {
+            attempt_id,
+            reviewer_bot_id,
+            ..
+        } => {
+            start_readonly_review_for_attempt(
+                state.clone(),
+                *attempt_id,
+                None,
+                reviewer_bot_id.clone(),
+            )
+            .await?;
+            Ok(())
+        }
+        ActionProposalKind::CreateSchedule {
+            name,
+            prompt,
+            schedule_kind,
+            bot_id,
+        } => {
+            let repo = state.kernel.lock().await.authoritative_repo.clone();
+            if let Some(bid) = bot_id {
+                let settings = state.settings.read().await;
+                let bot = settings
+                    .bots
+                    .iter()
+                    .find(|b| b.id == *bid && b.enabled)
+                    .ok_or_else(|| {
+                        (
+                            StatusCode::CONFLICT,
+                            format!("bot '{bid}' no longer exists or is disabled"),
+                        )
+                    })?;
+                check_bot_repo_allowed(bot, &repo).map_err(|e| (StatusCode::FORBIDDEN, e))?;
+            }
+            // The job ID derives from the proposal, so a retry cannot create a second job.
+            let job = scheduler::build_job(
+                format!("sched-{}", proposal.id),
+                CreateScheduleRequest {
+                    name: name.clone(),
+                    prompt: prompt.clone(),
+                    bot_id: bot_id.clone(),
+                    repo_path: Some(repo.to_string_lossy().to_string()),
+                    enabled: true,
+                    schedule_kind: schedule_kind.clone(),
+                },
+            )?;
+            scheduler::insert_job(
+                &state.schedules,
+                &state.schedules_write_lock,
+                &state.schedules_path,
+                vec![repo],
+                job,
+            )
+            .await?;
+            Ok(())
+        }
+    }
+}
+
+async fn confirm_action_proposal_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+    reject_if_shutting_down(&state)?;
+
+    // Detached so a dropped connection cannot leave a finished action marked as pending.
+    tokio::spawn(async move {
+        let _claim = ProposalClaim::acquire(&state, &proposal_id)?;
+        let proposal = load_pending_action_proposal(&state, &proposal_id).await?;
+        let outcome = execute_action_proposal(&state, &proposal).await;
+        // A failed action stays pending with the reason, so the user can retry or dismiss it.
+        let (status, error) = match &outcome {
+            Ok(()) => (ActionProposalStatus::Confirmed, None),
+            Err((_, msg)) => (ActionProposalStatus::Pending, Some(msg.clone())),
+        };
+        let updated = {
+            let mut store = state.chat_store.lock().await;
+            let updated = store.update_action_proposal(&proposal_id, status, error);
+            // The action already ran, so keep the in-memory status even if the save fails.
+            if let Err(e) = store.save() {
+                tracing::warn!(error = %e, proposal_id = %proposal_id, "failed to persist action proposal status");
+            }
+            updated
+        };
+        let _ = state.chat_events.send(proposal.channel_id.clone());
+        outcome?;
+        let chat_state = build_chat_state_response(&state).await;
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "proposal": updated,
+            "chat_state": chat_state,
+        })))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("action proposal task failed: {e}"),
+        )
+    })?
+}
+
+async fn dismiss_action_proposal_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(proposal_id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    require_repo_binding_headers(&headers, &state).await?;
+    reject_if_shutting_down(&state)?;
+
+    let _claim = ProposalClaim::acquire(&state, &proposal_id)?;
+    let proposal = load_pending_action_proposal(&state, &proposal_id).await?;
+    let updated = {
+        let mut store = state.chat_store.lock().await;
+        let backup = store.clone();
+        let updated =
+            store.update_action_proposal(&proposal_id, ActionProposalStatus::Dismissed, None);
+        save_chat_store_or_restore(&mut store, backup)?;
+        updated
+    };
+    let _ = state.chat_events.send(proposal.channel_id);
+    let chat_state = build_chat_state_response(&state).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "proposal": updated,
+        "chat_state": chat_state,
+    })))
 }
 
 async fn sync_search_index_if_stale(state: &AppState) {
@@ -12991,7 +14018,7 @@ async fn sync_search_index_if_stale(state: &AppState) {
     {
         let store = state.chat_store.lock().await;
         for (ch_id, msgs) in store.messages() {
-            for m in msgs {
+            for m in msgs.iter().filter(|m| m.system_event.is_none()) {
                 let title = if let Some(bid) = ch_id.strip_prefix("bot:") {
                     format!("{bid} · {}", m.author_name)
                 } else {
@@ -13178,6 +14205,501 @@ async fn global_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
+
+    const TEST_PORT: u16 = 49_390;
+
+    fn run_git(dir: &FsPath, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    fn test_state(tmp: &tempfile::TempDir) -> AppState {
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=TOMO Test",
+                "-c",
+                "user.email=test@tomo.local",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let kernel = Kernel::new(
+            ade_proto::RepoId(1),
+            repo,
+            &tmp.path().join("state"),
+            ade_workspace::CloneStrategy::CowLocalNoHardlinks,
+            2,
+        )
+        .unwrap();
+        AppState::new(
+            kernel,
+            generate_session_token(),
+            TEST_PORT,
+            "echo".into(),
+            "alice".into(),
+        )
+    }
+
+    /// Creates a work item and returns its ID with `attempts` spawned attempts.
+    async fn seed_work_item(state: &AppState, attempts: usize) -> (u64, Vec<AttemptId>) {
+        let mut k = state.kernel.lock().await;
+        let wid = k
+            .create_work_item(
+                "bridge test",
+                ade_proto::TargetRef("refs/heads/main".into()),
+                TrustLevel::HumanAuthored,
+                vec![],
+                4,
+                100,
+            )
+            .unwrap();
+        let ids = (0..attempts)
+            .map(|_| {
+                k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 101)
+                    .unwrap()
+            })
+            .collect();
+        (wid.0, ids)
+    }
+
+    async fn register_bridge(
+        state: &AppState,
+        attempt_id: AttemptId,
+        bot_id: Option<String>,
+    ) -> (String, WorkerBridgeSessionGuard) {
+        let (state_dir, repo) = {
+            let k = state.kernel.lock().await;
+            (k.state_dir().to_path_buf(), k.authoritative_repo.clone())
+        };
+        register_worker_bridge_session(
+            state,
+            attempt_id,
+            AttemptEpoch(1),
+            TurnId(1),
+            1,
+            "mock".into(),
+            repo.clone(),
+            state_dir,
+            repo,
+            "bridge test".into(),
+            "prompt".into(),
+            bot_id,
+            SandboxTier::LocalTrusted,
+            ade_proto::IsolationCapabilities::tier0_local("mock", "test"),
+            false,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+    }
+
+    async fn read_json(resp: Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+            serde_json::Value::String(String::from_utf8_lossy(&bytes).to_string())
+        });
+        (status, value)
+    }
+
+    /// Calls a bridge tool over HTTP and returns `(is_error, text)`.
+    async fn call_tool(
+        state: &AppState,
+        token: &str,
+        name: &str,
+        args: serde_json::Value,
+    ) -> (bool, String) {
+        let rpc = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        });
+        let resp = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/internal/mcp/worker-bridge/{token}"))
+                    .header(header::HOST, format!("127.0.0.1:{TEST_PORT}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(rpc.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, json) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let result = &json["result"];
+        (
+            result["isError"].as_bool().unwrap(),
+            result["content"][0]["text"].as_str().unwrap().to_string(),
+        )
+    }
+
+    async fn tool_ok(
+        state: &AppState,
+        token: &str,
+        name: &str,
+        args: serde_json::Value,
+    ) -> serde_json::Value {
+        let (is_error, text) = call_tool(state, token, name, args).await;
+        assert!(!is_error, "{name}: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// Sends an arbiter-authenticated POST with valid repo-binding headers.
+    async fn post_arbiter(
+        state: &AppState,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let (instance, mount_gen) = {
+            let k = state.kernel.lock().await;
+            let (instance, mount_gen) = k.repo_binding();
+            (instance.as_str().to_string(), mount_gen.to_string())
+        };
+        let resp = build_router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::HOST, format!("127.0.0.1:{TEST_PORT}"))
+                    .header("x-ade-arbiter-token", state.session_token.as_str())
+                    .header("x-tomo-repo-instance", instance)
+                    .header("x-tomo-mount-gen", mount_gen)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        read_json(resp).await
+    }
+
+    #[test]
+    fn context_floor_hides_only_cleared_chat_messages_from_recall() {
+        let floors = BTreeMap::from([("bot:a".to_string(), 10u64)]);
+        assert!(is_below_context_floor("chat:10", Some("bot:a"), &floors));
+        assert!(!is_below_context_floor("chat:11", Some("bot:a"), &floors));
+        assert!(!is_below_context_floor("chat:5", Some("bot:b"), &floors));
+        assert!(!is_below_context_floor("wi:5", Some("bot:a"), &floors));
+        assert!(!is_below_context_floor("chat:5", None, &floors));
+    }
+
+    #[tokio::test]
+    async fn chat_reset_restore_and_compact_endpoints() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let ch = "superagent";
+        let mut last_id = 0;
+        {
+            let mut store = state.chat_store.lock().await;
+            for i in 0..14 {
+                last_id = store
+                    .append_message(
+                        ch.into(),
+                        ChatRole::User,
+                        None,
+                        "alice".into(),
+                        format!("decision {i} {}", "detail ".repeat(60)),
+                        1,
+                        None,
+                        vec![],
+                        vec![],
+                        false,
+                    )
+                    .id;
+            }
+        }
+
+        let (status, compact) = post_arbiter(
+            &state,
+            "/api/v1/chat/compact",
+            serde_json::json!({ "channel_id": ch, "force": true }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{compact}");
+        assert_eq!(compact["compacted_now"], 4);
+        assert!(compact["tokens_after"].as_u64() < compact["tokens_before"].as_u64());
+        let messages = compact["chat_state"]["messages"][ch].as_array().unwrap();
+        assert_eq!(messages.len(), 15);
+        assert_eq!(messages[14]["system_event"]["kind"], "compact");
+        // The event card is not a context message, so a second run has nothing to compact.
+        let (_, again) = post_arbiter(
+            &state,
+            "/api/v1/chat/compact",
+            serde_json::json!({ "channel_id": ch, "force": true }),
+        )
+        .await;
+        assert_eq!(again["compacted_now"], 0);
+        assert_eq!(again["tokens_before"], again["tokens_after"]);
+
+        // A request in progress blocks a reset, with or without a client_request_id.
+        let guard = ChatRequestGuard::register(state.chat_requests.clone(), ch, None).unwrap();
+        let reset_body = serde_json::json!({ "channel_id": ch, "command": "new" });
+        let (status, _) = post_arbiter(&state, "/api/v1/chat/reset", reset_body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        drop(guard);
+
+        let (status, reset) = post_arbiter(&state, "/api/v1/chat/reset", reset_body).await;
+        assert_eq!(status, StatusCode::OK, "{reset}");
+        assert_eq!(reset["reset_message"]["system_event"]["kind"], "context_reset");
+        assert_eq!(reset["reset_message"]["system_event"]["command"], "new");
+        assert_eq!(reset["chat_state"]["channel_context_floor"][ch], last_id);
+        assert_eq!(
+            reset["chat_state"]["channel_budgets"][ch]["estimated_tokens"],
+            0
+        );
+
+        let restore_body = serde_json::json!({
+            "channel_id": ch,
+            "message_id": reset["reset_message"]["id"],
+        });
+        let (status, restored) =
+            post_arbiter(&state, "/api/v1/chat/restore-context", restore_body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{restored}");
+        assert_eq!(
+            restored["chat_state"]["channel_budgets"][ch]["estimated_tokens"],
+            compact["tokens_after"]
+        );
+        let (status, _) =
+            post_arbiter(&state, "/api/v1/chat/restore-context", restore_body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _) = post_arbiter(
+            &state,
+            "/api/v1/chat/reset",
+            serde_json::json!({ "channel_id": ch, "command": "wipe" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn worker_bridge_read_tools_are_scoped_and_keep_the_token() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let (_, own) = seed_work_item(&state, 2).await;
+        let (_, other) = seed_work_item(&state, 1).await;
+        let (token, _guard) = register_bridge(&state, own[0], None).await;
+        state.settings.write().await.bots[1].enabled = false;
+        state.attempt_outputs.write().await.insert(
+            own[1].0,
+            PrivateAttemptOutput {
+                last_output_excerpt: Some("done".into()),
+                changed_files: vec!["src/lib.rs".into()],
+                ..Default::default()
+            },
+        );
+
+        let team = tool_ok(&state, &token, "list_team", serde_json::json!({})).await;
+        let ids: Vec<&str> = team["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["bot-arch", "bot-ui"]);
+
+        let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
+        let saved = ContractStore::new(&state_dir)
+            .write_atomic("api", "# API\nv1\n", None)
+            .unwrap();
+        let list = tool_ok(&state, &token, "read_contract", serde_json::json!({})).await;
+        assert_eq!(list["contracts"][0]["id"], "api");
+        let detail = tool_ok(
+            &state,
+            &token,
+            "read_contract",
+            serde_json::json!({ "contract_id": "api" }),
+        )
+        .await;
+        assert_eq!(detail["content"], "# API\nv1\n");
+        assert_eq!(detail["content_sha256"], saved.content_sha256);
+        let (is_error, _) = call_tool(
+            &state,
+            &token,
+            "read_contract",
+            serde_json::json!({ "contract_id": "../secrets" }),
+        )
+        .await;
+        assert!(is_error);
+
+        let sibling = tool_ok(
+            &state,
+            &token,
+            "read_attempt_result",
+            serde_json::json!({ "attempt_id": own[1].0 }),
+        )
+        .await;
+        assert_eq!(sibling["last_output_excerpt"], "done");
+        assert_eq!(sibling["changed_files"][0], "src/lib.rs");
+        assert_eq!(sibling["verify_outcome"], "None");
+        let (is_error, text) = call_tool(
+            &state,
+            &token,
+            "read_attempt_result",
+            serde_json::json!({ "attempt_id": other[0].0 }),
+        )
+        .await;
+        assert!(is_error);
+        assert!(text.contains("does not belong to your task"), "{text}");
+
+        assert!(state
+            .worker_bridge_sessions
+            .lock()
+            .unwrap()
+            .contains_key(&token));
+    }
+
+    #[tokio::test]
+    async fn contract_proposals_wait_for_confirmation_and_enforce_cas() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let (wid, attempts) = seed_work_item(&state, 1).await;
+        let (token, _guard) = register_bridge(&state, attempts[0], Some("bot-ui".into())).await;
+        let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
+        let contracts = ContractStore::new(&state_dir);
+        let v1 = contracts.write_atomic("api", "v1", None).unwrap();
+
+        let propose = |content: &str, sha: &str| {
+            serde_json::json!({
+                "contract_id": "api",
+                "title": "Update API",
+                "content": content,
+                "expected_sha256": sha,
+            })
+        };
+        let first = tool_ok(
+            &state,
+            &token,
+            "propose_contract_update",
+            propose("v2", &v1.content_sha256),
+        )
+        .await;
+        let stale = tool_ok(
+            &state,
+            &token,
+            "propose_contract_update",
+            propose("v3", &v1.content_sha256),
+        )
+        .await;
+        assert_eq!(contracts.read("api", vec![]).unwrap().content, "v1");
+        {
+            let store = state.chat_store.lock().await;
+            let first_id = first["proposal_id"].as_str().unwrap();
+            let proposal = store.action_proposal(first_id).unwrap();
+            assert_eq!(proposal.channel_id, "bot:bot-ui");
+            assert_eq!(proposal.work_item_id, Some(wid));
+            assert_eq!(store.messages()["bot:bot-ui"].len(), 2);
+        }
+
+        let uri = |p: &serde_json::Value, action: &str| {
+            format!(
+                "/api/v1/chat/action-proposals/{}/{action}",
+                p["proposal_id"].as_str().unwrap()
+            )
+        };
+        let empty = serde_json::json!({});
+        let (status, body) =
+            post_arbiter(&state, &uri(&first, "confirm"), empty.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["proposal"]["status"], "confirmed");
+        assert_eq!(contracts.read("api", vec![]).unwrap().content, "v2");
+        let (status, _) = post_arbiter(&state, &uri(&first, "confirm"), empty.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        // The second proposal was based on v1, so it conflicts, stays pending, and can be dismissed.
+        let (status, _) = post_arbiter(&state, &uri(&stale, "confirm"), empty.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(contracts.read("api", vec![]).unwrap().content, "v2");
+        {
+            let store = state.chat_store.lock().await;
+            let stale_id = stale["proposal_id"].as_str().unwrap();
+            let proposal = store.action_proposal(stale_id).unwrap();
+            assert_eq!(proposal.status, ActionProposalStatus::Pending);
+            assert!(proposal.error.is_some());
+        }
+        let (status, body) = post_arbiter(&state, &uri(&stale, "dismiss"), empty).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["proposal"]["status"], "dismissed");
+    }
+
+    #[tokio::test]
+    async fn schedule_and_review_proposals_validate_and_never_run_unconfirmed() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let (_, attempts) = seed_work_item(&state, 1).await;
+        let (token, _guard) = register_bridge(&state, attempts[0], None).await;
+        let jobs_before = state.schedules.lock().await.jobs.len();
+
+        for (tool, args) in [
+            (
+                "propose_schedule",
+                serde_json::json!({
+                    "name": "Bad", "prompt": "x",
+                    "schedule_kind": { "kind": "daily", "hour": 24, "minute": 0 }
+                }),
+            ),
+            (
+                "propose_schedule",
+                serde_json::json!({
+                    "name": "Bad", "prompt": "x", "bot_id": "missing",
+                    "schedule_kind": { "kind": "daily", "hour": 9, "minute": 0 }
+                }),
+            ),
+            (
+                "request_review",
+                serde_json::json!({ "attempt_id": 9999, "reason": "check" }),
+            ),
+            (
+                "request_review",
+                serde_json::json!({ "attempt_id": attempts[0].0, "reason": "  " }),
+            ),
+        ] {
+            let (is_error, text) = call_tool(&state, &token, tool, args).await;
+            assert!(is_error, "{tool}: {text}");
+        }
+        assert!(state.chat_store.lock().await.action_proposals().is_empty());
+
+        let proposal = tool_ok(
+            &state,
+            &token,
+            "propose_schedule",
+            serde_json::json!({
+                "name": "Daily check", "prompt": "Run the tests",
+                "schedule_kind": { "kind": "daily", "hour": 9, "minute": 0 }
+            }),
+        )
+        .await;
+        assert_eq!(state.schedules.lock().await.jobs.len(), jobs_before);
+
+        let uri = format!(
+            "/api/v1/chat/action-proposals/{}/confirm",
+            proposal["proposal_id"].as_str().unwrap()
+        );
+        let (status, body) = post_arbiter(&state, &uri, serde_json::json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let jobs = state.schedules.lock().await.jobs.clone();
+        assert_eq!(jobs.len(), jobs_before + 1);
+        let job = jobs.last().unwrap();
+        assert_eq!(job.name, "Daily check");
+        assert!(job.enabled && job.next_run_at_ms.is_some());
+    }
 
     #[test]
     fn lifecycle_noise_matches_only_driver_placeholders() {

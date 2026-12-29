@@ -1,3 +1,4 @@
+pub mod builtin_skills;
 pub mod chat;
 pub mod connector_client;
 pub mod context_budget;
@@ -9,6 +10,7 @@ pub mod merge_queue;
 pub mod memory;
 pub mod orchestrator;
 pub mod recovery;
+pub mod schedule_kind;
 pub mod search_index;
 #[cfg(feature = "server")]
 pub mod multi_repo;
@@ -37,8 +39,9 @@ pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, Revalidated
 pub use chat::{
     attempt_allowed_in_channel, denoise_user_message, detect_compare_options_intent,
     parse_and_validate_llm_plan, plan_dispatch, plan_dispatch_rule, resolve_channel_candidates,
-    validate_channel_id, validate_dispatch_plan, ActiveAttemptSummary, ChatMessage, ChatRole,
-    ChatStateResponse, ChatStore, ComparisonOptionItem, DispatchAction, DispatchMode,
+    validate_channel_id, validate_dispatch_plan, ActionProposalKind, ActionProposalRecord,
+    ActionProposalStatus, ActiveAttemptSummary, ChatMessage, ChatRole, ChatStateResponse,
+    ChatStore, ChatSystemEvent, ComparisonOptionItem, DispatchAction, DispatchMode,
     DispatchPlanRecord, DispatchStepRecord, DispatchStepStatus, LlmPlannerConfig,
     OptionComparisonRecord, PlanOutput, PlanRequest, RepoStatusSummary, RouterEngine,
     MAX_CHAT_MESSAGES_TOTAL, MAX_CHAT_STORE_BYTES, MAX_NOTIFIED_EVENTS, MAX_TRACKED_WORK_ITEMS,

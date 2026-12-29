@@ -271,6 +271,9 @@ pub struct BotProfile {
     pub reasoning_effort: String,
     #[serde(default)]
     pub soft_context_budget: Option<u64>,
+    /// Built-in TOMO platform skills switched off for this bot. Empty means all are on.
+    #[serde(default)]
+    pub disabled_builtin_skills: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -743,6 +746,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             model_override: String::new(),
             reasoning_effort: String::new(),
             soft_context_budget: None,
+            disabled_builtin_skills: Vec::new(),
         },
         BotProfile {
             id: "bot-codex".to_string(),
@@ -760,6 +764,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             model_override: String::new(),
             reasoning_effort: String::new(),
             soft_context_budget: None,
+            disabled_builtin_skills: Vec::new(),
         },
         BotProfile {
             id: "bot-ui".to_string(),
@@ -777,6 +782,7 @@ pub fn default_bots() -> Vec<BotProfile> {
             model_override: String::new(),
             reasoning_effort: String::new(),
             soft_context_budget: None,
+            disabled_builtin_skills: Vec::new(),
         },
     ]
 }
@@ -884,6 +890,16 @@ impl UserSettings {
                 }
             }
             bot.skills = deduped_skills;
+            let mut disabled_builtin: Vec<String> = Vec::new();
+            for raw in &bot.disabled_builtin_skills {
+                let name = raw.trim();
+                if crate::builtin_skills::is_builtin_skill_name(name)
+                    && !disabled_builtin.iter().any(|x| x == name)
+                {
+                    disabled_builtin.push(name.to_string());
+                }
+            }
+            bot.disabled_builtin_skills = disabled_builtin;
             bot.model_override = bot.model_override.trim().to_string();
             bot.reasoning_effort = bot.reasoning_effort.trim().to_ascii_lowercase();
         }
@@ -3123,6 +3139,7 @@ mod tests {
                     model_override: String::new(),
                     reasoning_effort: String::new(),
                     soft_context_budget: None,
+                    disabled_builtin_skills: Vec::new(),
                 })
                 .collect(),
             ..Default::default()
@@ -3175,6 +3192,18 @@ mod tests {
         let mut dup = s.clone();
         dup.bots[0].skills = vec!["ego-browser".to_string(), " ego-browser ".to_string(), "".to_string()];
         assert_eq!(dup.normalized().bots[0].skills, vec!["ego-browser"]);
+
+        // Disabled built-in skills are trimmed, deduplicated, and stripped of unknown names.
+        assert!(s.bots[0].disabled_builtin_skills.is_empty());
+        dup.bots[0].disabled_builtin_skills = vec![
+            " tomo-review ".to_string(),
+            "tomo-review".to_string(),
+            "ego-browser".to_string(),
+        ];
+        assert_eq!(
+            dup.normalized().bots[0].disabled_builtin_skills,
+            vec!["tomo-review"]
+        );
 
         // Backward compat: old settings.json omitting new fields deserializes with defaults
         let old_json = r#"{"language":"en","theme":"dark"}"#;

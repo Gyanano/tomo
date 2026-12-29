@@ -11,6 +11,9 @@ use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 
+use crate::builtin_skills::{
+    builtin_skills_dir, is_builtin_skill_name, is_reserved_skill_name, BUILTIN_SKILL_SOURCE,
+};
 use crate::settings::{ensure_settings_config_dir, settings_path_overlaps_repo};
 
 pub const MAX_BOT_MEMORY_BYTES: usize = 32 * 1024;
@@ -394,16 +397,20 @@ fn resolve_safe_skill_dir(entry: &Path, home: &Path) -> Option<PathBuf> {
 
 /// Scans the provided `(source, root_dir)` skill directories in priority order, deduplicating
 /// by `name`, capped at `MAX_DISCOVERED_SKILLS` and `MAX_SKILL_FILE_BYTES` per `SKILL.md`.
+/// The `tomo-` prefix is reserved: only the `"builtin"` root may provide such skills, and built-in
+/// skills do not count toward the cap.
 pub fn discover_local_skills_in_roots(
     roots: &[(&str, PathBuf)],
     home: &Path,
 ) -> Vec<DiscoveredSkill> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut user_skill_count = 0usize;
 
     for (source, root) in roots {
-        if out.len() >= MAX_DISCOVERED_SKILLS {
-            break;
+        let is_builtin_root = *source == BUILTIN_SKILL_SOURCE;
+        if !is_builtin_root && user_skill_count >= MAX_DISCOVERED_SKILLS {
+            continue;
         }
         let Ok(root_meta) = std::fs::symlink_metadata(root) else {
             continue;
@@ -422,7 +429,7 @@ pub fn discover_local_skills_in_roots(
         subdirs.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (entry_path, subdir) in subdirs {
-            if out.len() >= MAX_DISCOVERED_SKILLS {
+            if !is_builtin_root && user_skill_count >= MAX_DISCOVERED_SKILLS {
                 break;
             }
             let skill_md = subdir.join("SKILL.md");
@@ -438,8 +445,16 @@ pub fn discover_local_skills_in_roots(
             if validate_skill_name(&skill_name).is_err() {
                 continue;
             }
-            if !seen.insert(skill_name.clone()) {
+            let name_allowed = if is_builtin_root {
+                is_builtin_skill_name(&skill_name)
+            } else {
+                !is_reserved_skill_name(&skill_name)
+            };
+            if !name_allowed || !seen.insert(skill_name.clone()) {
                 continue;
+            }
+            if !is_builtin_root {
+                user_skill_count += 1;
             }
             let mut runtime_writable_dirs: Vec<String> = raw_dirs
                 .into_iter()
@@ -467,8 +482,8 @@ pub fn discover_local_skills_in_roots(
     out
 }
 
-/// Discovers installed local Agent Skills in priority order, optionally prepending a
-/// Bot's own `<bot_workspace>/skills/*/SKILL.md` directory (`"bot"` source, highest priority).
+/// Discovers installed local Agent Skills in priority order. Built-in TOMO skills come first,
+/// then the Bot's own `<bot_workspace>/skills/*/SKILL.md` directory (`"bot"` source) when given.
 pub fn discover_local_skills_for_bot(bot_workspace_dir: Option<&Path>) -> Vec<DiscoveredSkill> {
     let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
         return Vec::new();
@@ -478,6 +493,9 @@ pub fn discover_local_skills_for_bot(bot_workspace_dir: Option<&Path>) -> Vec<Di
         return Vec::new();
     }
     let mut roots: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(dir) = builtin_skills_dir() {
+        roots.push((BUILTIN_SKILL_SOURCE, dir));
+    }
     if let Some(ws) = bot_workspace_dir {
         roots.push(("bot", ws.join("skills")));
     }
@@ -489,10 +507,11 @@ pub fn discover_local_skills_for_bot(bot_workspace_dir: Option<&Path>) -> Vec<Di
 }
 
 /// Discovers installed local Agent Skills in priority order:
-/// 1. `~/.tomo/skills/*/SKILL.md` (`"tomo"`)
-/// 2. `~/.gemini/config/skills/*/SKILL.md` (`"gemini"`)
-/// 3. `~/.agents/skills/*/SKILL.md` (`"agents"`)
-/// 4. `~/.claude/skills/*/SKILL.md` (`"claude"`)
+/// 1. `~/.tomo/builtin-skills/*/SKILL.md` (`"builtin"`)
+/// 2. `~/.tomo/skills/*/SKILL.md` (`"tomo"`)
+/// 3. `~/.gemini/config/skills/*/SKILL.md` (`"gemini"`)
+/// 4. `~/.agents/skills/*/SKILL.md` (`"agents"`)
+/// 5. `~/.claude/skills/*/SKILL.md` (`"claude"`)
 pub fn discover_local_skills() -> Vec<DiscoveredSkill> {
     discover_local_skills_for_bot(None)
 }
@@ -515,7 +534,11 @@ pub fn resolve_skills_prompt_and_writable_dirs(
     let total_body_budget = MAX_TOTAL_SKILLS_PROMPT_BYTES.saturating_sub(OPEN.len() + CLOSE.len());
 
     for req_name in enabled_skills {
-        let Some(skill) = discovered.iter().find(|s| s.name == *req_name) else {
+        // Built-in skills have their own `<tomo_skills>` block and never use this budget.
+        let Some(skill) = discovered
+            .iter()
+            .find(|s| s.name == *req_name && s.source != BUILTIN_SKILL_SOURCE)
+        else {
             continue;
         };
         let remaining = total_body_budget.saturating_sub(body_out.len());

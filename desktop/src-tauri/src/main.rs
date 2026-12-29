@@ -827,6 +827,7 @@ async fn spawn_embedded_daemon(repo: PathBuf) -> Result<EmbeddedDaemonHandle, St
         .await
         .map_err(|(_, msg)| msg)?;
 
+    ade_kernel::builtin_skills::materialize_builtin_skills_or_warn();
     let scheduler_task = spawn_scheduler_loop(pool.clone());
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let router = build_pool_router(pool.clone());

@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
@@ -58,6 +59,13 @@ export function Conversation({
     if (!el) return;
     el.scrollTo({ top: el.scrollHeight, behavior });
     setIsAtBottom(true);
+  }, []);
+
+  // Open at the latest message, without scrolling through the history first.
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (autoStick && el) el.scrollTop = el.scrollHeight;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {

@@ -1,5 +1,6 @@
 import type { TranslateFn } from "./i18n";
 import type { AttentionClass } from "./selectors";
+import type { ScheduleKind } from "./types";
 
 export const ACTIVITY_READ_STORAGE_KEY = "tomo.activity.read";
 
@@ -39,6 +40,31 @@ export function formatRelativeTime(tsMs: number, t: TranslateFn): string {
   if (hours < 24) return t("time.hoursAgo", { n: hours });
   const days = Math.floor(hours / 24);
   return t("time.daysAgo", { n: days });
+}
+
+const WEEKDAY_KEYS = [
+  "schedule.weekday0",
+  "schedule.weekday1",
+  "schedule.weekday2",
+  "schedule.weekday3",
+  "schedule.weekday4",
+  "schedule.weekday5",
+  "schedule.weekday6",
+] as const;
+
+export function formatWeekday(t: TranslateFn, day: number): string {
+  return t(WEEKDAY_KEYS[Math.max(0, Math.min(6, day))]);
+}
+
+export function formatScheduleKind(t: TranslateFn, kind: ScheduleKind): string {
+  if (kind.kind === "interval_minutes") {
+    return t("schedule.intervalLabel", { minutes: kind.every_minutes });
+  }
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const time = `${pad(kind.hour)}:${pad(kind.minute)}`;
+  return kind.kind === "weekly"
+    ? t("schedule.weeklyAt", { day: formatWeekday(t, kind.weekday), time })
+    : t("schedule.dailyAt", { time });
 }
 
 export function humanizeAttemptSummary(

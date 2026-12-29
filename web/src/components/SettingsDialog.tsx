@@ -1,5 +1,6 @@
 import {
   fetchLogsTail,
+  listSkills,
   openLogsDir,
   openSettingsDir,
   testApiProvider,
@@ -47,6 +48,7 @@ import {
   type BotAvatarId,
   type BotProfile,
   type DetectedEditor,
+  type DiscoveredSkill,
   type DriverChoice,
   type KernelLocks,
   type LanguageSetting,
@@ -73,9 +75,12 @@ import {
   useI18n,
 } from "@/lib/i18n";
 import {
+  BUILTIN_SKILL_SOURCE,
   DEFAULT_BOTS,
   getInstalledRealProviders,
   isBotProviderAvailable,
+  isBotSkillEnabled,
+  withBotSkill,
 } from "@/lib/bots";
 import {
   SOFT_CONTEXT_BUDGET_OPTIONS,
@@ -1154,6 +1159,23 @@ export function SettingsDialog({
     setWfCommandDraft(workflowCommandTexts(base.workflows));
     clearMcpTextDrafts();
   }, [open, settings, currentLanguage, currentTheme]);
+
+  const [builtinSkills, setBuiltinSkills] = useState<DiscoveredSkill[]>([]);
+  useEffect(() => {
+    if (!open || tab !== "team" || !hasToken) return;
+    const controller = new AbortController();
+    listSkills(controller.signal, token)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setBuiltinSkills(
+          (res.skills ?? []).filter((s) => s.source === BUILTIN_SKILL_SOURCE),
+        );
+      })
+      .catch(() => {
+        // The section stays hidden. All built-in skills keep their saved state.
+      });
+    return () => controller.abort();
+  }, [open, tab, hasToken, token]);
 
   // Auto-verify GitHub token after 2.5s of idle (since GitHub needs repo discovery).
   useEffect(() => {
@@ -4113,6 +4135,65 @@ export function SettingsDialog({
                                       )}
                                     />
                                   </div>
+
+                                  {builtinSkills.length > 0 && (
+                                    <div
+                                      data-testid={`builtin-skills-${bot.id}`}
+                                      className="flex flex-col gap-1.5"
+                                    >
+                                      <span className="text-[11px] font-medium text-fg-muted">
+                                        {t("skills.builtinTitle")}
+                                      </span>
+                                      <p className="text-[11px] leading-relaxed text-fg-muted">
+                                        {t("skills.builtinHint")}
+                                      </p>
+                                      <Card className="flex flex-col divide-y divide-border">
+                                        {builtinSkills.map((skill) => (
+                                          <div
+                                            key={skill.name}
+                                            className="flex items-center justify-between gap-3 px-3 py-2"
+                                          >
+                                            <div className="min-w-0 flex-1">
+                                              <div className="flex items-center gap-1.5">
+                                                <span className="truncate font-mono text-xs text-fg">
+                                                  {skill.name}
+                                                </span>
+                                                <Badge
+                                                  variant="neutral"
+                                                  className="text-[10px]"
+                                                >
+                                                  {t("skills.builtinBadge")}
+                                                </Badge>
+                                              </div>
+                                              <p className="mt-0.5 line-clamp-2 text-[11px] text-fg-muted">
+                                                {skill.description}
+                                              </p>
+                                            </div>
+                                            <Switch
+                                              checked={isBotSkillEnabled(
+                                                bot,
+                                                skill.name,
+                                                true,
+                                              )}
+                                              disabled={!canEditServerFields}
+                                              aria-label={skill.name}
+                                              onCheckedChange={(checked) =>
+                                                updateBot(
+                                                  bot.id,
+                                                  withBotSkill(
+                                                    bot,
+                                                    skill.name,
+                                                    checked,
+                                                    true,
+                                                  ),
+                                                )
+                                              }
+                                            />
+                                          </div>
+                                        ))}
+                                      </Card>
+                                    </div>
+                                  )}
                                 </div>
                               </motion.div>
                             )}

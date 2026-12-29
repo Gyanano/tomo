@@ -639,9 +639,12 @@ export function Sidebar({
   const q = channelQuery.trim().toLowerCase();
 
   const lastMessageFor = (cid: string) => {
-    const list = chatState?.messages[cid];
-    if (!list || list.length === 0) return null;
-    return list[list.length - 1];
+    const list = chatState?.messages[cid] ?? [];
+    // Command feedback cards carry untranslated fallback text, so previews skip them.
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (!list[i].system_event) return list[i];
+    }
+    return null;
   };
 
   const filteredGroups = groups.filter((g) => {
@@ -805,7 +808,7 @@ export function Sidebar({
                     aria-label={dotLabel}
                     title={dotLabel}
                     className={cn(
-                      "absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-bg-surface",
+                      "absolute bottom-0 right-0 h-1.5 w-1.5 rounded-full ring-[1.5px] ring-bg-surface",
                       dotClass,
                     )}
                   />

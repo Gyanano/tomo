@@ -615,6 +615,9 @@ impl RepoPool {
         app_state.installed_clis = self.installed_clis.clone();
         app_state.detected_editors = self.detected_editors.clone();
         app_state.session_token = self.session_token.clone();
+        app_state.schedules = self.schedules.clone();
+        app_state.schedules_write_lock = self.schedules_write_lock.clone();
+        app_state.schedules_path = self.schedules_path.clone();
         app_state.shutting_down = closing.clone();
 
         let pump_task = spawn_projector_pump(app_state.clone());
@@ -2157,6 +2160,7 @@ mod tests {
                     model_override: String::new(),
                     reasoning_effort: String::new(),
                     soft_context_budget: None,
+                    disabled_builtin_skills: Vec::new(),
                 });
             }
             if let Some(bot) = s.bots.iter_mut().find(|b| b.id == "bot-mock") {
@@ -2543,6 +2547,7 @@ mod tests {
                     model_override: String::new(),
                     reasoning_effort: String::new(),
                     soft_context_budget: None,
+                    disabled_builtin_skills: Vec::new(),
                 });
             }
         }

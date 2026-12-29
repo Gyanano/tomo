@@ -278,6 +278,7 @@ async fn main() {
         }
     }
 
+    ade_kernel::builtin_skills::materialize_builtin_skills_or_warn();
     let scheduler_task = spawn_scheduler_loop(pool.clone());
     let clis = detect_installed_clis();
     let cli_display = if clis.is_empty() {

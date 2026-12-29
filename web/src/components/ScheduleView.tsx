@@ -25,7 +25,11 @@ import type {
   ScheduleKind,
 } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
-import { formatRelativeTime } from "@/lib/humanize";
+import {
+  formatRelativeTime,
+  formatScheduleKind,
+  formatWeekday,
+} from "@/lib/humanize";
 import { basename, formatClock } from "@/lib/utils";
 import { Alert, AlertDescription } from "./ui/alert";
 import { Badge } from "./ui/badge";
@@ -198,18 +202,7 @@ export function ScheduleView({
     setViewMode("edit");
   };
 
-  const weekdayLabel = (day: number) => {
-    const map = [
-      "schedule.weekday0",
-      "schedule.weekday1",
-      "schedule.weekday2",
-      "schedule.weekday3",
-      "schedule.weekday4",
-      "schedule.weekday5",
-      "schedule.weekday6",
-    ] as const;
-    return t(map[Math.max(0, Math.min(6, day))]);
-  };
+  const weekdayLabel = (day: number) => formatWeekday(t, day);
 
   /** Seeded jobs keep their English name on the server; a renamed job shows its own name. */
   const jobDisplayName = (job: ScheduledJob): string => {
@@ -222,16 +215,7 @@ export function ScheduleView({
     return job.name;
   };
 
-  const formatKind = (kind: ScheduleKind): string => {
-    if (kind.kind === "interval_minutes") {
-      return t("schedule.intervalLabel", { minutes: kind.every_minutes });
-    }
-    const time = `${pad2(kind.hour)}:${pad2(kind.minute)}`;
-    if (kind.kind === "weekly") {
-      return t("schedule.weeklyAt", { day: weekdayLabel(kind.weekday), time });
-    }
-    return t("schedule.dailyAt", { time });
-  };
+  const formatKind = (kind: ScheduleKind) => formatScheduleKind(t, kind);
 
   const buildScheduleKind = (): ScheduleKind => {
     const parsedHour = Math.max(0, Math.min(23, Number.parseInt(hour, 10) || 0));

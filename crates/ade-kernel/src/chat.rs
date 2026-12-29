@@ -25,6 +25,14 @@ pub const MAX_TRACKED_WORK_ITEMS: usize = 500;
 pub const MAX_TRACKED_HANDOFFS: usize = 64;
 pub const MAX_HANDOFF_BYTES: usize = 1024;
 pub const MAX_NOTIFIED_EVENTS: usize = 1000;
+pub const MAX_SYSTEM_EVENT_SUMMARY_CHARS: usize = 4096;
+pub const MAX_SYSTEM_EVENT_NOTE_CHARS: usize = 1000;
+pub const MAX_ACTION_PROPOSALS: usize = 100;
+/// Pending proposals one attempt may hold, so a looping Bot cannot flood the user.
+pub const MAX_PENDING_PROPOSALS_PER_ATTEMPT: usize = 8;
+/// Total proposal text kept in `chat.json`. Well below `MAX_CHAT_STORE_BYTES`, because an oversized
+/// store evicts chat messages.
+pub const MAX_ACTION_PROPOSALS_BYTES: usize = 384 * 1024;
 
 #[cfg(unix)]
 static CHAT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -211,6 +219,132 @@ pub struct ChatMessage {
     /// On replies: the user message whose attachments this reply answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_message_id: Option<u64>,
+    /// Set on feedback cards for slash commands. Such messages never enter a model prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_event: Option<ChatSystemEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatSystemEvent {
+    Compact {
+        compacted_count: usize,
+        tokens_before: u64,
+        tokens_after: u64,
+        summary: String,
+    },
+    ContextReset {
+        /// `"new"` or `"clear"`. Both behave the same.
+        command: String,
+        #[serde(default)]
+        previous_floor_id: Option<u64>,
+        #[serde(default)]
+        previous_summary: Option<String>,
+        /// Coverage of `previous_summary`, so a restore does not count summarized messages twice.
+        #[serde(default)]
+        previous_compacted_up_to_message_id: Option<u64>,
+        #[serde(default)]
+        previous_compacted_count: Option<usize>,
+        #[serde(default)]
+        restored: bool,
+    },
+    ContextRestored {
+        restored_from_message_id: u64,
+    },
+    Remembered {
+        bot_id: String,
+        note: String,
+    },
+}
+
+fn bound_chars(text: &mut String, max_chars: usize) {
+    let cut = text.char_indices().nth(max_chars).map(|(idx, _)| idx);
+    if let Some(cut) = cut {
+        text.truncate(cut);
+    }
+}
+
+impl ChatSystemEvent {
+    /// Caps free text so event cards cannot crowd real messages out of `chat.json`.
+    fn bounded(mut self) -> Self {
+        match &mut self {
+            Self::Compact { summary, .. } => bound_chars(summary, MAX_SYSTEM_EVENT_SUMMARY_CHARS),
+            Self::ContextReset {
+                previous_summary: Some(summary),
+                ..
+            } => bound_chars(summary, MAX_SYSTEM_EVENT_SUMMARY_CHARS),
+            Self::Remembered { note, .. } => bound_chars(note, MAX_SYSTEM_EVENT_NOTE_CHARS),
+            Self::ContextReset { .. } | Self::ContextRestored { .. } => {}
+        }
+        self
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionProposalStatus {
+    Pending,
+    Confirmed,
+    Dismissed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ActionProposalKind {
+    ContractUpdate {
+        contract_id: String,
+        title: String,
+        content: String,
+        /// Hash of the content the Bot read. Empty means the contract must not exist yet.
+        expected_sha256: String,
+    },
+    RequestReview {
+        attempt_id: u64,
+        #[serde(default)]
+        reviewer_bot_id: Option<String>,
+        reason: String,
+    },
+    CreateSchedule {
+        name: String,
+        prompt: String,
+        schedule_kind: crate::schedule_kind::ScheduleKind,
+        #[serde(default)]
+        bot_id: Option<String>,
+    },
+}
+
+/// Action a Bot asked for through `worker-bridge`. It takes effect only after a human confirms it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionProposalRecord {
+    pub id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub work_item_id: Option<u64>,
+    #[serde(default)]
+    pub attempt_id: Option<u64>,
+    #[serde(default)]
+    pub creator_bot_id: Option<String>,
+    pub kind: ActionProposalKind,
+    pub summary: String,
+    pub status: ActionProposalStatus,
+    /// Why the last confirmation failed. The proposal stays pending in that case.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
+impl ActionProposalRecord {
+    fn text_bytes(&self) -> usize {
+        let kind_bytes = match &self.kind {
+            ActionProposalKind::ContractUpdate { title, content, .. } => {
+                title.len() + content.len()
+            }
+            ActionProposalKind::RequestReview { reason, .. } => reason.len(),
+            ActionProposalKind::CreateSchedule { name, prompt, .. } => name.len() + prompt.len(),
+        };
+        kind_bytes + self.summary.len() + self.error.as_ref().map_or(0, String::len)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -226,6 +360,11 @@ pub struct ChatStateResponse {
     pub channel_budgets: BTreeMap<String, crate::context_budget::ContextBudgetSnapshot>,
     #[serde(default)]
     pub bot_proposals: Vec<BotProposalRecord>,
+    /// Last message ID excluded from each channel's context by `/new` or `/clear`.
+    #[serde(default)]
+    pub channel_context_floor: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub action_proposals: Vec<ActionProposalRecord>,
 }
 
 /// Validates channel IDs strictly: `"superagent"`, `"group:<id>"`, or `"bot:<id>"`.
@@ -288,6 +427,10 @@ struct ChatStoreData {
     hidden_work_items: BTreeSet<u64>,
     #[serde(default)]
     bot_proposals: Vec<BotProposalRecord>,
+    #[serde(default)]
+    channel_context_floor: BTreeMap<String, u64>,
+    #[serde(default)]
+    action_proposals: Vec<ActionProposalRecord>,
 }
 
 /// Per-repo persistent IM chat store backed by `<state_dir>/chat.json` using hardened
@@ -339,6 +482,249 @@ impl ChatStore {
         summary: crate::context_budget::ChannelCompactionSummary,
     ) {
         self.data.channel_summaries.insert(channel_id, summary);
+    }
+
+    pub fn channel_context_floor(&self) -> &BTreeMap<String, u64> {
+        &self.data.channel_context_floor
+    }
+
+    /// Messages with an ID at or below this value are excluded from the channel's context.
+    /// `0` means that nothing is excluded.
+    pub fn context_floor(&self, channel_id: &str) -> u64 {
+        self.data
+            .channel_context_floor
+            .get(channel_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn set_context_floor(&mut self, channel_id: &str, floor_id: u64) {
+        if floor_id == 0 {
+            self.data.channel_context_floor.remove(channel_id);
+        } else {
+            self.data
+                .channel_context_floor
+                .insert(channel_id.to_string(), floor_id);
+        }
+    }
+
+    /// Removes the channel's rolling summary and returns its text.
+    pub fn clear_channel_summary(&mut self, channel_id: &str) -> Option<String> {
+        self.data
+            .channel_summaries
+            .remove(channel_id)
+            .map(|s| s.summary)
+    }
+
+    pub fn append_system_event(
+        &mut self,
+        channel_id: String,
+        event: ChatSystemEvent,
+        content: String,
+        now_ms: u64,
+    ) -> ChatMessage {
+        let mut msg = self.append_message(
+            channel_id,
+            ChatRole::Superagent,
+            None,
+            "TOMO".to_string(),
+            content,
+            now_ms,
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        msg.system_event = Some(event.bounded());
+        if let Some(stored) = self.get_message_mut(msg.id) {
+            stored.system_event = msg.system_event.clone();
+        }
+        msg
+    }
+
+    /// Clears the channel's context without deleting messages: drops the rolling summary, raises
+    /// the floor to the last real message, and records both old values for `restore_context`.
+    pub fn reset_context(&mut self, channel_id: &str, command: &str, now_ms: u64) -> ChatMessage {
+        let previous_floor = self.context_floor(channel_id);
+        let previous = self.data.channel_summaries.get(channel_id).cloned();
+        self.clear_channel_summary(channel_id);
+        let last_id = self
+            .data
+            .messages
+            .get(channel_id)
+            .and_then(|list| list.iter().rev().find(|m| m.system_event.is_none()))
+            .map_or(0, |m| m.id);
+        self.set_context_floor(channel_id, last_id.max(previous_floor));
+        self.append_system_event(
+            channel_id.to_string(),
+            ChatSystemEvent::ContextReset {
+                command: command.to_string(),
+                previous_floor_id: (previous_floor > 0).then_some(previous_floor),
+                previous_compacted_up_to_message_id: previous
+                    .as_ref()
+                    .map(|s| s.compacted_up_to_message_id),
+                previous_compacted_count: previous.as_ref().map(|s| s.compacted_message_count),
+                previous_summary: previous.map(|s| s.summary),
+                restored: false,
+            },
+            "Context cleared. Earlier messages stay in the history.".to_string(),
+            now_ms,
+        )
+    }
+
+    /// Undoes the reset recorded in `reset_message_id`. Later resets in the channel are marked
+    /// restored too, because the older floor already covers what they removed.
+    pub fn restore_context(
+        &mut self,
+        channel_id: &str,
+        reset_message_id: u64,
+        now_ms: u64,
+    ) -> Result<ChatMessage, String> {
+        let event = self
+            .data
+            .messages
+            .get(channel_id)
+            .and_then(|list| list.iter().find(|m| m.id == reset_message_id))
+            .and_then(|m| m.system_event.clone());
+        let Some(ChatSystemEvent::ContextReset {
+            previous_floor_id,
+            previous_summary,
+            previous_compacted_up_to_message_id,
+            previous_compacted_count,
+            restored,
+            ..
+        }) = event
+        else {
+            return Err(format!(
+                "message {reset_message_id} is not a context reset in channel '{channel_id}'"
+            ));
+        };
+        if restored {
+            return Err(format!(
+                "context reset {reset_message_id} was already restored"
+            ));
+        }
+
+        let floor = previous_floor_id.unwrap_or(0);
+        self.set_context_floor(channel_id, floor);
+        match previous_summary {
+            Some(summary) => self.set_channel_summary(
+                channel_id.to_string(),
+                crate::context_budget::ChannelCompactionSummary {
+                    summary,
+                    compacted_up_to_message_id: previous_compacted_up_to_message_id
+                        .unwrap_or(floor),
+                    compacted_message_count: previous_compacted_count.unwrap_or(0),
+                    updated_at_ms: now_ms,
+                },
+            ),
+            None => {
+                self.clear_channel_summary(channel_id);
+            }
+        }
+        if let Some(list) = self.data.messages.get_mut(channel_id) {
+            for msg in list.iter_mut().filter(|m| m.id >= reset_message_id) {
+                if let Some(ChatSystemEvent::ContextReset { restored, .. }) =
+                    msg.system_event.as_mut()
+                {
+                    *restored = true;
+                }
+            }
+        }
+        Ok(self.append_system_event(
+            channel_id.to_string(),
+            ChatSystemEvent::ContextRestored {
+                restored_from_message_id: reset_message_id,
+            },
+            "Earlier context restored.".to_string(),
+            now_ms,
+        ))
+    }
+
+    pub fn action_proposals(&self) -> &[ActionProposalRecord] {
+        &self.data.action_proposals
+    }
+
+    pub fn action_proposal(&self, proposal_id: &str) -> Option<&ActionProposalRecord> {
+        self.data
+            .action_proposals
+            .iter()
+            .find(|p| p.id == proposal_id)
+    }
+
+    /// Stores a pending proposal. Resolved proposals are dropped oldest first to make room, and a
+    /// pending one is never dropped: the new proposal is refused instead.
+    pub fn add_action_proposal(&mut self, proposal: ActionProposalRecord) -> Result<(), String> {
+        let pending_for_attempt = self
+            .data
+            .action_proposals
+            .iter()
+            .filter(|p| {
+                p.status == ActionProposalStatus::Pending
+                    && p.attempt_id.is_some()
+                    && p.attempt_id == proposal.attempt_id
+            })
+            .count();
+        if pending_for_attempt >= MAX_PENDING_PROPOSALS_PER_ATTEMPT {
+            return Err(format!(
+                "this attempt already has {MAX_PENDING_PROPOSALS_PER_ATTEMPT} pending proposals; wait for the user to resolve them"
+            ));
+        }
+        self.data.action_proposals.push(proposal);
+        self.prune_action_proposals();
+        if self.action_proposals_over_limit() {
+            self.data.action_proposals.pop();
+            return Err(
+                "too many pending proposals; the user must confirm or dismiss some first"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Updates the status and last error, and returns the updated proposal.
+    pub fn update_action_proposal(
+        &mut self,
+        proposal_id: &str,
+        status: ActionProposalStatus,
+        error: Option<String>,
+    ) -> Option<ActionProposalRecord> {
+        let proposal = self
+            .data
+            .action_proposals
+            .iter_mut()
+            .find(|p| p.id == proposal_id)?;
+        proposal.status = status;
+        proposal.error = error.map(|mut e| {
+            bound_chars(&mut e, MAX_SYSTEM_EVENT_NOTE_CHARS);
+            e
+        });
+        Some(proposal.clone())
+    }
+
+    fn action_proposals_over_limit(&self) -> bool {
+        self.data.action_proposals.len() > MAX_ACTION_PROPOSALS
+            || self
+                .data
+                .action_proposals
+                .iter()
+                .map(ActionProposalRecord::text_bytes)
+                .sum::<usize>()
+                > MAX_ACTION_PROPOSALS_BYTES
+    }
+
+    fn prune_action_proposals(&mut self) {
+        while self.action_proposals_over_limit() {
+            let Some(pos) = self
+                .data
+                .action_proposals
+                .iter()
+                .position(|p| p.status != ActionProposalStatus::Pending)
+            else {
+                break;
+            };
+            self.data.action_proposals.remove(pos);
+        }
     }
 
     pub fn channel_token_usage(
@@ -596,6 +982,7 @@ impl ChatStore {
         while self.data.adopted_work_items.len() > MAX_TRACKED_WORK_ITEMS {
             self.data.adopted_work_items.pop_first();
         }
+        self.prune_action_proposals();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -630,6 +1017,7 @@ impl ChatStore {
             attachments,
             comparison: None,
             source_message_id: None,
+            system_event: None,
         };
         self.data
             .messages
@@ -885,6 +1273,9 @@ fn load_chat_data(path: &Path) -> ChatStoreData {
             parsed
                 .messages
                 .retain(|ch, _| validate_channel_id(ch).is_ok());
+            parsed
+                .channel_context_floor
+                .retain(|ch, floor| *floor > 0 && validate_channel_id(ch).is_ok());
             parsed
         }
         Err(err) => {
@@ -3807,6 +4198,172 @@ mod tests {
             );
             assert!(writer.save().is_err(), "save MUST refuse symlink target");
         }
+    }
+
+    fn say(store: &mut ChatStore, channel: &str, text: &str) -> u64 {
+        store
+            .append_message(
+                channel.to_string(),
+                ChatRole::User,
+                None,
+                "alice".to_string(),
+                text.to_string(),
+                1,
+                None,
+                vec![],
+                vec![],
+                false,
+            )
+            .id
+    }
+
+    #[test]
+    fn reset_clears_context_without_deleting_messages_and_restore_undoes_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("chat.json");
+        let ch = "bot:bot-ui";
+        for command in ["new", "clear"] {
+            let mut store = ChatStore::load(path.clone());
+            store.data = ChatStoreData::default();
+            let first = say(&mut store, ch, "one");
+            let last = say(&mut store, ch, "two");
+            store.set_channel_summary(
+                ch.to_string(),
+                crate::context_budget::ChannelCompactionSummary {
+                    summary: "old summary".into(),
+                    compacted_up_to_message_id: first,
+                    compacted_message_count: 1,
+                    updated_at_ms: 1,
+                },
+            );
+
+            let reset = store.reset_context(ch, command, 2);
+            assert_eq!(store.context_floor(ch), last);
+            assert!(store.channel_summary(ch).is_none());
+            assert_eq!(store.messages()[ch].len(), 3, "no message is deleted");
+            store.save().unwrap();
+
+            let mut store = ChatStore::load(path.clone());
+            assert_eq!(store.context_floor(ch), last, "the floor survives a restart");
+            assert!(store.restore_context(ch, last, 3).is_err());
+            assert!(store.restore_context("superagent", reset.id, 3).is_err());
+            let restored = store.restore_context(ch, reset.id, 3).unwrap();
+            assert_eq!(
+                restored.system_event,
+                Some(ChatSystemEvent::ContextRestored {
+                    restored_from_message_id: reset.id
+                })
+            );
+            assert_eq!(store.context_floor(ch), 0);
+            let summary = store.channel_summary(ch).unwrap();
+            assert_eq!(summary.summary, "old summary");
+            assert_eq!(summary.compacted_up_to_message_id, first);
+            assert!(store.restore_context(ch, reset.id, 4).is_err());
+        }
+    }
+
+    #[test]
+    fn repeated_resets_skip_event_cards_and_restoring_the_older_one_covers_both() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = ChatStore::load(tmp.path().join("chat.json"));
+        let ch = "superagent";
+        let first = say(&mut store, ch, "one");
+        let reset_a = store.reset_context(ch, "new", 2);
+        // No new message: the floor stays on the last real message, not on the event card.
+        store.reset_context(ch, "clear", 3);
+        assert_eq!(store.context_floor(ch), first);
+        let second = say(&mut store, ch, "two");
+        let reset_b = store.reset_context(ch, "clear", 4);
+        assert_eq!(store.context_floor(ch), second);
+
+        store.restore_context(ch, reset_a.id, 5).unwrap();
+        assert_eq!(store.context_floor(ch), 0);
+        assert!(store.restore_context(ch, reset_b.id, 6).is_err());
+    }
+
+    #[test]
+    fn system_event_text_is_bounded() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = ChatStore::load(tmp.path().join("chat.json"));
+        let msg = store.append_system_event(
+            "bot:bot-ui".into(),
+            ChatSystemEvent::Remembered {
+                bot_id: "bot-ui".into(),
+                note: "字".repeat(5000),
+            },
+            "Saved to memory.".into(),
+            1,
+        );
+        assert_eq!(store.get_message(msg.id), Some(&msg));
+        let Some(ChatSystemEvent::Remembered { note, .. }) = msg.system_event else {
+            panic!("expected a remembered event");
+        };
+        assert_eq!(note.chars().count(), MAX_SYSTEM_EVENT_NOTE_CHARS);
+    }
+
+    fn sample_proposal(id: usize, attempt_id: u64, content_bytes: usize) -> ActionProposalRecord {
+        ActionProposalRecord {
+            id: format!("act-{id}"),
+            channel_id: "bot:bot-ui".into(),
+            work_item_id: Some(1),
+            attempt_id: Some(attempt_id),
+            creator_bot_id: Some("bot-ui".into()),
+            kind: ActionProposalKind::ContractUpdate {
+                contract_id: "api".into(),
+                title: "API".into(),
+                content: "x".repeat(content_bytes),
+                expected_sha256: String::new(),
+            },
+            summary: "update".into(),
+            status: ActionProposalStatus::Pending,
+            error: None,
+            created_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn action_proposals_are_bounded_and_pending_ones_are_never_evicted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("chat.json");
+        let mut store = ChatStore::load(path.clone());
+        for i in 0..MAX_PENDING_PROPOSALS_PER_ATTEMPT {
+            store.add_action_proposal(sample_proposal(i, 1, 1)).unwrap();
+        }
+        assert!(store.add_action_proposal(sample_proposal(50, 1, 1)).is_err());
+
+        store
+            .update_action_proposal("act-0", ActionProposalStatus::Dismissed, None)
+            .unwrap();
+        for i in 0..(MAX_ACTION_PROPOSALS - MAX_PENDING_PROPOSALS_PER_ATTEMPT) {
+            store
+                .add_action_proposal(sample_proposal(100 + i, 100 + i as u64, 1))
+                .unwrap();
+        }
+        assert_eq!(store.action_proposals().len(), MAX_ACTION_PROPOSALS);
+        // One more evicts the only resolved proposal. After that everything is pending.
+        store
+            .add_action_proposal(sample_proposal(900, 900, 1))
+            .unwrap();
+        assert!(store.action_proposal("act-0").is_none());
+        assert!(store
+            .add_action_proposal(sample_proposal(901, 901, 1))
+            .is_err());
+        assert!(store.action_proposal("act-901").is_none());
+
+        store
+            .update_action_proposal("act-1", ActionProposalStatus::Pending, Some("stale".into()))
+            .unwrap();
+        store.save().unwrap();
+        let reloaded = ChatStore::load(path);
+        let kept = reloaded.action_proposal("act-1").unwrap();
+        assert_eq!(kept.status, ActionProposalStatus::Pending);
+        assert_eq!(kept.error.as_deref(), Some("stale"));
+
+        let mut big = ChatStore::load(tmp.path().join("big.json"));
+        big.add_action_proposal(sample_proposal(1, 1, MAX_ACTION_PROPOSALS_BYTES - 100))
+            .unwrap();
+        assert!(big.add_action_proposal(sample_proposal(2, 2, 200)).is_err());
+        assert_eq!(big.action_proposals().len(), 1);
     }
 
     #[test]

@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { MotionConfig, motion } from "motion/react";
 import {
   CaretDown,
   Command,
@@ -22,6 +22,7 @@ import type {
   ChatCategory,
   ChatGroup,
   ChatStateResponse,
+  ContextResetCommand,
   CreateTaskBody,
   DetectedEditor,
   ExternalIssue,
@@ -31,6 +32,7 @@ import type {
   LanguageSetting,
   LiveDiffResponse,
   ProjectSummary,
+  ReasoningEffort,
   ResolvedTheme,
   ThemeMode,
   TrackerProviderId,
@@ -45,10 +47,13 @@ import type {
 import {
   ApiError,
   adoptWorkItemOption,
+  appendBotMemory,
   cancelChatMessage,
   compactChatChannel,
+  confirmActionProposal,
   confirmChatDispatch,
   createTask,
+  dismissActionProposal,
   fetchLiveDiff,
   fetchProjects,
   fetchSettings,
@@ -61,6 +66,8 @@ import {
   readArbiterToken,
   redetectSettings,
   requestReview,
+  resetChatChannel,
+  restoreChatContext,
   saveSettings,
   selectProject,
   sendChatMessage,
@@ -90,7 +97,8 @@ import {
   useI18n,
   type TranslationKey,
 } from "@/lib/i18n";
-import { getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider } from "@/lib/bots";
+import { getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider, withBotSkill } from "@/lib/bots";
+import { formatTokenCount } from "@/lib/models";
 import type { BotRolePreset } from "@/lib/avatar-kit";
 import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
 import { VIEW_TRANSITION } from "@/lib/motion";
@@ -1327,7 +1335,12 @@ export function App() {
   );
 
   const handleToggleBotSkill = useCallback(
-    async (botId: string, skillName: string, nextEnabled: boolean) => {
+    async (
+      botId: string,
+      skillName: string,
+      nextEnabled: boolean,
+      builtin: boolean,
+    ) => {
       const run = async () => {
         const latestSettings = settingsRef.current;
         if (!latestSettings) return;
@@ -1335,13 +1348,9 @@ export function App() {
           latestSettings.bots && latestSettings.bots.length > 0
             ? latestSettings.bots
             : getAvailableBots(latestSettings);
-        const updatedBots = currentBots.map((b) => {
-          if (b.id !== botId) return b;
-          const set = new Set(b.skills ?? []);
-          if (nextEnabled) set.add(skillName);
-          else set.delete(skillName);
-          return { ...b, skills: Array.from(set) };
-        });
+        const updatedBots = currentBots.map((b) =>
+          b.id === botId ? withBotSkill(b, skillName, nextEnabled, builtin) : b,
+        );
         const latestChat = chatStateRef.current;
         const merged: UserSettings = latestChat
           ? {
@@ -2130,6 +2139,181 @@ export function App() {
     [hasToken, token, refreshChatState, refreshViews, t],
   );
 
+  /** Runs a request that returns the new chat state, and applies that state. */
+  const runChatMutation = useCallback(
+    async <T extends { chat_state: ChatStateResponse }>(
+      request: () => Promise<T>,
+    ): Promise<T> => {
+      const repoEpoch = backendEpochRef.current;
+      const reqEpoch = ++chatReqEpochRef.current;
+      try {
+        const res = await request();
+        if (repoEpoch === backendEpochRef.current) {
+          if (reqEpoch >= chatReqEpochRef.current) {
+            chatStateRef.current = res.chat_state;
+            setChatState(res.chat_state);
+          } else {
+            void refreshChatState();
+          }
+        }
+        return res;
+      } catch (err) {
+        // The epoch bump may have dropped a pending refresh, and a failed proposal stores its error.
+        void refreshChatState();
+        throw err;
+      }
+    },
+    [refreshChatState],
+  );
+
+  const handleCompactChannel = useCallback(
+    async (channelId: string) => {
+      try {
+        const res = await runChatMutation(() =>
+          compactChatChannel(token, channelId, true),
+        );
+        if (res.compacted_now > 0) {
+          toast.success(t("chat.compactDone"), {
+            description: t("chat.compactResult", {
+              count: res.compacted_now,
+              before: formatTokenCount(res.tokens_before),
+              after: formatTokenCount(res.tokens_after),
+            }),
+          });
+        } else {
+          toast.info(t("chat.compactNothing"));
+        }
+      } catch (err) {
+        toast.error(t("chat.compactFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [token, runChatMutation, t],
+  );
+
+  const reportContextError = useCallback(
+    (err: unknown, fallbackKey: TranslationKey) => {
+      // A stale repo binding also returns 409, and `/stop` would not help there.
+      if (
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.body.includes("still generating")
+      ) {
+        toast.warning(t("chat.contextBusy"));
+        return;
+      }
+      toast.error(t(fallbackKey), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+    [t],
+  );
+
+  const handleResetChannel = useCallback(
+    async (channelId: string, command: ContextResetCommand) => {
+      try {
+        await runChatMutation(() => resetChatChannel(token, channelId, command));
+      } catch (err) {
+        reportContextError(err, "chat.resetFailed");
+      }
+    },
+    [token, runChatMutation, reportContextError],
+  );
+
+  const handleRestoreContext = useCallback(
+    async (channelId: string, messageId: number) => {
+      try {
+        await runChatMutation(() =>
+          restoreChatContext(token, channelId, messageId),
+        );
+      } catch (err) {
+        reportContextError(err, "chat.restoreFailed");
+      }
+    },
+    [token, runChatMutation, reportContextError],
+  );
+
+  const handleRememberNote = useCallback(
+    async (
+      botId: string,
+      note: string,
+      channelId: string,
+    ): Promise<boolean> => {
+      try {
+        await appendBotMemory(botId, note, token, channelId);
+      } catch (err) {
+        toast.error(t("chat.rememberFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+        return false;
+      }
+      await refreshChatState();
+      return true;
+    },
+    [token, refreshChatState, t],
+  );
+
+  const handleUpdateBotModel = useCallback(
+    async (
+      botId: string,
+      model: string,
+      effort: "" | ReasoningEffort,
+    ): Promise<boolean> => {
+      const latest = settingsRef.current;
+      if (!latest) return false;
+      const bots = getAvailableBots(latest);
+      const ok = await handleSaveSettings({
+        ...latest,
+        bots: bots.map((b) =>
+          b.id === botId
+            ? { ...b, model_override: model, reasoning_effort: effort }
+            : b,
+        ),
+      });
+      if (ok) {
+        toast.success(
+          t("chat.modelUpdated", {
+            bot: bots.find((b) => b.id === botId)?.name ?? botId,
+          }),
+        );
+        // Context usage depends on the model's window.
+        void refreshChatState();
+      }
+      return ok;
+    },
+    [handleSaveSettings, refreshChatState, t],
+  );
+
+  const handleConfirmActionProposal = useCallback(
+    async (proposalId: string) => {
+      try {
+        await runChatMutation(() => confirmActionProposal(token, proposalId));
+        toast.success(t("chat.proposalConfirmed"));
+        void refreshViews();
+      } catch (err) {
+        toast.error(t("chat.proposalConfirmFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [token, runChatMutation, refreshViews, t],
+  );
+
+  const handleDismissActionProposal = useCallback(
+    async (proposalId: string) => {
+      try {
+        await runChatMutation(() => dismissActionProposal(token, proposalId));
+        toast.info(t("chat.proposalDismissed"));
+      } catch (err) {
+        toast.error(t("chat.proposalDismissFailed"), {
+          description: err instanceof Error ? err.message : String(err),
+        });
+      }
+    },
+    [token, runChatMutation, t],
+  );
+
   const handleSelectChannel = useCallback(
     (channelId: string) => {
       setActiveChannelId(channelId);
@@ -2629,10 +2813,10 @@ export function App() {
 
   // Keep the stream mounted across channel changes. Drafts also survive view changes.
   const activeContentKey =
-    !views && !loadError
-      ? "loading"
-      : activeView === "chat"
-        ? "chat"
+    activeView === "chat"
+      ? "chat"
+      : !views && !loadError
+        ? "loading"
         : activeView === "threads"
           ? composing || selectedWorkItemId === null
             ? "composer"
@@ -2817,13 +3001,11 @@ export function App() {
         </Alert>
       )}
 
-      {/* Cross-fading main view */}
-      <AnimatePresence mode="wait" initial={false}>
+      {/* Views fade in at once. An exit animation would delay the click, so there is none. */}
         <motion.div
           key={activeContentKey}
-          initial={{ opacity: 0, y: 5 }}
+          initial={activeView === "chat" ? false : { opacity: 0, y: 5 }}
           animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -3 }}
           transition={VIEW_TRANSITION}
           className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
@@ -2845,7 +3027,7 @@ export function App() {
                 }
               }}
             />
-          ) : !views && !loadError ? (
+          ) : activeView !== "chat" && !views && !loadError ? (
             <div className="flex flex-1 items-center justify-center gap-2 text-xs text-fg-muted">
               <SpinnerGap className="h-4 w-4 animate-spin text-accent" />
               {t("common.connecting")}
@@ -2875,22 +3057,13 @@ export function App() {
               onToggleAutoDispatch={(next) =>
                 void handleUpdateChatOrg({ superagent_auto_dispatch: next })
               }
-              onCompactChannel={async (chId) => {
-                try {
-                  const res = await compactChatChannel(token, chId, true);
-                  setChatState(res.chat_state);
-                  if (res.compacted) {
-                    toast.success(t("chat.compactDone"));
-                  } else {
-                    toast.info(t("chat.contextCompacted", { count: 0 }));
-                  }
-                } catch (err) {
-                  toast.error(t("chat.compactFailed"), {
-                    description:
-                      err instanceof Error ? err.message : String(err),
-                  });
-                }
-              }}
+              onCompactChannel={handleCompactChannel}
+              onResetChannel={handleResetChannel}
+              onRestoreContext={handleRestoreContext}
+              onRememberNote={handleRememberNote}
+              onUpdateBotModel={handleUpdateBotModel}
+              onConfirmActionProposal={handleConfirmActionProposal}
+              onDismissActionProposal={handleDismissActionProposal}
               onChangeRouterMode={(mode) =>
                 void handleUpdateChatOrg({ superagent_router_mode: mode })
               }
@@ -3036,7 +3209,6 @@ export function App() {
             />
           )}
         </motion.div>
-      </AnimatePresence>
     </main>
   );
 
