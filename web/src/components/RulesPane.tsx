@@ -4,12 +4,15 @@ import { toast } from "sonner";
 import type {
   ActionPredicate,
   ArbiterCommandBody,
+  AutoMergeMode,
   RuleBots,
   RulesPageData,
 } from "@/lib/types";
 import { getRulesPage, sendCommand } from "@/lib/api";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { humanizeActionClass, humanizeAuthorizationError } from "@/lib/humanize";
+import { AutonomySwitches } from "@/components/AutonomySwitches";
+import { PreferencesSection } from "@/components/PreferencesSection";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -17,17 +20,31 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 
+type RulesPageWithAutonomy = RulesPageData & {
+  host_cap_bits?: number;
+  auto_continue?: boolean;
+  auto_complete_noncode?: boolean;
+  auto_merge?: AutoMergeMode;
+  protected_branches?: string[];
+};
+
 interface RulesPaneProps {
   token: string | null;
   hasToken: boolean;
   botName: (botId: string) => string;
 }
 
-/** Rules page. Every section is a sibling here, so that others can be added next to this one. */
+/** Rules page. Standing rules and soft preferences remain clearly separated sibling sections. */
 export function RulesPane(props: RulesPaneProps) {
   return (
     <div className="flex flex-col gap-8">
       <RulesSection {...props} />
+      <Separator />
+      <PreferencesSection
+        token={props.token}
+        hasToken={props.hasToken}
+        botName={props.botName}
+      />
     </div>
   );
 }
@@ -35,7 +52,7 @@ export function RulesPane(props: RulesPaneProps) {
 /** Standing rules, grants that still work, and what a rule can be made from. */
 function RulesSection({ token, hasToken, botName }: RulesPaneProps) {
   const { t, locale } = useI18n();
-  const [data, setData] = useState<RulesPageData | null>(null);
+  const [data, setData] = useState<RulesPageWithAutonomy | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -138,6 +155,23 @@ function RulesSection({ token, hasToken, botName }: RulesPaneProps) {
 
       {data && (
         <>
+          {typeof data.host_cap_bits === "number" && (
+            <AutonomySwitches
+              token={token}
+              hasToken={hasToken}
+              policyRevision={data.policy_revision}
+              policy={{
+                host_cap_bits: data.host_cap_bits,
+                auto_continue: Boolean(data.auto_continue),
+                auto_complete_noncode: Boolean(data.auto_complete_noncode),
+                auto_merge: data.auto_merge ?? { kind: "Off" },
+                protected_branches: data.protected_branches,
+                presence_available: data.presence_available,
+              }}
+              onChanged={load}
+            />
+          )}
+
           {data.rules.length === 0 ? (
             <p className="text-xs text-fg-subtle">{t("rules.empty")}</p>
           ) : (

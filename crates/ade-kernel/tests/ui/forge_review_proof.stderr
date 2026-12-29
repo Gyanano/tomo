@@ -1,0 +1,27 @@
+error[E0451]: fields `candidate_oid`, `tree_oid`, `base_oid`, `policy_deps`, `author_attempt_id`, `reviewer_attempt`, `reviewer_session_id`, `reviewer_family`, `verdict`, `family_evidence` and `_priv` of struct `ReviewProof` are private
+  --> tests/ui/forge_review_proof.rs:6:9
+   |
+ 5 |     let _ = ReviewProof {
+   |             ----------- in this type
+ 6 |         candidate_oid: "fake".into(),
+   |         ^^^^^^^^^^^^^ private field
+ 7 |         tree_oid: "fake".into(),
+   |         ^^^^^^^^ private field
+ 8 |         base_oid: "fake".into(),
+   |         ^^^^^^^^ private field
+ 9 |         policy_deps: PolicyDeps::unknown(),
+   |         ^^^^^^^^^^^ private field
+10 |         author_attempt_id: AttemptId(1),
+   |         ^^^^^^^^^^^^^^^^^ private field
+11 |         reviewer_attempt: AttemptId(2),
+   |         ^^^^^^^^^^^^^^^^ private field
+12 |         reviewer_session_id: "fake".into(),
+   |         ^^^^^^^^^^^^^^^^^^^ private field
+13 |         reviewer_family: "gemini".into(),
+   |         ^^^^^^^^^^^^^^^ private field
+14 |         verdict: ReviewVerdict::Approved,
+   |         ^^^^^^^ private field
+15 |         family_evidence: None,
+   |         ^^^^^^^^^^^^^^^ private field
+16 |         _priv: (),
+   |         ^^^^^ private field

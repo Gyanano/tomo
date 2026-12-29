@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  ArrowLeft,
   ArrowSquareOut,
   ChatCircle,
   GitBranch,
@@ -140,11 +141,28 @@ function outcomeStatus(n: FlowNode): OutcomeStatus {
 function buildLayout(
   views: ViewsSnapshot | null,
   chatState: ChatStateResponse | null,
+  focusWorkItemId?: number | null,
 ) {
   const hidden = getHiddenWorkItemSet(views);
-  const raw = Object.values(views?.dag.nodes ?? {})
+  const allNodes = Object.values(views?.dag.nodes ?? {})
     .filter((n) => !hidden.has(n.work_item_id))
     .sort((a, b) => a.work_item_id - b.work_item_id);
+  let raw = allNodes;
+  if (focusWorkItemId !== null && focusWorkItemId !== undefined) {
+    const allById = new Map(allNodes.map((n) => [n.work_item_id, n]));
+    const target = allById.get(focusWorkItemId);
+    if (!target) return null;
+    const keepIds = new Set<number>([focusWorkItemId]);
+    for (const depId of target.dependencies) {
+      if (allById.has(depId)) keepIds.add(depId);
+    }
+    for (const candidate of allNodes) {
+      if (candidate.dependencies.includes(focusWorkItemId)) {
+        keepIds.add(candidate.work_item_id);
+      }
+    }
+    raw = allNodes.filter((n) => keepIds.has(n.work_item_id));
+  }
   if (raw.length === 0) return null;
 
   const attention = getOpenAttentionByWorkItem(views);
@@ -341,6 +359,8 @@ export interface DagViewProps {
   onApprove?: (item: InboxItem) => void;
   onOpenVerifyMerge?: (attemptId: number) => void;
   onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  focusWorkItemId?: number | null;
+  onExitFocus?: () => void;
 }
 
 export function DagView({
@@ -356,6 +376,8 @@ export function DagView({
   onApprove,
   onOpenVerifyMerge,
   onAdoptDecision,
+  focusWorkItemId = null,
+  onExitFocus,
 }: DagViewProps) {
   const { t } = useI18n();
   const [zoom, setZoom] = useState(1);
@@ -364,9 +386,12 @@ export function DagView({
     number | null
   >(null);
   const layout = useMemo(
-    () => buildLayout(views, chatState),
-    [views, chatState],
+    () => buildLayout(views, chatState, focusWorkItemId),
+    [views, chatState, focusWorkItemId],
   );
+  const isFocusMode = focusWorkItemId !== null && focusWorkItemId !== undefined;
+  const focusedNode =
+    isFocusMode ? layout?.nodeById.get(focusWorkItemId) : undefined;
 
   const drillNode =
     selectedDrillWorkItemId !== null
@@ -448,11 +473,40 @@ export function DagView({
     <div className="flex h-full min-h-0 flex-col bg-bg-base p-4 sm:p-6">
       <div className="mb-4 flex shrink-0 flex-wrap items-end justify-between gap-3">
         <div className="flex flex-col gap-1">
-          <h1 className="text-base font-semibold text-fg">{t("dag.title")}</h1>
+          {isFocusMode && onExitFocus && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="-ml-2 mb-0.5 h-7 self-start gap-1.5 px-2 text-xs text-fg-muted hover:text-fg"
+              onClick={onExitFocus}
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              {t("dag.title")}
+            </Button>
+          )}
+          <h1 className="text-base font-semibold text-fg">
+            {focusedNode
+              ? `#${focusedNode.id} ${focusedNode.node.title}`
+              : t("dag.title")}
+          </h1>
           <p className="text-xs text-fg-muted">{t("dag.subtitle")}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
+          {focusedNode && focusedNode.node.attempts.length >= 2 && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 gap-1.5 px-2.5 text-xs"
+              onClick={() => {
+                setHoveredId(null);
+                setSelectedDrillWorkItemId(focusedNode.id);
+              }}
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              {t("dag.attemptsCount", { n: focusedNode.node.attempts.length })}
+            </Button>
+          )}
           <div className="hidden flex-wrap items-center gap-3 text-[11px] text-fg-muted sm:flex">
             <span className="inline-flex items-center gap-1.5">
               <span className="h-0.5 w-4 rounded-full bg-status-ok/80" />
@@ -617,7 +671,11 @@ export function DagView({
                       onMouseLeave={() => setHoveredId(null)}
                       className={cn(
                         "absolute overflow-hidden bg-bg-elevated transition-opacity duration-150",
-                        n.needsHuman && "border-accent ring-1 ring-accent/40",
+                        n.needsHuman
+                          ? "border-accent ring-1 ring-accent/40"
+                          : isFocusMode &&
+                            n.id === focusWorkItemId &&
+                            "border-border-strong ring-1 ring-border-strong/60",
                         !isHighlighted([n.id]) && "opacity-35",
                       )}
                       style={{

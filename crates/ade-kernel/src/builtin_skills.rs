@@ -48,6 +48,11 @@ const BUILTIN_SKILLS: &[BuiltinSkillDef] = &[
         description: "Decide what to do after a turn was interrupted, for your own task or for work that you dispatched.",
         body: include_str!("../builtin-skills/tomo-recover/SKILL.md"),
     },
+    BuiltinSkillDef {
+        name: "tomo-clarify",
+        description: "Decide when to ask the human a structured question, and phrase options with clear now/later tradeoffs.",
+        body: include_str!("../builtin-skills/tomo-clarify/SKILL.md"),
+    },
 ];
 
 pub fn all_builtin_skills() -> &'static [BuiltinSkillDef] {
@@ -180,6 +185,9 @@ pub fn build_tomo_skills_prompt_block(disabled: &[String], inline_bodies: bool) 
     if !inline_bodies {
         out.push_str("Read the SKILL.md at the given path before using a skill.\n");
     }
+    if enabled.iter().any(|s| s.name == "tomo-clarify") {
+        out.push_str("When a requirement has multiple viable approaches, read `tomo-clarify` first.\n");
+    }
     for skill in enabled {
         out.push_str(&format!("- {}: {}", skill.name, skill.description));
         if let Some(root) = root.as_deref() {
@@ -206,7 +214,7 @@ mod tests {
 
     #[test]
     fn skill_files_match_their_definitions_and_stay_small() {
-        assert_eq!(all_builtin_skills().len(), 6);
+        assert_eq!(all_builtin_skills().len(), 7);
         for skill in all_builtin_skills() {
             let (name, description, dirs) = parse_skill_frontmatter(skill.body);
             assert_eq!(name.as_deref(), Some(skill.name));
@@ -283,7 +291,7 @@ mod tests {
             ],
         ] {
             let found = discover_local_skills_in_roots(&roots, home);
-            assert_eq!(found.len(), 7);
+            assert_eq!(found.len(), 8);
             let teamwork = found.iter().find(|s| s.name == "tomo-teamwork").unwrap();
             assert_eq!(teamwork.source, BUILTIN_SKILL_SOURCE);
             assert!(found.iter().all(|s| s.name != "TOMO-custom"));

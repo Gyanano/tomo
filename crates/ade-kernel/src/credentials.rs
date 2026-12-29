@@ -1,9 +1,10 @@
 use ade_policy::{ApprovalToken, PolicyError};
 use ade_proto::{
-    ActionManifest, AttemptEpoch, AttemptId, PolicyDeps, RepoId, TargetRef, TerminalVerifyOutcome,
-    WorkItemId,
+    ActionManifest, AttemptEpoch, AttemptId, PolicyDeps, RepoId, ReviewRecord, ReviewVerdict,
+    TargetRef, TerminalVerifyOutcome, WorkItemId,
 };
 use ade_workspace::ExclusiveWorktreeLease;
+use sha2::{Digest, Sha256};
 
 /// Exact object one verification run judged. The proof keeps all of it, so a result cannot be
 /// credited to another attempt, work item, commit or tree (T1, T7).
@@ -86,6 +87,126 @@ impl VerifiedCandidate {
     }
     pub fn evidence_ref(&self) -> &str {
         &self.evidence_ref
+    }
+}
+
+/// Unforgeable review proof minted ONLY inside `crate::orchestrator::merge_ops` when an
+/// independent read-only review session records an `Approved` verdict (`docs/ade-spec.md` v2.2 B22).
+/// Private fields, NO `Clone`/`Copy`/`Deserialize`.
+#[must_use = "ReviewProof must be consumed by auto-merge verification"]
+pub struct ReviewProof {
+    candidate_oid: String,
+    tree_oid: String,
+    base_oid: String,
+    policy_deps: PolicyDeps,
+    author_attempt_id: AttemptId,
+    reviewer_attempt: AttemptId,
+    reviewer_session_id: String,
+    reviewer_family: String,
+    verdict: ReviewVerdict,
+    family_evidence: Option<[u8; 32]>,
+    _priv: (),
+}
+
+impl ReviewProof {
+    pub(crate) fn mint_from_kernel_review(
+        record: &ReviewRecord,
+        author_session_id: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        if record.verdict != ReviewVerdict::Approved {
+            return Err("only Approved review verdict can mint ReviewProof");
+        }
+        if record.candidate_oid.trim().is_empty()
+            || record.tree_oid.trim().is_empty()
+            || record.base_oid.trim().is_empty()
+        {
+            return Err("ReviewProof requires concrete candidate/tree/base OIDs");
+        }
+        if record.reviewer_attempt == record.author_attempt_id {
+            return Err("reviewer_attempt must differ from author_attempt_id");
+        }
+        let session = record.reviewer_session_id.trim();
+        if session.is_empty() {
+            return Err("ReviewProof requires a non-empty reviewer_session_id");
+        }
+        if author_session_id.is_some_and(|a| !a.trim().is_empty() && a.trim() == session) {
+            return Err("reviewer_session_id must differ from author session");
+        }
+        Ok(Self {
+            candidate_oid: record.candidate_oid.clone(),
+            tree_oid: record.tree_oid.clone(),
+            base_oid: record.base_oid.clone(),
+            policy_deps: record.policy_deps,
+            author_attempt_id: record.author_attempt_id,
+            reviewer_attempt: record.reviewer_attempt,
+            reviewer_session_id: record.reviewer_session_id.clone(),
+            reviewer_family: record.reviewer_family.clone(),
+            verdict: record.verdict,
+            family_evidence: record.family_evidence,
+            _priv: (),
+        })
+    }
+
+    pub fn candidate_oid(&self) -> &str {
+        &self.candidate_oid
+    }
+    pub fn tree_oid(&self) -> &str {
+        &self.tree_oid
+    }
+    pub fn base_oid(&self) -> &str {
+        &self.base_oid
+    }
+    pub fn policy_deps(&self) -> &PolicyDeps {
+        &self.policy_deps
+    }
+    pub fn author_attempt_id(&self) -> AttemptId {
+        self.author_attempt_id
+    }
+    pub fn reviewer_attempt(&self) -> AttemptId {
+        self.reviewer_attempt
+    }
+    pub fn reviewer_session_id(&self) -> &str {
+        &self.reviewer_session_id
+    }
+    pub fn reviewer_family(&self) -> &str {
+        &self.reviewer_family
+    }
+    pub fn verdict(&self) -> ReviewVerdict {
+        self.verdict
+    }
+    pub fn family_evidence(&self) -> Option<[u8; 32]> {
+        self.family_evidence
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"ADE-REVIEW-PROOF-V1\0");
+        for s in [
+            self.candidate_oid.as_str(),
+            self.tree_oid.as_str(),
+            self.base_oid.as_str(),
+            self.reviewer_session_id.as_str(),
+            self.reviewer_family.as_str(),
+        ] {
+            h.update((s.len() as u64).to_be_bytes());
+            h.update(s.as_bytes());
+        }
+        h.update(self.author_attempt_id.0.to_be_bytes());
+        h.update(self.reviewer_attempt.0.to_be_bytes());
+        h.update(self.policy_deps.issued_at_rev.to_be_bytes());
+        h.update(self.policy_deps.deps_digest);
+        h.update([match self.verdict {
+            ReviewVerdict::Approved => 1u8,
+            ReviewVerdict::ChangesRequested => 0u8,
+        }]);
+        match self.family_evidence {
+            Some(ev) => {
+                h.update([1u8]);
+                h.update(ev);
+            }
+            None => h.update([0u8]),
+        }
+        h.finalize().into()
     }
 }
 

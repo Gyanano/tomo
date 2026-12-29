@@ -1,6 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  Check,
   ListChecks,
   ArrowRight,
   CheckCircle,
@@ -9,18 +10,22 @@ import {
   EyeSlash,
   GitMerge,
   MagnifyingGlass,
+  SpinnerGap,
   StopCircle,
   Trash,
   WarningCircle,
   X,
   XCircle,
 } from "@phosphor-icons/react";
+import { toast } from "sonner";
 import type {
+  AutonomyProposal,
   InboxItem,
   InterruptionFact,
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
+import { getPreferences, sendCommand } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { usePreferences } from "@/lib/preferences";
 import {
@@ -40,13 +45,17 @@ import {
   formatRelativeTime,
   humanizeAttemptSummary,
   humanizeAttentionReason,
+  humanizeAuthorizationError,
   readActivityReadKeys,
   writeActivityReadKeys,
 } from "@/lib/humanize";
 import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import { stripAttentionPrefix } from "@/lib/noise";
 import {
+  type AttentionClass,
   classifyAttention,
+  isAutonomyProposal,
+  isMergeReconcile,
   isRuleProposal,
   getAttemptDriverState,
   getAttemptEvents,
@@ -60,7 +69,9 @@ import { COLLAPSE_TRANSITION, VIEW_TRANSITION } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { InterruptionCard } from "./InterruptionCard";
+import { QuestionCard } from "./QuestionCard";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -91,6 +102,7 @@ interface ActivityEntry {
   /** `result` is a delivered answer. It stays in the feed but asks for no decision. */
   category: "decision" | "result" | "working" | "issue" | "done";
   attentionItem?: InboxItem;
+  attentionClass?: AttentionClass;
   interruption?: InterruptionFact;
   /** Markdown shown when the card is expanded. */
   body?: string;
@@ -145,7 +157,11 @@ export function useActivity(
           : humanizeAttentionReason(t, att.reason, attentionClass);
       const body = isRuleProposal(item)
         ? t("rules.proposalNotice")
-        : stripAttentionPrefix(att.summary);
+        : isAutonomyProposal(item)
+          ? t("human.autonomyProposal")
+          : isMergeReconcile(item)
+            ? t("human.mergeReconcile")
+            : stripAttentionPrefix(att.summary);
       const wiTitle =
         att.work_item_id !== undefined
           ? views.diffs.work_items[String(att.work_item_id)]?.title ||
@@ -172,9 +188,15 @@ export function useActivity(
         summary,
         category: attentionClass === "result" ? "result" : "decision",
         attentionItem: item,
+        attentionClass,
         interruption,
-        // The card says it better than the kernel's summary line.
-        body: interruption ? undefined : body,
+        // Specialized cards render their own content without duplicating summary markdown.
+        body:
+          interruption ||
+          attentionClass === "question" ||
+          isMergeReconcile(item)
+            ? undefined
+            : body,
         canVerifyMerge: readiness?.canVerifyMerge,
         canAdopt: readiness?.canAdopt,
         canAbort:
@@ -297,6 +319,9 @@ interface InboxViewProps {
   onOpenVerifyMerge?: (attemptId: number) => void;
   onResumeInterrupted: (fact: InterruptionFact) => void;
   onAbandonInterrupted: (fact: InterruptionFact) => void;
+  token?: string | null;
+  repoPath?: string | null;
+  onDecided?: () => void;
 }
 
 export function InboxView({
@@ -314,6 +339,9 @@ export function InboxView({
   onOpenVerifyMerge,
   onResumeInterrupted,
   onAbandonInterrupted,
+  token = null,
+  repoPath = null,
+  onDecided,
 }: InboxViewProps) {
   const { t } = useI18n();
   const { entries, unreadCount, markRead, handleMarkAllRead } = activity;
@@ -648,6 +676,31 @@ export function InboxView({
                             />
                           </div>
                         )}
+                        {entry.attentionItem &&
+                          entry.attentionClass === "question" &&
+                          typeof entry.attemptId === "number" && (
+                            <div className="pl-8 pt-1">
+                              <QuestionCard
+                                attemptId={entry.attemptId}
+                                token={token}
+                                repoPath={repoPath}
+                                hasToken={hasToken}
+                                onAnswered={onDecided}
+                              />
+                            </div>
+                          )}
+                        {entry.attentionItem &&
+                          isMergeReconcile(entry.attentionItem) && (
+                            <div className="pl-8 pt-1">
+                              <MergeReconcileCard
+                                item={entry.attentionItem}
+                                token={token}
+                                repoPath={repoPath}
+                                hasToken={hasToken}
+                                onDecided={onDecided}
+                              />
+                            </div>
+                          )}
                         {(entry.body || entry.canAdopt) && (
                           <div className="flex flex-col gap-1.5 pl-8 pt-1 text-xs leading-relaxed text-fg-muted">
                             {entry.body && (
@@ -670,6 +723,17 @@ export function InboxView({
                                 <ListChecks className="h-3.5 w-3.5" />
                                 {t("rules.openPage")}
                               </ConfirmationAction>
+                            )}
+                          {entry.attentionItem &&
+                            isAutonomyProposal(entry.attentionItem) && (
+                              <AutonomyProposalActions
+                                item={entry.attentionItem}
+                                token={token}
+                                repoPath={repoPath}
+                                hasToken={hasToken}
+                                onOpenRules={onOpenRules}
+                                onDecided={onDecided}
+                              />
                             )}
                           {entry.attentionItem &&
                             typeof entry.attentionItem.attention.request_id ===
@@ -844,4 +908,229 @@ function CategoryIcon({ category }: { category: ActivityEntry["category"] }) {
     );
   }
   return <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-accent" />;
+}
+
+function parseDedupeId(key: string, prefix: string): number | null {
+  if (!key.startsWith(prefix)) return null;
+  const raw = key.slice(prefix.length).split(":", 1)[0];
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+type ProposalWithDigest = AutonomyProposal & { text_digest?: string };
+
+/** Confirm/reject controls for a Bot-proposed soft autonomy preference. */
+export function AutonomyProposalActions({
+  item,
+  token = null,
+  repoPath = null,
+  hasToken,
+  onOpenRules,
+  onDecided,
+}: {
+  item: InboxItem;
+  token?: string | null;
+  repoPath?: string | null;
+  hasToken: boolean;
+  onOpenRules?: () => void;
+  onDecided?: () => void | Promise<void>;
+}) {
+  const { t } = useI18n();
+  const proposalId = parseDedupeId(
+    item.attention.dedupe_key,
+    "autonomy-proposal:",
+  );
+  const [digest, setDigest] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"confirm" | "reject" | null>(null);
+
+  useEffect(() => {
+    if (!hasToken || proposalId === null) {
+      setDigest(null);
+      return;
+    }
+    const controller = new AbortController();
+    void getPreferences(token, repoPath, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const match = (res.proposals as ProposalWithDigest[]).find(
+          (p) => p.proposal_id === proposalId,
+        );
+        setDigest(
+          match && typeof match.text_digest === "string" && match.text_digest
+            ? match.text_digest
+            : null,
+        );
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setDigest(null);
+      });
+    return () => controller.abort();
+  }, [hasToken, token, repoPath, proposalId]);
+
+  const act = async (action: "confirm" | "reject") => {
+    if (proposalId === null || !hasToken) return;
+    if (action === "confirm" && !digest) return;
+    setBusy(action);
+    try {
+      await sendCommand(
+        token,
+        action === "confirm"
+          ? {
+              kind: "ConfirmAutonomyProposal",
+              proposal_id: proposalId,
+              text_digest: digest!,
+            }
+          : {
+              kind: "RejectAutonomyProposal",
+              proposal_id: proposalId,
+            },
+        repoPath,
+      );
+      toast.success(
+        t(action === "confirm" ? "prefs.toastCreated" : "prefs.toastRejected"),
+      );
+      await onDecided?.();
+    } catch (err) {
+      toast.error(t("prefs.toastFailed"), {
+        description: humanizeAuthorizationError(t, err),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const readonlyTip = hasToken ? undefined : t("common.readonlyTooltip");
+
+  return (
+    <>
+      <ConfirmationAction
+        variant="success"
+        disabled={!hasToken || busy !== null || proposalId === null || !digest}
+        onClick={() => void act("confirm")}
+        tooltip={readonlyTip}
+      >
+        {busy === "confirm" ? (
+          <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+        ) : (
+          <Check className="h-3.5 w-3.5" />
+        )}
+        {t("prefs.confirm")}
+      </ConfirmationAction>
+      <ConfirmationAction
+        variant="outline"
+        disabled={!hasToken || busy !== null || proposalId === null}
+        onClick={() => void act("reject")}
+        tooltip={readonlyTip}
+      >
+        {busy === "reject" ? (
+          <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+        ) : (
+          <X className="h-3.5 w-3.5" />
+        )}
+        {t("prefs.reject")}
+      </ConfirmationAction>
+      {onOpenRules && (
+        <ConfirmationAction variant="ghost" onClick={onOpenRules}>
+          <ListChecks className="h-3.5 w-3.5" />
+          {t("rules.openPage")}
+        </ConfirmationAction>
+      )}
+    </>
+  );
+}
+
+/** Manual reconciliation card for an unverified post-restart merge intent. */
+export function MergeReconcileCard({
+  item,
+  token = null,
+  repoPath = null,
+  hasToken,
+  onDecided,
+}: {
+  item: InboxItem;
+  token?: string | null;
+  repoPath?: string | null;
+  hasToken: boolean;
+  onDecided?: () => void | Promise<void>;
+}) {
+  const { t } = useI18n();
+  const mergeOpId = parseDedupeId(item.attention.dedupe_key, "merge-reconcile:");
+  const [busy, setBusy] = useState<"happened" | "not_happened" | null>(null);
+
+  const resolve = async (markCommitted: boolean) => {
+    if (mergeOpId === null || !hasToken) return;
+    const key = markCommitted ? "happened" : "not_happened";
+    setBusy(key);
+    try {
+      await sendCommand(
+        token,
+        {
+          kind: "ResolveMergeIntent",
+          merge_operation_id: mergeOpId,
+          mark_committed: markCommitted,
+          resolution: markCommitted ? "confirmed_landed" : "confirmed_not_landed",
+        },
+        repoPath,
+      );
+      toast.success(t("mergeReconcile.toastResolved"));
+      await onDecided?.();
+    } catch (err) {
+      toast.error(t("rules.toastFailed"), {
+        description: humanizeAuthorizationError(t, err),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const readonlyTip = hasToken ? undefined : t("common.readonlyTooltip");
+
+  return (
+    <Card
+      data-testid="merge-reconcile-card"
+      className="border-status-warn/40 bg-bg-surface"
+    >
+      <CardHeader className="flex-wrap px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <GitMerge className="h-4 w-4 shrink-0 text-status-warn" />
+          <span className="text-xs font-semibold text-fg">
+            {t("mergeReconcile.title")}
+          </span>
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3 p-4">
+        <p className="text-xs leading-relaxed text-fg-muted">
+          {t("mergeReconcile.description")}
+        </p>
+        <ConfirmationActions>
+          <ConfirmationAction
+            variant="success"
+            disabled={!hasToken || busy !== null || mergeOpId === null}
+            onClick={() => void resolve(true)}
+            tooltip={readonlyTip}
+          >
+            {busy === "happened" ? (
+              <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <CheckCircle className="h-3.5 w-3.5" />
+            )}
+            {t("mergeReconcile.happened")}
+          </ConfirmationAction>
+          <ConfirmationAction
+            variant="danger"
+            disabled={!hasToken || busy !== null || mergeOpId === null}
+            onClick={() => void resolve(false)}
+            tooltip={readonlyTip}
+          >
+            {busy === "not_happened" ? (
+              <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <XCircle className="h-3.5 w-3.5" />
+            )}
+            {t("mergeReconcile.notHappened")}
+          </ConfirmationAction>
+        </ConfirmationActions>
+      </CardContent>
+    </Card>
+  );
 }

@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import {
+  ArrowLeft,
   ArrowRight,
   CaretDown,
   CheckCircle,
@@ -104,6 +105,7 @@ export function TaskLineageView({
   onApprove,
   onOpenVerifyMerge,
   onAdoptDecision,
+  backLabel,
 }: {
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
@@ -117,6 +119,7 @@ export function TaskLineageView({
   onApprove?: (item: InboxItem) => void;
   onOpenVerifyMerge?: (attemptId: number) => void;
   onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  backLabel?: string;
 }) {
   const { t } = useI18n();
   const [showDiscarded, setShowDiscarded] = useState(true);
@@ -202,10 +205,11 @@ export function TaskLineageView({
               <Button
                 variant="ghost"
                 size="sm"
-                className="px-1.5 text-xs"
+                className="gap-1 px-1.5 text-xs"
                 onClick={onBack}
               >
-                {t("dag.title")}
+                <ArrowLeft className="h-3.5 w-3.5" />
+                {backLabel ?? t("dag.title")}
               </Button>
             </BreadcrumbItem>
             <BreadcrumbSeparator />

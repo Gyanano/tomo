@@ -60,7 +60,7 @@ pub trait KernelToolBridge: Send + Sync + std::fmt::Debug {
         persist_bot_proposal: bool,
     ) -> Result<SpawnWorkerOutcome, String>;
 
-    /// Runs one of [`BRIDGE_TOOLS`]. None of them ends the turn.
+    /// Runs one of [`BRIDGE_TOOLS`]. Only `spawn_workers` yields the turn on success.
     fn call_bridge_tool(
         &self,
         name: &str,
@@ -71,11 +71,17 @@ pub trait KernelToolBridge: Send + Sync + std::fmt::Debug {
 }
 
 /// Bridge tools offered to API turns next to `spawn_worker`.
-pub const BRIDGE_TOOLS: [&str; 4] = [
+pub const BRIDGE_TOOLS: [&str; 10] = [
     "read_interruptions",
     "resume_interrupted",
     "abandon_interrupted",
     "propose_rule_from_action",
+    "ask_human",
+    "complete_turn",
+    "continue_turn",
+    "propose_autonomy_grant",
+    "ask_teammate",
+    "spawn_workers",
 ];
 
 /// Specifications shared by the in-process bridge and the MCP bridge.
@@ -114,6 +120,96 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
                     "request_id": { "type": "integer", "description": "Your approved request" }
                 },
                 "required": ["request_id"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[4],
+            "Ask the human one structured clarification question with optional choices and a recommended option.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "question": { "type": "string" },
+                    "options": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "label": { "type": "string" },
+                                "effect": { "type": "string" },
+                                "future_tradeoff": { "type": "string" }
+                            },
+                            "required": ["id", "label"]
+                        }
+                    },
+                    "recommended": { "type": "string" }
+                },
+                "required": ["question"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[5],
+            "Declare that this turn completes the work item as either non_code (clean, empty diff) or code_candidate (ready for verification and review).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["non_code", "code_candidate"] }
+                },
+                "required": ["kind"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[6],
+            "Request another autonomous turn when auto_continue is enabled and budget permits.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[7],
+            "Propose a natural-language soft autonomy preference for the human to confirm or reject. Refused when tainted or when 3 proposals are already waiting.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                },
+                "required": ["text"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[8],
+            "Ask a teammate Bot a read-only question. Does not delegate write authority.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "bot_id": { "type": "string" },
+                    "question": { "type": "string" }
+                },
+                "required": ["bot_id", "question"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[9],
+            "Delegate a batch of independent subtasks to child worker attempts atomically and yield this turn until all children terminate.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "workers": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "prompt": { "type": "string" },
+                                "specialist": { "type": "object" },
+                                "persist_bot_proposal": { "type": "boolean" }
+                            },
+                            "required": ["prompt"]
+                        }
+                    }
+                },
+                "required": ["workers"]
             }),
         ),
     ]
@@ -647,13 +743,30 @@ pub async fn execute_tool_call_with_outcome(
     }
 
     if BRIDGE_TOOLS.contains(&call.name.as_str()) {
-        let out = match &ctx.kernel_bridge {
-            Some(bridge) => bridge
-                .call_bridge_tool(&call.name, call.arguments.clone())
-                .map_or_else(|e| format!("error: {e}"), |v| v.to_string()),
-            None => format!("error: {} requires an active kernel bridge", call.name),
+        return match &ctx.kernel_bridge {
+            Some(bridge) => match bridge.call_bridge_tool(&call.name, call.arguments.clone()) {
+                Ok(val) => {
+                    let yielded = if call.name == "spawn_workers" {
+                        serde_json::from_value::<ade_proto::SpawnWorkersOutcome>(val.clone())
+                            .ok()
+                            .and_then(|o| {
+                                o.child_attempt_ids
+                                    .first()
+                                    .copied()
+                                    .map(|first| (first, o.delegation_gen))
+                            })
+                    } else {
+                        None
+                    };
+                    (val.to_string(), yielded)
+                }
+                Err(e) => (format!("error: {e}"), None),
+            },
+            None => (
+                format!("error: {} requires an active kernel bridge", call.name),
+                None,
+            ),
         };
-        return (out, None);
     }
 
     let out = execute_builtin_non_worker(ctx, call).await;
@@ -1057,5 +1170,71 @@ mod tests {
             bridge.seen_call_id.lock().unwrap().as_deref(),
             Some("host-call-42")
         );
+    }
+
+    #[derive(Debug)]
+    struct MockBatchBridge;
+
+    impl KernelToolBridge for MockBatchBridge {
+        fn spawn_worker(
+            &self,
+            _call_id: &str,
+            _prompt: String,
+            _specialist: Option<SpecialistSpec>,
+            _persist_bot_proposal: bool,
+        ) -> Result<SpawnWorkerOutcome, String> {
+            Err("unused".into())
+        }
+
+        fn call_bridge_tool(
+            &self,
+            name: &str,
+            _arguments: serde_json::Value,
+        ) -> Result<serde_json::Value, String> {
+            assert_eq!(name, "spawn_workers");
+            Ok(serde_json::to_value(ade_proto::SpawnWorkersOutcome {
+                child_attempt_ids: vec![AttemptId(101), AttemptId(102)],
+                delegation_gen: DelegationGen(4),
+            })
+            .unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_workers_signals_yield_and_new_bridge_tools_are_registered() {
+        let names: Vec<_> = bridge_tool_specs().into_iter().map(|(n, _, _)| n).collect();
+        for expected in [
+            "ask_human",
+            "complete_turn",
+            "continue_turn",
+            "propose_autonomy_grant",
+            "ask_teammate",
+            "spawn_workers",
+        ] {
+            assert!(names.contains(&expected), "missing bridge tool {expected}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut ctx = mk_ctx(tmp.path(), DriverRole::Coder);
+        ctx.kernel_bridge = Some(Arc::new(MockBatchBridge));
+        let defs = builtin_tool_definitions(DriverRole::Coder);
+
+        let (out, yielded) = execute_tool_call_with_outcome(
+            &ctx,
+            &defs,
+            &ToolCallRequest {
+                id: "batch-1".into(),
+                name: "spawn_workers".into(),
+                arguments: json!({
+                    "workers": [
+                        { "prompt": "part a" },
+                        { "prompt": "part b" }
+                    ]
+                }),
+            },
+        )
+        .await;
+        assert!(out.contains("101"));
+        assert_eq!(yielded, Some((AttemptId(101), DelegationGen(4))));
     }
 }

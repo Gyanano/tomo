@@ -22,6 +22,125 @@ pub struct AntiTamperReport {
     pub reasons: Vec<String>,
 }
 
+/// Fail-closed anti-tamper gate result for `AutoMerge` (`docs/ade-spec.md` v2.2 B20/B23, T7.5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AutoMergeTamperStatus {
+    Clean,
+    Manual(Vec<String>),
+}
+
+/// Fail-closed anti-tamper audit for `AutoMerge`.
+/// Missing `min_test_count` or uncomputable `entry_closure` returns `Manual(reasons)`.
+pub fn check_auto_merge_anti_tamper(
+    diff_text: &str,
+    changed_paths: &[String],
+    extra_recipe_paths: &[String],
+    min_test_count: Option<u32>,
+    observed_test_count: Option<u32>,
+    entry_closure: Option<&[String]>,
+) -> AutoMergeTamperStatus {
+    let mut reasons = Vec::new();
+    if min_test_count.is_none() {
+        reasons.push("verification recipe lacks min_test_count (fail-closed)".to_string());
+    }
+    match entry_closure {
+        None => {
+            reasons.push("verification recipe entry_closure could not be computed (fail-closed)".to_string());
+        }
+        Some(closure) => {
+            let norm_closure: BTreeSet<String> = closure
+                .iter()
+                .filter_map(|p| ade_policy::normalize_repo_path(p))
+                .filter(|p| !p.is_empty())
+                .collect();
+            for path in changed_paths {
+                let Some(norm) = ade_policy::normalize_repo_path(path) else {
+                    reasons.push(format!("path traversal outside repo root: `{path}`"));
+                    continue;
+                };
+                if norm_closure
+                    .iter()
+                    .any(|e| norm == *e || norm.starts_with(&format!("{e}/")))
+                {
+                    reasons.push(format!(
+                        "candidate modified verification entry_closure path `{path}`"
+                    ));
+                }
+            }
+        }
+    }
+    let report = inspect_anti_tampering(
+        diff_text,
+        changed_paths,
+        extra_recipe_paths,
+        min_test_count,
+        observed_test_count,
+    );
+    reasons.extend(report.reasons);
+    if reasons.is_empty() {
+        AutoMergeTamperStatus::Clean
+    } else {
+        AutoMergeTamperStatus::Manual(reasons)
+    }
+}
+
+/// Computes the verification recipe's entry closure against `base_oid` inside `repo`.
+/// Returns `None` (fail-closed -> `Manual`) whenever the closure cannot be determined reliably.
+pub fn compute_recipe_entry_closure(
+    repo: &Path,
+    base_oid: &str,
+    recipe: &VerificationRecipe,
+) -> Option<Vec<String>> {
+    if base_oid.trim().is_empty() {
+        return None;
+    }
+    let base = Path::new(&recipe.program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())?;
+    let exists_in_base = |rel: &str| -> bool {
+        let spec = format!("{base_oid}:{rel}");
+        git_stdout(repo, GitOpClass::ReadOnly, &["cat-file", "-e", &spec]).is_ok()
+    };
+    let mut closure = BTreeSet::new();
+    match base.as_str() {
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let subpkg = package_json_dir_for_recipe(recipe).ok()??;
+            let pkg_path = match subpkg {
+                Some(dir) => format!("{dir}/package.json"),
+                None => "package.json".to_string(),
+            };
+            if !exists_in_base(&pkg_path) {
+                return None;
+            }
+            closure.insert(pkg_path);
+        }
+        "cargo" => {
+            if !exists_in_base("Cargo.toml") {
+                return None;
+            }
+            closure.insert("Cargo.toml".to_string());
+        }
+        "sh" | "bash" | "node" | "python" | "python3" => {
+            let script = recipe
+                .args
+                .iter()
+                .find(|a| !a.starts_with('-') && a.contains('/'))
+                .or_else(|| recipe.args.iter().find(|a| !a.starts_with('-')))?;
+            if script.contains(' ') || !exists_in_base(script) {
+                return None;
+            }
+            closure.insert(script.clone());
+        }
+        _ => return None,
+    }
+    if closure.is_empty() {
+        None
+    } else {
+        Some(closure.into_iter().collect())
+    }
+}
+
 const SKIP_MARKERS: &[&str] = &[
     "#[ignore]",
     "#[ignore =",

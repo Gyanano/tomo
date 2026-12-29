@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
 use ade_policy::{DepObject, PolicyEnvelope};
-use ade_proto::{AttemptId, GitOpClass, RepoId, TargetRef, WorkItemId};
+use ade_proto::{AttemptId, GitOpClass, MergeOperationId, RepoId, TargetRef, WorkItemId};
 use ade_workspace::{git_stdout, resolve_branch_ref, PrivateIntegrationRepo};
 
 use crate::credentials::{MergeReceipt, VerifiedCandidate};
@@ -53,6 +53,32 @@ impl MergeQueue {
         self.winners.get(&work_item_id).copied()
     }
 
+    /// Checks queue-head ownership and unique-winner invariant without mutating the queue.
+    pub fn check_head_and_no_winner(
+        &self,
+        repo_id: RepoId,
+        target_ref: &TargetRef,
+        work_item_id: WorkItemId,
+        attempt_id: AttemptId,
+    ) -> Result<(), KernelError> {
+        let key = (repo_id, target_ref.clone());
+        let Some(head_id) = self.queues.get(&key).and_then(|q| q.front().copied()) else {
+            return Err(KernelError::InvalidState("merge queue is empty".to_string()));
+        };
+        if head_id != attempt_id {
+            return Err(KernelError::InvalidState(format!(
+                "attempt {} is not queue head (head is {})",
+                attempt_id.0, head_id.0
+            )));
+        }
+        if let Some(existing_winner) = self.winners.get(&work_item_id) {
+            if *existing_winner != attempt_id {
+                return Err(KernelError::WinnerAlreadySelected(work_item_id.0));
+            }
+        }
+        Ok(())
+    }
+
     /// Executes CAS linearization for the queue head ONLY.
     /// Rejects non-head attempts (preventing starvation), duplicate winners (Best-of-N T1),
     /// stale policy dependencies, or stale `base_oid` (`HEAD_pre != proof.base_oid`).
@@ -65,6 +91,52 @@ impl MergeQueue {
         policy: &PolicyEnvelope,
         private_integration: &PrivateIntegrationRepo,
         authoritative_repo: &Path,
+    ) -> Result<MergeReceipt, KernelError> {
+        self.commit_head_inner(
+            work_item_id,
+            attempt_id,
+            proof,
+            policy,
+            private_integration,
+            authoritative_repo,
+            None,
+        )
+    }
+
+    /// Dual-phase CAS linearization (v2.2 B21): updates target ref AND creates
+    /// `refs/tomo/merge-ops/<merge_operation_id>` in a single atomic `git update-ref --stdin` tx.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_head_with_op(
+        &mut self,
+        work_item_id: WorkItemId,
+        attempt_id: AttemptId,
+        proof: VerifiedCandidate,
+        policy: &PolicyEnvelope,
+        private_integration: &PrivateIntegrationRepo,
+        authoritative_repo: &Path,
+        merge_operation_id: MergeOperationId,
+    ) -> Result<MergeReceipt, KernelError> {
+        self.commit_head_inner(
+            work_item_id,
+            attempt_id,
+            proof,
+            policy,
+            private_integration,
+            authoritative_repo,
+            Some(merge_operation_id),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_head_inner(
+        &mut self,
+        work_item_id: WorkItemId,
+        attempt_id: AttemptId,
+        proof: VerifiedCandidate,
+        policy: &PolicyEnvelope,
+        private_integration: &PrivateIntegrationRepo,
+        authoritative_repo: &Path,
+        merge_operation_id: Option<MergeOperationId>,
     ) -> Result<MergeReceipt, KernelError> {
         // R20: the winner recorded below must be the candidate that was verified.
         if proof.attempt_id() != attempt_id || proof.work_item_id() != work_item_id {
@@ -132,12 +204,21 @@ impl MergeQueue {
         // Authoritative Git CAS (`update-ref target new old`) WITHOUT syncing disk yet (F-23):
         // the caller persists `MergeCasCommitted` to WAL first, then invokes
         // `sync_checked_out_branch_after_cas`.
-        private_integration.cas_advance_target_ref_no_sync(
-            authoritative_repo,
-            &proof.target_ref().0,
-            proof.base_oid(),
-            proof.head_oid(),
-        )?;
+        match merge_operation_id {
+            Some(op_id) => private_integration.cas_advance_target_ref_with_op_no_sync(
+                authoritative_repo,
+                &proof.target_ref().0,
+                proof.base_oid(),
+                proof.head_oid(),
+                op_id.0,
+            )?,
+            None => private_integration.cas_advance_target_ref_no_sync(
+                authoritative_repo,
+                &proof.target_ref().0,
+                proof.base_oid(),
+                proof.head_oid(),
+            )?,
+        }
 
         self.winners.insert(work_item_id, attempt_id);
         if let Some(q) = self.queues.get_mut(&key) {

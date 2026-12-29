@@ -229,6 +229,39 @@ impl PrivateIntegrationRepo {
         old_oid: &str,
         new_oid: &str,
     ) -> Result<(), WorkspaceError> {
+        self.cas_advance_target_ref_inner(authoritative_repo, target_ref, old_oid, new_oid, None)
+    }
+
+    /// Dual-phase merge CAS (v2.2 B21): fetches `new_oid` into `authoritative_repo` and executes
+    /// a single atomic `git update-ref --stdin` transaction that BOTH updates `target_ref` from
+    /// `old_oid` to `new_oid` AND creates `refs/tomo/merge-ops/<merge_operation_id>` pointing at
+    /// `new_oid`. Without this marker ref, a post-crash target advancement is treated as ambiguous
+    /// Case 4 requiring human reconciliation.
+    pub fn cas_advance_target_ref_with_op_no_sync(
+        &self,
+        authoritative_repo: &Path,
+        target_ref: &str,
+        old_oid: &str,
+        new_oid: &str,
+        merge_operation_id: u64,
+    ) -> Result<(), WorkspaceError> {
+        self.cas_advance_target_ref_inner(
+            authoritative_repo,
+            target_ref,
+            old_oid,
+            new_oid,
+            Some(merge_operation_id),
+        )
+    }
+
+    fn cas_advance_target_ref_inner(
+        &self,
+        authoritative_repo: &Path,
+        target_ref: &str,
+        old_oid: &str,
+        new_oid: &str,
+        merge_operation_id: Option<u64>,
+    ) -> Result<(), WorkspaceError> {
         let priv_str = self.path.to_string_lossy().to_string();
         let temp_ref = format!("refs/ade-incoming/{}", &new_oid[..new_oid.len().min(12)]);
         let refspec = format!("{new_oid}:{temp_ref}");
@@ -241,11 +274,21 @@ impl PrivateIntegrationRepo {
 
         let full_target = normalize_target_ref(target_ref);
 
-        let cas_res = run_safe_git(
-            authoritative_repo,
-            GitOpClass::SharedMeta,
-            &["update-ref", &full_target, new_oid, old_oid],
-        );
+        let cas_res = match merge_operation_id {
+            Some(op_id) => {
+                let op_ref = merge_op_ref_name(op_id);
+                let script = format!(
+                    "start\nupdate {full_target} {new_oid} {old_oid}\ncreate {op_ref} {new_oid}\nprepare\ncommit\n"
+                );
+                run_safe_git_update_ref_stdin(authoritative_repo, &script)
+            }
+            None => run_safe_git(
+                authoritative_repo,
+                GitOpClass::SharedMeta,
+                &["update-ref", &full_target, new_oid, old_oid],
+            )
+            .map(|_| ()),
+        };
         // Clean up incoming staging ref regardless of CAS outcome.
         let _ = run_safe_git(
             authoritative_repo,
@@ -253,7 +296,7 @@ impl PrivateIntegrationRepo {
             &["update-ref", "-d", &temp_ref],
         );
         match cas_res {
-            Ok(_) => Ok(()),
+            Ok(()) => Ok(()),
             Err(WorkspaceError::GitFailed { stderr, .. }) => Err(WorkspaceError::CasMismatch {
                 target_ref: full_target,
                 old_oid: old_oid.to_string(),
@@ -261,6 +304,41 @@ impl PrivateIntegrationRepo {
             }),
             Err(e) => Err(e),
         }
+    }
+
+    /// Reads the OID recorded in `refs/tomo/merge-ops/<merge_operation_id>`, if present.
+    pub fn read_merge_op_ref(
+        authoritative_repo: &Path,
+        merge_operation_id: u64,
+    ) -> Result<Option<String>, WorkspaceError> {
+        let op_ref = merge_op_ref_name(merge_operation_id);
+        match git_stdout(
+            authoritative_repo,
+            GitOpClass::ReadOnly,
+            &["rev-parse", "--verify", "-q", &op_ref],
+        ) {
+            Ok(oid) if !oid.is_empty() => Ok(Some(oid)),
+            Ok(_) | Err(WorkspaceError::GitFailed { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Deletes `refs/tomo/merge-ops/<merge_operation_id>` once WAL closure is persisted.
+    /// Idempotent if the ref does not exist.
+    pub fn delete_merge_op_ref(
+        authoritative_repo: &Path,
+        merge_operation_id: u64,
+    ) -> Result<(), WorkspaceError> {
+        let op_ref = merge_op_ref_name(merge_operation_id);
+        if Self::read_merge_op_ref(authoritative_repo, merge_operation_id)?.is_none() {
+            return Ok(());
+        }
+        let _ = run_safe_git(
+            authoritative_repo,
+            GitOpClass::SharedMeta,
+            &["update-ref", "-d", &op_ref],
+        )?;
+        Ok(())
     }
 
     /// Linearization point (T7): fetch verified candidate object into authoritative repo,
@@ -294,6 +372,76 @@ impl PrivateIntegrationRepo {
         }
         Ok(())
     }
+}
+
+pub const MERGE_OP_REF_PREFIX: &str = "refs/tomo/merge-ops/";
+
+pub fn merge_op_ref_name(merge_operation_id: u64) -> String {
+    format!("{MERGE_OP_REF_PREFIX}{merge_operation_id}")
+}
+
+fn run_safe_git_update_ref_stdin(repo_dir: &Path, script: &str) -> Result<(), WorkspaceError> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("git");
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .current_dir(repo_dir)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.sshCommand=/usr/bin/false",
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "diff.external=",
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "-c",
+            "transfer.fsckObjects=true",
+            "-c",
+            "gc.auto=0",
+            "update-ref",
+            "--stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(script.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    Err(WorkspaceError::GitFailed {
+        cmd: "git update-ref --stdin".to_string(),
+        stderr,
+    })
 }
 
 fn normalize_target_ref(target_ref: &str) -> String {

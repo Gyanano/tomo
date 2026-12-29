@@ -756,6 +756,19 @@ pub fn validate_workspace_rel_path(
     if parts.iter().any(|p| !is_valid_workspace_segment(p)) {
         return Err(format!("workspace file path '{trimmed}' contains invalid segment"));
     }
+    if allow_write
+        && matches!(
+            parts.as_slice(),
+            [name] if name.eq_ignore_ascii_case("AUTONOMY.md")
+        )
+        || allow_write
+            && matches!(
+                parts.as_slice(),
+                ["memory", file] | ["artifacts", file] if file.eq_ignore_ascii_case("AUTONOMY.md")
+            )
+    {
+        return Err("AUTONOMY.md is a read-only projection and cannot be written".to_string());
+    }
     match parts.as_slice() {
         [name] if CORE_WORKSPACE_FILES.contains(name) => Ok(("core", (*name).to_string())),
         ["memory", file] => {

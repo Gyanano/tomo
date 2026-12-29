@@ -22,3 +22,5 @@ Call `list_team` to see enabled teammates with their role, driver, and skills.
 
 ## Reading teammates' work
 Use `read_attempt_result` with an `attempt_id` from the same task. Other tasks are off limits.
+
+When a requirement has multiple viable approaches, read `tomo-clarify` first.

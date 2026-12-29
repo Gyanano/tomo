@@ -43,6 +43,8 @@ import {
 import {
   type AttentionClass,
   classifyAttention,
+  isAutonomyProposal,
+  isMergeReconcile,
   getAttemptDiff,
   getAttemptDriver,
   getAttemptDriverState,
@@ -150,6 +152,8 @@ import {
 import { Shimmer } from "@/components/ai/shimmer";
 import { Suggestion, Suggestions } from "@/components/ai/suggestion";
 import { InterruptionCard } from "./InterruptionCard";
+import { QuestionCard } from "./QuestionCard";
+import { AutonomyProposalActions, MergeReconcileCard } from "./InboxView";
 import type { RejectTarget } from "./RejectDialog";
 
 interface ThreadViewProps {
@@ -195,6 +199,7 @@ interface ThreadViewProps {
   onOpenVerifyMerge?: (attemptId: number) => void;
   onResumeInterrupted: (fact: InterruptionFact) => void;
   onAbandonInterrupted: (fact: InterruptionFact) => void;
+  onDecided?: () => void;
 }
 
 /** Attempt states that must win over a work item that still says `Running`. */
@@ -249,6 +254,7 @@ export function ThreadView({
   onOpenVerifyMerge,
   onResumeInterrupted,
   onAbandonInterrupted,
+  onDecided,
 }: ThreadViewProps) {
   const { t } = useI18n();
   // Keyed by attempt, so a failed send restores its draft to the attempt it came from.
@@ -421,6 +427,10 @@ export function ThreadView({
   const initialKeys = useMemo(() => initialSeqsRef.current, [activeAttemptId]);
 
   const streamItems = useMemo(() => buildStream(events), [events]);
+  const displayItems = useMemo(
+    () => collapseProcessRuns(streamItems),
+    [streamItems],
+  );
   const cleanLogs = rawLogs.filter((line) => !isStreamNoise(line));
   const visibleLogs = cleanLogs.filter((line) => !isTechnicalLine(line));
   const technicalLogs = cleanLogs.filter(isTechnicalLine);
@@ -987,29 +997,56 @@ export function ThreadView({
                 </Message>
               )}
 
-              {streamItems.length > 0 ? (
-                streamItems.map((item, idx) => (
-                  <StreamItemView
-                    key={item.key}
-                    item={item}
-                    botAvatar={activeBot?.avatar}
-                    botName={activeBot?.name}
-                    reviewerAvatar={reviewerBot?.avatar}
-                    reviewerName={reviewerBot?.name}
-                    isStreaming={isRunning && idx === lastContentIdx}
-                    animateIn={!initialKeys.has(item.eventKey)}
-                    renderUser={(text, seq) => (
-                      <RichUserMessage
-                        text={text}
-                        attachments={followUpAttachments?.[seq]}
-                        token={token}
-                        repoPath={repoPath}
-                        bots={mentionBots}
-                        className="max-w-full"
-                      />
-                    )}
-                  />
-                ))
+              {displayItems.length > 0 ? (
+                displayItems.map((entry) =>
+                  entry.type === "process_run" ? (
+                    <ProcessRunDisclosure
+                      key={entry.key}
+                      items={entry.items}
+                      botAvatar={activeBot?.avatar}
+                      botName={activeBot?.name}
+                      reviewerAvatar={reviewerBot?.avatar}
+                      reviewerName={reviewerBot?.name}
+                      isStreaming={
+                        isRunning && entry.lastIndex >= lastContentIdx
+                      }
+                      renderUser={(text, seq) => (
+                        <RichUserMessage
+                          text={text}
+                          attachments={followUpAttachments?.[seq]}
+                          token={token}
+                          repoPath={repoPath}
+                          bots={mentionBots}
+                          className="max-w-full"
+                        />
+                      )}
+                    />
+                  ) : (
+                    <StreamItemView
+                      key={entry.item.key}
+                      item={entry.item}
+                      botAvatar={activeBot?.avatar}
+                      botName={activeBot?.name}
+                      reviewerAvatar={reviewerBot?.avatar}
+                      reviewerName={reviewerBot?.name}
+                      isStreaming={
+                        isRunning &&
+                        entry.lastIndex === lastContentIdx
+                      }
+                      animateIn={!initialKeys.has(entry.item.eventKey)}
+                      renderUser={(text, seq) => (
+                        <RichUserMessage
+                          text={text}
+                          attachments={followUpAttachments?.[seq]}
+                          token={token}
+                          repoPath={repoPath}
+                          bots={mentionBots}
+                          className="max-w-full"
+                        />
+                      )}
+                    />
+                  ),
+                )
               ) : visibleLogs.length > 0 ? (
                 visibleLogs.map((line, i) => <LogLineCard key={i} line={line} />)
               ) : optimisticFollowUp !== null || showFallbackAnswer ? null : (
@@ -1131,31 +1168,83 @@ export function ThreadView({
                 />
               )}
 
-              {/* Inline pending Confirmation cards */}
-              {pendingAttention.map((item) => (
-                <AttentionCard
-                  key={item.attention.dedupe_key}
-                  item={item}
-                  attentionClass={classifyAttention(views, item)}
-                  changedFilesCount={diff?.changed_paths.length ?? 0}
-                  hasToken={hasToken}
-                  busy={busyAction !== null}
-                  onApprove={() => onApprove(item)}
-                  onReject={() =>
-                    onOpenReject({
-                      attemptId: item.attention.attempt_id,
-                      requestId: item.attention.request_id,
-                      dedupeKey: item.attention.dedupe_key,
-                      summary: stripAttentionPrefix(item.attention.summary),
-                    })
-                  }
-                  onVerifyMerge={
-                    readiness?.canVerifyMerge
-                      ? () => openVerifyMerge(activeAttemptId)
-                      : undefined
-                  }
-                />
-              ))}
+              {/* Inline pending human decision cards */}
+              {pendingAttention.map((item) => {
+                const attentionClass = classifyAttention(views, item);
+                if (attentionClass === "question" && activeAttemptId !== null) {
+                  return (
+                    <QuestionCard
+                      key={item.attention.dedupe_key}
+                      attemptId={activeAttemptId}
+                      token={token}
+                      repoPath={repoPath}
+                      hasToken={hasToken}
+                      onAnswered={onDecided}
+                    />
+                  );
+                }
+                if (isMergeReconcile(item)) {
+                  return (
+                    <MergeReconcileCard
+                      key={item.attention.dedupe_key}
+                      item={item}
+                      token={token}
+                      repoPath={repoPath}
+                      hasToken={hasToken}
+                      onDecided={onDecided}
+                    />
+                  );
+                }
+                if (isAutonomyProposal(item)) {
+                  return (
+                    <Confirmation key={item.attention.dedupe_key}>
+                      <ConfirmationTitle
+                        icon={
+                          <WarningCircle className="h-4 w-4 shrink-0 text-status-warn" />
+                        }
+                      >
+                        {t("prefs.proposals")}
+                      </ConfirmationTitle>
+                      <ConfirmationRequest>
+                        <SafeMarkdown text={t("human.autonomyProposal")} />
+                      </ConfirmationRequest>
+                      <ConfirmationActions>
+                        <AutonomyProposalActions
+                          item={item}
+                          token={token}
+                          repoPath={repoPath}
+                          hasToken={hasToken}
+                          onDecided={onDecided}
+                        />
+                      </ConfirmationActions>
+                    </Confirmation>
+                  );
+                }
+                return (
+                  <AttentionCard
+                    key={item.attention.dedupe_key}
+                    item={item}
+                    attentionClass={attentionClass}
+                    changedFilesCount={diff?.changed_paths.length ?? 0}
+                    hasToken={hasToken}
+                    busy={busyAction !== null}
+                    onApprove={() => onApprove(item)}
+                    onReject={() =>
+                      onOpenReject({
+                        attemptId: item.attention.attempt_id,
+                        requestId: item.attention.request_id,
+                        dedupeKey: item.attention.dedupe_key,
+                        summary: stripAttentionPrefix(item.attention.summary),
+                      })
+                    }
+                    onVerifyMerge={
+                      readiness?.canVerifyMerge
+                        ? () => openVerifyMerge(activeAttemptId)
+                        : undefined
+                    }
+                  />
+                );
+              })}
 
               {showResultActions && (
                 <div
@@ -1693,6 +1782,114 @@ function verifyStatus(text: string): "ok" | "error" | "neutral" {
 function parseExitCode(text: string): number | undefined {
   const code = text.match(/exit(?:[ _]code)?[=:]\s*(?:Some\()?(-?\d+)/i)?.[1];
   return code === undefined ? undefined : Number(code);
+}
+
+type DisplayStreamEntry =
+  | { type: "single"; item: StreamItem; lastIndex: number }
+  | { type: "process_run"; key: string; items: StreamItem[]; lastIndex: number };
+
+function isQuietProcessItem(item: StreamItem): boolean {
+  if (item.type === "details") return true;
+  if (item.type === "event" && item.role === "thinking") return true;
+  if (item.type === "tools") {
+    return item.cards.every((c) => c.state !== "error");
+  }
+  return false;
+}
+
+/**
+ * Folds consecutive non-error internal process/tool items into a single quiet disclosure.
+ * Errors, alerts, and human-facing messages always remain visible.
+ */
+function collapseProcessRuns(items: StreamItem[]): DisplayStreamEntry[] {
+  const out: DisplayStreamEntry[] = [];
+  let buffer: StreamItem[] = [];
+
+  const flush = (endIdx: number) => {
+    if (buffer.length === 0) return;
+    if (buffer.length === 1) {
+      out.push({ type: "single", item: buffer[0], lastIndex: endIdx });
+    } else {
+      out.push({
+        type: "process_run",
+        key: `proc-${buffer[0].key}`,
+        items: buffer,
+        lastIndex: endIdx,
+      });
+    }
+    buffer = [];
+  };
+
+  items.forEach((item, idx) => {
+    if (isQuietProcessItem(item)) {
+      buffer.push(item);
+    } else {
+      flush(idx - 1);
+      out.push({ type: "single", item, lastIndex: idx });
+    }
+  });
+  flush(items.length - 1);
+  return out;
+}
+
+function ProcessRunDisclosure({
+  items,
+  botAvatar,
+  botName,
+  reviewerAvatar,
+  reviewerName,
+  isStreaming,
+  renderUser,
+}: {
+  items: StreamItem[];
+  botAvatar?: string | null;
+  botName?: string;
+  reviewerAvatar?: string | null;
+  reviewerName?: string;
+  isStreaming: boolean;
+  renderUser: (text: string, seq: number) => ReactNode;
+}) {
+  const { t } = useI18n();
+  const count = items.reduce((sum, item) => {
+    if (item.type === "tools") return sum + item.cards.length;
+    if (item.type === "details") return sum + item.events.length;
+    return sum + 1;
+  }, 0);
+
+  return (
+    <Collapsible data-testid="process-run-disclosure">
+      <CollapsibleTrigger asChild>
+        <Button
+          variant="ghost"
+          size="sm"
+          data-no-press-scale
+          className="group h-7 gap-1.5 rounded-md border border-transparent px-2 text-[11px] font-normal text-fg-subtle hover:border-border hover:bg-bg-surface hover:text-fg-muted"
+        >
+          <CaretDown className="h-3 w-3 shrink-0 transition-transform group-data-[state=open]:rotate-180" />
+          <Shimmer active={isStreaming}>
+            {t("ai.cotHeader", { count })}
+          </Shimmer>
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="pt-1.5">
+        <div className="flex flex-col gap-2 border-l border-border pl-3">
+          {items.map((item) => (
+            <StreamItemView
+              key={item.key}
+              item={item}
+              botAvatar={botAvatar}
+              botName={botName}
+              reviewerAvatar={reviewerAvatar}
+              reviewerName={reviewerName}
+              isStreaming={false}
+              animateIn={false}
+              renderUser={renderUser}
+            />
+          ))}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
+  );
 }
 
 function StreamItemView({

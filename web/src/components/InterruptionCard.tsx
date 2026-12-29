@@ -103,9 +103,9 @@ export function InterruptionCard({
   return (
     <Card
       data-testid="interruption-card"
-      className={cn("border-status-warn/40", className)}
+      className={cn("border-status-warn/40 bg-bg-surface", className)}
     >
-      <CardHeader className="flex-wrap">
+      <CardHeader className="flex-wrap px-4 py-3">
         <div className="flex min-w-0 items-center gap-2">
           <Plugs className="h-4 w-4 shrink-0 text-status-warn" />
           <span className="text-xs font-semibold text-fg">
@@ -121,7 +121,7 @@ export function InterruptionCard({
           )}
         </div>
       </CardHeader>
-      <CardContent className="flex flex-col gap-3 text-xs leading-relaxed text-fg-muted">
+      <CardContent className="flex flex-col gap-3 p-4 text-xs leading-relaxed text-fg-muted">
         <p>{t("interruption.description")}</p>
         <FactList rows={summary} />
         {blocked && (
@@ -129,7 +129,12 @@ export function InterruptionCard({
         )}
         <Collapsible open={open} onOpenChange={setOpen}>
           <CollapsibleTrigger asChild>
-            <Button variant="ghost" size="sm" className="-ml-2 text-fg-muted">
+            <Button
+              variant="ghost"
+              size="sm"
+              data-no-press-scale
+              className="h-7 gap-1.5 px-2 text-[11px] font-normal text-fg-muted hover:text-fg"
+            >
               <CaretRight
                 className={cn(
                   "h-3.5 w-3.5 transition-transform",
@@ -140,7 +145,9 @@ export function InterruptionCard({
             </Button>
           </CollapsibleTrigger>
           <CollapsibleContent className="pt-2">
-            <FactList rows={details} mono />
+            <div className="rounded-md border border-border bg-bg-base/60 p-3">
+              <FactList rows={details} mono />
+            </div>
           </CollapsibleContent>
         </Collapsible>
         <Separator />

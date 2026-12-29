@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ade_harness::ProcessIdentity;
 use ade_proto::{
     AttemptId, AttemptState, AttentionKey, AttentionKind, AttentionRequired, AttentionScope,
-    EffectId, EffectPhase, EventEnvelope, GrantId, HeavyPhase, KernelDomainEvent, RootBudget, WaitReason,
-    WorkItemId, WorkspaceId, WorkspaceState,
+    DurableMergeIntent, EffectId, EffectPhase, EventEnvelope, GrantId, HeavyPhase,
+    KernelDomainEvent, MergeOperationId, RootBudget, WaitReason, WorkItemId, WorkspaceId,
+    WorkspaceState,
 };
 
 use crate::budget::BudgetBook;
@@ -65,6 +66,7 @@ pub fn recover_from_wal(
     let legacy_intents = legacy_effect_intents(&events);
     let mount_generation = wal.read_repo_binding()?.map_or(0, |(_, gen)| gen);
     let mut budget = BudgetBook::default();
+    let mut open_merge_intents: BTreeMap<MergeOperationId, DurableMergeIntent> = BTreeMap::new();
     for env in events {
         budget.apply(&env);
         let legacy = env.schema_version < EventEnvelope::CURRENT_SCHEMA_VERSION;
@@ -158,8 +160,44 @@ pub fn recover_from_wal(
                     state.quarantined_workspaces.insert(workspace_id);
                 }
             }
+            KernelDomainEvent::MergeIntentRecorded { intent } => {
+                open_merge_intents.insert(intent.merge_operation_id, intent);
+            }
+            KernelDomainEvent::MergeIntentCancelled {
+                merge_operation_id, ..
+            }
+            | KernelDomainEvent::MergeReceiptRecorded {
+                merge_operation_id, ..
+            }
+            | KernelDomainEvent::MergeIntentResolved {
+                merge_operation_id, ..
+            } => {
+                open_merge_intents.remove(&merge_operation_id);
+            }
             _ => {}
         }
+    }
+
+    for (op_id, intent) in open_merge_intents {
+        state.attention_required.push(AttentionRequired {
+            key: AttentionKey::new(
+                AttentionScope::System,
+                AttentionKind::MergeReconcile,
+                format!("merge-op:{}", op_id.0),
+            ),
+            dedupe_key: format!("merge-reconcile:{}", op_id.0),
+            reason: WaitReason::RecoveryUnknown,
+            blocking: true,
+            work_item_id: Some(intent.work_item_id),
+            attempt_id: Some(intent.attempt_id),
+            request_id: None,
+            summary: format!(
+                "merge operation {} for target {} requires reconciliation after crash",
+                op_id.0, intent.canonical_target_identity.0
+            ),
+            manifest_digest_hex: None,
+            protected_paths: Vec::new(),
+        });
     }
 
     budget.forfeit_open();

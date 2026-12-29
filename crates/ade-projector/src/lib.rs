@@ -51,6 +51,7 @@ pub trait ViewProjector: Send + Sync {
     }
 }
 
+pub mod autonomy;
 pub mod dag;
 pub mod diff;
 pub mod inbox;
@@ -59,6 +60,7 @@ pub mod panorama;
 pub mod timeline;
 
 pub use ade_proto::{AttentionRequired, AttemptState};
+pub use autonomy::{render_autonomy_md, AUTONOMY_DISCLAIMER};
 pub use dag::{
     DagAttemptNode, DagNode, DagTopologyDelta, DagTopologyProjector, DagTopologySnapshot,
 };

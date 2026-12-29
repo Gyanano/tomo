@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  CaretRight,
   CheckCircle,
   Fingerprint,
   Repeat,
@@ -17,10 +18,16 @@ import {
   humanizeAuthorizationError,
   humanizeRisk,
 } from "@/lib/humanize";
+import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import {
   Dialog,
   DialogContent,
@@ -157,7 +164,7 @@ export function ApprovalDialog({
             {error && (
               <Alert variant="danger">
                 <XCircle className="h-4 w-4 shrink-0" />
-                <AlertDescription>{error}</AlertDescription>
+                <AlertDescription className="mt-0">{error}</AlertDescription>
               </Alert>
             )}
             {!card && !error && <Skeleton className="h-40 w-full" />}
@@ -166,12 +173,12 @@ export function ApprovalDialog({
                 <RequestFacts card={card} botName={botName(card.bot_id)} />
                 {card.bot_note && (
                   <Card className="border-dashed">
-                    <CardHeader className="py-2">
+                    <CardHeader className="px-4 py-2.5">
                       <span className="text-[11px] font-medium text-fg-muted">
                         {t("approval.botNote")}
                       </span>
                     </CardHeader>
-                    <CardContent className="max-h-40 overflow-y-auto whitespace-pre-wrap py-2 text-xs text-fg-muted [overflow-wrap:anywhere] thin-scroll">
+                    <CardContent className="max-h-40 overflow-y-auto whitespace-pre-wrap px-4 py-3 text-xs text-fg-muted [overflow-wrap:anywhere] thin-scroll">
                       {card.bot_note}
                     </CardContent>
                   </Card>
@@ -212,19 +219,34 @@ function RequestFacts({
   botName: string;
 }) {
   const { t } = useI18n();
-  const { action } = card;
-  const rows: [string, string][] = [
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const { action, predicate } = card;
+  const summaryRows: [string, string][] = [
     [t("approval.bot"), botName],
     [t("approval.target"), action.target_resource],
+  ].filter((row): row is [string, string] => row[1].length > 0);
+  const techRows: [string, string][] = [
     [t("approval.program"), action.exe_path],
     [t("approval.command"), action.argv.map(quoteArg).join(" ")],
     [t("approval.cwd"), action.cwd_rel],
     [t("approval.paths"), action.affected_paths.join("\n")],
-  ];
+    [
+      t("rules.title"),
+      predicate
+        ? [
+            predicate.argv_prefix.map(quoteArg).join(" "),
+            predicate.target_pattern ?? "",
+            predicate.path_scope.join(", "),
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : "",
+    ],
+  ].filter((row): row is [string, string] => row[1].length > 0);
   const risky = card.risk === "High" || card.risk === "Critical";
   return (
     <Card data-testid="approval-facts">
-      <CardHeader className="flex-wrap">
+      <CardHeader className="flex-wrap px-4 py-3">
         <span className="text-xs font-semibold text-fg">
           {humanizeActionClass(t, action.action_class)}
         </span>
@@ -232,25 +254,55 @@ function RequestFacts({
           {humanizeRisk(t, card.risk)}
         </Badge>
       </CardHeader>
-      <CardContent className="flex flex-col gap-3">
+      <CardContent className="flex flex-col gap-3 p-4">
         {card.execution_trust === "UntrustedExternal" && (
           <Alert variant="warn">
             <ShieldWarning className="h-4 w-4 shrink-0" />
-            <AlertTitle>{t("approval.tainted")}</AlertTitle>
+            <AlertTitle className="leading-4">{t("approval.tainted")}</AlertTitle>
           </Alert>
         )}
-        <dl className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-4 gap-y-1 text-xs">
-          {rows
-            .filter(([, value]) => value.length > 0)
-            .map(([label, value]) => (
-              <div key={label} className="contents">
-                <dt className="text-fg-subtle">{label}</dt>
-                <dd className="whitespace-pre-wrap font-mono text-[11px] text-fg [overflow-wrap:anywhere]">
-                  {value}
-                </dd>
-              </div>
-            ))}
+        <dl className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-xs">
+          {summaryRows.map(([label, value]) => (
+            <div key={label} className="contents">
+              <dt className="text-fg-subtle">{label}</dt>
+              <dd className="whitespace-pre-wrap font-mono text-[11px] text-fg [overflow-wrap:anywhere]">
+                {value}
+              </dd>
+            </div>
+          ))}
         </dl>
+        {techRows.length > 0 && (
+          <Collapsible open={detailsOpen} onOpenChange={setDetailsOpen}>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                size="sm"
+                data-no-press-scale
+                className="h-7 gap-1.5 px-2 text-[11px] font-normal text-fg-muted hover:text-fg"
+              >
+                <CaretRight
+                  className={cn(
+                    "h-3.5 w-3.5 transition-transform",
+                    detailsOpen && "rotate-90",
+                  )}
+                />
+                {t("thread.technicalDetails")}
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="pt-2">
+              <dl className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-4 gap-y-1.5 rounded-md border border-border bg-bg-base/60 p-3 text-xs">
+                {techRows.map(([label, value]) => (
+                  <div key={label} className="contents">
+                    <dt className="text-fg-subtle">{label}</dt>
+                    <dd className="whitespace-pre-wrap font-mono text-[11px] text-fg [overflow-wrap:anywhere]">
+                      {value}
+                    </dd>
+                  </div>
+                ))}
+              </dl>
+            </CollapsibleContent>
+          </Collapsible>
+        )}
       </CardContent>
     </Card>
   );
@@ -318,7 +370,7 @@ function TierChoices({
         const waiting = pending === tier;
         return (
           <Card key={tier}>
-            <CardContent className="flex flex-col gap-2 p-3 min-[520px]:flex-row min-[520px]:items-center">
+            <CardContent className="flex flex-col gap-2.5 p-3.5 min-[520px]:flex-row min-[520px]:items-center">
               <div className="min-w-0 flex-1 text-xs leading-relaxed">
                 <p className="text-fg-muted [overflow-wrap:anywhere]">{scope}</p>
                 {hint && (

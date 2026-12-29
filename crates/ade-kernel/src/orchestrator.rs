@@ -38,8 +38,8 @@ use ade_proto::{
     ActionClass, ActionManifest, ApprovalTier, ArtifactRef, AttemptEpoch, AttemptId, AttemptState,
     AttentionKey, AttentionKind, AttentionRequired, AttentionScope, AttentionStatus,
     AuthorizationSource, BotId, BudgetTurnKind, ChildReturnSummary, ChildrenDigest, CompletionKind, DeferredLaunchPhase,
-    DelegationGen, DispatchOrigin, EffectId, EffectPhase, EventEnvelope, GitOpClass, GrantId,
-    InterruptionFact, InterruptionReason, IsolationCapabilities, KernelDomainEvent, LeaseHolder, PolicyDeps, Principal, RepoId, RepoInstanceId, RequestId, RootBudget, SandboxTier, SessionRef, SpanId,
+    DelegationGen, DispatchOrigin, DurableMergeIntent, EffectId, EffectPhase, EventEnvelope, GitOpClass, GrantId,
+    InterruptionFact, InterruptionReason, IsolationCapabilities, KernelDomainEvent, LeaseHolder, MergeAuthorization, PolicyDeps, Principal, RepoId, RepoInstanceId, RequestId, RootBudget, SandboxTier, SessionRef, SpanId,
     SpawnWorkerOutcome, SpawnWorkerRequest, TargetRef, TokenId, TrustLevel, TurnId, VerifyOutcome,
     WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
 };
@@ -679,6 +679,12 @@ impl Kernel {
                 }
             }
         }
+        // B21: Reconcile any open durable merge intents during mount/recovery BEFORE any adoption.
+        let mount_now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let _ = kernel.reconcile_merge_intents(mount_now_ms)?;
         Ok(kernel)
     }
 
@@ -4590,13 +4596,60 @@ impl Kernel {
             .enqueue(self.repo_id, target_ref.clone(), attempt_id);
 
         self.sync_default_branch();
-        match self.merge_queue.commit_head(
+        // B21: Record DurableMergeIntent BEFORE CAS (Unattributed — NEVER synthesize Human auth).
+        let op_id = self.allocate_merge_op_id();
+        let recipe_hash = *proof.recipe_hash();
+        let intent_digest = {
+            let mut h = Sha256::new();
+            h.update(b"ADE-MERGE-VERIFY-CTX-V1\0");
+            for s in [
+                proof.evidence_ref(),
+                proof.env_id(),
+                proof.base_oid(),
+                proof.head_oid(),
+                proof.tree_oid(),
+            ] {
+                h.update((s.len() as u64).to_be_bytes());
+                h.update(s.as_bytes());
+            }
+            h.update(recipe_hash);
+            h.finalize().into()
+        };
+        let intent = DurableMergeIntent {
+            merge_operation_id: op_id,
+            repo_instance_id: self.repo_instance_id.clone(),
+            canonical_target_identity: target_ref.clone(),
+            work_item_id: wid,
+            attempt_id,
+            attempt_epoch: epoch,
+            old_oid: proof.base_oid().to_string(),
+            candidate_oid: proof.head_oid().to_string(),
+            tree_oid: proof.tree_oid().to_string(),
+            verification_context_digest: intent_digest,
+            review_proof_digest: None,
+            authorization_source: MergeAuthorization::Unattributed,
+            policy_deps: *proof.policy_deps(),
+        };
+        let e_intent = self.build_envelope(
+            Principal::Kernel,
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(attempt_id),
+            rev_after_ver,
+            rev_after_ver,
+            now_ms,
+            KernelDomainEvent::MergeIntentRecorded { intent },
+        );
+        self.emit(e_intent)?;
+
+        match self.merge_queue.commit_head_with_op(
             wid,
             attempt_id,
             proof,
             &self.policy,
             &self.private_integration,
             &self.authoritative_repo,
+            op_id,
         ) {
             Ok(receipt) => {
                 let rev_int = rev_after_ver + 1;
@@ -4615,9 +4668,29 @@ impl Kernel {
                     w.completion_kind = Some(CompletionKind::VerifiedMerge);
                 }
 
-                // F-12 & F-23 WAL ordering: persist MergeCasCommitted receipt FIRST before syncing
-                // the checked-out working tree or emitting derived sibling/DAG transitions!
-                let e_merge = self.build_envelope(
+                // F-12, F-23 & B21 WAL ordering: persist MergeReceiptRecorded + MergeCasCommitted +
+                // Integrated + winner + sibling closures in ONE atomic SQLite tx BEFORE deleting
+                // refs/tomo/merge-ops/<op> or syncing the checked-out working tree!
+                let winner_attn_keys = self.wal.peek_open_attentions(attempt_id)?;
+                let mut clear_ids = vec![attempt_id.0];
+                let mut batch_envs = Vec::new();
+                batch_envs.push(self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    rev_after_ver,
+                    rev_int,
+                    now_ms,
+                    KernelDomainEvent::MergeReceiptRecorded {
+                        merge_operation_id: op_id,
+                        old_oid: receipt.old_oid().to_string(),
+                        new_oid: receipt.new_oid().to_string(),
+                        tree_oid: receipt.tree_oid().to_string(),
+                        authorization_source: MergeAuthorization::Unattributed,
+                    },
+                ));
+                batch_envs.push(self.build_envelope(
                     Principal::Kernel,
                     Some(target_ref.clone()),
                     Some(wid),
@@ -4631,27 +4704,7 @@ impl Kernel {
                         tree_oid: receipt.tree_oid().to_string(),
                         verification_id: receipt.verification_id().to_string(),
                     },
-                );
-                self.emit(e_merge)?;
-                if let Err(err) = ade_workspace::sync_checked_out_branch_after_cas(
-                    &self.authoritative_repo,
-                    &target_ref.0,
-                    receipt.old_oid(),
-                    receipt.new_oid(),
-                ) {
-                    tracing::warn!(
-                        work_item_id = wid.0,
-                        attempt_id = attempt_id.0,
-                        target_ref = %target_ref.0,
-                        error = %err,
-                        "post-CAS working tree sync skipped or failed after MergeCasCommitted WAL persistence"
-                    );
-                }
-                // #16: Batch winner terminal transition, ALL winner AttentionResolved,
-                // WorkStateChanged(Succeeded), and sibling closures into ONE atomic SQLite tx.
-                let winner_attn_keys = self.wal.peek_open_attentions(attempt_id)?;
-                let mut clear_ids = vec![attempt_id.0];
-                let mut batch_envs = Vec::new();
+                ));
                 batch_envs.push(self.build_envelope(
                     Principal::Kernel,
                     Some(target_ref.clone()),
@@ -4756,6 +4809,24 @@ impl Kernel {
                 for env in batch_envs {
                     self.record_already_persisted(env);
                 }
+                let _ = PrivateIntegrationRepo::delete_merge_op_ref(
+                    &self.authoritative_repo,
+                    op_id.0,
+                );
+                if let Err(err) = ade_workspace::sync_checked_out_branch_after_cas(
+                    &self.authoritative_repo,
+                    &target_ref.0,
+                    receipt.old_oid(),
+                    receipt.new_oid(),
+                ) {
+                    tracing::warn!(
+                        work_item_id = wid.0,
+                        attempt_id = attempt_id.0,
+                        target_ref = %target_ref.0,
+                        error = %err,
+                        "post-CAS working tree sync skipped or failed after MergeCasCommitted WAL persistence"
+                    );
+                }
 
                 // Release exclusive lease of winning attempt to Retained
                 if let Some(lease) = self.active_leases.remove(&attempt_id) {
@@ -4816,6 +4887,20 @@ impl Kernel {
                 Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Passed))
             }
             Err(KernelError::Workspace(WorkspaceError::CasMismatch { .. })) => {
+                let e_cancel = self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    rev_after_ver,
+                    rev_after_ver,
+                    now_ms,
+                    KernelDomainEvent::MergeIntentCancelled {
+                        merge_operation_id: op_id,
+                        reason: "CAS mismatch; target HEAD moved".to_string(),
+                    },
+                );
+                let _ = self.emit(e_cancel);
                 let budget = self
                     .attempts
                     .get(&attempt_id)
@@ -5138,6 +5223,20 @@ impl Kernel {
                 })))
             }
             Err(other) => {
+                let e_cancel = self.build_envelope(
+                    Principal::Kernel,
+                    Some(target_ref.clone()),
+                    Some(wid),
+                    Some(attempt_id),
+                    rev_after_ver,
+                    rev_after_ver,
+                    now_ms,
+                    KernelDomainEvent::MergeIntentCancelled {
+                        merge_operation_id: op_id,
+                        reason: other.to_string(),
+                    },
+                );
+                let _ = self.emit(e_cancel);
                 // F-12: always remove head-of-line entry and leave Attempt in an explicit recoverable state
                 self.merge_queue.remove(&self.repo_id, &target_ref, attempt_id);
                 let _ = self.escalate_attempt_to_human(
@@ -5546,218 +5645,14 @@ impl Kernel {
 
     /// Atomically spawns a child worker attempt, deducts budget, enforces unique `call_id`,
     /// computes 4-way `CapSet::effective_specialist`, and yields parent into `WaitingChildren` (E2/F05/F08).
+    /// Delegates to [`Self::spawn_workers_with_floor`] with `k = 1` (`v2.2 B02`).
     pub fn spawn_worker_v3(
         &mut self,
         req: &SpawnWorkerRequest,
         settings_floor: CapSet,
         now_ms: u64,
     ) -> Result<SpawnWorkerOutcome, KernelError> {
-        let caller = &req.caller;
-        if caller.call_id.trim().is_empty() {
-            return Err(KernelError::ReplayDetected("empty call_id".to_string()));
-        }
-        if self.used_call_ids.contains(&caller.call_id) {
-            return Err(KernelError::ReplayDetected(format!(
-                "duplicate call_id '{}'",
-                caller.call_id
-            )));
-        }
-
-        let (wid, target_ref, parent_rev, parent_gen, parent_trust, depth, max_depth, spec_rev) = {
-            let p = self
-                .attempts
-                .get(&caller.attempt_id)
-                .ok_or_else(|| KernelError::NotFound(format!("attempt {}", caller.attempt_id.0)))?;
-            if p.parent_attempt_id.is_some() {
-                return Err(KernelError::InvalidState(
-                    "only root attempts may spawn child workers".to_string(),
-                ));
-            }
-            if p.state != AttemptState::Executing {
-                return Err(KernelError::InvalidState(format!(
-                    "parent attempt {} must be Executing to spawn worker",
-                    caller.attempt_id.0
-                )));
-            }
-            if p.epoch != caller.attempt_epoch {
-                return Err(KernelError::ReplayDetected(format!(
-                    "stale attempt epoch on parent {}",
-                    caller.attempt_id.0
-                )));
-            }
-            // #6: Active turn and driver instance binding are mandatory (fail-closed).
-            let (Some(expected_turn), Some(expected_driver)) =
-                (p.active_turn_id, p.active_driver_instance_id)
-            else {
-                return Err(KernelError::ReplayDetected(format!(
-                    "parent attempt {} has no bound active turn/driver session",
-                    caller.attempt_id.0
-                )));
-            };
-            if caller.turn_id != expected_turn {
-                return Err(KernelError::ReplayDetected(format!(
-                    "stale turn_id {} (active {}) on parent {}",
-                    caller.turn_id.0, expected_turn.0, caller.attempt_id.0
-                )));
-            }
-            if caller.driver_instance_id != expected_driver {
-                return Err(KernelError::ReplayDetected(format!(
-                    "driver_instance_id {} does not match active {} on parent {}",
-                    caller.driver_instance_id, expected_driver, caller.attempt_id.0
-                )));
-            }
-            if p.last_yielded_turn_id
-                .is_some_and(|y| caller.turn_id.0 <= y.0)
-            {
-                return Err(KernelError::ReplayDetected(format!(
-                    "turn_id {} already yielded on parent {}",
-                    caller.turn_id.0, caller.attempt_id.0
-                )));
-            }
-            let w = self.work_items.get(&p.work_item_id).unwrap();
-            if w.winner_attempt_id.is_some() {
-                return Err(KernelError::WinnerAlreadySelected(w.id.0));
-            }
-            if self.budget.available(w.id).spawns == 0 {
-                return Err(KernelError::SpawnBudgetExhausted(w.id.0));
-            }
-            if p.depth >= p.max_depth {
-                return Err(KernelError::InvalidState("max delegation depth reached".to_string()));
-            }
-            (
-                w.id,
-                w.target_ref.clone(),
-                p.state_revision,
-                p.delegation_gen,
-                p.execution_trust,
-                p.depth,
-                p.max_depth,
-                p.spec_revision,
-            )
-        };
-
-        let creator_eff = self.cap_tree.effective_cap(caller.attempt_id)?;
-        let requested_cap = req
-            .specialist
-            .as_ref()
-            .map(|s| CapSet(s.requested_cap_bits))
-            .unwrap_or(creator_eff);
-        let child_cap = CapSet::effective_specialist(
-            requested_cap,
-            settings_floor,
-            creator_eff,
-            CapSet::DEFAULT_LOCAL_SAFE,
-        );
-
-        let child_id = AttemptId(self.next_attempt_id);
-        self.next_attempt_id += 1;
-
-        let ev_created = self.build_envelope(
-            Principal::Attempt(caller.attempt_id),
-            Some(target_ref.clone()),
-            Some(wid),
-            Some(child_id),
-            0,
-            0,
-            now_ms,
-            KernelDomainEvent::AttemptCreated {
-                parent_attempt_id: Some(caller.attempt_id),
-                spec_revision: spec_rev,
-                epoch: AttemptEpoch(1),
-            },
-        );
-        let ev_spawned = self.build_envelope(
-            Principal::Attempt(caller.attempt_id),
-            Some(target_ref),
-            Some(wid),
-            Some(caller.attempt_id),
-            parent_rev,
-            parent_rev + 1,
-            now_ms,
-            KernelDomainEvent::WorkerSpawned {
-                parent_attempt_id: caller.attempt_id,
-                child_attempt_id: child_id,
-                delegation_gen: parent_gen,
-                call_id: caller.call_id.clone(),
-                yielded_turn_id: caller.turn_id,
-            },
-        );
-        self.wal
-            .append_events_atomic(&[ev_created.clone(), ev_spawned.clone()])?;
-        self.record_already_persisted(ev_created);
-        self.record_already_persisted(ev_spawned);
-
-        self.used_call_ids.insert(caller.call_id.clone());
-        self.cap_tree
-            .insert_child(child_id, caller.attempt_id, child_cap, CapSet::DEFAULT_LOCAL_SAFE)?;
-
-        if let Some(p) = self.attempts.get_mut(&caller.attempt_id) {
-            p.state = AttemptState::WaitingChildren;
-            p.state_revision = parent_rev + 1;
-            p.active_turn_id = None;
-            p.active_driver_instance_id = None;
-            p.last_yielded_turn_id = Some(
-                p.last_yielded_turn_id
-                    .map_or(caller.turn_id, |prev| TurnId(prev.0.max(caller.turn_id.0))),
-            );
-        }
-        self.attempts.insert(
-            child_id,
-            AttemptRecord {
-                id: child_id,
-                work_item_id: wid,
-                parent_attempt_id: Some(caller.attempt_id),
-                epoch: AttemptEpoch(1),
-                state: AttemptState::Queued,
-                state_revision: 0,
-                spec_revision: spec_rev,
-                workspace_id: None,
-                initial_base_oid: None,
-                base_oid: None,
-                candidate_oid: None,
-                candidate_tree_oid: None,
-                last_diff_summary: None,
-                pending_manifest: None,
-                pending_approval_tree_oid: None,
-                max_turns: 10,
-                turns_used: 0,
-                max_cooldown_retries: 2,
-                cooldown_retries_used: 0,
-                reverify_budget: 0,
-                command_seq: 0,
-                queued_steers: Vec::new(),
-                depth: depth + 1,
-                max_depth,
-                active_wall_ms: 0,
-                active_wall_timeout_ms: 1_800_000,
-                cooldown_deadline_ms: now_ms.saturating_add(1_800_000),
-                session_ref: None,
-                approved_protected_proof: None,
-                delegation_gen: DelegationGen(1),
-                child_delegation_gen: Some(parent_gen),
-                execution_trust: parent_trust,
-                return_evidence_ref: None,
-                active_turn_id: None,
-                active_driver_instance_id: None,
-                last_yielded_turn_id: None,
-                max_consecutive_failures: MAX_CONSECUTIVE_FAILURES,
-                no_progress: NoProgress::default(),
-                published_digests: BTreeSet::new(),
-                published_since_settle: false,
-                interruption: None,
-                resume_count: 0,
-                last_turn_tree: None,
-                turn_from_human: false,
-                awaits_resumed_children: false,
-            },
-        );
-
-        Ok(SpawnWorkerOutcome {
-            child_attempt_id: child_id,
-            delegation_gen: parent_gen,
-            yielded: true,
-            proposal_id: None,
-        })
+        self.spawn_single_from_batch(req, settings_floor, now_ms)
     }
 
     /// Binds the currently active driver instance and turn ID to an `Executing` attempt (F05/F08).
@@ -6091,6 +5986,15 @@ impl Kernel {
             )));
         }
 
+        if self
+            .open_merge_intents()
+            .any(|i| i.work_item_id == work_item_id)
+        {
+            return Err(KernelError::InvalidState(format!(
+                "work item {} has an unresolved merge intent requiring reconciliation before adoption",
+                work_item_id.0
+            )));
+        }
         let (wid, target_ref, rev_from, siblings) = {
             let a = self
                 .attempts
