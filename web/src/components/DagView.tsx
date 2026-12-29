@@ -16,6 +16,7 @@ import type {
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
+import { EMPTY_BUSY_KEYS } from "@/lib/busy";
 import { translateState, useI18n } from "@/lib/i18n";
 import { resolveBotForAttempt } from "@/lib/bots";
 import { stripMarkdown } from "@/lib/markdown";
@@ -351,7 +352,7 @@ export interface DagViewProps {
   settings?: UserSettings | null;
   chatState?: ChatStateResponse | null;
   hasToken?: boolean;
-  busyAction?: string | null;
+  busyKeys?: ReadonlySet<string>;
   onOpenAttempt: (workItemId: number, attemptId: number) => void;
   onSelectThread: (workItemId: number) => void;
   onAddDependentTask: (parentWorkItemId: number) => void;
@@ -368,7 +369,7 @@ export function DagView({
   settings = null,
   chatState = null,
   hasToken = false,
-  busyAction = null,
+  busyKeys,
   onOpenAttempt,
   onSelectThread,
   onAddDependentTask,
@@ -406,7 +407,7 @@ export function DagView({
         node={drillNode.node}
         defaultAttemptId={drillNode.focusAttemptId}
         hasToken={hasToken}
-        busyAction={busyAction}
+        busyKeys={busyKeys ?? EMPTY_BUSY_KEYS}
         onBack={() => setSelectedDrillWorkItemId(null)}
         onOpenAttempt={onOpenAttempt}
         onSelectThread={onSelectThread}

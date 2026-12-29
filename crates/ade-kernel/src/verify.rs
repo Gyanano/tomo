@@ -1297,7 +1297,7 @@ async fn read_head_and_tail<R: AsyncReadExt + Unpin>(mut reader: R, cap: usize) 
 }
 
 /// Returns the last `max_bytes` of `text`, starting at a line boundary when one is available.
-fn tail_excerpt(text: &str, max_bytes: usize) -> &str {
+pub(crate) fn tail_excerpt(text: &str, max_bytes: usize) -> &str {
     let trimmed = text.trim();
     if trimmed.len() <= max_bytes {
         return trimmed;
@@ -1315,7 +1315,7 @@ fn tail_excerpt(text: &str, max_bytes: usize) -> &str {
 
 /// Builds the failure excerpt from both streams: compilers report on stderr while test failures
 /// usually land on stdout. Each stream may use the half the other one leaves unused.
-fn failure_excerpt(stdout: &str, stderr: &str) -> String {
+pub(crate) fn failure_excerpt(stdout: &str, stderr: &str) -> String {
     let half = MAX_EVIDENCE_EXCERPT_BYTES / 2;
     let out_len = stdout.trim().len();
     let err_len = stderr.trim().len();
@@ -1337,11 +1337,12 @@ fn is_sandbox_launch_failure(exit_code: Option<i32>, stderr: &str) -> bool {
             .any(|l| l.trim_start().starts_with("sandbox-exec:"))
 }
 
-async fn execute_recipe_on_tree(
+async fn execute_recipe_on_tree_cancellable(
     private_integration_repo: &Path,
     tree_oid: &str,
     recipe: &VerificationRecipe,
     sandbox: &dyn SandboxProvider,
+    cancel_rx: Option<&mut tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<TreeExecOutput, KernelError> {
     let infra_error = |detail: String| TreeExecOutput {
         outcome: TerminalVerifyOutcome::InfraError,
@@ -1370,11 +1371,15 @@ async fn execute_recipe_on_tree(
         }
     }
 
+    let mut env_allowlist = BTreeMap::new(); // Zero credentials, zero Bot caches
+    if sandbox.tier() == ade_proto::SandboxTier::NativeLightweight {
+        env_allowlist.insert("TOMO_VERIFY_SANDBOXED".to_string(), "1".to_string());
+    }
     let spec = CommandSpec {
         program: recipe.program.clone(),
         args: recipe.args.clone(),
         cwd: mat_dir,
-        env_allowlist: BTreeMap::new(), // Zero credentials, zero Bot caches
+        env_allowlist,
         network_allowed: false,
         writable_paths: vec![],
         denied_read_paths,
@@ -1406,15 +1411,36 @@ async fn execute_recipe_on_tree(
         .map(|err| tokio::spawn(read_head_and_tail(err, 64 * 1024)));
 
     // An early return here would strand the attempt in `Verifying` with its permit held.
-    let status_opt = match proc.wait_with_timeout(recipe.timeout).await {
-        Ok(st) => st,
-        Err(e) => {
-            let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
-            return Ok(TreeExecOutput {
-                confirmed_stopped: st == ProcessState::Stopped,
-                ..infra_error(format!("waiting for the verify process failed: {e}"))
-            });
+    let mut cancelled = false;
+    let status_opt = match cancel_rx {
+        Some(rx) => {
+            tokio::select! {
+                _ = rx => {
+                    cancelled = true;
+                    None
+                }
+                res = proc.wait_with_timeout(recipe.timeout) => match res {
+                    Ok(st) => st,
+                    Err(e) => {
+                        let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+                        return Ok(TreeExecOutput {
+                            confirmed_stopped: st == ProcessState::Stopped,
+                            ..infra_error(format!("waiting for the verify process failed: {e}"))
+                        });
+                    }
+                }
+            }
         }
+        None => match proc.wait_with_timeout(recipe.timeout).await {
+            Ok(st) => st,
+            Err(e) => {
+                let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+                return Ok(TreeExecOutput {
+                    confirmed_stopped: st == ProcessState::Stopped,
+                    ..infra_error(format!("waiting for the verify process failed: {e}"))
+                });
+            }
+        },
     };
     let exit_code = status_opt.as_ref().and_then(|s| s.code());
     let mut detail = None;
@@ -1425,6 +1451,11 @@ async fn execute_recipe_on_tree(
             } else {
                 (TerminalVerifyOutcome::Failed, true)
             }
+        }
+        None if cancelled => {
+            let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
+            detail = Some("cancelled".to_string());
+            (TerminalVerifyOutcome::InfraError, st == ProcessState::Stopped)
         }
         None => {
             let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
@@ -1603,12 +1634,34 @@ fn check_package_scripts_unchanged(
 }
 
 /// Crate-internal lock-free sandboxed verification execution (caller acquires/finalizes heavy permit under lock — F-21).
+#[allow(dead_code)]
 pub(crate) async fn execute_sandboxed_verification_without_permit(
     binding: CandidateBinding,
     private_integration_repo: &Path,
     recipe: &VerificationRecipe,
     sandbox: &dyn SandboxProvider,
     verification_id: String,
+) -> Result<VerificationExecutionResult, KernelError> {
+    execute_sandboxed_verification_without_permit_cancellable(
+        binding,
+        private_integration_repo,
+        recipe,
+        sandbox,
+        verification_id,
+        None,
+    )
+    .await
+}
+
+/// Cancellable variant of [`execute_sandboxed_verification_without_permit`].
+/// Terminates and confirms the subprocess stopped before returning when `cancel_rx` fires.
+pub(crate) async fn execute_sandboxed_verification_without_permit_cancellable(
+    binding: CandidateBinding,
+    private_integration_repo: &Path,
+    recipe: &VerificationRecipe,
+    sandbox: &dyn SandboxProvider,
+    verification_id: String,
+    cancel_rx: Option<&mut tokio::sync::oneshot::Receiver<()>>,
 ) -> Result<VerificationExecutionResult, KernelError> {
     let base_oid = binding.base_oid.as_str();
     let tree_oid = binding.tree_oid.as_str();
@@ -1639,22 +1692,38 @@ pub(crate) async fn execute_sandboxed_verification_without_permit(
             confirmed_stopped: true,
         });
     }
-    let exec = execute_recipe_on_tree(private_integration_repo, tree_oid, recipe, sandbox).await?;
+    let mut cancel_rx = cancel_rx;
+    let exec = execute_recipe_on_tree_cancellable(
+        private_integration_repo,
+        tree_oid,
+        recipe,
+        sandbox,
+        cancel_rx.as_deref_mut(),
+    )
+    .await?;
     let mut outcome = exec.outcome;
     let mut confirmed_stopped = exec.confirmed_stopped;
     let mut baseline_note = String::new();
 
+    // N4: Skip baseline rerun when candidate verification was cancelled by the human.
+    let was_cancelled = exec.detail.as_deref() == Some("cancelled");
+
     // Baseline rerun on candidate failure: only classify Flaky if baseline ALSO fails cleanly
     // (NOT InfraError) AND candidate did not introduce additional distinct failure signatures.
-    if outcome == TerminalVerifyOutcome::Failed && recipe.baseline_rerun_on_failure {
+    if !was_cancelled && outcome == TerminalVerifyOutcome::Failed && recipe.baseline_rerun_on_failure {
         if let Ok(base_tree_oid) = git_stdout(
             private_integration_repo,
             GitOpClass::ReadOnly,
             &["rev-parse", &format!("{base_oid}^{{tree}}")],
         ) {
-            let base_exec =
-                execute_recipe_on_tree(private_integration_repo, &base_tree_oid, recipe, sandbox)
-                    .await?;
+            let base_exec = execute_recipe_on_tree_cancellable(
+                private_integration_repo,
+                &base_tree_oid,
+                recipe,
+                sandbox,
+                cancel_rx,
+            )
+            .await?;
             confirmed_stopped = confirmed_stopped && base_exec.confirmed_stopped;
             match base_exec.outcome {
                 TerminalVerifyOutcome::Failed => {

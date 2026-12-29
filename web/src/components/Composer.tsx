@@ -29,6 +29,7 @@ import { getAllWorkItemsList } from "@/lib/selectors";
 import { COLLAPSE_TRANSITION } from "@/lib/motion";
 import { cn, deriveTitle, formatArgs, parseArgs, shortRef } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
+import { PermissionPresetMenu } from "./PermissionPresetMenu";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -58,6 +59,7 @@ interface ComposerProps {
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
   hasToken: boolean;
+  token?: string | null;
   busy: boolean;
   initialDependsOn?: number[];
   onSubmit: (body: CreateTaskBody) => Promise<void>;
@@ -89,6 +91,7 @@ export function Composer({
   views,
   settings,
   hasToken,
+  token = null,
   busy,
   initialDependsOn = [],
   onSubmit,
@@ -605,6 +608,12 @@ export function Composer({
                   </Button>
                 </CollapsibleTrigger>
               </Tip>
+              <PermissionPresetMenu
+                token={token ?? null}
+                repoPath={views?.repo_path ?? null}
+                hasToken={hasToken}
+                sessionKey="default"
+              />
               <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
                 {enabledBots.length > 0 && (
                   <Popover>

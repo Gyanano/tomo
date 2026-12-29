@@ -31,14 +31,31 @@ export function isTechnicalLine(text: string): boolean {
   return TECHNICAL_RE.test(text.trim());
 }
 
+/** Parses `[TOMO_PREFLIGHT_EXHAUSTED:{verify|review}:{rounds}]` structured escalation text. */
+export function parsePreflightExhaustedQuestion(
+  raw: string,
+): { source: "verify" | "review"; rounds: string; detail: string } | null {
+  const m = raw
+    .trim()
+    .match(/^\[TOMO_PREFLIGHT_EXHAUSTED:(verify|review):(\d+)\](?:\r?\n([\s\S]*))?$/);
+  if (!m) return null;
+  return {
+    source: m[1] === "review" ? "review" : "verify",
+    rounds: m[2],
+    detail: (m[3] ?? "").trim(),
+  };
+}
+
 /** The agent's own words in an attention summary, or an empty string if there are none. */
 export function stripAttentionPrefix(summary: string): string {
-  const body = summary
-    .trim()
-    .replace(NO_CODE_PREFIX_RE, "")
-    .replace(REVIEW_READY_PREFIX_RE, "")
-    .replace(MEMORY_BLOCK_RE, "")
-    .trim();
+  const body = stripReviewVerdictLine(
+    summary
+      .trim()
+      .replace(NO_CODE_PREFIX_RE, "")
+      .replace(REVIEW_READY_PREFIX_RE, "")
+      .replace(MEMORY_BLOCK_RE, "")
+      .trim(),
+  );
   return isLifecycleNoise(body) ? "" : body;
 }
 
@@ -98,10 +115,35 @@ export function isUndeclaredOutcomeQuestion(summary: string): boolean {
   return UNDECLARED_QUESTION_RE.test(summary.trim());
 }
 
+/** Strips an exact trailing `TOMO_REVIEW_VERDICT:` marker line from review prose. */
+const REVIEW_VERDICT_LINE_RE =
+  /(?:\r?\n)?[ \t]*TOMO_REVIEW_VERDICT:\s*(?:approved|changes_requested)[ \t]*$/i;
+
+/** Internal review, preflight, and auto-merge bookkeeping lines kept in collapsed details. */
+const INTERNAL_REVIEW_OR_MERGE_RE =
+  /^(?:\[(?:review|auto-merge|verify)\]\s*)?(?:Verdict recorded:|Missing or malformed final-line TOMO_REVIEW_VERDICT|Discarded stale review|Failed to record review verdict|Starting read-only cross-review|Auto-merge |Integrated candidate |Skipped automatic read-only review|Post-CAS |preflight (?:fetch skipped|program |sandbox unavailable|permit unavailable|error|failed|skipped|passed)|Ready for review & merge\b)/i;
+
+const REVIEW_FINISHED_PREFIX_RE =
+  /^(?:\[review\]\s*)?Review finished \(exit=0\):\s*/i;
+
+export function stripReviewVerdictLine(text: string): string {
+  return text.trimEnd().replace(REVIEW_VERDICT_LINE_RE, "").trimEnd();
+}
+
+export function stripReviewFinishedPrefix(text: string): string {
+  return stripReviewVerdictLine(text.trim().replace(REVIEW_FINISHED_PREFIX_RE, ""));
+}
+
+export function isInternalReviewOrMergeLine(text: string): boolean {
+  return INTERNAL_REVIEW_OR_MERGE_RE.test(text.trim());
+}
+
 /** Strips any fenced `tomo-turn-outcome` trailer from displayed assistant markdown. */
 export function stripTurnOutcomeFence(text: string): string {
-  if (!text.includes("```tomo-turn-outcome")) return text;
-  return text.replace(TURN_OUTCOME_FENCE_RE, "\n").trim();
+  const withoutFence = text.includes("```tomo-turn-outcome")
+    ? text.replace(TURN_OUTCOME_FENCE_RE, "\n").trim()
+    : text;
+  return stripReviewVerdictLine(withoutFence);
 }
 
 /** Formats legacy internal `[user] Answered question #N: ...` logs as the clean human reply. */

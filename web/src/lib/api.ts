@@ -1207,3 +1207,131 @@ export function saveSharedContract(
     repoPath,
   );
 }
+
+export function getIntegrationSyncStatus(
+  token: string | null,
+  repoPath: string | null,
+): Promise<import("./types").IntegrationSyncStatus> {
+  return getJson("/api/v1/integration/sync-status", undefined, token, repoPath);
+}
+
+export function syncIntegrationToMain(
+  token: string | null,
+  repoPath: string | null,
+  expected?: { expected_integration_oid?: string; expected_main_oid?: string },
+): Promise<{
+  ok: boolean;
+  already_synced?: boolean;
+  work_item_id?: number;
+  attempt_id?: number;
+  previous_main_oid: string;
+  new_main_oid: string;
+  outcome?: string;
+  detail?: string;
+}> {
+  return postJson(
+    "/api/v1/integration/sync-main",
+    token,
+    expected ?? {},
+    repoPath,
+  );
+}
+
+export function getPermissionPresets(
+  token: string | null,
+  repoPath: string | null,
+  sessionKey?: string | null,
+): Promise<import("./types").PresetsResponse> {
+  const path = sessionKey
+    ? `/api/v1/arbiter/presets?session_key=${encodeURIComponent(sessionKey)}`
+    : "/api/v1/arbiter/presets";
+  return getJson(path, undefined, token, repoPath);
+}
+
+export function updatePermissionPreset(
+  token: string | null,
+  repoPath: string | null,
+  body: {
+    scope: "global" | "session";
+    preset: import("./types").PermissionPresetId;
+    session_key?: string | null;
+    apply_policy_ceiling?: boolean;
+  },
+): Promise<{ ok: boolean; scope: string; preset: string }> {
+  return putJson("/api/v1/arbiter/presets", token, body, repoPath);
+}
+
+export function addExtraWritableDir(
+  token: string | null,
+  repoPath: string | null,
+  path: string,
+): Promise<{ ok: boolean; added: string; extra_writable_dirs: string[] }> {
+  return postJson("/api/v1/arbiter/writable-dirs", token, { path }, repoPath);
+}
+
+export function removeExtraWritableDir(
+  token: string | null,
+  repoPath: string | null,
+  path: string,
+): Promise<{ ok: boolean; extra_writable_dirs: string[] }> {
+  return deleteJsonWithBody(
+    "/api/v1/arbiter/writable-dirs",
+    token,
+    { path },
+    repoPath,
+  );
+}
+
+export function listUntrustedMemories(
+  token: string | null,
+  repoPath: string | null,
+  botId: string,
+): Promise<{
+  ok: boolean;
+  bot_id: string;
+  files: import("./types").UntrustedMemoryFile[];
+}> {
+  return getJson(
+    `/api/v1/arbiter/bots/${encodeURIComponent(botId)}/untrusted-memories`,
+    undefined,
+    token,
+    repoPath,
+  );
+}
+
+export function deleteUntrustedMemories(
+  token: string | null,
+  repoPath: string | null,
+  botId: string,
+  relPaths: string[],
+): Promise<{ ok: boolean; bot_id: string; deleted: number }> {
+  return deleteJsonWithBody(
+    `/api/v1/arbiter/bots/${encodeURIComponent(botId)}/untrusted-memories`,
+    token,
+    { rel_paths: relPaths },
+    repoPath,
+  );
+}
+
+async function deleteJsonWithBody<T>(
+  path: string,
+  token: string | null,
+  body: unknown,
+  repoPath: string | null,
+): Promise<T> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+  if (token) headers["X-ADE-Arbiter-Token"] = token;
+  if (repoPath) headers["X-TOMO-Repo"] = repoPath;
+  const res = await fetch(resolveApiUrl(path), {
+    method: "DELETE",
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new ApiError(res.status, text || res.statusText);
+  }
+  return (await res.json()) as T;
+}

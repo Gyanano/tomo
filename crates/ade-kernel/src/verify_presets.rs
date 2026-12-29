@@ -81,6 +81,7 @@ impl<'a> ManifestSource<'a> {
                 KERNEL_CARGO,
                 ROOT_PACKAGE,
                 WEB_PACKAGE,
+                "web/node_modules",
                 "go.mod",
                 "pyproject.toml",
                 "pytest.ini",
@@ -107,10 +108,14 @@ impl<'a> ManifestSource<'a> {
         }
     }
 
-    fn read_json(&self, rel: &str) -> Option<serde_json::Value> {
-        if !self.exists(rel) {
-            return None;
+    fn exists_dir(&self, rel: &str) -> bool {
+        match self {
+            Self::TargetRef { present, .. } => present.contains(rel),
+            Self::WorkingTree(root) => root.join(rel).is_dir(),
         }
+    }
+
+    fn read_text(&self, rel: &str) -> Option<String> {
         let text = match self {
             Self::TargetRef {
                 repo, target_ref, ..
@@ -119,6 +124,9 @@ impl<'a> ManifestSource<'a> {
                 git_stdout(repo, GitOpClass::ReadOnly, &["cat-file", "blob", &spec]).ok()?
             }
             Self::WorkingTree(root) => {
+                if !root.join(rel).is_file() {
+                    return None;
+                }
                 let mut buf = String::new();
                 std::fs::File::open(root.join(rel))
                     .ok()?
@@ -131,6 +139,14 @@ impl<'a> ManifestSource<'a> {
         if text.len() > MAX_MANIFEST_BYTES {
             return None;
         }
+        Some(text)
+    }
+
+    fn read_json(&self, rel: &str) -> Option<serde_json::Value> {
+        if !self.exists(rel) {
+            return None;
+        }
+        let text = self.read_text(rel)?;
         serde_json::from_str(&text).ok()
     }
 
@@ -288,6 +304,144 @@ pub fn detect_default_verify_preset(
         .or_else(|| default_from(&ManifestSource::WorkingTree(repo_root)))
 }
 
+/// Extracts `[package] name = "..."` from a Cargo.toml string without pulling a TOML crate.
+fn parse_cargo_package_name(toml_text: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw in toml_text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_package = line[1..line.len() - 1].trim() == "package";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim() == "name" {
+                let trimmed = val.trim();
+                let unquoted = trimmed
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| {
+                        trimmed
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                    })?;
+                if !unquoted.is_empty()
+                    && unquoted
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                {
+                    return Some(unquoted.to_string());
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Picks a fast, scoped recipe for pre-handoff self-checks ONLY (never replacing the frozen recipe
+/// used by authoritative final `Verifying`).
+pub fn select_preflight_recipe(
+    repo_root: &Path,
+    target_ref: &str,
+    changed_paths: &[String],
+    frozen_recipe: &crate::verify::VerificationRecipe,
+) -> crate::verify::VerificationRecipe {
+    let normalized: Vec<String> = changed_paths
+        .iter()
+        .map(|p| p.trim().replace('\\', "/").trim_start_matches("./").to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if normalized.is_empty() {
+        return frozen_recipe.clone();
+    }
+
+    if normalized.iter().all(|p| p.starts_with("web/")) {
+        // J9: Preflight executes inside a frozen `git archive` tree containing ONLY git-tracked
+        // files; skip web scripts unless `web/node_modules` itself is tracked in `target_ref`.
+        let source = ManifestSource::from_target_ref(repo_root, target_ref)
+            .unwrap_or(ManifestSource::WorkingTree(repo_root));
+        if source.exists_dir("web/node_modules") {
+            let web_pkg = source
+                .read_json(WEB_PACKAGE)
+                .or_else(|| ManifestSource::WorkingTree(repo_root).read_json(WEB_PACKAGE));
+            if let Some(pkg) = web_pkg {
+                let scripts = verify_scripts(&pkg);
+                let chosen = scripts
+                    .iter()
+                    .find(|s| s.as_str() == "test")
+                    .or_else(|| scripts.iter().find(|s| s.as_str() == "typecheck"));
+                if let Some(script) = chosen {
+                    let pm = if source.exists(&format!("web/{}", LOCKFILES[0].0))
+                        || ManifestSource::WorkingTree(repo_root)
+                            .exists(&format!("web/{}", LOCKFILES[0].0))
+                    {
+                        "pnpm"
+                    } else {
+                        source.package_manager("web/")
+                    };
+                    if let Some(preset) = web_script_preset(pm, script) {
+                        return crate::verify::VerificationRecipe::new(
+                            preset.program,
+                            preset.args,
+                            frozen_recipe.timeout,
+                            None,
+                        )
+                        .with_denied_read_paths(frozen_recipe.denied_read_paths.clone());
+                    }
+                }
+            }
+        }
+        return frozen_recipe.clone();
+    }
+
+    let single_crate_dir = normalized
+        .iter()
+        .try_fold(None::<&str>, |acc, p| {
+            let rest = p.strip_prefix("crates/")?;
+            let (name, _tail) = rest.split_once('/')?;
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
+            match acc {
+                None => Some(Some(name)),
+                Some(prev) if prev == name => Some(Some(name)),
+                Some(_) => None,
+            }
+        })
+        .flatten();
+
+    if let Some(crate_dir) = single_crate_dir {
+        let cargo_rel = format!("crates/{crate_dir}/Cargo.toml");
+        let source = ManifestSource::from_target_ref(repo_root, target_ref)
+            .unwrap_or(ManifestSource::WorkingTree(repo_root));
+        let pkg_name = source
+            .read_text(&cargo_rel)
+            .or_else(|| ManifestSource::WorkingTree(repo_root).read_text(&cargo_rel))
+            .and_then(|txt| parse_cargo_package_name(&txt));
+        if let Some(crate_name) = pkg_name {
+            return crate::verify::VerificationRecipe::new(
+                "cargo",
+                vec!["test".to_string(), "-p".to_string(), crate_name],
+                frozen_recipe.timeout,
+                None,
+            )
+            .with_denied_read_paths(frozen_recipe.denied_read_paths.clone());
+        }
+    }
+
+    frozen_recipe.clone()
+}
+
 /// Cache key material for [`detect_verify_presets`]: detection spawns several git processes, so
 /// callers that poll should reuse a recent result.
 #[derive(Clone, Debug)]
@@ -401,5 +555,104 @@ mod tests {
             detect_default_verify_preset(root, "main").unwrap().label,
             "node --test"
         );
+    }
+
+    #[test]
+    fn select_preflight_recipe_scopes_web_single_crate_and_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("web/node_modules")).unwrap();
+        std::fs::write(root.join("web/pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            root.join("web/package.json"),
+            r#"{"scripts":{"typecheck":"tsc --noEmit","build":"vite build"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("crates/kernel-dir")).unwrap();
+        std::fs::write(
+            root.join("crates/kernel-dir/Cargo.toml"),
+            "[package]\nname = \"ade-kernel-real\" # comment\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let frozen = crate::verify::VerificationRecipe::new(
+            "cargo",
+            vec!["test".to_string()],
+            std::time::Duration::from_secs(120),
+            Some(5),
+        )
+        .with_denied_read_paths(vec![root.join("secret")]);
+
+        // 1. web/ only with node_modules and without real test script -> pnpm --dir web run typecheck
+        let web_only = select_preflight_recipe(
+            root,
+            "main",
+            &["web/src/App.tsx".to_string(), "web/src/index.css".to_string()],
+            &frozen,
+        );
+        assert_eq!(web_only.program, "pnpm");
+        assert_eq!(web_only.args, vec!["--dir", "web", "run", "typecheck"]);
+        assert_eq!(web_only.min_test_count, None);
+        assert_eq!(web_only.denied_read_paths, frozen.denied_read_paths);
+
+        // 2. web/ only with real test script -> prefers test over typecheck
+        std::fs::write(
+            root.join("web/package.json"),
+            r#"{"scripts":{"test":"vitest run","typecheck":"tsc --noEmit"}}"#,
+        )
+        .unwrap();
+        let web_test = select_preflight_recipe(
+            root,
+            "main",
+            &["web/src/App.tsx".to_string()],
+            &frozen,
+        );
+        assert_eq!(web_test.args, vec!["--dir", "web", "run", "test"]);
+
+        // 2b. web/ only WITHOUT node_modules -> falls back to frozen recipe (J9)
+        std::fs::remove_dir_all(root.join("web/node_modules")).unwrap();
+        let web_no_nm = select_preflight_recipe(
+            root,
+            "main",
+            &["web/src/App.tsx".to_string()],
+            &frozen,
+        );
+        assert_eq!(web_no_nm.recipe_hash, frozen.recipe_hash);
+
+        // 3. single crate -> parses [package].name instead of directory name (J9)
+        let crate_only = select_preflight_recipe(
+            root,
+            "main",
+            &["crates/kernel-dir/src/lib.rs".to_string()],
+            &frozen,
+        );
+        assert_eq!(crate_only.program, "cargo");
+        assert_eq!(crate_only.args, vec!["test", "-p", "ade-kernel-real"]);
+
+        // 3b. single crate without Cargo.toml -> falls back to frozen recipe
+        let unknown_crate = select_preflight_recipe(
+            root,
+            "main",
+            &["crates/missing-dir/src/lib.rs".to_string()],
+            &frozen,
+        );
+        assert_eq!(unknown_crate.recipe_hash, frozen.recipe_hash);
+
+        // 4. mixed paths or empty -> frozen recipe unchanged
+        let mixed = select_preflight_recipe(
+            root,
+            "main",
+            &[
+                "crates/ade-kernel/src/lib.rs".to_string(),
+                "web/src/App.tsx".to_string(),
+            ],
+            &frozen,
+        );
+        assert_eq!(mixed.recipe_hash, frozen.recipe_hash);
+        assert_eq!(mixed.program, frozen.program);
+        assert_eq!(mixed.args, frozen.args);
+        let empty = select_preflight_recipe(root, "main", &[], &frozen);
+        assert_eq!(empty.recipe_hash, frozen.recipe_hash);
+        assert_eq!(empty.program, frozen.program);
+        assert_eq!(empty.args, frozen.args);
     }
 }

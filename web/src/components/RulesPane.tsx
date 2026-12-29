@@ -6,8 +6,14 @@ import type {
   ArbiterCommandBody,
   RuleBots,
   RulesPageData,
+  UntrustedMemoryFile,
 } from "@/lib/types";
-import { getRulesPage, sendCommand } from "@/lib/api";
+import {
+  deleteUntrustedMemories,
+  getRulesPage,
+  listUntrustedMemories,
+  sendCommand,
+} from "@/lib/api";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { humanizeActionClass, humanizeAuthorizationError } from "@/lib/humanize";
 import { AutonomySwitches } from "@/components/AutonomySwitches";
@@ -16,6 +22,8 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -36,7 +44,145 @@ export function RulesPane(props: RulesPaneProps) {
         hasToken={props.hasToken}
         botName={props.botName}
       />
+      <Separator />
+      <UntrustedMemoryCleanupSection
+        token={props.token}
+        hasToken={props.hasToken}
+      />
     </div>
+  );
+}
+
+function UntrustedMemoryCleanupSection({
+  token,
+  hasToken,
+}: {
+  token: string | null;
+  hasToken: boolean;
+}) {
+  const { t } = useI18n();
+  const [botId, setBotId] = useState("bot-arch");
+  const [files, setFiles] = useState<UntrustedMemoryFile[]>([]);
+  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const loadFiles = useCallback(async () => {
+    const id = botId.trim();
+    if (!id || !hasToken) return;
+    setBusy(true);
+    setLoadError(null);
+    try {
+      const res = await listUntrustedMemories(token, null, id);
+      setFiles(res.files ?? []);
+      setSelected({});
+    } catch (err) {
+      setFiles([]);
+      setLoadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [token, hasToken, botId]);
+
+  const handleDelete = async () => {
+    const picked = files
+      .map((f) => f.rel_path)
+      .filter((p) => Boolean(selected[p]));
+    if (picked.length === 0 || !hasToken) return;
+    setBusy(true);
+    try {
+      await deleteUntrustedMemories(token, null, botId.trim(), picked);
+      toast.success(t("memoryCleanup.deleted"));
+      await loadFiles();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <section className="flex flex-col gap-3">
+      <div className="flex flex-col gap-1">
+        <h3 className="text-xs font-semibold text-fg">
+          {t("memoryCleanup.title")}
+        </h3>
+        <p className="text-[11px] leading-snug text-fg-muted">
+          {t("memoryCleanup.description")}
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        <Input
+          value={botId}
+          onChange={(e) => setBotId(e.target.value)}
+          placeholder={t("memoryCleanup.selectBot")}
+          className="h-8 w-48 text-xs"
+        />
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={!hasToken || busy || !botId.trim()}
+          onClick={() => void loadFiles()}
+        >
+          {t("memoryCleanup.refresh")}
+        </Button>
+        {files.length > 0 && (
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            disabled={
+              !hasToken ||
+              busy ||
+              !files.some((f) => Boolean(selected[f.rel_path]))
+            }
+            onClick={() => void handleDelete()}
+          >
+            <Trash className="h-3.5 w-3.5" />
+            {t("memoryCleanup.delete")}
+          </Button>
+        )}
+      </div>
+      {loadError ? (
+        <Alert variant="danger">
+          <AlertDescription>{loadError}</AlertDescription>
+        </Alert>
+      ) : files.length === 0 ? (
+        <p className="text-xs text-fg-subtle">{t("memoryCleanup.empty")}</p>
+      ) : (
+        <div className="flex flex-col gap-2">
+          {files.map((file) => (
+            <Card key={file.rel_path}>
+              <CardContent className="flex items-start gap-2.5 p-3">
+                <Checkbox
+                  checked={Boolean(selected[file.rel_path])}
+                  onCheckedChange={(checked) =>
+                    setSelected((prev) => ({
+                      ...prev,
+                      [file.rel_path]: checked === true,
+                    }))
+                  }
+                />
+                <div className="min-w-0 flex-1 text-[11px]">
+                  <div className="flex items-center gap-2">
+                    <span className="truncate font-mono font-medium text-fg">
+                      {file.rel_path}
+                    </span>
+                    <Badge variant="warn">{file.bytes} B</Badge>
+                  </div>
+                  {file.preview && (
+                    <p className="mt-1 line-clamp-2 text-fg-muted">
+                      {file.preview}
+                    </p>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+    </section>
   );
 }
 

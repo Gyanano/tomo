@@ -120,6 +120,13 @@ async fn phase1_five_ticket_end_to_end_closed_loop_and_live_trace_validation() {
     )
     .unwrap();
     let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    if std::env::var_os("TOMO_VERIFY_SANDBOXED").is_some()
+        && sandbox.tier() == SandboxTier::NativeLightweight
+        && !ade_harness::seatbelt_can_apply()
+    {
+        eprintln!("SKIPPED(nested-seatbelt): phase1_e2e_closed_loop");
+        return;
+    }
     let recipe = VerificationRecipe::new(
         "/bin/sh".to_string(),
         vec!["-c".to_string(), "test -f app.txt".to_string()],

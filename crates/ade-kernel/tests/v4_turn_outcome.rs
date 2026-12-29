@@ -714,6 +714,13 @@ async fn f04_protected_path_code_candidate_raises_manifest_approval_and_merges_a
         .approve_one_shot(approval, aid, manifest.request_id, 100_000, 21)
         .unwrap();
     let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    if std::env::var_os("TOMO_VERIFY_SANDBOXED").is_some()
+        && sandbox.tier() == SandboxTier::NativeLightweight
+        && !ade_harness::seatbelt_can_apply()
+    {
+        eprintln!("SKIPPED(nested-seatbelt): v4_turn_outcome_protected_path");
+        return;
+    }
     let recipe = VerificationRecipe::new(
         "/bin/sh",
         vec![

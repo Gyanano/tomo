@@ -36,6 +36,7 @@ import {
   listSkills,
   uploadChatAttachment,
 } from "@/lib/api";
+import { EMPTY_BUSY_KEYS, isAttemptBusy } from "@/lib/busy";
 import { usePreferences } from "@/lib/preferences";
 import type {
   BotProfile,
@@ -94,6 +95,7 @@ import { LIVE_EVENT_TRANSITION } from "@/lib/motion";
 import { cn, formatClock } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
+import { PermissionPresetMenu } from "./PermissionPresetMenu";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { InterruptionCard } from "./InterruptionCard";
 import { QuestionCard } from "./QuestionCard";
@@ -335,7 +337,7 @@ interface ChatViewProps {
   hasToken: boolean;
   sendingChannels: Record<string, boolean>;
   confirmingIds: Record<number, boolean>;
-  busyAction: string | null;
+  busyKeys: ReadonlySet<string>;
   chatOrgBusy?: boolean;
   onSendMessage: (
     channelId: string,
@@ -403,7 +405,7 @@ export function ChatView({
   hasToken,
   sendingChannels,
   confirmingIds,
-  busyAction,
+  busyKeys,
   chatOrgBusy = false,
   onSendMessage,
   onConfirmDispatch,
@@ -1711,7 +1713,7 @@ export function ChatView({
                         views={views}
                         settings={settings}
                         hasToken={hasToken}
-                        busyAction={busyAction}
+                        busyKeys={busyKeys}
                         onOpen={(aid) => {
                           if (onSelectSession) {
                             onSelectSession(th.workItemId);
@@ -1809,7 +1811,7 @@ export function ChatView({
                       repoPath={repoPath}
                       hasToken={hasToken}
                       confirming={Boolean(confirmingIds[msg.id])}
-                      busyAction={linked ? busyAction : null}
+                      busyKeys={linked ? busyKeys : EMPTY_BUSY_KEYS}
                       minuteTick={minuteTick}
                       handlers={rowHandlers}
                     />
@@ -2375,6 +2377,12 @@ export function ChatView({
                     )}
                   </PopoverContent>
                 </Popover>
+                <PermissionPresetMenu
+                  token={token}
+                  repoPath={repoPath}
+                  hasToken={hasToken}
+                  sessionKey={channelId}
+                />
               </PromptInputTools>
 
               <PromptInputTools className="ml-auto justify-end">
@@ -2691,7 +2699,7 @@ interface ChatMessageRowProps {
   repoPath: string | null;
   hasToken: boolean;
   confirming: boolean;
-  busyAction: string | null;
+  busyKeys: ReadonlySet<string>;
   /** Changes every minute to refresh the relative timestamp. */
   minuteTick: number;
   handlers: ChatRowHandlers;
@@ -2722,7 +2730,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   repoPath,
   hasToken,
   confirming,
-  busyAction,
+  busyKeys,
   handlers,
 }: ChatMessageRowProps) {
   const {
@@ -2902,7 +2910,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 views={views}
                 settings={settings}
                 hasToken={hasToken}
-                busyAction={busyAction}
+                busyKeys={busyKeys}
                 onOpen={(aid) => onOpenWorkItem(wiId, aid)}
                 onApprove={onApprove}
                 onVerifyMerge={onVerifyMerge}
@@ -3302,7 +3310,7 @@ function LinkedWorkItemCard({
   views,
   settings,
   hasToken,
-  busyAction,
+  busyKeys,
   onOpen,
   onApprove,
   onVerifyMerge,
@@ -3317,7 +3325,7 @@ function LinkedWorkItemCard({
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
   hasToken: boolean;
-  busyAction: string | null;
+  busyKeys: ReadonlySet<string>;
   onOpen: (attemptId?: number) => void;
   onApprove: (item: InboxItem) => void;
   onVerifyMerge: (attemptId: number) => void;
@@ -3514,7 +3522,7 @@ function LinkedWorkItemCard({
           <InterruptionCard
             fact={interruption}
             hasToken={hasToken}
-            busyAction={busyAction}
+            busyKeys={busyKeys}
             onResume={(f) => onResumeInterrupted?.(f)}
             onAbandon={(f) => onAbandonInterrupted?.(f)}
           />
@@ -3545,7 +3553,7 @@ function LinkedWorkItemCard({
             {approvableAttention && (
               <ConfirmationAction
                 variant="success"
-                disabled={!hasToken || busyAction !== null}
+                disabled={!hasToken || isAttemptBusy(busyKeys, activeAid)}
                 onClick={() => onApprove(approvableAttention)}
               >
                 <CheckCircle className="h-3.5 w-3.5" />
@@ -3555,17 +3563,17 @@ function LinkedWorkItemCard({
             {canVerifyMerge && activeAid !== undefined && (
               <ConfirmationAction
                 variant="success"
-                disabled={!hasToken || busyAction !== null}
+                disabled={!hasToken || isAttemptBusy(busyKeys, activeAid)}
                 onClick={() => (onOpenVerifyMerge ?? onVerifyMerge)(activeAid)}
               >
                 <GitMerge className="h-3.5 w-3.5" />
-                {t("inbox.verifyMergeAction")}
+                {t("handoff.approveDeliver")}
               </ConfirmationAction>
             )}
             {canAdopt && activeAid !== undefined && (
               <ConfirmationAction
                 variant="outline"
-                disabled={!hasToken || busyAction !== null || adopting}
+                disabled={!hasToken || isAttemptBusy(busyKeys, activeAid) || adopting}
                 onClick={() => void handleAdopt(activeAid)}
               >
                 {adopting ? (

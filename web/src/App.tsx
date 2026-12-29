@@ -81,6 +81,7 @@ import {
   verifyAndMerge,
   wsReadonlyUrl,
 } from "@/lib/api";
+import { isBusyKey } from "@/lib/busy";
 import {
   getActiveBackend,
   isNeedsGitInitError,
@@ -467,7 +468,25 @@ export function App() {
     null,
   );
   const [rejectTarget, setRejectTarget] = useState<RejectTarget | null>(null);
-  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const addBusyKey = useCallback((key: string) => {
+    setBusyKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  }, []);
+  const removeBusyKey = useCallback((key: string) => {
+    setBusyKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, []);
   const [verifyMergeTarget, setVerifyMergeTarget] = useState<{
     attemptId: number;
     expectedRevision?: number;
@@ -1342,9 +1361,10 @@ export function App() {
       let ok = false;
       const run = async () => {
         try {
-          // F-07: Merge latest server-synced chat org fields so Settings Save never clobbers them.
+          // F-07 & N2: Merge latest server-synced chat org fields and omit preset-owned fields
+          // so Settings Save never clobbers presets or extra writable dirs updated via the menu.
           const latestChat = chatStateRef.current;
-          const merged: UserSettings = latestChat
+          const baseSettings: UserSettings = latestChat
             ? {
                 ...next,
                 superagent_router_mode: latestChat.superagent_router_mode,
@@ -1355,7 +1375,10 @@ export function App() {
                 pinned_channel_ids: latestChat.pinned_channel_ids,
               }
             : next;
-          const res = await saveSettings(token, merged);
+          const merged = { ...baseSettings } as Record<string, unknown>;
+          delete merged.default_permission_preset;
+          delete merged.extra_writable_dirs;
+          const res = await saveSettings(token, merged as unknown as UserSettings);
           settingsRef.current = res.settings;
           setSettings(res.settings);
           if (res.ready_api_providers) {
@@ -1452,7 +1475,7 @@ export function App() {
 
   const handleCreateTask = useCallback(
     async (body: CreateTaskBody) => {
-      setBusyAction("create-task");
+      addBusyKey("create-task");
       try {
         const res = await createTask(token, body);
         const description =
@@ -1485,10 +1508,10 @@ export function App() {
         });
         throw err;
       } finally {
-        setBusyAction(null);
+        removeBusyKey("create-task");
       }
     },
-    [token, refreshViews, settings?.auto_open_diff, t],
+    [token, refreshViews, settings?.auto_open_diff, t, addBusyKey, removeBusyKey],
   );
 
   const handleDispatchExternalIssue = useCallback(
@@ -1593,7 +1616,7 @@ export function App() {
 
   const handleCreateFullstackDag = useCallback(
     async (stage1: CreateTaskBody, stage2: CreateTaskBody) => {
-      setBusyAction("create-task");
+      addBusyKey("create-task");
       try {
         const first = await createTask(token, stage1);
         const second = await createTask(token, {
@@ -1622,15 +1645,16 @@ export function App() {
         });
         throw err;
       } finally {
-        setBusyAction(null);
+        removeBusyKey("create-task");
       }
     },
-    [token, refreshViews, settings?.auto_open_diff, t],
+    [token, refreshViews, settings?.auto_open_diff, t, addBusyKey, removeBusyKey],
   );
 
   const handleFollowUp = useCallback(
     async (attemptId: number, prompt: string) => {
-      setBusyAction(`followup-${attemptId}`);
+      const busyKey = `followup-${attemptId}`;
+      addBusyKey(busyKey);
       try {
         await sendFollowUp(token, attemptId, { prompt });
         await refreshViews();
@@ -1641,10 +1665,10 @@ export function App() {
         // ThreadView restores the draft when this rejects.
         throw err;
       } finally {
-        setBusyAction(null);
+        removeBusyKey(busyKey);
       }
     },
-    [token, refreshViews, t],
+    [token, refreshViews, t, addBusyKey, removeBusyKey],
   );
 
   const handleReview = useCallback(
@@ -1653,7 +1677,8 @@ export function App() {
       reviewerDriver?: string,
       reviewerBotId?: string,
     ) => {
-      setBusyAction(`review-${attemptId}`);
+      const busyKey = `review-${attemptId}`;
+      addBusyKey(busyKey);
       try {
         const res = await requestReview(
           token,
@@ -1672,10 +1697,10 @@ export function App() {
           description: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setBusyAction(null);
+        removeBusyKey(busyKey);
       }
     },
-    [token, refreshViews, t],
+    [token, refreshViews, t, addBusyKey, removeBusyKey],
   );
 
   const openVerifyMerge = useCallback(
@@ -1704,7 +1729,8 @@ export function App() {
       expectedRevision?: number,
       repoPath?: string | null,
     ) => {
-      setBusyAction(`verify-${attemptId}`);
+      const busyKey = `verify-${attemptId}`;
+      addBusyKey(busyKey);
       try {
         const res = await verifyAndMerge(
           token,
@@ -1743,10 +1769,10 @@ export function App() {
           description: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setBusyAction(null);
+        removeBusyKey(busyKey);
       }
     },
-    [token, views?.repo_path, refreshViews, closeVerifyMerge, t],
+    [token, views?.repo_path, refreshViews, closeVerifyMerge, t, addBusyKey, removeBusyKey],
   );
 
   const handleAdoptDecision = useCallback(
@@ -1758,7 +1784,8 @@ export function App() {
         toast.error(t("thread.adoptFailed"));
         return;
       }
-      setBusyAction(`adopt-${attemptId}`);
+      const busyKey = `adopt-${attemptId}`;
+      addBusyKey(busyKey);
       try {
         const rev =
           expectedRevision ??
@@ -1781,10 +1808,10 @@ export function App() {
           description: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setBusyAction(null);
+        removeBusyKey(busyKey);
       }
     },
-    [token, views, refreshViews, refreshChatState, closeVerifyMerge, t],
+    [token, views, refreshViews, refreshChatState, closeVerifyMerge, t, addBusyKey, removeBusyKey],
   );
 
   const handleInterruption = useCallback(
@@ -1795,7 +1822,8 @@ export function App() {
       const boundRepo = views?.repo_path ?? null;
       const resume = kind === "ResumeInterrupted";
       const id = fact.attempt_id;
-      setBusyAction(`interruption-${id}`);
+      const busyKey = `interruption-${id}`;
+      addBusyKey(busyKey);
       try {
         await sendCommand(
           token,
@@ -1822,10 +1850,10 @@ export function App() {
       } finally {
         // A refused command usually means that the shown fact is out of date.
         await refreshViews();
-        setBusyAction(null);
+        removeBusyKey(busyKey);
       }
     },
-    [token, views?.repo_path, refreshViews, t],
+    [token, views?.repo_path, refreshViews, t, addBusyKey, removeBusyKey],
   );
   const handleResumeInterrupted = useCallback(
     (fact: InterruptionFact) =>
@@ -1841,7 +1869,8 @@ export function App() {
   const handleAbort = useCallback(
     async (attemptId: number, reason?: string) => {
       const boundRepo = views?.repo_path ?? null;
-      setBusyAction(`abort-${attemptId}`);
+      const busyKey = `abort-${attemptId}`;
+      addBusyKey(busyKey);
       try {
         const res = await sendCommand(
           token,
@@ -1863,10 +1892,10 @@ export function App() {
           description: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setBusyAction(null);
+        removeBusyKey(busyKey);
       }
     },
-    [token, views?.repo_path, refreshViews, t],
+    [token, views?.repo_path, refreshViews, t, addBusyKey, removeBusyKey],
   );
 
   const handleCancelTask = useCallback(
@@ -1874,7 +1903,8 @@ export function App() {
       // R1-05: Snapshot the repository binding for the whole batch abort loop so switching
       // repositories mid-loop can never send an Abort against another repo's attempt ID.
       const boundRepo = views?.repo_path ?? null;
-      setBusyAction(`cancel-task-${workItemId}`);
+      const busyKey = `cancel-task-${workItemId}`;
+      addBusyKey(busyKey);
       try {
         let stoppedAny = false;
         for (const attemptId of getAttemptIdsForWorkItem(views, workItemId)) {
@@ -1900,11 +1930,11 @@ export function App() {
           description: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setBusyAction(null);
+        removeBusyKey(busyKey);
         void refreshViews();
       }
     },
-    [token, views, refreshViews, t],
+    [token, views, refreshViews, t, addBusyKey, removeBusyKey],
   );
 
   const handleGcTaskWorkspaces = useCallback(
@@ -1963,7 +1993,8 @@ export function App() {
 
   const handleRejectSubmit = useCallback(
     async (target: RejectTarget, comment: string) => {
-      setBusyAction("reject");
+      const rejectKey = `reject-${target.attemptId}`;
+      addBusyKey(rejectKey);
       try {
         if (
           typeof target.attemptId === "number" &&
@@ -1992,10 +2023,10 @@ export function App() {
           description: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setBusyAction(null);
+        removeBusyKey(rejectKey);
       }
     },
-    [token, refreshViews, t],
+    [token, refreshViews, t, addBusyKey, removeBusyKey],
   );
 
   const handleEditorAction = useCallback(
@@ -2003,7 +2034,8 @@ export function App() {
       workspaceId: number,
       action: "read_only" | "take_over" | "return",
     ) => {
-      setBusyAction(`editor-${workspaceId}`);
+      const busyKey = `editor-${workspaceId}`;
+      addBusyKey(busyKey);
       try {
         if (action === "return") {
           await sendCommand(token, {
@@ -2026,10 +2058,10 @@ export function App() {
           description: err instanceof Error ? err.message : String(err),
         });
       } finally {
-        setBusyAction(null);
+        removeBusyKey(busyKey);
       }
     },
-    [token, refreshViews, t],
+    [token, refreshViews, t, addBusyKey, removeBusyKey],
   );
 
   const handleLiveLanguageChange = useCallback(
@@ -3209,7 +3241,7 @@ export function App() {
               hasToken={hasToken}
               sendingChannels={activeSendingChannels}
               confirmingIds={confirmingIds}
-              busyAction={busyAction}
+              busyKeys={busyKeys}
               chatOrgBusy={chatOrgBusy}
               onSendMessage={handleSendChatMessage}
               onStopMessage={handleStopMessage}
@@ -3260,7 +3292,7 @@ export function App() {
                     selectedAttemptId={effectiveAttemptId}
                     hasToken={hasToken}
                     inspectorOpen={inspectorOpen}
-                    busyAction={busyAction}
+                    busyKeys={busyKeys}
                     onSelectAttempt={setSelectedAttemptId}
                     onToggleInspector={() => setInspectorOpen((p) => !p)}
                     onFollowUp={handleFollowUp}
@@ -3297,7 +3329,8 @@ export function App() {
                 views={views}
                 settings={settings}
                 hasToken={hasToken}
-                busy={busyAction === "create-task"}
+                token={token}
+                busy={isBusyKey(busyKeys, "create-task")}
                 initialDependsOn={composerDeps}
                 onSubmit={handleCreateTask}
                 onSubmitFullstackDag={handleCreateFullstackDag}
@@ -3312,7 +3345,7 @@ export function App() {
                 selectedAttemptId={effectiveAttemptId}
                 hasToken={hasToken}
                 inspectorOpen={inspectorOpen}
-                busyAction={busyAction}
+                busyKeys={busyKeys}
                 onSelectAttempt={setSelectedAttemptId}
                 onToggleInspector={() => setInspectorOpen((p) => !p)}
                 onFollowUp={handleFollowUp}
@@ -3331,7 +3364,7 @@ export function App() {
               activity={activity}
               settings={settings}
               hasToken={hasToken}
-              busyAction={busyAction}
+              busyKeys={busyKeys}
               token={token}
               repoPath={activeRepoPath}
               onDecided={() => void refreshViews()}
@@ -3358,7 +3391,7 @@ export function App() {
               settings={settings}
               chatState={chatState}
               hasToken={hasToken}
-              busyAction={busyAction}
+              busyKeys={busyKeys}
               focusWorkItemId={dagFocusWorkItemId}
               onExitFocus={() => {
                 setDagFocusWorkItemId(null);
@@ -3837,8 +3870,8 @@ export function App() {
               }
               isSubmitting={
                 verifyMergeTarget !== null &&
-                (busyAction === `verify-${verifyMergeTarget.attemptId}` ||
-                  busyAction === `adopt-${verifyMergeTarget.attemptId}`)
+                (isBusyKey(busyKeys, `verify-${verifyMergeTarget.attemptId}`) ||
+                  isBusyKey(busyKeys, `adopt-${verifyMergeTarget.attemptId}`))
               }
               onConfirm={(opts) => {
                 if (verifyMergeTarget !== null) {
@@ -3877,7 +3910,10 @@ export function App() {
 
             <RejectDialog
               target={rejectTarget}
-              busy={busyAction === "reject"}
+              busy={
+                rejectTarget !== null &&
+                isBusyKey(busyKeys, `reject-${rejectTarget.attemptId}`)
+              }
               onOpenChange={(open) => {
                 if (!open) setRejectTarget(null);
               }}

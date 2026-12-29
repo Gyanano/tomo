@@ -116,6 +116,7 @@ pub(super) async fn run(
     .await;
 
     if resumed {
+        super::handoff_gate::reset_heal_round(state, attempt_id.0).await;
         if let Some(prep) = prepared_launch {
             launch_answered_question_turn(state.clone(), attempt_id, prompt_text, prep).await;
         }

@@ -12,7 +12,8 @@ pub use git_safe::{
     verify_no_untrusted_local_git_config, working_blob_oid, WorkspaceError,
 };
 pub use integration::{
-    sync_checked_out_branch_after_cas, FetchedCandidate, PrivateIntegrationRepo,
+    branch_ahead_commits, ensure_integration_branch, sync_checked_out_branch_after_cas,
+    FetchedCandidate, PrivateIntegrationRepo,
 };
 pub use layout::{detect_default_target_ref, detect_protected_default_branch, WorkspaceLayout};
 pub use lease::{

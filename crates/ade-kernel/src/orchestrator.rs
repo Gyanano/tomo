@@ -2840,9 +2840,12 @@ impl Kernel {
         };
 
         let branch = format!("ade/attempt-{}", attempt_id.0);
-        let ws_id = self
-            .workspaces
-            .provision(self.repo_id, &self.authoritative_repo, &branch)?;
+        let ws_id = self.workspaces.provision_from_ref(
+            self.repo_id,
+            &self.authoritative_repo,
+            &branch,
+            Some(target_ref.0.as_str()),
+        )?;
         let lease = self
             .workspaces
             .acquire_lease(ws_id, LeaseHolder::Attempt(attempt_id), epoch)?;
@@ -3890,7 +3893,7 @@ impl Kernel {
         (protected_hits, reasons)
     }
 
-    fn control_plane_denied_read_paths(&self) -> Vec<PathBuf> {
+    pub(crate) fn control_plane_denied_read_paths(&self) -> Vec<PathBuf> {
         vec![
             self.state_dir.clone(),
             self.authoritative_repo.clone(),
@@ -3919,6 +3922,14 @@ impl Kernel {
             self.settle_unmerged_verification(attempt_id, &stale, log_len, now_ms)?;
         }
         Ok(res)
+    }
+
+    /// Borrows a non-merge heavy permit for pre-handoff verification without changing AttemptState.
+    pub(crate) fn acquire_preflight_permit(
+        &mut self,
+        attempt_id: AttemptId,
+    ) -> Result<u64, KernelError> {
+        self.permits.acquire(attempt_id, false)
     }
 
     /// Runs after a verification that did not merge: closes the attention items it superseded

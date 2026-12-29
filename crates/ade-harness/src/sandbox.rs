@@ -746,6 +746,30 @@ fn push_read_only_rules(lines: &mut Vec<String>, path: &Path) {
     }
 }
 
+/// Probes whether macOS `sandbox-exec` (Seatbelt) can apply a profile in this process.
+/// Returns `false` when nested inside an outer Seatbelt sandbox or on non-macOS hosts.
+pub fn seatbelt_can_apply() -> bool {
+    static CAN_APPLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN_APPLY.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if !Path::new("/usr/bin/sandbox-exec").exists() {
+                return false;
+            }
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    })
+}
+
 /// Tier 1 macOS lightweight sandbox backed by `sandbox-exec` (Seatbelt SBPL).
 /// ALWAYS canonicalizes paths (`realpath`) because macOS `/var` -> `/private/var` symlinks
 /// otherwise break SBPL `(subpath ...)` matching (verified in Phase 0 Probe P3).
@@ -806,8 +830,9 @@ impl MacOsSeatbeltSandbox {
             ));
         }
 
-        // B08: only the kernel writes Git metadata. Bots edit files; the kernel commits them.
+        // B08 & J1: only the kernel writes Git metadata anywhere (including inside extra writable dirs).
         push_read_only_rules(&mut lines, &cwd_real.join(".git"));
+        lines.push("(deny file-write* (regex #\"/\\.git($|/)\"))".to_string());
         for path in &spec.read_only_paths {
             // A symlinked directory is protected both as a link and as its target.
             push_read_only_rules(&mut lines, path);

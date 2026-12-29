@@ -249,6 +249,134 @@ impl BotWorkspaceStore {
         }
         Ok(())
     }
+
+    /// Lists Bot memory files whose provenance is missing, mismatched, or contains any
+    /// `UntrustedExternal` entry. Used by the Rules page cleanup UI (never alters attempt trust).
+    pub fn list_untrusted_memory_files(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<UntrustedMemoryFile>, String> {
+        validate_bot_id(bot_id)?;
+        let texts = self.memory_texts(bot_id)?;
+        let records = self.load_provenance(bot_id);
+        let mut out = Vec::new();
+        for (rel_path, content) in texts {
+            if content.trim().is_empty() {
+                continue;
+            }
+            let content_hash = digest_hex(content.as_bytes());
+            let entries = match records.get(&rel_path) {
+                Some(known) if known.content_digest == content_hash => known.entries.as_slice(),
+                _ => &[],
+            };
+            let is_untrusted = entries.is_empty()
+                || entries
+                    .iter()
+                    .any(|e| e.trust == TrustLevel::UntrustedExternal);
+            if is_untrusted {
+                let preview = content
+                    .lines()
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(160)
+                    .collect::<String>();
+                out.push(UntrustedMemoryFile {
+                    rel_path,
+                    bytes: content.len(),
+                    preview,
+                    missing_provenance: entries.is_empty(),
+                    entry_count: entries.len(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Deletes the user-confirmed untrusted memory files and their provenance records under the
+    /// Bot lock. Existing attempt trust levels remain immutable (T4.4 monotonic).
+    pub fn delete_untrusted_memory_files(
+        &self,
+        bot_id: &str,
+        rel_paths: &[String],
+    ) -> Result<usize, String> {
+        validate_bot_id(bot_id)?;
+        let lock = bot_memory_lock(bot_id);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut records = self.load_provenance(bot_id);
+        let bot_dir = self.bot_dir(bot_id);
+        let mut deleted = 0usize;
+        for rel in rel_paths {
+            // Strict relative-path guard (never allow traversal, absolute paths, or provenance file).
+            let rel_path = std::path::Path::new(rel);
+            if rel.is_empty()
+                || rel_path.is_absolute()
+                || rel_path.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+                || rel.contains("provenance")
+            {
+                continue;
+            }
+            let target = bot_dir.join(rel_path);
+            let meta = match std::fs::symlink_metadata(&target) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let (Some(parent), Some(file_name)) =
+                (target.parent(), target.file_name().and_then(|n| n.to_str()))
+            else {
+                continue;
+            };
+            let Ok(Some((bytes, _))) =
+                read_regular_bytes_capped(parent, file_name, 2 * 1024 * 1024)
+            else {
+                continue;
+            };
+            let content = String::from_utf8_lossy(&bytes);
+            if content.trim().is_empty() {
+                continue;
+            }
+            let content_hash = digest_hex(content.as_bytes());
+            let entries = match records.get(rel) {
+                Some(known) if known.content_digest == content_hash => known.entries.as_slice(),
+                _ => &[],
+            };
+            let is_untrusted = entries.is_empty()
+                || entries
+                    .iter()
+                    .any(|e| e.trust == TrustLevel::UntrustedExternal);
+            if !is_untrusted {
+                continue;
+            }
+            if std::fs::remove_file(&target).is_ok() {
+                records.remove(rel);
+                deleted += 1;
+            }
+        }
+        if deleted > 0 {
+            self.save_provenance(bot_id, &records)?;
+        }
+        Ok(deleted)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UntrustedMemoryFile {
+    pub rel_path: String,
+    pub bytes: usize,
+    pub preview: String,
+    pub missing_provenance: bool,
+    pub entry_count: usize,
 }
 
 #[cfg(test)]
@@ -298,6 +426,36 @@ mod tests {
         assert_eq!(trust(), Some(TrustLevel::UntrustedExternal));
         store.append_memory("b", &["fine".into()], &clean).unwrap();
         assert_eq!(trust(), Some(TrustLevel::UntrustedExternal));
+    }
+
+    #[test]
+    fn list_and_delete_untrusted_memory_files_only_removes_selected_untrusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            BotWorkspaceStore::from_settings_path(&tmp.path().join("config/settings.json")).unwrap();
+        store.write_text_file("b", "MEMORY.md", "safe human note\n").unwrap();
+        store.write_text_file("b", "memory/tainted.md", "external\n").unwrap();
+        store
+            .append_memory(
+                "b",
+                &["untrusted text".into()],
+                &attempt(9, TrustLevel::UntrustedExternal),
+            )
+            .unwrap();
+        // Force unknown origin on memory/tainted.md via direct write outside kernel.
+        std::fs::write(store.bot_dir("b").join("memory/tainted.md"), "raw external\n").unwrap();
+
+        let listed = store.list_untrusted_memory_files("b").unwrap();
+        let paths: Vec<_> = listed.iter().map(|f| f.rel_path.as_str()).collect();
+        assert!(paths.contains(&"MEMORY.md"));
+        assert!(paths.contains(&"memory/tainted.md"));
+
+        let removed = store
+            .delete_untrusted_memory_files("b", &["memory/tainted.md".to_string()])
+            .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!store.bot_dir("b").join("memory/tainted.md").exists());
+        assert!(store.bot_dir("b").join("MEMORY.md").exists());
     }
 
     #[test]

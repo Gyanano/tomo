@@ -14,6 +14,7 @@ import type {
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
+import { isAttemptBusy } from "@/lib/busy";
 import { translateState, useI18n, type TranslateFn } from "@/lib/i18n";
 import { isRejection } from "@/lib/activityFeed";
 import { resolveBotForAttempt } from "@/lib/bots";
@@ -98,7 +99,7 @@ export function TaskLineageView({
   node,
   defaultAttemptId,
   hasToken,
-  busyAction,
+  busyKeys,
   onBack,
   onOpenAttempt,
   onSelectThread,
@@ -112,7 +113,7 @@ export function TaskLineageView({
   node: DagNode;
   defaultAttemptId: number | null;
   hasToken: boolean;
-  busyAction: string | null;
+  busyKeys: ReadonlySet<string>;
   onBack: () => void;
   onOpenAttempt: (workItemId: number, attemptId: number) => void;
   onSelectThread: (workItemId: number) => void;
@@ -414,7 +415,7 @@ export function TaskLineageView({
             attention={attentionFor(selected.attempt_id)}
             isResult={isPureResultAttempt(views, wid, selected.attempt_id)}
             hasToken={hasToken}
-            busyAction={busyAction}
+            busyKeys={busyKeys}
             onOpen={() => onOpenAttempt(wid, selected.attempt_id)}
             onApprove={onApprove}
             onOpenVerifyMerge={onOpenVerifyMerge}
@@ -434,7 +435,7 @@ function AttemptOutcomeCard({
   attention,
   isResult,
   hasToken,
-  busyAction,
+  busyKeys,
   onOpen,
   onApprove,
   onOpenVerifyMerge,
@@ -447,7 +448,7 @@ function AttemptOutcomeCard({
   attention?: InboxItem;
   isResult: boolean;
   hasToken: boolean;
-  busyAction: string | null;
+  busyKeys: ReadonlySet<string>;
   onOpen: () => void;
   onApprove?: (item: InboxItem) => void;
   onOpenVerifyMerge?: (attemptId: number) => void;
@@ -458,7 +459,7 @@ function AttemptOutcomeCard({
   const bot = resolveBotForAttempt(views, settings, aid);
   const files = getAttemptDiff(views, aid)?.changed_paths ?? [];
   const readiness = getAttemptMergeReadiness(views, aid);
-  const disabled = !hasToken || busyAction !== null;
+  const disabled = !hasToken || isAttemptBusy(busyKeys, aid);
   const attentionText = attention
     ? stripMarkdown(stripAttentionPrefix(attention.attention.summary))
     : "";

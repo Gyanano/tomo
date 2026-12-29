@@ -2,11 +2,15 @@ mod authorization;
 mod autonomy;
 #[doc(hidden)]
 pub mod delegation;
+mod handoff_gate;
+mod integration_sync;
 mod interruption;
 #[doc(hidden)]
 pub mod merge_api;
 mod outcome;
 mod panorama;
+mod presets;
+pub mod scratch_workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -512,6 +516,7 @@ pub struct PendingDagLaunch {
     pub sandbox_iso: ade_proto::IsolationCapabilities,
     pub verify_program: Option<String>,
     pub verify_args: Vec<String>,
+    pub preset: presets::PermissionPreset,
 }
 
 /// Explicit CLI flag overrides passed to `ade-server` (F-11), kept separate from persisted
@@ -725,6 +730,9 @@ pub struct AppState {
     pub attempt_logs: Arc<RwLock<BTreeMap<u64, Vec<String>>>>,
     pub attempt_events: Arc<RwLock<BTreeMap<u64, Vec<AttemptLogEntry>>>>,
     pub attempt_meta: Arc<RwLock<BTreeMap<u64, AttemptRuntimeMeta>>>,
+    pub attempt_handoffs: Arc<RwLock<BTreeMap<u64, handoff_gate::AttemptHandoffMeta>>>,
+    pub session_presets: Arc<RwLock<BTreeMap<String, presets::PermissionPreset>>>,
+    pub attempt_presets: Arc<RwLock<BTreeMap<AttemptId, presets::PermissionPreset>>>,
     pub attempt_outputs: Arc<RwLock<BTreeMap<u64, PrivateAttemptOutput>>>,
     pub adopting_work_items: Arc<std::sync::Mutex<BTreeSet<WorkItemId>>>,
     pub publishing_handoffs: Arc<std::sync::Mutex<BTreeSet<WorkItemId>>>,
@@ -858,6 +866,9 @@ impl AppState {
             attempt_logs: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_events: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_meta: Arc::new(RwLock::new(restored_meta)),
+            attempt_handoffs: Arc::new(RwLock::new(BTreeMap::new())),
+            session_presets: Arc::new(RwLock::new(BTreeMap::new())),
+            attempt_presets: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_outputs: Arc::new(RwLock::new(BTreeMap::new())),
             adopting_work_items: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             publishing_handoffs: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
@@ -1427,6 +1438,8 @@ pub struct ViewsResponse {
     pub attempt_logs: BTreeMap<u64, Vec<String>>,
     pub attempt_events: BTreeMap<u64, Vec<AttemptLogEntry>>,
     pub attempt_meta: BTreeMap<u64, AttemptRuntimeMeta>,
+    #[serde(default)]
+    pub attempt_handoffs: BTreeMap<u64, handoff_gate::AttemptHandoffMeta>,
     pub inbox: ade_projector::ArbiterInboxSnapshot,
     pub diffs: ade_projector::DiffArtifactSnapshot,
     pub kanban: ade_projector::KanbanBoardSnapshot,
@@ -1711,6 +1724,28 @@ fn build_api_turn_config(
         kernel_bridge: None,
         driver_instance_id_override: None,
     })
+}
+
+fn resolve_distinct_family_reviewer_driver(
+    coder_driver: &str,
+    settings: &UserSettings,
+) -> Option<String> {
+    let author_family = merge_api::model_family_for_driver(coder_driver);
+    if author_family.is_empty() || coder_driver == "mock" {
+        return None;
+    }
+    let configured = resolve_default_reviewer_driver(coder_driver, settings);
+    let cfg_fam = merge_api::model_family_for_driver(&configured);
+    if !cfg_fam.is_empty() && !cfg_fam.eq_ignore_ascii_case(author_family) {
+        return Some(configured);
+    }
+    for cand in ["codex", "claude", "agy", "openai_api", "anthropic_api", "gemini_api", "deepseek_api"] {
+        let fam = merge_api::model_family_for_driver(cand);
+        if !fam.is_empty() && !fam.eq_ignore_ascii_case(author_family) {
+            return Some(cand.to_string());
+        }
+    }
+    None
 }
 
 fn resolve_default_reviewer_driver(coder_driver: &str, settings: &UserSettings) -> String {
@@ -2485,6 +2520,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
     let attempt_logs = state.attempt_logs.read().await.clone();
     let attempt_events = state.attempt_events.read().await.clone();
     let mut attempt_meta = state.attempt_meta.read().await.clone();
+    let attempt_handoffs = state.attempt_handoffs.read().await.clone();
     // F-17: Accumulate ONLY active turn duration (never count idle human wait time).
     {
         let active_turns = state.active_turn_started_at.read().await;
@@ -2539,6 +2575,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         attempt_logs,
         attempt_events,
         attempt_meta,
+        attempt_handoffs,
         inbox,
         diffs,
         kanban,
@@ -2672,6 +2709,8 @@ async fn update_settings(
     let has_router_mode = raw_val.get("superagent_router_mode").is_some();
     let has_auto_dispatch = raw_val.get("superagent_auto_dispatch").is_some();
     let has_verify_timeout = raw_val.get("verify_timeout_secs").is_some();
+    let has_default_preset = raw_val.get("default_permission_preset").is_some();
+    let has_extra_writable_dirs = raw_val.get("extra_writable_dirs").is_some();
     let req: UserSettings = serde_json::from_value(raw_val)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid settings JSON: {e}")))?;
 
@@ -2698,6 +2737,40 @@ async fn update_settings(
         }
         if !has_verify_timeout {
             merged.verify_timeout_secs = existing.verify_timeout_secs;
+        }
+        if !has_default_preset {
+            merged.default_permission_preset = existing.default_permission_preset;
+        }
+        if !has_extra_writable_dirs {
+            merged.extra_writable_dirs = existing.extra_writable_dirs;
+        } else {
+            // N2: Only validate newly added directories so an already-saved folder that was later
+            // unplugged/removed cannot block saving unrelated settings.
+            let (state_dir, auth_repo) = {
+                let k = state.kernel.lock().await;
+                (k.state_dir().to_path_buf(), k.authoritative_repo.clone())
+            };
+            let existing_set: BTreeSet<String> = existing.extra_writable_dirs.iter().cloned().collect();
+            let mut validated_dirs = Vec::new();
+            for raw in &merged.extra_writable_dirs {
+                let s = if existing_set.contains(raw) {
+                    raw.clone()
+                } else {
+                    presets::validate_extra_writable_dir_with_repo(
+                        raw,
+                        &state_dir,
+                        &state.settings_path,
+                        Some(&auth_repo),
+                    )
+                    .map_err(|e| (StatusCode::BAD_REQUEST, e))?
+                    .to_string_lossy()
+                    .to_string()
+                };
+                if !validated_dirs.contains(&s) {
+                    validated_dirs.push(s);
+                }
+            }
+            merged.extra_writable_dirs = validated_dirs;
         }
 
         // Prune any preserved group/pin references to bots that were removed in `merged.bots`.
@@ -6395,6 +6468,19 @@ fn spawn_attempt_driver_task(
             // §6.2: an attempt that read external content never runs unconfined, even if it was
             // admitted before its memory was read.
             let tainted = attempt_trust == TrustLevel::UntrustedExternal;
+            if !tainted {
+                let extra_dirs = presets::validated_extra_writable_dirs_for_turn(
+                    &settings_snap.extra_writable_dirs,
+                    attempt_trust,
+                    &launch.state_dir,
+                    &state.settings_path,
+                );
+                for d in extra_dirs {
+                    if !extra_writable_paths.contains(&d) {
+                        extra_writable_paths.push(d);
+                    }
+                }
+            }
             let mut turn_tier = launch.sandbox_tier;
             let mut read_only_paths = Vec::new();
             if tainted {
@@ -6970,6 +7056,8 @@ fn spawn_attempt_driver_task(
         let mut multiple_candidates_recorded = false;
         let mut waits_for_children = false;
         let mut continue_next_turn: Option<AdmittedTurn> = None;
+        let mut continue_prompt_override: Option<String> = None;
+        let mut cached_preflight_review: Option<handoff_gate::CachedApprovedReview> = None;
         let declared_outcome =
             outcome::take_declared_outcome(&state, attempt_id, TurnId(u64::from(turn_num)));
         // Why the turn ended without a result. Cancelled and yielded turns are not interruptions.
@@ -7068,17 +7156,77 @@ fn spawn_attempt_driver_task(
                 };
                 let (clean_reply_text, inline_outcome) = parse_inline_turn_outcome(raw_reply_text);
                 let reply_text = clean_reply_text.as_str();
-                let effective_outcome = declared_outcome.or(inline_outcome);
-                // F-03: Route BOTH declared and undeclared turns through `resolve_turn_outcome` so
-                // an undeclared turn downgrades to `AskHuman(Undeclared)` instead of recording a
-                // clean snapshot and feeding unfinished work into `on_candidate_ready`.
-                let resolved = {
-                    let mut k = state.kernel.lock().await;
-                    match k.commit_working_tree_if_dirty(
+                let initial_outcome = declared_outcome.or(inline_outcome);
+                // Commit workspace changes BEFORE preflight so the self-check inspects the exact
+                // candidate tree that `resolve_turn_outcome` and final `Verifying` will see.
+                let commit_res = {
+                    let k = state.kernel.lock().await;
+                    k.commit_working_tree_if_dirty(
                         &launch.ws_path,
                         &format!("tomo({}): {}", launch.driver_kind, launch.title),
-                    ) {
-                        Ok(committed) => {
+                    )
+                };
+                let resolved = match commit_res {
+                    Ok(committed) => {
+                        let attempt_preset =
+                            presets::effective_preset_for_attempt(&state, attempt_id).await;
+                        let preflight = handoff_gate::run_preflight_gate(
+                            &state,
+                            attempt_id,
+                            &launch.ws_path,
+                            &launch.auth_repo,
+                            &launch.title,
+                            &launch.driver_kind,
+                            launch.bot_id.as_deref(),
+                            launch.sandbox_tier,
+                            attempt_preset,
+                            committed,
+                            initial_outcome,
+                            Some(&mut cancel_rx),
+                        )
+                        .await;
+                        if preflight.was_cancelled {
+                            was_cancelled = true;
+                            append_attempt_log(
+                                &state,
+                                attempt_id.0,
+                                "[status] Driver cancelled by human".to_string(),
+                            )
+                            .await;
+                            Ok((committed, ade_proto::TurnOutcome::Continue, Some(ade_proto::TurnDowngrade::GuardFailed), None))
+                        } else {
+                        let mut effective_outcome = preflight.effective_outcome;
+                        if attempt_preset == presets::PermissionPreset::Ask {
+                            let parsed = effective_outcome.as_ref().and_then(|v| {
+                                serde_json::from_value::<ade_proto::TurnOutcome>(v.clone()).ok()
+                            });
+                            if matches!(
+                                parsed,
+                                Some(ade_proto::TurnOutcome::Continue)
+                                    | Some(ade_proto::TurnOutcome::Complete {
+                                        kind: ade_proto::CompleteKind::NonCode
+                                    })
+                            ) {
+                                let q = if reply_text.trim().is_empty() {
+                                    "Ready for your confirmation before continuing.".to_string()
+                                } else {
+                                    reply_text.chars().take(900).collect()
+                                };
+                                effective_outcome = serde_json::to_value(
+                                    ade_proto::TurnOutcome::AskHuman {
+                                        question: q,
+                                        options: Vec::new(),
+                                        recommended: None,
+                                    },
+                                )
+                                .ok();
+                            }
+                        }
+                        let pending_heal = preflight.pending_heal;
+                        continue_prompt_override = preflight.continue_prompt;
+                        cached_preflight_review = preflight.cached_review;
+                        let resolve_res = {
+                            let mut k = state.kernel.lock().await;
                             let prev_len = k.event_log().len();
                             match k.resolve_turn_outcome(
                                 attempt_id,
@@ -7122,18 +7270,31 @@ fn spawn_attempt_driver_task(
                                     Err(msg)
                                 }
                             }
+                        };
+                        if let Ok((_, ref out, downgrade, _)) = resolve_res {
+                            handoff_gate::apply_post_resolve_handoff(
+                                &state,
+                                attempt_id.0,
+                                pending_heal,
+                                out,
+                                downgrade,
+                            )
+                            .await;
                         }
-                        Err(err) => {
-                            let msg = format!("Workspace snapshot commit blocked: {err}");
-                            let _ = k.escalate_attempt_to_human(
-                                attempt_id,
-                                WaitReason::FlakyOrInfra,
-                                "driver-commit-blocked",
-                                msg.clone(),
-                                now_ms(),
-                            );
-                            Err(msg)
+                        resolve_res
                         }
+                    }
+                    Err(err) => {
+                        let msg = format!("Workspace snapshot commit blocked: {err}");
+                        let mut k = state.kernel.lock().await;
+                        let _ = k.escalate_attempt_to_human(
+                            attempt_id,
+                            WaitReason::FlakyOrInfra,
+                            "driver-commit-blocked",
+                            msg.clone(),
+                            now_ms(),
+                        );
+                        Err(msg)
                     }
                 };
                 match resolved {
@@ -7242,6 +7403,8 @@ fn spawn_attempt_driver_task(
             }
         }
 
+        let (author_driver_for_tail, launch_sandbox_tier) =
+            (launch.driver_kind.clone(), launch.sandbox_tier);
         // F-03(B) & F-04(2): Release op state ONLY at the very end after WAL commits complete!
         if confirmed_stopped {
             if let Some(next_turn) = continue_next_turn {
@@ -7262,7 +7425,7 @@ fn spawn_attempt_driver_task(
                         auth_repo: launch.auth_repo,
                         title: launch.title,
                         original_prompt: launch.original_prompt,
-                        prompt: "Continue working toward completing the task. When finished, declare your turn outcome using the mounted outcome tool (`complete_turn`, `ask_human`, or `continue_turn`), or if bridge tools are not mounted, end your reply with a fenced `tomo-turn-outcome` JSON block.".to_string(),
+                        prompt: continue_prompt_override.unwrap_or_else(|| "Continue working toward completing the task. When finished, declare your turn outcome using the mounted outcome tool (`complete_turn`, `ask_human`, or `continue_turn`), or if bridge tools are not mounted, end your reply with a fenced `tomo-turn-outcome` JSON block.".to_string()),
                         last_diff_summary: launch.last_diff_summary,
                         driver_kind: launch.driver_kind,
                         bot_id: launch.bot_id,
@@ -7293,7 +7456,34 @@ fn spawn_attempt_driver_task(
                 tokio::spawn(interruption::wake_parent(state.clone(), attempt_id));
             }
             if clean_snapshot_recorded && !state.shutting_down.load(Ordering::SeqCst) {
-                merge_api::on_candidate_ready(&state, attempt_id).await;
+                if let Some(cached) = cached_preflight_review {
+                    let cur_cand = state
+                        .kernel
+                        .lock()
+                        .await
+                        .attempts
+                        .get(&attempt_id)
+                        .and_then(|a| a.candidate_oid.clone());
+                    if cur_cand.as_deref() == Some(cached.candidate_oid.as_str()) {
+                        merge_api::run_auto_merge_tail(
+                            &state,
+                            attempt_id,
+                            cached.wid,
+                            cached.work_trust,
+                            cached.ws_id_opt,
+                            cached.frozen_recipe,
+                            cached.review_proof,
+                            &author_driver_for_tail,
+                            &cached.reviewer_driver,
+                            launch_sandbox_tier,
+                        )
+                        .await;
+                    } else {
+                        merge_api::on_candidate_ready(&state, attempt_id).await;
+                    }
+                } else {
+                    merge_api::on_candidate_ready(&state, attempt_id).await;
+                }
             }
             if (clean_snapshot_recorded || multiple_candidates_recorded)
                 && !state.shutting_down.load(Ordering::SeqCst)
@@ -7782,6 +7972,12 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
         .await
         {
             Ok(ids) => {
+                {
+                    let mut presets_map = state.attempt_presets.write().await;
+                    for &aid in &ids {
+                        presets_map.insert(AttemptId(aid), launch.preset);
+                    }
+                }
                 println!(
                     "[TOMO] DAG unblocked WorkItem #{} ({:?}) -> attempts {:?}",
                     launch.work_item_id.0, launch.title, ids
@@ -8047,7 +8243,12 @@ async fn create_task_internal(
         }
     };
 
-    let requested_tier = parse_sandbox_tier(&req.sandbox_tier)?;
+    let session_preset = presets::effective_preset_for_session(state, origin_channel_id).await;
+    let requested_tier = if session_preset == presets::PermissionPreset::FullAccess {
+        SandboxTier::LocalTrusted
+    } else {
+        parse_sandbox_tier(&req.sandbox_tier)?
+    };
     let deps: Vec<WorkItemId> = req.depends_on.into_iter().map(WorkItemId).collect();
     let external_source = req
         .external_source
@@ -8073,7 +8274,8 @@ async fn create_task_internal(
     let admitted_iso = admitted_sandbox.capabilities();
     drop(admitted_sandbox);
 
-    // F-01: Validate and freeze structured verification recipe if provided at task creation.
+    // F-01: Validate and freeze structured verification recipe if provided at task creation,
+    // or auto-bind the repository's detected default recipe when ADE auto-merge mode is active.
     let (frozen_recipe, verify_program, verify_args) = match &req.verify_recipe {
         Some(spec) => {
             let timeout =
@@ -8083,7 +8285,43 @@ async fn create_task_internal(
             let args = recipe.args.clone();
             (Some(recipe), prog, args)
         }
-        None => (None, None, Vec::new()),
+        None => {
+            let (repo_path, default_ref, auto_merge_on) = {
+                let k = state.kernel.lock().await;
+                let integ = ade_proto::TargetRef(integration_sync::INTEGRATION_BRANCH.to_string());
+                let active = merge_api::target_eligible_for_auto_merge(
+                    k.policy().auto_merge(),
+                    k.policy().protected_branches(),
+                    &integ,
+                );
+                (k.authoritative_repo.clone(), k.default_target_ref().0.clone(), active)
+            };
+            if auto_merge_on {
+                if let Some(preset) = detect_default_verify_preset(&repo_path, &default_ref) {
+                    let timeout =
+                        Duration::from_secs(state.settings.read().await.verify_timeout_secs);
+                    if let Ok(recipe) = build_validated_recipe(
+                        &VerifyRecipeInput {
+                            program: preset.program,
+                            args: preset.args,
+                            min_test_count: None,
+                            baseline_rerun_on_failure: false,
+                        },
+                        timeout,
+                    ) {
+                        let prog = Some(recipe.program.clone());
+                        let args = recipe.args.clone();
+                        (Some(recipe), prog, args)
+                    } else {
+                        (None, None, Vec::new())
+                    }
+                } else {
+                    (None, None, Vec::new())
+                }
+            } else {
+                (None, None, Vec::new())
+            }
+        }
     };
 
     let dep_ids_raw: Vec<u64> = deps.iter().map(|d| d.0).collect();
@@ -8106,7 +8344,14 @@ async fn create_task_internal(
         };
         // F-03: Re-check shutting_down inside kernel lock so close_repo cannot miss new work items.
         reject_if_shutting_down(state)?;
-        let target_ref = k.default_target_ref().clone();
+        let target_ref = if matches!(
+            session_preset,
+            presets::PermissionPreset::Ask | presets::PermissionPreset::AcceptEdits
+        ) {
+            k.default_target_ref().clone()
+        } else {
+            integration_sync::resolve_ade_target_ref(&k)
+        };
         let will_be_blocked = deps.iter().any(|d| {
             k.work_items
                 .get(d)
@@ -8185,6 +8430,7 @@ async fn create_task_internal(
                 sandbox_iso: admitted_iso.clone(),
                 verify_program: verify_program.clone(),
                 verify_args: verify_args.clone(),
+                preset: session_preset,
             });
             (wid, target_ref, true)
         } else {
@@ -8250,6 +8496,12 @@ async fn create_task_internal(
         immediate_upstream_handoff.as_deref(),
     )
     .await?;
+    {
+        let mut presets_map = state.attempt_presets.write().await;
+        for &aid in &attempt_ids {
+            presets_map.insert(AttemptId(aid), session_preset);
+        }
+    }
 
     println!(
         "[TOMO] Task #{} created: {:?} | drivers={:?} | sandbox={:?} | attempts={:?}",
@@ -8639,6 +8891,7 @@ async fn followup_attempt(
     Json(req): Json<FollowUpRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let session = ArbiterSession::authenticate(&headers, &state).await?;
+    handoff_gate::reset_heal_round(&state, attempt_id).await;
     let outcome = followup_attempt_internal(
         state,
         attempt_id,
@@ -8843,12 +9096,13 @@ async fn start_readonly_review_for_attempt_inner(
             .work_items
             .get(&a.work_item_id)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
+        let exec_trust = TrustLevel::min_trust(w.trust, a.execution_trust);
         (
             ws_path,
             expected_dev_ino,
             k.state_dir().to_path_buf(),
             k.authoritative_repo.clone(),
-            w.trust,
+            exec_trust,
             w.title.clone(),
             a.last_diff_summary.clone(),
             a.candidate_oid.clone(),
@@ -9184,11 +9438,12 @@ async fn start_readonly_review_for_attempt_inner(
                                 .verbatim_assistant_output()
                                 .filter(|v| !v.trim().is_empty() && exit_code == Some(0))
                                 .unwrap_or(summary);
+                            let verdict_display = merge_api::strip_review_verdict_line(&verdict);
                             append_attempt_log(
                                 &state_clone,
                                 attempt_id,
                                 format!(
-                                    "[review] Review finished (exit={exit_code:?}): {verdict}"
+                                    "[review] Review finished (exit={exit_code:?}): {verdict_display}"
                                 ),
                             )
                             .await;
@@ -12302,6 +12557,7 @@ async fn execute_dispatch_plan(
                 } else {
                     Some(step.driver.clone())
                 };
+                handoff_gate::reset_heal_round(state, target_aid).await;
                 match followup_attempt_internal(
                     state.clone(),
                     target_aid,
@@ -14741,6 +14997,30 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/arbiter/rules", get(authorization::get_rules))
         .route("/api/v1/arbiter/preferences", get(autonomy::get_preferences))
         .route("/api/v1/arbiter/open-editor", post(open_editor))
+        .route(
+            "/api/v1/integration/sync-status",
+            get(integration_sync::get_sync_status),
+        )
+        .route(
+            "/api/v1/integration/sync-main",
+            post(integration_sync::sync_integration_to_main),
+        )
+        .route(
+            "/api/v1/arbiter/presets",
+            get(presets::get_presets).put(presets::put_presets),
+        )
+        .route(
+            "/api/v1/arbiter/writable-dirs",
+            post(presets::add_writable_dir).delete(presets::remove_writable_dir),
+        )
+        .route(
+            "/api/v1/arbiter/bots/{bot_id}/untrusted-memories",
+            get(presets::list_untrusted_memories).delete(presets::delete_untrusted_memories),
+        )
+        .route(
+            "/api/v1/arbiter/scratch-workspace",
+            post(scratch_workspace::create_scratch_workspace_route),
+        )
         // Wave E: Ephemeral per-turn CLI worker-bridge endpoints (256-bit single-use token auth)
         .route(
             "/api/v1/internal/mcp/worker-bridge/{bridge_token}",

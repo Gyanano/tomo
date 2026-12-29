@@ -6,6 +6,7 @@ import {
   XCircle,
 } from "@phosphor-icons/react";
 import type { InterruptionFact } from "@/lib/types";
+import { isInterruptionBusy } from "@/lib/busy";
 import { useI18n } from "@/lib/i18n";
 import {
   MAX_AUTOMATIC_RESUMES,
@@ -26,7 +27,7 @@ import { Tip } from "@/components/ui/tooltip";
 interface InterruptionCardProps {
   fact: InterruptionFact;
   hasToken: boolean;
-  busyAction: string | null;
+  busyKeys: ReadonlySet<string>;
   onResume: (fact: InterruptionFact) => void;
   onAbandon: (fact: InterruptionFact) => void;
   className?: string;
@@ -36,7 +37,7 @@ interface InterruptionCardProps {
 export function InterruptionCard({
   fact,
   hasToken,
-  busyAction,
+  busyKeys,
   onResume,
   onAbandon,
   className,
@@ -48,7 +49,11 @@ export function InterruptionCard({
   const blocked = unresolved.length > 0;
   const waiting = fact.not_before_ms > Date.now();
   const limitReached = fact.resume_count >= MAX_AUTOMATIC_RESUMES;
-  const busy = busyAction !== null;
+  const busy = isInterruptionBusy(
+    busyKeys,
+    fact.interruption_id,
+    fact.attempt_id,
+  );
   const readonlyTip = hasToken ? undefined : t("common.readonlyTooltip");
   const ids = (list: number[]) =>
     list.length > 0

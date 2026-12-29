@@ -24,6 +24,7 @@ import type {
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
+import { isAttemptBusy, isBusyKey } from "@/lib/busy";
 import { translateDriver, translateState, useI18n } from "@/lib/i18n";
 import {
   getAvailableBots,
@@ -35,13 +36,17 @@ import {
 import { humanizeAttentionReason, humanizeTimelineState } from "@/lib/humanize";
 import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import {
+  isInternalReviewOrMergeLine,
   isLifecycleNoise,
   isStreamNoise,
   isTechnicalLine,
   stripAttentionPrefix,
   cleanUserAnswerLog,
+  stripReviewFinishedPrefix,
+  stripReviewVerdictLine,
   stripTurnOutcomeFence,
 } from "@/lib/noise";
+import { HandoffCard } from "@/components/HandoffCard";
 import {
   type AttentionClass,
   classifyAttention,
@@ -166,7 +171,7 @@ interface ThreadViewProps {
   hasToken: boolean;
   inspectorOpen: boolean;
   embedded?: boolean;
-  busyAction: string | null;
+  busyKeys: ReadonlySet<string>;
   onSelectAttempt: (attemptId: number) => void;
   onToggleInspector: () => void;
   onFollowUp: (attemptId: number, prompt: string) => Promise<void>;
@@ -234,7 +239,7 @@ export function ThreadView({
   hasToken,
   inspectorOpen,
   embedded = false,
-  busyAction,
+  busyKeys,
   onSelectAttempt,
   onToggleInspector,
   onFollowUp,
@@ -409,7 +414,8 @@ export function ThreadView({
   const isNoCode = Boolean(readiness?.isNoCode) && !isEffectivelyTerminal;
   const hasPendingApproval = pendingAttention.some(needsApproval);
   const canAdopt = Boolean(readiness?.canAdopt && onAdoptDecision);
-  const isAdopting = busyAction === `adopt-${activeAttemptId}`;
+  const isAdopting = isBusyKey(busyKeys, `adopt-${activeAttemptId}`);
+  const isActiveBusy = isAttemptBusy(busyKeys, activeAttemptId);
   const openVerifyMerge = onOpenVerifyMerge ?? onVerifyMerge;
 
   const verifyOutcome = normalizeState(diff?.verify_outcome ?? "");
@@ -434,8 +440,16 @@ export function ThreadView({
     [streamItems],
   );
   const cleanLogs = rawLogs.filter((line) => !isStreamNoise(line));
-  const visibleLogs = cleanLogs.filter((line) => !isTechnicalLine(line));
-  const technicalLogs = cleanLogs.filter(isTechnicalLine);
+  const visibleLogs = cleanLogs.filter(
+    (line) => !isTechnicalLine(line) && !isInternalReviewOrMergeLine(line),
+  );
+  const technicalLogs = cleanLogs.filter(
+    (line) => isTechnicalLine(line) || isInternalReviewOrMergeLine(line),
+  );
+  const activeHandoff =
+    activeAttemptId !== null
+      ? views?.attempt_handoffs?.[String(activeAttemptId)] ?? null
+      : null;
   const lastContentIdx = streamItems.reduce(
     (last, item, idx) => (item.type === "details" ? last : idx),
     -1,
@@ -452,7 +466,7 @@ export function ThreadView({
     activeAttemptId !== null ? pendingFollowUps[activeAttemptId] : undefined;
   const isSending =
     pendingFollowUp !== undefined ||
-    busyAction === `followup-${activeAttemptId}`;
+    busyKeys.has(`followup-${activeAttemptId}`);
   // The kernel logs the follow-up before the request resolves, so drop the local copy then.
   const optimisticFollowUp =
     pendingFollowUp &&
@@ -505,7 +519,7 @@ export function ThreadView({
       !hasToken ||
       isBusy ||
       isSending ||
-      busyAction !== null
+      isActiveBusy
     ) {
       return;
     }
@@ -679,7 +693,7 @@ export function ThreadView({
                             !hasToken ||
                             isBusy ||
                             isEffectivelyTerminal ||
-                            busyAction !== null
+                            isActiveBusy
                           }
                         >
                           {isReviewing ? (
@@ -763,7 +777,7 @@ export function ThreadView({
                       <Button
                         variant="outline"
                         size="sm"
-                        disabled={!hasToken || !canAdopt || busyAction !== null}
+                        disabled={!hasToken || !canAdopt || isActiveBusy}
                         onClick={() => void onAdoptDecision(activeAttemptId)}
                       >
                         <CheckCircle className="h-3.5 w-3.5" />
@@ -787,14 +801,14 @@ export function ThreadView({
                         disabled={
                           !hasToken ||
                           !readiness?.canVerifyMerge ||
-                          busyAction !== null
+                          isActiveBusy
                         }
                         onClick={() => openVerifyMerge(activeAttemptId)}
                       >
                         <GitMerge className="h-3.5 w-3.5" />
-                        {busyAction === `verify-${activeAttemptId}`
+                        {isBusyKey(busyKeys, `verify-${activeAttemptId}`)
                           ? t("thread.verifying")
-                          : t("thread.verifyAndMerge")}
+                          : t("handoff.approveDeliver")}
                       </Button>
                     </span>
                   </Tip>
@@ -806,7 +820,7 @@ export function ThreadView({
                       <Button
                         variant="danger"
                         size="sm"
-                        disabled={!hasToken || busyAction !== null}
+                        disabled={!hasToken || isActiveBusy}
                         onClick={() => onAbort(activeAttemptId)}
                       >
                         <StopCircle className="h-3.5 w-3.5" />
@@ -1162,11 +1176,72 @@ export function ThreadView({
                 </Alert>
               )}
 
+              {activeHandoff?.preflight === "running" && (
+                <HandoffCard
+                  variant="checking"
+                  botName={activeBot?.name ?? t("common.unknown")}
+                  botAvatar={activeBot?.avatar}
+                  stage="preflight"
+                />
+              )}
+              {activeHandoff?.review === "running" && (
+                <HandoffCard
+                  variant="checking"
+                  botName={activeBot?.name ?? t("common.unknown")}
+                  botAvatar={activeBot?.avatar}
+                  stage="review"
+                />
+              )}
+              {activeHandoff?.merged && activeAttemptId !== null && (
+                <HandoffCard
+                  variant="delivered"
+                  botName={activeBot?.name ?? t("common.unknown")}
+                  botAvatar={activeBot?.avatar}
+                  reviewerName={
+                    activeHandoff.review === "approved"
+                      ? activeHandoff.reviewer_bot_name
+                      : null
+                  }
+                  onViewChanges={() => {
+                    if (!inspectorOpen) onToggleInspector();
+                  }}
+                />
+              )}
+              {!activeHandoff?.merged &&
+                (activeHandoff?.preflight === "failed_exhausted" ||
+                  activeHandoff?.preflight === "failed_needs_human") &&
+                activeAttemptId !== null && (
+                  <HandoffCard
+                    variant="stuck"
+                    botName={activeBot?.name ?? t("common.unknown")}
+                    botAvatar={activeBot?.avatar}
+                    rounds={activeHandoff.heal_round || activeHandoff.heal_max || 3}
+                    hasToken={hasToken}
+                    busy={isActiveBusy}
+                    onContinueFix={() => {
+                      void onFollowUp(
+                        activeAttemptId,
+                        t("handoff.continueFixPrompt"),
+                      );
+                    }}
+                    onSwitchBot={() => {
+                      const nextBot = reviewGroups
+                        .flatMap((g) => g.bots)
+                        .find((b) => b.id !== activeBot?.id);
+                      if (nextBot) {
+                        onReview(activeAttemptId, nextBot.driver, nextBot.id);
+                      }
+                    }}
+                    onInspect={() => {
+                      if (!inspectorOpen) onToggleInspector();
+                    }}
+                  />
+                )}
               {interruption && (
                 <InterruptionCard
                   fact={interruption}
                   hasToken={hasToken}
-                  busyAction={busyAction}
+                  busyKeys={busyKeys}
                   onResume={onResumeInterrupted}
                   onAbandon={onAbandonInterrupted}
                 />
@@ -1224,6 +1299,38 @@ export function ThreadView({
                     </Confirmation>
                   );
                 }
+                if (
+                  attentionClass === "review" &&
+                  !needsApproval(item) &&
+                  readiness?.canVerifyMerge &&
+                  activeAttemptId !== null
+                ) {
+                  return (
+                    <HandoffCard
+                      key={item.attention.dedupe_key}
+                      variant="decision"
+                      botName={activeBot?.name ?? t("common.unknown")}
+                      botAvatar={activeBot?.avatar}
+                      preflightPassed={activeHandoff?.preflight === "passed"}
+                      reviewerName={
+                        activeHandoff?.review === "approved"
+                          ? activeHandoff.reviewer_bot_name
+                          : null
+                      }
+                      hasToken={hasToken}
+                      busy={isAttemptBusy(busyKeys, item.attention.attempt_id)}
+                      onApproveDeliver={() => openVerifyMerge(activeAttemptId)}
+                      onSendBack={() =>
+                        onOpenReject({
+                          attemptId: item.attention.attempt_id,
+                          requestId: item.attention.request_id,
+                          dedupeKey: item.attention.dedupe_key,
+                          summary: stripAttentionPrefix(item.attention.summary),
+                        })
+                      }
+                    />
+                  );
+                }
                 return (
                   <AttentionCard
                     key={item.attention.dedupe_key}
@@ -1231,7 +1338,7 @@ export function ThreadView({
                     attentionClass={attentionClass}
                     changedFilesCount={diff?.changed_paths.length ?? 0}
                     hasToken={hasToken}
-                    busy={busyAction !== null}
+                    busy={isAttemptBusy(busyKeys, item.attention.attempt_id)}
                     onApprove={() => onApprove(item)}
                     onReject={() =>
                       onOpenReject({
@@ -1261,7 +1368,7 @@ export function ThreadView({
                         <Button
                           variant="ghost"
                           size="sm"
-                          disabled={!hasToken || busyAction !== null}
+                          disabled={!hasToken || isActiveBusy}
                           onClick={() => void onAdoptDecision?.(activeAttemptId)}
                         >
                           <CheckCircle className="h-3.5 w-3.5" />
@@ -1291,7 +1398,7 @@ export function ThreadView({
                         <Button
                           variant="ghost"
                           size="icon-sm"
-                          disabled={!hasToken || busyAction !== null}
+                          disabled={!hasToken || isActiveBusy}
                           aria-label={t("rail.more")}
                         >
                           <DotsThree className="h-4 w-4" />
@@ -1354,9 +1461,7 @@ export function ThreadView({
                       ? t("thread.followUpReviewing")
                       : isRunning
                         ? t("thread.followUpRunning")
-                        : t("thread.followUpPlaceholder", {
-                            id: activeAttemptId,
-                          })
+                        : t("handoff.followUpPlaceholder")
                 }
               />
               <PromptInputToolbar>
@@ -1391,7 +1496,7 @@ export function ThreadView({
                       status={submitStatus}
                       locked={!hasToken}
                       disabled={
-                        !hasToken || !followUp.trim() || busyAction !== null
+                        !hasToken || !followUp.trim() || isActiveBusy
                       }
                       onStop={canStop ? handleStop : undefined}
                       ariaLabel={canStop ? stopLabel : t("thread.followUpAria")}
@@ -1483,10 +1588,13 @@ function classifyEvent(event: AttemptEvent): { role: EventRole; text: string } {
   // The exit event carries the turn's exit code, so it stays in the technical details.
   if (k !== "exit" && !isUserKind(k)) {
     if (isLifecycleNoise(text)) return as("noise");
-    if (isTechnicalLine(text)) return as("diagnostic");
+    if (isTechnicalLine(text) || isInternalReviewOrMergeLine(text)) {
+      return as("diagnostic");
+    }
   }
   if (k === "status" || k === "review_trace") {
     if (isStreamNoise(text)) return as("noise");
+    if (isInternalReviewOrMergeLine(text)) return as("diagnostic");
     if (k === "status" && text.startsWith("[tool-out]")) {
       return as("result", text.slice("[tool-out]".length).trim());
     }
@@ -1496,17 +1604,24 @@ function classifyEvent(event: AttemptEvent): { role: EventRole; text: string } {
   if (k.includes("review") || title.startsWith("[review]")) {
     const nested = text.match(NESTED_PREFIX_RE);
     if (nested) {
-      const body = nested[2].trim();
+      const body = stripReviewVerdictLine(nested[2].trim());
+      if (isInternalReviewOrMergeLine(body)) return as("diagnostic", body);
       if (nested[1] === "assistant") return as("review", body);
       if (nested[1] === "error") return as("error", body);
       if (nested[1] === "rate-limit") return as("rate_limit", body);
       if (isStreamNoise(text)) return as("noise");
       return as("diagnostic");
     }
-    if (text.startsWith("Starting read-only cross-review")) {
+    if (
+      text.startsWith("Starting read-only cross-review") ||
+      isInternalReviewOrMergeLine(text)
+    ) {
       return as("diagnostic");
     }
-    return as("review");
+    return as("review", stripReviewFinishedPrefix(text));
+  }
+  if (k.includes("auto_merge") || title.startsWith("[auto-merge]")) {
+    return as("diagnostic");
   }
   if (k.includes("verify") || title.startsWith("[verify]")) return as("verify");
   if (k.includes("plan") || title.startsWith("[plan]")) return as("plan");
@@ -2241,7 +2356,7 @@ function LogLineCard({ line }: { line: string }) {
 function AttentionCard({
   item,
   attentionClass,
-  changedFilesCount,
+  changedFilesCount: _changedFilesCount,
   hasToken,
   busy,
   onApprove,
@@ -2276,7 +2391,7 @@ function AttentionCard({
         {attentionClass === "permission"
           ? t("thread.permissionTitle")
           : attentionClass === "review"
-            ? t("thread.reviewReadyTitle", { count: changedFilesCount })
+            ? t("handoff.decisionUnchecked", { bot: t("common.unknown") })
             : humanizeAttentionReason(t, att.reason, attentionClass)}
       </ConfirmationTitle>
 
@@ -2329,7 +2444,7 @@ function AttentionCard({
             tooltip={readonlyTip}
           >
             <GitMerge className="h-3.5 w-3.5" />
-            {t("thread.verifyAndMerge")}
+            {t("handoff.approveDeliver")}
           </ConfirmationAction>
         )}
       </ConfirmationActions>

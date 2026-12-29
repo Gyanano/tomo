@@ -7,6 +7,7 @@ use ade_policy::{
 };
 use ade_proto::{AutoMergeMode, ReviewRecord, ReviewVerdict, TargetRef};
 
+use crate::credentials::ReviewProof;
 use super::*;
 
 type HttpError = (StatusCode, String);
@@ -138,6 +139,22 @@ pub(super) fn parse_review_verdict(text: &str) -> Option<ReviewVerdict> {
     }
 }
 
+/// Removes an exact trailing `TOMO_REVIEW_VERDICT:` protocol line from displayed review prose.
+pub(super) fn strip_review_verdict_line(text: &str) -> String {
+    let trimmed = text.trim_end();
+    let Some(last_line) = trimmed.lines().rev().find(|l| !l.trim().is_empty()) else {
+        return String::new();
+    };
+    let verdict = last_line.trim();
+    if verdict != VERDICT_APPROVED && verdict != VERDICT_CHANGES_REQUESTED {
+        return trimmed.to_string();
+    }
+    match trimmed.rfind(last_line) {
+        Some(idx) => trimmed[..idx].trim_end().to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
 /// Maps a canonical driver identifier to its model family. Returns `""` for unknown/multi-vendor
 /// drivers so A17 (`reviewer_family != author_family`) fails closed to manual review.
 pub(super) fn model_family_for_driver(driver: &str) -> &'static str {
@@ -151,7 +168,7 @@ pub(super) fn model_family_for_driver(driver: &str) -> &'static str {
     }
 }
 
-fn target_eligible_for_auto_merge(
+pub(super) fn target_eligible_for_auto_merge(
     auto_merge: &AutoMergeMode,
     protected_branches: &[String],
     target_ref: &TargetRef,
@@ -200,6 +217,13 @@ async fn surface_manual_fallback(state: &AppState, author: AttemptId, reasons: &
 /// canonical target branch is non-protected and matches `target_patterns`, starts an independent
 /// read-only review via `super::start_readonly_review_for_attempt`.
 pub(super) async fn on_candidate_ready(state: &AppState, attempt_id: AttemptId) {
+    let preset = super::presets::effective_preset_for_attempt(state, attempt_id).await;
+    if matches!(
+        preset,
+        super::presets::PermissionPreset::Ask | super::presets::PermissionPreset::AcceptEdits
+    ) {
+        return;
+    }
     let should_review = {
         let k = state.kernel.lock().await;
         let Some(a) = k.attempts.get(&attempt_id) else {
@@ -430,8 +454,38 @@ pub(super) async fn on_review_finished(
         return;
     }
 
+    run_auto_merge_tail(
+        state,
+        author,
+        wid,
+        work_trust,
+        ws_id_opt,
+        frozen_recipe,
+        review_proof,
+        &author_driver,
+        reviewer_driver,
+        requested_tier,
+    )
+    .await;
+}
+
+/// Runs authoritative verification and `request_auto_merge` for an already-recorded `ReviewProof`.
+/// Shared by manual cross-review completion and M1's pre-handoff gate after `WaitingHuman`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_auto_merge_tail(
+    state: &AppState,
+    author: AttemptId,
+    wid: WorkItemId,
+    work_trust: TrustLevel,
+    ws_id_opt: Option<WorkspaceId>,
+    frozen_recipe: Option<VerificationRecipe>,
+    review_proof: ReviewProof,
+    author_driver: &str,
+    reviewer_driver: &str,
+    requested_tier: SandboxTier,
+) {
     // Fail-closed A17 pre-check before launching verification.
-    let author_family = model_family_for_driver(&author_driver);
+    let author_family = model_family_for_driver(author_driver);
     let reviewer_family = model_family_for_driver(reviewer_driver);
     if author_family.is_empty()
         || reviewer_family.is_empty()
@@ -582,6 +636,15 @@ pub(super) async fn on_review_finished(
 
     match merge_res {
         Ok(receipt) => {
+            {
+                let mut handoffs = state.attempt_handoffs.write().await;
+                let entry = handoffs.entry(author.0).or_default();
+                entry.merged = true;
+                entry.preflight = Some("passed".to_string());
+                if entry.review.is_none() {
+                    entry.review = Some("approved".to_string());
+                }
+            }
             append_attempt_log(
                 state,
                 author.0,

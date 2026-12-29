@@ -270,6 +270,19 @@ impl WorkspaceManager {
         authoritative_repo: &Path,
         branch_name: &str,
     ) -> Result<WorkspaceId, WorkspaceError> {
+        self.provision_from_ref(repo_id, authoritative_repo, branch_name, None)
+    }
+
+    /// Provisions an isolated `GIT_DIR` clone starting from `base_ref` when that ref exists on
+    /// `authoritative_repo` (so tasks targeting `refs/heads/tomo/integration` see upstream commits
+    /// and record the true `base_oid` instead of stale `main` HEAD).
+    pub fn provision_from_ref(
+        &mut self,
+        repo_id: RepoId,
+        authoritative_repo: &Path,
+        branch_name: &str,
+        base_ref: Option<&str>,
+    ) -> Result<WorkspaceId, WorkspaceError> {
         reject_if_submodules_present(authoritative_repo)?;
 
         let ws_id = WorkspaceId(self.next_id);
@@ -315,11 +328,36 @@ impl WorkspaceManager {
             GitOpClass::WorktreeLocal,
             &["config", "user.email", "ade-bot@local"],
         )?;
-        run_safe_git(
-            &ws_path,
-            GitOpClass::WorktreeLocal,
-            &["checkout", "-b", branch_name],
-        )?;
+        let resolved_base = base_ref
+            .map(str::trim)
+            .filter(|r| !r.is_empty() && !r.starts_with('-'))
+            .filter(|target| {
+                git_stdout(
+                    authoritative_repo,
+                    GitOpClass::ReadOnly,
+                    &["rev-parse", "--verify", "--quiet", target],
+                )
+                .is_ok()
+            });
+        if let Some(target) = resolved_base {
+            let fetch_spec = format!("{target}:refs/remotes/ade-base/target");
+            run_safe_git(
+                &ws_path,
+                GitOpClass::SharedMeta,
+                &["fetch", "--force", &auth_str, &fetch_spec],
+            )?;
+            run_safe_git(
+                &ws_path,
+                GitOpClass::WorktreeLocal,
+                &["checkout", "-b", branch_name, "refs/remotes/ade-base/target"],
+            )?;
+        } else {
+            run_safe_git(
+                &ws_path,
+                GitOpClass::WorktreeLocal,
+                &["checkout", "-b", branch_name],
+            )?;
+        }
 
         let base_oid = git_stdout(&ws_path, GitOpClass::ReadOnly, &["rev-parse", "HEAD"])?;
         let last_tree_oid = compute_working_tree_oid(&ws_path)?;

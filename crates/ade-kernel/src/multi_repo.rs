@@ -1787,12 +1787,41 @@ async fn route_to_repo_fallback(State(pool): State<RepoPool>, req: Request) -> R
     }
 }
 
+async fn create_scratch_workspace_pool(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Json(req): Json<crate::server::scratch_workspace::CreateScratchWorkspaceRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_pool_arbiter_request(&headers, &pool)?;
+    let (target_dir, branch, date_dir, slug) =
+        crate::server::scratch_workspace::create_managed_scratch_workspace(&req.title, None)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let opened = pool
+        .open_or_mount(target_dir.clone(), false, true)
+        .await?;
+    let (active_repo_path, projects) = pool.list_project_summaries().await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "repo_path": target_dir.to_string_lossy().to_string(),
+        "branch": branch,
+        "date_dir": date_dir,
+        "slug": slug,
+        "opened": opened,
+        "active_repo_path": active_repo_path,
+        "projects": projects,
+    })))
+}
+
 pub fn build_pool_router(pool: RepoPool) -> Router {
     let allow_tauri_origin = pool.allow_tauri_origin;
     let router = Router::new()
         // Multi-Repo Project Management & Unified Inbox
         .route("/api/v1/projects", get(list_projects))
         .route("/api/v1/projects/create", post(create_project))
+        .route(
+            "/api/v1/arbiter/scratch-workspace",
+            post(create_scratch_workspace_pool),
+        )
         .route("/api/v1/projects/open", post(open_project))
         .route("/api/v1/projects/select", post(select_project))
         .route("/api/v1/projects/close", post(close_project))

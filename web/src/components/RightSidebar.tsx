@@ -23,6 +23,7 @@ import {
   fetchBotMemory,
   fetchBotWorkspace,
   fetchBotWorkspaceFile,
+  getIntegrationSyncStatus,
   getSharedContract,
   listSharedContracts,
   listSkills,
@@ -31,6 +32,7 @@ import {
   saveBotWorkspaceFile,
   saveSharedContract,
   searchBotWorkspace,
+  syncIntegrationToMain,
   uploadCustomAvatar,
 } from "@/lib/api";
 import type {
@@ -42,6 +44,7 @@ import type {
   ChatGroup,
   ChatStateResponse,
   DiscoveredSkill,
+  IntegrationSyncStatus,
   LiveDiffResponse,
   SharedContractDetail,
   SharedContractSummary,
@@ -62,6 +65,7 @@ import {
 import { basename, driverLabel, shortRef } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
+import { HandoffCard } from "./HandoffCard";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { InspectorDrawer } from "./InspectorDrawer";
@@ -209,6 +213,63 @@ export function RightSidebar({
   const workflows = settings?.workflows ?? [];
 
   const [localSkills, setLocalSkills] = useState<DiscoveredSkill[]>([]);
+  const [syncStatus, setSyncStatus] = useState<IntegrationSyncStatus | null>(
+    null,
+  );
+  const [syncingMain, setSyncingMain] = useState(false);
+
+  useEffect(() => {
+    if (!views?.repo_path) {
+      setSyncStatus(null);
+      return;
+    }
+    let cancelled = false;
+    getIntegrationSyncStatus(token, views.repo_path)
+      .then((res) => {
+        if (!cancelled) setSyncStatus(res);
+      })
+      .catch(() => {
+        if (!cancelled) setSyncStatus(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, views?.repo_path, views?.cursor]);
+
+  const handleSyncToMain = useCallback(async () => {
+    if (!views?.repo_path || !hasToken) return;
+    setSyncingMain(true);
+    try {
+      const res = await syncIntegrationToMain(token, views.repo_path, {
+        expected_integration_oid: syncStatus?.integration_oid,
+        expected_main_oid: syncStatus?.main_oid,
+      });
+      if (res.already_synced) {
+        toast.info(t("handoff.syncAlreadyUpToDate"));
+      } else if (res.ok) {
+        toast.success(t("handoff.syncSuccess"));
+      } else {
+        toast.error(t("handoff.syncFailed"), {
+          description: res.detail || res.outcome,
+        });
+      }
+      const next = await getIntegrationSyncStatus(token, views.repo_path);
+      setSyncStatus(next);
+    } catch (err) {
+      toast.error(t("handoff.syncFailed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setSyncingMain(false);
+    }
+  }, [
+    token,
+    views?.repo_path,
+    hasToken,
+    t,
+    syncStatus?.integration_oid,
+    syncStatus?.main_oid,
+  ]);
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [savingSkill, setSavingSkill] = useState<string | null>(null);
@@ -746,6 +807,15 @@ export function RightSidebar({
                 </>
               ) : (
                 <>
+                  {syncStatus && syncStatus.ahead_count > 0 && (
+                    <HandoffCard
+                      variant="sync"
+                      count={syncStatus.ahead_count}
+                      hasToken={hasToken}
+                      busy={syncingMain}
+                      onSync={() => void handleSyncToMain()}
+                    />
+                  )}
                   <Card className="flex flex-col gap-3 p-3">
                     <div className="flex items-center gap-3">
                       <TomoLogo size={32} />

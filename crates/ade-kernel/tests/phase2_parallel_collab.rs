@@ -75,6 +75,17 @@ fn git_ls_tree_names(repo: &Path, rev: &str) -> Vec<String> {
         .collect()
 }
 
+fn should_skip_nested_seatbelt(sandbox: &dyn ade_harness::SandboxProvider, name: &str) -> bool {
+    if std::env::var_os("TOMO_VERIFY_SANDBOXED").is_some()
+        && sandbox.tier() == SandboxTier::NativeLightweight
+        && !ade_harness::seatbelt_can_apply()
+    {
+        eprintln!("SKIPPED(nested-seatbelt): {name}");
+        return true;
+    }
+    false
+}
+
 #[tokio::test]
 async fn phase2_six_work_item_parallel_collab_and_live_trace_validation() {
     let tmp = TempDir::new().unwrap();
@@ -91,6 +102,9 @@ async fn phase2_six_work_item_parallel_collab_and_live_trace_validation() {
     )
     .unwrap();
     let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    if should_skip_nested_seatbelt(sandbox.as_ref(), "phase2_six_work_item_parallel_collab_and_live_trace_validation") {
+        return;
+    }
     let recipe = VerificationRecipe::new(
         "/bin/sh",
         vec![
@@ -366,6 +380,9 @@ async fn baseline_rerun_on_failure_classifies_preexisting_failure_as_flaky() {
     )
     .unwrap();
     let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    if should_skip_nested_seatbelt(sandbox.as_ref(), "baseline_rerun_on_failure_classifies_preexisting_failure_as_flaky") {
+        return;
+    }
     // Recipe always fails on both candidate and baseline -> baseline_rerun_on_failure classifies as Flaky!
     let flaky_recipe = VerificationRecipe::new(
         "/bin/sh",
@@ -406,6 +423,9 @@ async fn round2_regression_protected_approval_binding_restart_recovery_and_git_c
     let mut kernel =
         Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
     let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    if should_skip_nested_seatbelt(sandbox.as_ref(), "round2_regression_protected_approval_binding_restart_recovery_and_git_config_guard") {
+        return;
+    }
     let recipe = VerificationRecipe::new(
         "/bin/sh",
         vec!["-c".into(), "test -f base.txt".into()],
@@ -522,6 +542,9 @@ async fn baseline_rerun_does_not_mask_distinct_candidate_regression_as_flaky() {
     )
     .unwrap();
     let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    if should_skip_nested_seatbelt(sandbox.as_ref(), "baseline_rerun_does_not_mask_distinct_candidate_regression_as_flaky") {
+        return;
+    }
     // Baseline fails with test_a FAILED; candidate adds reg.txt causing test_b FAILED too -> MUST stay Failed!
     let recipe = VerificationRecipe::new(
         "/bin/sh",
@@ -597,6 +620,9 @@ async fn round3_blocker_regressions_f20_f02_toctou_f05_f06_f08() {
     let mut kernel =
         Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
     let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    if should_skip_nested_seatbelt(sandbox.as_ref(), "round3_blocker_regressions_f20_f02_toctou_f05_f06_f08") {
+        return;
+    }
     let recipe = VerificationRecipe::new(
         "/bin/sh",
         vec!["-c".into(), "test -f base.txt".into()],

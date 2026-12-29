@@ -180,6 +180,52 @@ export interface VerifyRecipePreset {
   args: string[];
 }
 
+export interface AttemptHandoffMeta {
+  preflight?: string | null;
+  heal_round: number;
+  heal_max: number;
+  review?: string | null;
+  merged: boolean;
+  reviewer_bot_name?: string | null;
+}
+
+export type PermissionPresetId =
+  | "ask"
+  | "accept_edits"
+  | "approve_for_me"
+  | "full_access";
+
+export interface PresetsResponse {
+  global_default: PermissionPresetId;
+  session_preset?: PermissionPresetId | null;
+  effective_preset?: PermissionPresetId;
+  policy_ceiling: {
+    auto_continue: boolean;
+    auto_complete_noncode: boolean;
+    auto_merge: AutoMergeMode;
+  };
+  extra_writable_dirs: string[];
+  integration_branch: string;
+}
+
+export interface UntrustedMemoryFile {
+  rel_path: string;
+  bytes: number;
+  preview: string;
+  missing_provenance: boolean;
+  entry_count: number;
+}
+
+export interface IntegrationSyncStatus {
+  integration_branch: string;
+  main_branch: string;
+  ahead_count: number;
+  integration_oid: string;
+  main_oid: string;
+  summary_titles: string[];
+  auto_merge_active: boolean;
+}
+
 export interface ViewsSnapshot {
   cursor: number;
   repo_path: string;
@@ -196,6 +242,7 @@ export interface ViewsSnapshot {
   attempt_logs: Record<string, string[]>;
   attempt_events?: Record<string, AttemptEvent[]>;
   attempt_meta?: Record<string, AttemptMeta>;
+  attempt_handoffs?: Record<string, AttemptHandoffMeta>;
   active_reviews?: number[];
   verify_presets?: VerifyRecipePreset[];
   hidden_work_items?: number[];

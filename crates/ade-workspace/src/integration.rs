@@ -542,3 +542,96 @@ pub fn sync_checked_out_branch_after_cas(
         Err(e) => Err(e),
     }
 }
+
+/// Ensures `integration_ref` (e.g. `refs/heads/tomo/integration`) exists at `base_ref` HEAD
+/// inside `authoritative_repo`, returning its current commit OID. Never modifies `base_ref`.
+pub fn ensure_integration_branch(
+    authoritative_repo: &Path,
+    integration_ref: &str,
+    base_ref: &str,
+) -> Result<String, WorkspaceError> {
+    let norm_integ = if integration_ref.starts_with("refs/") {
+        integration_ref.to_string()
+    } else {
+        format!("refs/heads/{integration_ref}")
+    };
+    if let Ok(existing) = git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["rev-parse", "--verify", &norm_integ],
+    ) {
+        return Ok(existing.trim().to_string());
+    }
+    let norm_base = if base_ref.starts_with("refs/") {
+        base_ref.to_string()
+    } else {
+        format!("refs/heads/{base_ref}")
+    };
+    let base_oid = git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["rev-parse", "--verify", &norm_base],
+    )?;
+    run_safe_git(
+        authoritative_repo,
+        GitOpClass::SharedMeta,
+        &["update-ref", &norm_integ, base_oid.trim(), "0000000000000000000000000000000000000000"],
+    )?;
+    Ok(base_oid.trim().to_string())
+}
+
+/// Reports how many commits `integration_ref` is ahead of `base_ref`, plus both OIDs and subjects.
+/// If `integration_ref` does not exist yet, returns `(0, base_oid, base_oid, vec![])`.
+pub fn branch_ahead_commits(
+    authoritative_repo: &Path,
+    base_ref: &str,
+    integration_ref: &str,
+) -> Result<(usize, String, String, Vec<String>), WorkspaceError> {
+    let norm_base = if base_ref.starts_with("refs/") {
+        base_ref.to_string()
+    } else {
+        format!("refs/heads/{base_ref}")
+    };
+    let norm_integ = if integration_ref.starts_with("refs/") {
+        integration_ref.to_string()
+    } else {
+        format!("refs/heads/{integration_ref}")
+    };
+    let base_oid = git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["rev-parse", "--verify", &norm_base],
+    )?
+    .trim()
+    .to_string();
+    let Ok(integ_oid) = git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["rev-parse", "--verify", &norm_integ],
+    )
+    .map(|s| s.trim().to_string()) else {
+        return Ok((0, base_oid.clone(), base_oid, Vec::new()));
+    };
+    if integ_oid == base_oid {
+        return Ok((0, base_oid, integ_oid, Vec::new()));
+    }
+    let range = format!("{base_oid}..{integ_oid}");
+    let log_out = git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["log", "--format=%s", "-n", "20", &range],
+    )?;
+    let titles: Vec<String> = log_out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let count_out = git_stdout(
+        authoritative_repo,
+        GitOpClass::ReadOnly,
+        &["rev-list", "--count", &range],
+    )?;
+    let count = count_out.trim().parse::<usize>().unwrap_or(titles.len());
+    Ok((count, base_oid, integ_oid, titles))
+}

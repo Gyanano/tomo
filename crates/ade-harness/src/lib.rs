@@ -36,7 +36,7 @@ pub use sandbox::MacOsSeatbeltSandbox;
 pub use sandbox::{
     auto_select_sandbox, describe_effective_proxy, detect_system_proxy_env, effective_tool_path,
     effective_verify_path, find_on_effective_tool_path, find_on_effective_verify_path,
-    parse_scutil_proxy_output, select_sandbox_strict, CommandSpec,
+    parse_scutil_proxy_output, seatbelt_can_apply, select_sandbox_strict, CommandSpec,
     ContainerOrRemoteProvider, HarnessError, LinuxLightweightProvider, LocalTrustedSandbox,
     PreparedCommand, SandboxProvider, WindowsLightweightProvider,
 };

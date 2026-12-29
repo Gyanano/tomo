@@ -153,6 +153,19 @@ export function QuestionCard({
     if (/^The declared turn outcome was invalid\.?$/i.test(raw)) {
       return t("question.downgradeMalformed");
     }
+    const exhaustedMatch = raw.match(
+      /^\[TOMO_PREFLIGHT_EXHAUSTED:(verify|review):(\d+)\](?:\r?\n([\s\S]*))?$/,
+    );
+    if (exhaustedMatch) {
+      const [, sourceKey, rounds, tail] = exhaustedMatch;
+      const head =
+        sourceKey === "review"
+          ? t("handoff.reviewExhaustedQuestion", { rounds })
+          : rounds === "0"
+            ? t("handoff.verifyFailedAsk")
+            : t("handoff.verifyExhaustedQuestion", { rounds });
+      return tail?.trim() ? `${head}\n\n${tail.trim()}` : head;
+    }
     return raw;
   })();
 

@@ -636,6 +636,14 @@ pub struct UserSettings {
     pub bot_category_map: BTreeMap<String, String>,
     #[serde(default = "default_pinned_channel_ids")]
     pub pinned_channel_ids: Vec<String>,
+    #[serde(default = "default_permission_preset")]
+    pub default_permission_preset: String,
+    #[serde(default)]
+    pub extra_writable_dirs: Vec<String>,
+}
+
+pub fn default_permission_preset() -> String {
+    "approve_for_me".to_string()
 }
 
 fn default_editor_command() -> String {
@@ -824,6 +832,8 @@ impl Default for UserSettings {
             chat_groups: default_chat_groups(),
             bot_category_map: default_bot_category_map(),
             pinned_channel_ids: default_pinned_channel_ids(),
+            default_permission_preset: default_permission_preset(),
+            extra_writable_dirs: Vec::new(),
         }
     }
 }
@@ -1737,6 +1747,34 @@ pub fn validate_settings(
             "invalid ui_scale {} (expected one of: 90, 100, 110, 125)",
             settings.ui_scale
         ));
+    }
+    if !matches!(
+        settings.default_permission_preset.as_str(),
+        "ask" | "accept_edits" | "approve_for_me"
+    ) {
+        return Err(format!(
+            "invalid default_permission_preset '{}' (expected ask, accept_edits, or approve_for_me)",
+            settings.default_permission_preset
+        ));
+    }
+    for raw_dir in &settings.extra_writable_dirs {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '\0') {
+            return Err("extra_writable_dirs entries must be non-empty without control chars".into());
+        }
+        let p = Path::new(trimmed);
+        if !p.is_absolute() {
+            return Err(format!(
+                "extra_writable_dirs entry '{trimmed}' must be an absolute path"
+            ));
+        }
+        if p.components()
+            .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+        {
+            return Err(format!(
+                "extra_writable_dirs entry '{trimmed}' must not reference .git metadata"
+            ));
+        }
     }
     let root_trim = settings.default_projects_root.trim();
     if root_trim.len() > 512 || root_trim.chars().any(|c| c.is_control() || c == '\0') {

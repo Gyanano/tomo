@@ -26,6 +26,7 @@ import type {
   ViewsSnapshot,
 } from "@/lib/types";
 import { getPreferences, sendCommand } from "@/lib/api";
+import { isAttemptBusy, isBusyKey } from "@/lib/busy";
 import { useI18n } from "@/lib/i18n";
 import { usePreferences } from "@/lib/preferences";
 import {
@@ -50,7 +51,10 @@ import {
   writeActivityReadKeys,
 } from "@/lib/humanize";
 import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
-import { stripAttentionPrefix } from "@/lib/noise";
+import {
+  parsePreflightExhaustedQuestion,
+  stripAttentionPrefix,
+} from "@/lib/noise";
 import {
   type AttentionClass,
   classifyAttention,
@@ -161,7 +165,18 @@ export function useActivity(
           ? t("human.autonomyProposal")
           : isMergeReconcile(item)
             ? t("human.mergeReconcile")
-            : stripAttentionPrefix(att.summary);
+            : (() => {
+                const raw = stripAttentionPrefix(att.summary);
+                const exh = parsePreflightExhaustedQuestion(raw);
+                if (!exh) return raw;
+                const head =
+                  exh.source === "review"
+                    ? t("handoff.reviewExhaustedQuestion", { rounds: exh.rounds })
+                    : exh.rounds === "0"
+                      ? t("handoff.verifyFailedAsk")
+                      : t("handoff.verifyExhaustedQuestion", { rounds: exh.rounds });
+                return exh.detail ? `${head}\n${exh.detail}` : head;
+              })();
       const wiTitle =
         att.work_item_id !== undefined
           ? views.diffs.work_items[String(att.work_item_id)]?.title ||
@@ -307,7 +322,7 @@ interface InboxViewProps {
   activity: ReturnType<typeof useActivity>;
   settings?: UserSettings | null;
   hasToken: boolean;
-  busyAction: string | null;
+  busyKeys: ReadonlySet<string>;
   onOpenAttempt: (workItemId: number, attemptId: number) => void;
   onApprove: (item: InboxItem) => void;
   onOpenReject: (target: RejectTarget) => void;
@@ -328,7 +343,7 @@ export function InboxView({
   activity,
   settings = null,
   hasToken,
-  busyAction,
+  busyKeys,
   onOpenAttempt,
   onApprove,
   onOpenReject,
@@ -670,7 +685,7 @@ export function InboxView({
                             <InterruptionCard
                               fact={entry.interruption}
                               hasToken={hasToken}
-                              busyAction={busyAction}
+                              busyKeys={busyKeys}
                               onResume={onResumeInterrupted}
                               onAbandon={onAbandonInterrupted}
                             />
@@ -741,7 +756,7 @@ export function InboxView({
                               <>
                                 <ConfirmationAction
                                   variant="success"
-                                  disabled={!hasToken || busyAction !== null}
+                                  disabled={!hasToken || isAttemptBusy(busyKeys, entry.attentionItem!.attention.attempt_id)}
                                   onClick={() => onApprove(entry.attentionItem!)}
                                   tooltip={readonlyTip}
                                 >
@@ -750,7 +765,7 @@ export function InboxView({
                                 </ConfirmationAction>
                                 <ConfirmationAction
                                   variant="danger"
-                                  disabled={!hasToken || busyAction !== null}
+                                  disabled={!hasToken || isAttemptBusy(busyKeys, entry.attentionItem!.attention.attempt_id)}
                                   onClick={() =>
                                     onOpenReject({
                                       attemptId:
@@ -779,7 +794,7 @@ export function InboxView({
                                 variant={
                                   entry.attentionItem ? "outline" : "success"
                                 }
-                                disabled={!hasToken || busyAction !== null}
+                                disabled={!hasToken || isAttemptBusy(busyKeys, entry.attemptId)}
                                 onClick={() =>
                                   (onOpenVerifyMerge ?? onVerifyMerge)(
                                     entry.attemptId!,
@@ -797,14 +812,14 @@ export function InboxView({
                             typeof entry.attemptId === "number" && (
                               <ConfirmationAction
                                 variant="outline"
-                                disabled={!hasToken || busyAction !== null}
+                                disabled={!hasToken || isAttemptBusy(busyKeys, entry.attemptId)}
                                 onClick={() =>
                                   void onAdoptDecision(entry.attemptId!)
                                 }
                                 tooltip={readonlyTip}
                               >
                                 <CheckCircle className="h-3.5 w-3.5" />
-                                {busyAction === `adopt-${entry.attemptId}`
+                                {isBusyKey(busyKeys, `adopt-${entry.attemptId}`)
                                   ? t("verifyMerge.adopting")
                                   : t("verifyMerge.adopt")}
                               </ConfirmationAction>
@@ -814,7 +829,7 @@ export function InboxView({
                             typeof entry.attemptId === "number" && (
                               <ConfirmationAction
                                 variant="danger"
-                                disabled={!hasToken || busyAction !== null}
+                                disabled={!hasToken || isAttemptBusy(busyKeys, entry.attemptId)}
                                 onClick={() => onAbort(entry.attemptId!)}
                                 tooltip={readonlyTip}
                               >

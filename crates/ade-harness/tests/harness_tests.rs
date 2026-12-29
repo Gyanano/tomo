@@ -50,9 +50,33 @@ impl Drop for EnvGuard {
     }
 }
 
+fn require_seatbelt_or_skip_nested(test_name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if ade_harness::seatbelt_can_apply() {
+            return true;
+        }
+        if std::env::var("TOMO_VERIFY_SANDBOXED").as_deref() == Ok("1") {
+            eprintln!("SKIPPED(nested-seatbelt): {test_name}");
+            return false;
+        }
+        panic!(
+            "{test_name}: sandbox-exec cannot apply a Seatbelt profile outside TOMO_VERIFY_SANDBOXED=1"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = test_name;
+        false
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
+    if !require_seatbelt_or_skip_nested("macos_seatbelt_enforces_all_5_isolation_boundaries") {
+        return;
+    }
     use ade_harness::{MacOsSeatbeltSandbox, SandboxProvider};
     use std::fs;
     use tokio::net::TcpListener;
@@ -336,6 +360,9 @@ async fn collect_until_terminated(
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn state_dir_denied_read_and_write_in_seatbelt() {
+    if !require_seatbelt_or_skip_nested("state_dir_denied_read_and_write_in_seatbelt") {
+        return;
+    }
     use ade_harness::{MacOsSeatbeltSandbox, SandboxProvider};
     use std::fs;
 
@@ -436,6 +463,9 @@ async fn state_dir_denied_read_and_write_in_seatbelt() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn macos_seatbelt_read_only_cwd_physically_blocks_writes() {
+    if !require_seatbelt_or_skip_nested("macos_seatbelt_read_only_cwd_physically_blocks_writes") {
+        return;
+    }
     use ade_harness::{MacOsSeatbeltSandbox, SandboxProvider};
     use std::fs;
 
@@ -563,6 +593,9 @@ fi
         ("ADE_CLAUDE_BIN", Some(&shim_str)),
         ("ADE_CLAUDE_KEEP_USER_MCP", None),
     ]);
+    if !require_seatbelt_or_skip_nested("claude_driver_live_turn_and_resume") {
+        return;
+    }
 
     let active_tier = auto_select_sandbox(SandboxTier::NativeLightweight).tier();
     let driver = ClaudeCodeDriver::new(IsolationCapabilities::tier0_local("test", "shim"));
@@ -796,6 +829,9 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         ("ADE_CODEX_BIN", Some(&shim_str)),
         ("ADE_CODEX_KEEP_USER_CONFIG", None),
     ]);
+    if !require_seatbelt_or_skip_nested("codex_driver_live_turn_and_resume") {
+        return;
+    }
 
     let active_tier = auto_select_sandbox(SandboxTier::NativeLightweight).tier();
     let driver = CodexDriver::new(IsolationCapabilities::tier0_local("test", "shim"));
@@ -1250,6 +1286,9 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"override 
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn seatbelt_keeps_git_metadata_and_bot_homes_read_only() {
+    if !require_seatbelt_or_skip_nested("seatbelt_keeps_git_metadata_and_bot_homes_read_only") {
+        return;
+    }
     use ade_harness::{MacOsSeatbeltSandbox, SandboxProvider};
     use std::fs;
 
