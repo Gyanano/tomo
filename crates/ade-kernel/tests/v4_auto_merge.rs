@@ -873,3 +873,410 @@ fn finalize_prepared_verification_records_unattributed_dual_phase_merge() {
     assert!(k.open_merge_intents().next().is_none());
     let _ = CapSet::CAP_READ_REPO;
 }
+
+#[test]
+fn f06_dag_dependents_unblock_on_auto_merge_recovery_and_resolve_intent() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    let (base_oid, _) = init_repo_with_int_branch(&repo);
+
+    // (a) Auto-merge unblocks downstream DAG dependent & records actual prev AttemptState (F-19).
+    let (wid_a, aid_a, proof_a, recipe_a);
+    let dep_a;
+    {
+        let mut k = Kernel::new(
+            RepoId(1),
+            repo.clone(),
+            &state,
+            CloneStrategy::CowLocalNoHardlinks,
+            2,
+        )
+        .unwrap();
+        enable_auto_merge(&mut k, vec!["ade/*".into()]);
+        (wid_a, aid_a, proof_a, recipe_a) =
+            make_verified_candidate(&mut k, "refs/heads/ade/int", "a.txt", "a\n");
+        dep_a = k
+            .create_work_item(
+                "dep after auto-merge",
+                TargetRef("refs/heads/ade/int".into()),
+                TrustLevel::HumanAuthored,
+                vec![wid_a],
+                1,
+                207,
+            )
+            .unwrap();
+        assert_eq!(k.work_items[&dep_a].state, WorkState::Blocked);
+        let prev_state_before_merge = k.attempts[&aid_a].state;
+
+        let rev_id = k.allocate_reviewer_attempt_id();
+        let rp = k
+            .record_review_with_proof(
+                ReviewRecord {
+                    candidate_oid: proof_a.head_oid().to_string(),
+                    tree_oid: proof_a.tree_oid().to_string(),
+                    base_oid: proof_a.base_oid().to_string(),
+                    policy_deps: *proof_a.policy_deps(),
+                    author_attempt_id: aid_a,
+                    reviewer_attempt: rev_id,
+                    reviewer_session_id: "rev-f06-a".into(),
+                    reviewer_family: "gemini".into(),
+                    verdict: ReviewVerdict::Approved,
+                    family_evidence: None,
+                },
+                Some("author-f06-a"),
+                208,
+            )
+            .unwrap()
+            .unwrap();
+        k.request_auto_merge(
+            wid_a,
+            aid_a,
+            proof_a,
+            rp,
+            Some("claude"),
+            &recipe_a,
+            Some(5),
+            None,
+            209,
+        )
+        .unwrap();
+        assert_eq!(k.work_items[&dep_a].state, WorkState::Runnable);
+        let integrated_ev = k
+            .event_log()
+            .iter()
+            .find_map(|e| match e.payload {
+                KernelDomainEvent::AttemptStateChanged {
+                    from,
+                    to: AttemptState::Integrated,
+                    ..
+                } if e.attempt_id == Some(aid_a) => Some(from),
+                _ => None,
+            })
+            .expect("winner Integrated transition recorded");
+        assert_eq!(integrated_ev, prev_state_before_merge);
+    }
+
+    // Prepare commits for (b) mount crash recovery and (c) ResolveMergeIntent.
+    let cand_b = {
+        git(&repo, &["checkout", "-b", "tmp-f06-b", "refs/heads/ade/int"]);
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "b"]);
+        let c = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "main"]);
+        c
+    };
+    let tree_b = git(&repo, &["rev-parse", &format!("{cand_b}^{{tree}}")]);
+    let cand_c = {
+        git(&repo, &["checkout", "tmp-f06-b"]);
+        std::fs::write(repo.join("c.txt"), "c\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "c"]);
+        let c = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "main"]);
+        git(&repo, &["branch", "-D", "tmp-f06-b"]);
+        c
+    };
+    let tree_c = git(&repo, &["rev-parse", &format!("{cand_c}^{{tree}}")]);
+
+    // (b) Mount crash recovery (Case 2) unblocks downstream DAG dependent, cancels sibling,
+    // and sweeps orphan refs (F-13).
+    let wid_b;
+    let sib_b;
+    let dep_b;
+    {
+        let mut k = Kernel::new(
+            RepoId(1),
+            repo.clone(),
+            &state,
+            CloneStrategy::CowLocalNoHardlinks,
+            2,
+        )
+        .unwrap();
+        wid_b = k
+            .create_work_item(
+                "recovery item",
+                TargetRef("refs/heads/ade/int".into()),
+                TrustLevel::HumanAuthored,
+                vec![],
+                2,
+                300,
+            )
+            .unwrap();
+        let aid_b = k
+            .spawn_attempt(wid_b, None, CapSet::DEFAULT_LOCAL_SAFE, 301)
+            .unwrap();
+        sib_b = k
+            .spawn_attempt(wid_b, None, CapSet::DEFAULT_LOCAL_SAFE, 301)
+            .unwrap();
+        dep_b = k
+            .create_work_item(
+                "dep after recovery",
+                TargetRef("refs/heads/ade/int".into()),
+                TrustLevel::HumanAuthored,
+                vec![wid_b],
+                1,
+                302,
+            )
+            .unwrap();
+        let deps = k.action_policy_deps(aid_b).unwrap();
+        k.record_merge_intent(
+            DurableMergeIntent {
+                merge_operation_id: MergeOperationId(500),
+                repo_instance_id: k.repo_instance_id.clone(),
+                canonical_target_identity: TargetRef("refs/heads/ade/int".into()),
+                work_item_id: wid_b,
+                attempt_id: aid_b,
+                attempt_epoch: k.attempts[&aid_b].epoch,
+                old_oid: base_oid.clone(),
+                candidate_oid: cand_b.clone(),
+                tree_oid: tree_b,
+                verification_context_digest: [5; 32],
+                review_proof_digest: None,
+                authorization_source: MergeAuthorization::Unattributed,
+                policy_deps: deps,
+            },
+            303,
+        )
+        .unwrap();
+        git(&repo, &["update-ref", "refs/heads/ade/int", &cand_b]);
+        git(&repo, &["update-ref", "refs/tomo/merge-ops/500", &cand_b]);
+        // Orphan marker ref with no open intent -> must be swept by reconcile_merge_intents.
+        git(&repo, &["update-ref", "refs/tomo/merge-ops/999", &cand_b]);
+    }
+    let k_rec = Kernel::new(
+        RepoId(1),
+        repo.clone(),
+        &state,
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    assert_eq!(k_rec.work_items[&wid_b].state, WorkState::Succeeded);
+    assert_eq!(k_rec.attempts[&sib_b].state, AttemptState::Cancelled);
+    assert_eq!(k_rec.work_items[&dep_b].state, WorkState::Runnable);
+    assert_eq!(
+        PrivateIntegrationRepo::read_merge_op_ref(&repo, 500).unwrap(),
+        None
+    );
+    assert_eq!(
+        PrivateIntegrationRepo::read_merge_op_ref(&repo, 999).unwrap(),
+        None
+    );
+    drop(k_rec);
+
+    // (c) ResolveMergeIntent (mark_committed = true) unblocks downstream DAG dependent.
+    let wid_c;
+    let dep_c;
+    {
+        let mut k = Kernel::new(
+            RepoId(1),
+            repo.clone(),
+            &state,
+            CloneStrategy::CowLocalNoHardlinks,
+            2,
+        )
+        .unwrap();
+        wid_c = k
+            .create_work_item(
+                "resolve item",
+                TargetRef("refs/heads/ade/int".into()),
+                TrustLevel::HumanAuthored,
+                vec![],
+                1,
+                400,
+            )
+            .unwrap();
+        let aid_c = k
+            .spawn_attempt(wid_c, None, CapSet::DEFAULT_LOCAL_SAFE, 401)
+            .unwrap();
+        dep_c = k
+            .create_work_item(
+                "dep after resolve",
+                TargetRef("refs/heads/ade/int".into()),
+                TrustLevel::HumanAuthored,
+                vec![wid_c],
+                1,
+                402,
+            )
+            .unwrap();
+        let deps = k.action_policy_deps(aid_c).unwrap();
+        k.record_merge_intent(
+            DurableMergeIntent {
+                merge_operation_id: MergeOperationId(600),
+                repo_instance_id: k.repo_instance_id.clone(),
+                canonical_target_identity: TargetRef("refs/heads/ade/int".into()),
+                work_item_id: wid_c,
+                attempt_id: aid_c,
+                attempt_epoch: k.attempts[&aid_c].epoch,
+                old_oid: cand_b,
+                candidate_oid: cand_c.clone(),
+                tree_oid: tree_c,
+                verification_context_digest: [6; 32],
+                review_proof_digest: None,
+                authorization_source: MergeAuthorization::Unattributed,
+                policy_deps: deps,
+            },
+            403,
+        )
+        .unwrap();
+        // Advance target WITHOUT marker ref -> ambiguous Case 4.
+        git(&repo, &["update-ref", "refs/heads/ade/int", &cand_c]);
+    }
+    let mut k_res = Kernel::new(
+        RepoId(1),
+        repo.clone(),
+        &state,
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    assert_eq!(k_res.work_items[&dep_c].state, WorkState::Blocked);
+    let resolve_terms = arbiter::ResolveMergeIntent {
+        merge_operation_id: MergeOperationId(600),
+        mark_committed: true,
+        resolution: "verified landed".into(),
+    };
+    let resolve_dec = human_decision(&mut k_res, &resolve_terms, false);
+    k_res
+        .resolve_merge_intent(resolve_dec, resolve_terms, 404)
+        .unwrap();
+    assert_eq!(k_res.work_items[&wid_c].state, WorkState::Succeeded);
+    assert_eq!(k_res.work_items[&dep_c].state, WorkState::Runnable);
+}
+
+#[test]
+fn f07_auto_merge_catches_candidate_tampering_with_npm_referenced_test_script() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let state = tmp.path().join("state");
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@local"]);
+    std::fs::write(
+        repo.join("scripts/test.js"),
+        "console.log('Tests: 5 passed, 5 total');\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"name":"demo","scripts":{"test":"node scripts/test.js","dyn":"node -e \"console.log(1)\""}}"#,
+    )
+    .unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "base"]);
+    let base_oid = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["branch", "ade/int", &base_oid]);
+
+    let mut k = Kernel::new(
+        RepoId(1),
+        repo,
+        &state,
+        CloneStrategy::CowLocalNoHardlinks,
+        2,
+    )
+    .unwrap();
+    enable_auto_merge(&mut k, vec!["ade/*".into()]);
+
+    // Unresolvable dynamic script must fail closed (None).
+    let dyn_recipe = VerificationRecipe::new(
+        "npm",
+        vec!["run".into(), "dyn".into()],
+        Duration::from_secs(10),
+        Some(5),
+    );
+    assert_eq!(
+        compute_recipe_entry_closure(k.private_integration.path(), &base_oid, &dyn_recipe),
+        None
+    );
+
+    let recipe = VerificationRecipe::new(
+        "npm",
+        vec!["test".into()],
+        Duration::from_secs(10),
+        Some(5),
+    );
+    let wid = k
+        .create_work_item(
+            "tamper script",
+            TargetRef("refs/heads/ade/int".into()),
+            TrustLevel::HumanAuthored,
+            vec![],
+            1,
+            500,
+        )
+        .unwrap();
+    k.set_work_item_recipe(wid, recipe.clone()).unwrap();
+    let aid = k
+        .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 501)
+        .unwrap();
+    let (_ws_id, ws_path) = k.start_attempt(aid, 502).unwrap();
+    // Candidate edits scripts/test.js to spoof passing output!
+    std::fs::write(
+        ws_path.join("scripts/test.js"),
+        "console.log('Tests: 99 passed, 99 total');\n",
+    )
+    .unwrap();
+    k.commit_working_tree_if_dirty(&ws_path, "spoof test script")
+        .unwrap();
+
+    let prepared = match k.prepare_candidate_verification(aid, &recipe, 503).unwrap() {
+        PrepareVerifyResult::Ready(p) => *p,
+        PrepareVerifyResult::Blocked(o) => panic!("expected Ready, got Blocked({o:?})"),
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (prepared, mut vres) = rt
+        .block_on(Kernel::execute_prepared_verification(
+            prepared,
+            &LocalTrustedSandbox,
+        ))
+        .unwrap();
+    let proof = vres
+        .verified
+        .take()
+        .expect("spoofed script passes execution before entry_closure gate");
+    k.abort_prepared_verification_on_shutdown(prepared, true, 504)
+        .unwrap();
+
+    let rev_id = k.allocate_reviewer_attempt_id();
+    let rp = k
+        .record_review_with_proof(
+            ReviewRecord {
+                candidate_oid: proof.head_oid().to_string(),
+                tree_oid: proof.tree_oid().to_string(),
+                base_oid: proof.base_oid().to_string(),
+                policy_deps: *proof.policy_deps(),
+                author_attempt_id: aid,
+                reviewer_attempt: rev_id,
+                reviewer_session_id: "rev-f07".into(),
+                reviewer_family: "gemini".into(),
+                verdict: ReviewVerdict::Approved,
+                family_evidence: None,
+            },
+            Some("author-f07"),
+            505,
+        )
+        .unwrap()
+        .unwrap();
+
+    let err = match k.request_auto_merge(
+        wid,
+        aid,
+        proof,
+        rp,
+        Some("claude"),
+        &recipe,
+        Some(99),
+        None,
+        506,
+    ) {
+        Ok(_) => panic!("modifying scripts/test.js must be rejected by entry_closure anti-tamper"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("scripts/test.js"),
+        "expected scripts/test.js tamper reason, got: {err}"
+    );
+}

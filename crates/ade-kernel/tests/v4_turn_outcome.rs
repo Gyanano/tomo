@@ -2,17 +2,21 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
+use ade_harness::auto_select_sandbox;
 use ade_kernel::orchestrator::Kernel;
+use ade_kernel::VerificationRecipe;
 use ade_policy::arbiter::{
     self, AmendPolicy, AnswerQuestion, AuthenticatedHumanDecision,
 };
 use ade_policy::{CapSet, PresenceAttestation, PresenceProvider};
 use ade_proto::{
     ActionClass, ActionManifest, AnswerChoice, AskOption, AttemptEpoch, AttemptId, AttemptState,
-    AttentionKey, AttentionKind, AttentionScope, CompletionKind, EffectPhase,
-    KernelDomainEvent, OptionId, PolicyDecisionKind, Principal, RepoId, TargetRef, TrustLevel,
-    TurnDowngrade, TurnId, TurnOutcome, WaitReason, WorkItemId, WorkState,
+    AttentionKey, AttentionKind, AttentionScope, CompletionKind, DurableMergeIntent, EffectPhase,
+    KernelDomainEvent, MergeAuthorization, MergeOperationId, OptionId, PolicyDecisionKind,
+    Principal, RepoId, SandboxTier, TargetRef, TrustLevel, TurnDowngrade, TurnId, TurnOutcome,
+    VerifyOutcome, WaitReason, WorkItemId, WorkState,
 };
 use ade_workspace::CloneStrategy;
 use serde_json::json;
@@ -575,4 +579,194 @@ fn undeclared_and_malformed_outcomes_downgrade_to_ask_human() {
         .unwrap();
     assert!(matches!(o2, TurnOutcome::AskHuman { .. }));
     assert_eq!(d2, Some(TurnDowngrade::Malformed));
+}
+
+#[test]
+fn f01_answer_question_on_exhausted_budget_raises_budget_attention() {
+    let fx = Fixture::new();
+    let mut k = fx.open();
+    enable_autonomy(&mut k, true, false);
+    let (wid, aid) = mk_work_and_attempt(&mut k, TrustLevel::InternalDerived);
+
+    // Spend all remaining turns before answering without triggering refuse_turn beforehand.
+    let turns_to_spend = u64::from(
+        k.attempts[&aid]
+            .max_turns
+            .saturating_sub(k.attempts[&aid].turns_used),
+    )
+    .min(k.root_budget(wid).turns);
+    for i in 0..turns_to_spend {
+        let _ = k.admit_continue_turn(aid, 20 + i).unwrap();
+    }
+    assert!(
+        k.root_budget(wid).turns == 0 || k.attempts[&aid].turns_used >= k.attempts[&aid].max_turns
+    );
+
+    // Raise AskHuman.
+    let (outcome, downgrade) = k
+        .resolve_turn_outcome(
+            aid,
+            TurnId(1),
+            Some(json!({ "AskHuman": { "question": "Still proceed?" } })),
+            40,
+        )
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::AskHuman { .. }));
+    assert_eq!(downgrade, None);
+    let ask_id = k.pending_question(aid).unwrap().ask_id;
+
+    let terms = AnswerQuestion {
+        attempt_id: aid,
+        ask_id,
+        choice: AnswerChoice::FreeText("yes after top-up".into()),
+    };
+    let dec = decide(&mut k, &terms);
+    k.answer_question(dec, terms, 41).unwrap();
+
+    // Clarification closes, attempt stays WaitingHuman, and a blocking BudgetExhausted card
+    // is atomically raised in the same transaction so the attempt is never stranded.
+    assert!(k.pending_question(aid).is_none());
+    assert_eq!(k.attempts[&aid].state, AttemptState::WaitingHuman);
+    assert!(
+        k.open_attention_keys()
+            .any(|key| key.scope == AttentionScope::Attempt(aid)
+                && key.kind == AttentionKind::BudgetExhausted),
+        "expected open BudgetExhausted attention after answering with exhausted budget"
+    );
+    let answered_tx = k
+        .event_log()
+        .iter()
+        .rev()
+        .find(|e| matches!(e.payload, KernelDomainEvent::HumanAnswered { .. }))
+        .unwrap()
+        .transaction_id;
+    assert!(k.event_log().iter().any(|e| {
+        e.transaction_id == answered_tx
+            && matches!(
+                &e.payload,
+                KernelDomainEvent::AttentionRaised { attention }
+                    if attention.key.kind == AttentionKind::BudgetExhausted && attention.blocking
+            )
+    }));
+}
+
+#[tokio::test]
+async fn f04_protected_path_code_candidate_raises_manifest_approval_and_merges_after_approve() {
+    let fx = Fixture::new();
+    let mut k = fx.open();
+    enable_autonomy(&mut k, true, true);
+    let (_wid, aid) = mk_work_and_attempt(&mut k, TrustLevel::InternalDerived);
+    let ws = workspace_path(&k, aid);
+    std::fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    std::fs::write(ws.join(".github/workflows/ci.yml"), "name: ok\n").unwrap();
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-m", "update workflow"]);
+
+    let (outcome, downgrade) = k
+        .resolve_turn_outcome(
+            aid,
+            TurnId(1),
+            Some(json!({ "Complete": { "kind": "CodeCandidate" } })),
+            20,
+        )
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::AskHuman { .. }));
+    assert_eq!(downgrade, Some(TurnDowngrade::ProtectedPath));
+    assert_eq!(k.attempts[&aid].state, AttemptState::WaitingHuman);
+
+    // TurnOutcomeResolved must carry downgrade = ProtectedPath.
+    assert!(k.event_log().iter().any(|e| matches!(
+        e.payload,
+        KernelDomainEvent::TurnOutcomeResolved {
+            downgrade: Some(TurnDowngrade::ProtectedPath),
+            ..
+        }
+    )));
+
+    // Pending manifest approval must be ProtectedPathWrite (not a stray Clarification card).
+    let manifest = k.attempts[&aid]
+        .pending_manifest
+        .clone()
+        .expect("expected ProtectedPathWrite pending_manifest");
+    assert_eq!(manifest.action_class, ActionClass::ProtectedPathWrite);
+    assert!(manifest
+        .affected_paths
+        .iter()
+        .any(|p| p == ".github/workflows/ci.yml"));
+    assert!(k.pending_question(aid).is_none());
+    assert!(k.open_attention_keys().any(|key| {
+        key.scope == AttentionScope::Attempt(aid) && key.kind == AttentionKind::Approval
+    }));
+    assert!(!k.open_attention_keys().any(|key| {
+        key.scope == AttentionScope::Attempt(aid) && key.kind == AttentionKind::Clarification
+    }));
+
+    // Approving the card allows verify_and_merge to proceed and pass.
+    let approval = decide(
+        &mut k,
+        &arbiter::ApproveOneShot {
+            attempt_id: aid,
+            request_id: manifest.request_id,
+            expires_at_ms: 100_000,
+        },
+    );
+    let _ = k
+        .approve_one_shot(approval, aid, manifest.request_id, 100_000, 21)
+        .unwrap();
+    let sandbox = auto_select_sandbox(SandboxTier::NativeLightweight);
+    let recipe = VerificationRecipe::new(
+        "/bin/sh",
+        vec![
+            "-c".to_string(),
+            "test -f .github/workflows/ci.yml && echo 'test result: ok. 1 passed; 0 failed'"
+                .to_string(),
+        ],
+        Duration::from_secs(5),
+        Some(1),
+    );
+    assert_eq!(
+        k.verify_and_merge(aid, &recipe, sandbox.as_ref(), 22)
+            .await
+            .unwrap(),
+        VerifyOutcome::Passed
+    );
+}
+
+#[test]
+fn f05_open_merge_intent_blocks_policy_complete_noncode() {
+    let fx = Fixture::new();
+    let mut k = fx.open();
+    enable_autonomy(&mut k, false, true);
+    let (wid, aid) = mk_work_and_attempt(&mut k, TrustLevel::InternalDerived);
+
+    let intent = DurableMergeIntent {
+        merge_operation_id: MergeOperationId(901),
+        repo_instance_id: k.repo_instance_id.clone(),
+        canonical_target_identity: TargetRef("refs/heads/main".into()),
+        work_item_id: wid,
+        attempt_id: aid,
+        attempt_epoch: AttemptEpoch(1),
+        old_oid: "0000000000000000000000000000000000000000".into(),
+        candidate_oid: "1111111111111111111111111111111111111111".into(),
+        tree_oid: "2222222222222222222222222222222222222222".into(),
+        verification_context_digest: [0; 32],
+        review_proof_digest: None,
+        authorization_source: MergeAuthorization::Unattributed,
+        policy_deps: k.action_policy_deps(aid).unwrap(),
+    };
+    k.record_merge_intent(intent, 19).unwrap();
+    assert!(k.open_merge_intents().any(|i| i.work_item_id == wid));
+
+    let (outcome, downgrade) = k
+        .resolve_turn_outcome(
+            aid,
+            TurnId(1),
+            Some(json!({ "Complete": { "kind": "NonCode" } })),
+            20,
+        )
+        .unwrap();
+    assert!(matches!(outcome, TurnOutcome::AskHuman { .. }));
+    assert_eq!(downgrade, Some(TurnDowngrade::GuardFailed));
+    assert_eq!(k.work_items[&wid].winner_attempt_id, None);
+    assert_ne!(k.work_items[&wid].state, WorkState::Succeeded);
 }

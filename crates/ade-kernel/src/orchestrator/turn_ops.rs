@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use ade_policy::arbiter::{self, AuthenticatedHumanDecision, PolicyDecisionProof};
 use ade_policy::{prove_complete_noncode, prove_continue_turn, ContinueFacts, NonCodeFacts};
 use ade_proto::{
-    decode_turn_outcome, AnswerChoice, AskId, AskOption, AttemptId, AttemptState, AttentionKey,
-    AttentionKind, AttentionRequired, AttentionScope, AttentionStatus, CompleteKind,
-    CompletionKind, EffectPhase, EventEnvelope, KernelDomainEvent, OptionId, PolicyDecisionKind,
-    Principal, TargetRef, TrustLevel, TurnDowngrade, TurnId, TurnOutcome, WaitReason, WorkItemId,
-    WorkState, YieldTarget, MAX_ASK_QUESTION_BYTES,
+    decode_turn_outcome, ActionClass, ActionManifest, AnswerChoice, AskId, AskOption, AttemptId,
+    AttemptState, AttentionKey, AttentionKind, AttentionRequired, AttentionScope, AttentionStatus,
+    CompleteKind, CompletionKind, EffectPhase, EventEnvelope, KernelDomainEvent, OptionId,
+    PolicyDecisionKind, Principal, TargetRef, TrustLevel, TurnDowngrade, TurnId, TurnOutcome,
+    WaitReason, WorkItemId, WorkState, YieldTarget, MAX_ASK_QUESTION_BYTES,
 };
 use ade_workspace::{compute_working_tree_oid, git_stdout};
 use ade_proto::GitOpClass;
@@ -33,6 +33,7 @@ pub struct PendingQuestion {
 pub(super) struct TurnBook {
     pub(super) pending_questions: BTreeMap<AttemptId, PendingQuestion>,
     pub(super) answered_asks: BTreeMap<AskId, AnswerChoice>,
+    pub(super) undelivered_answers: BTreeMap<AttemptId, Vec<(AskId, AnswerChoice)>>,
     pub(super) last_outcomes: BTreeMap<AttemptId, (TurnId, TurnOutcome, Option<TurnDowngrade>)>,
     pub(super) next_ask_id: u64,
 }
@@ -130,6 +131,19 @@ impl Kernel {
                     {
                         self.turns.pending_questions.remove(&aid);
                     }
+                    self.turns
+                        .undelivered_answers
+                        .entry(aid)
+                        .or_default()
+                        .push((*ask_id, choice.clone()));
+                }
+            }
+            KernelDomainEvent::AttemptStateChanged {
+                to: AttemptState::Executing,
+                ..
+            } => {
+                if let Some(aid) = env.attempt_id {
+                    self.turns.undelivered_answers.remove(&aid);
                 }
             }
             _ => {}
@@ -138,6 +152,91 @@ impl Kernel {
 
     pub fn pending_question(&self, attempt_id: AttemptId) -> Option<&PendingQuestion> {
         self.turns.pending_questions.get(&attempt_id)
+    }
+
+    /// Returns human answers recorded while the attempt was blocked from resuming.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn pending_undelivered_answers(
+        &self,
+        attempt_id: AttemptId,
+    ) -> &[(AskId, AnswerChoice)] {
+        self.turns
+            .undelivered_answers
+            .get(&attempt_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// True when the clarification attention card for `(attempt_id, ask_id)` is still open.
+    pub(crate) fn is_clarification_open(&self, attempt_id: AttemptId, ask_id: AskId) -> bool {
+        let key = clarification_key(attempt_id, ask_id);
+        self.attention_index.get(&key) == Some(&AttentionStatus::Open)
+    }
+
+    /// True when answering `ask_id` would resume `attempt_id` into `Executing`.
+    pub(crate) fn will_resume_on_answer(&self, attempt_id: AttemptId, ask_id: AskId) -> bool {
+        let Some(a) = self.attempts.get(&attempt_id) else {
+            return false;
+        };
+        if a.state != AttemptState::WaitingHuman || a.state.is_terminal() {
+            return false;
+        }
+        if !self
+            .turns
+            .pending_questions
+            .get(&attempt_id)
+            .is_some_and(|q| q.ask_id == ask_id)
+        {
+            return false;
+        }
+        let key = clarification_key(attempt_id, ask_id);
+        if self.attention_index.get(&key) != Some(&AttentionStatus::Open) {
+            return false;
+        }
+        if self.has_other_open_blocking_attention(attempt_id, &key) {
+            return false;
+        }
+        if self
+            .attempt_has_effect_phase(attempt_id, |p| p == EffectPhase::Unknown)
+            .unwrap_or(true)
+        {
+            return false;
+        }
+        let kind = self.attempt_turn_kind(attempt_id);
+        self.plan_turn(attempt_id, kind, false).is_ok()
+    }
+
+    fn turn_budget_notice(
+        &mut self,
+        attempt_id: AttemptId,
+        wid: WorkItemId,
+        summary: String,
+        now_ms: u64,
+    ) -> Option<EventEnvelope> {
+        let scope = AttentionScope::Attempt(attempt_id);
+        let kind = AttentionKind::BudgetExhausted;
+        if self.open_attention_key(scope, kind, "").is_some() {
+            return None;
+        }
+        let key = self.attention_key(scope, kind, "");
+        Some(self.attempt_event(
+            attempt_id,
+            now_ms,
+            KernelDomainEvent::AttentionRaised {
+                attention: AttentionRequired {
+                    key,
+                    dedupe_key: format!("budget-exhausted:{}", attempt_id.0),
+                    reason: WaitReason::BudgetExhausted,
+                    blocking: true,
+                    work_item_id: Some(wid),
+                    attempt_id: Some(attempt_id),
+                    request_id: None,
+                    summary,
+                    manifest_digest_hex: None,
+                    protected_paths: Vec::new(),
+                },
+            },
+        ))
     }
 
     fn effective_execution_trust(&self, attempt_id: AttemptId) -> Result<TrustLevel, KernelError> {
@@ -386,6 +485,18 @@ impl Kernel {
             return Err((
                 TurnDowngrade::GuardFailed,
                 "attempt spec_revision drifted from work item".to_string(),
+            ));
+        }
+        if self
+            .open_merge_intents()
+            .any(|i| i.work_item_id == w.id)
+        {
+            return Err((
+                TurnDowngrade::GuardFailed,
+                format!(
+                    "work item {} has an unresolved merge intent requiring reconciliation",
+                    w.id.0
+                ),
             ));
         }
         if self
@@ -652,8 +763,58 @@ impl Kernel {
             None
         };
 
-        // If a mandatory guard fired, force AskHuman regardless of declared branch.
+        // If a mandatory guard fired, force human decision regardless of declared branch.
         if let Some((dg, detail)) = mandatory_guard {
+            if dg == TurnDowngrade::ProtectedPath {
+                let note = match decoded {
+                    Some(TurnOutcome::AskHuman { question, .. }) => question,
+                    _ => default_question(dg, &detail),
+                };
+                let ask_outcome = TurnOutcome::AskHuman {
+                    question: note.clone(),
+                    options: Vec::new(),
+                    recommended: None,
+                };
+                let policy_deps = self.action_policy_deps(attempt_id)?;
+                let req_id = self.next_request_id();
+                let lease_gen = self.workspaces.generation(captured.workspace_id).unwrap_or(1);
+                let manifest = ActionManifest {
+                    request_id: req_id,
+                    attempt_id,
+                    attempt_epoch: epoch,
+                    lease_generation: lease_gen,
+                    action_class: ActionClass::ProtectedPathWrite,
+                    exe_path: "tomo-driver".to_string(),
+                    exe_digest: [0; 32],
+                    argv: vec!["candidate-review".to_string(), captured.branch.clone()],
+                    cwd_rel: ".".to_string(),
+                    env_hash: [0; 32],
+                    tree_oid: captured.fetched.tree_oid.clone(),
+                    target_resource: target_ref.0.clone(),
+                    expected_old: Some(captured.base_oid.clone()),
+                    policy_deps,
+                    affected_paths: captured.protected_hits.clone(),
+                    identity: Default::default(),
+                };
+                let resolved_ev = self.attempt_event(
+                    attempt_id,
+                    now_ms,
+                    KernelDomainEvent::TurnOutcomeResolved {
+                        turn_id,
+                        outcome: ask_outcome.clone(),
+                        downgrade: Some(TurnDowngrade::ProtectedPath),
+                    },
+                );
+                self.emit(resolved_ev)?;
+                let _ = self.request_action_with_note(
+                    attempt_id,
+                    manifest,
+                    Some(bound_attention_note(&note)),
+                    now_ms,
+                )?;
+                self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
+                return Ok((ask_outcome, Some(TurnDowngrade::ProtectedPath)));
+            }
             if let Some(TurnOutcome::AskHuman {
                 question,
                 options,
@@ -1139,11 +1300,15 @@ impl Kernel {
             self.attempt_has_effect_phase(terms.attempt_id, |p| p == EffectPhase::Unknown)?;
         let can_resume =
             state == AttemptState::WaitingHuman && !other_blocking && !has_unknown_effect;
-        let next_turn_budget = if can_resume {
+        let (next_turn_budget, budget_refusal) = if can_resume {
             let kind = self.attempt_turn_kind(terms.attempt_id);
-            self.plan_turn(terms.attempt_id, kind, false).ok().map(|amt| (kind, amt))
+            match self.plan_turn(terms.attempt_id, kind, false) {
+                Ok(amt) => (Some((kind, amt)), None),
+                Err(e @ KernelError::BudgetExhausted { .. }) => (None, Some(e)),
+                Err(e) => return Err(e),
+            }
         } else {
-            None
+            (None, None)
         };
         let moves_to_executing = next_turn_budget.is_some();
 
@@ -1210,6 +1375,12 @@ impl Kernel {
                         winner_attempt_id: None,
                     },
                 ));
+            }
+        } else if let Some(refusal) = budget_refusal {
+            if let Some(notice) =
+                self.turn_budget_notice(terms.attempt_id, wid, refusal.to_string(), now_ms)
+            {
+                envs.push(notice);
             }
         }
 

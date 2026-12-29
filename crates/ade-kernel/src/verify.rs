@@ -84,6 +84,713 @@ pub fn check_auto_merge_anti_tamper(
     }
 }
 
+const MAX_ENTRY_CLOSURE_SCRIPTS: usize = 64;
+
+fn normalize_relative_path_preserve_case(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.contains('\0')
+        || raw.contains('*')
+        || raw.contains('?')
+        || raw.contains('[')
+        || raw.contains(']')
+        || raw.contains('$')
+        || raw.contains('`')
+    {
+        return None;
+    }
+    let replaced = raw.replace('\\', "/");
+    if replaced.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn join_base_dir(dir: &str, rel: &str) -> String {
+    if dir.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{dir}/{rel}")
+    }
+}
+
+fn resolve_rel_in_base_dir(dir: &str, raw: &str) -> Option<String> {
+    if raw.starts_with('/') || raw.contains('\0') {
+        return None;
+    }
+    let joined = join_base_dir(dir, raw);
+    normalize_relative_path_preserve_case(&joined)
+}
+
+fn git_exists_in_base(repo: &Path, base_oid: &str, rel: &str) -> bool {
+    let spec = format!("{base_oid}:{rel}");
+    git_stdout(repo, GitOpClass::ReadOnly, &["cat-file", "-e", &spec]).is_ok()
+}
+
+fn git_read_base_file(repo: &Path, base_oid: &str, rel: &str) -> Option<String> {
+    if !git_exists_in_base(repo, base_oid, rel) {
+        return None;
+    }
+    let spec = format!("{base_oid}:{rel}");
+    git_stdout(repo, GitOpClass::ReadOnly, &["show", &spec]).ok()
+}
+
+/// Tokenizes a conservative subset of shell commands (`cmd arg ... && cmd2 arg ...`).
+/// Returns `None` on dynamic expansions, pipes, redirects, semicolons, subshells, globs, or
+/// unclosed quotes so `compute_recipe_entry_closure` fails closed.
+fn tokenize_simple_shell_command(cmd: &str) -> Option<Vec<Vec<String>>> {
+    if cmd.trim().is_empty() {
+        return None;
+    }
+    let mut subcmds = Vec::new();
+    let mut cur_sub = Vec::new();
+    let mut cur_tok = String::new();
+    let mut in_tok = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+                continue;
+            }
+            if q == '"' && matches!(ch, '$' | '`' | '\\') {
+                return None;
+            }
+            if matches!(ch, '\n' | '\r' | '\0') {
+                return None;
+            }
+            cur_tok.push(ch);
+            continue;
+        }
+        match ch {
+            '\n' | '\r' | '\0' | '`' | '$' | '|' | ';' | '<' | '>' | '(' | ')' | '*' | '?'
+            | '{' | '}' | '\\' => return None,
+            '\'' | '"' => {
+                quote = Some(ch);
+                in_tok = true;
+            }
+            '&' => {
+                if chars.next() != Some('&') {
+                    return None;
+                }
+                if in_tok {
+                    cur_sub.push(std::mem::take(&mut cur_tok));
+                    in_tok = false;
+                }
+                if cur_sub.is_empty() {
+                    return None;
+                }
+                subcmds.push(std::mem::take(&mut cur_sub));
+            }
+            c if c.is_ascii_whitespace() => {
+                if in_tok {
+                    cur_sub.push(std::mem::take(&mut cur_tok));
+                    in_tok = false;
+                }
+            }
+            c => {
+                cur_tok.push(c);
+                in_tok = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if in_tok {
+        cur_sub.push(cur_tok);
+    }
+    if !cur_sub.is_empty() {
+        subcmds.push(cur_sub);
+    }
+    if subcmds.is_empty() {
+        None
+    } else {
+        Some(subcmds)
+    }
+}
+
+fn parse_pm_script_invocation(args: &[String]) -> Option<(Option<String>, Option<String>, Vec<String>)> {
+    let mut subpkg: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            // Check forwarded args aren't inline eval flags.
+            if args[i + 1..].iter().any(|x| matches!(x.as_str(), "-e" | "--eval" | "-p" | "--print")) {
+                return None;
+            }
+            break;
+        }
+        if matches!(a, "--prefix" | "--dir" | "--cwd" | "-C") {
+            let val = args.get(i + 1)?.trim();
+            subpkg = Some(val.to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a
+            .strip_prefix("--prefix=")
+            .or_else(|| a.strip_prefix("--dir="))
+            .or_else(|| a.strip_prefix("--cwd="))
+        {
+            subpkg = Some(val.trim().to_string());
+            i += 1;
+            continue;
+        }
+        if matches!(a, "--filter" | "-F" | "--shell" | "--config" | "-e" | "--eval")
+            || a.starts_with("--filter=")
+            || a.starts_with("--shell=")
+            || a.starts_with("--config=")
+        {
+            return None;
+        }
+        if a.starts_with('-') {
+            if matches!(a, "--silent" | "-s" | "--if-present" | "--no-color" | "--quiet" | "-q") {
+                i += 1;
+                continue;
+            }
+            return None;
+        }
+        positionals.push(a.to_string());
+        i += 1;
+    }
+    let dir_norm = match subpkg {
+        Some(ref d) => {
+            let n = normalize_relative_dir_preserve_case(d)?;
+            if n.is_empty() { None } else { Some(n) }
+        }
+        None => None,
+    };
+    let (script_name, rest) = if positionals.is_empty() {
+        (Some("test".to_string()), Vec::new())
+    } else if matches!(positionals[0].as_str(), "run" | "run-script") {
+        if positionals.len() < 2 {
+            return None;
+        }
+        (Some(positionals[1].clone()), positionals[2..].to_vec())
+    } else if matches!(positionals[0].as_str(), "test" | "t") {
+        (Some("test".to_string()), positionals[1..].to_vec())
+    } else if matches!(positionals[0].as_str(), "exec" | "dlx") {
+        (None, positionals[1..].to_vec())
+    } else {
+        (Some(positionals[0].clone()), positionals[1..].to_vec())
+    };
+    Some((dir_norm, script_name, rest))
+}
+
+fn include_if_exists(
+    repo: &Path,
+    base_oid: &str,
+    pkg_dir: &str,
+    candidates: &[&str],
+    closure: &mut BTreeSet<String>,
+) {
+    for c in candidates {
+        let rel = join_base_dir(pkg_dir, c);
+        if git_exists_in_base(repo, base_oid, &rel) {
+            closure.insert(rel);
+        }
+        if !pkg_dir.is_empty() && git_exists_in_base(repo, base_oid, c) {
+            closure.insert((*c).to_string());
+        }
+    }
+}
+
+fn handle_known_test_runner(
+    repo: &Path,
+    base_oid: &str,
+    pkg_dir: &str,
+    runner: &str,
+    args: &[String],
+    closure: &mut BTreeSet<String>,
+) -> Option<()> {
+    match runner {
+        "vitest" => include_if_exists(
+            repo,
+            base_oid,
+            pkg_dir,
+            &[
+                "vitest.config.js",
+                "vitest.config.ts",
+                "vitest.config.mjs",
+                "vitest.config.mts",
+                "vitest.config.cjs",
+                "vitest.config.cts",
+                "vite.config.js",
+                "vite.config.ts",
+                "vite.config.mjs",
+                "vite.config.mts",
+                "vite.config.cjs",
+                "vite.config.cts",
+            ],
+            closure,
+        ),
+        "jest" => include_if_exists(
+            repo,
+            base_oid,
+            pkg_dir,
+            &[
+                "jest.config.js",
+                "jest.config.ts",
+                "jest.config.mjs",
+                "jest.config.cjs",
+                "jest.config.json",
+            ],
+            closure,
+        ),
+        "mocha" => include_if_exists(
+            repo,
+            base_oid,
+            pkg_dir,
+            &[
+                ".mocharc.js",
+                ".mocharc.cjs",
+                ".mocharc.json",
+                ".mocharc.yml",
+                ".mocharc.yaml",
+            ],
+            closure,
+        ),
+        "pytest" => include_if_exists(
+            repo,
+            base_oid,
+            pkg_dir,
+            &["pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"],
+            closure,
+        ),
+        "ava" => {}
+        _ => return None,
+    }
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if matches!(a, "-c" | "--config" | "--tsconfig" | "--project" | "--require" | "-r") {
+            let val = args.get(i + 1)?;
+            let rel = resolve_rel_in_base_dir(pkg_dir, val)?;
+            if !git_exists_in_base(repo, base_oid, &rel) {
+                return None;
+            }
+            closure.insert(rel);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = a
+            .strip_prefix("--config=")
+            .or_else(|| a.strip_prefix("--tsconfig="))
+            .or_else(|| a.strip_prefix("--project="))
+            .or_else(|| a.strip_prefix("--require="))
+        {
+            let rel = resolve_rel_in_base_dir(pkg_dir, val)?;
+            if !git_exists_in_base(repo, base_oid, &rel) {
+                return None;
+            }
+            closure.insert(rel);
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if matches!(a, "run" | "watch" | "bench" | "list") {
+            i += 1;
+            continue;
+        }
+        if a.contains('/') || a.contains('.') {
+            let rel = resolve_rel_in_base_dir(pkg_dir, a)?;
+            if !git_exists_in_base(repo, base_oid, &rel) {
+                return None;
+            }
+            closure.insert(rel);
+        }
+        i += 1;
+    }
+    Some(())
+}
+
+fn expand_npm_script_closure(
+    repo: &Path,
+    base_oid: &str,
+    pkg_dir: &str,
+    script_name: &str,
+    visited: &mut BTreeSet<(String, String)>,
+    closure: &mut BTreeSet<String>,
+) -> Option<()> {
+    if visited.len() >= MAX_ENTRY_CLOSURE_SCRIPTS {
+        return None;
+    }
+    if !visited.insert((pkg_dir.to_string(), script_name.to_string())) {
+        return Some(());
+    }
+    let pkg_path = join_base_dir(pkg_dir, "package.json");
+    let pkg_text = git_read_base_file(repo, base_oid, &pkg_path)?;
+    closure.insert(pkg_path);
+    include_if_exists(repo, base_oid, pkg_dir, &[".npmrc"], closure);
+
+    let parsed: serde_json::Value = serde_json::from_str(&pkg_text).ok()?;
+    let scripts = parsed.get("scripts")?.as_object()?;
+    let cmd = scripts.get(script_name)?.as_str()?.trim();
+
+    if !script_name.starts_with("pre") && !script_name.starts_with("post") {
+        let pre = format!("pre{script_name}");
+        if scripts.contains_key(&pre) {
+            expand_npm_script_closure(repo, base_oid, pkg_dir, &pre, visited, closure)?;
+        }
+        let post = format!("post{script_name}");
+        if scripts.contains_key(&post) {
+            expand_npm_script_closure(repo, base_oid, pkg_dir, &post, visited, closure)?;
+        }
+    }
+
+    let subcmds = tokenize_simple_shell_command(cmd)?;
+    for tokens in subcmds {
+        if tokens.is_empty() {
+            return None;
+        }
+        let first = tokens[0].as_str();
+        // Fail closed on inline env overrides like `FOO=1 node ...`.
+        if first.contains('=') && !first.starts_with('-') && !first.starts_with('.') {
+            return None;
+        }
+        let cmd_base = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())?;
+        match cmd_base.as_str() {
+            "npm" | "pnpm" | "yarn" | "bun" => {
+                let (sub_dir_opt, sub_script_opt, rest) =
+                    parse_pm_script_invocation(&tokens[1..])?;
+                let next_dir = match sub_dir_opt {
+                    Some(d) => resolve_rel_in_base_dir(pkg_dir, &d)?,
+                    None => pkg_dir.to_string(),
+                };
+                match sub_script_opt {
+                    Some(sub_script) => expand_npm_script_closure(
+                        repo,
+                        base_oid,
+                        &next_dir,
+                        &sub_script,
+                        visited,
+                        closure,
+                    )?,
+                    None => {
+                        let runner = rest.first()?;
+                        let rbase = Path::new(runner)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_ascii_lowercase())?;
+                        handle_known_test_runner(
+                            repo,
+                            base_oid,
+                            &next_dir,
+                            &rbase,
+                            &rest[1..],
+                            closure,
+                        )?;
+                    }
+                }
+            }
+            "npx" => {
+                let mut idx = 1;
+                while idx < tokens.len() && matches!(tokens[idx].as_str(), "--no-install" | "--no") {
+                    idx += 1;
+                }
+                let runner = tokens.get(idx)?;
+                let rbase = Path::new(runner)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_ascii_lowercase())?;
+                handle_known_test_runner(
+                    repo,
+                    base_oid,
+                    pkg_dir,
+                    &rbase,
+                    &tokens[idx + 1..],
+                    closure,
+                )?;
+            }
+            "node" | "sh" | "bash" | "python" | "python3" | "tsx" | "ts-node" => {
+                let mut script_arg: Option<String> = None;
+                let mut i = 1;
+                while i < tokens.len() {
+                    let a = tokens[i].as_str();
+                    if matches!(a, "-e" | "--eval" | "-p" | "--print" | "-c" | "-m") {
+                        return None;
+                    }
+                    if matches!(a, "--require" | "-r" | "--loader" | "--import" | "--config" | "--tsconfig") {
+                        let val = tokens.get(i + 1)?;
+                        let rel = resolve_rel_in_base_dir(pkg_dir, val)?;
+                        if !git_exists_in_base(repo, base_oid, &rel) {
+                            return None;
+                        }
+                        closure.insert(rel);
+                        i += 2;
+                        continue;
+                    }
+                    if let Some(val) = a
+                        .strip_prefix("--require=")
+                        .or_else(|| a.strip_prefix("--loader="))
+                        .or_else(|| a.strip_prefix("--import="))
+                        .or_else(|| a.strip_prefix("--config="))
+                        .or_else(|| a.strip_prefix("--tsconfig="))
+                    {
+                        let rel = resolve_rel_in_base_dir(pkg_dir, val)?;
+                        if !git_exists_in_base(repo, base_oid, &rel) {
+                            return None;
+                        }
+                        closure.insert(rel);
+                        i += 1;
+                        continue;
+                    }
+                    if a.starts_with('-') {
+                        if matches!(
+                            a,
+                            "--test" | "--no-warnings" | "--experimental-vm-modules" | "-u" | "-e"
+                        ) {
+                            if a == "-e" {
+                                return None;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        return None;
+                    }
+                    if script_arg.is_none() {
+                        script_arg = Some(a.to_string());
+                    }
+                    i += 1;
+                }
+                let script = script_arg?;
+                let rel = resolve_rel_in_base_dir(pkg_dir, &script)?;
+                if !git_exists_in_base(repo, base_oid, &rel) {
+                    return None;
+                }
+                closure.insert(rel);
+            }
+            "vitest" | "jest" | "mocha" | "ava" | "pytest" => {
+                handle_known_test_runner(
+                    repo,
+                    base_oid,
+                    pkg_dir,
+                    &cmd_base,
+                    &tokens[1..],
+                    closure,
+                )?;
+            }
+            _ => {
+                if first.starts_with("./") || first.starts_with("../") || first.contains('/') {
+                    let rel = resolve_rel_in_base_dir(pkg_dir, first)?;
+                    if !git_exists_in_base(repo, base_oid, &rel) {
+                        return None;
+                    }
+                    closure.insert(rel);
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    for (idx, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '#' => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_toml_string_array(raw: &str) -> Option<Vec<String>> {
+    let trimmed = raw.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let mut items = Vec::new();
+    let mut chars = inner.chars().peekable();
+    loop {
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        let Some(&ch) = chars.peek() else {
+            break;
+        };
+        if ch != '"' && ch != '\'' {
+            return None;
+        }
+        let q = chars.next()?;
+        let mut s = String::new();
+        let mut closed = false;
+        for c in chars.by_ref() {
+            if c == q {
+                closed = true;
+                break;
+            }
+            if c == '\\' && q == '"' {
+                return None;
+            }
+            s.push(c);
+        }
+        if !closed {
+            return None;
+        }
+        items.push(s);
+        while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+            chars.next();
+        }
+        match chars.peek() {
+            Some(',') => {
+                chars.next();
+            }
+            None => break,
+            Some(_) => return None,
+        }
+    }
+    Some(items)
+}
+
+/// Extracts `[workspace].members` from `Cargo.toml`.
+/// - `Some(None)` if `[workspace].members` is absent (single-crate repo).
+/// - `Some(Some(list))` if explicit non-glob members were parsed cleanly.
+/// - `None` if syntax is unparseable or contains globs/dynamic entries (fail closed).
+fn parse_cargo_workspace_members(cargo_toml: &str) -> Option<Option<Vec<String>>> {
+    let mut in_workspace = false;
+    let mut collecting: Option<String> = None;
+    for raw_line in cargo_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if let Some(ref mut buf) = collecting {
+            buf.push(' ');
+            buf.push_str(line);
+            if line.contains(']') {
+                let members = parse_toml_string_array(buf)?;
+                if members
+                    .iter()
+                    .any(|m| m.contains('*') || m.contains('?') || m.contains('[') || m.contains('{'))
+                {
+                    return None;
+                }
+                return Some(Some(members));
+            }
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_workspace = line.trim_matches(|c| c == '[' || c == ']').trim() == "workspace";
+            continue;
+        }
+        if !in_workspace {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("members") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let val = val.trim();
+                if !val.starts_with('[') {
+                    return None;
+                }
+                if val.contains(']') {
+                    let members = parse_toml_string_array(val)?;
+                    if members.iter().any(|m| {
+                        m.contains('*') || m.contains('?') || m.contains('[') || m.contains('{')
+                    }) {
+                        return None;
+                    }
+                    return Some(Some(members));
+                }
+                collecting = Some(val.to_string());
+            }
+        }
+    }
+    if collecting.is_some() {
+        None
+    } else {
+        Some(None)
+    }
+}
+
+fn parse_cargo_package_build(cargo_toml: &str) -> Option<Option<String>> {
+    let mut in_package = false;
+    for raw_line in cargo_toml.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_package = line.trim_matches(|c| c == '[' || c == ']').trim() == "package";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("build") {
+            let rest = rest.trim_start();
+            if let Some(val) = rest.strip_prefix('=') {
+                let val = val.trim();
+                if val == "false" {
+                    return Some(None);
+                }
+                let q = val.chars().next()?;
+                if q != '"' && q != '\'' {
+                    return None;
+                }
+                let inner = val.strip_prefix(q)?.strip_suffix(q)?;
+                return Some(Some(inner.to_string()));
+            }
+        }
+    }
+    Some(None)
+}
+
+fn add_cargo_manifest_closure(
+    repo: &Path,
+    base_oid: &str,
+    crate_dir: &str,
+    closure: &mut BTreeSet<String>,
+) -> Option<()> {
+    let manifest = join_base_dir(crate_dir, "Cargo.toml");
+    let text = git_read_base_file(repo, base_oid, &manifest)?;
+    closure.insert(manifest);
+    for extra in [".cargo/config.toml", ".cargo/config", "build.rs"] {
+        let rel = join_base_dir(crate_dir, extra);
+        if git_exists_in_base(repo, base_oid, &rel) {
+            closure.insert(rel);
+        }
+    }
+    if let Some(custom_build) = parse_cargo_package_build(&text)? {
+        let rel = resolve_rel_in_base_dir(crate_dir, &custom_build)?;
+        if !git_exists_in_base(repo, base_oid, &rel) {
+            return None;
+        }
+        closure.insert(rel);
+    }
+    Some(())
+}
+
 /// Computes the verification recipe's entry closure against `base_oid` inside `repo`.
 /// Returns `None` (fail-closed -> `Manual`) whenever the closure cannot be determined reliably.
 pub fn compute_recipe_entry_closure(
@@ -98,28 +805,78 @@ pub fn compute_recipe_entry_closure(
         .file_name()
         .and_then(|n| n.to_str())
         .map(|s| s.to_ascii_lowercase())?;
-    let exists_in_base = |rel: &str| -> bool {
-        let spec = format!("{base_oid}:{rel}");
-        git_stdout(repo, GitOpClass::ReadOnly, &["cat-file", "-e", &spec]).is_ok()
-    };
     let mut closure = BTreeSet::new();
     match base.as_str() {
         "npm" | "pnpm" | "yarn" | "bun" => {
-            let subpkg = package_json_dir_for_recipe(recipe).ok()??;
-            let pkg_path = match subpkg {
-                Some(dir) => format!("{dir}/package.json"),
-                None => "package.json".to_string(),
-            };
-            if !exists_in_base(&pkg_path) {
-                return None;
+            let (subpkg, script_opt, rest) = parse_pm_script_invocation(&recipe.args)?;
+            let pkg_dir = subpkg.unwrap_or_default();
+            let mut visited = BTreeSet::new();
+            match script_opt {
+                Some(script_name) => {
+                    expand_npm_script_closure(
+                        repo,
+                        base_oid,
+                        &pkg_dir,
+                        &script_name,
+                        &mut visited,
+                        &mut closure,
+                    )?;
+                }
+                None => {
+                    let pkg_path = join_base_dir(&pkg_dir, "package.json");
+                    if git_exists_in_base(repo, base_oid, &pkg_path) {
+                        closure.insert(pkg_path);
+                    }
+                    let runner = rest.first()?;
+                    let rbase = Path::new(runner)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|s| s.to_ascii_lowercase())?;
+                    handle_known_test_runner(
+                        repo,
+                        base_oid,
+                        &pkg_dir,
+                        &rbase,
+                        &rest[1..],
+                        &mut closure,
+                    )?;
+                }
             }
-            closure.insert(pkg_path);
         }
         "cargo" => {
-            if !exists_in_base("Cargo.toml") {
-                return None;
+            let root_text = git_read_base_file(repo, base_oid, "Cargo.toml")?;
+            add_cargo_manifest_closure(repo, base_oid, "", &mut closure)?;
+            if git_exists_in_base(repo, base_oid, "Cargo.lock") {
+                closure.insert("Cargo.lock".to_string());
             }
-            closure.insert("Cargo.toml".to_string());
+            if let Some(members) = parse_cargo_workspace_members(&root_text)? {
+                for member in members {
+                    let mdir = normalize_relative_path_preserve_case(&member)?;
+                    add_cargo_manifest_closure(repo, base_oid, &mdir, &mut closure)?;
+                }
+            }
+            let mut i = 0;
+            while i < recipe.args.len() {
+                let a = recipe.args[i].as_str();
+                let manifest_opt = if a == "--manifest-path" {
+                    recipe.args.get(i + 1).map(String::as_str)
+                } else {
+                    a.strip_prefix("--manifest-path=")
+                };
+                if let Some(mp) = manifest_opt {
+                    let rel = normalize_relative_path_preserve_case(mp)?;
+                    let mdir = Path::new(&rel)
+                        .parent()
+                        .map(|p| p.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    add_cargo_manifest_closure(repo, base_oid, &mdir, &mut closure)?;
+                    if a == "--manifest-path" {
+                        i += 2;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
         }
         "sh" | "bash" | "node" | "python" | "python3" => {
             let script = recipe
@@ -127,10 +884,14 @@ pub fn compute_recipe_entry_closure(
                 .iter()
                 .find(|a| !a.starts_with('-') && a.contains('/'))
                 .or_else(|| recipe.args.iter().find(|a| !a.starts_with('-')))?;
-            if script.contains(' ') || !exists_in_base(script) {
+            if script.contains(' ') {
                 return None;
             }
-            closure.insert(script.clone());
+            let rel = normalize_relative_path_preserve_case(script)?;
+            if !git_exists_in_base(repo, base_oid, &rel) {
+                return None;
+            }
+            closure.insert(rel);
         }
         _ => return None,
     }
@@ -1042,5 +1803,158 @@ mod tests {
         assert!(!is_sandbox_launch_failure(Some(1), msg));
         assert!(!is_sandbox_launch_failure(Some(71), "test failed"));
         assert!(!is_sandbox_launch_failure(None, msg));
+    }
+
+    fn git_cmd(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn entry_closure_tracks_npm_scripts_configs_and_fails_closed_on_opaque_cmds() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        git_cmd(repo, &["init", "-b", "main"]);
+        git_cmd(repo, &["config", "user.name", "Test"]);
+        git_cmd(repo, &["config", "user.email", "t@local"]);
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::write(repo.join("scripts/test.js"), "console.log('ok');\n").unwrap();
+        std::fs::write(repo.join("scripts/helper.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(repo.join("vitest.config.ts"), "export default {};\n").unwrap();
+        std::fs::write(
+            repo.join("package.json"),
+            r#"{
+  "name": "demo",
+  "scripts": {
+    "test": "npm run inner && node scripts/test.js",
+    "inner": "sh ./scripts/helper.sh",
+    "vt": "vitest run",
+    "opaque": "node -e \"console.log(1)\"",
+    "piped": "node scripts/test.js | cat",
+    "envexp": "node $TARGET",
+    "missing": "node scripts/nope.js",
+    "envpfx": "FOO=1 node scripts/test.js"
+  }
+}"#,
+        )
+        .unwrap();
+        git_cmd(repo, &["add", "."]);
+        git_cmd(repo, &["commit", "-m", "init"]);
+        let base_oid = git_cmd(repo, &["rev-parse", "HEAD"]);
+
+        let test_recipe =
+            VerificationRecipe::new("npm", vec!["test".into()], Duration::from_secs(10), Some(1));
+        let closure = compute_recipe_entry_closure(repo, &base_oid, &test_recipe)
+            .expect("chained npm script closure should resolve");
+        assert_eq!(
+            closure,
+            vec![
+                "package.json".to_string(),
+                "scripts/helper.sh".to_string(),
+                "scripts/test.js".to_string(),
+            ]
+        );
+        // Candidate tampering with scripts/test.js must be caught.
+        assert!(matches!(
+            check_auto_merge_anti_tamper(
+                "",
+                &["scripts/test.js".into()],
+                &[],
+                Some(1),
+                Some(1),
+                Some(&closure),
+            ),
+            AutoMergeTamperStatus::Manual(_)
+        ));
+
+        let vt_recipe = VerificationRecipe::new(
+            "npm",
+            vec!["run".into(), "vt".into()],
+            Duration::from_secs(10),
+            Some(1),
+        );
+        assert_eq!(
+            compute_recipe_entry_closure(repo, &base_oid, &vt_recipe),
+            Some(vec![
+                "package.json".to_string(),
+                "vitest.config.ts".to_string(),
+            ])
+        );
+
+        for bad in ["opaque", "piped", "envexp", "missing", "envpfx"] {
+            let r = VerificationRecipe::new(
+                "npm",
+                vec!["run".into(), bad.into()],
+                Duration::from_secs(10),
+                Some(1),
+            );
+            assert_eq!(
+                compute_recipe_entry_closure(repo, &base_oid, &r),
+                None,
+                "script `{bad}` must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn entry_closure_tracks_cargo_workspace_and_fails_closed_on_globs() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        git_cmd(repo, &["init", "-b", "main"]);
+        git_cmd(repo, &["config", "user.name", "Test"]);
+        git_cmd(repo, &["config", "user.email", "t@local"]);
+        std::fs::create_dir_all(repo.join(".cargo")).unwrap();
+        std::fs::create_dir_all(repo.join("crates/a")).unwrap();
+        std::fs::write(repo.join(".cargo/config.toml"), "[build]\n").unwrap();
+        std::fs::write(repo.join("Cargo.lock"), "version = 3\n").unwrap();
+        std::fs::write(repo.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\n  \"crates/a\",\n]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("crates/a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("crates/a/build.rs"), "fn main() {}\n").unwrap();
+        git_cmd(repo, &["add", "."]);
+        git_cmd(repo, &["commit", "-m", "init"]);
+        let base_oid = git_cmd(repo, &["rev-parse", "HEAD"]);
+
+        let recipe =
+            VerificationRecipe::new("cargo", vec!["test".into()], Duration::from_secs(10), Some(1));
+        assert_eq!(
+            compute_recipe_entry_closure(repo, &base_oid, &recipe),
+            Some(vec![
+                ".cargo/config.toml".to_string(),
+                "Cargo.lock".to_string(),
+                "Cargo.toml".to_string(),
+                "build.rs".to_string(),
+                "crates/a/Cargo.toml".to_string(),
+                "crates/a/build.rs".to_string(),
+            ])
+        );
+
+        // Glob workspace members must fail closed (None).
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        git_cmd(repo, &["add", "Cargo.toml"]);
+        git_cmd(repo, &["commit", "-m", "glob"]);
+        let glob_oid = git_cmd(repo, &["rev-parse", "HEAD"]);
+        assert_eq!(compute_recipe_entry_closure(repo, &glob_oid, &recipe), None);
     }
 }

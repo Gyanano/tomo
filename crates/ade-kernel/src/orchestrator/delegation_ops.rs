@@ -30,11 +30,25 @@ pub struct ConsultRecord {
 pub(super) struct DelegationBook {
     pub(super) consults: BTreeMap<ConsultId, ConsultRecord>,
     pub(super) next_consult_id: u64,
+    /// Pairs an atomic `BudgetReserved(Teammate)` with its immediately following
+    /// `TeammateConsultStarted` so crash recovery settles the reservation too.
+    pending_teammate_reservations: BTreeMap<AttemptId, u64>,
 }
 
 impl Kernel {
     pub(super) fn fold_delegation(&mut self, env: &EventEnvelope) {
         match &env.payload {
+            KernelDomainEvent::BudgetReserved {
+                reservation_id,
+                kind: BudgetTurnKind::Teammate,
+                ..
+            } => {
+                if let Some(aid) = env.attempt_id {
+                    self.delegation
+                        .pending_teammate_reservations
+                        .insert(aid, *reservation_id);
+                }
+            }
             KernelDomainEvent::TeammateConsultStarted {
                 consult_id,
                 asker_attempt_id,
@@ -43,6 +57,10 @@ impl Kernel {
             } => {
                 self.delegation.next_consult_id =
                     self.delegation.next_consult_id.max(consult_id.0);
+                let reservation_id = self
+                    .delegation
+                    .pending_teammate_reservations
+                    .remove(asker_attempt_id);
                 self.delegation.consults.insert(
                     *consult_id,
                     ConsultRecord {
@@ -50,7 +68,7 @@ impl Kernel {
                         asker_attempt_id: *asker_attempt_id,
                         answerer_bot_id: answerer_bot_id.clone(),
                         effective_cap_bits: *effective_cap_bits,
-                        reservation_id: None,
+                        reservation_id,
                         finished: false,
                         succeeded: None,
                     },
@@ -572,8 +590,145 @@ impl Kernel {
         Ok(())
     }
 
+    /// Closes any consultations left open (`finished: false`) across a crash/restart (`B19`).
+    /// Emits `TeammateConsultFinished` with `succeeded: false`, folds `UntrustedExternal`
+    /// (fail-closed) into the asker's execution trust, and settles any in-memory reservation
+    /// still held. Returns the number of consults closed.
+    pub(crate) fn close_open_consults_on_mount(&mut self, now_ms: u64) -> Result<usize, KernelError> {
+        let open_ids: Vec<ConsultId> = self
+            .delegation
+            .consults
+            .iter()
+            .filter_map(|(cid, rec)| (!rec.finished).then_some(*cid))
+            .collect();
+        let mut closed = 0usize;
+        for cid in open_ids {
+            let Some(asker_id) = self.delegation.consults.get(&cid).map(|r| r.asker_attempt_id) else {
+                continue;
+            };
+            if !self.attempts.contains_key(&asker_id) {
+                continue;
+            }
+            self.finish_consult(
+                cid,
+                false,
+                TrustLevel::UntrustedExternal,
+                TurnUsage::default(),
+                now_ms,
+            )?;
+            closed += 1;
+        }
+        Ok(closed)
+    }
+
     /// Read-only view of a recorded consultation.
     pub fn consult(&self, consult_id: ConsultId) -> Option<&ConsultRecord> {
         self.delegation.consults.get(&consult_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestrator::NewWorkItem;
+    use ade_proto::{RepoId, TargetRef, TrustLevel};
+    use ade_workspace::CloneStrategy;
+    use std::process::Command;
+
+    #[test]
+    fn close_open_consults_on_mount_recovers_after_crash_and_unblocks_asker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.name", "Test"],
+            vec!["config", "user.email", "test@local"],
+        ] {
+            assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+        }
+        std::fs::write(repo.join("README.md"), "init\n").unwrap();
+        assert!(Command::new("git").current_dir(&repo).args(["add", "."]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&repo).args(["commit", "-m", "init"]).status().unwrap().success());
+
+        let wid;
+        let aid;
+        let cid;
+        {
+            let mut k = Kernel::new(
+                RepoId(1),
+                repo.clone(),
+                &state,
+                CloneStrategy::CowLocalNoHardlinks,
+                2,
+            )
+            .unwrap();
+            wid = k
+                .create_root_work_item(
+                    NewWorkItem {
+                        title: "consult recovery".into(),
+                        target_ref: TargetRef("refs/heads/main".into()),
+                        declared_trust: TrustLevel::HumanAuthored,
+                        dependencies: vec![],
+                        budget: RootBudget {
+                            turns: 10,
+                            tokens: 1_000_000,
+                            active_wall_ms: 1_000_000,
+                            spawns: 2,
+                            teammate_calls: 2,
+                        },
+                        plan_id: None,
+                        dispatch_origin: None,
+                        deferred_launch: None,
+                    },
+                    100,
+                )
+                .unwrap();
+            aid = k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 101).unwrap();
+            k.start_attempt(aid, 102).unwrap();
+            let (consult_id, _, _) = k
+                .admit_consult(aid, BotId("planner".into()), CapSet::CAP_READ_REPO, 103)
+                .unwrap();
+            cid = consult_id;
+            assert!(!k.consult(cid).unwrap().finished);
+        }
+
+        // Simulate crash/reopen with an unfinished consult: Kernel::new must automatically
+        // run close_open_consults_on_mount so ask_teammate is unblocked immediately on mount.
+        let mut reopened = Kernel::new(
+            RepoId(1),
+            repo,
+            &state,
+            CloneStrategy::CowLocalNoHardlinks,
+            2,
+        )
+        .unwrap();
+        let closed = reopened.close_open_consults_on_mount(105).unwrap();
+        assert_eq!(closed, 0, "mount already closed the open consult");
+        let rec = reopened.consult(cid).unwrap();
+        assert!(rec.finished);
+        assert_eq!(rec.succeeded, Some(false));
+        assert!(
+            rec.reservation_id.is_some(),
+            "replay must recover consult reservation_id"
+        );
+        assert!(
+            reopened
+                .budget
+                .reservation(wid, rec.reservation_id.unwrap())
+                .is_none(),
+            "close_open_consults_on_mount must settle the orphaned budget reservation"
+        );
+        assert_eq!(
+            reopened.attempts[&aid].execution_trust,
+            TrustLevel::UntrustedExternal
+        );
+
+        // Subsequent ask_teammate succeeds once the orphaned consult is closed.
+        let (cid2, _, _) = reopened
+            .admit_consult(aid, BotId("planner".into()), CapSet::CAP_READ_REPO, 106)
+            .unwrap();
+        assert_ne!(cid2, cid);
     }
 }

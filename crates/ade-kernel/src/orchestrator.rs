@@ -19,6 +19,16 @@ pub use interruption_ops::{
     InterruptOutcome, InterruptionCause, InterruptionTarget, ResumeNote, ResumeRequester,
     ResumedTurn,
 };
+/// Prepared post-merge closure events to persist in the same atomic WAL transaction as the
+/// winning merge commit (`F-06`).
+pub(super) struct PostMergeClosure {
+    pub(super) envelopes: Vec<EventEnvelope>,
+    pub(super) clear_attention_attempt_ids: Vec<u64>,
+    pub(super) siblings: Vec<(AttemptId, AttemptState)>,
+    pub(super) unblocked_work_items: Vec<WorkItemId>,
+}
+
+pub use merge_ops::POST_CAS_WAL_FAILURE_PREFIX;
 pub use rule_ops::{ApprovalCard, RuleProposal, SessionTerms};
 pub use turn_ops::PendingQuestion;
 
@@ -685,6 +695,8 @@ impl Kernel {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let _ = kernel.reconcile_merge_intents(mount_now_ms)?;
+        // B19: Close any consult left open by a prior crash so ask_teammate is never locked out.
+        let _ = kernel.close_open_consults_on_mount(mount_now_ms)?;
         Ok(kernel)
     }
 
@@ -1532,7 +1544,175 @@ impl Kernel {
         false
     }
 
-    /// Propagate failure/cancellation through DAG dependents (`DependencyUnsatisfiable` -> inbox).
+        /// Builds post-merge closure envelopes for a `WorkItem` that has just transitioned to
+    /// `Succeeded` with `winner_attempt_id`:
+    /// 1. Resolves open attention items on the winning attempt.
+    /// 2. Closes remaining non-terminal Best-of-N sibling attempts (skipping ancestors).
+    /// 3. Transitions every downstream `Blocked` DAG dependent whose dependencies are ALL
+    ///    `Succeeded` (including `work_item_id`) to `Runnable`.
+    ///
+    /// Callers append `envelopes` inside the SAME atomic WAL transaction as the winner commit,
+    /// then invoke `apply_post_merge_closure_state` after the WAL transaction succeeds.
+    pub(super) fn build_post_merge_closure(
+        &mut self,
+        work_item_id: WorkItemId,
+        winner_attempt_id: AttemptId,
+        target_ref: &TargetRef,
+        winner_rev: u64,
+        release_sibling_leases_immediately: bool,
+        now_ms: u64,
+    ) -> Result<PostMergeClosure, KernelError> {
+        let mut envelopes = Vec::new();
+        let mut clear_attention_attempt_ids = vec![winner_attempt_id.0];
+
+        // 1. Resolve open attention items on the winning attempt.
+        for key in self.wal.peek_open_attentions(winner_attempt_id)? {
+            envelopes.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(work_item_id),
+                Some(winner_attempt_id),
+                winner_rev,
+                winner_rev,
+                now_ms,
+                KernelDomainEvent::AttentionResolved {
+                    key,
+                    resolution: "verified-and-merged".to_string(),
+                },
+            ));
+        }
+
+        // 2. Cancel racing Best-of-N siblings (skipping WaitingChildren ancestors).
+        // When live drivers may still be running (`!release_sibling_leases_immediately`),
+        // transition siblings to `Cancelling` and HOLD their leases until stop confirmation!
+        let sibling_target_state = if release_sibling_leases_immediately {
+            AttemptState::Cancelled
+        } else {
+            AttemptState::Cancelling
+        };
+        let sibling_rows: Vec<(AttemptId, AttemptState, AttemptEpoch, u64)> = self
+            .attempts
+            .values()
+            .filter(|a| {
+                a.work_item_id == work_item_id
+                    && a.id != winner_attempt_id
+                    && !a.state.is_terminal()
+                    && !self.is_ancestor_attempt(a.id, winner_attempt_id)
+            })
+            .map(|a| (a.id, a.state, a.epoch, a.state_revision))
+            .collect();
+        let mut siblings = Vec::with_capacity(sibling_rows.len());
+        for (sib, prev_state, sib_epoch, sib_rev) in sibling_rows {
+            envelopes.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(work_item_id),
+                Some(sib),
+                sib_rev,
+                sib_rev + 1,
+                now_ms,
+                KernelDomainEvent::AttemptStateChanged {
+                    from: prev_state,
+                    to: sibling_target_state,
+                    epoch: sib_epoch,
+                    reason: None,
+                },
+            ));
+            if sibling_target_state == AttemptState::Cancelled {
+                clear_attention_attempt_ids.push(sib.0);
+                for key in self.wal.peek_open_attentions(sib)? {
+                    envelopes.push(self.build_envelope(
+                        Principal::Kernel,
+                        Some(target_ref.clone()),
+                        Some(work_item_id),
+                        Some(sib),
+                        sib_rev + 1,
+                        sib_rev + 1,
+                        now_ms,
+                        KernelDomainEvent::AttentionResolved {
+                            key,
+                            resolution: "sibling-cancelled-after-merge".to_string(),
+                        },
+                    ));
+                }
+            }
+            siblings.push((sib, sibling_target_state));
+        }
+
+        // 3. Unlock downstream DAG dependents whose dependencies are ALL Succeeded.
+        let now_runnable: Vec<(WorkItemId, TargetRef)> = self
+            .work_items
+            .values()
+            .filter(|w| {
+                w.id != work_item_id
+                    && w.state == WorkState::Blocked
+                    && w.dependencies.iter().all(|d| {
+                        *d == work_item_id
+                            || self
+                                .work_items
+                                .get(d)
+                                .map(|dw| dw.state == WorkState::Succeeded)
+                                .unwrap_or(false)
+                    })
+            })
+            .map(|w| (w.id, w.target_ref.clone()))
+            .collect();
+        let mut unblocked_work_items = Vec::with_capacity(now_runnable.len());
+        for (rid, rtgt) in now_runnable {
+            envelopes.push(self.build_envelope(
+                Principal::Kernel,
+                Some(rtgt),
+                Some(rid),
+                None,
+                1,
+                2,
+                now_ms,
+                KernelDomainEvent::WorkStateChanged {
+                    from: WorkState::Blocked,
+                    to: WorkState::Runnable,
+                    winner_attempt_id: None,
+                },
+            ));
+            unblocked_work_items.push(rid);
+        }
+
+        Ok(PostMergeClosure {
+            envelopes,
+            clear_attention_attempt_ids,
+            siblings,
+            unblocked_work_items,
+        })
+    }
+
+    /// Applies in-memory state transitions and lease releases corresponding to a committed
+    /// `PostMergeClosure`.
+    pub(super) fn apply_post_merge_closure_state(
+        &mut self,
+        target_ref: &TargetRef,
+        closure: &PostMergeClosure,
+        release_sibling_leases_immediately: bool,
+    ) -> Result<(), KernelError> {
+        for &(sib, sibling_target_state) in &closure.siblings {
+            self.merge_queue.remove(&self.repo_id, target_ref, sib);
+            if release_sibling_leases_immediately {
+                if let Some(sib_lease) = self.active_leases.remove(&sib) {
+                    let _ = self.workspaces.release_to_retained(sib_lease)?;
+                }
+            }
+            if let Some(sa) = self.attempts.get_mut(&sib) {
+                sa.state = sibling_target_state;
+                sa.state_revision += 1;
+            }
+        }
+        for &rid in &closure.unblocked_work_items {
+            if let Some(rw) = self.work_items.get_mut(&rid) {
+                rw.state = WorkState::Runnable;
+            }
+        }
+        Ok(())
+    }
+
+/// Propagate failure/cancellation through DAG dependents (`DependencyUnsatisfiable` -> inbox).
     pub fn mark_work_failed(
         &mut self,
         work_item_id: WorkItemId,
@@ -4718,59 +4898,42 @@ impl Kernel {
                 }
 
                 // F-12, F-23 & B21 WAL ordering: persist MergeReceiptRecorded + MergeCasCommitted +
-                // Integrated + winner + sibling closures in ONE atomic SQLite tx BEFORE deleting
-                // refs/tomo/merge-ops/<op> or syncing the checked-out working tree!
-                let winner_attn_keys = self.wal.peek_open_attentions(attempt_id)?;
-                let mut clear_ids = vec![attempt_id.0];
-                let mut batch_envs = Vec::new();
-                batch_envs.push(self.build_envelope(
-                    merge_actor.clone(),
-                    Some(target_ref.clone()),
-                    Some(wid),
-                    Some(attempt_id),
-                    rev_after_ver,
-                    rev_int,
-                    now_ms,
-                    KernelDomainEvent::MergeReceiptRecorded {
-                        merge_operation_id: op_id,
-                        old_oid: receipt.old_oid().to_string(),
-                        new_oid: receipt.new_oid().to_string(),
-                        tree_oid: receipt.tree_oid().to_string(),
-                        authorization_source,
-                    },
-                ));
-                batch_envs.push(self.build_envelope(
-                    Principal::Kernel,
-                    Some(target_ref.clone()),
-                    Some(wid),
-                    Some(attempt_id),
-                    rev_after_ver,
-                    rev_int,
-                    now_ms,
-                    KernelDomainEvent::MergeCasCommitted {
-                        old_oid: receipt.old_oid().to_string(),
-                        new_oid: receipt.new_oid().to_string(),
-                        tree_oid: receipt.tree_oid().to_string(),
-                        verification_id: receipt.verification_id().to_string(),
-                    },
-                ));
-                batch_envs.push(self.build_envelope(
-                    Principal::Kernel,
-                    Some(target_ref.clone()),
-                    Some(wid),
-                    Some(attempt_id),
-                    rev_int,
-                    rev_int,
-                    now_ms,
-                    KernelDomainEvent::AttemptStateChanged {
-                        from: AttemptState::ReadyToMerge,
-                        to: AttemptState::Integrated,
-                        epoch,
-                        reason: None,
-                    },
-                ));
-                for key in winner_attn_keys {
-                    batch_envs.push(self.build_envelope(
+                // Integrated + winner + post-merge closure (attentions, siblings, DAG unblocks)
+                // in ONE atomic SQLite tx BEFORE deleting refs/tomo/merge-ops/<op> or syncing the
+                // checked-out working tree!
+                let mut batch_envs = vec![
+                    self.build_envelope(
+                        merge_actor.clone(),
+                        Some(target_ref.clone()),
+                        Some(wid),
+                        Some(attempt_id),
+                        rev_after_ver,
+                        rev_int,
+                        now_ms,
+                        KernelDomainEvent::MergeReceiptRecorded {
+                            merge_operation_id: op_id,
+                            old_oid: receipt.old_oid().to_string(),
+                            new_oid: receipt.new_oid().to_string(),
+                            tree_oid: receipt.tree_oid().to_string(),
+                            authorization_source,
+                        },
+                    ),
+                    self.build_envelope(
+                        Principal::Kernel,
+                        Some(target_ref.clone()),
+                        Some(wid),
+                        Some(attempt_id),
+                        rev_after_ver,
+                        rev_int,
+                        now_ms,
+                        KernelDomainEvent::MergeCasCommitted {
+                            old_oid: receipt.old_oid().to_string(),
+                            new_oid: receipt.new_oid().to_string(),
+                            tree_oid: receipt.tree_oid().to_string(),
+                            verification_id: receipt.verification_id().to_string(),
+                        },
+                    ),
+                    self.build_envelope(
                         Principal::Kernel,
                         Some(target_ref.clone()),
                         Some(wid),
@@ -4778,83 +4941,46 @@ impl Kernel {
                         rev_int,
                         rev_int,
                         now_ms,
-                        KernelDomainEvent::AttentionResolved {
-                            key,
-                            resolution: "verified-and-merged".to_string(),
+                        KernelDomainEvent::AttemptStateChanged {
+                            from: AttemptState::ReadyToMerge,
+                            to: AttemptState::Integrated,
+                            epoch,
+                            reason: None,
                         },
-                    ));
-                }
-                batch_envs.push(self.build_envelope(
-                    Principal::Kernel,
-                    Some(target_ref.clone()),
-                    Some(wid),
-                    Some(attempt_id),
-                    1,
-                    2,
-                    now_ms,
-                    KernelDomainEvent::WorkStateChanged {
-                        from: prev_work_state,
-                        to: WorkState::Succeeded,
-                        winner_attempt_id: Some(attempt_id),
-                    },
-                ));
-
-                // F-07: Cancel racing Best-of-N siblings (skipping WaitingChildren ancestors).
-                // When live drivers may still be running (`!release_sibling_leases_immediately`),
-                // transition siblings to `Cancelling` and HOLD their leases until stop confirmation!
-                let sibling_target_state = if release_sibling_leases_immediately {
-                    AttemptState::Cancelled
-                } else {
-                    AttemptState::Cancelling
-                };
-                let siblings: Vec<(AttemptId, AttemptState, AttemptEpoch, u64)> = self
-                    .attempts
-                    .values()
-                    .filter(|a| {
-                        a.work_item_id == wid
-                            && a.id != attempt_id
-                            && !a.state.is_terminal()
-                            && !self.is_ancestor_attempt(a.id, attempt_id)
-                    })
-                    .map(|a| (a.id, a.state, a.epoch, a.state_revision))
-                    .collect();
-                for &(sib, prev_state, sib_epoch, sib_rev) in &siblings {
-                    batch_envs.push(self.build_envelope(
+                    ),
+                    self.build_envelope(
                         Principal::Kernel,
                         Some(target_ref.clone()),
                         Some(wid),
-                        Some(sib),
-                        sib_rev,
-                        sib_rev + 1,
+                        Some(attempt_id),
+                        1,
+                        2,
                         now_ms,
-                        KernelDomainEvent::AttemptStateChanged {
-                            from: prev_state,
-                            to: sibling_target_state,
-                            epoch: sib_epoch,
-                            reason: None,
+                        KernelDomainEvent::WorkStateChanged {
+                            from: prev_work_state,
+                            to: WorkState::Succeeded,
+                            winner_attempt_id: Some(attempt_id),
                         },
-                    ));
-                    if sibling_target_state == AttemptState::Cancelled {
-                        clear_ids.push(sib.0);
-                        for key in self.wal.peek_open_attentions(sib)? {
-                            batch_envs.push(self.build_envelope(
-                                Principal::Kernel,
-                                Some(target_ref.clone()),
-                                Some(wid),
-                                Some(sib),
-                                sib_rev + 1,
-                                sib_rev + 1,
-                                now_ms,
-                                KernelDomainEvent::AttentionResolved {
-                                    key,
-                                    resolution: "sibling-cancelled-after-merge".to_string(),
-                                },
-                            ));
-                        }
-                    }
+                    ),
+                ];
+
+                let closure = self.build_post_merge_closure(
+                    wid,
+                    attempt_id,
+                    &target_ref,
+                    rev_int,
+                    release_sibling_leases_immediately,
+                    now_ms,
+                )?;
+                batch_envs.extend(closure.envelopes.iter().cloned());
+                let tx_id = batch_envs[0].seq_id;
+                for env in &mut batch_envs {
+                    env.transaction_id = tx_id;
                 }
-                self.wal
-                    .append_events_and_clear_attentions_atomic(&batch_envs, &clear_ids)?;
+                self.wal.append_events_and_clear_attentions_atomic(
+                    &batch_envs,
+                    &closure.clear_attention_attempt_ids,
+                )?;
                 for env in batch_envs {
                     self.record_already_persisted(env);
                 }
@@ -4881,57 +5007,11 @@ impl Kernel {
                 if let Some(lease) = self.active_leases.remove(&attempt_id) {
                     let _ = self.workspaces.release_to_retained(lease)?;
                 }
-                for (sib, _, _, _) in siblings {
-                    self.merge_queue.remove(&self.repo_id, &target_ref, sib);
-                    if release_sibling_leases_immediately {
-                        if let Some(sib_lease) = self.active_leases.remove(&sib) {
-                            let _ = self.workspaces.release_to_retained(sib_lease)?;
-                        }
-                    }
-                    if let Some(sa) = self.attempts.get_mut(&sib) {
-                        sa.state = sibling_target_state;
-                        sa.state_revision += 1;
-                    }
-                }
-
-                // Unlock downstream DAG dependents whose deps are ALL Succeeded
-                let now_runnable: Vec<WorkItemId> = self
-                    .work_items
-                    .values()
-                    .filter(|w| {
-                        w.state == WorkState::Blocked
-                            && w.dependencies.iter().all(|d| {
-                                self.work_items
-                                    .get(d)
-                                    .map(|dw| dw.state == WorkState::Succeeded)
-                                    .unwrap_or(false)
-                            })
-                    })
-                    .map(|w| w.id)
-                    .collect();
-                for rid in now_runnable {
-                    let rtgt = if let Some(rw) = self.work_items.get_mut(&rid) {
-                        rw.state = WorkState::Runnable;
-                        Some(rw.target_ref.clone())
-                    } else {
-                        None
-                    };
-                    let e_unblock = self.build_envelope(
-                        Principal::Kernel,
-                        rtgt,
-                        Some(rid),
-                        None,
-                        1,
-                        2,
-                        now_ms,
-                        KernelDomainEvent::WorkStateChanged {
-                            from: WorkState::Blocked,
-                            to: WorkState::Runnable,
-                            winner_attempt_id: None,
-                        },
-                    );
-                    self.emit(e_unblock)?;
-                }
+                self.apply_post_merge_closure_state(
+                    &target_ref,
+                    &closure,
+                    release_sibling_leases_immediately,
+                )?;
 
                 Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Passed))
             }

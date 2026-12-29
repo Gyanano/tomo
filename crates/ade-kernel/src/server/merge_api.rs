@@ -206,6 +206,12 @@ pub(super) async fn on_review_finished(
                 .to_string(),
         )
         .await;
+        surface_manual_fallback(
+            state,
+            author,
+            &["review output missing required final-line TOMO_REVIEW_VERDICT".to_string()],
+        )
+        .await;
         return;
     };
 
@@ -528,7 +534,76 @@ pub(super) async fn on_review_finished(
             super::dispatch_unblocked_dag_launches(state).await;
         }
         Err(err) => {
-            surface_manual_fallback(state, author, &[err.to_string()]).await;
+            let msg = err.to_string();
+            if msg.contains(crate::orchestrator::POST_CAS_WAL_FAILURE_PREFIX) {
+                tracing::error!(
+                    work_item_id = wid.0,
+                    attempt_id = author.0,
+                    error = %msg,
+                    "auto-merge Git CAS succeeded but WAL commit failed; triggering in-process reconciliation"
+                );
+                append_attempt_log(
+                    state,
+                    author.0,
+                    format!(
+                        "[auto-merge] Git CAS succeeded but WAL commit failed; reconciling: {msg}"
+                    ),
+                )
+                .await;
+                let reconcile_res = {
+                    let mut k = state.kernel.lock().await;
+                    k.reconcile_merge_intents(now_ms())
+                };
+                match reconcile_res {
+                    Ok(ambiguous) if ambiguous.is_empty() => {
+                        append_attempt_log(
+                            state,
+                            author.0,
+                            "[auto-merge] Post-CAS merge reconciliation completed cleanly"
+                                .to_string(),
+                        )
+                        .await;
+                        super::dispatch_unblocked_dag_launches(state).await;
+                    }
+                    Ok(ambiguous) => {
+                        let ops = ambiguous
+                            .iter()
+                            .map(|id| id.0.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        tracing::warn!(
+                            work_item_id = wid.0,
+                            attempt_id = author.0,
+                            ambiguous_ops = %ops,
+                            "post-CAS merge reconciliation left ambiguous intents for human review"
+                        );
+                        append_attempt_log(
+                            state,
+                            author.0,
+                            format!(
+                                "[auto-merge] Post-CAS reconciliation raised MergeReconcile for op(s): {ops}"
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(rec_err) => {
+                        tracing::error!(
+                            work_item_id = wid.0,
+                            attempt_id = author.0,
+                            error = %rec_err,
+                            "post-CAS merge reconciliation failed; manual recovery required"
+                        );
+                        append_attempt_log(
+                            state,
+                            author.0,
+                            format!("[auto-merge] Post-CAS reconciliation failed: {rec_err}"),
+                        )
+                        .await;
+                    }
+                }
+            } else {
+                surface_manual_fallback(state, author, &[msg]).await;
+            }
         }
     }
 }

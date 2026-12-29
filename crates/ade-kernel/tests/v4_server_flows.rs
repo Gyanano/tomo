@@ -262,3 +262,104 @@ async fn resolve_merge_intent_rejects_wrong_token_and_never_closes_intent() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(state.kernel.lock().await.open_merge_intents().count(), 1);
 }
+
+#[tokio::test]
+async fn spawn_workers_refusal_preserves_bridge_token_for_complete_turn() {
+    let (tmp, state, _token, port) = setup_server();
+    let (aid, ws_path, epoch) = {
+        let mut k = state.kernel.lock().await;
+        let wid = k
+            .create_work_item(
+                "bridge token retention",
+                TargetRef("refs/heads/main".into()),
+                TrustLevel::HumanAuthored,
+                vec![],
+                3,
+                10,
+            )
+            .unwrap();
+        let aid = k
+            .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 11)
+            .unwrap();
+        let (_ws_id, ws_path) = k.start_attempt(aid, 12).unwrap();
+        let a = k.attempts.get_mut(&aid).unwrap();
+        a.active_turn_id = Some(ade_proto::TurnId(1));
+        a.active_driver_instance_id = Some(7);
+        (aid, ws_path, a.epoch)
+    };
+
+    let (bridge_token, _guard) = ade_kernel::server::register_worker_bridge_session(
+        &state,
+        aid,
+        epoch,
+        ade_proto::TurnId(1),
+        7,
+        "mock".into(),
+        ws_path,
+        tmp.path().join("state"),
+        tmp.path().join("repo"),
+        "bridge token retention".into(),
+        "test".into(),
+        None,
+        ade_proto::SandboxTier::LocalTrusted,
+        ade_proto::IsolationCapabilities::tier0_local("test", "test"),
+        false,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        None,
+    );
+
+    let mcp_call = |id: u64, name: &str, arguments: serde_json::Value| {
+        let router = build_router(state.clone());
+        let uri = format!("/api/v1/internal/mcp/worker-bridge/{bridge_token}");
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        });
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header(header::HOST, format!("127.0.0.1:{port}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+    };
+
+    // Invalid/oversized spawn_workers request must return isError=true without burning the token.
+    let (status, body) = mcp_call(
+        1,
+        "spawn_workers",
+        serde_json::json!({
+            "workers": [
+                { "prompt": "w1" },
+                { "prompt": "w2" },
+                { "prompt": "w3" },
+                { "prompt": "w4" },
+                { "prompt": "w5" },
+                { "prompt": "w6" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["result"]["isError"], true, "json: {json}");
+
+    // The same bridge token must still be accepted for complete_turn.
+    let (status, body) = mcp_call(
+        2,
+        "complete_turn",
+        serde_json::json!({ "kind": "code_candidate" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "token was wrongly consumed: {body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["result"]["isError"], false, "json: {json}");
+}

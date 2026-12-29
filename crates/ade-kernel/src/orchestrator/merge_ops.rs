@@ -13,8 +13,16 @@ use ade_proto::{
     MergeAuthorization, MergeOperationId, Principal, ReviewRecord, ReviewVerdict, TargetRef,
     TrustLevel, WaitReason, WorkItemId, WorkState,
 };
-use ade_workspace::{resolve_branch_ref, run_safe_git, sync_checked_out_branch_after_cas, PrivateIntegrationRepo};
+use ade_workspace::integration::MERGE_OP_REF_PREFIX;
+use ade_workspace::{
+    git_stdout, resolve_branch_ref, run_safe_git, sync_checked_out_branch_after_cas,
+    PrivateIntegrationRepo,
+};
 use sha2::{Digest, Sha256};
+
+/// Error message prefix returned when Git CAS succeeded but the follow-up WAL closure failed (`F-17`).
+pub const POST_CAS_WAL_FAILURE_PREFIX: &str =
+    "post-CAS WAL commit failed; merge intent requires reconciliation:";
 
 use super::{ActorStamp, Kernel};
 use crate::credentials::{MergeReceipt, ReviewProof, VerifiedCandidate};
@@ -712,12 +720,12 @@ impl Kernel {
         actor: ActorStamp,
         now_ms: u64,
     ) -> Result<MergeReceipt, KernelError> {
-        let (epoch, rev_from) = {
+        let (epoch, rev_from, prev_attempt_state) = {
             let a = self
                 .attempts
                 .get(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
-            (a.epoch, a.state_revision)
+            (a.epoch, a.state_revision, a.state)
         };
         let target_ref = proof.target_ref().clone();
         let op_id = self.allocate_merge_op_id();
@@ -781,15 +789,23 @@ impl Kernel {
         };
 
         // Step 3: persist MergeReceiptRecorded + MergeCasCommitted + Integrated + winner +
-        // completion_kind in ONE atomic WAL transaction.
+        // post-merge closure (attentions, siblings, DAG unblocks) in ONE atomic WAL transaction.
         let rev_int = rev_from + 1;
         let prev_work_state = self
             .work_items
             .get(&work_item_id)
             .map(|w| w.state)
             .unwrap_or(WorkState::Running);
-        let winner_attn_keys = self.wal.peek_open_attentions(attempt_id)?;
-        let mut batch_envs = Vec::with_capacity(4 + winner_attn_keys.len());
+        let post_cas_err = |err: KernelError| {
+            KernelError::InvalidState(format!(
+                "{POST_CAS_WAL_FAILURE_PREFIX} op={}, target={}, old_oid={}, new_oid={}, error={err}",
+                op_id.0,
+                target_ref.0,
+                receipt.old_oid(),
+                receipt.new_oid(),
+            ))
+        };
+        let mut batch_envs = Vec::with_capacity(4);
         batch_envs.push(self.build_envelope(
             actor,
             Some(target_ref.clone()),
@@ -830,27 +846,12 @@ impl Kernel {
             rev_int,
             now_ms,
             KernelDomainEvent::AttemptStateChanged {
-                from: AttemptState::ReadyToMerge,
+                from: prev_attempt_state,
                 to: AttemptState::Integrated,
                 epoch,
                 reason: None,
             },
         ));
-        for key in winner_attn_keys {
-            batch_envs.push(self.build_envelope(
-                Principal::Kernel,
-                Some(target_ref.clone()),
-                Some(work_item_id),
-                Some(attempt_id),
-                rev_int,
-                rev_int,
-                now_ms,
-                KernelDomainEvent::AttentionResolved {
-                    key,
-                    resolution: "verified-and-merged".to_string(),
-                },
-            ));
-        }
         batch_envs.push(self.build_envelope(
             Principal::Kernel,
             Some(target_ref.clone()),
@@ -865,12 +866,20 @@ impl Kernel {
                 winner_attempt_id: Some(attempt_id),
             },
         ));
+        let closure = self
+            .build_post_merge_closure(work_item_id, attempt_id, &target_ref, rev_int, true, now_ms)
+            .map_err(post_cas_err)?;
+        batch_envs.extend(closure.envelopes.iter().cloned());
         let tx_id = batch_envs[0].seq_id;
         for env in &mut batch_envs {
             env.transaction_id = tx_id;
         }
         self.wal
-            .append_events_and_clear_attentions_atomic(&batch_envs, &[attempt_id.0])?;
+            .append_events_and_clear_attentions_atomic(
+                &batch_envs,
+                &closure.clear_attention_attempt_ids,
+            )
+            .map_err(post_cas_err)?;
         for env in batch_envs {
             self.record_already_persisted(env);
         }
@@ -886,9 +895,18 @@ impl Kernel {
         if let Some(lease) = self.active_leases.remove(&attempt_id) {
             let _ = self.workspaces.release_to_retained(lease)?;
         }
+        self.apply_post_merge_closure_state(&target_ref, &closure, true)?;
 
         // Step 4: delete refs/tomo/merge-ops/<op> after WAL closure committed.
-        let _ = PrivateIntegrationRepo::delete_merge_op_ref(&self.authoritative_repo, op_id.0);
+        if let Err(err) =
+            PrivateIntegrationRepo::delete_merge_op_ref(&self.authoritative_repo, op_id.0)
+        {
+            tracing::warn!(
+                merge_operation_id = op_id.0,
+                error = %err,
+                "failed to delete merge-op marker ref after WAL closure"
+            );
+        }
         let _ = sync_checked_out_branch_after_cas(
             &self.authoritative_repo,
             &target_ref.0,
@@ -968,11 +986,11 @@ impl Kernel {
                         .get(&intent.work_item_id)
                         .map(|w| w.state)
                         .unwrap_or(WorkState::Running);
-                    let rev_from = self
+                    let (rev_from, prev_attempt_state) = self
                         .attempts
                         .get(&intent.attempt_id)
-                        .map(|a| a.state_revision)
-                        .unwrap_or(0);
+                        .map(|a| (a.state_revision, a.state))
+                        .unwrap_or((0, AttemptState::ReadyToMerge));
                     let rev_int = rev_from + 1;
 
                     let mut batch_envs = vec![self.build_envelope(
@@ -991,6 +1009,7 @@ impl Kernel {
                             authorization_source: intent.authorization_source,
                         },
                     )];
+                    let mut closure = None;
                     if !already_won {
                         batch_envs.push(self.build_envelope(
                             Principal::Kernel,
@@ -1016,7 +1035,7 @@ impl Kernel {
                             rev_int,
                             now_ms,
                             KernelDomainEvent::AttemptStateChanged {
-                                from: AttemptState::ReadyToMerge,
+                                from: prev_attempt_state,
                                 to: AttemptState::Integrated,
                                 epoch: intent.attempt_epoch,
                                 reason: None,
@@ -1036,12 +1055,27 @@ impl Kernel {
                                 winner_attempt_id: Some(intent.attempt_id),
                             },
                         ));
+                        let c = self.build_post_merge_closure(
+                            intent.work_item_id,
+                            intent.attempt_id,
+                            &intent.canonical_target_identity,
+                            rev_int,
+                            true,
+                            now_ms,
+                        )?;
+                        batch_envs.extend(c.envelopes.iter().cloned());
+                        closure = Some(c);
                     }
                     let tx_id = batch_envs[0].seq_id;
                     for env in &mut batch_envs {
                         env.transaction_id = tx_id;
                     }
-                    self.wal.append_events_atomic(&batch_envs)?;
+                    let clear_ids = closure
+                        .as_ref()
+                        .map(|c| c.clear_attention_attempt_ids.as_slice())
+                        .unwrap_or(&[]);
+                    self.wal
+                        .append_events_and_clear_attentions_atomic(&batch_envs, clear_ids)?;
                     for env in batch_envs {
                         self.record_already_persisted(env);
                     }
@@ -1054,6 +1088,13 @@ impl Kernel {
                             w.state = WorkState::Succeeded;
                             w.winner_attempt_id = Some(intent.attempt_id);
                             w.completion_kind = Some(CompletionKind::VerifiedMerge);
+                        }
+                        if let Some(ref c) = closure {
+                            self.apply_post_merge_closure_state(
+                                &intent.canonical_target_identity,
+                                c,
+                                true,
+                            )?;
                         }
                         let _ = self
                             .merge_queue
@@ -1117,6 +1158,41 @@ impl Kernel {
                 self.emit(env)?;
             }
             ambiguous.push(op_id);
+        }
+
+        // F-13: sweep orphan refs/tomo/merge-ops/<op> markers not belonging to any still-open
+        // intent (e.g. from prior post-WAL crashes or state resets).
+        let still_open: BTreeSet<u64> = self
+            .merge_ops
+            .open_intents
+            .keys()
+            .map(|id| id.0)
+            .collect();
+        if let Ok(listing) = git_stdout(
+            &self.authoritative_repo,
+            GitOpClass::ReadOnly,
+            &["for-each-ref", "--format=%(refname)", MERGE_OP_REF_PREFIX],
+        ) {
+            for line in listing.lines() {
+                let refname = line.trim();
+                let Some(id_str) = refname.strip_prefix(MERGE_OP_REF_PREFIX) else {
+                    continue;
+                };
+                let Ok(op_num) = id_str.parse::<u64>() else {
+                    continue;
+                };
+                if !still_open.contains(&op_num) {
+                    if let Err(err) =
+                        PrivateIntegrationRepo::delete_merge_op_ref(&self.authoritative_repo, op_num)
+                    {
+                        tracing::warn!(
+                            merge_operation_id = op_num,
+                            error = %err,
+                            "failed to sweep orphan merge-op marker ref"
+                        );
+                    }
+                }
+            }
         }
 
         Ok(ambiguous)
@@ -1206,6 +1282,8 @@ impl Kernel {
             .work_items
             .get(&intent.work_item_id)
             .is_some_and(|w| w.winner_attempt_id.is_some());
+        let mut closure = None;
+        let mut resolved_rev_int = None;
         if terms.mark_committed {
             // Preserve honest original authorization attribution — NEVER fabricate Human auth!
             let receipt_actor = self
@@ -1239,12 +1317,13 @@ impl Kernel {
                     .get(&intent.work_item_id)
                     .map(|w| w.state)
                     .unwrap_or(WorkState::Running);
-                let rev_from = self
+                let (rev_from, prev_attempt_state) = self
                     .attempts
                     .get(&intent.attempt_id)
-                    .map(|a| a.state_revision)
-                    .unwrap_or(0);
+                    .map(|a| (a.state_revision, a.state))
+                    .unwrap_or((0, AttemptState::ReadyToMerge));
                 let rev_int = rev_from + 1;
+                resolved_rev_int = Some(rev_int);
                 envs.push(self.build_envelope(
                     Principal::Kernel,
                     Some(intent.canonical_target_identity.clone()),
@@ -1269,7 +1348,7 @@ impl Kernel {
                     rev_int,
                     now_ms,
                     KernelDomainEvent::AttemptStateChanged {
-                        from: AttemptState::ReadyToMerge,
+                        from: prev_attempt_state,
                         to: AttemptState::Integrated,
                         epoch: intent.attempt_epoch,
                         reason: None,
@@ -1289,19 +1368,48 @@ impl Kernel {
                         winner_attempt_id: Some(intent.attempt_id),
                     },
                 ));
+                let c = self.build_post_merge_closure(
+                    intent.work_item_id,
+                    intent.attempt_id,
+                    &intent.canonical_target_identity,
+                    rev_int,
+                    true,
+                    now_ms,
+                )?;
+                envs.extend(c.envelopes.iter().cloned());
+                closure = Some(c);
             }
         }
 
-        self.append_atomic(envs)?;
+        let tx_id = envs[0].seq_id;
+        for env in &mut envs {
+            env.transaction_id = tx_id;
+        }
+        let clear_ids = closure
+            .as_ref()
+            .map(|c| c.clear_attention_attempt_ids.as_slice())
+            .unwrap_or(&[]);
+        self.wal
+            .append_events_and_clear_attentions_atomic(&envs, clear_ids)?;
+        for env in envs {
+            self.record_already_persisted(env);
+        }
         if terms.mark_committed && !already_won {
             if let Some(a) = self.attempts.get_mut(&intent.attempt_id) {
                 a.state = AttemptState::Integrated;
-                a.state_revision += 1;
+                a.state_revision = resolved_rev_int.unwrap_or(a.state_revision + 1);
             }
             if let Some(w) = self.work_items.get_mut(&intent.work_item_id) {
                 w.state = WorkState::Succeeded;
                 w.winner_attempt_id = Some(intent.attempt_id);
                 w.completion_kind = Some(CompletionKind::VerifiedMerge);
+            }
+            if let Some(ref c) = closure {
+                self.apply_post_merge_closure_state(
+                    &intent.canonical_target_identity,
+                    c,
+                    true,
+                )?;
             }
             let _ = self
                 .merge_queue

@@ -353,6 +353,37 @@ impl LiveProcessOpGuard {
             ops.insert(self.attempt_id, AttemptOpState::UnknownQuarantined);
         }
     }
+
+    /// Atomically transitions `expected` (e.g. `Running`) directly to `target` (e.g. `Starting`)
+    /// without passing through `Idle`, so no concurrent caller can steal the slot.
+    /// Returns `false` if the slot was no longer `expected` (e.g. `UnknownQuarantined`).
+    fn transition_to(&mut self, state: &AppState, target: AttemptOpState) -> bool {
+        self.finished = true;
+        let transitioned = if let Ok(mut ops) = self.attempt_ops.lock() {
+            if ops.get(&self.attempt_id).copied() == Some(self.expected) {
+                ops.insert(self.attempt_id, target);
+                if target == AttemptOpState::Starting || target == AttemptOpState::Running {
+                    if let Ok(mut gens) = state.attempt_op_gen.lock() {
+                        let g = gens.entry(self.attempt_id).or_insert(0);
+                        *g = g.wrapping_add(1);
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(if transitioned {
+                DriverStopState::ConfirmedStopped
+            } else {
+                DriverStopState::Unknown
+            });
+        }
+        transitioned
+    }
 }
 
 impl Drop for LiveProcessOpGuard {
@@ -4053,16 +4084,19 @@ pub struct WorkerBridgeSession {
     pub bridge: ServerKernelToolBridge,
     pub yielded_flag: Arc<AtomicBool>,
     pub cancel_tx: Option<oneshot::Sender<()>>,
+    pub(crate) alive: Arc<AtomicBool>,
 }
 
 /// RAII cleanup guard removing an ephemeral worker-bridge token when a turn exits.
 pub struct WorkerBridgeSessionGuard {
     map: Arc<std::sync::Mutex<BTreeMap<String, WorkerBridgeSession>>>,
     token: String,
+    alive: Arc<AtomicBool>,
 }
 
 impl Drop for WorkerBridgeSessionGuard {
     fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.map.lock() {
             guard.remove(&self.token);
         }
@@ -4107,6 +4141,7 @@ pub fn register_worker_bridge_session(
         parent_sandbox_iso: sandbox_iso,
         parent_ws_path: ws_path,
     };
+    let alive = Arc::new(AtomicBool::new(true));
     if let Ok(mut map) = state.worker_bridge_sessions.lock() {
         map.insert(
             token.clone(),
@@ -4114,12 +4149,14 @@ pub fn register_worker_bridge_session(
                 bridge,
                 yielded_flag,
                 cancel_tx,
+                alive: alive.clone(),
             },
         );
     }
     let guard = WorkerBridgeSessionGuard {
         map: state.worker_bridge_sessions.clone(),
         token: token.clone(),
+        alive,
     };
     (token, guard)
 }
@@ -4934,15 +4971,27 @@ async fn mcp_worker_bridge_route(
                         }))
                         .into_response()
                     }
-                    Err(e) => Json(serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": format!("error: {e}") }],
-                            "isError": true
+                    Err(e) => {
+                        // F-14: Restore the bridge token on validation/atomic refusal (0 children
+                        // spawned) as long as the turn is still live, so the model can still call
+                        // `complete_turn`, `ask_human`, or retry `spawn_workers`.
+                        if session.alive.load(Ordering::SeqCst)
+                            && !session.yielded_flag.load(Ordering::SeqCst)
+                        {
+                            if let Ok(mut m) = state.worker_bridge_sessions.lock() {
+                                m.entry(bridge_token).or_insert(session);
+                            }
                         }
-                    }))
-                    .into_response(),
+                        Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": format!("error: {e}") }],
+                                "isError": true
+                            }
+                        }))
+                        .into_response()
+                    }
                 };
             }
             if tool_name != "spawn_worker" {
@@ -5873,6 +5922,13 @@ fn spawn_attempt_driver_task(
         }
     };
     if !admitted_to_run {
+        if let Some(pre) = launch.pre_started_turn.take() {
+            let unused = TurnUsage {
+                tokens: Some(0),
+                ..TurnUsage::default()
+            };
+            settle_driver_turn(&mut *state.kernel.lock().await, attempt_id, pre, unused);
+        }
         let _ = stop_tx.send(DriverStopState::ConfirmedStopped);
         return;
     }
@@ -6924,183 +6980,116 @@ fn spawn_attempt_driver_task(
                 } else {
                     reply_text
                 };
-                if let Some(raw_outcome) = declared_outcome {
-                    let resolved = {
-                        let mut k = state.kernel.lock().await;
-                        match k.commit_working_tree_if_dirty(
-                            &launch.ws_path,
-                            &format!("tomo({}): {}", launch.driver_kind, launch.title),
-                        ) {
-                            Ok(committed) => {
-                                let prev_len = k.event_log().len();
-                                match k.resolve_turn_outcome(
-                                    attempt_id,
-                                    TurnId(u64::from(turn_num)),
-                                    Some(raw_outcome),
-                                    now_ms(),
-                                ) {
-                                    Ok((out, downgrade)) => {
-                                        let next_admitted = if matches!(
-                                            out,
-                                            ade_proto::TurnOutcome::Continue
-                                        ) && downgrade.is_none()
-                                        {
-                                            k.event_log()[prev_len..].iter().rev().find_map(
-                                                |env| match &env.payload {
-                                                    KernelDomainEvent::BudgetReserved {
-                                                        reservation_id,
-                                                        amount,
-                                                        ..
-                                                    } => Some(AdmittedTurn {
-                                                        reservation_id: *reservation_id,
-                                                        wall_ms: amount.active_wall_ms,
-                                                    }),
-                                                    _ => None,
-                                                },
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        Ok((committed, out, downgrade, next_admitted))
-                                    }
-                                    Err(err) => {
-                                        let msg = format!("Failed to resolve turn outcome: {err}");
-                                        let _ = k.escalate_attempt_to_human(
-                                            attempt_id,
-                                            WaitReason::FlakyOrInfra,
-                                            "resolve-turn-outcome-failed",
-                                            msg.clone(),
-                                            now_ms(),
-                                        );
-                                        Err(msg)
-                                    }
+                // F-03: Route BOTH declared and undeclared turns through `resolve_turn_outcome` so
+                // an undeclared turn downgrades to `AskHuman(Undeclared)` instead of recording a
+                // clean snapshot and feeding unfinished work into `on_candidate_ready`.
+                let resolved = {
+                    let mut k = state.kernel.lock().await;
+                    match k.commit_working_tree_if_dirty(
+                        &launch.ws_path,
+                        &format!("tomo({}): {}", launch.driver_kind, launch.title),
+                    ) {
+                        Ok(committed) => {
+                            let prev_len = k.event_log().len();
+                            match k.resolve_turn_outcome(
+                                attempt_id,
+                                TurnId(u64::from(turn_num)),
+                                declared_outcome,
+                                now_ms(),
+                            ) {
+                                Ok((out, downgrade)) => {
+                                    let next_admitted = if matches!(
+                                        out,
+                                        ade_proto::TurnOutcome::Continue
+                                    ) && downgrade.is_none()
+                                    {
+                                        k.event_log()[prev_len..].iter().rev().find_map(
+                                            |env| match &env.payload {
+                                                KernelDomainEvent::BudgetReserved {
+                                                    reservation_id,
+                                                    amount,
+                                                    ..
+                                                } => Some(AdmittedTurn {
+                                                    reservation_id: *reservation_id,
+                                                    wall_ms: amount.active_wall_ms,
+                                                }),
+                                                _ => None,
+                                            },
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    Ok((committed, out, downgrade, next_admitted))
                                 }
-                            }
-                            Err(err) => {
-                                let msg = format!("Workspace snapshot commit blocked: {err}");
-                                let _ = k.escalate_attempt_to_human(
-                                    attempt_id,
-                                    WaitReason::FlakyOrInfra,
-                                    "driver-commit-blocked",
-                                    msg.clone(),
-                                    now_ms(),
-                                );
-                                Err(msg)
+                                Err(err) => {
+                                    let msg = format!("Failed to resolve turn outcome: {err}");
+                                    let _ = k.escalate_attempt_to_human(
+                                        attempt_id,
+                                        WaitReason::FlakyOrInfra,
+                                        "resolve-turn-outcome-failed",
+                                        msg.clone(),
+                                        now_ms(),
+                                    );
+                                    Err(msg)
+                                }
                             }
                         }
-                    };
-                    match resolved {
-                        Ok((committed, out, downgrade, next_admitted)) => {
-                            let snap_note = if committed {
-                                "snapshot committed"
-                            } else {
-                                "working tree clean"
-                            };
-                            match (&out, downgrade) {
-                                (
-                                    ade_proto::TurnOutcome::Complete {
-                                        kind: ade_proto::CompleteKind::CodeCandidate,
-                                    },
-                                    None,
-                                ) => {
-                                    clean_snapshot_recorded = true;
-                                    record_clean_attempt_output(&state, attempt_id, Some(reply_text))
-                                        .await;
-                                }
-                                (ade_proto::TurnOutcome::Continue, None) => {
-                                    continue_next_turn = next_admitted;
-                                }
-                                (
-                                    ade_proto::TurnOutcome::Yield {
-                                        waiting_on: ade_proto::YieldTarget::Children,
-                                    },
-                                    None,
-                                ) => {
-                                    waits_for_children = true;
-                                }
-                                _ => {}
-                            }
-                            append_attempt_log(
-                                &state,
-                                attempt_id.0,
-                                format!(
-                                    "[status] Driver '{}' completed turn #{turn_num} in {elapsed_ms}ms; {snap_note}",
-                                    launch.driver_kind
-                                ),
-                            )
-                            .await;
-                        }
-                        Err(msg) => {
-                            append_attempt_log(&state, attempt_id.0, format!("[error] {msg}"))
-                                .await;
+                        Err(err) => {
+                            let msg = format!("Workspace snapshot commit blocked: {err}");
+                            let _ = k.escalate_attempt_to_human(
+                                attempt_id,
+                                WaitReason::FlakyOrInfra,
+                                "driver-commit-blocked",
+                                msg.clone(),
+                                now_ms(),
+                            );
+                            Err(msg)
                         }
                     }
-                } else {
-                    let commit_and_record = {
-                        let mut k = state.kernel.lock().await;
-                        match k.commit_working_tree_if_dirty(
-                            &launch.ws_path,
-                            &format!("tomo({}): {}", launch.driver_kind, launch.title),
-                        ) {
-                            Ok(committed) => {
-                                // F-10: Never swallow record_candidate_diff_and_attention errors!
-                                match k.record_candidate_diff_and_attention(
-                                    attempt_id,
-                                    reply_text,
-                                    now_ms(),
-                                ) {
-                                    Ok(_) => Ok(committed),
-                                    Err(err) => {
-                                        let msg = format!(
-                                            "Failed to record candidate diff/attention: {err}"
-                                        );
-                                        let _ = k.escalate_attempt_to_human(
-                                            attempt_id,
-                                            WaitReason::FlakyOrInfra,
-                                            "driver-record-diff-failed",
-                                            msg.clone(),
-                                            now_ms(),
-                                        );
-                                        Err(msg)
-                                    }
-                                }
+                };
+                match resolved {
+                    Ok((committed, out, downgrade, next_admitted)) => {
+                        let snap_note = if committed {
+                            "snapshot committed"
+                        } else {
+                            "working tree clean"
+                        };
+                        match (&out, downgrade) {
+                            (
+                                ade_proto::TurnOutcome::Complete {
+                                    kind: ade_proto::CompleteKind::CodeCandidate,
+                                },
+                                None,
+                            ) => {
+                                clean_snapshot_recorded = true;
+                                record_clean_attempt_output(&state, attempt_id, Some(reply_text))
+                                    .await;
                             }
-                            Err(err) => {
-                                let msg = format!("Workspace snapshot commit blocked: {err}");
-                                let _ = k.escalate_attempt_to_human(
-                                    attempt_id,
-                                    WaitReason::FlakyOrInfra,
-                                    "driver-commit-blocked",
-                                    msg.clone(),
-                                    now_ms(),
-                                );
-                                Err(msg)
+                            (ade_proto::TurnOutcome::Continue, None) => {
+                                continue_next_turn = next_admitted;
                             }
+                            (
+                                ade_proto::TurnOutcome::Yield {
+                                    waiting_on: ade_proto::YieldTarget::Children,
+                                },
+                                None,
+                            ) => {
+                                waits_for_children = true;
+                            }
+                            _ => {}
                         }
-                    };
-                    match commit_and_record {
-                        Ok(committed) => {
-                            clean_snapshot_recorded = true;
-                            record_clean_attempt_output(&state, attempt_id, Some(reply_text)).await;
-                            let snap_note = if committed {
-                                "snapshot committed"
-                            } else {
-                                "working tree clean"
-                            };
-                            append_attempt_log(
-                                &state,
-                                attempt_id.0,
-                                format!(
-                                    "[status] Driver '{}' completed turn #{turn_num} in {elapsed_ms}ms; {snap_note}",
-                                    launch.driver_kind
-                                ),
-                            )
-                            .await;
-                        }
-                        Err(msg) => {
-                            append_attempt_log(&state, attempt_id.0, format!("[error] {msg}"))
-                                .await;
-                        }
+                        append_attempt_log(
+                            &state,
+                            attempt_id.0,
+                            format!(
+                                "[status] Driver '{}' completed turn #{turn_num} in {elapsed_ms}ms; {snap_note}",
+                                launch.driver_kind
+                            ),
+                        )
+                        .await;
+                    }
+                    Err(msg) => {
+                        append_attempt_log(&state, attempt_id.0, format!("[error] {msg}")).await;
                     }
                 }
             }
@@ -7153,34 +7142,49 @@ fn spawn_attempt_driver_task(
 
         // F-03(B) & F-04(2): Release op state ONLY at the very end after WAL commits complete!
         if confirmed_stopped {
-            op_guard.finish_confirmed_stopped();
             if let Some(next_turn) = continue_next_turn {
-                if !state.shutting_down.load(Ordering::SeqCst) {
-                    if let Ok(mut next_guard) =
-                        reserve_attempt_op(&state, attempt_id, AttemptOpState::Starting)
-                    {
-                        next_guard.disarm();
-                        let next_launch = DriverTurnLaunch {
-                            attempt_id,
-                            turn_num: turn_num.saturating_add(1),
-                            ws_path: launch.ws_path,
-                            state_dir: launch.state_dir,
-                            auth_repo: launch.auth_repo,
-                            title: launch.title,
-                            original_prompt: launch.original_prompt,
-                            prompt: "Continue working toward completing the task. When finished, declare your turn outcome via `complete_turn`, `ask_human`, or `continue_turn`.".to_string(),
-                            last_diff_summary: launch.last_diff_summary,
-                            driver_kind: launch.driver_kind,
-                            bot_id: launch.bot_id,
-                            resume: current_resume,
-                            sandbox_tier: launch.sandbox_tier,
-                            sandbox_iso: launch.sandbox_iso,
-                            sandbox: None,
-                            pre_started_turn: Some(next_turn),
-                        };
-                        tokio::spawn(spawn_attempt_driver_task(state.clone(), next_launch));
-                    }
+                // F-18: Atomically transition Running -> Starting without passing through Idle,
+                // and settle the pre-started reservation if handing off is impossible.
+                let handed_off = if !state.shutting_down.load(Ordering::SeqCst) {
+                    op_guard.transition_to(&state, AttemptOpState::Starting)
+                } else {
+                    op_guard.finish_confirmed_stopped();
+                    false
+                };
+                if handed_off {
+                    let next_launch = DriverTurnLaunch {
+                        attempt_id,
+                        turn_num: turn_num.saturating_add(1),
+                        ws_path: launch.ws_path,
+                        state_dir: launch.state_dir,
+                        auth_repo: launch.auth_repo,
+                        title: launch.title,
+                        original_prompt: launch.original_prompt,
+                        prompt: "Continue working toward completing the task. When finished, declare your turn outcome via `complete_turn`, `ask_human`, or `continue_turn`.".to_string(),
+                        last_diff_summary: launch.last_diff_summary,
+                        driver_kind: launch.driver_kind,
+                        bot_id: launch.bot_id,
+                        resume: current_resume,
+                        sandbox_tier: launch.sandbox_tier,
+                        sandbox_iso: launch.sandbox_iso,
+                        sandbox: None,
+                        pre_started_turn: Some(next_turn),
+                    };
+                    tokio::spawn(spawn_attempt_driver_task(state.clone(), next_launch));
+                } else {
+                    let unused = TurnUsage {
+                        tokens: Some(0),
+                        ..TurnUsage::default()
+                    };
+                    settle_driver_turn(
+                        &mut *state.kernel.lock().await,
+                        attempt_id,
+                        next_turn,
+                        unused,
+                    );
                 }
+            } else {
+                op_guard.finish_confirmed_stopped();
             }
             if waits_for_children {
                 // The children may have finished while this turn was still running.
@@ -8880,7 +8884,11 @@ async fn start_readonly_review_for_attempt_inner(
         let review_prompt = format!(
             "Perform a concise, strictly read-only code review of the changes in this workspace for task '{work_title}'. \
              Inspect `git status`, `git log -n 3`, and `git diff HEAD~1..HEAD` (plus `git diff HEAD` if dirty). \
-             Do NOT edit files, commit, or run destructive commands. Report concrete bugs, edge cases, security issues, and a brief verdict."
+             Do NOT edit files, commit, or run destructive commands. Report concrete bugs, edge cases, and security issues. \
+             Conclude with an exact final line containing ONLY one of:\n\
+             TOMO_REVIEW_VERDICT: approved\n\
+             TOMO_REVIEW_VERDICT: changes_requested\n\
+             Do not add punctuation, backticks, or any text after that final line."
         );
         let settings_snap = state_clone.settings.read().await.clone();
         let (binary_override, keep_user_mcp, auto_system_proxy, proxy_env_overrides) =

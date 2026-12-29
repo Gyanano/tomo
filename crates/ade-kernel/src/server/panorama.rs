@@ -108,17 +108,27 @@ pub(super) async fn get_panorama(
             task.producer.clone()
         };
 
-        let mut primary_bot_id: Option<String> = match &producer {
-            PanoramaProducer::Bot { bot_id, .. } => Some(bot_id.0.clone()),
-            _ => None,
-        };
+        // F-10: Attribute load to the executing attempt's bot_id first (preferring the latest
+        // active attempt, then latest attempt with a bot_id), falling back to producer's bot_id
+        // only when no attempt has a bot_id — matching `web/src/lib/panorama.ts`.
+        let mut active_attempt_bot_id: Option<String> = None;
+        let mut latest_attempt_bot_id: Option<String> = None;
 
         let mut attempts_out: Vec<serde_json::Value> = Vec::with_capacity(task.attempts.len());
         for att in &task.attempts {
             let (att_bot_id, att_driver, att_model, att_effort) =
                 enrich_attempt_meta(att.attempt_id.0, &attempt_meta, &settings);
-            if primary_bot_id.is_none() {
-                primary_bot_id = att_bot_id.clone();
+            if let Some(ref bid) = att_bot_id {
+                latest_attempt_bot_id = Some(bid.clone());
+                let st = format!("{:?}", att.state).to_ascii_lowercase();
+                if st.contains("wait")
+                    || st.contains("run")
+                    || st.contains("exec")
+                    || st.contains("verif")
+                    || st.contains("integrat")
+                {
+                    active_attempt_bot_id = Some(bid.clone());
+                }
             }
             let workers_out: Vec<serde_json::Value> = att
                 .workers
@@ -150,6 +160,13 @@ pub(super) async fn get_panorama(
                 "reasoning_effort": att_effort,
             }));
         }
+
+        let primary_bot_id: Option<String> = active_attempt_bot_id
+            .or(latest_attempt_bot_id)
+            .or_else(|| match &producer {
+                PanoramaProducer::Bot { bot_id, .. } => Some(bot_id.0.clone()),
+                _ => None,
+            });
 
         if let Some(ref bid) = primary_bot_id {
             if let Some(acc) = bot_loads.get_mut(bid) {
@@ -284,5 +301,77 @@ mod tests {
         assert_eq!(task["archived"], false);
         assert_eq!(task["attempts"][0]["driver"], bot.driver);
         assert_eq!(json["totals"]["all"], 1);
+    }
+
+    #[tokio::test]
+    async fn panorama_attributes_load_to_executing_attempt_bot_over_producer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(&tmp);
+        let bots = state.settings.read().await.bots.clone();
+        assert!(bots.len() >= 2, "test settings must have at least two bots");
+        let producer_bot = &bots[0];
+        let executor_bot = &bots[1];
+
+        let (wid, ids) = seed_work_item(&state, 1).await;
+        let aid = ids[0];
+        let _ws_path = state.kernel.lock().await.start_attempt(aid, 102).unwrap().1;
+
+        state.attempt_meta.write().await.insert(
+            aid.0,
+            AttemptRuntimeMeta {
+                attempt_id: aid.0,
+                work_item_id: wid,
+                title: "delegated by bot A to bot B".into(),
+                prompt: "p".into(),
+                driver: executor_bot.driver.clone(),
+                sandbox_tier: "NativeLightweight".into(),
+                workspace_id: None,
+                workspace_path: None,
+                session_id: None,
+                turns_used: 1,
+                started_at_ms: 1,
+                elapsed_ms: 10,
+                verify_program: None,
+                verify_args: Vec::new(),
+                bot_id: Some(executor_bot.id.clone()),
+                bot_name: Some(executor_bot.name.clone()),
+                bot_role: None,
+                bot_avatar: None,
+                reviewer_bot_id: None,
+                updated_at_ms: 10,
+                state_revision: None,
+            },
+        );
+        let mut evs = state.kernel.lock().await.event_log().to_vec();
+        for ev in &mut evs {
+            if let ade_proto::KernelDomainEvent::WorkItemCreated {
+                dispatch_origin, ..
+            } = &mut ev.payload
+            {
+                *dispatch_origin = Some(ade_proto::DispatchOrigin {
+                    plan_id: 1,
+                    owner_bot_id: ade_proto::BotId(producer_bot.id.clone()),
+                    owner_work_item_id: None,
+                    origin_command_id: 1,
+                    plan_digest: [0u8; 32],
+                });
+            }
+        }
+        *state.views.write().await = ProjectedViews::rebuild_from(&evs);
+
+        let req = Request::builder()
+            .uri("/api/v1/query/panorama")
+            .header(header::HOST, format!("127.0.0.1:{TEST_PORT}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let (status, json) = read_json(build_router(state).oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+
+        assert_eq!(json["tasks"][0]["bot_id"], executor_bot.id);
+        let team = json["team"].as_array().unwrap();
+        let prod_entry = team.iter().find(|e| e["bot_id"] == producer_bot.id).unwrap();
+        let exec_entry = team.iter().find(|e| e["bot_id"] == executor_bot.id).unwrap();
+        assert_eq!(prod_entry["active"], 0);
+        assert_eq!(exec_entry["active"], 1);
     }
 }

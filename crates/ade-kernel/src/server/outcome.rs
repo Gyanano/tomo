@@ -51,8 +51,28 @@ pub(super) async fn run(
         ));
     };
 
+    let will_resume = {
+        let k = state.kernel.lock().await;
+        k.will_resume_on_answer(attempt_id, ask_id)
+    };
+    let mut prepared_launch = if will_resume {
+        Some(prepare_answered_question_turn(state, attempt_id).await?)
+    } else {
+        None
+    };
+
     let (resumed, prompt_text) = {
         let mut k = state.kernel.lock().await;
+        if will_resume {
+            reject_if_shutting_down(state)?;
+        }
+        // Fail closed if the attempt became resumable between the preflight check and commit.
+        if !will_resume && k.will_resume_on_answer(attempt_id, ask_id) {
+            return Err((
+                StatusCode::CONFLICT,
+                "attempt state changed while answering; retry".to_string(),
+            ));
+        }
         let ts = now_ms();
         let pending_opt = k
             .pending_question(attempt_id)
@@ -70,6 +90,19 @@ pub(super) async fn run(
             .attempts
             .get(&attempt_id)
             .is_some_and(|a| a.state == AttemptState::Executing);
+        if resumed {
+            if let Some(prep) = prepared_launch.as_mut() {
+                prep.op_guard.mark_side_effects_started();
+                if let Some(a) = k.attempts.get(&attempt_id) {
+                    prep.turn_num = a.turns_used.saturating_add(1);
+                    prep.resume_session = a
+                        .session_ref
+                        .clone()
+                        .filter(|s| session_matches_driver(s, &prep.meta.driver));
+                    prep.diff = a.last_diff_summary.clone();
+                }
+            }
+        }
         let prompt_text = format_answer_prompt(pending_opt.as_ref(), &choice);
         (resumed, prompt_text)
     };
@@ -86,7 +119,9 @@ pub(super) async fn run(
     .await;
 
     if resumed {
-        launch_answered_question_turn(state.clone(), attempt_id, prompt_text).await?;
+        if let Some(prep) = prepared_launch {
+            launch_answered_question_turn(state.clone(), attempt_id, prompt_text, prep).await;
+        }
     }
 
     Ok(Json(serde_json::json!({
@@ -127,12 +162,23 @@ fn format_answer_prompt(
     }
 }
 
-async fn launch_answered_question_turn(
-    state: AppState,
+struct PreparedAnswerLaunch {
+    op_guard: OpReserveGuard,
+    meta: AttemptRuntimeMeta,
+    sandbox: Box<dyn SandboxProvider>,
+    auth_repo: PathBuf,
+    state_dir: PathBuf,
+    ws_path: PathBuf,
+    turn_num: u32,
+    resume_session: Option<SessionRef>,
+    diff: Option<String>,
+}
+
+async fn prepare_answered_question_turn(
+    state: &AppState,
     attempt_id: AttemptId,
-    prompt_text: String,
-) -> Result<(), HttpError> {
-    let launch = interruption::load_launch_note(&state, attempt_id)
+) -> Result<PreparedAnswerLaunch, HttpError> {
+    let launch = interruption::load_launch_note(state, attempt_id)
         .await
         .ok_or_else(|| {
             (
@@ -143,26 +189,32 @@ async fn launch_answered_question_turn(
                 ),
             )
         })?;
-    let mut meta = launch.meta;
-    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
+    let meta = launch.meta;
+    let op_guard = reserve_attempt_op(state, attempt_id, AttemptOpState::Starting)?;
+    if state.active_reviews.lock().await.contains(&attempt_id.0) {
+        return Err((
+            StatusCode::CONFLICT,
+            "cannot resume while cross-review is running for this attempt".to_string(),
+        ));
+    }
+
     let requested_tier =
         parse_sandbox_tier(&meta.sandbox_tier).unwrap_or(SandboxTier::NativeLightweight);
-    let trust = {
+    let (auth_repo, trust, turn_num, ws_path, state_dir, resume_session, diff) = {
         let k = state.kernel.lock().await;
-        k.execution_trust(attempt_id).map_err(http_error)?
-    };
-    let sandbox = select_admitted_sandbox(requested_tier, trust)?;
-    let (tier, iso) = (sandbox.tier(), sandbox.capabilities());
-
-    let mut op_guard = reserve_attempt_op(&state, attempt_id, AttemptOpState::Starting)?;
-    let (turn_num, ws_path, state_dir, resume_session, diff) = {
-        let k = state.kernel.lock().await;
+        reject_if_shutting_down(state)?;
         let a = k.attempts.get(&attempt_id).ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
                 format!("attempt {} not found", attempt_id.0),
             )
         })?;
+        let own = k.execution_trust(attempt_id).map_err(http_error)?;
+        let work_trust = k
+            .work_items
+            .get(&a.work_item_id)
+            .map(|w| w.trust)
+            .unwrap_or(TrustLevel::UntrustedExternal);
         let ws_id = a.workspace_id.ok_or_else(|| {
             (
                 StatusCode::CONFLICT,
@@ -184,6 +236,8 @@ async fn launch_answered_question_turn(
             .clone()
             .filter(|s| session_matches_driver(s, &meta.driver));
         (
+            k.authoritative_repo.clone(),
+            TrustLevel::min_trust(own, work_trust),
             a.turns_used.saturating_add(1),
             ws_path,
             k.state_dir().to_path_buf(),
@@ -191,39 +245,60 @@ async fn launch_answered_question_turn(
             a.last_diff_summary.clone(),
         )
     };
-    meta.sandbox_tier = sandbox_tier_label(tier).to_string();
-    meta.workspace_path = Some(ws_path.to_string_lossy().to_string());
-    meta.updated_at_ms = now_ms();
+    let sandbox = select_admitted_sandbox(requested_tier, trust)?;
+
+    Ok(PreparedAnswerLaunch {
+        op_guard,
+        meta,
+        sandbox,
+        auth_repo,
+        state_dir,
+        ws_path,
+        turn_num,
+        resume_session,
+        diff,
+    })
+}
+
+async fn launch_answered_question_turn(
+    state: AppState,
+    attempt_id: AttemptId,
+    prompt_text: String,
+    mut prep: PreparedAnswerLaunch,
+) {
+    let (tier, iso) = (prep.sandbox.tier(), prep.sandbox.capabilities());
+    prep.meta.sandbox_tier = sandbox_tier_label(tier).to_string();
+    prep.meta.workspace_path = Some(prep.ws_path.to_string_lossy().to_string());
+    prep.meta.updated_at_ms = now_ms();
     state
         .attempt_meta
         .write()
         .await
-        .insert(attempt_id.0, meta.clone());
-    op_guard.disarm();
+        .insert(attempt_id.0, prep.meta.clone());
+    prep.op_guard.disarm();
 
     spawn_attempt_driver_task(
         state,
         DriverTurnLaunch {
             attempt_id,
-            turn_num,
-            ws_path,
-            state_dir,
-            auth_repo,
-            title: meta.title,
-            original_prompt: meta.prompt,
+            turn_num: prep.turn_num,
+            ws_path: prep.ws_path,
+            state_dir: prep.state_dir,
+            auth_repo: prep.auth_repo,
+            title: prep.meta.title,
+            original_prompt: prep.meta.prompt,
             prompt: prompt_text,
-            last_diff_summary: diff,
-            driver_kind: meta.driver,
-            bot_id: meta.bot_id,
-            resume: resume_session,
+            last_diff_summary: prep.diff,
+            driver_kind: prep.meta.driver,
+            bot_id: prep.meta.bot_id,
+            resume: prep.resume_session,
             sandbox_tier: tier,
             sandbox_iso: iso,
-            sandbox: Some(sandbox),
+            sandbox: Some(prep.sandbox),
             pre_started_turn: None,
         },
     )
     .await;
-    Ok(())
 }
 
 /// Returns `QuestionCardData` for the attempt's open clarification question (404 when none).
@@ -239,6 +314,7 @@ pub(super) async fn get_question(
         let k = state.kernel.lock().await;
         let q = k
             .pending_question(aid)
+            .filter(|q| k.is_clarification_open(aid, q.ask_id))
             .cloned()
             .ok_or_else(|| {
                 (
@@ -422,6 +498,7 @@ mod tests {
         TEST_PORT,
     };
     use super::*;
+    use ade_proto::{AttentionKey, AttentionKind, AttentionScope, TargetRef};
     use tower::ServiceExt;
 
     async fn get_question_http(
@@ -489,11 +566,12 @@ mod tests {
         assert_eq!(declared["status"], "declared");
         let raw = take_declared_outcome(&state, aid, TurnId(1)).unwrap();
 
-        {
+        let turns_before = {
             let mut k = state.kernel.lock().await;
             k.resolve_turn_outcome(aid, TurnId(1), Some(raw), now_ms())
                 .unwrap();
-        }
+            k.attempts[&aid].turns_used
+        };
         let (status, q) = get_question_http(&state, aid).await;
         assert_eq!(status, StatusCode::OK, "{q}");
         assert_eq!(q["recommended"], "a");
@@ -512,7 +590,7 @@ mod tests {
         assert_eq!(qt["tainted"], true);
         assert!(qt["recommended"].is_null(), "{qt}");
 
-        // AnswerQuestion closes the question card.
+        // No launch note was saved in seed_work_item, so F-02 rejects BEFORE mutating kernel state.
         let (status, ans) = post_arbiter(
             &state,
             "/api/v1/arbiter/command",
@@ -524,12 +602,282 @@ mod tests {
             }),
         )
         .await;
-        // No launch note was saved in seed_work_item, so resume returns 409 after answering, OR
-        // answer succeeds with resumed=false/409; either way question is closed.
-        assert!(
-            matches!(status, StatusCode::OK | StatusCode::CONFLICT),
-            "{status}: {ans}"
-        );
+        assert_eq!(status, StatusCode::CONFLICT, "{ans}");
+        assert_eq!(get_question_http(&state, aid).await.0, StatusCode::OK);
+        {
+            let k = state.kernel.lock().await;
+            assert_eq!(k.attempts[&aid].state, AttemptState::WaitingHuman);
+            assert_eq!(k.attempts[&aid].turns_used, turns_before);
+        }
+    }
+
+    #[tokio::test]
+    async fn answer_question_rejects_active_attempt_op_and_hides_closed_attention() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(&tmp);
+        let (_, ids) = seed_work_item(&state, 1).await;
+        let aid = ids[0];
+        let (wid, turns_before) = {
+            let mut k = state.kernel.lock().await;
+            let _ws_path = k.start_attempt(aid, 102).unwrap().1;
+            let wid = k.attempts[&aid].work_item_id;
+            k.resolve_turn_outcome(
+                aid,
+                TurnId(1),
+                Some(serde_json::json!({
+                    "AskHuman": {
+                        "question": "Continue?",
+                        "options": [{ "id": "yes", "label": "Yes" }]
+                    }
+                })),
+                now_ms(),
+            )
+            .unwrap();
+            let meta = AttemptRuntimeMeta {
+                attempt_id: aid.0,
+                work_item_id: wid.0,
+                title: "outcome op test".into(),
+                prompt: "do thing".into(),
+                driver: "claude".into(),
+                sandbox_tier: "native_lightweight".into(),
+                workspace_id: k.attempts[&aid].workspace_id.map(|w| w.0),
+                workspace_path: None,
+                session_id: None,
+                turns_used: k.attempts[&aid].turns_used,
+                started_at_ms: 100,
+                elapsed_ms: 0,
+                verify_program: None,
+                verify_args: vec![],
+                bot_id: None,
+                bot_name: None,
+                bot_role: None,
+                bot_avatar: None,
+                reviewer_bot_id: None,
+                updated_at_ms: 100,
+                state_revision: None,
+            };
+            interruption::note_launch(&mut k, aid, &interruption::LaunchNote { meta });
+            (wid, k.attempts[&aid].turns_used)
+        };
+        let (status, q) = get_question_http(&state, aid).await;
+        assert_eq!(status, StatusCode::OK, "{q}");
+        let ask_id = q["ask_id"].as_u64().unwrap();
+
+        // Active manual review op must reject AnswerQuestion with 409 without mutating kernel.
+        state
+            .attempt_ops
+            .lock()
+            .unwrap()
+            .insert(aid, AttemptOpState::Reviewing);
+        let (status, ans) = post_arbiter(
+            &state,
+            "/api/v1/arbiter/command",
+            serde_json::json!({
+                "kind": "AnswerQuestion",
+                "attempt_id": aid.0,
+                "ask_id": ask_id,
+                "choice": { "Option": "yes" }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{ans}");
+        {
+            let k = state.kernel.lock().await;
+            assert_eq!(k.attempts[&aid].state, AttemptState::WaitingHuman);
+            assert_eq!(k.attempts[&aid].turns_used, turns_before);
+            assert!(k.pending_question(aid).is_some());
+        }
+        assert_eq!(get_question_http(&state, aid).await.0, StatusCode::OK);
+
+        // Quarantined op must also reject AnswerQuestion with 409 without mutating kernel.
+        state
+            .attempt_ops
+            .lock()
+            .unwrap()
+            .insert(aid, AttemptOpState::UnknownQuarantined);
+        let (status, ans) = post_arbiter(
+            &state,
+            "/api/v1/arbiter/command",
+            serde_json::json!({
+                "kind": "AnswerQuestion",
+                "attempt_id": aid.0,
+                "ask_id": ask_id,
+                "choice": { "Option": "yes" }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{ans}");
+        assert_eq!(get_question_http(&state, aid).await.0, StatusCode::OK);
+
+        // F-16: If the clarification attention is no longer Open, GET /question returns 404.
+        {
+            let mut k = state.kernel.lock().await;
+            let key = AttentionKey::new(
+                AttentionScope::Attempt(aid),
+                AttentionKind::Clarification,
+                ask_id.to_string(),
+            );
+            let seq = k.event_log().last().unwrap().seq_id + 1;
+            let rev = k.attempts[&aid].state_revision;
+            let mount_gen = k.mount_generation;
+            let repo_id = k.repo_id;
+            k.wal
+                .append_event(&EventEnvelope {
+                    schema_version: EventEnvelope::CURRENT_SCHEMA_VERSION,
+                    event_id: 999_100,
+                    seq_id: seq,
+                    command_id: None,
+                    causation_id: None,
+                    transaction_id: seq,
+                    span_id: ade_proto::SpanId(1),
+                    parent_span_id: None,
+                    correlation_id: None,
+                    principal: Principal::Kernel,
+                    auth_method: None,
+                    origin_mount_generation: Some(mount_gen),
+                    repo_id,
+                    target_ref: Some(TargetRef("refs/heads/main".into())),
+                    work_item_id: Some(wid),
+                    attempt_id: Some(aid),
+                    state_revision_from: rev,
+                    state_revision_to: rev,
+                    timestamp_ms: now_ms(),
+                    payload: KernelDomainEvent::AttentionResolved {
+                        key,
+                        resolution: "closed".to_string(),
+                    },
+                })
+                .unwrap();
+            // Reopen kernel so the resolved attention event is folded into the attention index.
+            let reopened = Kernel::new(
+                k.repo_id,
+                k.authoritative_repo.clone(),
+                k.state_dir(),
+                ade_workspace::CloneStrategy::CowLocalNoHardlinks,
+                2,
+            )
+            .unwrap();
+            *k = reopened;
+        }
         assert_eq!(get_question_http(&state, aid).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn answer_question_budget_exhausted_keeps_undelivered_answer_and_notice() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = test_state(&tmp);
+        let (_, ids) = seed_work_item(&state, 1).await;
+        let aid = ids[0];
+        let ask_id = {
+            let mut k = state.kernel.lock().await;
+            k.start_attempt(aid, 102).unwrap();
+            // Enable auto_continue so admit_continue_turn can spend the remaining budget.
+            let amend = arbiter::AmendPolicy {
+                expected_revision: k.policy().revision(),
+                cap_after_bits: k.policy().host_cap().0,
+                summary: "enable auto_continue for budget test".into(),
+                protected_paths: None,
+                protected_branches: None,
+                auto_continue: Some(true),
+                auto_complete_noncode: None,
+                auto_merge: None,
+            };
+            let user = ade_proto::UserId("alice".into());
+            let nonce = k.issue_presence_challenge(&amend, &user, 103).unwrap();
+            let ev = k
+                .verify_presence(
+                    &amend,
+                    &user,
+                    ade_policy::PresenceAttestation {
+                        provider: ade_policy::PresenceProvider::LocalOs,
+                        nonce,
+                        cached: false,
+                    },
+                    104,
+                )
+                .unwrap();
+            let command_id = k.allocate_command_id();
+            let chan_ev = arbiter::verify_arbiter_channel(
+                arbiter::ArbiterChannelRequest {
+                    presented_session_token: "test-session",
+                    expected_session_token: "test-session",
+                    presented_repo_instance: k.repo_instance_id.as_str(),
+                    presented_mount_generation: k.mount_generation,
+                    live_repo_instance: k.repo_instance_id.as_str(),
+                    live_mount_generation: k.mount_generation,
+                    user,
+                    command_id,
+                },
+                &amend,
+            )
+            .unwrap();
+            let dec = arbiter::AuthenticatedHumanDecision::from_evidence(chan_ev)
+                .with_presence(ev)
+                .ok()
+                .unwrap()
+                .into_decision();
+            k.amend_policy(dec, amend, 105).unwrap();
+            // Exhaust turn budget before answering without triggering refuse_turn beforehand.
+            let wid = k.attempts[&aid].work_item_id;
+            let turns_to_spend = u64::from(
+                k.attempts[&aid]
+                    .max_turns
+                    .saturating_sub(k.attempts[&aid].turns_used),
+            )
+            .min(k.root_budget(wid).turns);
+            for i in 0..turns_to_spend {
+                let _ = k.admit_continue_turn(aid, 110 + i).unwrap();
+            }
+            k.resolve_turn_outcome(
+                aid,
+                TurnId(1),
+                Some(serde_json::json!({ "AskHuman": { "question": "Proceed?" } })),
+                200,
+            )
+            .unwrap();
+            let ask_id = k.pending_question(aid).unwrap().ask_id;
+            assert!(!k.will_resume_on_answer(aid, ask_id));
+            ask_id
+        };
+        let (status, ans) = post_arbiter(
+            &state,
+            "/api/v1/arbiter/command",
+            serde_json::json!({
+                "kind": "AnswerQuestion",
+                "attempt_id": aid.0,
+                "ask_id": ask_id.0,
+                "choice": { "FreeText": "keep going after top-up" }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{ans}");
+        assert_eq!(ans["resumed"], false);
+        let tx_id = {
+            let k = state.kernel.lock().await;
+            assert_eq!(k.attempts[&aid].state, AttemptState::WaitingHuman);
+            assert_eq!(
+                k.pending_undelivered_answers(aid),
+                &[(ask_id, AnswerChoice::FreeText("keep going after top-up".into()))]
+            );
+            let answered_tx = k
+                .event_log()
+                .iter()
+                .rev()
+                .find(|e| matches!(e.payload, KernelDomainEvent::HumanAnswered { .. }))
+                .unwrap()
+                .transaction_id;
+            let has_budget_card = k.event_log().iter().any(|e| {
+                e.transaction_id == answered_tx
+                    && matches!(
+                        &e.payload,
+                        KernelDomainEvent::AttentionRaised { attention }
+                            if attention.key.kind == AttentionKind::BudgetExhausted
+                    )
+            });
+            assert!(has_budget_card, "expected BudgetExhausted attention in same tx");
+            answered_tx
+        };
+        assert_eq!(get_question_http(&state, aid).await.0, StatusCode::NOT_FOUND);
+        let _ = (ask_id, tx_id);
     }
 }

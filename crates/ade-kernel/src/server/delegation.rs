@@ -288,6 +288,59 @@ pub(super) async fn bridge_spawn_workers(
     Ok(outcome)
 }
 
+/// Guaranteed cleanup guard for an admitted `ask_teammate` consultation (`F-09`).
+/// If the MCP handler future is dropped (e.g., client disconnect) before `finish_consult`
+/// settles, spawns a tokio task to close the consult fail-closed so `finished: false`
+/// never persists and future `ask_teammate` calls are never locked out.
+struct ConsultCleanupGuard {
+    kernel: Arc<Mutex<Kernel>>,
+    consult_id: ade_proto::ConsultId,
+    started_at: Instant,
+    armed: bool,
+}
+
+impl ConsultCleanupGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ConsultCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let kernel = self.kernel.clone();
+        let consult_id = self.consult_id;
+        let wall_ms = self.started_at.elapsed().as_millis() as u64;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let mut k = kernel.lock().await;
+                if k.consult(consult_id).is_some_and(|c| !c.finished) {
+                    let usage = TurnUsage {
+                        tokens: Some(0),
+                        active_wall_ms: wall_ms,
+                        tree_oid: None,
+                    };
+                    if let Err(err) = k.finish_consult(
+                        consult_id,
+                        false,
+                        TrustLevel::UntrustedExternal,
+                        usage,
+                        now_ms(),
+                    ) {
+                        tracing::error!(
+                            consult_id = consult_id.0,
+                            error = %err,
+                            "failed to close dropped teammate consultation"
+                        );
+                    }
+                }
+            });
+        }
+    }
+}
+
 /// Runs ONE synchronous, strictly read-only teammate consultation (`B19`):
 /// - Admitted via `k.admit_consult(...)` (depth limit 1, `CAP_READ_REPO` bound, budget reservation).
 /// - Executed as `DriverRole::ReviewerReadOnly` with NO `KernelToolBridge`, NO MCP servers,
@@ -319,13 +372,19 @@ pub(super) async fn bridge_ask_teammate(
     let answerer_driver = canonical_driver_id(&bot.driver).to_string();
     validate_driver_name(&answerer_driver).map_err(|(_, msg)| msg)?;
 
-    let parent_trust = {
+    let (asker_trust, work_trust) = {
         let k = bridge.state.kernel.lock().await;
-        k.attempts
+        let a = k
+            .attempts
             .get(&bridge.parent_attempt_id)
-            .map(|a| a.execution_trust)
-            .ok_or_else(|| format!("attempt {} not found", bridge.parent_attempt_id.0))?
+            .ok_or_else(|| format!("attempt {} not found", bridge.parent_attempt_id.0))?;
+        let w_trust = k
+            .work_items
+            .get(&a.work_item_id)
+            .map_or(a.execution_trust, |w| w.trust);
+        (a.execution_trust, w_trust)
     };
+    let parent_trust = TrustLevel::min_trust(asker_trust, work_trust);
 
     let sandbox =
         super::admit_child_sandbox(bridge.parent_sandbox_tier, None, parent_trust)?;
@@ -335,7 +394,7 @@ pub(super) async fn bridge_ask_teammate(
     ensure_settings_config_dir(&bridge.state.settings_path)?;
 
     // Admit read-only consultation in kernel (`CAP_READ_REPO ⊓ Cap(asker) ⊓ Cap(answerer)`).
-    let (consult_id, admitted_turn, _effective_cap) = {
+    let (consult_id, admitted_turn, effective_cap) = {
         let mut k = bridge.state.kernel.lock().await;
         k.admit_consult(
             bridge.parent_attempt_id,
@@ -347,6 +406,36 @@ pub(super) async fn bridge_ask_teammate(
     };
 
     let started_at = Instant::now();
+    let mut consult_guard = ConsultCleanupGuard {
+        kernel: bridge.state.kernel.clone(),
+        consult_id,
+        started_at,
+        armed: true,
+    };
+    // F-12: Fail closed if the computed effective capability does not include CAP_READ_REPO.
+    if !effective_cap.contains(CapSet::CAP_READ_REPO) {
+        let usage = TurnUsage {
+            tokens: Some(0),
+            active_wall_ms: 0,
+            tree_oid: None,
+        };
+        let mut k = bridge.state.kernel.lock().await;
+        if k.finish_consult(
+            consult_id,
+            false,
+            TrustLevel::UntrustedExternal,
+            usage,
+            now_ms(),
+        )
+        .is_ok()
+        {
+            consult_guard.disarm();
+        }
+        return Err(
+            "teammate consultation denied: effective capability missing CAP_READ_REPO".to_string(),
+        );
+    }
+
     let deadline = started_at + Duration::from_millis(admitted_turn.wall_ms);
 
     let mut denied_read_paths = vec![bridge.state_dir.clone(), bridge.auth_repo.clone()];
@@ -517,8 +606,12 @@ pub(super) async fn bridge_ask_teammate(
         }
     }
 
-    // Consult output is LLM-derived content: never elevate trust above InternalDerived.
-    let read_trust = TrustLevel::InternalDerived;
+    // F-12: Consult output is LLM-derived content: never elevate trust above InternalDerived,
+    // and fold any lower asker or work-item trust.
+    let read_trust = TrustLevel::min_trust(
+        TrustLevel::InternalDerived,
+        TrustLevel::min_trust(asker_trust, work_trust),
+    );
     let usage = TurnUsage {
         tokens: tokens_used,
         active_wall_ms: started_at.elapsed().as_millis() as u64,
@@ -527,8 +620,11 @@ pub(super) async fn bridge_ask_teammate(
 
     let final_trust = {
         let mut k = bridge.state.kernel.lock().await;
-        k.finish_consult(consult_id, succeeded, read_trust, usage, now_ms())
-            .map_err(|e| e.to_string())?
+        let res = k.finish_consult(consult_id, succeeded, read_trust, usage, now_ms());
+        if res.is_ok() {
+            consult_guard.disarm();
+        }
+        res.map_err(|e| e.to_string())?
     };
 
     if !succeeded {
@@ -930,5 +1026,104 @@ mod tests {
         assert_eq!(rec.succeeded, Some(true));
         assert_eq!(rec.effective_cap_bits, CapSet::CAP_READ_REPO.0 & k.cap_tree.effective_cap(bridge.parent_attempt_id).unwrap().0);
         assert_eq!(k.root_budget(wid).teammate_calls, calls_before - 1);
+    }
+
+    #[tokio::test]
+    async fn consult_cleanup_guard_closes_open_consult_on_drop() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (state, bridge, _wid, aid) = make_bridge_fixture(&tmp, TrustLevel::HumanAuthored);
+
+        let cid = {
+            let mut k = state.kernel.lock().await;
+            let (cid, _, _) = k
+                .admit_consult(aid, BotId("mock-teammate".into()), CapSet::CAP_READ_REPO, 100)
+                .unwrap();
+            cid
+        };
+        assert!(!state.kernel.lock().await.consult(cid).unwrap().finished);
+
+        // Simulate handler future dropped between admit_consult and finish_consult.
+        {
+            let _guard = ConsultCleanupGuard {
+                kernel: state.kernel.clone(),
+                consult_id: cid,
+                started_at: Instant::now(),
+                armed: true,
+            };
+        }
+
+        // Wait briefly for the spawned cleanup task to settle the consult.
+        let mut settled = false;
+        for _ in 0..50 {
+            if state
+                .kernel
+                .lock()
+                .await
+                .consult(cid)
+                .is_some_and(|c| c.finished)
+            {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(settled, "dropped ConsultCleanupGuard must close open consult");
+        assert_eq!(
+            state.kernel.lock().await.consult(cid).unwrap().succeeded,
+            Some(false)
+        );
+        assert_eq!(
+            state.kernel.lock().await.attempts[&aid].execution_trust,
+            TrustLevel::UntrustedExternal
+        );
+
+        // Subsequent ask_teammate succeeds once the dropped consult is closed.
+        let resp = bridge_ask_teammate(
+            &bridge,
+            "c-after-drop",
+            serde_json::json!({
+                "bot_id": "mock-teammate",
+                "question": "Can we retry after disconnect?"
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(resp["answer"].as_str().unwrap().contains("mock answer"));
+    }
+
+    #[tokio::test]
+    async fn bridge_ask_teammate_denies_when_effective_cap_lacks_read_repo() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (state, bridge, wid, _aid) = make_bridge_fixture(&tmp, TrustLevel::HumanAuthored);
+        // Spawn a fresh attempt with zero CAP_READ_REPO.
+        let no_read_aid = {
+            let mut k = state.kernel.lock().await;
+            let a = k
+                .spawn_attempt(wid, None, CapSet(0), 200)
+                .unwrap();
+            k.start_attempt(a, 201).unwrap();
+            a
+        };
+        let mut restricted_bridge = bridge.clone();
+        restricted_bridge.parent_attempt_id = no_read_aid;
+
+        let err = bridge_ask_teammate(
+            &restricted_bridge,
+            "c-no-read-cap",
+            serde_json::json!({
+                "bot_id": "mock-teammate",
+                "question": "Should fail closed"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("CAP_READ_REPO"),
+            "expected CAP_READ_REPO denial, got: {err}"
+        );
+        // Ensure consult was cleanly closed (not left finished: false).
+        let k = state.kernel.lock().await;
+        assert!(k.consult(ade_proto::ConsultId(1)).unwrap().finished);
+        assert_eq!(k.consult(ade_proto::ConsultId(1)).unwrap().succeeded, Some(false));
     }
 }
