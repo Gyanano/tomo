@@ -375,12 +375,11 @@ impl LiveProcessOpGuard {
         } else {
             false
         };
+        // F-24: transition_to is only invoked after the driver stop is confirmed, so even if an
+        // abort moved the slot to `Cancelling` in the race window, report ConfirmedStopped (never
+        // Unknown) to avoid falsely quarantining a stopped driver.
         if let Some(tx) = self.stop_tx.take() {
-            let _ = tx.send(if transitioned {
-                DriverStopState::ConfirmedStopped
-            } else {
-                DriverStopState::Unknown
-            });
+            let _ = tx.send(DriverStopState::ConfirmedStopped);
         }
         transitioned
     }
@@ -4972,13 +4971,13 @@ async fn mcp_worker_bridge_route(
                         .into_response()
                     }
                     Err(e) => {
-                        // F-14: Restore the bridge token on validation/atomic refusal (0 children
-                        // spawned) as long as the turn is still live, so the model can still call
-                        // `complete_turn`, `ask_human`, or retry `spawn_workers`.
-                        if session.alive.load(Ordering::SeqCst)
-                            && !session.yielded_flag.load(Ordering::SeqCst)
-                        {
-                            if let Ok(mut m) = state.worker_bridge_sessions.lock() {
+                        // F-14 & F-23: Check `alive` and `yielded_flag` WHILE holding the map
+                        // lock so a concurrent `WorkerBridgeSessionGuard::drop` cannot slip
+                        // between the check and `or_insert`, leaking a token past its turn.
+                        if let Ok(mut m) = state.worker_bridge_sessions.lock() {
+                            if session.alive.load(Ordering::SeqCst)
+                                && !session.yielded_flag.load(Ordering::SeqCst)
+                            {
                                 m.entry(bridge_token).or_insert(session);
                             }
                         }
@@ -6882,6 +6881,7 @@ fn spawn_attempt_driver_task(
         state.active_turn_started_at.write().await.remove(&attempt_id.0);
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
         let mut clean_snapshot_recorded = false;
+        let mut multiple_candidates_recorded = false;
         let mut waits_for_children = false;
         let mut continue_next_turn: Option<AdmittedTurn> = None;
         let declared_outcome =
@@ -7065,6 +7065,19 @@ fn spawn_attempt_driver_task(
                                 record_clean_attempt_output(&state, attempt_id, Some(reply_text))
                                     .await;
                             }
+                            (
+                                ade_proto::TurnOutcome::Complete {
+                                    kind: ade_proto::CompleteKind::CodeCandidate,
+                                },
+                                Some(ade_proto::TurnDowngrade::MultipleCandidates),
+                            ) => {
+                                // F-21: Real-driver Best-of-N downgrades to MultipleCandidates
+                                // (correct), but must still record clean output and post the
+                                // multi-option comparison choice card (without triggering auto-merge).
+                                multiple_candidates_recorded = true;
+                                record_clean_attempt_output(&state, attempt_id, Some(reply_text))
+                                    .await;
+                            }
                             (ade_proto::TurnOutcome::Continue, None) => {
                                 continue_next_turn = next_admitted;
                             }
@@ -7192,6 +7205,10 @@ fn spawn_attempt_driver_task(
             }
             if clean_snapshot_recorded && !state.shutting_down.load(Ordering::SeqCst) {
                 merge_api::on_candidate_ready(&state, attempt_id).await;
+            }
+            if (clean_snapshot_recorded || multiple_candidates_recorded)
+                && !state.shutting_down.load(Ordering::SeqCst)
+            {
                 maybe_post_multi_option_comparison(&state, attempt_id).await;
             }
         } else {
@@ -8336,6 +8353,7 @@ async fn followup_attempt_internal(
             auth_repo,
             verify_program,
             verify_args,
+            prompt,
         ) = {
             let mut k = state.kernel.lock().await;
             // F-03: Re-check shutting_down inside kernel lock right before resuming follow-up.
@@ -8357,8 +8375,25 @@ async fn followup_attempt_internal(
                     DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch)
                 }
             };
+            // F-01: Prepend any saved human answers that could not resume earlier (e.g. budget
+            // exhausted or blocked by another card) before moving to Executing clears them.
+            let undelivered = k.pending_undelivered_answers(aid);
+            let effective_prompt = if undelivered.is_empty() {
+                prompt.clone()
+            } else {
+                format!(
+                    "{}\n\n{prompt}",
+                    Kernel::format_undelivered_answers(undelivered)
+                )
+            };
             let (ws_id, ws_path, session_ref, next_turn_id) = k
-                .resume_attempt_for_followup_with_trust(authority, aid, &prompt, derived_trust, ts)
+                .resume_attempt_for_followup_with_trust(
+                    authority,
+                    aid,
+                    &effective_prompt,
+                    derived_trust,
+                    ts,
+                )
                 .map_err(|e| match e {
                     KernelError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
                     other => (StatusCode::BAD_REQUEST, other.to_string()),
@@ -8383,6 +8418,7 @@ async fn followup_attempt_internal(
                 k.authoritative_repo.clone(),
                 vp,
                 va,
+                effective_prompt,
             )
         };
 
@@ -10031,7 +10067,25 @@ async fn arbiter_command(
                     },
                 )
                 .and_then(|d| k.top_up_budget(d, work_item_id, amounts, ts))
-                .map(|left| serde_json::json!({ "ok": true, "available_budget": left })),
+                .map(|left| {
+                    // F-01: Surface waiting attempts that have saved undelivered human answers so
+                    // clients/operators know a follow-up will deliver those saved answers.
+                    let pending_answer_attempts: Vec<u64> = k
+                        .attempts
+                        .values()
+                        .filter(|a| {
+                            a.work_item_id == work_item_id
+                                && a.state == AttemptState::WaitingHuman
+                                && !k.pending_undelivered_answers(a.id).is_empty()
+                        })
+                        .map(|a| a.id.0)
+                        .collect();
+                    serde_json::json!({
+                        "ok": true,
+                        "available_budget": left,
+                        "attempts_with_pending_answers": pending_answer_attempts,
+                    })
+                }),
             KernelCommand::ReturnWorkspace { workspace_id, .. } => session
                 .decide(&state, &mut k, &arbiter::ReturnWorkspace { workspace_id })
                 .and_then(|d| k.return_workspace(d, workspace_id))

@@ -155,7 +155,6 @@ impl Kernel {
     }
 
     /// Returns human answers recorded while the attempt was blocked from resuming.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn pending_undelivered_answers(
         &self,
         attempt_id: AttemptId,
@@ -165,6 +164,22 @@ impl Kernel {
             .get(&attempt_id)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Formats saved undelivered human answers for prepending to the next resumed turn prompt.
+    pub(crate) fn format_undelivered_answers(answers: &[(AskId, AnswerChoice)]) -> String {
+        let mut lines = vec!["Previously recorded user answer(s) (not yet delivered):".to_string()];
+        for (ask_id, choice) in answers {
+            match choice {
+                AnswerChoice::Option(opt_id) => {
+                    lines.push(format!("- Ask #{}: selected option `{}`", ask_id.0, opt_id.0));
+                }
+                AnswerChoice::FreeText(text) => {
+                    lines.push(format!("- Ask #{}: {}", ask_id.0, text.trim()));
+                }
+            }
+        }
+        lines.join("\n")
     }
 
     /// True when the clarification attention card for `(attempt_id, ask_id)` is still open.

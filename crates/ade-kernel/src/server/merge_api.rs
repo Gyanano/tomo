@@ -62,10 +62,62 @@ pub(super) async fn run(
         mark_committed,
         resolution,
     };
-    let mut k = state.kernel.lock().await;
-    let decision = session.decide(state, &mut k, &terms).map_err(http_error)?;
-    k.resolve_merge_intent(decision, terms, now_ms())
-        .map_err(http_error)?;
+    let work_item_id_opt = {
+        let mut k = state.kernel.lock().await;
+        let wid = k
+            .open_merge_intents()
+            .find(|i| i.merge_operation_id == merge_operation_id)
+            .map(|i| i.work_item_id);
+        let decision = session.decide(state, &mut k, &terms).map_err(http_error)?;
+        k.resolve_merge_intent(decision, terms, now_ms())
+            .map_err(http_error)?;
+        wid
+    };
+
+    if mark_committed {
+        if let Some(wid) = work_item_id_opt {
+            // F-22: Siblings moved to `Cancelling` holding their leases; stop their drivers
+            // before releasing leases, matching the human merge path in `server.rs`.
+            let sibling_ids: Vec<AttemptId> = {
+                let k = state.kernel.lock().await;
+                k.attempts
+                    .values()
+                    .filter(|a| {
+                        a.work_item_id == wid
+                            && a.state == ade_proto::AttemptState::Cancelling
+                    })
+                    .map(|a| a.id)
+                    .collect()
+            };
+            for sib in sibling_ids {
+                let sib_stopped = super::cancel_and_wait_driver_stop(state, sib).await;
+                if !sib_stopped {
+                    state
+                        .attempt_ops
+                        .lock()
+                        .unwrap()
+                        .insert(sib, AttemptOpState::UnknownQuarantined);
+                }
+                let mut k = state.kernel.lock().await;
+                if let Ok(()) = k.complete_sibling_cancellation(sib, sib_stopped, now_ms()) {
+                    if sib_stopped {
+                        if let Some(sib_ws_id) = k.attempts.get(&sib).and_then(|a| a.workspace_id) {
+                            let _ = k.safe_gc_workspace(sib_ws_id, true, now_ms());
+                        }
+                    }
+                } else {
+                    drop(k);
+                    state
+                        .attempt_ops
+                        .lock()
+                        .unwrap()
+                        .insert(sib, AttemptOpState::UnknownQuarantined);
+                }
+            }
+        }
+        // F-06 residual: dispatch newly unblocked downstream DAG dependents after live resolve.
+        super::dispatch_unblocked_dag_launches(state).await;
+    }
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -206,12 +258,29 @@ pub(super) async fn on_review_finished(
                 .to_string(),
         )
         .await;
-        surface_manual_fallback(
-            state,
-            author,
-            &["review output missing required final-line TOMO_REVIEW_VERDICT".to_string()],
-        )
-        .await;
+        // F-25: Only surface an auto-merge fallback card when auto-merge is actually eligible
+        // for this target; otherwise a manual review without the verdict line just logs.
+        let auto_merge_eligible = {
+            let k = state.kernel.lock().await;
+            k.attempts
+                .get(&author)
+                .and_then(|a| k.work_items.get(&a.work_item_id))
+                .is_some_and(|w| {
+                    target_eligible_for_auto_merge(
+                        k.policy().auto_merge(),
+                        k.policy().protected_branches(),
+                        &w.target_ref,
+                    )
+                })
+        };
+        if auto_merge_eligible {
+            surface_manual_fallback(
+                state,
+                author,
+                &["review output missing required final-line TOMO_REVIEW_VERDICT".to_string()],
+            )
+            .await;
+        }
         return;
     };
 

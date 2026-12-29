@@ -1373,7 +1373,7 @@ impl Kernel {
                     intent.attempt_id,
                     &intent.canonical_target_identity,
                     rev_int,
-                    true,
+                    false,
                     now_ms,
                 )?;
                 envs.extend(c.envelopes.iter().cloned());
@@ -1408,7 +1408,7 @@ impl Kernel {
                 self.apply_post_merge_closure_state(
                     &intent.canonical_target_identity,
                     c,
-                    true,
+                    false,
                 )?;
             }
             let _ = self

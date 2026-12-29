@@ -294,18 +294,19 @@ fn parse_pm_script_invocation(args: &[String]) -> Option<(Option<String>, Option
 }
 
 fn include_if_exists(
-    repo: &Path,
-    base_oid: &str,
+    _repo: &Path,
+    _base_oid: &str,
     pkg_dir: &str,
     candidates: &[&str],
     closure: &mut BTreeSet<String>,
 ) {
+    // F-07: Include every auto-discovered candidate config path unconditionally (even if
+    // absent from base_oid) so a candidate adding e.g. `vitest.config.ts` or `.mocharc.js`
+    // is caught by anti-tamper.
     for c in candidates {
         let rel = join_base_dir(pkg_dir, c);
-        if git_exists_in_base(repo, base_oid, &rel) {
-            closure.insert(rel);
-        }
-        if !pkg_dir.is_empty() && git_exists_in_base(repo, base_oid, c) {
+        closure.insert(rel);
+        if !pkg_dir.is_empty() {
             closure.insert((*c).to_string());
         }
     }
@@ -775,11 +776,11 @@ fn add_cargo_manifest_closure(
     let manifest = join_base_dir(crate_dir, "Cargo.toml");
     let text = git_read_base_file(repo, base_oid, &manifest)?;
     closure.insert(manifest);
+    // F-07: Unconditionally include auto-discovered Cargo hook/config paths even if absent in
+    // base_oid, so a candidate creating `build.rs` or `.cargo/config.toml` is caught.
     for extra in [".cargo/config.toml", ".cargo/config", "build.rs"] {
         let rel = join_base_dir(crate_dir, extra);
-        if git_exists_in_base(repo, base_oid, &rel) {
-            closure.insert(rel);
-        }
+        closure.insert(rel);
     }
     if let Some(custom_build) = parse_cargo_package_build(&text)? {
         let rel = resolve_rel_in_base_dir(crate_dir, &custom_build)?;
@@ -1858,6 +1859,7 @@ mod tests {
         assert_eq!(
             closure,
             vec![
+                ".npmrc".to_string(),
                 "package.json".to_string(),
                 "scripts/helper.sh".to_string(),
                 "scripts/test.js".to_string(),
@@ -1882,13 +1884,23 @@ mod tests {
             Duration::from_secs(10),
             Some(1),
         );
-        assert_eq!(
-            compute_recipe_entry_closure(repo, &base_oid, &vt_recipe),
-            Some(vec![
-                "package.json".to_string(),
-                "vitest.config.ts".to_string(),
-            ])
-        );
+        let vt_closure = compute_recipe_entry_closure(repo, &base_oid, &vt_recipe)
+            .expect("vitest script closure should resolve");
+        assert!(vt_closure.contains(&"package.json".to_string()));
+        assert!(vt_closure.contains(&"vitest.config.ts".to_string()));
+        assert!(vt_closure.contains(&"vitest.config.js".to_string()));
+        // F-07: Newly created auto-discovered vitest config must be caught.
+        assert!(matches!(
+            check_auto_merge_anti_tamper(
+                "",
+                &["vitest.config.js".into()],
+                &[],
+                Some(1),
+                Some(1),
+                Some(&vt_closure),
+            ),
+            AutoMergeTamperStatus::Manual(_)
+        ));
 
         for bad in ["opaque", "piped", "envexp", "missing", "envpfx"] {
             let r = VerificationRecipe::new(
@@ -1934,17 +1946,24 @@ mod tests {
 
         let recipe =
             VerificationRecipe::new("cargo", vec!["test".into()], Duration::from_secs(10), Some(1));
-        assert_eq!(
-            compute_recipe_entry_closure(repo, &base_oid, &recipe),
-            Some(vec![
-                ".cargo/config.toml".to_string(),
-                "Cargo.lock".to_string(),
-                "Cargo.toml".to_string(),
-                "build.rs".to_string(),
-                "crates/a/Cargo.toml".to_string(),
-                "crates/a/build.rs".to_string(),
-            ])
-        );
+        let cargo_closure = compute_recipe_entry_closure(repo, &base_oid, &recipe)
+            .expect("cargo workspace closure should resolve");
+        for expected in [
+            ".cargo/config.toml",
+            ".cargo/config",
+            "Cargo.lock",
+            "Cargo.toml",
+            "build.rs",
+            "crates/a/.cargo/config.toml",
+            "crates/a/.cargo/config",
+            "crates/a/Cargo.toml",
+            "crates/a/build.rs",
+        ] {
+            assert!(
+                cargo_closure.contains(&expected.to_string()),
+                "missing `{expected}` in {cargo_closure:?}"
+            );
+        }
 
         // Glob workspace members must fail closed (None).
         std::fs::write(
