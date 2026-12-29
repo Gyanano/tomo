@@ -1,9 +1,11 @@
 import type { TranslationKey } from "./i18n";
 import {
+  classifyAttention,
   getAttemptDiff,
   getAttemptInterruption,
   getAttemptPendingAttention,
   isAttemptReviewing,
+  isMergeReconcile,
   isNoCodeAttempt,
 } from "./selectors";
 import type { ViewsSnapshot } from "./types";
@@ -28,6 +30,8 @@ export interface MergeReadinessInput {
   /** The kernel refuses both decisions until the attempt is resumed or abandoned. */
   isInterrupted?: boolean;
   hasPendingApproval?: boolean;
+  hasPendingQuestion?: boolean;
+  hasBlockingAttention?: boolean;
   isNoCode?: boolean;
 }
 
@@ -77,7 +81,10 @@ export function getMergeReadiness(
   }
   if (driver === "unknown") return blocked("human.recoveryUnknown");
   if (input.isInterrupted) return blocked("human.interrupted");
-  if (input.hasPendingApproval) return blocked("merge.reasonApproval");
+  if (input.hasPendingQuestion) return blocked("merge.reasonQuestion");
+  if (input.hasPendingApproval || input.hasBlockingAttention) {
+    return blocked("merge.reasonApproval");
+  }
   if (attempt !== "waitinghuman" && attempt !== "executing") {
     return blocked("merge.reasonNotReady");
   }
@@ -107,6 +114,7 @@ export function getAttemptMergeReadiness(
     diff?.work_item_id !== undefined
       ? views?.diffs.work_items[String(diff.work_item_id)]
       : undefined;
+  const pending = getAttemptPendingAttention(views, attemptId);
   return getMergeReadiness({
     attemptState: diff?.state,
     workState: work?.state,
@@ -115,8 +123,14 @@ export function getAttemptMergeReadiness(
     driverState: views?.attempt_drivers[String(attemptId)],
     isReviewing: isAttemptReviewing(views, attemptId),
     // `diff.pending_manifest` is not cleared after a decision, so use the open inbox request.
-    hasPendingApproval: getAttemptPendingAttention(views, attemptId).some(
+    hasPendingApproval: pending.some(
       (item) => typeof item.attention.request_id === "number",
+    ),
+    hasPendingQuestion: pending.some(
+      (item) => classifyAttention(views, item) === "question",
+    ),
+    hasBlockingAttention: pending.some(
+      (item) => Boolean(item.attention.blocking) || isMergeReconcile(item),
     ),
     isNoCode: isNoCodeAttempt(diff),
     isInterrupted: getAttemptInterruption(views, attemptId) !== null,

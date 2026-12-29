@@ -49,6 +49,7 @@ import type {
   DispatchPlanRecord,
   DiscoveredSkill,
   InboxItem,
+  InterruptionFact,
   OptionComparisonRecord,
   ReasoningEffort,
   SuperAgentRouterMode,
@@ -83,9 +84,11 @@ import {
   getAttemptDiff,
   getAttemptDriverState,
   getAttemptIdsForWorkItem,
+  getAttemptInterruption,
   getAttemptMeta,
   getAttemptPendingAttention,
   isAttemptReviewing,
+  isMergeReconcile,
   type ThreadSummary,
 } from "@/lib/selectors";
 import { LIVE_EVENT_TRANSITION } from "@/lib/motion";
@@ -93,6 +96,21 @@ import { cn, formatClock } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
+import { InterruptionCard } from "./InterruptionCard";
+import { QuestionCard } from "./QuestionCard";
+import { classifyAssistantChatContent } from "@/lib/noise";
+import {
+  StackTrace,
+  StackTraceActions,
+  StackTraceContent,
+  StackTraceCopyButton,
+  StackTraceError,
+  StackTraceErrorMessage,
+  StackTraceErrorType,
+  StackTraceExpandButton,
+  StackTraceFrames,
+  StackTraceHeader,
+} from "@/components/ai/stack-trace";
 import {
   ActionProposalCard,
   BotModelDialog,
@@ -286,6 +304,9 @@ interface ChatRowHandlers {
   onVerifyMerge: (attemptId: number) => void;
   onOpenVerifyMerge?: (attemptId: number) => void;
   onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  onResumeInterrupted?: (fact: InterruptionFact) => void;
+  onAbandonInterrupted?: (fact: InterruptionFact) => void;
+  onRefreshViews?: () => void;
   onPreviewImage: (src: string, filename: string, bytes: number) => void;
   onRestoreContext?: (channelId: string, messageId: number) => Promise<void>;
 }
@@ -362,6 +383,9 @@ interface ChatViewProps {
   onAdoptDecision?: (attemptId: number) => void | Promise<void>;
   /** Opens the recipe dialog. Falls back to `onVerifyMerge`. */
   onOpenVerifyMerge?: (attemptId: number) => void;
+  onResumeInterrupted?: (fact: InterruptionFact) => void;
+  onAbandonInterrupted?: (fact: InterruptionFact) => void;
+  onRefreshViews?: () => void;
 }
 
 export function ChatView({
@@ -407,6 +431,9 @@ export function ChatView({
   onStopMessage,
   onAdoptDecision,
   onOpenVerifyMerge,
+  onResumeInterrupted,
+  onAbandonInterrupted,
+  onRefreshViews,
 }: ChatViewProps) {
   const { t } = useI18n();
   const [confirmingProposalId, setConfirmingProposalId] = useState<string | null>(
@@ -602,6 +629,9 @@ export function ChatView({
     onVerifyMerge,
     onOpenVerifyMerge,
     onAdoptDecision,
+    onResumeInterrupted,
+    onAbandonInterrupted,
+    onRefreshViews,
     onPreviewImage: (src, filename, bytes) =>
       setPreviewModal({ label: filename, filename, bytes, kind: "image", src }),
     onRestoreContext,
@@ -613,6 +643,9 @@ export function ChatView({
   // Rows check whether an optional handler exists, so a missing one must stay missing.
   const hasOpenVerifyMerge = onOpenVerifyMerge !== undefined;
   const hasAdoptDecision = onAdoptDecision !== undefined;
+  const hasResumeInterrupted = onResumeInterrupted !== undefined;
+  const hasAbandonInterrupted = onAbandonInterrupted !== undefined;
+  const hasRefreshViews = onRefreshViews !== undefined;
   const hasRestoreContext = onRestoreContext !== undefined;
   const rowHandlers = useMemo<ChatRowHandlers>(() => {
     const latest = () => latestHandlersRef.current;
@@ -627,6 +660,15 @@ export function ChatView({
       onAdoptDecision: hasAdoptDecision
         ? (aid) => latest().onAdoptDecision?.(aid)
         : undefined,
+      onResumeInterrupted: hasResumeInterrupted
+        ? (fact) => latest().onResumeInterrupted?.(fact)
+        : undefined,
+      onAbandonInterrupted: hasAbandonInterrupted
+        ? (fact) => latest().onAbandonInterrupted?.(fact)
+        : undefined,
+      onRefreshViews: hasRefreshViews
+        ? () => latest().onRefreshViews?.()
+        : undefined,
       onPreviewImage: (src, filename, bytes) =>
         latest().onPreviewImage(src, filename, bytes),
       onRestoreContext: hasRestoreContext
@@ -635,7 +677,14 @@ export function ChatView({
           }
         : undefined,
     };
-  }, [hasOpenVerifyMerge, hasAdoptDecision, hasRestoreContext]);
+  }, [
+    hasOpenVerifyMerge,
+    hasAdoptDecision,
+    hasResumeInterrupted,
+    hasAbandonInterrupted,
+    hasRefreshViews,
+    hasRestoreContext,
+  ]);
 
   // The stored message can arrive before the reply does. Drop the local copy then.
   const optimisticMessage =
@@ -771,15 +820,39 @@ export function ChatView({
   };
 
   const handleDraftChange = (nextVal: string) => {
-    setDraftForChannel(channelId, nextVal);
+    const cid = activeChannelRef.current;
+    setDraftForChannel(cid, nextVal);
     const presentIds = extractAttachmentTokenIds(nextVal);
     setChannelAttachments((prev) => {
-      const list = prev[channelId];
+      const list = prev[cid];
       if (!list || list.length === 0) return prev;
       const filtered = list.filter((a) => presentIds.has(a.ref.id));
       if (filtered.length === list.length) return prev;
-      return { ...prev, [channelId]: filtered };
+      return { ...prev, [cid]: filtered };
     });
+    setPreviewModal((prev) =>
+      prev?.pendingAttId && !presentIds.has(prev.pendingAttId) ? null : prev,
+    );
+  };
+
+  const handleTokensRemoved = (
+    removed: Array<{ kind: ComposerTokenKind; id: string }>,
+  ) => {
+    const removedAttIds = new Set(
+      removed.filter((r) => r.kind === "att").map((r) => r.id),
+    );
+    if (removedAttIds.size === 0) return;
+    const cid = activeChannelRef.current;
+    setChannelAttachments((prev) => {
+      const list = prev[cid];
+      if (!list || list.length === 0) return prev;
+      const filtered = list.filter((a) => !removedAttIds.has(a.ref.id));
+      if (filtered.length === list.length) return prev;
+      return { ...prev, [cid]: filtered };
+    });
+    setPreviewModal((prev) =>
+      prev?.pendingAttId && removedAttIds.has(prev.pendingAttId) ? null : prev,
+    );
   };
 
   const uploadAttachmentFiles = async (files: File[]) => {
@@ -867,13 +940,18 @@ export function ChatView({
   };
 
   const removeAttachment = (attId: string) => {
-    const cid = channelId;
+    const cid = activeChannelRef.current;
     setChannelAttachments((prev) => ({
       ...prev,
       [cid]: (prev[cid] ?? []).filter((a) => a.ref.id !== attId),
     }));
-    setDraftForChannel(cid, (prev) => stripAttachmentTokens(prev, attId));
-    setAttachmentVersion((v) => v + 1);
+    const removedInPlace =
+      activeChannelRef.current === cid &&
+      Boolean(editorRef.current?.removeToken("att", attId));
+    if (!removedInPlace) {
+      setDraftForChannel(cid, (prev) => stripAttachmentTokens(prev, attId));
+      setAttachmentVersion((v) => v + 1);
+    }
     setPreviewModal((prev) => (prev?.pendingAttId === attId ? null : prev));
   };
 
@@ -1650,6 +1728,9 @@ export function ChatView({
                         onVerifyMerge={onVerifyMerge}
                         onOpenVerifyMerge={onOpenVerifyMerge}
                         onAdoptDecision={onAdoptDecision}
+                        onResumeInterrupted={onResumeInterrupted}
+                        onAbandonInterrupted={onAbandonInterrupted}
+                        onRefreshViews={onRefreshViews}
                         token={token}
                       />
                     ))}
@@ -2085,6 +2166,7 @@ export function ChatView({
                         type="button"
                         data-testid={`remove-attachment-${att.ref.id}`}
                         aria-label={`${t("chat.removeAttachment")} ${lbl}`}
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={(e) => {
                           e.stopPropagation();
                           removeAttachment(att.ref.id);
@@ -2114,6 +2196,7 @@ export function ChatView({
               tokenVersion={attachmentVersion + enabledBots.length * 10000}
               resolveToken={resolveComposerToken}
               onClickToken={handleClickInlineToken}
+              onTokensRemoved={handleTokensRemoved}
               onPasteFiles={(files) => {
                 if (hasToken) void uploadAttachmentFiles(files);
               }}
@@ -2653,6 +2736,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
     onVerifyMerge,
     onOpenVerifyMerge,
     onAdoptDecision,
+    onResumeInterrupted,
+    onAbandonInterrupted,
+    onRefreshViews,
     onPreviewImage,
   } = handlers;
   const { t } = useI18n();
@@ -2675,6 +2761,22 @@ const ChatMessageRow = memo(function ChatMessageRow({
     }
     return Array.from(set);
   }, [message]);
+
+  const classified = useMemo(
+    () => (isUser ? { kind: "normal" as const } : classifyAssistantChatContent(message.content)),
+    [isUser, message.content],
+  );
+
+  // Skip routine raw-English event chatter completely when it carries no card/attachments.
+  if (
+    classified.kind === "suppress" &&
+    !message.dispatch &&
+    !message.comparison &&
+    !(message.attachments && message.attachments.length > 0) &&
+    linkedIds.length === 0
+  ) {
+    return null;
+  }
 
   return (
     <Message from={isUser ? "user" : "assistant"}>
@@ -2717,7 +2819,28 @@ const ChatMessageRow = memo(function ChatMessageRow({
             repoPath={repoPath}
             bots={bots}
           />
-        ) : (
+        ) : classified.kind === "error_trace" ? (
+          <div className="flex w-full max-w-2xl flex-col gap-1.5">
+            <span className="text-xs text-fg-muted">
+              {t("chat.taskErrorOccurred")}
+            </span>
+            <StackTrace trace={classified.trace} defaultOpen={false}>
+              <StackTraceHeader>
+                <StackTraceError>
+                  <StackTraceErrorType />
+                  <StackTraceErrorMessage />
+                </StackTraceError>
+                <StackTraceActions>
+                  <StackTraceCopyButton />
+                  <StackTraceExpandButton />
+                </StackTraceActions>
+              </StackTraceHeader>
+              <StackTraceContent>
+                <StackTraceFrames />
+              </StackTraceContent>
+            </StackTrace>
+          </div>
+        ) : classified.kind === "suppress" ? null : (
           <>
             <MessageContent from="assistant" text={message.content} />
             {message.attachments && message.attachments.length > 0 && (
@@ -2738,16 +2861,18 @@ const ChatMessageRow = memo(function ChatMessageRow({
             )}
           </>
         )}
-        <MessageActions className="-mt-1 h-5">
-          {isUser && (
-            <span className="text-[10px] text-muted-foreground">{relTime}</span>
-          )}
-          <MessageCopyAction
-            text={
-              isUser ? stripAttachmentMarkers(message.content) : message.content
-            }
-          />
-        </MessageActions>
+        {classified.kind === "normal" && (
+          <MessageActions className="-mt-1 h-5">
+            {isUser && (
+              <span className="text-[10px] text-muted-foreground">{relTime}</span>
+            )}
+            <MessageCopyAction
+              text={
+                isUser ? stripAttachmentMarkers(message.content) : message.content
+              }
+            />
+          </MessageActions>
+        )}
 
         {/* Inline SuperAgent Dispatch Plan card (F-02 exact schema) */}
         {message.dispatch && (
@@ -2788,6 +2913,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 onVerifyMerge={onVerifyMerge}
                 onOpenVerifyMerge={onOpenVerifyMerge}
                 onAdoptDecision={onAdoptDecision}
+                onResumeInterrupted={onResumeInterrupted}
+                onAbandonInterrupted={onAbandonInterrupted}
+                onRefreshViews={onRefreshViews}
                 token={token}
               />
             ))}
@@ -3185,6 +3313,9 @@ function LinkedWorkItemCard({
   onVerifyMerge,
   onOpenVerifyMerge,
   onAdoptDecision,
+  onResumeInterrupted,
+  onAbandonInterrupted,
+  onRefreshViews,
   token,
 }: {
   workItemId: number;
@@ -3197,6 +3328,9 @@ function LinkedWorkItemCard({
   onVerifyMerge: (attemptId: number) => void;
   onOpenVerifyMerge?: (attemptId: number) => void;
   onAdoptDecision?: (attemptId: number) => void | Promise<void>;
+  onResumeInterrupted?: (fact: InterruptionFact) => void;
+  onAbandonInterrupted?: (fact: InterruptionFact) => void;
+  onRefreshViews?: () => void;
   token: string | null;
 }) {
   const { t } = useI18n();
@@ -3220,17 +3354,32 @@ function LinkedWorkItemCard({
       ? resolveBotForAttempt(views, settings, activeAid)
       : null;
 
-  // F-14: Strict gating for Approve (must be blocking AND have request_id).
+  // Prioritize actual pending decision type over generic merge buttons.
   const pendingAttention =
     activeAid !== undefined ? getAttemptPendingAttention(views, activeAid) : [];
+  const interruption =
+    activeAid !== undefined ? getAttemptInterruption(views, activeAid) : null;
+  const questionAttention =
+    pendingAttention.find(
+      (item) => classifyAttention(views, item) === "question",
+    ) ?? null;
+  const mergeReconcileAttention =
+    pendingAttention.find((item) => isMergeReconcile(item)) ?? null;
   const approvableAttention =
     pendingAttention.find(
       (item) =>
         classifyAttention(views, item) !== "result" &&
+        classifyAttention(views, item) !== "question" &&
+        !isMergeReconcile(item) &&
         item.attention.blocking &&
         item.attention.request_id !== undefined &&
         item.attention.request_id !== null,
     ) ?? null;
+  const hasSpecificPending =
+    interruption !== null ||
+    questionAttention !== null ||
+    mergeReconcileAttention !== null ||
+    approvableAttention !== null;
 
   const attStateNorm = (diff?.state ?? wi?.state ?? "")
     .trim()
@@ -3252,9 +3401,10 @@ function LinkedWorkItemCard({
   const readiness =
     activeAid !== undefined ? getAttemptMergeReadiness(views, activeAid) : null;
   const canVerifyMerge =
+    !hasSpecificPending &&
     Boolean(readiness?.canVerifyMerge) &&
     (onOpenVerifyMerge !== undefined || hasVerifyRecipe);
-  const canAdopt = Boolean(readiness?.canAdopt);
+  const canAdopt = !hasSpecificPending && Boolean(readiness?.canAdopt);
 
   const handleAdopt = async (attemptId: number) => {
     if (adopting) return;
@@ -3327,7 +3477,7 @@ function LinkedWorkItemCard({
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
         <span className="flex items-center gap-1.5">
-          {approvableAttention ? (
+          {approvableAttention || questionAttention || mergeReconcileAttention || interruption ? (
             <WarningCircle
               className="h-3.5 w-3.5 shrink-0 text-status-warn"
               weight="fill"
@@ -3340,7 +3490,17 @@ function LinkedWorkItemCard({
           ) : isRunning ? (
             <SpinnerGap className="h-3.5 w-3.5 shrink-0 animate-spin text-fg-muted" />
           ) : null}
-          <span>{canAdopt ? t("inbox.resultReady") : spoken.text}</span>
+          <span>
+            {approvableAttention
+              ? approvableAttention.attention.summary || spoken.text
+              : mergeReconcileAttention
+                ? mergeReconcileAttention.attention.summary || spoken.text
+                : canAdopt
+                  ? t("inbox.resultReady")
+                  : canVerifyMerge
+                    ? t("inbox.changesReadyToMerge")
+                    : spoken.text}
+          </span>
         </span>
         {diff && diff.changed_paths.length > 0 && (
           <span className="font-mono text-[10px] text-fg-subtle">
@@ -3348,6 +3508,26 @@ function LinkedWorkItemCard({
           </span>
         )}
       </div>
+
+      {interruption && (
+        <InterruptionCard
+          fact={interruption}
+          hasToken={hasToken}
+          busyAction={busyAction}
+          onResume={(f) => onResumeInterrupted?.(f)}
+          onAbandon={(f) => onAbandonInterrupted?.(f)}
+        />
+      )}
+
+      {!interruption && questionAttention && activeAid !== undefined && (
+        <QuestionCard
+          attemptId={activeAid}
+          token={token}
+          repoPath={views?.repo_path ?? null}
+          hasToken={hasToken}
+          onAnswered={onRefreshViews}
+        />
+      )}
 
       {canAdopt && (
         <div className="text-[11px] text-fg-muted">
@@ -3368,14 +3548,23 @@ function LinkedWorkItemCard({
             </ConfirmationAction>
           )}
           {canVerifyMerge && activeAid !== undefined && (
-            <ConfirmationAction
-              variant="outline"
-              disabled={!hasToken || busyAction !== null}
-              onClick={() => (onOpenVerifyMerge ?? onVerifyMerge)(activeAid)}
-            >
-              <GitMerge className="h-3.5 w-3.5" />
-              {t("inbox.verifyMergeAction")}
-            </ConfirmationAction>
+            <>
+              <ConfirmationAction
+                variant="success"
+                disabled={!hasToken || busyAction !== null}
+                onClick={() => (onOpenVerifyMerge ?? onVerifyMerge)(activeAid)}
+              >
+                <GitMerge className="h-3.5 w-3.5" />
+                {t("inbox.verifyMergeAction")}
+              </ConfirmationAction>
+              <ConfirmationAction
+                variant="outline"
+                onClick={() => onOpen(activeAid)}
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+                {t("chat.viewDiffAndEdit")}
+              </ConfirmationAction>
+            </>
           )}
           {canAdopt && activeAid !== undefined && (
             <ConfirmationAction

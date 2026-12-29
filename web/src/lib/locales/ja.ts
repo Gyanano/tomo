@@ -459,6 +459,8 @@ export const ja: Messages = {
   "inbox.searchToggle": "検索",
   "inbox.emptyFiltered": "条件に一致する更新はありません。",
   "inbox.verifyMergeAction": "検証してマージ",
+  "inbox.changesReadyToMerge": "コード変更の準備が整いました。検証とマージの確認待ちです。",
+  "chat.viewDiffAndEdit": "Diff を確認 / 修正",
   "inbox.sendBack": "差し戻す",
   "inbox.pauseAction": "いったん停止",
   "inbox.openConversation": "スレッドを開く",
@@ -512,6 +514,9 @@ export const ja: Messages = {
 
   // AI Elements
   "ai.copy": "コピー",
+  "ai.traceExpand": "エラー詳細を展開",
+  "ai.traceCollapse": "エラー詳細を折りたたむ",
+  "chat.taskErrorOccurred": "タスクの実行でエラーが発生しました",
   "ai.copied": "コピー済み",
   "ai.jumpToLatest": "最新へ移動",
   "ai.branchPrev": "前の候補",
@@ -1144,6 +1149,7 @@ export const ja: Messages = {
   "verifyMerge.adopting": "完了にしています…",
   "merge.reasonInProgress": "検証またはマージを実行中です",
   "merge.reasonApproval": "先に保留中のリクエストを承認または却下してください",
+  "merge.reasonQuestion": "先にメンバーの質問に回答してください",
   "merge.reasonNotReady": "この試行はまだマージできません",
   "merge.reasonNoCode": "コードの変更がないため、マージは不要です。",
   "inbox.resultReady": "回答が届きました",

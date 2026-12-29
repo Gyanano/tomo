@@ -608,8 +608,9 @@ pub fn is_ignored_path(repo_dir: &Path, rel: &str) -> Result<bool, WorkspaceErro
     }
 }
 
-/// Materializes a frozen `tree_oid` into `dest_dir` safely (refusing `..` or absolute paths
-/// and refusing symlink entries escaping `dest_dir`), neutralizing A5 TOCTOU attacks.
+/// Materializes a frozen `tree_oid` into `dest_dir` safely (refusing `..` or absolute paths,
+/// refusing submodules, and refusing symlinks that escape `dest_dir`, target `.git`, or chain
+/// through another symlink), neutralizing A5 TOCTOU attacks while allowing safe intra-repo links.
 pub fn materialize_frozen_tree(
     repo_dir: &Path,
     frozen_tree_oid: &str,
@@ -628,22 +629,26 @@ pub fn materialize_frozen_tree(
 
     fs::create_dir_all(dest_dir)?;
 
-    // Validate all tree entries first (reject symlinks or path traversal entries).
+    // Validate all tree entries first (reject submodules, traversal paths, and unsafe symlinks).
     let ls = git_stdout(
         repo_dir,
         GitOpClass::ReadOnly,
         &["ls-tree", "-r", "-z", frozen_tree_oid],
     )?;
+    let mut symlinks: Vec<(String, String)> = Vec::new();
+    let mut symlink_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut all_paths: Vec<String> = Vec::new();
+
     for entry in ls.split('\0').filter(|e| !e.is_empty()) {
         let Some((meta, path_str)) = entry.split_once('\t') else {
             continue;
         };
-        if meta.starts_with("120000 ") {
-            return Err(WorkspaceError::UnsafeArchivePath(format!(
-                "symlink refused in materialized tree: {path_str}"
-            )));
-        }
-        if meta.starts_with("160000 ") {
+        let mut meta_parts = meta.split_whitespace();
+        let mode = meta_parts.next().unwrap_or("");
+        let _obj_type = meta_parts.next().unwrap_or("");
+        let oid = meta_parts.next().unwrap_or("");
+
+        if mode == "160000" {
             return Err(WorkspaceError::SubmodulesUnsupported);
         }
         let p = Path::new(path_str);
@@ -652,6 +657,116 @@ pub fn materialize_frozen_tree(
                 .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
         {
             return Err(WorkspaceError::UnsafeArchivePath(path_str.to_string()));
+        }
+        if mode == "120000" {
+            if oid.is_empty() || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(WorkspaceError::UnsafeArchivePath(format!(
+                    "symlink with invalid blob oid: {path_str}"
+                )));
+            }
+            symlink_paths.insert(path_str.to_string());
+            symlinks.push((oid.to_string(), path_str.to_string()));
+        }
+        all_paths.push(path_str.to_string());
+    }
+
+    // Refuse any archive entry nested under a symlink directory.
+    if !symlink_paths.is_empty() {
+        for path_str in &all_paths {
+            let mut cur = Path::new(path_str);
+            while let Some(parent) = cur.parent() {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                let parent_str = parent.to_string_lossy();
+                if symlink_paths.contains(parent_str.as_ref()) {
+                    return Err(WorkspaceError::UnsafeArchivePath(format!(
+                        "entry traverses symlink directory: {path_str}"
+                    )));
+                }
+                cur = parent;
+            }
+        }
+
+        // Validate each symlink target directly from its Git blob (zero disk TOCTOU).
+        for (oid, path_str) in &symlinks {
+            let blob = run_safe_git(repo_dir, GitOpClass::ReadOnly, &["cat-file", "blob", oid])?;
+            let target = std::str::from_utf8(&blob.stdout).map_err(|_| {
+                WorkspaceError::UnsafeArchivePath(format!(
+                    "symlink target is not valid UTF-8: {path_str}"
+                ))
+            })?;
+            if target.is_empty() || target.contains('\0') || target.starts_with('/') {
+                return Err(WorkspaceError::UnsafeArchivePath(format!(
+                    "unsafe symlink target refused: {path_str} -> {target}"
+                )));
+            }
+            let target_path = Path::new(target);
+            if target_path.is_absolute()
+                || target_path
+                    .components()
+                    .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+            {
+                return Err(WorkspaceError::UnsafeArchivePath(format!(
+                    "absolute symlink target refused: {path_str} -> {target}"
+                )));
+            }
+
+            let mut stack: Vec<String> = Vec::new();
+            if let Some(parent) = Path::new(path_str).parent() {
+                for comp in parent.components() {
+                    match comp {
+                        Component::Normal(s) => stack.push(s.to_string_lossy().into_owned()),
+                        Component::CurDir => {}
+                        _ => {
+                            return Err(WorkspaceError::UnsafeArchivePath(format!(
+                                "invalid symlink parent path: {path_str}"
+                            )));
+                        }
+                    }
+                }
+            }
+            for comp in target_path.components() {
+                match comp {
+                    Component::CurDir => {}
+                    Component::Normal(s) => stack.push(s.to_string_lossy().into_owned()),
+                    Component::ParentDir => {
+                        if stack.pop().is_none() {
+                            return Err(WorkspaceError::UnsafeArchivePath(format!(
+                                "symlink escapes repository root: {path_str} -> {target}"
+                            )));
+                        }
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        return Err(WorkspaceError::UnsafeArchivePath(format!(
+                            "absolute symlink target refused: {path_str} -> {target}"
+                        )));
+                    }
+                }
+            }
+            if stack.is_empty() {
+                return Err(WorkspaceError::UnsafeArchivePath(format!(
+                    "symlink resolves to repository root: {path_str} -> {target}"
+                )));
+            }
+            if stack.iter().any(|seg| seg.eq_ignore_ascii_case(".git")) {
+                return Err(WorkspaceError::UnsafeArchivePath(format!(
+                    "symlink targeting .git refused: {path_str} -> {target}"
+                )));
+            }
+            // Reject chained symlinks (target itself or any prefix is a symlink).
+            let mut prefix = String::new();
+            for seg in &stack {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                if symlink_paths.contains(&prefix) {
+                    return Err(WorkspaceError::UnsafeArchivePath(format!(
+                        "chained symlink refused: {path_str} -> {target}"
+                    )));
+                }
+            }
         }
     }
 

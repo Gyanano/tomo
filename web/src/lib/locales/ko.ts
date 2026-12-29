@@ -459,6 +459,8 @@ export const ko: Messages = {
   "inbox.searchToggle": "활동 검색",
   "inbox.emptyFiltered": "조건에 맞는 소식이 없습니다.",
   "inbox.verifyMergeAction": "검증 및 병합",
+  "inbox.changesReadyToMerge": "코드 변경이 준비되어 검증 및 병합 확인을 기다리고 있습니다.",
+  "chat.viewDiffAndEdit": "Diff 보기 / 수정",
   "inbox.sendBack": "수정 요청",
   "inbox.pauseAction": "잠시 멈춤",
   "inbox.openConversation": "스레드 열기",
@@ -512,6 +514,9 @@ export const ko: Messages = {
 
   // AI Elements
   "ai.copy": "복사",
+  "ai.traceExpand": "오류 세부정보 펼치기",
+  "ai.traceCollapse": "오류 세부정보 접기",
+  "chat.taskErrorOccurred": "작업 실행 중 오류가 발생했습니다",
   "ai.copied": "복사됨",
   "ai.jumpToLatest": "최신으로 이동",
   "ai.branchPrev": "이전 시도",
@@ -1144,6 +1149,7 @@ export const ko: Messages = {
   "verifyMerge.adopting": "완료로 표시하는 중…",
   "merge.reasonInProgress": "검증 또는 병합이 이미 진행 중입니다",
   "merge.reasonApproval": "먼저 대기 중인 요청을 승인하거나 거부하세요",
+  "merge.reasonQuestion": "먼저 멤버의 질문에 답변하세요",
   "merge.reasonNotReady": "이 시도는 아직 병합할 수 없습니다",
   "merge.reasonNoCode": "변경된 코드가 없어 병합할 필요가 없습니다.",
   "inbox.resultReady": "답변이 도착했습니다",

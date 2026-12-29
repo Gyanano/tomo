@@ -3240,6 +3240,9 @@ export function App() {
               onVerifyMerge={openVerifyMerge}
               onOpenVerifyMerge={openVerifyMerge}
               onAdoptDecision={handleAdoptDecision}
+              onResumeInterrupted={handleResumeInterrupted}
+              onAbandonInterrupted={handleAbandonInterrupted}
+              onRefreshViews={() => void refreshViews()}
               threads={threads}
               activeSessionWorkItemId={activeBotSessionId}
               onSelectSession={(wid) =>

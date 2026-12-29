@@ -458,6 +458,8 @@ export const zhCN: Messages = {
   "inbox.searchToggle": "搜索活动",
   "inbox.emptyFiltered": "暂时没有符合筛选条件的动态。",
   "inbox.verifyMergeAction": "验收并合并",
+  "inbox.changesReadyToMerge": "代码改动已就绪，等待确认合并。",
+  "chat.viewDiffAndEdit": "查看 Diff / 继续修改",
   "inbox.sendBack": "打回重改",
   "inbox.pauseAction": "先停一下",
   "inbox.openConversation": "查看对话",
@@ -511,6 +513,9 @@ export const zhCN: Messages = {
 
   // AI Elements
   "ai.copy": "复制",
+  "ai.traceExpand": "展开错误详情",
+  "ai.traceCollapse": "收起错误详情",
+  "chat.taskErrorOccurred": "任务执行遇到错误",
   "ai.copied": "已复制",
   "ai.jumpToLatest": "跳到最新",
   "ai.branchPrev": "上一个版本",
@@ -1143,6 +1148,7 @@ export const zhCN: Messages = {
   "verifyMerge.adopting": "正在标记…",
   "merge.reasonInProgress": "正在验证或合并，请等待完成",
   "merge.reasonApproval": "请先批准或拒绝待处理的请求",
+  "merge.reasonQuestion": "请先回答成员的提问",
   "merge.reasonNotReady": "此尝试还不能合并",
   "merge.reasonNoCode": "没有改动代码，无需合并。",
   "inbox.resultReady": "结果已送达",

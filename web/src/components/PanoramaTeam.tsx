@@ -110,7 +110,7 @@ export function PanoramaTeam({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2 rounded-lg border border-border/80 bg-bg-surface/60 p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 rounded-lg border border-border/80 bg-bg-surface/60 px-3 py-2.5">
               <LoadMetric
                 tone="warn"
                 label={t("panorama.loadNeedsYou", { count: needs_you })}
@@ -247,7 +247,7 @@ function LoadMetric({
   return (
     <span
       className={cn(
-        "flex items-center justify-center gap-1.5 truncate text-[11px] tabular-nums",
+        "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] tabular-nums",
         active ? "font-medium text-fg" : "text-fg-subtle",
       )}
     >
@@ -258,7 +258,7 @@ function LoadMetric({
         )}
         aria-hidden="true"
       />
-      <span className="truncate">{label}</span>
+      <span>{label}</span>
     </span>
   );
 }

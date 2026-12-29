@@ -482,6 +482,8 @@ export const en = {
   "inbox.searchToggle": "Search activity",
   "inbox.emptyFiltered": "No matching updates right now.",
   "inbox.verifyMergeAction": "Verify & merge",
+  "inbox.changesReadyToMerge": "Code changes are ready for verification and merge.",
+  "chat.viewDiffAndEdit": "View Diff / Revise",
   "inbox.sendBack": "Send back",
   "inbox.pauseAction": "Pause for now",
   "inbox.openConversation": "Open thread",
@@ -535,6 +537,9 @@ export const en = {
 
   // AI Elements
   "ai.copy": "Copy",
+  "ai.traceExpand": "Expand error details",
+  "ai.traceCollapse": "Collapse error details",
+  "chat.taskErrorOccurred": "Task hit an error",
   "ai.copied": "Copied",
   "ai.jumpToLatest": "Jump to latest",
   "ai.branchPrev": "Previous attempt",
@@ -1167,6 +1172,7 @@ export const en = {
   "verifyMerge.adopting": "Marking done…",
   "merge.reasonInProgress": "Verification or merge is already in progress",
   "merge.reasonApproval": "Approve or reject the pending request first",
+  "merge.reasonQuestion": "Answer the member's question first",
   "merge.reasonNotReady": "This attempt is not ready to merge yet",
   "merge.reasonNoCode": "No code was changed, so there is nothing to merge.",
   "inbox.resultReady": "Answer delivered",

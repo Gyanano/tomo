@@ -43,6 +43,7 @@ use ade_projector::{
 };
 use ade_proto::{
     ActorEvent, ActorToolCaller, ArtifactId, ArtifactRef, AttemptEpoch, AttemptId, AttemptState,
+    AttentionKind,
     BotId, DeferredLaunchPhase, DispatchOrigin, EventEnvelope, InterruptionFact,
     InterruptionReason, KernelCommand, KernelDomainEvent, Principal, SandboxTier,
     SessionRef, SpawnWorkerOutcome, SpawnWorkerRequest, SpecialistSpec, TrustLevel, TurnId,
@@ -1951,16 +1952,66 @@ async fn notify_chat_channel_for_event(state: &AppState, ev: &EventEnvelope) {
             let Some(wid) = attention.work_item_id.or(ev.work_item_id) else {
                 return;
             };
+            // Routine confirmations (questions, approvals, review-ready, proposals, interruptions)
+            // already render as structured cards on the task item and in Inbox; never dump raw
+            // English status prose into the chat timeline.
+            if matches!(
+                attention.key.kind,
+                AttentionKind::ReviewReady
+                    | AttentionKind::Clarification
+                    | AttentionKind::Approval
+                    | AttentionKind::RuleProposal
+                    | AttentionKind::AutonomyProposal
+                    | AttentionKind::MergeReconcile
+                    | AttentionKind::Interrupted
+            ) || matches!(
+                attention.reason,
+                WaitReason::Approval | WaitReason::Clarification | WaitReason::Interrupted(_)
+            ) {
+                return;
+            }
+            let detail = attention.summary.trim();
+            if detail.is_empty() {
+                return;
+            }
+            let is_error = matches!(
+                attention.key.kind,
+                AttentionKind::BudgetExhausted
+                    | AttentionKind::FlakyOrInfra
+                    | AttentionKind::AntiTamper
+                    | AttentionKind::ReverifyTamper
+                    | AttentionKind::ReverifyExhausted
+                    | AttentionKind::DriverEscalation
+                    | AttentionKind::DependencyUnsatisfiable
+                    | AttentionKind::DispatchBlocked
+                    | AttentionKind::EffectUnknown
+                    | AttentionKind::Quarantined
+                    | AttentionKind::RecoveryBlocked
+                    | AttentionKind::AuthExpired
+                    | AttentionKind::RateLimitExhausted
+                    | AttentionKind::MergeConflict
+            ) || matches!(
+                attention.reason,
+                WaitReason::FlakyOrInfra
+                    | WaitReason::DependencyFailure
+                    | WaitReason::ReverifyExhausted
+                    | WaitReason::RecoveryUnknown
+                    | WaitReason::AuthExpired
+                    | WaitReason::BudgetExhausted
+                    | WaitReason::MergeConflict
+                    | WaitReason::ExternalSpecDrift
+                    | WaitReason::RateLimitExhausted
+            ) || detail.starts_with("Verification ended with")
+                || detail.contains("InfraError")
+                || detail.contains("failed:")
+                || detail.contains("error:");
+            if !is_error {
+                return;
+            }
             (
                 wid.0,
                 attention.attempt_id.or(ev.attempt_id).map(|a| a.0),
-                match attention.reason {
-                    WaitReason::Interrupted(_) => format!(
-                        "任务 #{} 的执行中断了，工作区和会话已保留。你可以在收件箱里恢复或放弃它。",
-                        wid.0
-                    ),
-                    _ => format!("需要你的确认（任务 #{}）：{}", wid.0, attention.summary),
-                },
+                format!("```tomo-error-trace\n{detail}\n```"),
             )
         }
         KernelDomainEvent::MergeCasCommitted { .. } => {
@@ -6341,6 +6392,15 @@ fn spawn_attempt_driver_task(
                     }
                 }
             }
+            // B04: Guide root turns to explicitly declare their outcome via bridge tools so
+            // questions show structured options and finished work isn't downgraded as undeclared.
+            prompt_preamble.push_str(
+                "\n[Turn Outcome Protocol]\n\
+                 Before ending this turn, call exactly one outcome tool:\n\
+                 - `complete_turn` with `kind: \"code_candidate\"` (when you made code changes ready for verification/merge) or `kind: \"non_code\"` (when answered/researched with no code changes).\n\
+                 - `ask_human` with a clear `question`, optional structured `options` (each with `id`, `label`, and concise `effect`/`future_tradeoff`), and optional `recommended` option id whenever you need user input or a decision.\n\
+                 - `continue_turn` if more autonomous work remains in the next turn.\n",
+            );
             // §6.2: an attempt that read external content never runs unconfined, even if it was
             // admitted before its memory was read.
             let tainted = attempt_trust == TrustLevel::UntrustedExternal;

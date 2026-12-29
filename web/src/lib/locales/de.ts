@@ -485,6 +485,8 @@ export const de: Messages = {
   "inbox.searchToggle": "Suchen",
   "inbox.emptyFiltered": "Derzeit keine passenden Updates.",
   "inbox.verifyMergeAction": "Pruefen & mergen",
+  "inbox.changesReadyToMerge": "Codeaenderungen sind bereit fuer Pruefung und Merge.",
+  "chat.viewDiffAndEdit": "Diff ansehen / anpassen",
   "inbox.sendBack": "Zurueckgeben",
   "inbox.pauseAction": "Erst pausieren",
   "inbox.openConversation": "Thread oeffnen",
@@ -538,6 +540,9 @@ export const de: Messages = {
 
   // AI Elements
   "ai.copy": "Kopieren",
+  "ai.traceExpand": "Fehlerdetails ausklappen",
+  "ai.traceCollapse": "Fehlerdetails einklappen",
+  "chat.taskErrorOccurred": "Bei der Aufgabe ist ein Fehler aufgetreten",
   "ai.copied": "Kopiert",
   "ai.jumpToLatest": "Zum neuesten",
   "ai.branchPrev": "Vorheriger Versuch",
@@ -1170,6 +1175,7 @@ export const de: Messages = {
   "verifyMerge.adopting": "Wird als erledigt markiert…",
   "merge.reasonInProgress": "Prüfung oder Merge läuft bereits",
   "merge.reasonApproval": "Zuerst die offene Anfrage genehmigen oder ablehnen",
+  "merge.reasonQuestion": "Zuerst die Frage des Mitglieds beantworten",
   "merge.reasonNotReady": "Dieser Versuch ist noch nicht bereit zum Mergen",
   "merge.reasonNoCode": "Kein Code geändert, daher gibt es nichts zu mergen.",
   "inbox.resultReady": "Antwort geliefert",

@@ -352,6 +352,7 @@ export function PanoramaView({
 
           <Card className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border-border bg-bg-surface/35">
             <ScrollArea
+              viewportClassName="[&>div]:!block [&>div]:w-full [&>div]:min-w-0"
               className={cn(
                 "min-h-0 flex-1",
                 "bg-[radial-gradient(hsl(var(--fg-subtle-hsl)/0.22)_1px,transparent_1px)] [background-size:18px_18px]",

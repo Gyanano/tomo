@@ -458,6 +458,8 @@ export const zhTW: Messages = {
   "inbox.searchToggle": "搜尋活動",
   "inbox.emptyFiltered": "目前沒有符合篩選條件的動態。",
   "inbox.verifyMergeAction": "驗收並合併",
+  "inbox.changesReadyToMerge": "程式碼改動已就緒，等待確認合併。",
+  "chat.viewDiffAndEdit": "查看 Diff / 繼續修改",
   "inbox.sendBack": "退回重改",
   "inbox.pauseAction": "先停一下",
   "inbox.openConversation": "查看對話",
@@ -511,6 +513,9 @@ export const zhTW: Messages = {
 
   // AI Elements
   "ai.copy": "複製",
+  "ai.traceExpand": "展開錯誤詳情",
+  "ai.traceCollapse": "收起錯誤詳情",
+  "chat.taskErrorOccurred": "任務執行遇到錯誤",
   "ai.copied": "已複製",
   "ai.jumpToLatest": "跳到最新",
   "ai.branchPrev": "上一個版本",
@@ -1143,6 +1148,7 @@ export const zhTW: Messages = {
   "verifyMerge.adopting": "正在標記…",
   "merge.reasonInProgress": "正在驗證或合併，請等待完成",
   "merge.reasonApproval": "請先核准或拒絕待處理的請求",
+  "merge.reasonQuestion": "請先回答成員的提問",
   "merge.reasonNotReady": "此嘗試還不能合併",
   "merge.reasonNoCode": "沒有變更程式碼，無需合併。",
   "inbox.resultReady": "結果已送達",

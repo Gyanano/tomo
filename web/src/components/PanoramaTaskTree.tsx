@@ -97,12 +97,12 @@ export function PanoramaTaskTree({
   }
 
   return (
-    <div className="flex flex-col gap-7 p-4 sm:p-6">
+    <div className="flex w-full min-w-0 flex-col gap-7 overflow-hidden p-4 sm:p-6">
       {groups.map((group) => (
         <section
           key={group.key}
           aria-label={producerLabel(group.producer, botMap, t)}
-          className="flex flex-col gap-3 md:flex-row md:items-start md:gap-0"
+          className="flex w-full min-w-0 flex-col gap-3 md:flex-row md:items-start md:gap-0"
         >
           <InitiatorCard
             producer={group.producer}
@@ -120,7 +120,7 @@ export function PanoramaTaskTree({
                 <div
                   key={task.work_item_id}
                   className={cn(
-                    "relative flex items-stretch",
+                    "relative flex min-w-0 items-stretch",
                     !isLast && "pb-2.5",
                   )}
                 >
@@ -129,7 +129,7 @@ export function PanoramaTaskTree({
                     aria-hidden="true"
                   >
                     <svg
-                      className="pointer-events-none h-full w-full overflow-visible"
+                      className="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
                       aria-hidden="true"
                     >
                       {isFirst && (
@@ -143,18 +143,7 @@ export function PanoramaTaskTree({
                           className="text-border-strong"
                         />
                       )}
-                      {!isFirst && (
-                        <line
-                          x1={TRUNK_X}
-                          y1={0}
-                          x2={TRUNK_X}
-                          y2={ROW_ANCHOR_Y}
-                          stroke="currentColor"
-                          strokeWidth={1.5}
-                          className="text-border-strong"
-                        />
-                      )}
-                      {!isLast && (
+                      {isFirst && !isLast && (
                         <line
                           x1={TRUNK_X}
                           y1={ROW_ANCHOR_Y}
@@ -165,11 +154,33 @@ export function PanoramaTaskTree({
                           className="text-border-strong"
                         />
                       )}
+                      {!isFirst && !isLast && (
+                        <line
+                          x1={TRUNK_X}
+                          y1={0}
+                          x2={TRUNK_X}
+                          y2="100%"
+                          stroke="currentColor"
+                          strokeWidth={1.5}
+                          className="text-border-strong"
+                        />
+                      )}
+                      {!isFirst && isLast && (
+                        <line
+                          x1={TRUNK_X}
+                          y1={0}
+                          x2={TRUNK_X}
+                          y2={ROW_ANCHOR_Y - 12}
+                          stroke="currentColor"
+                          strokeWidth={1.5}
+                          className="text-border-strong"
+                        />
+                      )}
                       <path
                         d={
                           isFirst
                             ? `M ${TRUNK_X} ${ROW_ANCHOR_Y} L 40 ${ROW_ANCHOR_Y}`
-                            : `M ${TRUNK_X} ${ROW_ANCHOR_Y - 10} Q ${TRUNK_X} ${ROW_ANCHOR_Y} ${TRUNK_X + 10} ${ROW_ANCHOR_Y} L 40 ${ROW_ANCHOR_Y}`
+                            : `M ${TRUNK_X} ${ROW_ANCHOR_Y - 12} Q ${TRUNK_X} ${ROW_ANCHOR_Y} ${TRUNK_X + 12} ${ROW_ANCHOR_Y} L 40 ${ROW_ANCHOR_Y}`
                         }
                         fill="none"
                         stroke="currentColor"
@@ -177,17 +188,10 @@ export function PanoramaTaskTree({
                         strokeLinecap="round"
                         className={CONNECTOR_STROKE[tone]}
                       />
-                      <circle
-                        cx={TRUNK_X}
-                        cy={ROW_ANCHOR_Y}
-                        r={2.5}
-                        fill="currentColor"
-                        className={CONNECTOR_STROKE[tone]}
-                      />
                     </svg>
                   </div>
 
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 overflow-hidden">
                     <PanoramaTaskCard
                       task={task}
                       botMap={botMap}
@@ -317,7 +321,7 @@ function PanoramaTaskCard({
   return (
     <Card
       className={cn(
-        "overflow-hidden rounded-xl border bg-bg-elevated transition-colors duration-150",
+        "w-full min-w-0 overflow-hidden rounded-xl border bg-bg-elevated transition-colors duration-150",
         task.bucket === "needs_you"
           ? "border-status-warn/40 hover:border-status-warn/65"
           : "border-border hover:border-border-strong",

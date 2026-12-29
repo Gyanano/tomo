@@ -41,3 +41,48 @@ export function stripAttentionPrefix(summary: string): string {
     .trim();
   return isLifecycleNoise(body) ? "" : body;
 }
+
+const FENCED_ERROR_TRACE_RE = /^```tomo-error-trace\r?\n([\s\S]*?)\r?\n```$/;
+const LEGACY_CONFIRM_PREFIX_RE = /^需要你的确认（任务 #\d+）：\s*([\s\S]+)$/;
+const LEGACY_SUPPRESSED_BODY_RE =
+  /^(?:The turn ended without declaring an outcome\.?|Ready for review & merge\b.*|turn completed\.?|codex turn completed\b.*)$/i;
+const LEGACY_ERROR_BODY_RE =
+  /(?:^Verification ended with\s+|\bInfraError\b|\bmaterialization failed\b|\bunsafe archive path\b|\bexit code \d+\b|\bError:)/i;
+
+export type AssistantChatContentKind =
+  | { kind: "normal" }
+  | { kind: "suppress" }
+  | { kind: "error_trace"; trace: string };
+
+/**
+ * Classifies persisted and live assistant chat messages so routine English event chatter
+ * stays out of the timeline and technical errors render inside `<StackTrace>`.
+ */
+export function classifyAssistantChatContent(
+  content: string,
+): AssistantChatContentKind {
+  const trimmed = content.trim();
+  if (!trimmed) return { kind: "normal" };
+
+  const fenced = FENCED_ERROR_TRACE_RE.exec(trimmed);
+  if (fenced) {
+    return { kind: "error_trace", trace: fenced[1].trim() };
+  }
+
+  if (isStreamNoise(trimmed) || LEGACY_SUPPRESSED_BODY_RE.test(trimmed)) {
+    return { kind: "suppress" };
+  }
+
+  const legacy = LEGACY_CONFIRM_PREFIX_RE.exec(trimmed);
+  if (legacy) {
+    const body = legacy[1].trim();
+    if (isStreamNoise(body) || LEGACY_SUPPRESSED_BODY_RE.test(body)) {
+      return { kind: "suppress" };
+    }
+    if (LEGACY_ERROR_BODY_RE.test(body)) {
+      return { kind: "error_trace", trace: body };
+    }
+  }
+
+  return { kind: "normal" };
+}

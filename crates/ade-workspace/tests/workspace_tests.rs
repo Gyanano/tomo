@@ -129,6 +129,87 @@ fn a5_materialized_tree_oid_neutralizes_toctou() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "APPROVED_VERSION_V1");
 }
 
+#[cfg(unix)]
+#[test]
+fn materialize_frozen_tree_allows_safe_relative_symlink_and_rejects_unsafe() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let main_repo = tmp.path().join("main");
+    fs::create_dir_all(&main_repo).unwrap();
+    init_main_repo(&main_repo);
+
+    // Safe intra-repo relative symlink mirroring `.claude/skills/shadcn -> ../../.agents/skills/shadcn`.
+    fs::create_dir_all(main_repo.join(".agents/skills/shadcn")).unwrap();
+    fs::write(main_repo.join(".agents/skills/shadcn/SKILL.md"), "skill-ok\n").unwrap();
+    fs::create_dir_all(main_repo.join(".claude/skills")).unwrap();
+    symlink("../../.agents/skills/shadcn", main_repo.join(".claude/skills/shadcn")).unwrap();
+    assert!(Command::new("git").current_dir(&main_repo).args(["add", "-A"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(&main_repo).args(["commit", "-m", "safe symlink"]).status().unwrap().success());
+    let safe_tree = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&main_repo).args(["rev-parse", "HEAD^{tree}"]).output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+
+    let safe_dir = tmp.path().join("mat-safe");
+    materialize_frozen_tree(&main_repo, &safe_tree, &safe_dir).unwrap();
+    assert_eq!(
+        fs::read_to_string(safe_dir.join(".claude/skills/shadcn/SKILL.md")).unwrap().trim(),
+        "skill-ok"
+    );
+
+    // Helper: commit a single malicious symlink in a fresh branch and confirm rejection.
+    let cases = [
+        ("escape", "sub/esc", "../../outside"),
+        ("abs", "abs-link", "/etc/passwd"),
+        ("dotgit", "git-link", ".git/config"),
+    ];
+    for (name, link_path, target) in cases {
+        let bad_repo = tmp.path().join(format!("bad-{name}"));
+        fs::create_dir_all(&bad_repo).unwrap();
+        init_main_repo(&bad_repo);
+        let full = bad_repo.join(link_path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        symlink(target, &full).unwrap();
+        assert!(Command::new("git").current_dir(&bad_repo).args(["add", "-A"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&bad_repo).args(["commit", "-m", name]).status().unwrap().success());
+        let tree = String::from_utf8_lossy(
+            &Command::new("git").current_dir(&bad_repo).args(["rev-parse", "HEAD^{tree}"]).output().unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        let out_dir = tmp.path().join(format!("mat-{name}"));
+        let res = materialize_frozen_tree(&bad_repo, &tree, &out_dir);
+        assert!(
+            matches!(res, Err(WorkspaceError::UnsafeArchivePath(_))),
+            "expected UnsafeArchivePath for {name} ({link_path} -> {target}), got {res:?}"
+        );
+    }
+
+    // Chained symlink (`a -> b`, `b -> real.txt`) must be rejected.
+    let chain_repo = tmp.path().join("bad-chain");
+    fs::create_dir_all(&chain_repo).unwrap();
+    init_main_repo(&chain_repo);
+    fs::write(chain_repo.join("real.txt"), "hi\n").unwrap();
+    symlink("real.txt", chain_repo.join("b")).unwrap();
+    symlink("b", chain_repo.join("a")).unwrap();
+    assert!(Command::new("git").current_dir(&chain_repo).args(["add", "-A"]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(&chain_repo).args(["commit", "-m", "chain"]).status().unwrap().success());
+    let chain_tree = String::from_utf8_lossy(
+        &Command::new("git").current_dir(&chain_repo).args(["rev-parse", "HEAD^{tree}"]).output().unwrap().stdout,
+    )
+    .trim()
+    .to_string();
+    let chain_out = tmp.path().join("mat-chain");
+    assert!(matches!(
+        materialize_frozen_tree(&chain_repo, &chain_tree, &chain_out),
+        Err(WorkspaceError::UnsafeArchivePath(_))
+    ));
+}
+
 #[test]
 fn submodule_fail_fast_rejected() {
     let tmp = TempDir::new().unwrap();

@@ -34,6 +34,7 @@ export interface ComposerTokenMeta {
 export interface PromptInputRichEditorHandle {
   focus: () => void;
   insertTokenAtCaret: (tokenStr: string) => void;
+  removeToken: (kind: ComposerTokenKind, id: string) => boolean;
   replaceMentionTriggerWithToken: (tokenStr: string) => void;
   replaceSlashTriggerWithToken: (tokenStr: string) => void;
 }
@@ -133,6 +134,234 @@ function createTokenElement(
   return pill;
 }
 
+function cleanupHollowTokens(root: HTMLElement): Array<{ kind: ComposerTokenKind; id: string }> {
+  const removed: Array<{ kind: ComposerTokenKind; id: string }> = [];
+  const pills = Array.from(root.querySelectorAll<HTMLElement>("[data-token-kind][data-token-id]"));
+  for (const pill of pills) {
+    if ((pill.textContent ?? "").trim().length === 0) {
+      const kind = pill.dataset.tokenKind as ComposerTokenKind | undefined;
+      const id = pill.dataset.tokenId;
+      if (kind && id) removed.push({ kind, id });
+      pill.remove();
+    }
+  }
+  return removed;
+}
+
+function serializedTokenLength(kind: string, id: string): number {
+  return `[[tomo-${kind}:${id}]]`.length;
+}
+
+function serializedNodeLength(node: Node): number {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return (node.textContent ?? "").replace(/\u00a0/g, " ").length;
+  }
+  if (node.nodeType === Node.ELEMENT_NODE) {
+    const el = node as HTMLElement;
+    const kind = el.dataset.tokenKind;
+    const id = el.dataset.tokenId;
+    if (kind && id) return serializedTokenLength(kind, id);
+    if (el.tagName === "BR") return 1;
+    let sum = 0;
+    el.childNodes.forEach((c) => {
+      sum += serializedNodeLength(c);
+    });
+    return sum;
+  }
+  return 0;
+}
+
+function serializedOffsetBeforeNode(root: HTMLElement, target: Node): number {
+  let offset = 0;
+  let found = false;
+  const walk = (node: Node) => {
+    if (found) return;
+    if (node === target) {
+      found = true;
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      offset += (node.textContent ?? "").replace(/\u00a0/g, " ").length;
+      return;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const el = node as HTMLElement;
+      const kind = el.dataset.tokenKind;
+      const id = el.dataset.tokenId;
+      if (kind && id) {
+        if (el.contains(target)) {
+          found = true;
+          return;
+        }
+        offset += serializedTokenLength(kind, id);
+        return;
+      }
+      if (el.tagName === "BR") {
+        offset += 1;
+        return;
+      }
+      if ((el.tagName === "DIV" || el.tagName === "P") && offset > 0 && el.previousSibling) {
+        offset += 1;
+      }
+      for (const child of Array.from(el.childNodes)) {
+        walk(child);
+        if (found) return;
+      }
+    }
+  };
+  for (const child of Array.from(root.childNodes)) {
+    walk(child);
+    if (found) break;
+  }
+  return offset;
+}
+
+function getCaretSerializedOffset(root: HTMLElement): number | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer)) return null;
+
+  let offset = 0;
+  let found = false;
+  const walk = (node: Node) => {
+    if (found) return;
+    if (node === range.startContainer) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        offset += Math.min(range.startOffset, (node.textContent ?? "").length);
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        const el = node as HTMLElement;
+        for (let i = 0; i < Math.min(range.startOffset, el.childNodes.length); i++) {
+          offset += serializedNodeLength(el.childNodes[i]);
+        }
+      }
+      found = true;
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      offset += (node.textContent ?? "").replace(/\u00a0/g, " ").length;
+      return;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const el = node as HTMLElement;
+      const kind = el.dataset.tokenKind;
+      const id = el.dataset.tokenId;
+      if (kind && id) {
+        if (el.contains(range.startContainer)) {
+          found = true;
+          return;
+        }
+        offset += serializedTokenLength(kind, id);
+        return;
+      }
+      if (el.tagName === "BR") {
+        offset += 1;
+        return;
+      }
+      if ((el.tagName === "DIV" || el.tagName === "P") && offset > 0 && el.previousSibling) {
+        offset += 1;
+      }
+      for (const child of Array.from(el.childNodes)) {
+        walk(child);
+        if (found) return;
+      }
+    }
+  };
+  for (const child of Array.from(root.childNodes)) {
+    walk(child);
+    if (found) break;
+  }
+  return found ? offset : null;
+}
+
+function setCaretAtSerializedOffset(root: HTMLElement, targetOffset: number) {
+  const sel = window.getSelection();
+  if (!sel) return;
+  const clamped = Math.max(0, targetOffset);
+  let consumed = 0;
+  let placed = false;
+
+  const placeIn = (node: Node, local: number) => {
+    const r = document.createRange();
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = (node.textContent ?? "").length;
+      r.setStart(node, Math.max(0, Math.min(local, len)));
+    } else {
+      r.setStartAfter(node);
+    }
+    r.collapse(true);
+    sel.removeAllRanges();
+    sel.addRange(r);
+    placed = true;
+  };
+
+  const walk = (node: Node) => {
+    if (placed) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = (node.textContent ?? "").length;
+      if (consumed + len >= clamped) {
+        placeIn(node, clamped - consumed);
+        return;
+      }
+      consumed += len;
+      return;
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const el = node as HTMLElement;
+      const kind = el.dataset.tokenKind;
+      const id = el.dataset.tokenId;
+      if (kind && id) {
+        const len = serializedTokenLength(kind, id);
+        if (consumed + len > clamped) {
+          const r = document.createRange();
+          if (clamped <= consumed) r.setStartBefore(el);
+          else r.setStartAfter(el);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          placed = true;
+          return;
+        }
+        consumed += len;
+        if (consumed === clamped) {
+          const next = el.nextSibling;
+          if (next && next.nodeType === Node.TEXT_NODE) {
+            placeIn(next, 0);
+          } else {
+            placeIn(el, 0);
+          }
+          return;
+        }
+        return;
+      }
+      if (el.tagName === "BR") {
+        consumed += 1;
+        if (consumed >= clamped) {
+          const r = document.createRange();
+          r.setStartAfter(el);
+          r.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(r);
+          placed = true;
+        }
+        return;
+      }
+      for (const child of Array.from(el.childNodes)) {
+        walk(child);
+        if (placed) return;
+      }
+    }
+  };
+
+  for (const child of Array.from(root.childNodes)) {
+    walk(child);
+    if (placed) return;
+  }
+  if (!placed) {
+    placeCaretAtEnd(root);
+  }
+}
+
 function serializeEditorNode(root: HTMLElement): string {
   const parts: string[] = [];
   const walk = (node: Node) => {
@@ -145,7 +374,9 @@ function serializeEditorNode(root: HTMLElement): string {
       const tokenKind = el.dataset.tokenKind as ComposerTokenKind | undefined;
       const tokenId = el.dataset.tokenId;
       if (tokenKind && tokenId) {
-        parts.push(`[[tomo-${tokenKind}:${tokenId}]]`);
+        if ((el.textContent ?? "").trim().length > 0) {
+          parts.push(`[[tomo-${tokenKind}:${tokenId}]]`);
+        }
         return;
       }
       if (el.tagName === "BR") {
@@ -287,16 +518,23 @@ export const PromptInputRichEditor = forwardRef<
   const lastEmittedRef = useRef<string>(value);
   const lastTokenVersionRef = useRef<number>(tokenVersion);
   const savedRangeRef = useRef<Range | null>(null);
+  const savedOffsetRef = useRef<number | null>(null);
   const resolveTokenRef = useRef(resolveToken);
   resolveTokenRef.current = resolveToken;
   const onClickTokenRef = useRef(onClickToken);
   onClickTokenRef.current = onClickToken;
+  const onTokensRemovedRef = useRef(onTokensRemoved);
+  onTokensRemovedRef.current = onTokensRemoved;
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
   const emitChangeFromDom = useCallback(() => {
     const el = editorRef.current;
     if (!el) return;
+    const hollowed = cleanupHollowTokens(el);
+    if (hollowed.length > 0) {
+      onTokensRemovedRef.current?.(hollowed);
+    }
     const serialized = serializeEditorNode(el);
     lastEmittedRef.current = serialized;
     onChangeRef.current(serialized);
@@ -304,8 +542,10 @@ export const PromptInputRichEditor = forwardRef<
 
   const handleRemoveTokenEl = useCallback(
     (tokenEl: HTMLSpanElement) => {
+      const el = editorRef.current;
       const parent = tokenEl.parentNode;
-      if (!parent) return;
+      if (!el || !parent) return;
+      const restoreOffset = serializedOffsetBeforeNode(el, tokenEl);
       const removedKind = tokenEl.dataset.tokenKind as ComposerTokenKind | undefined;
       const removedId = tokenEl.dataset.tokenId;
       const next = tokenEl.nextSibling;
@@ -326,12 +566,18 @@ export const PromptInputRichEditor = forwardRef<
         }
       }
       if (removedKind && removedId) {
-        onTokensRemoved?.([{ kind: removedKind, id: removedId }]);
+        onTokensRemovedRef.current?.([{ kind: removedKind, id: removedId }]);
+      }
+      el.focus();
+      setCaretAtSerializedOffset(el, restoreOffset);
+      savedOffsetRef.current = restoreOffset;
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).startContainer)) {
+        savedRangeRef.current = sel.getRangeAt(0).cloneRange();
       }
       emitChangeFromDom();
-      editorRef.current?.focus();
     },
-    [emitChangeFromDom, onTokensRemoved],
+    [emitChangeFromDom],
   );
 
   const renderDomFromValue = useCallback(
@@ -385,6 +631,8 @@ export const PromptInputRichEditor = forwardRef<
     const r = sel.getRangeAt(0);
     if (el.contains(r.startContainer)) {
       savedRangeRef.current = r.cloneRange();
+      const off = getCaretSerializedOffset(el);
+      if (off !== null) savedOffsetRef.current = off;
     }
   }, []);
 
@@ -409,11 +657,25 @@ export const PromptInputRichEditor = forwardRef<
     const versionChanged = lastTokenVersionRef.current !== tokenVersion;
     if (value !== currentDom || versionChanged) {
       const hadFocus = document.activeElement === el;
+      const liveOffset = hadFocus ? getCaretSerializedOffset(el) : null;
+      const restoreOffset = liveOffset ?? savedOffsetRef.current;
       renderDomFromValue(el, value);
       lastEmittedRef.current = value;
       lastTokenVersionRef.current = tokenVersion;
       if (hadFocus) {
-        placeCaretAtEnd(el);
+        if (restoreOffset !== null) {
+          setCaretAtSerializedOffset(el, Math.min(restoreOffset, value.length));
+          savedOffsetRef.current = Math.min(restoreOffset, value.length);
+        } else {
+          placeCaretAtEnd(el);
+          savedOffsetRef.current = value.length;
+        }
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).startContainer)) {
+          savedRangeRef.current = sel.getRangeAt(0).cloneRange();
+        }
+      } else if (restoreOffset !== null) {
+        savedOffsetRef.current = Math.min(restoreOffset, value.length);
       }
     }
   }, [value, tokenVersion, renderDomFromValue]);
@@ -461,14 +723,86 @@ export const PromptInputRichEditor = forwardRef<
         range.insertNode(tokenEl);
         placeCaretAfterNode(spacer);
         savedRangeRef.current = window.getSelection()?.getRangeAt(0).cloneRange() ?? null;
+        savedOffsetRef.current = getCaretSerializedOffset(el);
       } else {
         el.appendChild(tokenEl);
         el.appendChild(spacer);
         placeCaretAfterNode(spacer);
+        savedOffsetRef.current = getCaretSerializedOffset(el);
       }
       emitChangeFromDom();
     },
-    [emitChangeFromDom, handleRemoveTokenEl],
+    [emitChangeFromDom],
+  );
+
+  const removeTokenById = useCallback(
+    (kind: ComposerTokenKind, id: string): boolean => {
+      const el = editorRef.current;
+      if (!el) return false;
+      const matches = Array.from(
+        el.querySelectorAll<HTMLSpanElement>("[data-token-kind][data-token-id]"),
+      ).filter((span) => span.dataset.tokenKind === kind && span.dataset.tokenId === id);
+      if (matches.length === 0) return false;
+
+      const hadFocus = document.activeElement === el;
+      let caretOffset =
+        (hadFocus ? getCaretSerializedOffset(el) : null) ??
+        savedOffsetRef.current ??
+        serializeEditorNode(el).length;
+
+      // Remove from end to start so earlier offsets remain valid while adjusting caretOffset.
+      for (let i = matches.length - 1; i >= 0; i--) {
+        const tokenEl = matches[i];
+        const parent = tokenEl.parentNode;
+        if (!parent) continue;
+        const startOff = serializedOffsetBeforeNode(el, tokenEl);
+        const tokenLen = serializedTokenLength(kind, id);
+        let removedLen = tokenLen;
+
+        const next = tokenEl.nextSibling;
+        const prev = tokenEl.previousSibling;
+        parent.removeChild(tokenEl);
+
+        if (
+          next &&
+          next.nodeType === Node.TEXT_NODE &&
+          /^[\s\u00a0]/.test(next.textContent ?? "")
+        ) {
+          const text = next.textContent ?? "";
+          if (
+            !prev ||
+            prev.nodeType !== Node.TEXT_NODE ||
+            /[\s\u00a0]$/.test(prev.textContent ?? "")
+          ) {
+            next.textContent = text.slice(1);
+            removedLen += 1;
+          }
+        }
+
+        if (caretOffset >= startOff + removedLen) {
+          caretOffset -= removedLen;
+        } else if (caretOffset > startOff) {
+          caretOffset = startOff;
+        }
+      }
+
+      const finalLen = serializeEditorNode(el).length;
+      const clampedOffset = Math.max(0, Math.min(caretOffset, finalLen));
+      savedOffsetRef.current = clampedOffset;
+      if (hadFocus || el.matches(":focus-within")) {
+        el.focus();
+        setCaretAtSerializedOffset(el, clampedOffset);
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).startContainer)) {
+          savedRangeRef.current = sel.getRangeAt(0).cloneRange();
+        }
+      } else {
+        savedRangeRef.current = null;
+      }
+      emitChangeFromDom();
+      return true;
+    },
+    [emitChangeFromDom],
   );
 
   useImperativeHandle(
@@ -480,6 +814,7 @@ export const PromptInputRichEditor = forwardRef<
       insertTokenAtCaret: (tokenStr: string) => {
         insertTokenString(tokenStr, savedRangeRef.current);
       },
+      removeToken: removeTokenById,
       replaceMentionTriggerWithToken: (tokenStr: string) => {
         const el = editorRef.current;
         if (!el) return;
@@ -511,7 +846,7 @@ export const PromptInputRichEditor = forwardRef<
         onSlashTriggerChange?.(null);
       },
     }),
-    [insertTokenString, onMentionTriggerChange, onSlashTriggerChange],
+    [insertTokenString, removeTokenById, onMentionTriggerChange, onSlashTriggerChange],
   );
 
   const tryRemoveAdjacentToken = (dir: "back" | "forward"): boolean => {
@@ -530,8 +865,8 @@ export const PromptInputRichEditor = forwardRef<
         candidate = textNode.previousSibling;
       } else if (
         dir === "back" &&
-        range.startOffset === 1 &&
-        /^[\s\u00a0]$/.test(text.slice(0, 1)) &&
+        range.startOffset > 0 &&
+        /^[\s\u00a0]+$/.test(text.slice(0, range.startOffset)) &&
         textNode.previousSibling?.nodeType === Node.ELEMENT_NODE &&
         (textNode.previousSibling as HTMLElement).dataset.tokenKind
       ) {
