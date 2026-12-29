@@ -39,6 +39,8 @@ import {
   isStreamNoise,
   isTechnicalLine,
   stripAttentionPrefix,
+  cleanUserAnswerLog,
+  stripTurnOutcomeFence,
 } from "@/lib/noise";
 import {
   type AttentionClass,
@@ -1012,7 +1014,7 @@ export function ThreadView({
                       }
                       renderUser={(text, seq) => (
                         <RichUserMessage
-                          text={text}
+                          text={cleanUserAnswerLog(text)}
                           attachments={followUpAttachments?.[seq]}
                           token={token}
                           repoPath={repoPath}
@@ -1036,7 +1038,7 @@ export function ThreadView({
                       animateIn={!initialKeys.has(entry.item.eventKey)}
                       renderUser={(text, seq) => (
                         <RichUserMessage
-                          text={text}
+                          text={cleanUserAnswerLog(text)}
                           attachments={followUpAttachments?.[seq]}
                           token={token}
                           repoPath={repoPath}
@@ -1067,13 +1069,15 @@ export function ThreadView({
               )}
 
               {streamItems.length === 0 && technicalLogs.length > 0 && (
-                <TechnicalDetails
-                  rows={technicalLogs.map((line, i) => ({
-                    key: `log-${i}`,
-                    label: "",
-                    text: line,
-                  }))}
-                />
+                <div className="-mt-3 pl-9">
+                  <TechnicalDetails
+                    rows={technicalLogs.map((line, i) => ({
+                      key: `log-${i}`,
+                      label: "",
+                      text: line,
+                    }))}
+                  />
+                </div>
               )}
 
               {showFallbackAnswer &&
@@ -1915,20 +1919,22 @@ function StreamItemView({
     item.type === "tools" ? (
       <ToolGroupCard cards={item.cards} isActive={isStreaming} />
     ) : item.type === "details" ? (
-      <TechnicalDetails
-        rows={item.events.map((ev) => ({
-          key: `${ev.seq}-${ev.ts_ms}`,
-          label: `${formatClock(ev.ts_ms)} ${ev.title || ev.kind}`,
-          text: ev.detail,
-        }))}
-      />
+      <div className="-mt-3 pl-9">
+        <TechnicalDetails
+          rows={item.events.map((ev) => ({
+            key: `${ev.seq}-${ev.ts_ms}`,
+            label: `${formatClock(ev.ts_ms)} ${ev.title || ev.kind}`,
+            text: ev.detail,
+          }))}
+        />
+      </div>
     ) : item.type === "alert" ? (
       <StreamAlert tone={item.tone} text={item.text} tsMs={item.tsMs} />
     ) : (
       <EventCard
         role={item.role}
         event={item.event}
-        text={item.text}
+        text={stripTurnOutcomeFence(item.text)}
         botAvatar={botAvatar}
         botName={botName}
         reviewerAvatar={reviewerAvatar}

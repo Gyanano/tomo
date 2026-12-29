@@ -10,7 +10,6 @@ import {
 import { motion } from "motion/react";
 import {
   Archive,
-  ArrowRight,
   ArrowUp,
   Plus,
   CaretDown,
@@ -3438,37 +3437,42 @@ function LinkedWorkItemCard({
   });
 
   return (
-    <div className="flex flex-col gap-2 rounded-lg border border-border bg-bg-surface p-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-2">
-          {bot && <BotAvatar avatar={bot.avatar} size={20} />}
-          <span className="font-mono text-[11px] text-fg-subtle">
-            #{workItemId}
-          </span>
-          <span className="truncate text-xs font-semibold text-fg">
-            {wi?.title ?? t("thread.workItemFallback", { id: workItemId })}
-          </span>
-          {wi?.state && (
-            <Badge
-              variant={
-                isDone
-                  ? "ok"
-                  : isFailed
-                    ? "danger"
-                    : approvableAttention
-                      ? "warn"
-                      : "neutral"
-              }
-            >
-              {humanizeTimelineState(t, wi.state)}
-            </Badge>
-          )}
-        </div>
-
-        <Button variant="outline" size="sm" onClick={() => onOpen(activeAid)}>
-          <span>{t("chat.openWorkItem")}</span>
-          <ArrowRight className="h-3.5 w-3.5" />
-        </Button>
+    <div
+      role="link"
+      tabIndex={0}
+      onClick={() => onOpen(activeAid)}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onOpen(activeAid);
+        }
+      }}
+      className="flex cursor-pointer flex-col gap-2 rounded-lg border border-border bg-bg-surface p-3 transition-colors duration-150 hover:border-border-strong hover:bg-bg-elevated/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    >
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {bot && <BotAvatar avatar={bot.avatar} size={20} />}
+        <span className="font-mono text-[11px] text-fg-subtle">
+          #{workItemId}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-fg">
+          {wi?.title ?? t("thread.workItemFallback", { id: workItemId })}
+        </span>
+        {wi?.state && (
+          <Badge
+            variant={
+              isDone
+                ? "ok"
+                : isFailed
+                  ? "danger"
+                  : approvableAttention
+                    ? "warn"
+                    : "neutral"
+            }
+          >
+            {humanizeTimelineState(t, wi.state)}
+          </Badge>
+        )}
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
@@ -3506,23 +3510,27 @@ function LinkedWorkItemCard({
       </div>
 
       {interruption && (
-        <InterruptionCard
-          fact={interruption}
-          hasToken={hasToken}
-          busyAction={busyAction}
-          onResume={(f) => onResumeInterrupted?.(f)}
-          onAbandon={(f) => onAbandonInterrupted?.(f)}
-        />
+        <div onClick={(e) => e.stopPropagation()}>
+          <InterruptionCard
+            fact={interruption}
+            hasToken={hasToken}
+            busyAction={busyAction}
+            onResume={(f) => onResumeInterrupted?.(f)}
+            onAbandon={(f) => onAbandonInterrupted?.(f)}
+          />
+        </div>
       )}
 
       {!interruption && questionAttention && activeAid !== undefined && (
-        <QuestionCard
-          attemptId={activeAid}
-          token={token}
-          repoPath={views?.repo_path ?? null}
-          hasToken={hasToken}
-          onAnswered={onRefreshViews}
-        />
+        <div onClick={(e) => e.stopPropagation()}>
+          <QuestionCard
+            attemptId={activeAid}
+            token={token}
+            repoPath={views?.repo_path ?? null}
+            hasToken={hasToken}
+            onAnswered={onRefreshViews}
+          />
+        </div>
       )}
 
       {canAdopt && (
@@ -3532,19 +3540,19 @@ function LinkedWorkItemCard({
       )}
 
       {(approvableAttention || canVerifyMerge || canAdopt) && (
-        <ConfirmationActions>
-          {approvableAttention && (
-            <ConfirmationAction
-              variant="success"
-              disabled={!hasToken || busyAction !== null}
-              onClick={() => onApprove(approvableAttention)}
-            >
-              <CheckCircle className="h-3.5 w-3.5" />
-              {t("approval.review")}
-            </ConfirmationAction>
-          )}
-          {canVerifyMerge && activeAid !== undefined && (
-            <>
+        <div onClick={(e) => e.stopPropagation()}>
+          <ConfirmationActions>
+            {approvableAttention && (
+              <ConfirmationAction
+                variant="success"
+                disabled={!hasToken || busyAction !== null}
+                onClick={() => onApprove(approvableAttention)}
+              >
+                <CheckCircle className="h-3.5 w-3.5" />
+                {t("approval.review")}
+              </ConfirmationAction>
+            )}
+            {canVerifyMerge && activeAid !== undefined && (
               <ConfirmationAction
                 variant="success"
                 disabled={!hasToken || busyAction !== null}
@@ -3553,30 +3561,23 @@ function LinkedWorkItemCard({
                 <GitMerge className="h-3.5 w-3.5" />
                 {t("inbox.verifyMergeAction")}
               </ConfirmationAction>
+            )}
+            {canAdopt && activeAid !== undefined && (
               <ConfirmationAction
                 variant="outline"
-                onClick={() => onOpen(activeAid)}
+                disabled={!hasToken || busyAction !== null || adopting}
+                onClick={() => void handleAdopt(activeAid)}
               >
-                <ArrowRight className="h-3.5 w-3.5" />
-                {t("chat.viewDiffAndEdit")}
+                {adopting ? (
+                  <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle className="h-3.5 w-3.5" />
+                )}
+                {adopting ? t("verifyMerge.adopting") : t("verifyMerge.adopt")}
               </ConfirmationAction>
-            </>
-          )}
-          {canAdopt && activeAid !== undefined && (
-            <ConfirmationAction
-              variant="outline"
-              disabled={!hasToken || busyAction !== null || adopting}
-              onClick={() => void handleAdopt(activeAid)}
-            >
-              {adopting ? (
-                <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <CheckCircle className="h-3.5 w-3.5" />
-              )}
-              {adopting ? t("verifyMerge.adopting") : t("verifyMerge.adopt")}
-            </ConfirmationAction>
-          )}
-        </ConfirmationActions>
+            )}
+          </ConfirmationActions>
+        </div>
       )}
     </div>
   );

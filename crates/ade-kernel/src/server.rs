@@ -6392,15 +6392,6 @@ fn spawn_attempt_driver_task(
                     }
                 }
             }
-            // B04: Guide root turns to explicitly declare their outcome via bridge tools so
-            // questions show structured options and finished work isn't downgraded as undeclared.
-            prompt_preamble.push_str(
-                "\n[Turn Outcome Protocol]\n\
-                 Before ending this turn, call exactly one outcome tool:\n\
-                 - `complete_turn` with `kind: \"code_candidate\"` (when you made code changes ready for verification/merge) or `kind: \"non_code\"` (when answered/researched with no code changes).\n\
-                 - `ask_human` with a clear `question`, optional structured `options` (each with `id`, `label`, and concise `effect`/`future_tradeoff`), and optional `recommended` option id whenever you need user input or a decision.\n\
-                 - `continue_turn` if more autonomous work remains in the next turn.\n",
-            );
             // §6.2: an attempt that read external content never runs unconfined, even if it was
             // admitted before its memory was read.
             let tainted = attempt_trust == TrustLevel::UntrustedExternal;
@@ -6440,11 +6431,6 @@ fn spawn_attempt_driver_task(
                 turn_prompt_body = rewritten;
                 staged_att_guard = Some(guard);
             }
-            let turn_prompt_with_preamble = if prompt_preamble.is_empty() {
-                turn_prompt_body
-            } else {
-                format!("{prompt_preamble}{turn_prompt_body}")
-            };
             let mut bot_mcp_specs = settings_snap.mcp_specs_for_bot(launch.bot_id.as_deref());
             let mut mcp_cfg_guard: Option<TempMcpConfigGuard> = None;
             let mut _worker_bridge_guard: Option<WorkerBridgeSessionGuard> = None;
@@ -6553,6 +6539,46 @@ fn spawn_attempt_driver_task(
                 }
             } else {
                 None
+            };
+            let has_bridge_tools = ApiVendor::from_driver_id(&launch.driver_kind).is_some()
+                || (mcp_config_path.is_some() && _worker_bridge_guard.is_some());
+            if launch.driver_kind != "mock" {
+                if has_bridge_tools {
+                    prompt_preamble.push_str(
+                        "\n[Turn Outcome Protocol]\n\
+                         Before ending this turn, call exactly one outcome tool:\n\
+                         - `complete_turn` with `kind: \"code_candidate\"` (when code changes are ready for verification/merge) or `kind: \"non_code\"` (when answered/researched with no code changes).\n\
+                         - `ask_human` with a clear `question`, 2-3 concise clickable `options` (each with `id`, `label`, and concise `effect`/`future_tradeoff`), and optional `recommended` option id whenever you need user input or a decision.\n\
+                         - `continue_turn` if more autonomous work remains in the next turn.\n",
+                    );
+                } else {
+                    prompt_preamble.push_str(
+                        "\n[Turn Outcome Protocol]\n\
+                         TOMO bridge tools are not mounted in this sandboxed CLI session. \
+                         End your final reply with a single fenced `tomo-turn-outcome` JSON block containing exactly one outcome:\n\
+                         - Code changes ready for verification/merge:\n\
+                         ```tomo-turn-outcome\n\
+                         {\"Complete\":{\"kind\":\"CodeCandidate\"}}\n\
+                         ```\n\
+                         - Answered/researched with no code changes:\n\
+                         ```tomo-turn-outcome\n\
+                         {\"Complete\":{\"kind\":\"NonCode\"}}\n\
+                         ```\n\
+                         - Need user input or a decision (always provide 2-3 concise clickable options):\n\
+                         ```tomo-turn-outcome\n\
+                         {\"AskHuman\":{\"question\":\"...\",\"options\":[{\"id\":\"approve\",\"label\":\"...\",\"effect\":\"...\",\"future_tradeoff\":\"...\"}],\"recommended\":\"approve\"}}\n\
+                         ```\n\
+                         - More autonomous work remains in the next turn:\n\
+                         ```tomo-turn-outcome\n\
+                         {\"Continue\":null}\n\
+                         ```\n",
+                    );
+                }
+            }
+            let turn_prompt_with_preamble = if prompt_preamble.is_empty() {
+                turn_prompt_body
+            } else {
+                format!("{prompt_preamble}{turn_prompt_body}")
             };
             let (bot_model, bot_effort) =
                 bot_model_for_driver(&settings_snap, launch.bot_id.as_deref(), &launch.driver_kind);
@@ -7031,15 +7057,18 @@ fn spawn_attempt_driver_task(
                 )
                 .await;
             } else {
-                let reply_text = last_verbatim_output
+                let raw_reply_text = last_verbatim_output
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&final_summary);
-                let reply_text = if is_lifecycle_noise(reply_text) {
+                let raw_reply_text = if is_lifecycle_noise(raw_reply_text) {
                     ""
                 } else {
-                    reply_text
+                    raw_reply_text
                 };
+                let (clean_reply_text, inline_outcome) = parse_inline_turn_outcome(raw_reply_text);
+                let reply_text = clean_reply_text.as_str();
+                let effective_outcome = declared_outcome.or(inline_outcome);
                 // F-03: Route BOTH declared and undeclared turns through `resolve_turn_outcome` so
                 // an undeclared turn downgrades to `AskHuman(Undeclared)` instead of recording a
                 // clean snapshot and feeding unfinished work into `on_candidate_ready`.
@@ -7054,7 +7083,7 @@ fn spawn_attempt_driver_task(
                             match k.resolve_turn_outcome(
                                 attempt_id,
                                 TurnId(u64::from(turn_num)),
-                                declared_outcome,
+                                effective_outcome,
                                 now_ms(),
                             ) {
                                 Ok((out, downgrade)) => {
@@ -7233,7 +7262,7 @@ fn spawn_attempt_driver_task(
                         auth_repo: launch.auth_repo,
                         title: launch.title,
                         original_prompt: launch.original_prompt,
-                        prompt: "Continue working toward completing the task. When finished, declare your turn outcome via `complete_turn`, `ask_human`, or `continue_turn`.".to_string(),
+                        prompt: "Continue working toward completing the task. When finished, declare your turn outcome using the mounted outcome tool (`complete_turn`, `ask_human`, or `continue_turn`), or if bridge tools are not mounted, end your reply with a fenced `tomo-turn-outcome` JSON block.".to_string(),
                         last_diff_summary: launch.last_diff_summary,
                         driver_kind: launch.driver_kind,
                         bot_id: launch.bot_id,
@@ -15511,6 +15540,92 @@ async fn global_search(
     })))
 }
 
+/// Extracts and strips the LAST fenced ```` ```tomo-turn-outcome ... ``` ```` block from a CLI
+/// turn's final reply, normalizing common lowercase/tool aliases into `ade_proto::TurnOutcome`
+/// JSON shape so `resolve_turn_outcome` enforces all kernel guards identically.
+fn parse_inline_turn_outcome(raw: &str) -> (String, Option<serde_json::Value>) {
+    const OPEN: &str = "```tomo-turn-outcome";
+    let Some(open_idx) = raw.rfind(OPEN) else {
+        return (raw.to_string(), None);
+    };
+    let after_open = &raw[open_idx + OPEN.len()..];
+    let Some(newline_rel) = after_open.find('\n') else {
+        return (raw.to_string(), None);
+    };
+    let body_start = open_idx + OPEN.len() + newline_rel + 1;
+    let rest = &raw[body_start..];
+    let Some(close_rel) = rest.find("```") else {
+        return (raw.to_string(), None);
+    };
+    let json_body = rest[..close_rel].trim();
+    let close_end = body_start + close_rel + 3;
+
+    let mut clean = String::with_capacity(raw.len());
+    clean.push_str(raw[..open_idx].trim_end());
+    let tail = raw[close_end..].trim_start_matches(['\r', '\n']);
+    if !tail.is_empty() {
+        if !clean.is_empty() {
+            clean.push_str("\n\n");
+        }
+        clean.push_str(tail);
+    }
+
+    let parsed = serde_json::from_str::<serde_json::Value>(json_body)
+        .ok()
+        .and_then(normalize_inline_outcome_value);
+    (clean, parsed)
+}
+
+fn normalize_complete_kind(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "code_candidate" | "codecandidate" => Some("CodeCandidate"),
+        "non_code" | "noncode" => Some("NonCode"),
+        _ => None,
+    }
+}
+
+fn normalize_inline_outcome_value(val: serde_json::Value) -> Option<serde_json::Value> {
+    let obj = val.as_object()?;
+    if let Some(tool) = obj.get("tool").and_then(|v| v.as_str()) {
+        return match tool.trim().to_ascii_lowercase().as_str() {
+            "complete_turn" => {
+                let kind = obj
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_complete_kind)?;
+                Some(serde_json::json!({ "Complete": { "kind": kind } }))
+            }
+            "continue_turn" => Some(serde_json::json!({ "Continue": null })),
+            "ask_human" => {
+                let q = obj.get("question")?.clone();
+                let mut inner = serde_json::Map::new();
+                inner.insert("question".to_string(), q);
+                if let Some(opts) = obj.get("options") {
+                    inner.insert("options".to_string(), opts.clone());
+                }
+                if let Some(rec) = obj.get("recommended") {
+                    inner.insert("recommended".to_string(), rec.clone());
+                }
+                Some(serde_json::json!({ "AskHuman": inner }))
+            }
+            _ => None,
+        };
+    }
+    if let Some(complete) = obj.get("Complete") {
+        let kind_str = complete
+            .as_object()
+            .and_then(|m| m.get("kind"))
+            .and_then(|v| v.as_str())
+            .or_else(|| complete.as_str())?;
+        let norm = normalize_complete_kind(kind_str)?;
+        return Some(serde_json::json!({ "Complete": { "kind": norm } }));
+    }
+    if obj.contains_key("AskHuman") || obj.contains_key("Continue") || obj.contains_key("Yield") {
+        return Some(val);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16479,5 +16594,36 @@ mod tests {
         assert!(parse_linear_teams_response(&lin_err)
             .unwrap_err()
             .contains("Authentication required"));
+    }
+
+    #[test]
+    fn parse_inline_turn_outcome_normalizes_variants_and_strips_block() {
+        let raw_code = "Fixed the bug.\n\n```tomo-turn-outcome\n{\"Complete\":{\"kind\":\"code_candidate\"}}\n```\n";
+        let (clean, out) = parse_inline_turn_outcome(raw_code);
+        assert_eq!(clean, "Fixed the bug.");
+        assert_eq!(
+            out,
+            Some(serde_json::json!({"Complete": {"kind": "CodeCandidate"}}))
+        );
+
+        let raw_noncode = "All clear.\n```tomo-turn-outcome\n{\"tool\":\"complete_turn\",\"kind\":\"non_code\"}\n```";
+        let (clean2, out2) = parse_inline_turn_outcome(raw_noncode);
+        assert_eq!(clean2, "All clear.");
+        assert_eq!(out2, Some(serde_json::json!({"Complete": {"kind": "NonCode"}})));
+
+        let raw_ask = "Need decision.\n```tomo-turn-outcome\n{\"AskHuman\":{\"question\":\"Merge now?\",\"options\":[{\"id\":\"yes\",\"label\":\"Approve\"}],\"recommended\":\"yes\"}}\n```";
+        let (clean3, out3) = parse_inline_turn_outcome(raw_ask);
+        assert_eq!(clean3, "Need decision.");
+        assert_eq!(out3.unwrap()["AskHuman"]["question"], "Merge now?");
+
+        let raw_cont = "Still working.\n```tomo-turn-outcome\n{\"Continue\":null}\n```";
+        let (clean4, out4) = parse_inline_turn_outcome(raw_cont);
+        assert_eq!(clean4, "Still working.");
+        assert_eq!(out4, Some(serde_json::json!({"Continue": null})));
+
+        let plain = "No outcome block here.";
+        let (clean5, out5) = parse_inline_turn_outcome(plain);
+        assert_eq!(clean5, plain);
+        assert_eq!(out5, None);
     }
 }

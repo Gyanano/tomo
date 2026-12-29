@@ -104,12 +104,8 @@ export function QuestionCard({
     (selectedOption.length > 0 || trimmedFreeText.length > 0);
   const readonlyTip = hasToken ? undefined : t("common.readonlyTooltip");
 
-  const handleSubmit = async () => {
-    if (!card || !canSubmit) return;
-    const choice: AnswerChoice =
-      trimmedFreeText.length > 0
-        ? { FreeText: trimmedFreeText }
-        : { Option: selectedOption };
+  const submitChoice = async (choice: AnswerChoice) => {
+    if (!card || !hasToken || submitting || answered || stale) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -139,6 +135,26 @@ export function QuestionCard({
       setSubmitting(false);
     }
   };
+
+  const handleSubmit = async () => {
+    if (!canSubmit) return;
+    const choice: AnswerChoice =
+      trimmedFreeText.length > 0
+        ? { FreeText: trimmedFreeText }
+        : { Option: selectedOption };
+    await submitChoice(choice);
+  };
+
+  const localizedQuestion = (() => {
+    const raw = (card?.question ?? "").trim();
+    if (/^The turn ended without declaring an outcome\.?$/i.test(raw)) {
+      return t("question.downgradeUndeclared");
+    }
+    if (/^The declared turn outcome was invalid\.?$/i.test(raw)) {
+      return t("question.downgradeMalformed");
+    }
+    return raw;
+  })();
 
   if (loading && !card) {
     return (
@@ -208,7 +224,7 @@ export function QuestionCard({
 
       <CardContent className="flex flex-col gap-3 p-4">
         <p className="text-xs leading-relaxed text-fg [overflow-wrap:anywhere]">
-          {card.question}
+          {localizedQuestion}
         </p>
 
         {isTainted && (
@@ -284,6 +300,37 @@ export function QuestionCard({
               );
             })}
           </ToggleGroup>
+        )}
+
+        {card.options.length === 0 && !answered && !stale && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!hasToken || submitting}
+              data-testid="question-quick-approve"
+              onClick={() =>
+                void submitChoice({ FreeText: t("question.quickApprove") })
+              }
+            >
+              <CheckCircle className="h-3.5 w-3.5 text-status-ok" />
+              {t("question.quickApprove")}
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={!hasToken || submitting}
+              data-testid="question-quick-reject"
+              onClick={() =>
+                void submitChoice({ FreeText: t("question.quickReject") })
+              }
+            >
+              <XCircle className="h-3.5 w-3.5 text-status-danger" />
+              {t("question.quickReject")}
+            </Button>
+          </div>
         )}
 
         <div className="flex flex-col gap-1.5">

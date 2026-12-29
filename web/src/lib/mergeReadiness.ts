@@ -1,4 +1,5 @@
 import type { TranslationKey } from "./i18n";
+import { isUndeclaredOutcomeQuestion } from "./noise";
 import {
   classifyAttention,
   getAttemptDiff,
@@ -127,10 +128,18 @@ export function getAttemptMergeReadiness(
       (item) => typeof item.attention.request_id === "number",
     ),
     hasPendingQuestion: pending.some(
-      (item) => classifyAttention(views, item) === "question",
+      (item) =>
+        classifyAttention(views, item) === "question" &&
+        !isUndeclaredOutcomeQuestion(item.attention.summary),
     ),
     hasBlockingAttention: pending.some(
-      (item) => Boolean(item.attention.blocking) || isMergeReconcile(item),
+      (item) =>
+        (Boolean(item.attention.blocking) &&
+          !(
+            classifyAttention(views, item) === "question" &&
+            isUndeclaredOutcomeQuestion(item.attention.summary)
+          )) ||
+        isMergeReconcile(item),
     ),
     isNoCode: isNoCodeAttempt(diff),
     isInterrupted: getAttemptInterruption(views, attemptId) !== null,

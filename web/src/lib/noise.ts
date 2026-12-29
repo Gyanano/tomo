@@ -86,3 +86,27 @@ export function classifyAssistantChatContent(
 
   return { kind: "normal" };
 }
+
+const UNDECLARED_QUESTION_RE =
+  /^The turn ended without declaring an outcome\.?$/i;
+const TURN_OUTCOME_FENCE_RE =
+  /\s*```tomo-turn-outcome\r?\n[\s\S]*?\r?\n```\s*/g;
+const LEGACY_ANSWER_LOG_RE =
+  /^Answered question #\d+:\s*The user answered your clarification question\.\r?\nQuestion:[\s\S]*?\r?\n(?:Answer:\s*([\s\S]*?)|Selected option:\s*([^\r\n]+))\r?\nContinue with this (?:answer|choice)\.?$/i;
+
+export function isUndeclaredOutcomeQuestion(summary: string): boolean {
+  return UNDECLARED_QUESTION_RE.test(summary.trim());
+}
+
+/** Strips any fenced `tomo-turn-outcome` trailer from displayed assistant markdown. */
+export function stripTurnOutcomeFence(text: string): string {
+  if (!text.includes("```tomo-turn-outcome")) return text;
+  return text.replace(TURN_OUTCOME_FENCE_RE, "\n").trim();
+}
+
+/** Formats legacy internal `[user] Answered question #N: ...` logs as the clean human reply. */
+export function cleanUserAnswerLog(text: string): string {
+  const m = LEGACY_ANSWER_LOG_RE.exec(text.trim());
+  if (!m) return text;
+  return (m[1] ?? m[2] ?? text).trim();
+}

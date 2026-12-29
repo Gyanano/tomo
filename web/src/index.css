@@ -199,12 +199,9 @@
   }
 }
 
-/* Tactile press utility honoring instant pointer-down feedback */
+/* Crisp hover/focus color transitions without click-sink scale bounce */
 .press-scale {
-  transition: transform 140ms var(--ease-out), background-color 180ms ease, color 180ms ease, border-color 180ms ease;
-}
-.press-scale:active:not(:disabled):not([aria-haspopup]):not([role="combobox"]):not([aria-expanded]):not([data-no-press-scale]) {
-  transform: scale(0.97);
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
 }
 
 /* Translucent chrome surface */

@@ -61,7 +61,7 @@ pub(super) async fn run(
         None
     };
 
-    let (resumed, prompt_text) = {
+    let (resumed, prompt_text, display_text) = {
         let mut k = state.kernel.lock().await;
         if will_resume {
             reject_if_shutting_down(state)?;
@@ -104,17 +104,14 @@ pub(super) async fn run(
             }
         }
         let prompt_text = format_answer_prompt(pending_opt.as_ref(), &choice);
-        (resumed, prompt_text)
+        let display_text = format_answer_display(pending_opt.as_ref(), &choice);
+        (resumed, prompt_text, display_text)
     };
 
     append_attempt_log(
         state,
         attempt_id.0,
-        format!(
-            "[user] Answered question #{}: {}",
-            ask_id.0,
-            redact_attachment_excerpts_for_meta(&prompt_text)
-        ),
+        format!("[user] {}", redact_attachment_excerpts_for_meta(&display_text)),
     )
     .await;
 
@@ -130,6 +127,19 @@ pub(super) async fn run(
         "ask_id": ask_id.0,
         "resumed": resumed,
     })))
+}
+
+fn format_answer_display(
+    pending: Option<&crate::orchestrator::PendingQuestion>,
+    choice: &AnswerChoice,
+) -> String {
+    match choice {
+        AnswerChoice::Option(opt_id) => pending
+            .and_then(|q| q.options.iter().find(|o| o.id == *opt_id))
+            .map(|o| o.label.clone())
+            .unwrap_or_else(|| opt_id.0.clone()),
+        AnswerChoice::FreeText(text) => text.trim().to_string(),
+    }
 }
 
 fn format_answer_prompt(
