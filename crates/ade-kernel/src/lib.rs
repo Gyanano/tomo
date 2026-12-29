@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod builtin_skills;
 pub mod chat;
 pub mod connector_client;
@@ -5,10 +6,14 @@ pub mod context_budget;
 pub mod contracts;
 pub mod credentials;
 pub mod error;
+pub mod history;
 pub mod logging;
 pub mod merge_queue;
 pub mod memory;
+pub mod memory_provenance;
 pub mod orchestrator;
+pub mod pinned_exec;
+pub mod presence;
 pub mod recovery;
 pub mod schedule_kind;
 pub mod search_index;
@@ -24,6 +29,7 @@ pub mod verify;
 pub mod verify_presets;
 pub mod wal;
 
+pub use budget::{AdmittedTurn, BudgetBook, NoProgress, TurnCaps, TurnUsage};
 pub use connector_client::JsonRpcTicketClient;
 pub use credentials::{
     AttemptMachine, ExecutingState, IntegratedState, MergeReceipt, QueuedState, ReadyToMergeState,
@@ -32,7 +38,8 @@ pub use credentials::{
 pub use error::KernelError;
 pub use merge_queue::MergeQueue;
 pub use orchestrator::{
-    ApprovedProtectedProof, AttemptRecord, FinalizeVerifyStep, Kernel, PrepareVerifyResult,
+    ApprovedProtectedProof, AttemptRecord, FinalizeVerifyStep, InterruptOutcome,
+    InterruptionCause, InterruptionTarget, Kernel, ResumeNote, ResumeRequester, ResumedTurn, NewWorkItem, PrepareVerifyResult,
     PreparedVerification, ResumeStrategy, WorkItemRecord,
 };
 pub use recovery::{recover_from_wal, EffectReconciler, ProbeOutcome, RevalidatedRuntimeState};
@@ -61,7 +68,7 @@ pub use settings::{
 };
 pub use trace_emitter::export_wal_events_to_jsonl;
 pub use verify::{
-    inspect_anti_tampering, parse_observed_test_count, run_sandboxed_verification,
+    inspect_anti_tampering, parse_observed_test_count,
     AntiTamperReport, HeavyPermitLedger, VerificationExecutionResult, VerificationRecipe,
 };
 pub use wal::{patch_contains_secret_indicator, EffectRecord, HeavyReservationRecord, WalStore};

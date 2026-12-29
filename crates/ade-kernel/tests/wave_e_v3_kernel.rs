@@ -1,9 +1,6 @@
 use std::time::Duration;
 
-use ade_policy::{
-    arbiter::{self, AuthMethod, AuthenticatedHumanDecision},
-    CapSet,
-};
+use ade_policy::{arbiter::AdoptOption, CapSet};
 use ade_proto::{
     ActionClass, ActionManifest, ActorToolCaller, ArtifactId, ArtifactRef, AttemptEpoch,
     AttemptState, CompletionKind, DeferredLaunchPhase, DelegationGen, Principal, RepoId,
@@ -16,6 +13,9 @@ use sha2::{Digest, Sha256};
 use ade_kernel::error::KernelError;
 use ade_kernel::orchestrator::Kernel;
 use ade_kernel::verify::VerificationRecipe;
+
+mod common;
+use common::{decide, human_abort};
 
 fn init_temp_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
@@ -105,12 +105,8 @@ fn e1_deferred_launch_single_claim_and_taint_fold() {
         .unwrap();
     let (_u_ws_id, u_ws_path) = k.start_attempt(u_att, 103).unwrap();
     let u_tree = compute_working_tree_oid(&u_ws_path).unwrap();
-    let dec = AuthenticatedHumanDecision::from_verified_channel(
-        "human".into(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .unwrap();
-    k.adopt_attempt_non_code(&dec, u_att, &u_tree, &u_tree, "upstream decided", 104)
+    let dec = decide(&mut k, &AdoptOption { work_item_id: upstream, attempt_id: u_att });
+    k.adopt_attempt_non_code(dec, u_att, &u_tree, &u_tree, "upstream decided", 104)
         .unwrap();
     assert_eq!(
         k.work_items.get(&upstream).unwrap().completion_kind,
@@ -130,7 +126,7 @@ fn e1_deferred_launch_single_claim_and_taint_fold() {
 
     let claimed = k.claim_deferred_launch(child_w, 1, 105).unwrap();
     assert_eq!(claimed.len(), 1);
-    assert_eq!(k.work_items.get(&child_w).unwrap().spawn_budget_remaining, 1);
+    assert_eq!(k.root_budget(child_w).spawns, 1);
 
     // Double claim rejected
     assert!(k.claim_deferred_launch(child_w, 1, 106).is_err());
@@ -368,11 +364,12 @@ fn e2_spawn_worker_return_and_resume_with_taint_and_replay_guard() {
         tree_oid: p_tree,
         target_resource: "linear:TOMO-1".into(),
         expected_old: None,
-        policy_revision: k.policy_revision,
+        policy_deps: k.action_policy_deps(parent).unwrap(),
         affected_paths: vec![],
+        identity: Default::default(),
     };
     let auto_eff = k
-        .request_action(parent, manifest, SandboxTier::NativeLightweight, 110)
+        .request_action(parent, manifest, 110)
         .unwrap();
     assert!(
         auto_eff.is_none(),
@@ -611,23 +608,20 @@ fn e4_e7_noncode_adoption_and_repo_binding() {
         let a2 = k
             .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 102)
             .unwrap();
-        let dec = arbiter::AuthenticatedHumanDecision::from_verified_channel(
-            "human".into(),
-            AuthMethod::IpcSessionSecret,
-        )
-        .unwrap();
 
         // #1: Queued (unstarted) attempt cannot be adopted
+        let dec = decide(&mut k, &AdoptOption { work_item_id: wid, attempt_id: a1 });
         assert!(k
-            .adopt_attempt_non_code(&dec, a1, "tree-a", "tree-a", "unstarted", 102)
+            .adopt_attempt_non_code(dec, a1, "tree-a", "tree-a", "unstarted", 102)
             .is_err());
 
         let (_ws_id, ws_path) = k.start_attempt(a1, 102).unwrap();
         let clean_tree = compute_working_tree_oid(&ws_path).unwrap();
 
         // Non-zero diff rejected
+        let dec = decide(&mut k, &AdoptOption { work_item_id: wid, attempt_id: a1 });
         assert!(matches!(
-            k.adopt_attempt_non_code(&dec, a1, &clean_tree, "tree-b", "nope", 103),
+            k.adopt_attempt_non_code(dec, a1, &clean_tree, "tree-b", "nope", 103),
             Err(KernelError::AdoptionRequiresVerifiedMerge(_))
         ));
 
@@ -635,15 +629,17 @@ fn e4_e7_noncode_adoption_and_repo_binding() {
         std::fs::write(ws_path.join("dirty.txt"), "uncommitted").unwrap();
         let dirty_tree = compute_working_tree_oid(&ws_path).unwrap();
         assert_ne!(dirty_tree, clean_tree);
+        let dec = decide(&mut k, &AdoptOption { work_item_id: wid, attempt_id: a1 });
         assert!(matches!(
-            k.adopt_attempt_non_code(&dec, a1, &dirty_tree, &dirty_tree, "dirty twice", 103),
+            k.adopt_attempt_non_code(dec, a1, &dirty_tree, &dirty_tree, "dirty twice", 103),
             Err(KernelError::AdoptionRequiresVerifiedMerge(_))
         ));
         std::fs::remove_file(ws_path.join("dirty.txt")).unwrap();
 
         // Clean zero diff matching live tree succeeds, cancels sibling a2
+        let dec = decide(&mut k, &AdoptOption { work_item_id: wid, attempt_id: a1 });
         let cancelled = k
-            .adopt_attempt_non_code(&dec, a1, &clean_tree, &clean_tree, "approved option A", 104)
+            .adopt_attempt_non_code(dec, a1, &clean_tree, &clean_tree, "approved option A", 104)
             .unwrap();
         assert_eq!(cancelled, vec![a2]);
         assert_eq!(
@@ -767,12 +763,8 @@ fn e1_abort_upstream_cascades_deferred_dependent_cancel() {
     let up_att = k
         .spawn_attempt(up, None, CapSet::DEFAULT_LOCAL_SAFE, 102)
         .unwrap();
-    let dec = AuthenticatedHumanDecision::from_verified_channel(
-        "human".into(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .unwrap();
-    k.abort_attempt_with_stop_confirmation(&dec, up_att, true, 103)
+    let abort = human_abort(&mut k, up_att);
+    k.abort_attempt_with_stop_confirmation(abort, up_att, true, 103)
         .unwrap();
     assert_eq!(k.work_items.get(&up).unwrap().state, WorkState::Cancelled);
     let dw = k.work_items.get(&dn).unwrap();

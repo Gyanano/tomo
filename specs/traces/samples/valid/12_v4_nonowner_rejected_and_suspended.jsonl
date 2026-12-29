@@ -1,0 +1,7 @@
+{"schema_version":4,"seq_id":1,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":4,"seq_id":2,"action_name":"AcquireLease","work_item_id":200,"attempt_id":3,"attempt_epoch":1,"tree_id":3,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":4,"seq_id":3,"action_name":"AttemptInterrupted","principal_kind":"Kernel","attempt_id":1,"interruption_id":"i1","resume_count":0,"not_before_ms":30000,"snapshot_backed_up":true,"attention_key":"interrupted:i1"}
+{"schema_version":4,"seq_id":4,"action_name":"ResumeRejected","principal_kind":"Kernel","attempt_id":1,"interruption_id":"i1","owner_attempt_id":3,"reason":"NotOwnerOfTarget"}
+{"schema_version":4,"seq_id":5,"action_name":"SubmitCandidate","attempt_id":3,"attempt_epoch":1,"candidate_oid":"c3","state_revision_to":2}
+{"schema_version":4,"seq_id":6,"action_name":"VerifyPassed","attempt_id":3,"attempt_epoch":1,"base_oid":"h0","candidate_oid":"c3","verified_oid":"c3","verify_outcome":"Passed","state_revision_to":3}
+{"schema_version":4,"seq_id":7,"action_name":"MergeCasCommitted","attempt_id":3,"attempt_epoch":1,"old_oid":"h0","new_oid":"c3","completion_kind":"VerifiedMerge","state_revision_to":4}

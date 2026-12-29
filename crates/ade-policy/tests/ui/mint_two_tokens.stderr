@@ -1,0 +1,9 @@
+error[E0382]: use of moved value: `decision`
+ --> tests/ui/mint_two_tokens.rs:6:33
+  |
+4 | fn mint(decision: AuthenticatedHumanDecision<ApproveOneShot>, m: &ActionManifest) {
+  |         -------- move occurs because `decision` has type `AuthenticatedHumanDecision<ApproveOneShot>`, which does not implement the `Copy` trait
+5 |     let _ = arbiter::mint_token(decision, TokenId(1), m, 100);
+  |                                 -------- value moved here
+6 |     let _ = arbiter::mint_token(decision, TokenId(2), m, 100);
+  |                                 ^^^^^^^^ value used here after move

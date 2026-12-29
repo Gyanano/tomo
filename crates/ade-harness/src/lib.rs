@@ -7,7 +7,7 @@ pub mod sandbox;
 pub mod supervisor;
 pub mod trackers;
 
-pub use api_tools::{KernelToolBridge, TurnOutcome};
+pub use api_tools::{bridge_tool_specs, KernelToolBridge, TurnOutcome, BRIDGE_TOOLS};
 pub use api_driver::{
     test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
     DirectApiDriver,

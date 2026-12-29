@@ -1,6 +1,7 @@
 import type { TranslateFn } from "./i18n";
 import type { AttentionClass } from "./selectors";
-import type { ScheduleKind } from "./types";
+import { waitReasonName } from "./selectors";
+import type { ScheduleKind, WaitReason } from "./types";
 
 export const ACTIVITY_READ_STORAGE_KEY = "tomo.activity.read";
 
@@ -171,15 +172,44 @@ export function humanizeAttemptSummary(
   return { text: t("human.defaultUpdate"), category: "working" };
 }
 
-export function humanizeAttentionReason(
+/** Resumes without progress after which only a human can resume. */
+export const MAX_AUTOMATIC_RESUMES = 3;
+
+export function humanizeInterruptionReason(
   t: TranslateFn,
   reason: string,
+): string {
+  switch (normalizeEnumKey(reason)) {
+    case "ratelimited":
+      return t("interruption.reasonRateLimited");
+    case "cooldownexhausted":
+      return t("interruption.reasonCooldown");
+    case "driverstartfailed":
+      return t("interruption.reasonStartFailed");
+    case "driverexited":
+      return t("interruption.reasonExited");
+    case "turntimedout":
+      return t("interruption.reasonTimedOut");
+    case "authexpired":
+      return t("human.authExpired");
+    case "hostrestarted":
+      return t("interruption.reasonHostRestarted");
+    default:
+      return t("interruption.reasonOther");
+  }
+}
+
+export function humanizeAttentionReason(
+  t: TranslateFn,
+  reason: WaitReason,
   attentionClass?: AttentionClass,
 ): string {
   if (attentionClass === "review") return t("human.attentionReviewReady");
   if (attentionClass === "result") return t("human.attentionResult");
-  const key = normalizeEnumKey(reason);
+  const key = normalizeEnumKey(waitReasonName(reason));
   switch (key) {
+    case "interrupted":
+      return t("human.interrupted");
     case "approval":
       // The kernel also uses `Approval` for items that ask for no permission.
       return attentionClass === "incident"
@@ -208,6 +238,69 @@ export function humanizeAttentionReason(
     default:
       return t("human.needsDecision");
   }
+}
+
+export function humanizeActionClass(t: TranslateFn, name: string): string {
+  switch (normalizeEnumKey(name)) {
+    case "workspacefilewrite":
+    case "k1a":
+      return t("approval.classFileWrite");
+    case "workspaceshell":
+    case "k1b":
+      return t("approval.classShell");
+    case "hostedmcptool":
+    case "k1c":
+      return t("approval.classTool");
+    case "baselineverifycommand":
+    case "k2":
+      return t("approval.classVerify");
+    case "proposal":
+    case "k3":
+      return t("approval.classProposal");
+    case "ticketwriteback":
+      return t("approval.classTicket");
+    case "nonprotectedbranchpush":
+      return t("approval.classPush");
+    case "k4":
+      return t("approval.classWriteback");
+    case "networkegress":
+    case "k5":
+      return t("approval.classNetwork");
+    case "dependencyinstall":
+      return t("approval.classInstall");
+    case "protectedpathwrite":
+      return t("approval.classProtectedPath");
+    case "protectedbranchpush":
+      return t("approval.classProtectedBranch");
+    case "destructivedelete":
+      return t("approval.classDelete");
+    default:
+      return t("approval.classOther");
+  }
+}
+
+export function humanizeRisk(t: TranslateFn, risk: string): string {
+  switch (normalizeEnumKey(risk)) {
+    case "low":
+      return t("approval.riskLow");
+    case "medium":
+      return t("approval.riskMedium");
+    case "high":
+      return t("approval.riskHigh");
+    default:
+      return t("approval.riskCritical");
+  }
+}
+
+/** Text for the refusals of an approval or rule command that a human can act on. */
+export function humanizeAuthorizationError(t: TranslateFn, err: unknown): string {
+  const text = err instanceof Error ? err.message : String(err);
+  if (/^(StaleCard|TierNotOffered)/.test(text)) return t("approval.errorStale");
+  if (text.startsWith("PresenceUnavailable")) {
+    return t("approval.presenceUnavailable");
+  }
+  if (/Presence(Denied|Rejected)/.test(text)) return t("approval.errorPresence");
+  return text;
 }
 
 function normalizeEnumKey(raw: string): string {
@@ -277,11 +370,13 @@ export function humanizeTimelineState(
 
 export function humanizeTimelineReason(
   t: TranslateFn,
-  reason: string,
+  reason: WaitReason,
 ): string {
-  switch (normalizeEnumKey(reason)) {
+  switch (normalizeEnumKey(waitReasonName(reason))) {
     case "":
       return "";
+    case "interrupted":
+      return t("human.interrupted");
     case "approval":
       return t("human.attentionApproval");
     case "clarification":
@@ -326,6 +421,6 @@ export function humanizeTimelineReason(
     case "rejected":
       return t("human.failedRetry");
     default:
-      return reason;
+      return waitReasonName(reason);
   }
 }

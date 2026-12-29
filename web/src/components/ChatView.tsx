@@ -3364,7 +3364,7 @@ function LinkedWorkItemCard({
               onClick={() => onApprove(approvableAttention)}
             >
               <CheckCircle className="h-3.5 w-3.5" />
-              {t("inbox.approveContinue")}
+              {t("approval.review")}
             </ConfirmationAction>
           )}
           {canVerifyMerge && activeAid !== undefined && (

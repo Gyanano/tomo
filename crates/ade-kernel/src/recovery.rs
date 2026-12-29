@@ -2,11 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ade_harness::ProcessIdentity;
 use ade_proto::{
-    AttentionRequired, AttemptId, AttemptState, EffectId, EffectPhase, EventEnvelope, HeavyPhase,
-    KernelDomainEvent, WaitReason, WorkItemId, WorkspaceId, WorkspaceState,
+    AttemptId, AttemptState, AttentionKey, AttentionKind, AttentionRequired, AttentionScope,
+    EffectId, EffectPhase, EventEnvelope, GrantId, HeavyPhase, KernelDomainEvent, RootBudget, WaitReason,
+    WorkItemId, WorkspaceId, WorkspaceState,
 };
 
+use crate::budget::BudgetBook;
 use crate::error::KernelError;
+use crate::history::{decode_history, legacy_effect_intents};
 use crate::wal::{EffectRecord, WalStore};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,12 +30,16 @@ pub trait EffectReconciler: Send + Sync {
 pub struct RevalidatedRuntimeState {
     pub last_seq_id: u64,
     pub blocked_unknown_schema: bool,
+    /// Grants issued before v4. History only; they never authorize anything again (A13).
+    pub invalidated_legacy_grants: BTreeSet<GrantId>,
     pub attempt_states: BTreeMap<AttemptId, AttemptState>,
     pub attempt_parents: BTreeMap<AttemptId, AttemptId>,
     pub attempt_workspaces: BTreeMap<AttemptId, WorkspaceId>,
     pub quarantined_workspaces: BTreeSet<WorkspaceId>,
     pub reconciled_effects: BTreeMap<EffectId, EffectPhase>,
     pub conservative_heavy_permits_held: usize,
+    /// Root budgets with every interrupted turn charged in full (T6.3 e).
+    pub available_budgets: BTreeMap<WorkItemId, RootBudget>,
     pub cascaded_children: Vec<AttemptId>,
     pub attention_required: Vec<AttentionRequired>,
 }
@@ -47,47 +54,24 @@ pub fn recover_from_wal(
     let mut state = RevalidatedRuntimeState::default();
 
     // Stage 1 & 2: SerializedEvent -> ValidatedHistoricalEvent -> ReplayedLogicalState
-    let raw_events = wal.load_raw_events()?;
-    for (seq_id, schema_version, json) in raw_events {
-        state.last_seq_id = state.last_seq_id.max(seq_id);
-        if schema_version != 2 && schema_version != EventEnvelope::CURRENT_SCHEMA_VERSION {
-            state.blocked_unknown_schema = true;
-            state.attention_required.push(AttentionRequired {
-                dedupe_key: format!("recovery:unknown-schema:{seq_id}"),
-                reason: WaitReason::RecoveryUnknown,
-                blocking: true,
-                work_item_id: None,
-                attempt_id: None,
-                request_id: None,
-                summary: format!(
-                    "unknown WAL schema_version {schema_version} at seq {seq_id}; refusing credential synthesis"
-                ),
-                manifest_digest_hex: None,
-                protected_paths: Vec::new(),
-            });
-            return Ok(state);
-        }
-
-        let env: EventEnvelope = match serde_json::from_str(&json) {
-            Ok(e) => e,
-            Err(err) => {
-                state.blocked_unknown_schema = true;
-                state.attention_required.push(AttentionRequired {
-                    dedupe_key: format!("recovery:corrupt-event:{seq_id}"),
-                    reason: WaitReason::RecoveryUnknown,
-                    blocking: true,
-                    work_item_id: None,
-                    attempt_id: None,
-                    request_id: None,
-                    summary: format!("cannot decode historical event at seq {seq_id}: {err}"),
-                    manifest_digest_hex: None,
-                    protected_paths: Vec::new(),
-                });
-                return Ok(state);
-            }
-        };
-
+    let raw_rows = wal.load_raw_events()?;
+    state.last_seq_id = raw_rows.last().map_or(0, |r| r.0);
+    let (events, blocked) = decode_history(&raw_rows);
+    if let Some(block) = blocked {
+        state.blocked_unknown_schema = true;
+        state.attention_required.push(block.attention());
+        return Ok(state);
+    }
+    let legacy_intents = legacy_effect_intents(&events);
+    let mount_generation = wal.read_repo_binding()?.map_or(0, |(_, gen)| gen);
+    let mut budget = BudgetBook::default();
+    for env in events {
+        budget.apply(&env);
+        let legacy = env.schema_version < EventEnvelope::CURRENT_SCHEMA_VERSION;
         match env.payload {
+            KernelDomainEvent::ScopedGrantIssued { grant_id, .. } if legacy => {
+                state.invalidated_legacy_grants.insert(grant_id);
+            }
             KernelDomainEvent::AttemptCreated {
                 parent_attempt_id, ..
             } => {
@@ -178,6 +162,9 @@ pub fn recover_from_wal(
         }
     }
 
+    budget.forfeit_open();
+    state.available_budgets = budget.available_by_root();
+
     // Stage 3: ReconcileExternalResources (T8 effects + T6 heavy permits + T2 unconfirmed writers)
     let effects = wal.load_effects()?;
     for ef in effects {
@@ -189,6 +176,7 @@ pub fn recover_from_wal(
                     state.last_seq_id = next_seq;
                     let env = synthetic_recovery_event(
                         next_seq,
+                        mount_generation,
                         Some(ef.attempt_id),
                         KernelDomainEvent::EffectPhaseChanged {
                             effect_id: ef.effect_id,
@@ -199,6 +187,7 @@ pub fn recover_from_wal(
                     );
                     wal.tx3_finalize_effect(
                         ef.effect_id,
+                        ef.phase,
                         EffectPhase::Committed,
                         &format!("reconciled committed: {receipt_id}"),
                         &env,
@@ -210,6 +199,7 @@ pub fn recover_from_wal(
                     state.last_seq_id = next_seq;
                     let env = synthetic_recovery_event(
                         next_seq,
+                        mount_generation,
                         Some(ef.attempt_id),
                         KernelDomainEvent::EffectPhaseChanged {
                             effect_id: ef.effect_id,
@@ -220,6 +210,7 @@ pub fn recover_from_wal(
                     );
                     wal.tx3_finalize_effect(
                         ef.effect_id,
+                        ef.phase,
                         EffectPhase::FailedProven,
                         "reconciled not applied",
                         &env,
@@ -232,6 +223,7 @@ pub fn recover_from_wal(
                     state.last_seq_id = next_seq;
                     let env = synthetic_recovery_event(
                         next_seq,
+                        mount_generation,
                         Some(ef.attempt_id),
                         KernelDomainEvent::EffectPhaseChanged {
                             effect_id: ef.effect_id,
@@ -242,11 +234,17 @@ pub fn recover_from_wal(
                     );
                     wal.tx3_finalize_effect(
                         ef.effect_id,
+                        ef.phase,
                         EffectPhase::Unknown,
                         &format!("inconclusive probe: {reason}"),
                         &env,
                     )?;
                     state.attention_required.push(AttentionRequired {
+                        key: AttentionKey::new(
+                            AttentionScope::System,
+                            AttentionKind::EffectUnknown,
+                            ef.effect_id.0.to_string(),
+                        ),
                         dedupe_key: format!("effect-unknown:{}", ef.effect_id.0),
                         reason: WaitReason::RecoveryUnknown,
                         blocking: true,
@@ -264,6 +262,27 @@ pub fn recover_from_wal(
             },
             other => {
                 state.reconciled_effects.insert(ef.effect_id, other);
+                if other == EffectPhase::Intent && legacy_intents.contains(&ef.effect_id) {
+                    state.attention_required.push(AttentionRequired {
+                        key: AttentionKey::new(
+                            AttentionScope::System,
+                            AttentionKind::EffectUnknown,
+                            format!("legacy-intent:{}", ef.effect_id.0),
+                        ),
+                        dedupe_key: format!("legacy-intent:{}", ef.effect_id.0),
+                        reason: WaitReason::RecoveryUnknown,
+                        blocking: true,
+                        work_item_id: None,
+                        attempt_id: Some(ef.attempt_id),
+                        request_id: None,
+                        summary: format!(
+                            "effect {} was authorized before schema v4 and will not be dispatched; request it again",
+                            ef.effect_id.0
+                        ),
+                        manifest_digest_hex: None,
+                        protected_paths: Vec::new(),
+                    });
+                }
             }
         }
     }
@@ -302,6 +321,11 @@ pub fn recover_from_wal(
             state.attempt_states.insert(*aid, AttemptState::WaitingHuman);
             quarantined_attempts.insert(*aid);
             state.attention_required.push(AttentionRequired {
+                key: AttentionKey::new(
+                    AttentionScope::System,
+                    AttentionKind::Quarantined,
+                    format!("attempt:{}", aid.0),
+                ),
                 dedupe_key: format!("quarantine:attempt:{}", aid.0),
                 reason: WaitReason::RecoveryUnknown,
                 blocking: true,
@@ -331,6 +355,11 @@ pub fn recover_from_wal(
                         quarantined_attempts.insert(child);
                         state.cascaded_children.push(child);
                         state.attention_required.push(AttentionRequired {
+                            key: AttentionKey::new(
+                                AttentionScope::System,
+                                AttentionKind::Quarantined,
+                                format!("child:{}", child.0),
+                            ),
                             dedupe_key: format!("cascade-quarantine:child:{}", child.0),
                             reason: WaitReason::RecoveryUnknown,
                             blocking: true,
@@ -351,12 +380,12 @@ pub fn recover_from_wal(
         }
     }
 
-    let _ = WorkItemId(0);
     Ok(state)
 }
 
 fn synthetic_recovery_event(
     seq_id: u64,
+    mount_generation: u64,
     attempt_id: Option<AttemptId>,
     payload: KernelDomainEvent,
 ) -> EventEnvelope {
@@ -371,6 +400,8 @@ fn synthetic_recovery_event(
         parent_span_id: None,
         correlation_id: None,
         principal: ade_proto::Principal::Kernel,
+        auth_method: None,
+        origin_mount_generation: Some(mount_generation),
         repo_id: ade_proto::RepoId(0),
         target_ref: None,
         work_item_id: None,

@@ -1,0 +1,211 @@
+import { useState } from "react";
+import {
+  ArrowClockwise,
+  CaretRight,
+  Plugs,
+  XCircle,
+} from "@phosphor-icons/react";
+import type { InterruptionFact } from "@/lib/types";
+import { useI18n } from "@/lib/i18n";
+import {
+  MAX_AUTOMATIC_RESUMES,
+  humanizeInterruptionReason,
+} from "@/lib/humanize";
+import { cn } from "@/lib/utils";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Separator } from "@/components/ui/separator";
+import { Tip } from "@/components/ui/tooltip";
+
+interface InterruptionCardProps {
+  fact: InterruptionFact;
+  hasToken: boolean;
+  busyAction: string | null;
+  onResume: (fact: InterruptionFact) => void;
+  onAbandon: (fact: InterruptionFact) => void;
+  className?: string;
+}
+
+/** Facts of one interrupted attempt, with the two decisions a human can take. */
+export function InterruptionCard({
+  fact,
+  hasToken,
+  busyAction,
+  onResume,
+  onAbandon,
+  className,
+}: InterruptionCardProps) {
+  const { t, locale } = useI18n();
+  const [open, setOpen] = useState(false);
+  const number = new Intl.NumberFormat(locale);
+  const unresolved = [...fact.effects.dispatching, ...fact.effects.unknown];
+  const blocked = unresolved.length > 0;
+  const waiting = fact.not_before_ms > Date.now();
+  const limitReached = fact.resume_count >= MAX_AUTOMATIC_RESUMES;
+  const busy = busyAction !== null;
+  const readonlyTip = hasToken ? undefined : t("common.readonlyTooltip");
+  const ids = (list: number[]) =>
+    list.length > 0
+      ? list.map((id) => `#${id}`).join(", ")
+      : t("interruption.none");
+
+  const summary: [string, string][] = [
+    [
+      t("interruption.budgetLeft"),
+      t("interruption.budgetValue", {
+        turns: number.format(fact.budget_left.turns),
+        tokens: number.format(fact.budget_left.tokens),
+      }),
+    ],
+    [
+      t("interruption.automaticResume"),
+      limitReached
+        ? t("interruption.humanOnly")
+        : waiting
+          ? t("interruption.notBefore", {
+              time: new Date(fact.not_before_ms).toLocaleTimeString(locale),
+            })
+          : t("interruption.backoffOver"),
+    ],
+    [
+      t("interruption.resumeCount"),
+      t("interruption.resumeCountValue", {
+        count: fact.resume_count,
+        max: MAX_AUTOMATIC_RESUMES,
+      }),
+    ],
+  ];
+  const details: [string, string][] = [
+    [t("interruption.id"), `#${fact.interruption_id}`],
+    [
+      t("interruption.exitStatus"),
+      fact.observed.exit_status?.toString() ?? t("interruption.none"),
+    ],
+    [
+      t("interruption.uncommitted"),
+      fact.workspace.dirty ? t("interruption.yes") : t("interruption.no"),
+    ],
+    [t("interruption.snapshot"), fact.workspace.snapshot_ref],
+    [
+      t("interruption.session"),
+      fact.session_ref?.session_id ?? t("interruption.none"),
+    ],
+    [t("interruption.effectsCommitted"), ids(fact.effects.committed)],
+    [t("interruption.effectsUnresolved"), ids(unresolved)],
+  ];
+
+  return (
+    <Card
+      data-testid="interruption-card"
+      className={cn("border-status-warn/40", className)}
+    >
+      <CardHeader className="flex-wrap">
+        <div className="flex min-w-0 items-center gap-2">
+          <Plugs className="h-4 w-4 shrink-0 text-status-warn" />
+          <span className="text-xs font-semibold text-fg">
+            {t("interruption.title")}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant="warn">
+            {humanizeInterruptionReason(t, fact.observed.normalized_reason)}
+          </Badge>
+          {blocked && (
+            <Badge variant="danger">{t("interruption.unresolvedBadge")}</Badge>
+          )}
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3 text-xs leading-relaxed text-fg-muted">
+        <p>{t("interruption.description")}</p>
+        <FactList rows={summary} />
+        {blocked && (
+          <p className="text-status-danger">{t("interruption.blockedHint")}</p>
+        )}
+        <Collapsible open={open} onOpenChange={setOpen}>
+          <CollapsibleTrigger asChild>
+            <Button variant="ghost" size="sm" className="-ml-2 text-fg-muted">
+              <CaretRight
+                className={cn(
+                  "h-3.5 w-3.5 transition-transform",
+                  open && "rotate-90",
+                )}
+              />
+              {t("interruption.details")}
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="pt-2">
+            <FactList rows={details} mono />
+          </CollapsibleContent>
+        </Collapsible>
+        <Separator />
+        <div className="flex flex-wrap items-center gap-2">
+          <Tip
+            label={
+              readonlyTip ??
+              (blocked
+                ? t("interruption.blockedHint")
+                : t("interruption.resumeTooltip"))
+            }
+          >
+            <span>
+              <Button
+                variant="success"
+                size="sm"
+                disabled={!hasToken || busy || blocked}
+                onClick={() => onResume(fact)}
+              >
+                <ArrowClockwise className="h-3.5 w-3.5" />
+                {t("interruption.resume")}
+              </Button>
+            </span>
+          </Tip>
+          <Tip label={readonlyTip ?? t("interruption.abandonTooltip")}>
+            <span>
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={!hasToken || busy}
+                onClick={() => onAbandon(fact)}
+              >
+                <XCircle className="h-3.5 w-3.5" />
+                {t("interruption.abandon")}
+              </Button>
+            </span>
+          </Tip>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function FactList({
+  rows,
+  mono = false,
+}: {
+  rows: [string, string][];
+  mono?: boolean;
+}) {
+  return (
+    <dl className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)] gap-x-4 gap-y-1">
+      {rows.map(([label, value]) => (
+        <div key={label} className="contents">
+          <dt className="text-fg-subtle">{label}</dt>
+          <dd
+            className={cn(
+              "text-fg [overflow-wrap:anywhere]",
+              mono && "font-mono text-[11px]",
+            )}
+          >
+            {value}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  );
+}

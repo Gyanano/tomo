@@ -86,7 +86,7 @@ for ax in $AXIOMS_USED; do
 done
 echo "  PASS: Zero sorryAx and zero custom axioms across all $ACTUAL_AUDITS audited Lean 4 theorems"
 
-echo "[2/7] Quint M1-M5 + 13 guard-deletion mutations (expected invariant name checked)"
+echo "[2/7] Quint M1-M5 + 36 guard-deletion mutations (expected invariant name checked)"
 for f in m1_orchestration m2_lease_resources_recovery m3_auth_and_effects m4_merge_and_projection m5_cross_domain_regression; do
   "$QUINT" typecheck "specs/quint/${f}.qnt"
   out="$META/quint_test_${f}.out"
@@ -118,6 +118,29 @@ QUINT_MUTATIONS=(
   "mut_11_taint_dropped:inv_t4_taint_monotone"
   "mut_12_sibling_cancel_no_resolve:inv_t9_attention_closure"
   "mut_13_stale_repo_instance:inv_t4_repo_instance_bound"
+  "mut_14_deps_miss_protected:inv_policy_deps_sound"
+  "mut_15_revoke_keeps_rule_digest:inv_t4_revoked_rule_never_allows"
+  "mut_16_rule_create_invalidates_unrelated:inv_rule_create_preserves_unrelated"
+  "mut_17_resume_not_owner:inv_t5_resume_authorized"
+  "mut_18_resume_with_unknown_effect:inv_t5_resume_no_unresolved_effect"
+  "mut_19_resume_closes_approval:inv_t5_resume_keeps_approval"
+  "mut_20_resume_skips_backoff:inv_t6_resume_backoff"
+  "mut_21_interrupt_cancels_sibling:inv_t5_interrupt_frame"
+  "mut_22_resume_reads_reason:inv_t5_resume_reason_independent"
+  "mut_23_yield_no_object:inv_t5_yield_has_object"
+  "mut_24_rule_without_presence:inv_t4_rule_presence"
+  "mut_25_taint_uses_unacked_grant:inv_t4_grant_taint_ack"
+  "mut_26_human_answer_mints_authority:inv_t4_answer_keeps_authorization"
+  "mut_27_tainted_policy_complete:inv_t1_policy_complete_trusted"
+  "mut_28_multi_candidate_complete:inv_t1_policy_complete_single"
+  "mut_29_background_human_event:inv_t4_human_bound_to_command"
+  "mut_30_continue_no_charge:inv_t6_turns_charged"
+  "mut_31_recovery_resets_budget:inv_t6_recovery_budget_bound"
+  "mut_32_revoked_intent_dispatch:inv_t4_source_valid_at_dispatch"
+  "mut_33_enqueue_only_check:inv_t7_auto_merge_cas_guard"
+  "mut_34_reverify_budget_reset:inv_t5_reverify_bounded"
+  "mut_35_soft_pref_changes_tiers:inv_t4_soft_pref_noninterference"
+  "mut_36_partial_batch_spawn:inv_t3_spawn_workers_atomic"
 )
 QUINT_CAUGHT=0
 for pair in "${QUINT_MUTATIONS[@]}"; do
@@ -140,9 +163,9 @@ for pair in "${QUINT_MUTATIONS[@]}"; do
   QUINT_CAUGHT=$((QUINT_CAUGHT + 1))
   echo "  CAUGHT: $m -> invariant '$inv' violated"
 done
-[[ "$QUINT_CAUGHT" -eq 13 ]] || fail "expected 13 Quint mutations caught, got $QUINT_CAUGHT"
+[[ "$QUINT_CAUGHT" -eq 36 ]] || fail "expected 36 Quint mutations caught, got $QUINT_CAUGHT"
 
-echo "[3/7] Thickened TLC M1-M5 Exhaustive BFS + Weak-Fairness Liveness + 8 negative mutations (expected signature checked)"
+echo "[3/7] Thickened TLC M1-M5 Exhaustive BFS + Weak-Fairness Liveness + 16 negative mutations (expected signature checked)"
 for pair in \
   "M1_Orchestration:M1_Orchestration.cfg" \
   "M2_Resources_Recovery:M2_Resources_Recovery.cfg" \
@@ -165,6 +188,14 @@ TLC_MUTATIONS=(
   "M3_Auth_Effects|M3_Mut_CrossReqReplay.cfg|Invariant InvNoCrossReqReplay is violated"
   "M4_Merge_Projection|M4_Mut_ZeroVerify.cfg|Invariant InvNoZeroVerify is violated"
   "M4_Merge_Projection|M4_Mut_CandidateSwap.cfg|Invariant InvNoCandidateSwap is violated"
+  "M1_Orchestration|M1_Mut_ResumeNotOwner.cfg|Invariant InvResumeAuthorized is violated"
+  "M1_Orchestration|M1_Mut_YieldNoObject.cfg|Invariant InvYieldHasObject is violated"
+  "M2_Resources_Recovery|M2_Mut_ResumeNoBackoff.cfg|Invariant InvResumeBackoff is violated"
+  "M2_Resources_Recovery|M2_Mut_RecoveryResetsBudget.cfg|Invariant InvRecoveryBudgetBound is violated"
+  "M3_Auth_Effects|M3_Mut_RevokedIntentDispatch.cfg|Invariant InvSourceValidAtDispatch is violated"
+  "M3_Auth_Effects|M3_Mut_DepsIgnored.cfg|Invariant InvGrantDepsValid is violated"
+  "M4_Merge_Projection|M4_Mut_EnqueueOnlyCheck.cfg|Invariant InvAutoMergeCasGuard is violated"
+  "M4_Merge_Projection|M4_Mut_ReverifyBudgetReset.cfg|Temporal propert(y|ies) .*violated"
 )
 TLC_CAUGHT=0
 for triple in "${TLC_MUTATIONS[@]}"; do
@@ -179,25 +210,25 @@ for triple in "${TLC_MUTATIONS[@]}"; do
   TLC_CAUGHT=$((TLC_CAUGHT + 1))
   echo "  CAUGHT: $cfg -> $(grep -E "$sig" "$out" | head -n 1)"
 done
-[[ "$TLC_CAUGHT" -eq 8 ]] || fail "expected 8 TLC mutations caught, got $TLC_CAUGHT"
+[[ "$TLC_CAUGHT" -eq 16 ]] || fail "expected 16 TLC mutations caught, got $TLC_CAUGHT"
 
-echo "[4/7] Kani / CBMC Symbolic Model Checking (9 harnesses)"
+echo "[4/7] Kani / CBMC Symbolic Model Checking (20 harnesses)"
 KANI_OUT="$META/kani.out"
 (cd specs/rust-verify && cargo kani) >"$KANI_OUT" 2>&1 || fail "cargo kani failed" "$KANI_OUT"
 grep -E 'Checking harness|0 of [0-9]+ failed|VERIFICATION:- |Verification Time:|Complete - ' "$KANI_OUT" || true
-grep -q 'Complete - 9 successfully verified harnesses, 0 failures, 9 total' "$KANI_OUT" || fail "Kani did not report 9 of 9 harnesses verified" "$KANI_OUT"
-for h in specialist_spawn_no_escalation trust_taint_fold_is_lower_bound sandbox_tier_join_ge_floor; do
+grep -q 'Complete - 20 successfully verified harnesses, 0 failures, 20 total' "$KANI_OUT" || fail "Kani did not report 20 of 20 harnesses verified" "$KANI_OUT"
+for h in specialist_spawn_no_escalation trust_taint_fold_is_lower_bound sandbox_tier_join_ge_floor offered_tiers_exact_for_all_class_sets deps_digest_preimage_sound_and_framed owns_exact_and_zero_privilege resume_backoff_no_overflow presence_evidence_bound_and_single_use; do
   grep -qE "Checking harness .*${h}" "$KANI_OUT" || fail "Kani harness $h did not run" "$KANI_OUT"
 done
 
-echo "[5/7] Rust Exhaustive + proptest + 10 fault cutpoints + 5 trybuild compile-fail"
+echo "[5/7] Rust Exhaustive + proptest + 10 fault cutpoints + 18 trybuild compile-fail"
 RUST_TRACES="$META/rust-traces"
 (cd specs/rust-verify && ADE_RUST_TRACE_OUT="$RUST_TRACES" cargo test --offline --color=never)
 
 echo "[6/7] Trace Validation (Node set-based validator + TLC TraceCheck, expected rejection reason checked)"
 node specs/traces/trace_validator.mjs specs/traces/samples/valid specs/traces/samples/invalid "$RUST_TRACES"
 # Valid traces: TLC must reach cursor = Len(Trace), reported as a violation of InvTraceNotComplete.
-for cfg in TLA_TraceCheck_Valid.cfg TLA_TraceCheck_ValidV3.cfg; do
+for cfg in TLA_TraceCheck_Valid.cfg TLA_TraceCheck_ValidV3.cfg TLA_TraceCheck_ValidV4.cfg; do
   out="$META/${cfg}.out"
   if "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/${cfg}" -config "specs/traces/$cfg" specs/traces/TLA_TraceCheck.tla >"$out" 2>&1; then
     fail "TLC valid trace ($cfg) unexpectedly failed to reach cursor=Len(Trace)!" "$out"
@@ -206,7 +237,7 @@ for cfg in TLA_TraceCheck_Valid.cfg TLA_TraceCheck_ValidV3.cfg; do
   echo "  PASS: TLC valid trace reached cursor=Len(Trace) ($cfg)"
 done
 # Invalid traces: TLC must finish cleanly without ever reaching the end of the trace.
-for cfg in TLA_TraceCheck_Invalid.cfg TLA_TraceCheck_InvalidV3.cfg; do
+for cfg in TLA_TraceCheck_Invalid.cfg TLA_TraceCheck_InvalidV3.cfg TLA_TraceCheck_InvalidV4.cfg; do
   out="$META/${cfg}.out"
   "$JAVA" -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -workers 1 -cleanup -metadir "$META/${cfg}" -config "specs/traces/$cfg" specs/traces/TLA_TraceCheck.tla >"$out" 2>&1 || fail "TLC invalid trace ($cfg) was not blocked cleanly" "$out"
   grep -q 'Model checking completed. No error has been found.' "$out" || fail "TLC invalid trace ($cfg) did not report a clean completion" "$out"

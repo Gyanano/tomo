@@ -1,5 +1,5 @@
-error[E0599]: no method named `clone` found for struct `ApprovalToken` in the current scope
-  --> tests/ui/token_clone.rs:23:17
-   |
-23 |     let _ = tok.clone(); // ERROR: no method clone
-   |                 ^^^^^ method not found in `ApprovalToken`
+error[E0599]: no method named `clone` found for struct `ade_phase0_verify::policy::ApprovalToken` in the current scope
+ --> tests/ui/token_clone.rs:4:17
+  |
+4 |     let _ = tok.clone(); // ERROR: no method clone
+  |                 ^^^^^ method not found in `ade_phase0_verify::policy::ApprovalToken`

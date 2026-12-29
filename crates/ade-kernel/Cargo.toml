@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = []
-server = ["dep:ade-projector", "dep:axum", "dep:tower", "dep:getrandom", "dep:reqwest"]
+server = ["dep:ade-projector", "dep:axum", "dep:tower", "dep:reqwest"]
 
 [[bin]]
 name = "ade-local-connector"
@@ -35,12 +35,17 @@ hex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tempfile.workspace = true
+getrandom.workspace = true
 
 ade-projector = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
-getrandom = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true

@@ -34,6 +34,9 @@ pub struct CommandSpec {
     /// When `true`, the sandbox physically denies all writes inside `cwd`
     /// (even if `cwd` lies under a writable parent such as `TMPDIR` or `/private/tmp`).
     pub read_only_cwd: bool,
+    /// Bot homes and skill directories this process must not write, whatever `writable_paths`
+    /// says. Empty means the process may write them.
+    pub read_only_paths: Vec<PathBuf>,
     /// When `true` (and `network_allowed == true`), bridges macOS system proxy via `scutil --proxy`
     /// unless proxy vars are already present or `ADE_DISABLE_SYSTEM_PROXY=1`.
     pub auto_system_proxy: bool,
@@ -54,7 +57,13 @@ pub struct PreparedCommand {
 
 pub trait SandboxProvider: Send + Sync {
     fn tier(&self) -> SandboxTier;
+    /// What this provider enforces for every command it prepares.
     fn capabilities(&self) -> IsolationCapabilities;
+    /// What it enforces for this particular command (B16). Drivers report this one, because
+    /// network access and writable paths differ per launch.
+    fn enforced_for(&self, _spec: &CommandSpec) -> IsolationCapabilities {
+        self.capabilities()
+    }
     fn is_available(&self) -> bool;
     fn prepare(&self, spec: &CommandSpec) -> Result<PreparedCommand, HarnessError>;
 }
@@ -726,6 +735,17 @@ fn canonicalize_existing_or_parent(p: &Path) -> Result<PathBuf, HarnessError> {
     Ok(p.to_path_buf())
 }
 
+/// Denies writes to `path` and everything below it. A subpath rule alone is not enough: renaming a
+/// parent directory into a writable place would move the content out from under the rule.
+#[cfg(target_os = "macos")]
+fn push_read_only_rules(lines: &mut Vec<String>, path: &Path) {
+    let quoted = |p: &Path| escape_sbpl_str(&p.to_string_lossy());
+    lines.push(format!("(deny file-write* (subpath \"{}\"))", quoted(path)));
+    for parent in path.ancestors().skip(1).filter(|p| p.parent().is_some()) {
+        lines.push(format!("(deny file-write-unlink (literal \"{}\"))", quoted(parent)));
+    }
+}
+
 /// Tier 1 macOS lightweight sandbox backed by `sandbox-exec` (Seatbelt SBPL).
 /// ALWAYS canonicalizes paths (`realpath`) because macOS `/var` -> `/private/var` symlinks
 /// otherwise break SBPL `(subpath ...)` matching (verified in Phase 0 Probe P3).
@@ -786,6 +806,14 @@ impl MacOsSeatbeltSandbox {
             ));
         }
 
+        // B08: only the kernel writes Git metadata. Bots edit files; the kernel commits them.
+        push_read_only_rules(&mut lines, &cwd_real.join(".git"));
+        for path in &spec.read_only_paths {
+            // A symlinked directory is protected both as a link and as its target.
+            push_read_only_rules(&mut lines, path);
+            push_read_only_rules(&mut lines, &canonicalize_existing_or_parent(path)?);
+        }
+
         // Deny read AND write to standard credential directories in canonical HOME (F-08).
         if let Ok(home) = std::env::var("HOME") {
             let home_real = canonicalize_existing_or_parent(Path::new(&home))?;
@@ -810,6 +838,10 @@ impl MacOsSeatbeltSandbox {
 
         if !spec.network_allowed {
             lines.push("(deny network-outbound (remote ip))".to_string());
+            // Name lookups go through a local socket and would still carry data out.
+            lines.push(
+                "(deny network-outbound (literal \"/private/var/run/mDNSResponder\"))".to_string(),
+            );
         } else if let Some(port) = spec.kernel_port {
             // macOS SBPL only accepts `*` or `localhost` (rejects literal "127.0.0.1" with exit 65);
             // `localhost:<port>` blocks both 127.0.0.1:<port> and localhost:<port>.
@@ -870,13 +902,24 @@ impl SandboxProvider for MacOsSeatbeltSandbox {
     fn capabilities(&self) -> IsolationCapabilities {
         IsolationCapabilities {
             tier: SandboxTier::NativeLightweight,
-            restricts_fs_write: true,
+            network_denied: false,
+            // The profile always leaves /private/tmp writable, which other attempts share.
+            workspace_only_write: false,
+            git_dir_readonly: true,
+            bot_home_readonly: false,
             denies_credential_read: true,
-            denies_egress: true,
             denies_kernel_port: true,
             kills_process_tree: true,
             provider_name: "MacOsSeatbelt".to_string(),
             detail: "macOS sandbox-exec SBPL with mandatory realpath normalization".to_string(),
+        }
+    }
+
+    fn enforced_for(&self, spec: &CommandSpec) -> IsolationCapabilities {
+        IsolationCapabilities {
+            network_denied: !spec.network_allowed,
+            bot_home_readonly: !spec.read_only_paths.is_empty(),
+            ..self.capabilities()
         }
     }
 
@@ -938,9 +981,12 @@ impl SandboxProvider for LinuxLightweightProvider {
     fn capabilities(&self) -> IsolationCapabilities {
         IsolationCapabilities {
             tier: SandboxTier::NativeLightweight,
-            restricts_fs_write: true,
+            // Not implemented yet, so nothing is enforced.
+            network_denied: false,
+            workspace_only_write: false,
+            git_dir_readonly: false,
+            bot_home_readonly: false,
             denies_credential_read: true,
-            denies_egress: true,
             denies_kernel_port: true,
             kills_process_tree: true,
             provider_name: "LinuxBwrapLandlock".to_string(),
@@ -971,9 +1017,12 @@ impl SandboxProvider for WindowsLightweightProvider {
     fn capabilities(&self) -> IsolationCapabilities {
         IsolationCapabilities {
             tier: SandboxTier::NativeLightweight,
-            restricts_fs_write: true,
+            // Not implemented yet, so nothing is enforced.
+            network_denied: false,
+            workspace_only_write: false,
+            git_dir_readonly: false,
+            bot_home_readonly: false,
             denies_credential_read: true,
-            denies_egress: true,
             denies_kernel_port: true,
             kills_process_tree: true,
             provider_name: "WindowsAppContainer".to_string(),
@@ -1004,9 +1053,12 @@ impl SandboxProvider for ContainerOrRemoteProvider {
     fn capabilities(&self) -> IsolationCapabilities {
         IsolationCapabilities {
             tier: SandboxTier::ContainerOrRemote,
-            restricts_fs_write: true,
+            // Not implemented yet, so nothing is enforced.
+            network_denied: false,
+            workspace_only_write: false,
+            git_dir_readonly: false,
+            bot_home_readonly: false,
             denies_credential_read: true,
-            denies_egress: true,
             denies_kernel_port: true,
             kills_process_tree: true,
             provider_name: "ContainerOrRemote".to_string(),
@@ -1596,6 +1648,7 @@ mod tests {
             denied_read_paths: vec![],
             kernel_port: None,
             read_only_cwd: false,
+            read_only_paths: vec![],
             auto_system_proxy: false,
             proxy_env_overrides: BTreeMap::new(),
         };

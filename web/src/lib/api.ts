@@ -1,7 +1,9 @@
 import type {
   ApiConnectionTestResult,
   ApiVendorId,
+  ApprovalCardData,
   ArbiterCommandBody,
+  RulesPageData,
   LogsTailResponse,
   TrackerIssuesResponse,
   TrackerProviderId,
@@ -505,6 +507,28 @@ export function sendCommand(
     body,
     repoPath,
   );
+}
+
+export function getApprovalCard(
+  token: string | null,
+  attemptId: number,
+  repoPath?: string | null,
+  signal?: AbortSignal,
+): Promise<ApprovalCardData> {
+  return getJson<ApprovalCardData>(
+    `/api/v1/arbiter/attempts/${attemptId}/approval-card`,
+    signal,
+    token,
+    repoPath,
+  );
+}
+
+export function getRulesPage(
+  token: string | null,
+  repoPath?: string | null,
+  signal?: AbortSignal,
+): Promise<RulesPageData> {
+  return getJson<RulesPageData>("/api/v1/arbiter/rules", signal, token, repoPath);
 }
 
 export function openEditor(

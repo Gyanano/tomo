@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::builtin_skills::{
     builtin_skills_dir, is_builtin_skill_name, is_reserved_skill_name, BUILTIN_SKILL_SOURCE,
 };
+use crate::memory_provenance::MemoryAuthor;
 use crate::settings::{ensure_settings_config_dir, settings_path_overlaps_repo};
 
 pub const MAX_BOT_MEMORY_BYTES: usize = 32 * 1024;
@@ -499,11 +500,32 @@ pub fn discover_local_skills_for_bot(bot_workspace_dir: Option<&Path>) -> Vec<Di
     if let Some(ws) = bot_workspace_dir {
         roots.push(("bot", ws.join("skills")));
     }
-    roots.push(("tomo", home.join(".tomo").join("skills")));
-    roots.push(("gemini", home.join(".gemini").join("config").join("skills")));
-    roots.push(("agents", home.join(".agents").join("skills")));
-    roots.push(("claude", home.join(".claude").join("skills")));
+    roots.extend(shared_skill_roots(&home));
     discover_local_skills_in_roots(&roots, &home)
+}
+
+fn shared_skill_roots(home: &Path) -> [(&'static str, PathBuf); 4] {
+    [
+        ("tomo", home.join(".tomo/skills")),
+        ("gemini", home.join(".gemini/config/skills")),
+        ("agents", home.join(".agents/skills")),
+        ("claude", home.join(".claude/skills")),
+    ]
+}
+
+/// Homes of all Bots and every directory skills are loaded from. Whatever is written there
+/// reaches the prompts of later tasks, so turns that must not leave anything behind get these
+/// read-only (v2.2 B18).
+pub fn persistent_bot_dirs(settings_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(store) = BotWorkspaceStore::from_settings_path(settings_path) {
+        dirs.push(store.bots_root().to_path_buf());
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()) {
+        dirs.extend(shared_skill_roots(&home).map(|(_, dir)| dir));
+        dirs.extend(builtin_skills_dir());
+    }
+    dirs
 }
 
 /// Discovers installed local Agent Skills in priority order:
@@ -806,7 +828,7 @@ pub fn format_bot_context_prompt(
     out
 }
 
-fn ensure_private_dir(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn ensure_private_dir(path: &Path) -> Result<PathBuf, String> {
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!(
@@ -860,7 +882,7 @@ fn ensure_private_dir(path: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn read_regular_bytes_capped(
+pub(crate) fn read_regular_bytes_capped(
     dir_path: &Path,
     file_name: &str,
     max_bytes: usize,
@@ -942,7 +964,7 @@ fn read_regular_bytes_capped(
     }
 }
 
-fn write_regular_atomic(dir_path: &Path, file_name: &str, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_regular_atomic(dir_path: &Path, file_name: &str, bytes: &[u8]) -> Result<(), String> {
     let canon_dir = ensure_private_dir(dir_path)?;
     #[cfg(unix)]
     {
@@ -1016,6 +1038,7 @@ fn write_regular_atomic(dir_path: &Path, file_name: &str, bytes: &[u8]) -> Resul
 pub struct BotWorkspaceStore {
     bots_root: PathBuf,
     legacy_memory_dir: PathBuf,
+    provenance_dir: PathBuf,
     settings_path: PathBuf,
 }
 
@@ -1036,12 +1059,17 @@ impl BotWorkspaceStore {
         Ok(Self {
             bots_root: tomo_root.join("bots"),
             legacy_memory_dir: config_dir.join("memory"),
+            provenance_dir: config_dir.join("memory-provenance"),
             settings_path: settings_path.to_path_buf(),
         })
     }
 
     pub fn bots_root(&self) -> &Path {
         &self.bots_root
+    }
+
+    pub(crate) fn provenance_dir(&self) -> &Path {
+        &self.provenance_dir
     }
 
     pub fn bot_dir(&self, bot_id: &str) -> PathBuf {
@@ -1089,7 +1117,16 @@ impl BotWorkspaceStore {
             let soul_file = root.join("SOUL.md");
             if std::fs::symlink_metadata(&soul_file).is_err() {
                 let seed = format!("{persona}\n");
-                let _ = write_regular_atomic(&root, "SOUL.md", seed.as_bytes());
+                if write_regular_atomic(&root, "SOUL.md", seed.as_bytes()).is_ok() {
+                    // The persona comes from the settings, which only the human edits.
+                    self.record_memory_change(
+                        bot_id,
+                        "SOUL.md",
+                        b"",
+                        seed.as_bytes(),
+                        &MemoryAuthor::Human,
+                    )?;
+                }
             }
         }
 
@@ -1316,38 +1353,87 @@ impl BotWorkspaceStore {
         }
     }
 
+    /// Replaces a file on behalf of the human, who thereby vouches for its whole content.
+    /// Attempts write through [`Self::append_memory`] or the sandbox.
     pub fn write_text_file(
         &self,
         bot_id: &str,
         raw_rel_path: &str,
         content: &str,
     ) -> Result<BotWorkspaceFileContent, String> {
-        validate_bot_id(bot_id)?;
-        let (category, rel_path) = validate_workspace_rel_path(raw_rel_path, true)?;
-        if content.contains('\0') {
-            return Err("workspace file content must not contain NUL bytes".to_string());
+        self.edit_text_file(bot_id, raw_rel_path, &MemoryAuthor::Human, true, |_| {
+            content.to_string()
+        })
+    }
+
+    /// Appends notes to `MEMORY.md`. Existing notes keep their own provenance.
+    pub fn append_memory(
+        &self,
+        bot_id: &str,
+        notes: &[String],
+        author: &MemoryAuthor,
+    ) -> Result<BotWorkspaceFileContent, String> {
+        let added = notes
+            .iter()
+            .map(|n| n.trim())
+            .filter(|n| !n.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if added.is_empty() {
+            return Err("memory note must not be empty".to_string());
         }
+        self.edit_text_file(bot_id, "MEMORY.md", author, false, |current| {
+            if current.trim().is_empty() {
+                format!("{added}\n")
+            } else {
+                format!("{}\n\n{added}\n", current.trim_end())
+            }
+        })
+    }
+
+    fn edit_text_file(
+        &self,
+        bot_id: &str,
+        raw_rel_path: &str,
+        author: &MemoryAuthor,
+        replaces_all: bool,
+        edit: impl FnOnce(&str) -> String,
+    ) -> Result<BotWorkspaceFileContent, String> {
+        validate_bot_id(bot_id)?;
+        let (_, rel_path) = validate_workspace_rel_path(raw_rel_path, true)?;
         let max_bytes = if rel_path == "MEMORY.md" {
             MAX_BOT_MEMORY_BYTES
         } else {
             MAX_WORKSPACE_TEXT_BYTES
         };
-        if content.len() > max_bytes {
-            return Err(format!("workspace file exceeds maximum size ({max_bytes} bytes)"));
+        {
+            let lock = bot_memory_lock(bot_id);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let root = self.ensure_bot_dirs_and_seed_unlocked(bot_id, None)?;
+            let parts: Vec<&str> = rel_path.split('/').collect();
+            let (parent_dir, file_name) = match parts.as_slice() {
+                [f] => (root.clone(), *f),
+                [d, f] => (root.join(d), *f),
+                _ => return Err("cannot write to this workspace path".to_string()),
+            };
+            let before = if replaces_all {
+                Vec::new()
+            } else {
+                read_regular_bytes_capped(&parent_dir, file_name, MAX_WORKSPACE_TEXT_BYTES)?
+                    .map_or_else(Vec::new, |(bytes, _)| bytes)
+            };
+            let current = std::str::from_utf8(&before)
+                .map_err(|_| format!("workspace file '{rel_path}' is not valid UTF-8"))?;
+            let content = edit(current);
+            if content.contains('\0') {
+                return Err("workspace file content must not contain NUL bytes".to_string());
+            }
+            if content.len() > max_bytes {
+                return Err(format!("workspace file exceeds maximum size ({max_bytes} bytes)"));
+            }
+            write_regular_atomic(&parent_dir, file_name, content.as_bytes())?;
+            self.record_memory_change(bot_id, &rel_path, &before, content.as_bytes(), author)?;
         }
-
-        let lock = bot_memory_lock(bot_id);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let root = self.ensure_bot_dirs_and_seed_unlocked(bot_id, None)?;
-        let parts: Vec<&str> = rel_path.split('/').collect();
-        let (parent_dir, file_name) = match parts.as_slice() {
-            [f] => (root.clone(), *f),
-            [d, f] => (root.join(d), *f),
-            _ => return Err("cannot write to this workspace path".to_string()),
-        };
-        write_regular_atomic(&parent_dir, file_name, content.as_bytes())?;
-        drop(_guard);
-        let _ = category;
         self.read_file(bot_id, &rel_path, None)
     }
 
@@ -1390,6 +1476,7 @@ impl BotWorkspaceStore {
         bot_id: &str,
         date_yyyy_mm_dd: &str,
         entry_line: &str,
+        author: &MemoryAuthor,
     ) -> Result<(), String> {
         validate_bot_id(bot_id)?;
         if date_yyyy_mm_dd.len() != 10
@@ -1417,7 +1504,15 @@ impl BotWorkspaceStore {
             format!("{}\n{trimmed}\n", existing.trim_end())
         };
         let bounded = truncate_to_max_utf8_tail(&next, MAX_WORKSPACE_TEXT_BYTES);
-        write_regular_atomic(&mem_dir, &file_name, bounded.as_bytes())
+        write_regular_atomic(&mem_dir, &file_name, bounded.as_bytes())?;
+        let rel_path = format!("memory/{file_name}");
+        self.record_memory_change(
+            bot_id,
+            &rel_path,
+            existing.as_bytes(),
+            bounded.as_bytes(),
+            author,
+        )
     }
 
     pub fn search_files(
@@ -1519,7 +1614,7 @@ fn bot_memory_file_name(bot_id: &str) -> String {
     }
 }
 
-fn bot_memory_lock(bot_id: &str) -> Arc<Mutex<()>> {
+pub(crate) fn bot_memory_lock(bot_id: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<BTreeMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     let map_mutex = LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
     let key = bot_memory_file_name(bot_id);
@@ -2257,7 +2352,12 @@ mod tests {
             .write_text_file("bot-alpha", "memory/arch-notes.md", "# Arch\nUse immutable WAL.\n")
             .unwrap();
         ws_store
-            .append_daily_log("bot-alpha", "2026-12-27", "- [12:00] Fixed Inbox Abort")
+            .append_daily_log(
+                "bot-alpha",
+                "2026-12-27",
+                "- [12:00] Fixed Inbox Abort",
+                &MemoryAuthor::Human,
+            )
             .unwrap();
         let search = ws_store.search_files("bot-alpha", "immutable wal").unwrap();
         assert_eq!(search.hits.len(), 1);

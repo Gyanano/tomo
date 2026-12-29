@@ -195,6 +195,20 @@ pub fn detect_default_target_ref(repo_path: &Path) -> Result<TargetRef, Workspac
     }
 }
 
+/// Default branch used for branch protection: what the remote declares, else the checked-out
+/// branch. Checking out a feature branch in a cloned repository does not change it.
+pub fn detect_protected_default_branch(repo_path: &Path) -> Result<TargetRef, WorkspaceError> {
+    let origin = ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"];
+    match git_stdout(repo_path, GitOpClass::ReadOnly, &origin) {
+        Ok(sym) => match sym.strip_prefix("refs/remotes/origin/") {
+            Some(branch) => Ok(TargetRef(format!("refs/heads/{branch}"))),
+            None => detect_default_target_ref(repo_path),
+        },
+        Err(WorkspaceError::GitFailed { .. }) => detect_default_target_ref(repo_path),
+        Err(e) => Err(e),
+    }
+}
+
 fn non_empty_path(val: Option<&OsStr>) -> Option<PathBuf> {
     val.filter(|v| !v.is_empty()).map(PathBuf::from)
 }

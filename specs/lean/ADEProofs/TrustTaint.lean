@@ -1,5 +1,5 @@
 /-!
-# ADE v2.1 信任污点无界机器证明（Lean 4，覆盖 T4.4，零 Mathlib、零 sorry）
+# ADE v2.1 信任污点无界机器证明（Lean 4，覆盖 T4.4，零 Mathlib）
 
 对应 `docs/ade-spec.md` 域 4 / 域 5（E6、F13）：
 
@@ -147,15 +147,15 @@ theorem empty_inv : DagInv Dag.empty := by
 theorem create_preserves_inv (g : Dag) (decl : Trust) (ds : List Nat)
     (hinv : DagInv g) (hds : ∀ d, d ∈ ds → d < g.n) :
     DagInv (Dag.create g decl ds) := by
-  have tNew : (Dag.create g decl ds).trust g.n = foldTrust g.trust decl ds := if_pos rfl
-  have dNew : (Dag.create g decl ds).declared g.n = decl := if_pos rfl
-  have depsNew : (Dag.create g decl ds).deps g.n = ds := if_pos rfl
+  have tNew : (Dag.create g decl ds).trust g.n = foldTrust g.trust decl ds := ite_eq_left rfl
+  have dNew : (Dag.create g decl ds).declared g.n = decl := ite_eq_left rfl
+  have depsNew : (Dag.create g decl ds).deps g.n = ds := ite_eq_left rfl
   have tOld : ∀ w, w ≠ g.n → (Dag.create g decl ds).trust w = g.trust w :=
-    fun w hw => if_neg hw
+    fun w hw => ite_eq_right hw
   have dOld : ∀ w, w ≠ g.n → (Dag.create g decl ds).declared w = g.declared w :=
-    fun w hw => if_neg hw
+    fun w hw => ite_eq_right hw
   have depsOld : ∀ w, w ≠ g.n → (Dag.create g decl ds).deps w = g.deps w :=
-    fun w hw => if_neg hw
+    fun w hw => ite_eq_right hw
   have ltOld : ∀ w, w < (Dag.create g decl ds).n → w ≠ g.n → w < g.n := by
     intro w hw hne
     have hw' : w < g.n + 1 := hw
@@ -251,9 +251,9 @@ theorem t4_taint_immutable (g g' : Dag) (hext : DagExt g g') :
     refine ⟨hn, ?_⟩
     intro w hw
     have hne : w ≠ g'.n := Nat.ne_of_lt (Nat.lt_of_lt_of_le hw ih.1)
-    have e1 : (Dag.create g' decl ds).trust w = g'.trust w := if_neg hne
-    have e2 : (Dag.create g' decl ds).declared w = g'.declared w := if_neg hne
-    have e3 : (Dag.create g' decl ds).deps w = g'.deps w := if_neg hne
+    have e1 : (Dag.create g' decl ds).trust w = g'.trust w := ite_eq_right hne
+    have e2 : (Dag.create g' decl ds).declared w = g'.declared w := ite_eq_right hne
+    have e3 : (Dag.create g' decl ds).deps w = g'.deps w := ite_eq_right hne
     have old := ih.2 w hw
     exact ⟨e1.trans old.1, e2.trans old.2.1, e3.trans old.2.2⟩
 
@@ -365,5 +365,69 @@ theorem witness_exec_trust_lowered :
     ∃ s, ExecReachable Trust.HumanAuthored s ∧ s.current = Trust.UntrustedExternal :=
   ⟨ExecState.consume (ExecState.start Trust.HumanAuthored) Trust.UntrustedExternal,
     ExecReachable.consume _ _ ExecReachable.start, by decide⟩
+
+/-! 域 4 B18、域 8 B38。应答回合只读，缺来源或评级的历史记忆失败关闭。 -/
+structure Memory where
+  source : Option Nat
+  trust : Option Trust
+
+def Memory.read (m : Memory) : Trust :=
+  match m.source, m.trust with
+  | some _, some t => t
+  | _, _ => .UntrustedExternal
+
+def writeMemory (id : Nat) (s : ExecState) (answering : Bool) (t : Trust) : Option Memory :=
+  if answering || s.current == .UntrustedExternal then none
+  else some ⟨some id, some (s.current.meet t)⟩
+
+theorem memory_write_bound {id s answering t m} (h : writeMemory id s answering t = some m) :
+    answering = false ∧ s.current ≠ .UntrustedExternal ∧ m.source = some id ∧
+    m.read.rank ≤ s.current.rank := by
+  simp [writeMemory] at h
+  rcases h with ⟨⟨ha, ht⟩, rfl⟩
+  exact ⟨ha, ht, rfl, meet_le_left _ _⟩
+
+def teammateReply (asker : ExecState) (materials : Nat → Trust) (ids : List Nat) :=
+  foldTrust materials asker.current ids
+
+theorem teammate_reply_bound (s : ExecState) (f : Nat → Trust) (ids : List Nat) :
+    (teammateReply s f ids).rank ≤ s.current.rank ∧
+    ∀ i ∈ ids, (teammateReply s f ids).rank ≤ (f i).rank :=
+  ⟨foldTrust_le_init f ids _, foldTrust_le_dep f ids _⟩
+
+inductive Material where
+  | memory (m : Memory)
+  | response (materials : Nat → Trust) (ids : List Nat)
+  | ownerText (t : Trust)
+  | humanAnswered (optionSelected : Bool)
+
+def rating (s : ExecState) : Material → Trust
+  | .memory m => m.read
+  | .response f ids => teammateReply s f ids
+  | .ownerText t => t
+  | .humanAnswered true => Trust.HumanAuthored.meet s.current
+  | .humanAnswered false => .HumanAuthored
+
+def ingest (s : ExecState) (x : Material) := s.consume (rating s x)
+
+theorem trust_fold_monotone (xs : List Material) (s : ExecState) :
+    (xs.foldl ingest s).current.rank ≤ s.current.rank := by
+  induction xs generalizing s with
+  | nil => exact Nat.le_refl _
+  | cons x xs ih => exact Nat.le_trans (ih (ingest s x)) (meet_le_left _ _)
+
+theorem human_answered_no_laundering (s : ExecState) (choice : Bool) :
+    (ingest s (.humanAnswered choice)).current.rank ≤ s.current.rank ∧
+    (s.current = .UntrustedExternal →
+      (ingest s (.humanAnswered choice)).current = .UntrustedExternal) :=
+  ⟨meet_le_left _ _, fun h => eq_untrusted_of_rank_le_zero _
+    (Nat.le_trans (meet_le_left _ _) (Nat.le_of_eq (congrArg Trust.rank h)))⟩
+
+theorem witness_w11_tainted_answer :
+    let s := ExecState.start .HumanAuthored
+    let t := ingest (ingest s (.memory ⟨some 7, some .InternalDerived⟩))
+      (.response (fun _ => .UntrustedExternal) [5])
+    t.current = .UntrustedExternal ∧ (ingest t (.humanAnswered false)).current = .UntrustedExternal ∧
+    (ingest t (.humanAnswered true)).current = .UntrustedExternal := by decide
 
 end ADE.TrustTaint

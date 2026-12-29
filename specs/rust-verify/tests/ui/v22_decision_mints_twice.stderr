@@ -1,0 +1,9 @@
+error[E0382]: use of moved value: `decision`
+ --> tests/ui/v22_decision_mints_twice.rs:6:24
+  |
+4 | fn mint_twice(decision: AuthenticatedHumanDecision<ApproveCommand>, m: &ActionManifest) {
+  |               -------- move occurs because `decision` has type `AuthenticatedHumanDecision<ApproveCommand>`, which does not implement the `Copy` trait
+5 |     let _ = mint_token(decision, 1, m, 100);
+  |                        -------- value moved here
+6 |     let _ = mint_token(decision, 2, m, 100); // ERROR: use of moved value
+  |                        ^^^^^^^^ value used here after move

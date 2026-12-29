@@ -2271,6 +2271,8 @@ mod tests {
                 parent_span_id: None,
                 correlation_id: None,
                 principal: Principal::Kernel,
+                auth_method: None,
+                origin_mount_generation: Some(1),
                 repo_id: RepoId(entry.repo_id),
                 target_ref: Some(TargetRef("main".to_string())),
                 work_item_id: Some(wi),
@@ -2280,6 +2282,11 @@ mod tests {
                 timestamp_ms: ts,
                 payload: KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
+                        key: ade_proto::AttentionKey::new(
+                            ade_proto::AttentionScope::Attempt(att),
+                            ade_proto::AttentionKind::Approval,
+                            "1",
+                        ),
                         dedupe_key: format!("attn-{}-{}", entry.repo_id, att.0),
                         reason: WaitReason::Approval,
                         blocking: true,

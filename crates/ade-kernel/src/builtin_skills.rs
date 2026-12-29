@@ -43,6 +43,11 @@ const BUILTIN_SKILLS: &[BuiltinSkillDef] = &[
         description: "Propose a recurring follow-up task that runs on a daily, weekly, or interval schedule.",
         body: include_str!("../builtin-skills/tomo-schedule/SKILL.md"),
     },
+    BuiltinSkillDef {
+        name: "tomo-recover",
+        description: "Decide what to do after a turn was interrupted, for your own task or for work that you dispatched.",
+        body: include_str!("../builtin-skills/tomo-recover/SKILL.md"),
+    },
 ];
 
 pub fn all_builtin_skills() -> &'static [BuiltinSkillDef] {
@@ -201,7 +206,7 @@ mod tests {
 
     #[test]
     fn skill_files_match_their_definitions_and_stay_small() {
-        assert_eq!(all_builtin_skills().len(), 5);
+        assert_eq!(all_builtin_skills().len(), 6);
         for skill in all_builtin_skills() {
             let (name, description, dirs) = parse_skill_frontmatter(skill.body);
             assert_eq!(name.as_deref(), Some(skill.name));
@@ -278,7 +283,7 @@ mod tests {
             ],
         ] {
             let found = discover_local_skills_in_roots(&roots, home);
-            assert_eq!(found.len(), 6);
+            assert_eq!(found.len(), 7);
             let teamwork = found.iter().find(|s| s.name == "tomo-teamwork").unwrap();
             assert_eq!(teamwork.source, BUILTIN_SKILL_SOURCE);
             assert!(found.iter().all(|s| s.name != "TOMO-custom"));

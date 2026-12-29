@@ -1,17 +1,19 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ade_policy::{ApprovalToken, CapSet, ScopedGrant};
+use ade_policy::{ApprovalToken, PolicyError, ScopedGrant};
 use ade_proto::{
-    ActionClass, ActionManifest, ArtifactRef, AttemptId, DeferredLaunchPhase, EffectId,
-    EffectPhase, EventEnvelope, GrantId, HeavyPhase, KernelDomainEvent, Principal, RepoInstanceId,
-    TokenId, TrustLevel,
+    ActionClass, ActionManifest, ArtifactRef, AttemptId, AttentionKey, AttentionKind,
+    AttentionScope, AuthorizationSource, DeferredLaunchPhase, EffectId, EffectPhase, EventEnvelope,
+    GrantId, GrantScope, HeavyPhase, KernelDomainEvent, PolicyDeps, Principal, RepoInstanceId,
+    TokenId, TrustLevel, WorkItemId,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::KernelError;
+use crate::history::{validate_v4_envelope, RawWalRow};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectRecord {
@@ -22,6 +24,13 @@ pub struct EffectRecord {
     pub operation_id: String,
     pub phase: EffectPhase,
     pub detail: String,
+    /// The one authority behind this effect (B42). `None` only on rows written before v2.2
+    /// stage 3; those are never dispatched.
+    pub authorization: Option<AuthorizationSource>,
+    /// Policy sections of the manifest, checked again before dispatch.
+    pub policy_deps: Option<PolicyDeps>,
+    /// Executable the decision was made about (B17).
+    pub exe_digest: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +65,184 @@ pub fn patch_contains_secret_indicator(content: &str) -> bool {
         "AKIA",
     ];
     INDICATORS.iter().any(|p| content.contains(p))
+}
+
+/// Serializes an envelope for append. A v4 event that breaks its invariants (for example a `Human`
+/// event without command evidence) never reaches the log.
+fn encode_envelope(env: &EventEnvelope) -> Result<String, KernelError> {
+    if env.schema_version == EventEnvelope::CURRENT_SCHEMA_VERSION {
+        validate_v4_envelope(env).map_err(|e| KernelError::InvalidState(e.to_string()))?;
+    }
+    Ok(serde_json::to_string(env)?)
+}
+
+fn encode_envelopes(envs: &[EventEnvelope]) -> Result<Vec<String>, KernelError> {
+    envs.iter().map(encode_envelope).collect()
+}
+
+/// Side-table text of an attention key. v3 rows hold the bare string, which is exactly the
+/// `local_id` of a `Legacy` key, so old rows stay readable and deletable without a migration.
+fn attention_row_text(key: &AttentionKey) -> rusqlite::Result<String> {
+    if key.kind == AttentionKind::Legacy {
+        return Ok(key.local_id.clone());
+    }
+    serde_json::to_string(key).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+fn attention_row_key(attempt_id: AttemptId, text: &str) -> AttentionKey {
+    serde_json::from_str::<AttentionKey>(text)
+        .ok()
+        .filter(|k| k.scope == AttentionScope::Attempt(attempt_id))
+        .unwrap_or_else(|| AttentionKey::from_legacy(Some(attempt_id), text))
+}
+
+/// Inserts one event and maintains `open_attentions` in the caller's transaction.
+fn insert_event(
+    conn: &Connection,
+    env: &EventEnvelope,
+    json: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
+        params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, json],
+    )?;
+    let (key, sql) = match &env.payload {
+        KernelDomainEvent::AttentionRaised { attention } => (
+            &attention.key,
+            "INSERT OR IGNORE INTO open_attentions (attempt_id, dedupe_key) VALUES (?1, ?2)",
+        ),
+        KernelDomainEvent::AttentionResolved { key, .. } => (
+            key,
+            "DELETE FROM open_attentions WHERE attempt_id = ?1 AND dedupe_key = ?2",
+        ),
+        _ => return Ok(()),
+    };
+    if let Some(aid) = key.attempt_id() {
+        conn.execute(sql, params![aid.0 as i64, attention_row_text(key)?])?;
+    }
+    Ok(())
+}
+
+fn insert_effect(conn: &Connection, effect: &EffectRecord) -> rusqlite::Result<()> {
+    let json = |r: serde_json::Result<String>| {
+        r.map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    };
+    conn.execute(
+        "INSERT INTO effect_ledger (effect_id, attempt_id, action_class, target_resource, operation_id, phase, detail,
+                                    authorization_json, policy_deps_json, exe_digest)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            effect.effect_id.0 as i64,
+            effect.attempt_id.0 as i64,
+            json(serde_json::to_string(&effect.action_class))?,
+            effect.target_resource,
+            effect.operation_id,
+            json(serde_json::to_string(&EffectPhase::Intent))?,
+            effect.detail,
+            json(serde_json::to_string(&effect.authorization))?,
+            json(serde_json::to_string(&effect.policy_deps))?,
+            effect.exe_digest.map(hex::encode),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Moves an effect out of `from`. `false` means it was not in that phase and nothing changed.
+fn move_effect(
+    conn: &Connection,
+    effect_id: EffectId,
+    from: EffectPhase,
+    to: EffectPhase,
+    detail: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let phase = |p: EffectPhase| {
+        serde_json::to_string(&p).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    };
+    let changed = conn.execute(
+        "UPDATE effect_ledger SET phase = ?1, detail = COALESCE(?2, detail)
+         WHERE effect_id = ?3 AND phase = ?4",
+        params![phase(to)?, detail, effect_id.0 as i64, phase(from)?],
+    )?;
+    Ok(changed == 1)
+}
+
+/// An `Intent` whose authority ended, with the event that records its cancellation.
+pub struct CancelledIntent {
+    pub effect_id: EffectId,
+    pub event: EventEnvelope,
+}
+
+/// Everything one transaction writes. Fields left empty write nothing.
+#[derive(Default)]
+pub struct TxPlan<'a> {
+    pub events: &'a [EventEnvelope],
+    pub issued_grant: Option<&'a ScopedGrant>,
+    pub revoked_grant: Option<(GrantId, u64)>,
+    /// Effect to record as `Intent`, and the current time. A grant behind it loses one use.
+    pub effect: Option<(&'a EffectRecord, u64)>,
+    pub cancelled: &'a [CancelledIntent],
+}
+
+/// A `scoped_grants` row, encoded before the transaction starts.
+struct GrantRow<'a> {
+    grant: &'a ScopedGrant,
+    expires: i64,
+    mount: i64,
+    issued_by: String,
+    action_class: String,
+    policy_deps: String,
+}
+
+impl<'a> GrantRow<'a> {
+    fn encode(grant: &'a ScopedGrant) -> Result<Self, KernelError> {
+        let to_db = |ms: u64| {
+            i64::try_from(ms)
+                .map_err(|_| KernelError::Policy(PolicyError::GrantLimit("expiry is out of range")))
+        };
+        Ok(Self {
+            grant,
+            expires: to_db(grant.expires_at_ms)?,
+            mount: to_db(grant.mount_generation)?,
+            issued_by: serde_json::to_string(&grant.issued_by)?,
+            action_class: serde_json::to_string(&grant.action_class)?,
+            policy_deps: serde_json::to_string(&grant.policy_deps)?,
+        })
+    }
+
+    fn insert(&self, conn: &Connection) -> rusqlite::Result<()> {
+        let grant = self.grant;
+        conn.execute(
+            "INSERT INTO scoped_grants (grant_id, action_class, target_pattern, remaining_uses, expires_at_ms, policy_revision,
+                                        issued_by_json, work_item_id, root_attempt_id, mount_generation, taint_ack, policy_deps_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                grant.grant_id.0 as i64,
+                self.action_class,
+                grant.target_pattern,
+                grant.remaining_uses as i64,
+                self.expires,
+                grant.policy_deps.issued_at_rev as i64,
+                self.issued_by,
+                grant.scope.work_item_id.0 as i64,
+                grant.scope.root_attempt_id.0 as i64,
+                self.mount,
+                grant.taint_ack,
+                self.policy_deps,
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+/// Takes one use. Repeats every condition the row itself can answer; `false` means that it does
+/// not hold and nothing changed.
+fn deduct_grant(conn: &Connection, grant_id: GrantId, now_ms: u64) -> rusqlite::Result<bool> {
+    let changed = conn.execute(
+        "UPDATE scoped_grants SET remaining_uses = remaining_uses - 1
+         WHERE grant_id = ?1 AND remaining_uses > 0 AND revoked_at_ms IS NULL AND expires_at_ms > ?2",
+        params![grant_id.0 as i64, i64::try_from(now_ms).unwrap_or(i64::MAX)],
+    )?;
+    Ok(changed == 1)
 }
 
 /// SQLite WAL durable store enforcing atomic Tx1/Tx2/Tx3 and fail-stop semantics on WAL error.
@@ -164,11 +351,23 @@ impl WalStore {
                  PRIMARY KEY (attempt_id, dedupe_key)
              );",
         )?;
-        // Safe additive column migration for existing v2/v3 WAL files.
-        let _ = conn.execute(
-            "ALTER TABLE deferred_launches ADD COLUMN spawn_budget INTEGER NOT NULL DEFAULT 0",
-            [],
-        );
+        // Additive column migration for existing WAL files; fails harmlessly if already applied.
+        // Defaults make old rows unusable: no mount generation and no work item is ever 0, and an
+        // effect without authorization is not dispatched.
+        for column in [
+            "deferred_launches ADD COLUMN spawn_budget INTEGER NOT NULL DEFAULT 0",
+            "scoped_grants ADD COLUMN work_item_id INTEGER NOT NULL DEFAULT 0",
+            "scoped_grants ADD COLUMN root_attempt_id INTEGER NOT NULL DEFAULT 0",
+            "scoped_grants ADD COLUMN mount_generation INTEGER NOT NULL DEFAULT 0",
+            "scoped_grants ADD COLUMN taint_ack INTEGER NOT NULL DEFAULT 0",
+            "scoped_grants ADD COLUMN policy_deps_json TEXT",
+            "scoped_grants ADD COLUMN revoked_at_ms INTEGER",
+            "effect_ledger ADD COLUMN authorization_json TEXT",
+            "effect_ledger ADD COLUMN policy_deps_json TEXT",
+            "effect_ledger ADD COLUMN exe_digest TEXT",
+        ] {
+            let _ = conn.execute(&format!("ALTER TABLE {column}"), []);
+        }
         Ok(Self {
             conn,
             halted: AtomicBool::new(false),
@@ -201,9 +400,29 @@ impl WalStore {
         }
     }
 
+    /// Runs `body` in one IMMEDIATE transaction. `Ok(false)` rolls back without halting the WAL:
+    /// a conditional update found another state than expected, which is not a storage failure.
+    fn in_tx(
+        &mut self,
+        body: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<bool>,
+    ) -> Result<bool, KernelError> {
+        self.check_not_halted()?;
+        let res = (|| {
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let applied = body(&tx)?;
+            if applied {
+                tx.commit()?;
+            }
+            Ok(applied)
+        })();
+        self.record_wal_error(res)
+    }
+
     pub fn append_event(&mut self, env: &EventEnvelope) -> Result<(), KernelError> {
         self.check_not_halted()?;
-        let json = serde_json::to_string(env)?;
+        let json = encode_envelope(env)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -211,36 +430,14 @@ impl WalStore {
                 self.halted.store(true, Ordering::SeqCst);
             })?;
         let res = (|| -> rusqlite::Result<()> {
-            tx.execute(
-                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, json],
-            )?;
-            match &env.payload {
-                KernelDomainEvent::AttentionRaised { attention } => {
-                    if let Some(aid) = attention.attempt_id.or(env.attempt_id) {
-                        tx.execute(
-                            "INSERT OR IGNORE INTO open_attentions (attempt_id, dedupe_key) VALUES (?1, ?2)",
-                            params![aid.0 as i64, &attention.dedupe_key],
-                        )?;
-                    }
-                }
-                KernelDomainEvent::AttentionResolved { dedupe_key, .. } => {
-                    if let Some(aid) = env.attempt_id {
-                        tx.execute(
-                            "DELETE FROM open_attentions WHERE attempt_id = ?1 AND dedupe_key = ?2",
-                            params![aid.0 as i64, dedupe_key],
-                        )?;
-                    }
-                }
-                _ => {}
-            }
+            insert_event(&tx, env, &json)?;
             tx.commit()
         })();
         self.record_wal_error(res)?;
         Ok(())
     }
 
-    pub fn load_raw_events(&self) -> Result<Vec<(u64, u16, String)>, KernelError> {
+    pub fn load_raw_events(&self) -> Result<Vec<RawWalRow>, KernelError> {
         let mut stmt = self.conn.prepare(
             "SELECT seq_id, schema_version, envelope_json FROM wal_events ORDER BY seq_id ASC",
         )?;
@@ -248,7 +445,8 @@ impl WalStore {
             .query_map([], |r| {
                 Ok((
                     r.get::<_, i64>(0)? as u64,
-                    r.get::<_, i64>(1)? as u16,
+                    // A version that does not fit must not wrap around to a readable one.
+                    u16::try_from(r.get::<_, i64>(1)?).unwrap_or(u16::MAX),
                     r.get::<_, String>(2)?,
                 ))
             })?
@@ -261,93 +459,119 @@ impl WalStore {
         grant: &ScopedGrant,
         env: &EventEnvelope,
     ) -> Result<(), KernelError> {
-        self.check_not_halted()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .inspect_err(|_| {
-                self.halted.store(true, Ordering::SeqCst);
-            })?;
-        let issued_by = serde_json::to_string(&grant.issued_by)?;
-        let action_class = serde_json::to_string(&grant.action_class)?;
-        let env_json = serde_json::to_string(env)?;
-        let r = (|| -> rusqlite::Result<()> {
-            tx.execute(
-                "INSERT INTO scoped_grants (grant_id, action_class, target_pattern, remaining_uses, expires_at_ms, policy_revision, issued_by_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    grant.grant_id.0 as i64,
-                    action_class,
-                    grant.target_pattern,
-                    grant.remaining_uses as i64,
-                    grant.expires_at_ms as i64,
-                    grant.policy_revision as i64,
-                    issued_by,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, env_json],
-            )?;
-            tx.commit()
-        })();
-        self.record_wal_error(r)
+        self.commit(TxPlan {
+            events: std::slice::from_ref(env),
+            issued_grant: Some(grant),
+            ..Default::default()
+        })
     }
 
     pub fn load_scoped_grants(&self) -> Result<Vec<ScopedGrant>, KernelError> {
         let mut stmt = self.conn.prepare(
-            "SELECT grant_id, action_class, target_pattern, remaining_uses, expires_at_ms, policy_revision, issued_by_json
+            "SELECT grant_id, action_class, target_pattern, remaining_uses, expires_at_ms, issued_by_json,
+                    work_item_id, root_attempt_id, mount_generation, taint_ack, policy_deps_json, revoked_at_ms
              FROM scoped_grants ORDER BY grant_id ASC",
         )?;
+        let mut rows = stmt.query([])?;
         let mut out = Vec::new();
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)? as u32,
-                r.get::<_, i64>(4)? as u64,
-                r.get::<_, i64>(5)? as u64,
-                r.get::<_, String>(6)?,
-            ))
-        })?;
-        for row in rows {
-            let (id, cls_s, pat, rem, exp, rev, by_s) = row?;
+        while let Some(r) = rows.next()? {
             out.push(ScopedGrant {
-                grant_id: GrantId(id),
-                action_class: serde_json::from_str(&cls_s)?,
-                target_pattern: pat,
-                remaining_uses: rem,
-                expires_at_ms: exp,
-                policy_revision: rev,
-                issued_by: serde_json::from_str(&by_s)?,
+                grant_id: GrantId(r.get::<_, i64>(0)? as u64),
+                action_class: serde_json::from_str(&r.get::<_, String>(1)?)?,
+                target_pattern: r.get(2)?,
+                remaining_uses: r.get::<_, i64>(3)? as u32,
+                expires_at_ms: r.get::<_, i64>(4)? as u64,
+                issued_by: serde_json::from_str(&r.get::<_, String>(5)?)?,
+                scope: GrantScope {
+                    work_item_id: WorkItemId(r.get::<_, i64>(6)? as u64),
+                    root_attempt_id: AttemptId(r.get::<_, i64>(7)? as u64),
+                },
+                mount_generation: r.get::<_, i64>(8)? as u64,
+                taint_ack: r.get(9)?,
+                policy_deps: match r.get::<_, Option<String>>(10)? {
+                    Some(json) => serde_json::from_str(&json)?,
+                    None => PolicyDeps::unknown(),
+                },
+                revoked_at_ms: r.get::<_, Option<i64>>(11)?.map(|ms| ms as u64),
             });
         }
         Ok(out)
     }
 
-    /// Tx1 (OneShotApproval): atomically consume `ApprovalToken` by value + insert `EffectRecord(Intent)` + append event.
+    /// Commits a whole plan or nothing. No reader ever sees a change of authority without its
+    /// consequences.
+    pub fn commit(&mut self, plan: TxPlan<'_>) -> Result<(), KernelError> {
+        let events = encode_envelopes(plan.events)?;
+        let cancellations = plan
+            .cancelled
+            .iter()
+            .map(|c| encode_envelope(&c.event))
+            .collect::<Result<Vec<_>, _>>()?;
+        let grant = plan.issued_grant.map(GrantRow::encode).transpose()?;
+        if let Some((effect, _)) = &plan.effect {
+            if effect.authorization.is_none() {
+                return Err(KernelError::InvalidState("effect has no authority".to_string()));
+            }
+        }
+        let applied = self.in_tx(|tx| {
+            for (env, json) in plan.events.iter().zip(&events) {
+                insert_event(tx, env, json)?;
+            }
+            if let Some(row) = &grant {
+                row.insert(tx)?;
+            }
+            if let Some((grant_id, now_ms)) = plan.revoked_grant {
+                let changed = tx.execute(
+                    "UPDATE scoped_grants SET revoked_at_ms = ?1 WHERE grant_id = ?2 AND revoked_at_ms IS NULL",
+                    params![now_ms as i64, grant_id.0 as i64],
+                )?;
+                if changed != 1 {
+                    return Ok(false);
+                }
+            }
+            if let Some((effect, now_ms)) = &plan.effect {
+                if let Some(AuthorizationSource::Grant(grant_id)) = effect.authorization {
+                    if !deduct_grant(tx, grant_id, *now_ms)? {
+                        return Ok(false);
+                    }
+                }
+                insert_effect(tx, effect)?;
+            }
+            for (c, json) in plan.cancelled.iter().zip(&cancellations) {
+                let to = EffectPhase::CancelledBeforeDispatch;
+                if !move_effect(tx, c.effect_id, EffectPhase::Intent, to, None)? {
+                    return Ok(false);
+                }
+                insert_event(tx, &c.event, json)?;
+            }
+            Ok(true)
+        })?;
+        if applied {
+            Ok(())
+        } else {
+            Err(KernelError::InvalidState(
+                "authority change conflicts with the stored state".to_string(),
+            ))
+        }
+    }
+
+    /// Tx1 (OneShotApproval): atomically consume `ApprovalToken` by value + insert
+    /// `EffectRecord(Intent)` + append `envs`.
     pub fn tx1_consume_token_and_record_intent(
         &mut self,
         token: ApprovalToken,
         manifest: &ActionManifest,
         effect: &EffectRecord,
-        env: &EventEnvelope,
+        envs: &[EventEnvelope],
         now_ms: u64,
     ) -> Result<(), KernelError> {
         self.check_not_halted()?;
         let receipt = token.consume(manifest, now_ms)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .inspect_err(|_| {
-                self.halted.store(true, Ordering::SeqCst);
-            })?;
-        let digest_hex = hex::encode(receipt.manifest_digest);
-        let cls_json = serde_json::to_string(&effect.action_class)?;
-        let phase_json = serde_json::to_string(&EffectPhase::Intent)?;
-        let env_json = serde_json::to_string(env)?;
-        let r = (|| -> rusqlite::Result<()> {
+        if effect.authorization != Some(AuthorizationSource::Token(receipt.token_id)) {
+            return Err(PolicyError::TokenBindingMismatch.into());
+        }
+        let encoded = encode_envelopes(envs)?;
+        self.in_tx(|tx| {
             tx.execute(
                 "INSERT INTO consumed_tokens (token_id, attempt_id, attempt_epoch, request_id, manifest_digest, policy_revision, effect_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -356,208 +580,150 @@ impl WalStore {
                     receipt.attempt_id.0 as i64,
                     receipt.attempt_epoch.0 as i64,
                     receipt.request_id.0 as i64,
-                    digest_hex,
-                    receipt.policy_revision as i64,
+                    hex::encode(receipt.manifest_digest),
+                    receipt.policy_deps.issued_at_rev as i64,
                     effect.effect_id.0 as i64,
                 ],
             )?;
-            tx.execute(
-                "INSERT INTO effect_ledger (effect_id, attempt_id, action_class, target_resource, operation_id, phase, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    effect.effect_id.0 as i64,
-                    effect.attempt_id.0 as i64,
-                    cls_json,
-                    effect.target_resource,
-                    effect.operation_id,
-                    phase_json,
-                    effect.detail,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, env_json],
-            )?;
-            tx.commit()
-        })();
-        self.record_wal_error(r)
+            insert_effect(tx, effect)?;
+            for (env, json) in envs.iter().zip(&encoded) {
+                insert_event(tx, env, json)?;
+            }
+            Ok(true)
+        })?;
+        Ok(())
     }
 
-    /// Tx1 (AutoAllow): atomically insert `EffectRecord(Intent)` + append event.
-    pub fn tx1_record_auto_allow_intent(
+    /// Tx1 for sources that own no consumable row (standing rules, auto-merge proofs).
+    pub fn tx1_record_policy_intent(
         &mut self,
         effect: &EffectRecord,
         env: &EventEnvelope,
     ) -> Result<(), KernelError> {
-        self.check_not_halted()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .inspect_err(|_| {
-                self.halted.store(true, Ordering::SeqCst);
-            })?;
-        let cls_json = serde_json::to_string(&effect.action_class)?;
-        let phase_json = serde_json::to_string(&EffectPhase::Intent)?;
-        let env_json = serde_json::to_string(env)?;
-        let r = (|| -> rusqlite::Result<()> {
-            tx.execute(
-                "INSERT INTO effect_ledger (effect_id, attempt_id, action_class, target_resource, operation_id, phase, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    effect.effect_id.0 as i64,
-                    effect.attempt_id.0 as i64,
-                    cls_json,
-                    effect.target_resource,
-                    effect.operation_id,
-                    phase_json,
-                    effect.detail,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, env_json],
-            )?;
-            tx.commit()
-        })();
-        self.record_wal_error(r)
+        if !matches!(
+            effect.authorization,
+            Some(AuthorizationSource::Rule(..) | AuthorizationSource::AutoMerge(_))
+        ) {
+            return Err(KernelError::InvalidState(
+                "effect has no policy decision behind it".to_string(),
+            ));
+        }
+        let env_json = encode_envelope(env)?;
+        self.in_tx(|tx| {
+            insert_effect(tx, effect)?;
+            insert_event(tx, env, &env_json)?;
+            Ok(true)
+        })?;
+        Ok(())
     }
 
-    /// Tx1 (ScopedGrant): atomically deduct grant (bounded by EffectiveCap per F07)
-    /// + insert `EffectRecord(Intent)` + append event.
-    #[allow(clippy::too_many_arguments)]
+    /// Tx1 (ScopedGrant): deduct one use + insert `EffectRecord(Intent)` + append event.
+    ///
+    /// The caller has checked T4.8 (e) against kernel state. The conditional update repeats every
+    /// condition the row itself can answer, and its row count decides.
     pub fn tx1_deduct_scoped_grant_and_record_intent(
         &mut self,
         grant: &mut ScopedGrant,
-        action_class: ActionClass,
-        effective_cap: CapSet,
-        target: &str,
-        policy_revision: u64,
         now_ms: u64,
-        protected_branch_patterns: &[String],
         effect: &EffectRecord,
         env: &EventEnvelope,
-    ) -> Result<GrantId, KernelError> {
-        self.check_not_halted()?;
-        let mut candidate = grant.clone();
-        let gid = candidate.try_deduct(
-            action_class,
-            effective_cap,
-            target,
-            policy_revision,
-            now_ms,
-            protected_branch_patterns,
-        )?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .inspect_err(|_| {
-                self.halted.store(true, Ordering::SeqCst);
-            })?;
-        let cls_json = serde_json::to_string(&effect.action_class)?;
-        let phase_json = serde_json::to_string(&EffectPhase::Intent)?;
-        let env_json = serde_json::to_string(env)?;
-        let r = (|| -> rusqlite::Result<()> {
+    ) -> Result<(), KernelError> {
+        if effect.authorization != Some(AuthorizationSource::Grant(grant.grant_id)) {
+            return Err(PolicyError::GrantOutOfScope.into());
+        }
+        let env_json = encode_envelope(env)?;
+        let applied = self.in_tx(|tx| {
             let changed = tx.execute(
-                "UPDATE scoped_grants SET remaining_uses = ?1 WHERE grant_id = ?2 AND remaining_uses = ?3",
+                "UPDATE scoped_grants SET remaining_uses = remaining_uses - 1
+                 WHERE grant_id = ?1 AND remaining_uses > 0 AND revoked_at_ms IS NULL
+                   AND expires_at_ms > ?2 AND mount_generation = ?3",
                 params![
-                    candidate.remaining_uses as i64,
-                    gid.0 as i64,
-                    grant.remaining_uses as i64
+                    grant.grant_id.0 as i64,
+                    i64::try_from(now_ms).unwrap_or(i64::MAX),
+                    grant.mount_generation as i64,
                 ],
             )?;
             if changed != 1 {
-                return Err(rusqlite::Error::StatementChangedRows(changed));
+                return Ok(false);
             }
-            tx.execute(
-                "INSERT INTO effect_ledger (effect_id, attempt_id, action_class, target_resource, operation_id, phase, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    effect.effect_id.0 as i64,
-                    effect.attempt_id.0 as i64,
-                    cls_json,
-                    effect.target_resource,
-                    effect.operation_id,
-                    phase_json,
-                    effect.detail,
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, env_json],
-            )?;
-            tx.commit()
-        })();
-        self.record_wal_error(r)?;
-        grant.remaining_uses = candidate.remaining_uses;
-        Ok(gid)
+            insert_effect(tx, effect)?;
+            insert_event(tx, env, &env_json)?;
+            Ok(true)
+        })?;
+        if !applied {
+            return Err(PolicyError::GrantExhaustedOrExpired.into());
+        }
+        grant.remaining_uses = grant.remaining_uses.saturating_sub(1);
+        Ok(())
     }
 
-    /// Tx2: assert `phase == Intent` (blocks blind retry of `Unknown`/`Dispatching`!) and transition to `Dispatching`.
+    /// Moves an effect from `from` to `to` and appends `env`, or changes nothing at all.
+    fn transition_effect(
+        &mut self,
+        effect_id: EffectId,
+        from: EffectPhase,
+        to: EffectPhase,
+        detail: Option<&str>,
+        env: &EventEnvelope,
+    ) -> Result<(), KernelError> {
+        let env_json = encode_envelope(env)?;
+        let applied = self.in_tx(|tx| {
+            if !move_effect(tx, effect_id, from, to, detail)? {
+                return Ok(false);
+            }
+            insert_event(tx, env, &env_json)?;
+            Ok(true)
+        })?;
+        if applied {
+            return Ok(());
+        }
+        let actual = self.get_effect_phase(effect_id)?;
+        Err(KernelError::EffectNotDispatchable(effect_id.0, actual))
+    }
+
+    /// Tx2: `Intent -> Dispatching`. Blocks blind retry of `Unknown` and `Dispatching`.
     pub fn tx2_mark_dispatching(
         &mut self,
         effect_id: EffectId,
         env: &EventEnvelope,
     ) -> Result<(), KernelError> {
-        self.check_not_halted()?;
-        let cur = self.get_effect_phase(effect_id)?;
-        if !cur.can_dispatch() {
-            return Err(KernelError::EffectNotDispatchable(effect_id.0, cur));
-        }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .inspect_err(|_| {
-                self.halted.store(true, Ordering::SeqCst);
-            })?;
-        let disp_json = serde_json::to_string(&EffectPhase::Dispatching)?;
-        let intent_json = serde_json::to_string(&EffectPhase::Intent)?;
-        let env_json = serde_json::to_string(env)?;
-        let r = (|| -> rusqlite::Result<()> {
-            let changed = tx.execute(
-                "UPDATE effect_ledger SET phase = ?1 WHERE effect_id = ?2 AND phase = ?3",
-                params![disp_json, effect_id.0 as i64, intent_json],
-            )?;
-            if changed != 1 {
-                return Err(rusqlite::Error::StatementChangedRows(changed));
-            }
-            tx.execute(
-                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, env_json],
-            )?;
-            tx.commit()
-        })();
-        self.record_wal_error(r)
+        let (from, to) = (EffectPhase::Intent, EffectPhase::Dispatching);
+        self.transition_effect(effect_id, from, to, None, env)
     }
 
-    /// Tx3: finalize effect phase (`Committed`, `FailedProven`, `Unknown`, or `CancelledBeforeDispatch`).
+    /// Tx2 when the authority behind the effect has ended: `Intent -> CancelledBeforeDispatch`.
+    pub fn tx2_cancel_before_dispatch(
+        &mut self,
+        effect_id: EffectId,
+        env: &EventEnvelope,
+    ) -> Result<(), KernelError> {
+        let (from, to) = (EffectPhase::Intent, EffectPhase::CancelledBeforeDispatch);
+        self.transition_effect(effect_id, from, to, None, env)
+    }
+
+    /// Tx3: records the result of an effect that was dispatched. `from` is `Dispatching`, or
+    /// `Unknown` when a probe or a human reconciles it. A result for an effect in any other phase
+    /// is refused and not written.
     pub fn tx3_finalize_effect(
         &mut self,
         effect_id: EffectId,
-        new_phase: EffectPhase,
+        from: EffectPhase,
+        to: EffectPhase,
         detail: &str,
         env: &EventEnvelope,
     ) -> Result<(), KernelError> {
-        self.check_not_halted()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .inspect_err(|_| {
-                self.halted.store(true, Ordering::SeqCst);
-            })?;
-        let phase_json = serde_json::to_string(&new_phase)?;
-        let env_json = serde_json::to_string(env)?;
-        let r = (|| -> rusqlite::Result<()> {
-            tx.execute(
-                "UPDATE effect_ledger SET phase = ?1, detail = ?2 WHERE effect_id = ?3",
-                params![phase_json, detail, effect_id.0 as i64],
-            )?;
-            tx.execute(
-                "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                params![env.seq_id as i64, env.schema_version as i64, env.event_id as i64, env_json],
-            )?;
-            tx.commit()
-        })();
-        self.record_wal_error(r)
+        if !matches!(from, EffectPhase::Dispatching | EffectPhase::Unknown)
+            || !matches!(
+                to,
+                EffectPhase::Committed | EffectPhase::FailedProven | EffectPhase::Unknown
+            )
+        {
+            return Err(KernelError::InvalidState(format!(
+                "effect {} cannot be finalized from {from:?} to {to:?}",
+                effect_id.0
+            )));
+        }
+        self.transition_effect(effect_id, from, to, Some(detail), env)
     }
 
     pub fn get_effect_phase(&self, effect_id: EffectId) -> Result<EffectPhase, KernelError> {
@@ -572,33 +738,66 @@ impl WalStore {
         Ok(serde_json::from_str(&phase_s)?)
     }
 
+    /// Attempt that originally requested the effect.
+    pub fn get_effect_attempt(&self, effect_id: EffectId) -> Result<AttemptId, KernelError> {
+        self.conn
+            .query_row(
+                "SELECT attempt_id FROM effect_ledger WHERE effect_id = ?1",
+                params![effect_id.0 as i64],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|id| AttemptId(id as u64))
+            .map_err(|_| KernelError::NotFound(format!("effect {}", effect_id.0)))
+    }
+
     pub fn load_effects(&self) -> Result<Vec<EffectRecord>, KernelError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT effect_id, attempt_id, action_class, target_resource, operation_id, phase, detail
-             FROM effect_ledger ORDER BY effect_id ASC",
-        )?;
+        self.query_effects("1", 1)
+    }
+
+    pub fn load_attempt_effects(
+        &self,
+        attempt_id: AttemptId,
+    ) -> Result<Vec<EffectRecord>, KernelError> {
+        self.query_effects("attempt_id", attempt_id.0 as i64)
+    }
+
+    pub fn load_effect(&self, effect_id: EffectId) -> Result<EffectRecord, KernelError> {
+        self.query_effects("effect_id", effect_id.0 as i64)?
+            .pop()
+            .ok_or_else(|| KernelError::NotFound(format!("effect {}", effect_id.0)))
+    }
+
+    /// Rows where the fixed expression `column` equals `value`.
+    fn query_effects(
+        &self,
+        column: &'static str,
+        value: i64,
+    ) -> Result<Vec<EffectRecord>, KernelError> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT effect_id, attempt_id, action_class, target_resource, operation_id, phase, detail,
+                    authorization_json, policy_deps_json, exe_digest
+             FROM effect_ledger WHERE {column} = ?1 ORDER BY effect_id ASC"
+        ))?;
+        let mut rows = stmt.query(params![value])?;
         let mut out = Vec::new();
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-            ))
-        })?;
-        for row in rows {
-            let (eid, aid, cls, tgt, op_id, ph, detail) = row?;
+        while let Some(r) = rows.next()? {
+            let optional = |i: usize| -> Result<String, rusqlite::Error> {
+                Ok(r.get::<_, Option<String>>(i)?.unwrap_or_else(|| "null".into()))
+            };
             out.push(EffectRecord {
-                effect_id: EffectId(eid),
-                attempt_id: AttemptId(aid),
-                action_class: serde_json::from_str(&cls)?,
-                target_resource: tgt,
-                operation_id: op_id,
-                phase: serde_json::from_str(&ph)?,
-                detail,
+                effect_id: EffectId(r.get::<_, i64>(0)? as u64),
+                attempt_id: AttemptId(r.get::<_, i64>(1)? as u64),
+                action_class: serde_json::from_str(&r.get::<_, String>(2)?)?,
+                target_resource: r.get(3)?,
+                operation_id: r.get(4)?,
+                phase: serde_json::from_str(&r.get::<_, String>(5)?)?,
+                detail: r.get(6)?,
+                authorization: serde_json::from_str(&optional(7)?)?,
+                policy_deps: serde_json::from_str(&optional(8)?)?,
+                exe_digest: r
+                    .get::<_, Option<String>>(9)?
+                    .and_then(|h| hex::decode(h).ok())
+                    .and_then(|b| b.try_into().ok()),
             });
         }
         Ok(out)
@@ -735,6 +934,39 @@ impl WalStore {
         Ok(())
     }
 
+    /// Host-side facts about an attempt that are not part of kernel state, such as the identity of
+    /// its driver process.
+    pub fn put_attempt_note(
+        &mut self,
+        attempt_id: AttemptId,
+        kind: &str,
+        json: &str,
+    ) -> Result<(), KernelError> {
+        self.check_not_halted()?;
+        let r = self.conn.execute(
+            "INSERT INTO kernel_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![format!("attempt:{}:{kind}", attempt_id.0), json],
+        );
+        self.record_wal_error(r)?;
+        Ok(())
+    }
+
+    pub fn attempt_note(
+        &self,
+        attempt_id: AttemptId,
+        kind: &str,
+    ) -> Result<Option<String>, KernelError> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM kernel_meta WHERE key = ?1",
+                params![format!("attempt:{}:{kind}", attempt_id.0)],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn load_heavy_reservations(&self) -> Result<Vec<HeavyReservationRecord>, KernelError> {
         let mut stmt = self.conn.prepare(
             "SELECT permit_id, attempt_id, phase, os_identity_json FROM heavy_reservations ORDER BY permit_id ASC",
@@ -780,17 +1012,7 @@ impl WalStore {
         if envs.is_empty() {
             return Ok(());
         }
-        let encoded: Vec<(i64, i64, i64, String)> = envs
-            .iter()
-            .map(|e| {
-                Ok((
-                    e.seq_id as i64,
-                    e.schema_version as i64,
-                    e.event_id as i64,
-                    serde_json::to_string(e)?,
-                ))
-            })
-            .collect::<Result<_, KernelError>>()?;
+        let encoded = encode_envelopes(envs)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -798,11 +1020,8 @@ impl WalStore {
                 self.halted.store(true, Ordering::SeqCst);
             })?;
         let r = (|| -> rusqlite::Result<()> {
-            for (seq, ver, eid, json) in encoded {
-                tx.execute(
-                    "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                    params![seq, ver, eid, json],
-                )?;
+            for (env, json) in envs.iter().zip(&encoded) {
+                insert_event(&tx, env, json)?;
             }
             tx.commit()
         })();
@@ -848,17 +1067,7 @@ impl WalStore {
         if envs.is_empty() && clear_attempts.is_empty() {
             return Ok(());
         }
-        let encoded: Vec<(i64, i64, i64, String)> = envs
-            .iter()
-            .map(|e| {
-                Ok((
-                    e.seq_id as i64,
-                    e.schema_version as i64,
-                    e.event_id as i64,
-                    serde_json::to_string(e)?,
-                ))
-            })
-            .collect::<Result<_, KernelError>>()?;
+        let encoded = encode_envelopes(envs)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -866,11 +1075,8 @@ impl WalStore {
                 self.halted.store(true, Ordering::SeqCst);
             })?;
         let r = (|| -> rusqlite::Result<()> {
-            for (seq, ver, eid, json) in encoded {
-                tx.execute(
-                    "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                    params![seq, ver, eid, json],
-                )?;
+            for (env, json) in envs.iter().zip(&encoded) {
+                insert_event(&tx, env, json)?;
             }
             for &aid in clear_attempts {
                 tx.execute(
@@ -884,13 +1090,17 @@ impl WalStore {
     }
 
     /// Non-destructive peek of open attention keys for an attempt (deleted atomically with commit).
-    pub fn peek_open_attentions(&self, attempt_id: u64) -> Result<Vec<String>, KernelError> {
+    pub fn peek_open_attentions(
+        &self,
+        attempt_id: AttemptId,
+    ) -> Result<Vec<AttentionKey>, KernelError> {
         let mut stmt = self.conn.prepare(
             "SELECT dedupe_key FROM open_attentions WHERE attempt_id = ?1 ORDER BY dedupe_key ASC",
         )?;
-        let keys: Vec<String> = stmt
-            .query_map(params![attempt_id as i64], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
+        let keys = stmt
+            .query_map(params![attempt_id.0 as i64], |r| r.get::<_, String>(0))?
+            .map(|text| Ok(attention_row_key(attempt_id, &text?)))
+            .collect::<Result<_, rusqlite::Error>>()?;
         Ok(keys)
     }
 
@@ -1013,17 +1223,7 @@ impl WalStore {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        let encoded: Vec<(i64, i64, i64, String)> = envs
-            .iter()
-            .map(|e| {
-                Ok((
-                    e.seq_id as i64,
-                    e.schema_version as i64,
-                    e.event_id as i64,
-                    serde_json::to_string(e)?,
-                ))
-            })
-            .collect::<Result<_, KernelError>>()?;
+        let encoded = encode_envelopes(envs)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1042,11 +1242,8 @@ impl WalStore {
                     digest_hex
                 ],
             )?;
-            for (seq, ver, eid, json) in encoded {
-                tx.execute(
-                    "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                    params![seq, ver, eid, json],
-                )?;
+            for (env, json) in envs.iter().zip(&encoded) {
+                insert_event(&tx, env, json)?;
             }
             tx.commit()
         })();
@@ -1066,17 +1263,7 @@ impl WalStore {
         let pending_json = serde_json::to_string(&DeferredLaunchPhase::Pending)?;
         let launched_json = serde_json::to_string(&DeferredLaunchPhase::Launched)?;
         let attempts_json = serde_json::to_string(attempt_ids)?;
-        let encoded: Vec<(i64, i64, i64, String)> = envs
-            .iter()
-            .map(|e| {
-                Ok((
-                    e.seq_id as i64,
-                    e.schema_version as i64,
-                    e.event_id as i64,
-                    serde_json::to_string(e)?,
-                ))
-            })
-            .collect::<Result<_, KernelError>>()?;
+        let encoded = encode_envelopes(envs)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1098,11 +1285,8 @@ impl WalStore {
             if changed != 1 {
                 return Ok(false);
             }
-            for (seq, ver, eid, json) in encoded {
-                tx.execute(
-                    "INSERT INTO wal_events (seq_id, schema_version, event_id, envelope_json) VALUES (?1, ?2, ?3, ?4)",
-                    params![seq, ver, eid, json],
-                )?;
+            for (env, json) in envs.iter().zip(&encoded) {
+                insert_event(&tx, env, json)?;
             }
             tx.commit()?;
             Ok(true)
@@ -1143,62 +1327,5 @@ impl WalStore {
             out.push((wid, phase, count, budget, attempts));
         }
         Ok(out)
-    }
-
-    pub fn record_open_attention(
-        &mut self,
-        attempt_id: u64,
-        dedupe_key: &str,
-    ) -> Result<(), KernelError> {
-        self.check_not_halted()?;
-        let r = self.conn.execute(
-            "INSERT OR IGNORE INTO open_attentions (attempt_id, dedupe_key) VALUES (?1, ?2)",
-            params![attempt_id as i64, dedupe_key],
-        );
-        self.record_wal_error(r)?;
-        Ok(())
-    }
-
-    pub fn resolve_open_attentions_for_attempt(
-        &mut self,
-        attempt_id: u64,
-    ) -> Result<Vec<String>, KernelError> {
-        self.check_not_halted()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .inspect_err(|_| {
-                self.halted.store(true, Ordering::SeqCst);
-            })?;
-        let r = (|| -> rusqlite::Result<Vec<String>> {
-            let mut stmt = tx.prepare(
-                "SELECT dedupe_key FROM open_attentions WHERE attempt_id = ?1 ORDER BY dedupe_key ASC",
-            )?;
-            let keys: Vec<String> = stmt
-                .query_map(params![attempt_id as i64], |r| r.get(0))?
-                .collect::<Result<_, _>>()?;
-            drop(stmt);
-            tx.execute(
-                "DELETE FROM open_attentions WHERE attempt_id = ?1",
-                params![attempt_id as i64],
-            )?;
-            tx.commit()?;
-            Ok(keys)
-        })();
-        self.record_wal_error(r)
-    }
-
-    pub fn delete_open_attention(
-        &mut self,
-        attempt_id: u64,
-        dedupe_key: &str,
-    ) -> Result<(), KernelError> {
-        self.check_not_halted()?;
-        let r = self.conn.execute(
-            "DELETE FROM open_attentions WHERE attempt_id = ?1 AND dedupe_key = ?2",
-            params![attempt_id as i64, dedupe_key],
-        );
-        self.record_wal_error(r)?;
-        Ok(())
     }
 }

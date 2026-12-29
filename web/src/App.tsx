@@ -28,6 +28,7 @@ import type {
   ExternalIssue,
   GlobalSearchHit,
   InboxItem,
+  InterruptionFact,
   KernelLocks,
   LanguageSetting,
   LiveDiffResponse,
@@ -97,7 +98,7 @@ import {
   useI18n,
   type TranslationKey,
 } from "@/lib/i18n";
-import { getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider, withBotSkill } from "@/lib/bots";
+import { botDisplayName, getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider, withBotSkill } from "@/lib/bots";
 import { formatTokenCount } from "@/lib/models";
 import type { BotRolePreset } from "@/lib/avatar-kit";
 import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
@@ -174,6 +175,10 @@ import { DagView } from "@/components/DagView";
 import { TimelineView } from "@/components/TimelineView";
 import { CommandPalette } from "@/components/CommandPalette";
 import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
+import {
+  ApprovalDialog,
+  type ApprovalTarget,
+} from "@/components/ApprovalDialog";
 import { RejectDialog, type RejectTarget } from "@/components/RejectDialog";
 import { VerifyMergeDialog } from "@/components/VerifyMergeDialog";
 
@@ -446,6 +451,9 @@ export function App() {
   const activity = useActivity(views, settings);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [approvalTarget, setApprovalTarget] = useState<ApprovalTarget | null>(
+    null,
+  );
   const [rejectTarget, setRejectTarget] = useState<RejectTarget | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [verifyMergeTarget, setVerifyMergeTarget] = useState<{
@@ -1702,6 +1710,57 @@ export function App() {
     [token, views, refreshViews, refreshChatState, closeVerifyMerge, t],
   );
 
+  const handleInterruption = useCallback(
+    async (
+      fact: InterruptionFact,
+      kind: "ResumeInterrupted" | "AbandonInterrupted",
+    ) => {
+      const boundRepo = views?.repo_path ?? null;
+      const resume = kind === "ResumeInterrupted";
+      const id = fact.attempt_id;
+      setBusyAction(`interruption-${id}`);
+      try {
+        await sendCommand(
+          token,
+          {
+            kind,
+            attempt_id: id,
+            interruption_id: fact.interruption_id,
+            attempt_epoch: fact.attempt_epoch,
+          },
+          boundRepo,
+        );
+        toast.success(
+          resume
+            ? t("interruption.toastResumed", { id })
+            : t("interruption.toastAbandoned", { id }),
+        );
+      } catch (err) {
+        toast.error(
+          resume
+            ? t("interruption.toastResumeFailed", { id })
+            : t("interruption.toastAbandonFailed", { id }),
+          { description: err instanceof Error ? err.message : String(err) },
+        );
+      } finally {
+        // A refused command usually means that the shown fact is out of date.
+        await refreshViews();
+        setBusyAction(null);
+      }
+    },
+    [token, views?.repo_path, refreshViews, t],
+  );
+  const handleResumeInterrupted = useCallback(
+    (fact: InterruptionFact) =>
+      void handleInterruption(fact, "ResumeInterrupted"),
+    [handleInterruption],
+  );
+  const handleAbandonInterrupted = useCallback(
+    (fact: InterruptionFact) =>
+      void handleInterruption(fact, "AbandonInterrupted"),
+    [handleInterruption],
+  );
+
   const handleAbort = useCallback(
     async (attemptId: number, reason?: string) => {
       const boundRepo = views?.repo_path ?? null;
@@ -1818,34 +1877,12 @@ export function App() {
     [token, views?.repo_path, activeRepoPath, selectedWorkItemId, refreshViews, t],
   );
 
-  const handleApprove = useCallback(
-    async (item: InboxItem) => {
-      const att = item.attention;
-      if (
-        typeof att.attempt_id !== "number" ||
-        typeof att.request_id !== "number"
-      )
-        return;
-      setBusyAction(`approve-${att.dedupe_key}`);
-      try {
-        await sendCommand(token, {
-          kind: "ApproveOneShot",
-          attempt_id: att.attempt_id,
-          request_id: att.request_id,
-          expires_at_ms: Date.now() + 15 * 60 * 1000,
-        });
-        toast.success(t("toast.approved"));
-        await refreshViews();
-      } catch (err) {
-        toast.error(t("toast.approveFailed"), {
-          description: err instanceof Error ? err.message : String(err),
-        });
-      } finally {
-        setBusyAction(null);
-      }
-    },
-    [token, refreshViews, t],
-  );
+  const handleApprove = useCallback((item: InboxItem) => {
+    const { attempt_id: attemptId, request_id: requestId } = item.attention;
+    if (typeof attemptId === "number" && typeof requestId === "number") {
+      setApprovalTarget({ attemptId, requestId });
+    }
+  }, []);
 
   const handleRejectSubmit = useCallback(
     async (target: RejectTarget, comment: string) => {
@@ -2678,6 +2715,8 @@ export function App() {
     readyApiProviders: effectiveReadyApiProviders,
     onOpenVerifyMerge: openVerifyMerge,
     onAdoptDecision: handleAdoptDecision,
+    onResumeInterrupted: handleResumeInterrupted,
+    onAbandonInterrupted: handleAbandonInterrupted,
   };
 
   const activeSendingChannels = useMemo(() => {
@@ -3076,7 +3115,7 @@ export function App() {
                 setGroupDialogOpen(true);
               }}
               onOpenWorkItem={handleOpenWorkItemFromChat}
-              onApprove={(item) => void handleApprove(item)}
+              onApprove={handleApprove}
               onVerifyMerge={openVerifyMerge}
               onOpenVerifyMerge={openVerifyMerge}
               onAdoptDecision={handleAdoptDecision}
@@ -3109,7 +3148,7 @@ export function App() {
                     onEditorAction={(wsId, act) =>
                       void handleEditorAction(wsId, act)
                     }
-                    onApprove={(item) => void handleApprove(item)}
+                    onApprove={handleApprove}
                     onOpenReject={setRejectTarget}
                   />
                 ) : null
@@ -3159,7 +3198,7 @@ export function App() {
                 onEditorAction={(wsId, act) =>
                   void handleEditorAction(wsId, act)
                 }
-                onApprove={(item) => void handleApprove(item)}
+                onApprove={handleApprove}
                 onOpenReject={setRejectTarget}
               />
             )
@@ -3170,12 +3209,15 @@ export function App() {
               hasToken={hasToken}
               busyAction={busyAction}
               onOpenAttempt={handleOpenAttempt}
-              onApprove={(item) => void handleApprove(item)}
+              onApprove={handleApprove}
               onOpenReject={setRejectTarget}
+              onOpenRules={() => openSettings("rules")}
               onVerifyMerge={openVerifyMerge}
               onOpenVerifyMerge={openVerifyMerge}
               onAdoptDecision={handleAdoptDecision}
               onAbort={(aid) => void handleAbort(aid)}
+              onResumeInterrupted={handleResumeInterrupted}
+              onAbandonInterrupted={handleAbandonInterrupted}
             />
           ) : activeView === "board" ? (
             <BoardView
@@ -3194,7 +3236,7 @@ export function App() {
               onSelectThread={handleSelectThread}
               onAddDependentTask={(parentId) => handleNewThread([parentId])}
               onJumpToChat={handleSelectChannel}
-              onApprove={(item) => void handleApprove(item)}
+              onApprove={handleApprove}
               onOpenVerifyMerge={openVerifyMerge}
               onAdoptDecision={handleAdoptDecision}
             />
@@ -3680,6 +3722,21 @@ export function App() {
                     verifyMergeTarget.expectedRevision,
                   );
                 }
+              }}
+            />
+
+            <ApprovalDialog
+              target={approvalTarget}
+              token={token}
+              repoPath={views?.repo_path}
+              botName={(id) => botDisplayName(t, settings, id)}
+              onClose={() => setApprovalTarget(null)}
+              onDecided={async () => {
+                await refreshViews();
+              }}
+              onReject={(target) => {
+                setApprovalTarget(null);
+                setRejectTarget({ ...target, summary: "" });
               }}
             />
 

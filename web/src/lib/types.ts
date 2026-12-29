@@ -67,9 +67,47 @@ export interface AttemptMeta {
   reviewer_bot_id?: string | null;
 }
 
+/** Wire form of the kernel's `WaitReason`: a name, or a name with the interruption it refers to. */
+export type WaitReason = string | { Interrupted: number };
+
+/** Why and in which condition an attempt was interrupted. */
+export interface InterruptionFact {
+  interruption_id: number;
+  attempt_id: number;
+  attempt_epoch: number;
+  turn_id: number;
+  observed: {
+    exit_status: number | null;
+    normalized_reason: string;
+    retry_after_ms: number | null;
+  };
+  effects: {
+    intent: number[];
+    dispatching: number[];
+    unknown: number[];
+    committed: number[];
+  };
+  workspace: {
+    workspace_id: number;
+    generation: number;
+    snapshot_ref: string;
+    dirty: boolean;
+  };
+  session_ref: { harness: string; session_id: string } | null;
+  budget_left: {
+    turns: number;
+    tokens: number;
+    active_wall_ms: number;
+    spawns: number;
+    teammate_calls: number;
+  };
+  resume_count: number;
+  not_before_ms: number;
+}
+
 export interface AttentionPayload {
   dedupe_key: string;
-  reason: string;
+  reason: WaitReason;
   blocking: boolean;
   work_item_id?: number;
   attempt_id?: number;
@@ -132,7 +170,7 @@ export interface TimelineTransition {
   timestamp_ms?: number;
   from: string;
   to: string;
-  reason?: string;
+  reason?: WaitReason | null;
 }
 
 export interface VerifyRecipePreset {
@@ -161,6 +199,8 @@ export interface ViewsSnapshot {
   active_reviews?: number[];
   verify_presets?: VerifyRecipePreset[];
   hidden_work_items?: number[];
+  /** Open interruption of each interrupted attempt, keyed by attempt ID. */
+  interruptions?: Record<string, InterruptionFact>;
   inbox: {
     items: Record<string, InboxItem>;
   };
@@ -234,12 +274,130 @@ export interface VerifyMergeResponse {
   detail?: string;
 }
 
+export type ApprovalTier = "Once" | "Session" | "Always";
+
+export type RuleBots = "AllBots" | { One: string };
+
+/** What a standing rule covers. Sent back to the kernel unchanged. */
+export interface ActionPredicate {
+  action_class: string[];
+  exe_digest: number[] | null;
+  argv_prefix: string[];
+  argv_tail: "Exact" | "WorkspacePaths";
+  cwd_rel: string;
+  env_policy_digest: number[];
+  path_scope: string[];
+  tool_id: {
+    server_digest: number[];
+    tool_name: string;
+    input_schema_digest: number[];
+  } | null;
+  target_pattern: string | null;
+  entry_closure: { path: string; blob_oid: string }[];
+}
+
+/** One pending request, computed by the kernel when it was fetched. */
+export interface ApprovalCardData {
+  attempt_id: number;
+  request_id: number;
+  manifest_digest: string;
+  scope_digest: string;
+  bot_id: string;
+  /** Written by the Bot. Unverified. */
+  bot_note: string | null;
+  risk: string;
+  execution_trust: string;
+  offered_tiers: ApprovalTier[];
+  always_needs_presence: boolean;
+  presence_available: boolean;
+  session: { max_uses: number; lifetime_ms: number; taint_ack: boolean };
+  action: {
+    action_class: string;
+    exe_path: string;
+    argv: string[];
+    cwd_rel: string;
+    target_resource: string;
+    affected_paths: string[];
+  };
+  predicate: ActionPredicate | null;
+}
+
+export interface StandingRule {
+  rule_id: number;
+  action_predicate: ActionPredicate;
+  scope: { repo_instance_id: string; bots: RuleBots };
+  created_at_ms: number;
+  match_count: number;
+}
+
+export interface ScopedGrant {
+  grant_id: number;
+  scope: { work_item_id: number; root_attempt_id: number };
+  action_class: string;
+  target_pattern: string;
+  remaining_uses: number;
+  expires_at_ms: number;
+  taint_ack: boolean;
+}
+
+export interface RuleProposal {
+  request_id: number;
+  attempt_id: number;
+  bot_id: string;
+  predicate_digest: string;
+  /** `null` if the current policy no longer allows the rule. */
+  predicate: ActionPredicate | null;
+  needs_presence: boolean;
+}
+
+export interface RulesPageData {
+  policy_revision: number;
+  presence_available: boolean;
+  max_rules: number;
+  max_all_bots_rules: number;
+  rules: StandingRule[];
+  grants: ScopedGrant[];
+  proposals: RuleProposal[];
+  candidates: {
+    request_id: number;
+    bot_id: string;
+    predicate: ActionPredicate;
+  }[];
+}
+
 export type ArbiterCommandBody =
   | {
-      kind: "ApproveOneShot";
+      kind: "Approve";
       attempt_id: number;
       request_id: number;
-      expires_at_ms: number;
+      manifest_digest: string;
+      scope_digest: string;
+      tier: ApprovalTier;
+      max_uses?: number;
+    }
+  | {
+      kind: "CreateStandingRule";
+      expected_revision: number;
+      predicate: ActionPredicate;
+      bots: RuleBots;
+      replaces?: number;
+    }
+  | {
+      kind: "RevokeStandingRule";
+      rule_id: number;
+    }
+  | {
+      kind: "RevokeScopedGrant";
+      grant_id: number;
+    }
+  | {
+      kind: "ConfirmRuleProposal";
+      request_id: number;
+      predicate_digest: string;
+    }
+  | {
+      kind: "RejectRuleProposal";
+      request_id: number;
     }
   | {
       kind: "CommentAndReject";
@@ -254,6 +412,19 @@ export type ArbiterCommandBody =
       reason: string;
     }
   | {
+      kind: "ResumeInterrupted";
+      attempt_id: number;
+      interruption_id: number;
+      attempt_epoch: number;
+      instruction?: string | null;
+    }
+  | {
+      kind: "AbandonInterrupted";
+      attempt_id: number;
+      interruption_id: number;
+      attempt_epoch: number;
+    }
+  | {
       kind: "ReturnWorkspace";
       workspace_id: number;
       human_id: string;
@@ -261,7 +432,6 @@ export type ArbiterCommandBody =
   | {
       kind: "TakeOverWorkspace";
       workspace_id: number;
-      human_id: string;
     };
 
 export type AppView =

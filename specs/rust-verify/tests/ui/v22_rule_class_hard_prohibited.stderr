@@ -1,0 +1,47 @@
+error[E0599]: no variant, associated function, or constant named `K6` found for enum `RuleActionClass` in the current scope
+ --> tests/ui/v22_rule_class_hard_prohibited.rs:4:30
+  |
+4 |     let _ = RuleActionClass::K6;
+  |                              ^^ variant, associated function, or constant not found in `RuleActionClass`
+  |
+help: there is a variant with a similar name
+  |
+4 -     let _ = RuleActionClass::K6;
+4 +     let _ = RuleActionClass::K2;
+  |
+
+error[E0599]: no variant, associated function, or constant named `K7` found for enum `RuleActionClass` in the current scope
+ --> tests/ui/v22_rule_class_hard_prohibited.rs:5:30
+  |
+5 |     let _ = RuleActionClass::K7;
+  |                              ^^ variant, associated function, or constant not found in `RuleActionClass`
+  |
+help: there is a variant with a similar name
+  |
+5 -     let _ = RuleActionClass::K7;
+5 +     let _ = RuleActionClass::K2;
+  |
+
+error[E0599]: no variant, associated function, or constant named `K8` found for enum `RuleActionClass` in the current scope
+ --> tests/ui/v22_rule_class_hard_prohibited.rs:6:30
+  |
+6 |     let _ = RuleActionClass::K8;
+  |                              ^^ variant, associated function, or constant not found in `RuleActionClass`
+  |
+help: there is a variant with a similar name
+  |
+6 -     let _ = RuleActionClass::K8;
+6 +     let _ = RuleActionClass::K2;
+  |
+
+error[E0599]: no variant, associated function, or constant named `K9` found for enum `RuleActionClass` in the current scope
+ --> tests/ui/v22_rule_class_hard_prohibited.rs:7:30
+  |
+7 |     let _ = RuleActionClass::K9;
+  |                              ^^ variant, associated function, or constant not found in `RuleActionClass`
+  |
+help: there is a variant with a similar name
+  |
+7 -     let _ = RuleActionClass::K9;
+7 +     let _ = RuleActionClass::K2;
+  |

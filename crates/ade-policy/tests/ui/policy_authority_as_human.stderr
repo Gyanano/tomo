@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/policy_authority_as_human.rs:6:33
+  |
+6 |     let _ = arbiter::mint_token(authority, TokenId(1), m, 100);
+  |             ------------------- ^^^^^^^^^ expected `AuthenticatedHumanDecision<...>`, found `DecisionAuthority<ApproveOneShot>`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `AuthenticatedHumanDecision<ApproveOneShot>`
+               found enum `DecisionAuthority<ApproveOneShot>`
+note: function defined here
+ --> src/token.rs
+  |
+  |     pub fn mint_token(
+  |            ^^^^^^^^^^

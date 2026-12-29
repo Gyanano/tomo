@@ -1,0 +1,4 @@
+{"schema_version":4,"seq_id":1,"action_name":"PolicyAmended","principal_kind":"Human","auth_method":"Presence","command_id":"cmd-1","origin_mount_generation":1,"transaction_id":"tx-1","old_revision":1,"new_revision":2,"changed_sections":["Autonomy"],"autonomy":{"auto_complete_noncode":true}}
+{"schema_version":4,"seq_id":2,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","execution_trust":"UntrustedExternal","state_revision_to":1}
+{"schema_version":4,"seq_id":3,"action_name":"TurnOutcomeDeclared","principal_kind":"Attempt","attempt_id":1,"turn_outcome":"CompleteNonCode"}
+{"schema_version":4,"seq_id":4,"action_name":"PolicyDecisionApplied","principal_kind":"Policy","attempt_id":1,"decision_kind":"CompleteNonCode","policy_deps_digest":"d1","base_tree_oid":"t0","candidate_tree_oid":"t0","live_tree_oid":"t0","clean_snapshot":true,"completion_kind":"NonCodeDecision"}

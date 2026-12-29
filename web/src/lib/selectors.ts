@@ -4,7 +4,9 @@ import type {
   AttemptMeta,
   DriverStopState,
   InboxItem,
+  InterruptionFact,
   ViewsSnapshot,
+  WaitReason,
 } from "./types";
 import { extractAttemptDriverFromLogs, stateTone } from "./utils";
 
@@ -37,6 +39,11 @@ export function isNoCodeAttempt(
   return (
     Boolean(diff?.candidate_oid) && (diff?.changed_paths?.length ?? 0) === 0
   );
+}
+
+/** A Bot asks for a standing rule. It is decided on the rules page, not on a card. */
+export function isRuleProposal(item: InboxItem): boolean {
+  return item.attention.dedupe_key.startsWith("rule-proposal:");
 }
 
 /** Separates delivered answers (`result`) from items that need a human decision. */
@@ -77,6 +84,17 @@ export function getBlockedDependentId(
         ) === "blocked",
     );
   return dependent?.work_item_id ?? null;
+}
+
+export function waitReasonName(reason: WaitReason | null | undefined): string {
+  return typeof reason === "string" ? reason : reason ? "Interrupted" : "";
+}
+
+export function getAttemptInterruption(
+  views: ViewsSnapshot | null,
+  attemptId: number,
+): InterruptionFact | null {
+  return views?.interruptions?.[String(attemptId)] ?? null;
 }
 
 export function isTerminalState(state: string): boolean {

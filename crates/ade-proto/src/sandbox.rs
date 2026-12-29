@@ -21,12 +21,23 @@ impl SandboxTier {
     }
 }
 
+/// What the sandbox enforces at the OS level for one launched process (v2.2 B16). A bit is `true`
+/// only if the process cannot break the restriction, not if the driver promises to respect it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationCapabilities {
+    /// Label claimed by the provider. Kernel decisions use [`Self::effective_tier`].
     pub tier: SandboxTier,
-    pub restricts_fs_write: bool,
+    #[serde(default)]
+    pub network_denied: bool,
+    /// Nothing outside the attempt workspace is writable, shared temp directories included.
+    #[serde(default)]
+    pub workspace_only_write: bool,
+    #[serde(default)]
+    pub git_dir_readonly: bool,
+    /// Bot homes and skill directories are read-only.
+    #[serde(default)]
+    pub bot_home_readonly: bool,
     pub denies_credential_read: bool,
-    pub denies_egress: bool,
     pub denies_kernel_port: bool,
     pub kills_process_tree: bool,
     pub provider_name: String,
@@ -37,14 +48,35 @@ impl IsolationCapabilities {
     pub fn tier0_local(provider_name: impl Into<String>, detail: impl Into<String>) -> Self {
         Self {
             tier: SandboxTier::LocalTrusted,
-            restricts_fs_write: false,
+            network_denied: false,
+            workspace_only_write: false,
+            git_dir_readonly: false,
+            bot_home_readonly: false,
             denies_credential_read: false,
-            denies_egress: false,
             denies_kernel_port: false,
             kills_process_tree: true,
             provider_name: provider_name.into(),
             detail: detail.into(),
         }
+    }
+
+    /// Tier the kernel acts on. Which bits Tier 1 and Tier 2 need individually is still open
+    /// (`docs/ade-spec.md` §8.4), so anything short of all four counts as Tier 0 (B53).
+    pub fn effective_tier(&self) -> SandboxTier {
+        if self.network_denied
+            && self.workspace_only_write
+            && self.git_dir_readonly
+            && self.bot_home_readonly
+        {
+            self.tier
+        } else {
+            SandboxTier::LocalTrusted
+        }
+    }
+
+    /// `EnforcedIsolation(a)` of T4.8.
+    pub fn enforced_isolation(&self) -> bool {
+        self.effective_tier() >= SandboxTier::NativeLightweight
     }
 }
 

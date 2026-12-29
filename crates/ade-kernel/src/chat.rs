@@ -3631,6 +3631,12 @@ async fn try_llm_plan_dispatch(
         kernel_port: req.planner_config.kernel_port,
         denied_read_paths,
         extra_writable_paths: Vec::new(),
+        read_only_paths: req
+            .planner_config
+            .settings_path
+            .as_deref()
+            .map(crate::memory::persistent_bot_dirs)
+            .unwrap_or_default(),
         binary_override,
         keep_user_mcp: Some(false),
         auto_system_proxy: Some(req.planner_config.auto_system_proxy),

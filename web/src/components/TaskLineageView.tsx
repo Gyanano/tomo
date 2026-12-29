@@ -522,7 +522,7 @@ function AttemptOutcomeCard({
               onClick={() => onApprove(attention)}
             >
               <CheckCircle className="h-3.5 w-3.5" />
-              {t("inbox.approveContinue")}
+              {t("approval.review")}
             </Button>
           )}
         {readiness.canVerifyMerge && onOpenVerifyMerge && (

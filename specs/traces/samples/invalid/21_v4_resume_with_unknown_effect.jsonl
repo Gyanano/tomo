@@ -1,0 +1,7 @@
+{"schema_version":4,"seq_id":1,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":4,"seq_id":2,"action_name":"UseScopedGrant","attempt_id":1,"effect_id":1,"action_class":"NonProtectedBranchPush"}
+{"schema_version":4,"seq_id":3,"action_name":"DispatchEffect","effect_id":1}
+{"schema_version":4,"seq_id":4,"action_name":"MarkEffectUnknown","effect_id":1}
+{"schema_version":4,"seq_id":5,"action_name":"AttemptInterrupted","principal_kind":"Kernel","attempt_id":1,"interruption_id":"i1","resume_count":0,"not_before_ms":30000,"snapshot_backed_up":true,"attention_key":"interrupted:i1"}
+{"schema_version":4,"seq_id":6,"action_name":"BudgetReserved","principal_kind":"Kernel","attempt_id":1,"root_attempt_id":1,"budget_left":100,"budget_reserved":10}
+{"schema_version":4,"seq_id":7,"action_name":"AttemptResumed","principal_kind":"Human","auth_method":"Session","command_id":"cmd-1","origin_mount_generation":1,"transaction_id":"tx-1","attempt_id":1,"attempt_epoch":1,"interruption_id":"i1","resume_authority":"Human","resume_count":1,"fencing_token":2}

@@ -5,6 +5,7 @@ import {
   isTerminalState,
   isWorkItemSettled,
   normalizeLifecycleState,
+  waitReasonName,
 } from "./selectors";
 import { collectTaskIntents } from "./taskIntents";
 import type {
@@ -113,7 +114,7 @@ export function isRejection(tr: TimelineTransition): boolean {
   return (
     normalizeLifecycleState(tr.from) === "waitinghuman" &&
     (to === "executing" || to === "failed") &&
-    normalizeLifecycleState(tr.reason ?? "") === "approval"
+    normalizeLifecycleState(waitReasonName(tr.reason)) === "approval"
   );
 }
 
@@ -174,7 +175,7 @@ function attemptEvents(
   for (const tr of lane) {
     const from = normalizeLifecycleState(tr.from);
     const to = normalizeLifecycleState(tr.to);
-    const reason = tr.reason ?? undefined;
+    const reason = waitReasonName(tr.reason) || undefined;
     const ts = tr.timestamp_ms;
 
     // The kernel records no transition for an approval. The next one simply leaves `Executing`.

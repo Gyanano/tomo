@@ -27,7 +27,7 @@ pub fn allocate_driver_instance_id() -> u64 {
 }
 
 use crate::sandbox::{select_sandbox_strict, CommandSpec, HarnessError, SandboxProvider};
-use crate::supervisor::SupervisedProcess;
+use crate::supervisor::{ProcessIdentity, SupervisedProcess};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriverRole {
@@ -48,6 +48,9 @@ pub struct TurnStartSpec {
     pub kernel_port: Option<u16>,
     pub denied_read_paths: Vec<PathBuf>,
     pub extra_writable_paths: Vec<PathBuf>,
+    /// Bot homes and skill directories this turn must not write (B18). Wins over every
+    /// writable path.
+    pub read_only_paths: Vec<PathBuf>,
     pub binary_override: Option<String>,
     pub keep_user_mcp: Option<bool>,
     pub auto_system_proxy: Option<bool>,
@@ -104,9 +107,19 @@ pub trait ActorHandler: Send {
     fn send_steer(&mut self, command_seq: u64, instruction: &str) -> Result<SteerOutcome, HarnessError>;
     fn cancel_turn(&mut self) -> Result<(), HarnessError>;
     fn session_ref(&self) -> Option<SessionRef>;
+    /// What the sandbox of the running process enforces. `None` means nothing is known to be
+    /// enforced.
+    fn isolation(&self) -> Option<IsolationCapabilities> {
+        None
+    }
     /// Returns true ONLY when the underlying physical OS process has been confirmed stopped.
     fn is_process_stopped(&self) -> bool {
         true
+    }
+    /// Identity of the OS process behind this turn. `None` when the turn runs inside the host
+    /// process.
+    fn process_identity(&self) -> Option<ProcessIdentity> {
+        None
     }
     /// Returns the globally unique physical driver instance ID assigned to this turn handler.
     fn driver_instance_id(&self) -> u64 {
@@ -115,6 +128,11 @@ pub trait ActorHandler: Send {
     /// Returns bounded verbatim assistant output captured during this turn (up to
     /// `MAX_VERBATIM_ASSISTANT_BYTES`, without 240-char display truncation — F-23).
     fn verbatim_assistant_output(&self) -> Option<String> {
+        None
+    }
+    /// Tokens this turn used, taken from the structured usage report of the harness, never from
+    /// text a model can write. `None` when the usage is unreported or incomplete.
+    fn reported_tokens(&self) -> Option<u64> {
         None
     }
     /// Returns whether this turn yielded immediately after spawning a child worker (v2.1 E2/F05).
@@ -1209,10 +1227,36 @@ fn append_bounded_verbatim(buf: &mut String, chunk: &str) {
     }
 }
 
+/// Sums the usage of a terminal CLI event (`result` or `turn.completed`). Cache reads are not
+/// counted: Claude lists them separately and Codex includes them in `input_tokens`.
+fn terminal_usage_tokens(line: &str) -> Option<u64> {
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let is_terminal = |key: &str| {
+        matches!(
+            val.get(key).and_then(|v| v.as_str()),
+            Some("result" | "turn.completed")
+        )
+    };
+    if !is_terminal("type") && !is_terminal("event") {
+        return None;
+    }
+    let usage = val.get("usage").or_else(|| val.pointer("/result/usage"))?;
+    let field = |key: &str| usage.get(key).and_then(|v| v.as_u64());
+    let input = field("input_tokens")?.saturating_sub(field("cached_input_tokens").unwrap_or(0));
+    Some(
+        input
+            .saturating_add(field("cache_creation_input_tokens").unwrap_or(0))
+            .saturating_add(field("output_tokens")?),
+    )
+}
+
 struct LiveActorHandler {
+    process_identity: Option<ProcessIdentity>,
+    reported_tokens: Arc<Mutex<Option<u64>>>,
     driver_instance_id: u64,
     events: Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
     session_ref: Arc<Mutex<Option<SessionRef>>>,
+    isolation: IsolationCapabilities,
     verbatim_assistant: Arc<Mutex<String>>,
     process_stopped: Arc<AtomicBool>,
     cancel_tx: Option<oneshot::Sender<()>>,
@@ -1236,12 +1280,24 @@ impl ActorHandler for LiveActorHandler {
         Ok(())
     }
 
+    fn isolation(&self) -> Option<IsolationCapabilities> {
+        Some(self.isolation.clone())
+    }
+
     fn session_ref(&self) -> Option<SessionRef> {
         self.session_ref.lock().ok()?.clone()
     }
 
+    fn process_identity(&self) -> Option<ProcessIdentity> {
+        self.process_identity.clone()
+    }
+
     fn is_process_stopped(&self) -> bool {
         self.process_stopped.load(Ordering::SeqCst)
+    }
+
+    fn reported_tokens(&self) -> Option<u64> {
+        self.reported_tokens.lock().ok().and_then(|t| *t)
     }
 
     fn driver_instance_id(&self) -> u64 {
@@ -1358,6 +1414,7 @@ fn build_turn_command_spec(
         denied_read_paths: spec.denied_read_paths.clone(),
         kernel_port: spec.kernel_port,
         read_only_cwd: spec.role == DriverRole::ReviewerReadOnly,
+        read_only_paths: spec.read_only_paths.clone(),
         auto_system_proxy: spec.auto_system_proxy.unwrap_or(true),
         proxy_env_overrides: spec.proxy_env_overrides.clone(),
     }
@@ -1480,8 +1537,10 @@ fn spawn_live_turn(
     })?;
 
     let cmd_spec = build_turn_command_spec(program, args, dot_config_dir, spec);
+    let isolation = sandbox.enforced_for(&cmd_spec);
     let prepared = sandbox.prepare(&cmd_spec)?;
     let mut proc = SupervisedProcess::spawn(&prepared)?;
+    let process_identity = proc.identity().cloned();
     // Close stdin immediately so headless CLIs do not wait for EOF.
     drop(proc.take_stdin());
 
@@ -1496,6 +1555,8 @@ fn spawn_live_turn(
     let process_stopped = Arc::new(AtomicBool::new(false));
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
 
+    let reported_tokens = Arc::new(Mutex::new(None::<u64>));
+    let tokens_bg = Arc::clone(&reported_tokens);
     let events_bg = Arc::clone(&events);
     let session_bg = Arc::clone(&session_ref);
     let verbatim_bg = Arc::clone(&verbatim_assistant);
@@ -1548,6 +1609,11 @@ fn spawn_live_turn(
                             {
                                 if let Ok(mut buf) = verbatim_bg.lock() {
                                     append_bounded_verbatim(&mut buf, &raw_text);
+                                }
+                            }
+                            if let Some(tokens) = terminal_usage_tokens(&line) {
+                                if let Ok(mut slot) = tokens_bg.lock() {
+                                    *slot = Some(slot.unwrap_or(0).saturating_add(tokens));
                                 }
                             }
                             // Plain-text stdout is not a chat event, but it is often the only
@@ -1715,6 +1781,9 @@ fn spawn_live_turn(
     });
 
     Ok(Box::new(LiveActorHandler {
+        process_identity,
+        isolation,
+        reported_tokens,
         driver_instance_id,
         events,
         session_ref,
@@ -1803,6 +1872,7 @@ impl HarnessDriver for ClaudeCodeDriver {
             kernel_port: None,
             denied_read_paths: Vec::new(),
             extra_writable_paths: Vec::new(),
+            read_only_paths: Vec::new(),
             binary_override: None,
             keep_user_mcp: None,
             auto_system_proxy: None,
@@ -1894,6 +1964,7 @@ impl HarnessDriver for CodexDriver {
             kernel_port: None,
             denied_read_paths: Vec::new(),
             extra_writable_paths: Vec::new(),
+            read_only_paths: Vec::new(),
             binary_override: None,
             keep_user_mcp: None,
             auto_system_proxy: None,
@@ -2653,6 +2724,7 @@ macro_rules! define_generic_cli_driver {
                     kernel_port: None,
                     denied_read_paths: Vec::new(),
                     extra_writable_paths: Vec::new(),
+                    read_only_paths: Vec::new(),
                     binary_override: None,
                     keep_user_mcp: None,
                     auto_system_proxy: None,
@@ -2802,6 +2874,31 @@ impl HarnessDriver for MockScriptedDriver {
 mod tests {
     use super::*;
 
+    #[test]
+    fn usage_comes_only_from_terminal_events_with_complete_usage() {
+        let tokens = terminal_usage_tokens;
+        assert_eq!(
+            tokens(r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":9}}"#),
+            Some(49)
+        );
+        assert_eq!(
+            tokens(r#"{"type":"result","usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":500,"output_tokens":5}}"#),
+            Some(12)
+        );
+        assert_eq!(
+            tokens(r#"{"event":"result","result":{"usage":{"input_tokens":5,"output_tokens":6}}}"#),
+            Some(11)
+        );
+        for unreported in [
+            r#"{"type":"result","result":"done (in=0, out=0)"}"#,
+            r#"{"type":"result","usage":{"input_tokens":5}}"#,
+            r#"{"type":"assistant","usage":{"input_tokens":0,"output_tokens":0}}"#,
+            "done (in=0, out=0)",
+        ] {
+            assert_eq!(tokens(unreported), None, "{unreported}");
+        }
+    }
+
     fn sample_spec(role: DriverRole, resume: Option<SessionRef>) -> TurnStartSpec {
         TurnStartSpec {
             attempt_id: AttemptId(1),
@@ -2815,6 +2912,7 @@ mod tests {
             kernel_port: None,
             denied_read_paths: vec![],
             extra_writable_paths: vec![],
+            read_only_paths: Vec::new(),
             binary_override: None,
             keep_user_mcp: None,
             auto_system_proxy: None,
@@ -3122,6 +3220,7 @@ mod tests {
             kernel_port: None,
             denied_read_paths: Vec::new(),
             extra_writable_paths: Vec::new(),
+            read_only_paths: Vec::new(),
             binary_override: None,
             keep_user_mcp: None,
             auto_system_proxy: None,

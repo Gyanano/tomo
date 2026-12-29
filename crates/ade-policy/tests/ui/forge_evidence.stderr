@@ -1,0 +1,45 @@
+error[E0451]: fields `command_id`, `command_digest`, `user`, `repo_instance_id`, `mount_generation`, `auth_method` and `_command` of struct `ArbiterChannelEvidence` are private
+  --> tests/ui/forge_evidence.rs:11:9
+   |
+10 |     let _ = ArbiterChannelEvidence::<AbortAttempt> {
+   |             -------------------------------------- in this type
+11 |         command_id: 1,
+   |         ^^^^^^^^^^ private field
+12 |         command_digest: [0; 32],
+   |         ^^^^^^^^^^^^^^ private field
+13 |         user: UserId("evil-bot".into()),
+   |         ^^^^ private field
+14 |         repo_instance_id: "r".into(),
+   |         ^^^^^^^^^^^^^^^^ private field
+15 |         mount_generation: 1,
+   |         ^^^^^^^^^^^^^^^^ private field
+16 |         auth_method: AuthMethod::ChannelSession,
+   |         ^^^^^^^^^^^ private field
+17 |         _command: PhantomData,
+   |         ^^^^^^^^ private field
+
+error[E0451]: field `binding` of struct `PresenceEvidence` is private
+  --> tests/ui/forge_evidence.rs:20:9
+   |
+19 |     let _ = PresenceEvidence {
+   |             ---------------- in this type
+20 |         binding: PresenceBinding {
+   |         ^^^^^^^ private field
+
+error[E0451]: fields `kind`, `subject`, `repo_instance_id`, `target`, `input_digest` and `policy_deps` of struct `PolicyDecisionProof` are private
+  --> tests/ui/forge_evidence.rs:30:9
+   |
+29 |     let _ = PolicyDecisionProof {
+   |             ------------------- in this type
+30 |         kind: PolicyDecisionKind::ContinueTurn,
+   |         ^^^^ private field
+31 |         subject: AttemptId(1),
+   |         ^^^^^^^ private field
+32 |         repo_instance_id: "r".into(),
+   |         ^^^^^^^^^^^^^^^^ private field
+33 |         target: PolicyTarget::Attempt(AttemptId(1)),
+   |         ^^^^^^ private field
+34 |         input_digest: [0; 32],
+   |         ^^^^^^^^^^^^ private field
+35 |         policy_deps: PolicyDeps { issued_at_rev: 1, deps_digest: [0; 32] },
+   |         ^^^^^^^^^^^ private field

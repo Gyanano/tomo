@@ -3,11 +3,15 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use ade_proto::{AttemptEpoch, AttemptId, Principal, RepoId, TargetRef, WorkspaceId, WorkspaceState};
+use ade_proto::{
+    AttemptEpoch, AttemptId, AuthMethod, HumanLeaseHolder, LeaseHolder, RepoId, TargetRef, UserId,
+    WorkspaceId, WorkspaceState,
+};
 use ade_workspace::{
     collect_safe_live_diff, collect_safe_live_diff_checked, compute_working_tree_oid,
-    detect_default_target_ref, materialize_frozen_tree, reject_if_submodules_present,
-    sync_checked_out_branch_after_cas, CloneStrategy, IsolatedPortComposeProvisioner,
+    detect_default_target_ref, detect_protected_default_branch, git_safe::verify_no_untrusted_local_git_config,
+    materialize_frozen_tree, rebuild_git_control_files, reject_if_submodules_present,
+    resolve_branch_ref, sync_checked_out_branch_after_cas, CloneStrategy, IsolatedPortComposeProvisioner,
     PrivateIntegrationRepo, WorkspaceError, WorkspaceLayout, WorkspaceManager,
     WorkspaceProvisioner, DEFAULT_LIVE_DIFF_MAX_BYTES, DEFAULT_LIVE_DIFF_MAX_FILES,
     DEFAULT_LIVE_DIFF_TIMEOUT,
@@ -145,7 +149,7 @@ fn safe_gc_backs_up_untracked_and_refuses_live_writer() {
     let priv_repo = PrivateIntegrationRepo::init_from(&main_repo, tmp.path().join("priv")).unwrap();
     let mut mgr = WorkspaceManager::new(tmp.path().join("ws"), CloneStrategy::CowLocalNoHardlinks).unwrap();
     let ws_id = mgr.provision(RepoId(1), &main_repo, "ade/gc-test").unwrap();
-    let lease = mgr.acquire_lease(ws_id, Principal::Attempt(AttemptId(1)), AttemptEpoch(1)).unwrap();
+    let lease = mgr.acquire_lease(ws_id, LeaseHolder::Attempt(AttemptId(1)), AttemptEpoch(1)).unwrap();
     let ws_path = lease.path().to_path_buf();
     fs::write(ws_path.join("untracked_important.txt"), "do-not-lose\n").unwrap();
 
@@ -185,7 +189,16 @@ fn human_takeover_and_foreign_write_detection() {
     assert!(mgr.detect_foreign_write(ws_id, &expected).unwrap().is_none());
 
     // Simulate human takeover edit
-    let _prev = mgr.human_takeover(ws_id, "alice").unwrap();
+    let _prev = mgr
+        .human_takeover(
+            ws_id,
+            HumanLeaseHolder::from_consumed_arbiter_decision(
+                UserId("alice".into()),
+                1,
+                AuthMethod::ChannelSession,
+            ),
+        )
+        .unwrap();
     fs::write(ws_path.join("app.txt"), "human edited\n").unwrap();
     let rec = mgr.human_return(ws_id).unwrap();
     assert!(rec.changed_paths.contains(&"app.txt".to_string()));
@@ -887,4 +900,81 @@ fn collect_safe_live_diff_handles_renames_spaces_untracked_and_bounds() {
         Err(WorkspaceError::GitFailed { .. })
     ));
     assert!(!marker.exists(), "diff.external executed during collect_safe_live_diff!");
+}
+
+#[cfg(unix)]
+#[test]
+fn git_control_files_are_rebuilt_from_the_kernel_template() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("main");
+    fs::create_dir_all(&repo).unwrap();
+    init_main_repo(&repo);
+    let mut mgr =
+        WorkspaceManager::new(tmp.path().join("ws"), CloneStrategy::CowLocalNoHardlinks).unwrap();
+    let ws_id = mgr.provision(RepoId(1), &repo, "ade/attempt-1").unwrap();
+    let ws = mgr.path(ws_id).unwrap().to_path_buf();
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(&ws).args(args).output().unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let marker = tmp.path().join("pwned");
+    let evil = format!("touch '{}'", marker.display());
+    for (key, value) in [
+        ("core.fsmonitor", evil.as_str()),
+        ("core.hooksPath", "../evil"),
+        ("core.sshCommand", &evil),
+        ("filter.x.clean", &evil),
+        ("include.path", "../evil.cfg"),
+        ("alias.status", "!true"),
+    ] {
+        assert!(git(&["config", key, value]).0);
+    }
+    fs::create_dir_all(ws.join(".git/info")).unwrap();
+    fs::write(ws.join(".git/info/attributes"), "* filter=x\n").unwrap();
+    fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+    fs::write(ws.join(".git/hooks/post-index-change"), "#!/bin/sh\n").unwrap();
+    let _ = fs::remove_file(&marker);
+
+    rebuild_git_control_files(&ws).unwrap();
+    verify_no_untrusted_local_git_config(&ws).unwrap();
+    assert_eq!(fs::read_dir(ws.join(".git/hooks")).unwrap().count(), 0);
+    assert!(!ws.join(".git/info/attributes").exists());
+    assert_eq!(git(&["status", "--porcelain"]), (true, String::new()));
+    assert_eq!(git(&["branch", "--show-current"]).1, "ade/attempt-1");
+    assert!(!marker.exists());
+
+    // A planted link is replaced, never written through; a relocated .git is refused.
+    let outside = tmp.path().join("outside.cfg");
+    fs::write(&outside, "keep").unwrap();
+    fs::remove_file(ws.join(".git/config")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join(".git/config")).unwrap();
+    rebuild_git_control_files(&ws).unwrap();
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+    assert!(git(&["status"]).0);
+    fs::rename(ws.join(".git"), tmp.path().join("moved")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("moved"), ws.join(".git")).unwrap();
+    assert!(rebuild_git_control_files(&ws).is_err());
+}
+
+#[test]
+fn branch_references_resolve_symbolic_names_and_refuse_case_aliases() {
+    let tmp = TempDir::new().unwrap();
+    init_main_repo(tmp.path());
+    let git = |args: &[&str]| {
+        assert!(Command::new("git").current_dir(tmp.path()).args(args).status().unwrap().success());
+    };
+    git(&["symbolic-ref", "refs/heads/ade/innocent", "refs/heads/main"]);
+    let resolve = |r: &str| resolve_branch_ref(tmp.path(), r);
+    assert_eq!(resolve("ade/innocent").unwrap(), "refs/heads/main");
+    assert_eq!(resolve("refs/heads/main").unwrap(), "refs/heads/main");
+    assert_eq!(resolve("ade/new").unwrap(), "refs/heads/ade/new");
+    for alias in ["refs/heads/Main", "MAIN"] {
+        assert!(resolve(alias).is_err(), "{alias}");
+    }
+
+    let default = || detect_protected_default_branch(tmp.path()).unwrap().0;
+    git(&["checkout", "-q", "-b", "feature"]);
+    assert_eq!(default(), "refs/heads/feature");
+    git(&["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+    assert_eq!(default(), "refs/heads/trunk");
 }

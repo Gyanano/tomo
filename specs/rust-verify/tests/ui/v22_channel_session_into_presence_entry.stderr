@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/v22_channel_session_into_presence_entry.rs:5:26
+  |
+5 |     let _ = relax_policy(decision, &[0; 32]);
+  |             ------------ ^^^^^^^^ expected `PresentHumanDecision<AmendPolicyCommand>`, found `AuthenticatedHumanDecision<...>`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `PresentHumanDecision<AmendPolicyCommand>`
+             found struct `AuthenticatedHumanDecision<AmendPolicyCommand>`
+note: function defined here
+ --> src/evidence.rs
+  |
+  | pub fn relax_policy(
+  |        ^^^^^^^^^^^^

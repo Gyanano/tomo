@@ -1214,6 +1214,7 @@ async fn execute_scheduled_job_claimed(
         .header("x-ade-arbiter-token", pool.session_token.as_str())
         .header("x-tomo-repo-instance", &repo_inst)
         .header("x-tomo-mount-gen", &mount_gen)
+        .extension(crate::server::ScheduledMessage)
         .body(Body::from(payload.to_string()))
         .map_err(|e| {
             (

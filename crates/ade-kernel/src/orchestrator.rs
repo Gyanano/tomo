@@ -1,31 +1,60 @@
+mod budget_ops;
+mod interruption_ops;
+#[cfg(test)]
+mod interruption_ops_tests;
+mod policy_ops;
+#[cfg(test)]
+mod policy_ops_tests;
+mod rule_ops;
+#[cfg(test)]
+mod rule_ops_tests;
+
+pub use interruption_ops::{
+    InterruptOutcome, InterruptionCause, InterruptionTarget, ResumeNote, ResumeRequester,
+    ResumedTurn,
+};
+
+pub use rule_ops::{ApprovalCard, RuleProposal, SessionTerms};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use ade_harness::SandboxProvider;
 use ade_policy::{
-    arbiter::{self, AuthenticatedHumanDecision},
-    evaluate_action, AuthorizationDecision, CapSet, CapabilityTree, PolicyAmendmentProof,
-    PolicyEvalContext, ScopedGrant,
+    arbiter::{
+        self, ArbiterCommand, AuthMethod, AuthenticatedHumanDecision, DecisionAuthority,
+        KernelCleanupReason,
+    },
+    evaluate_action, AuthorizationDecision, CapSet, CapabilityTree,
+    PolicyChange, PolicyEnvelope, PolicyError, PolicyEvalContext, PresenceChallenge, ScopedGrant,
 };
 use ade_proto::{
-    ActionClass, ActionManifest, ArtifactRef, AttentionRequired, AttemptEpoch, AttemptId,
-    AttemptState, ChildReturnSummary, ChildrenDigest, CompletionKind, DeferredLaunchPhase,
-    DelegationGen, EffectId, EffectPhase, EventEnvelope, GitOpClass, GrantId, KernelDomainEvent,
-    Principal, RepoId, RepoInstanceId, RequestId, SandboxTier, SessionRef, SpanId,
+    ActionClass, ActionManifest, ApprovalTier, ArtifactRef, AttemptEpoch, AttemptId, AttemptState,
+    AttentionKey, AttentionKind, AttentionRequired, AttentionScope, AttentionStatus,
+    AuthorizationSource, BotId, BudgetTurnKind, ChildReturnSummary, ChildrenDigest, CompletionKind, DeferredLaunchPhase,
+    DelegationGen, DispatchOrigin, EffectId, EffectPhase, EventEnvelope, GitOpClass, GrantId,
+    InterruptionFact, InterruptionReason, IsolationCapabilities, KernelDomainEvent, LeaseHolder, PolicyDeps, Principal, RepoId, RepoInstanceId, RequestId, RootBudget, SandboxTier, SessionRef, SpanId,
     SpawnWorkerOutcome, SpawnWorkerRequest, TargetRef, TokenId, TrustLevel, TurnId, VerifyOutcome,
     WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
 };
 use ade_workspace::{
-    compute_working_tree_oid, detect_default_target_ref,
-    git_safe::verify_no_untrusted_local_git_config, git_stdout, run_safe_git, CloneStrategy,
+    compute_working_tree_oid, detect_default_target_ref, detect_protected_default_branch,
+    git_safe::verify_no_untrusted_local_git_config, git_stdout, is_ignored_path, resolve_branch_ref,
+    run_safe_git, working_blob_oid,
+    CloneStrategy,
     ExclusiveWorktreeLease, PrivateIntegrationRepo, WorkspaceError, WorkspaceLayout,
     WorkspaceManager,
 };
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
-use crate::credentials::{AttemptMachine, QueuedState};
+use crate::budget::{
+    AdmittedTurn, BudgetBook, NoProgress, TurnCaps, TurnUsage, MAX_CONSECUTIVE_FAILURES,
+    ROOT_BUDGET_DEFAULT,
+};
+use crate::credentials::{AttemptMachine, CandidateBinding, QueuedState};
 use crate::error::KernelError;
+use crate::history::{decode_history, legacy_effect_intents};
 use crate::merge_queue::MergeQueue;
 use crate::verify::{
     execute_sandboxed_verification_without_permit, inspect_anti_tampering, HeavyPermitLedger,
@@ -42,12 +71,13 @@ pub enum ResumeStrategy {
 }
 
 /// Exact bound protected-path approval artifact (neutralizes F-02 path-allowlist drift).
-/// Valid ONLY for the exact `(tree_oid, base_oid, policy_revision, lease_generation)` approved.
+/// Valid ONLY for the exact `(tree_oid, base_oid, lease_generation)` approved, while the policy
+/// sections it depends on are unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovedProtectedProof {
     pub tree_oid: String,
     pub base_oid: Option<String>,
-    pub policy_revision: u64,
+    pub policy_deps: PolicyDeps,
     pub lease_generation: u64,
     pub paths: BTreeSet<String>,
 }
@@ -68,7 +98,7 @@ pub struct PreparedVerification {
     pre_tamper_reasons: Vec<String>,
     permit_id: u64,
     verification_id: String,
-    policy_revision: u64,
+    policy_deps: PolicyDeps,
     private_integration_path: PathBuf,
     repo_id: RepoId,
     recipe: VerificationRecipe,
@@ -97,6 +127,20 @@ impl PreparedVerification {
     pub fn verifying_revision(&self) -> u64 {
         self.rev_ver
     }
+
+    fn binding(&self) -> CandidateBinding {
+        CandidateBinding {
+            attempt_id: self.attempt_id,
+            work_item_id: self.work_item_id,
+            repo_id: self.repo_id,
+            target_ref: self.target_ref.clone(),
+            base_oid: self.base_oid.clone(),
+            head_oid: self.head_oid.clone(),
+            tree_oid: self.tree_oid.clone(),
+            recipe_hash: self.recipe.recipe_hash,
+            policy_deps: self.policy_deps,
+        }
+    }
 }
 
 pub enum PrepareVerifyResult {
@@ -120,11 +164,12 @@ pub struct WorkItemRecord {
     pub payload_hash: [u8; 32],
     pub trust: TrustLevel,
     pub dependencies: Vec<WorkItemId>,
-    pub spawn_budget_remaining: u32,
     pub winner_attempt_id: Option<AttemptId>,
     pub completion_kind: Option<CompletionKind>,
     pub deferred_phase: Option<DeferredLaunchPhase>,
     pub verify_recipe: Option<VerificationRecipe>,
+    /// Who dispatched this item (B05). `None` means that no Bot owns it.
+    pub dispatch_origin: Option<DispatchOrigin>,
 }
 
 #[derive(Clone, Debug)]
@@ -166,6 +211,38 @@ pub struct AttemptRecord {
     pub active_turn_id: Option<TurnId>,
     pub active_driver_instance_id: Option<u64>,
     pub last_yielded_turn_id: Option<TurnId>,
+    // v2.2 (B14)
+    pub max_consecutive_failures: u32,
+    pub no_progress: NoProgress,
+    published_digests: BTreeSet<[u8; 32]>,
+    published_since_settle: bool,
+    // v2.2 (B39)
+    /// Fact of the open interruption.
+    pub interruption: Option<InterruptionFact>,
+    /// Resumes since the last turn that changed the tree or published something new.
+    pub resume_count: u32,
+    /// Working tree at the end of the latest settled turn.
+    last_turn_tree: Option<String>,
+    /// The current turn was asked for by an authenticated human message.
+    turn_from_human: bool,
+    awaits_resumed_children: bool,
+}
+
+/// Everything needed to create one root work item.
+#[derive(Clone, Debug)]
+pub struct NewWorkItem {
+    pub title: String,
+    pub target_ref: TargetRef,
+    /// Folded with the trust of all dependencies before it is stored.
+    pub declared_trust: TrustLevel,
+    pub dependencies: Vec<WorkItemId>,
+    pub budget: RootBudget,
+    /// Accepted dispatch plan the budget is taken from.
+    pub plan_id: Option<u64>,
+    /// Dispatcher of the plan named by `plan_id`.
+    pub dispatch_origin: Option<DispatchOrigin>,
+    /// `(candidate_count, verify_recipe_digest)` to launch once the dependencies succeed.
+    pub deferred_launch: Option<(u32, [u8; 32])>,
 }
 
 /// Core ADE v2.1 microkernel orchestrating WorkItems, Attempts, Policy, Workspaces,
@@ -185,14 +262,33 @@ pub struct Kernel {
     pub grants: Vec<ScopedGrant>,
     pub merge_queue: MergeQueue,
     pub permits: HeavyPermitLedger,
-    pub policy_revision: u64,
-    pub protected_branch_patterns: Vec<String>,
-    pub extra_recipe_paths: Vec<String>,
+    policy: PolicyEnvelope,
+    /// Bots each attempt was launched for. Attempts without an entry run without a configured Bot.
+    attempt_bots: BTreeMap<AttemptId, BTreeSet<BotId>>,
+    /// Bot each of those attempts runs as.
+    own_bots: BTreeMap<AttemptId, BotId>,
+    /// Open presence challenges. Memory only, so a restart ends them all.
+    presence_challenges: Vec<PresenceChallenge>,
+    proposals: rule_ops::ProposalBook,
+    /// Isolation enforced for the current process of each attempt. Not persisted: after a restart
+    /// nothing is known to be enforced.
+    isolation: BTreeMap<AttemptId, IsolationCapabilities>,
+    /// Per-turn ceilings reserved at admission (B11).
+    pub turn_caps: TurnCaps,
+    /// Total of one dispatch plan, and base of a directly created work item (B13).
+    pub root_budget_default: RootBudget,
+    budget: BudgetBook,
     pub work_items: BTreeMap<WorkItemId, WorkItemRecord>,
     pub attempts: BTreeMap<AttemptId, AttemptRecord>,
     active_leases: BTreeMap<AttemptId, ExclusiveWorktreeLease>,
     used_call_ids: BTreeSet<String>,
-    open_attentions: BTreeMap<AttemptId, BTreeSet<String>>,
+    /// Fold of every attention key ever raised; shares its transition rules with the projector.
+    attention_index: BTreeMap<AttentionKey, AttentionStatus>,
+    /// Arbiter commands that already authorized a transaction (T4.7 b), rebuilt from the WAL.
+    consumed_commands: BTreeSet<u64>,
+    /// `Intent` effects authorized before schema v4; never dispatched.
+    legacy_intents: BTreeSet<EffectId>,
+    next_command_id: u64,
     next_seq: u64,
     next_work_id: u64,
     next_attempt_id: u64,
@@ -201,6 +297,7 @@ pub struct Kernel {
     next_grant_id: u64,
     next_effect_id: u64,
     next_verify_id: u64,
+    next_interruption_id: u64,
     events_tx: broadcast::Sender<EventEnvelope>,
     event_log: Vec<EventEnvelope>,
 }
@@ -226,6 +323,25 @@ fn bound_attention_note(text: &str) -> String {
     match trimmed.char_indices().nth(MAX_ATTENTION_NOTE_CHARS) {
         Some((cut, _)) => format!("{}…", &trimmed[..cut]),
         None => trimmed.to_string(),
+    }
+}
+
+/// Attribution of one event. `Human` stamps come only from `Kernel::admit_human`; one built from a
+/// bare `Principal::Human` lacks command evidence, and the WAL refuses to append it.
+#[derive(Clone, Debug)]
+struct ActorStamp {
+    principal: Principal,
+    command_id: Option<u64>,
+    auth_method: Option<AuthMethod>,
+}
+
+impl From<Principal> for ActorStamp {
+    fn from(principal: Principal) -> Self {
+        Self {
+            principal,
+            command_id: None,
+            auth_method: None,
+        }
     }
 }
 
@@ -308,7 +424,11 @@ impl Kernel {
 
         // Replay existing WAL events first so ID watermarks & workspace counters never collide on restart.
         let raw_rows = wal.load_raw_events()?;
-        let mut replayed_events = Vec::with_capacity(raw_rows.len());
+        let (replayed_events, blocked) = decode_history(&raw_rows);
+        if let Some(block) = blocked {
+            // Later rows may depend on the unreadable one, so the whole repository stays closed.
+            return Err(block.into());
+        }
         let mut max_seq = 0u64;
         let mut max_work = 0u64;
         let mut max_attempt = 0u64;
@@ -317,16 +437,20 @@ impl Kernel {
         let mut max_grant = 0u64;
         let mut max_effect = 0u64;
         let mut max_verify = 0u64;
+        let mut max_interruption = 0u64;
         let mut max_ws_id = 0u64;
         let mut max_ws_gen = 0u64;
 
-        for (seq_id, schema_ver, json_str) in raw_rows {
-            if schema_ver > EventEnvelope::CURRENT_SCHEMA_VERSION {
-                return Err(KernelError::RecoveryBlocked(format!(
-                    "unsupported WAL schema_version {schema_ver} at seq {seq_id}"
-                )));
+        let mut max_command = 0u64;
+        let mut consumed_commands = BTreeSet::new();
+        // Only a v4 `ScopedGrantIssued` event keeps a persisted grant alive (A13).
+        let mut live_grants = BTreeSet::new();
+
+        for env in &replayed_events {
+            if let Some(cid) = env.command_id {
+                max_command = max_command.max(cid);
+                consumed_commands.insert(cid);
             }
-            let env: EventEnvelope = serde_json::from_str(&json_str)?;
             max_seq = max_seq.max(env.seq_id).max(env.event_id);
             if let Some(w) = env.work_item_id {
                 max_work = max_work.max(w.0);
@@ -343,6 +467,13 @@ impl Kernel {
                     max_ws_id = max_ws_id.max(workspace_id.0);
                     max_ws_gen = max_ws_gen.max(*generation);
                 }
+                KernelDomainEvent::AttemptInterrupted { fact } => {
+                    max_interruption = max_interruption.max(fact.interruption_id.0);
+                }
+                KernelDomainEvent::WorkItemCreated {
+                    dispatch_origin: Some(origin),
+                    ..
+                } => max_command = max_command.max(origin.origin_command_id),
                 KernelDomainEvent::ApprovalRequested { request_id, .. } => {
                     max_req = max_req.max(request_id.0);
                 }
@@ -366,6 +497,9 @@ impl Kernel {
                 }
                 KernelDomainEvent::ScopedGrantIssued { grant_id, .. } => {
                     max_grant = max_grant.max(grant_id.0);
+                    if env.schema_version == EventEnvelope::CURRENT_SCHEMA_VERSION {
+                        live_grants.insert(*grant_id);
+                    }
                 }
                 KernelDomainEvent::ScopedGrantUsedAndEffectIntent {
                     grant_id,
@@ -375,7 +509,8 @@ impl Kernel {
                     max_grant = max_grant.max(grant_id.0);
                     max_effect = max_effect.max(effect_id.0);
                 }
-                KernelDomainEvent::EffectPhaseChanged { effect_id, .. } => {
+                KernelDomainEvent::EffectPhaseChanged { effect_id, .. }
+                | KernelDomainEvent::PolicyDecisionApplied { effect_id, .. } => {
                     max_effect = max_effect.max(effect_id.0);
                 }
                 KernelDomainEvent::VerificationCompleted {
@@ -390,13 +525,13 @@ impl Kernel {
                 }
                 _ => {}
             }
-            replayed_events.push(env);
         }
 
-        let grants = wal.load_scoped_grants()?;
+        let mut grants = wal.load_scoped_grants()?;
         for g in &grants {
             max_grant = max_grant.max(g.grant_id.0);
         }
+        grants.retain(|g| live_grants.contains(&g.grant_id));
 
         let workspaces = WorkspaceManager::new_with_watermarks(
             &workspaces_dir,
@@ -445,6 +580,11 @@ impl Kernel {
             wal.get_or_init_repo_instance(&physical_repo_hash, &rand_seed)?;
         let persisted_deferred = wal.list_deferred_launches().unwrap_or_default();
 
+        let mut policy = PolicyEnvelope::new(CapSet::DEFAULT_LOCAL_SAFE, &default_target_ref);
+        if let Ok(branch) = detect_protected_default_branch(&authoritative_repo) {
+            policy.protect_default_branch(&branch);
+        }
+
         let mut kernel = Self {
             repo_id,
             repo_instance_id,
@@ -460,14 +600,23 @@ impl Kernel {
             grants,
             merge_queue: MergeQueue::new(),
             permits: HeavyPermitLedger::new(max_heavy_permits, 1),
-            policy_revision: 1,
-            protected_branch_patterns: Vec::new(),
-            extra_recipe_paths: Vec::new(),
+            policy,
+            attempt_bots: BTreeMap::new(),
+            own_bots: BTreeMap::new(),
+            presence_challenges: Vec::new(),
+            proposals: rule_ops::ProposalBook::default(),
+            isolation: BTreeMap::new(),
+            turn_caps: TurnCaps::default(),
+            root_budget_default: ROOT_BUDGET_DEFAULT,
+            budget: BudgetBook::default(),
             work_items: BTreeMap::new(),
             attempts: BTreeMap::new(),
             active_leases: BTreeMap::new(),
             used_call_ids: BTreeSet::new(),
-            open_attentions: BTreeMap::new(),
+            attention_index: BTreeMap::new(),
+            consumed_commands,
+            legacy_intents: legacy_effect_intents(&replayed_events),
+            next_command_id: max_command.saturating_add(1),
             next_seq: max_seq.saturating_add(1),
             next_work_id: max_work.saturating_add(1),
             next_attempt_id: max_attempt.saturating_add(1),
@@ -476,11 +625,13 @@ impl Kernel {
             next_grant_id: max_grant.saturating_add(1),
             next_effect_id: max_effect.saturating_add(1),
             next_verify_id: max_verify.saturating_add(1),
+            next_interruption_id: max_interruption.saturating_add(1),
             events_tx,
             event_log: Vec::new(),
         };
 
         kernel.hydrate_from_replayed_events(replayed_events);
+        kernel.cap_tree.set_host_max(kernel.policy.host_cap());
         // A02/#18: Legacy v2 Succeeded items without MergeCasCommitted/NonCodeDecisionAdopted
         // evidence MUST NOT auto-restore persisted ScopedGrants (`docs/ade-spec.md:972`).
         let has_unverified_v2_success = kernel
@@ -492,10 +643,11 @@ impl Kernel {
         }
         // Restore durable deferred launch phase & remaining spawn budget (F02/#12).
         for (wid_raw, phase, _count, budget, _attempts) in persisted_deferred {
-            if let Some(w) = kernel.work_items.get_mut(&WorkItemId(wid_raw)) {
+            let wid = WorkItemId(wid_raw);
+            if let Some(w) = kernel.work_items.get_mut(&wid) {
                 w.deferred_phase = Some(phase);
-                if phase == DeferredLaunchPhase::Pending && w.spawn_budget_remaining < budget {
-                    w.spawn_budget_remaining = budget;
+                if phase == DeferredLaunchPhase::Pending {
+                    kernel.budget.restore_legacy_spawns(wid, u64::from(budget));
                 }
             }
         }
@@ -522,28 +674,32 @@ impl Kernel {
                     payload_hash,
                     trust,
                     dependencies,
+                    dispatch_origin,
+                    ..
                 } => {
                     if let Some(wid) = ev.work_item_id {
+                        let target_ref = ev
+                            .target_ref
+                            .clone()
+                            .unwrap_or_else(|| self.default_target_ref.clone());
+                        self.policy.track_target(&target_ref);
                         self.work_items.insert(
                             wid,
                             WorkItemRecord {
                                 id: wid,
                                 repo_id: ev.repo_id,
-                                target_ref: ev
-                                    .target_ref
-                                    .clone()
-                                    .unwrap_or_else(|| self.default_target_ref.clone()),
+                                target_ref,
                                 title: title.clone(),
                                 state: WorkState::Blocked,
                                 spec_revision: *spec_revision,
                                 payload_hash: *payload_hash,
                                 trust: *trust,
                                 dependencies: dependencies.clone(),
-                                spawn_budget_remaining: 0,
                                 winner_attempt_id: None,
                                 completion_kind: None,
                                 deferred_phase: None,
                                 verify_recipe: None,
+                                dispatch_origin: dispatch_origin.clone(),
                             },
                         );
                     }
@@ -616,7 +772,9 @@ impl Kernel {
                                 session_ref: None,
                                 approved_protected_proof: None,
                                 delegation_gen: DelegationGen(1),
-                                child_delegation_gen: None,
+                                child_delegation_gen: parent_attempt_id
+                                    .and_then(|pid| self.attempts.get(&pid))
+                                    .map(|p| p.delegation_gen),
                                 execution_trust: {
                                     let work_trust = self
                                         .work_items
@@ -634,6 +792,15 @@ impl Kernel {
                                 active_turn_id: None,
                                 active_driver_instance_id: None,
                                 last_yielded_turn_id: None,
+                                max_consecutive_failures: MAX_CONSECUTIVE_FAILURES,
+                                no_progress: NoProgress::default(),
+                                published_digests: BTreeSet::new(),
+                                published_since_settle: false,
+                interruption: None,
+                resume_count: 0,
+                last_turn_tree: None,
+                turn_from_human: false,
+                awaits_resumed_children: false,
                             },
                         );
                     }
@@ -652,6 +819,23 @@ impl Kernel {
                             a.execution_trust = TrustLevel::min_trust(a.execution_trust, *to);
                             a.state_revision = a.state_revision.max(ev.state_revision_to);
                         }
+                    }
+                }
+                KernelDomainEvent::AttemptInterrupted { fact } => {
+                    if let Some(a) = self.attempts.get_mut(&fact.attempt_id) {
+                        a.session_ref = fact.session_ref.clone();
+                        a.resume_count = fact.resume_count;
+                        a.interruption = Some(fact.clone());
+                    }
+                }
+                KernelDomainEvent::AttemptResumed { .. } => {
+                    if let Some(a) = ev.attempt_id.and_then(|id| self.attempts.get_mut(&id)) {
+                        a.close_interruption();
+                    }
+                }
+                KernelDomainEvent::InterruptedAbandoned { .. } => {
+                    if let Some(a) = ev.attempt_id.and_then(|id| self.attempts.get_mut(&id)) {
+                        a.interruption = None;
                     }
                 }
                 KernelDomainEvent::WorkerSpawned {
@@ -691,7 +875,6 @@ impl Kernel {
                         c.return_evidence_ref = Some(return_evidence_ref.clone());
                         c.state_revision = c.state_revision.max(ev.state_revision_to);
                     }
-                    self.open_attentions.remove(child_attempt_id);
                 }
                 KernelDomainEvent::ParentResumedFromChildren {
                     parent_attempt_id,
@@ -709,6 +892,7 @@ impl Kernel {
                             p.state_revision = p.state_revision.max(ev.state_revision_to);
                         }
                     }
+                    self.carry_interrupted_children(*parent_attempt_id, *delegation_gen);
                 }
                 KernelDomainEvent::MergeCasCommitted { .. } => {
                     if let Some(wid) = ev.work_item_id {
@@ -741,7 +925,6 @@ impl Kernel {
                         a.state = AttemptState::Integrated;
                         a.state_revision = a.state_revision.max(ev.state_revision_to);
                     }
-                    self.open_attentions.remove(winner_attempt_id);
                 }
                 KernelDomainEvent::DeferredLaunchRecorded { phase, .. } => {
                     if let Some(wid) = ev.work_item_id {
@@ -761,24 +944,6 @@ impl Kernel {
                     }
                     for aid in claimed_attempt_ids {
                         self.next_attempt_id = self.next_attempt_id.max(aid.0.saturating_add(1));
-                    }
-                }
-                KernelDomainEvent::AttentionRaised { attention } => {
-                    if let Some(aid) = attention.attempt_id.or(ev.attempt_id) {
-                        self.open_attentions
-                            .entry(aid)
-                            .or_default()
-                            .insert(attention.dedupe_key.clone());
-                    }
-                }
-                KernelDomainEvent::AttentionResolved { dedupe_key, .. } => {
-                    if let Some(aid) = ev.attempt_id {
-                        if let Some(set) = self.open_attentions.get_mut(&aid) {
-                            set.remove(dedupe_key);
-                            if set.is_empty() {
-                                self.open_attentions.remove(&aid);
-                            }
-                        }
                     }
                 }
                 KernelDomainEvent::WorkspaceTransitioned {
@@ -815,13 +980,41 @@ impl Kernel {
                         }
                     }
                 }
-                KernelDomainEvent::PolicyAmended { new_revision, .. } => {
-                    self.policy_revision = self.policy_revision.max(*new_revision);
+                KernelDomainEvent::PolicyAmended {
+                    new_revision,
+                    host_cap_bits,
+                    protected_paths,
+                    protected_branches,
+                    auto_continue,
+                    ..
+                } => self.policy.replay_amendment(
+                    *new_revision,
+                    PolicyChange {
+                        host_cap: host_cap_bits.map(CapSet),
+                        protected_paths: protected_paths.clone(),
+                        protected_branches: protected_branches.clone(),
+                        auto_continue: *auto_continue,
+                        ..Default::default()
+                    },
+                    ev.auth_method == Some(AuthMethod::Presence),
+                ),
+                KernelDomainEvent::StandingRuleCreated { rule } => {
+                    self.policy.replay_rule_created(rule.clone());
+                }
+                KernelDomainEvent::StandingRuleRevoked { rule_id } => {
+                    if let Principal::Human(user) = &ev.principal {
+                        let user = ade_proto::UserId(user.clone());
+                        self.policy.replay_rule_revoked(*rule_id, user, ev.timestamp_ms);
+                    }
                 }
                 _ => {}
             }
+            self.fold_attention(&ev.payload);
+            self.fold_budget(&ev);
+            self.fold_rules(&ev);
             self.event_log.push(ev);
         }
+        self.forfeit_interrupted_turns();
 
         for (ws_id, (repo_id, ws_state, gen, base_oid)) in replayed_ws {
             if ws_state != WorkspaceState::Absent {
@@ -829,6 +1022,7 @@ impl Kernel {
                     .register_replayed_quarantined(ws_id, repo_id, gen, base_oid);
             }
         }
+        self.restore_interrupted_workspaces();
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -871,7 +1065,7 @@ impl Kernel {
     #[allow(clippy::too_many_arguments)]
     fn build_envelope(
         &mut self,
-        principal: Principal,
+        actor: impl Into<ActorStamp>,
         target_ref: Option<TargetRef>,
         work_item_id: Option<WorkItemId>,
         attempt_id: Option<AttemptId>,
@@ -880,19 +1074,22 @@ impl Kernel {
         now_ms: u64,
         payload: KernelDomainEvent,
     ) -> EventEnvelope {
+        let actor = actor.into();
         let seq = self.next_seq;
         self.next_seq += 1;
         EventEnvelope {
             schema_version: EventEnvelope::CURRENT_SCHEMA_VERSION,
             event_id: seq,
             seq_id: seq,
-            command_id: None,
+            command_id: actor.command_id,
             causation_id: None,
             transaction_id: seq,
             span_id: SpanId(seq),
             parent_span_id: None,
             correlation_id: None,
-            principal,
+            principal: actor.principal,
+            auth_method: actor.auth_method,
+            origin_mount_generation: Some(self.mount_generation),
             repo_id: self.repo_id,
             target_ref,
             work_item_id,
@@ -907,36 +1104,129 @@ impl Kernel {
     fn emit(&mut self, env: EventEnvelope) -> Result<(), KernelError> {
         // #16: WalStore::append_event updates `open_attentions` inside the same SQLite tx.
         self.wal.append_event(&env)?;
-        match &env.payload {
-            KernelDomainEvent::AttentionRaised { attention } => {
-                if let Some(aid) = attention.attempt_id.or(env.attempt_id) {
-                    self.open_attentions
-                        .entry(aid)
-                        .or_default()
-                        .insert(attention.dedupe_key.clone());
-                }
-            }
-            KernelDomainEvent::AttentionResolved { dedupe_key, .. } => {
-                if let Some(aid) = env.attempt_id {
-                    if let Some(set) = self.open_attentions.get_mut(&aid) {
-                        set.remove(dedupe_key);
-                        if set.is_empty() {
-                            self.open_attentions.remove(&aid);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        self.event_log.push(env.clone());
-        // Non-blocking send: slow read-plane consumers NEVER block kernel writes (T9).
-        let _ = self.events_tx.send(env);
+        self.record_already_persisted(env);
         Ok(())
     }
 
     fn record_already_persisted(&mut self, env: EventEnvelope) {
+        self.fold_attention(&env.payload);
+        self.fold_budget(&env);
+        self.fold_rules(&env);
         self.event_log.push(env.clone());
+        // Non-blocking send: slow read-plane consumers NEVER block kernel writes (T9).
         let _ = self.events_tx.send(env);
+    }
+
+    fn fold_attention(&mut self, payload: &KernelDomainEvent) {
+        match payload {
+            KernelDomainEvent::AttentionRaised { attention } => {
+                let prev = self.attention_index.get(&attention.key).copied();
+                self.attention_index.insert(
+                    attention.key.clone(),
+                    AttentionStatus::on_raised(prev, attention.key.kind),
+                );
+            }
+            KernelDomainEvent::AttentionResolved { key, .. } => {
+                if let Some(status) = self.attention_index.get_mut(key) {
+                    *status = AttentionStatus::Closed;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Keys that are open right now, as the kernel index sees them.
+    pub fn open_attention_keys(&self) -> impl Iterator<Item = &AttentionKey> {
+        self.attention_index
+            .iter()
+            .filter(|(_, st)| **st == AttentionStatus::Open)
+            .map(|(k, _)| k)
+    }
+
+    /// Key for raising a notice: the open occurrence if there is one, otherwise a fresh key.
+    /// Closed keys are frozen and never reused.
+    fn attention_key(
+        &self,
+        scope: AttentionScope,
+        kind: AttentionKind,
+        subject: &str,
+    ) -> AttentionKey {
+        (1u64..)
+            .map(|n| AttentionKey::occurrence(scope, kind, subject, n))
+            .find(|k| self.attention_index.get(k) != Some(&AttentionStatus::Closed))
+            .expect("occurrence counter is unbounded")
+    }
+
+    fn open_attention_key(
+        &self,
+        scope: AttentionScope,
+        kind: AttentionKind,
+        subject: &str,
+    ) -> Option<AttentionKey> {
+        let key = self.attention_key(scope, kind, subject);
+        self.attention_index.contains_key(&key).then_some(key)
+    }
+
+    fn has_open_approval(&self, attempt_id: AttemptId) -> bool {
+        self.open_attention_keys().any(|k| {
+            k.scope == AttentionScope::Attempt(attempt_id)
+                && (k.kind == AttentionKind::Approval
+                    || (k.kind == AttentionKind::Legacy && k.local_id.starts_with("approval:")))
+        })
+    }
+
+    /// Reserves the ID of the next arbiter command. IDs seen in the WAL are never handed out again.
+    pub fn allocate_command_id(&mut self) -> u64 {
+        let id = self.next_command_id;
+        self.next_command_id += 1;
+        id
+    }
+
+    /// Accepts a human decision once: it must belong to this mount and to exactly `payload`, and
+    /// its command must not have authorized anything before (T4.7 a/b).
+    fn admit_human<C: ArbiterCommand>(
+        &mut self,
+        decision: &AuthenticatedHumanDecision<C>,
+        payload: &C,
+    ) -> Result<ActorStamp, KernelError> {
+        decision.verify_binding(
+            self.repo_instance_id.as_str(),
+            self.mount_generation,
+            payload,
+        )?;
+        if !self.consumed_commands.insert(decision.command_id()) {
+            return Err(KernelError::ReplayDetected(format!(
+                "arbiter command {} was already used",
+                decision.command_id()
+            )));
+        }
+        Ok(ActorStamp {
+            principal: Principal::Human(decision.user().0.clone()),
+            command_id: Some(decision.command_id()),
+            auth_method: Some(decision.auth_method()),
+        })
+    }
+
+    /// For entries that accept `Human` or `Kernel` authority. No entry accepts `Policy` yet.
+    fn admit_authority<C: ArbiterCommand>(
+        &mut self,
+        authority: &DecisionAuthority<C>,
+        payload: &C,
+    ) -> Result<ActorStamp, KernelError> {
+        match authority {
+            DecisionAuthority::Human(decision) => self.admit_human(decision, payload),
+            DecisionAuthority::Kernel(reason) => Ok(ActorStamp {
+                principal: Principal::Kernel,
+                command_id: match reason {
+                    KernelCleanupReason::SiblingSuperseded { command_id } => Some(*command_id),
+                    _ => None,
+                },
+                auth_method: None,
+            }),
+            DecisionAuthority::Policy(_) => Err(KernelError::InvalidState(
+                "policy authority is not accepted here".to_string(),
+            )),
+        }
     }
 
     fn hash_payload(title: &str) -> [u8; 32] {
@@ -945,6 +1235,7 @@ impl Kernel {
         h.finalize().into()
     }
 
+    /// Creates a root work item with the default budget and `spawn_budget` attempts.
     pub fn create_work_item(
         &mut self,
         title: impl Into<String>,
@@ -954,22 +1245,70 @@ impl Kernel {
         spawn_budget: u32,
         now_ms: u64,
     ) -> Result<WorkItemId, KernelError> {
-        let title = title.into();
-        let id = WorkItemId(self.next_work_id);
-        self.next_work_id += 1;
+        let budget = self.direct_budget(spawn_budget);
+        self.create_root_work_item(
+            NewWorkItem {
+                title: title.into(),
+                target_ref,
+                declared_trust: trust,
+                dependencies,
+                budget,
+                plan_id: None,
+                dispatch_origin: None,
+                deferred_launch: None,
+            },
+            now_ms,
+        )
+    }
 
-        for dep in &dependencies {
-            if !self.work_items.contains_key(dep) {
-                return Err(KernelError::NotFound(format!(
-                    "dependency work item {}",
-                    dep.0
-                )));
-            }
-            if self.reaches(*dep, id) {
-                return Err(KernelError::DagCycle(id.0));
+    /// Default budget for a work item created outside a dispatch plan.
+    pub fn direct_budget(&self, spawns: u32) -> RootBudget {
+        RootBudget {
+            spawns: u64::from(spawns),
+            ..self.root_budget_default
+        }
+    }
+
+    /// Only path that creates work items: dependency checks, trust fold (T4.4), plan total (B13)
+    /// and the initial budget apply to every caller and commit in one transaction.
+    pub fn create_root_work_item(
+        &mut self,
+        item: NewWorkItem,
+        now_ms: u64,
+    ) -> Result<WorkItemId, KernelError> {
+        let NewWorkItem {
+            title,
+            target_ref,
+            declared_trust,
+            dependencies,
+            budget,
+            plan_id,
+            dispatch_origin,
+            deferred_launch,
+        } = item;
+        if deferred_launch.is_some_and(|(n, _)| n == 0) {
+            return Err(KernelError::InvalidState(
+                "deferred launch candidate_count must be >= 1".to_string(),
+            ));
+        }
+        let target_ref = self.canonical_target(target_ref)?;
+        let id = WorkItemId(self.next_work_id);
+        let trust = self.fold_dependency_trust(declared_trust, &dependencies)?;
+        if dependencies.iter().any(|d| self.reaches(*d, id)) {
+            return Err(KernelError::DagCycle(id.0));
+        }
+        if let Some(plan_id) = plan_id {
+            let left = self
+                .budget
+                .plan_remaining(plan_id)
+                .ok_or_else(|| KernelError::NotFound(format!("dispatch plan {plan_id}")))?;
+            if let Some(detail) = budget.first_excess(left) {
+                return Err(KernelError::PlanBudgetExceeded { plan_id, detail });
             }
         }
-
+        if let Some(origin) = &dispatch_origin {
+            self.check_dispatch_origin(origin, plan_id)?;
+        }
         let deps_succeeded = dependencies.iter().all(|d| {
             self.work_items
                 .get(d)
@@ -981,28 +1320,10 @@ impl Kernel {
         } else {
             WorkState::Blocked
         };
+        self.next_work_id += 1;
         let payload_hash = Self::hash_payload(&title);
-        self.work_items.insert(
-            id,
-            WorkItemRecord {
-                id,
-                repo_id: self.repo_id,
-                target_ref: target_ref.clone(),
-                title: title.clone(),
-                state: init_state,
-                spec_revision: 1,
-                payload_hash,
-                trust,
-                dependencies: dependencies.clone(),
-                spawn_budget_remaining: spawn_budget,
-                winner_attempt_id: None,
-                completion_kind: None,
-                deferred_phase: None,
-                verify_recipe: None,
-            },
-        );
 
-        let e1 = self.build_envelope(
+        let mut envs = vec![self.build_envelope(
             Principal::Kernel,
             Some(target_ref.clone()),
             Some(id),
@@ -1011,30 +1332,125 @@ impl Kernel {
             1,
             now_ms,
             KernelDomainEvent::WorkItemCreated {
+                title: title.clone(),
+                spec_revision: 1,
+                payload_hash,
+                trust,
+                dependencies: dependencies.clone(),
+                root_budget: Some(budget),
+                plan_id,
+                dispatch_origin: dispatch_origin.clone(),
+            },
+        )];
+        if let Some((candidate_count, verify_recipe_digest)) = deferred_launch {
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(id),
+                None,
+                1,
+                1,
+                now_ms,
+                KernelDomainEvent::DeferredLaunchRecorded {
+                    phase: DeferredLaunchPhase::Pending,
+                    candidate_count,
+                    verify_recipe_digest,
+                },
+            ));
+        }
+        // #12/#21: Dependency-free items must be Runnable for WAL replay and DagProjector too.
+        if deferred_launch.is_none() || init_state == WorkState::Runnable {
+            envs.push(self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(id),
+                None,
+                1,
+                2,
+                now_ms,
+                KernelDomainEvent::WorkStateChanged {
+                    from: WorkState::Blocked,
+                    to: init_state,
+                    winner_attempt_id: None,
+                },
+            ));
+        }
+        match deferred_launch {
+            Some((candidate_count, verify_recipe_digest)) => {
+                let tx_id = envs[0].seq_id;
+                for env in &mut envs {
+                    env.transaction_id = tx_id;
+                }
+                self.wal.record_deferred_work_item_atomic(
+                    id.0,
+                    candidate_count,
+                    u32::try_from(budget.spawns).unwrap_or(u32::MAX),
+                    verify_recipe_digest,
+                    &envs,
+                )?;
+                for env in envs {
+                    self.record_already_persisted(env);
+                }
+            }
+            None => self.append_atomic(envs)?,
+        }
+        self.policy.track_target(&target_ref);
+        self.work_items.insert(
+            id,
+            WorkItemRecord {
+                id,
+                repo_id: self.repo_id,
+                target_ref,
                 title,
+                state: init_state,
                 spec_revision: 1,
                 payload_hash,
                 trust,
                 dependencies,
-            },
-        );
-        self.emit(e1)?;
-        let e2 = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref),
-            Some(id),
-            None,
-            1,
-            2,
-            now_ms,
-            KernelDomainEvent::WorkStateChanged {
-                from: WorkState::Blocked,
-                to: init_state,
                 winner_attempt_id: None,
+                completion_kind: None,
+                deferred_phase: deferred_launch.map(|_| DeferredLaunchPhase::Pending),
+                verify_recipe: None,
+                dispatch_origin,
             },
         );
-        self.emit(e2)?;
         Ok(id)
+    }
+
+    /// A claimed dispatcher must match the accepted plan the item is paid from (B05).
+    fn check_dispatch_origin(
+        &self,
+        origin: &DispatchOrigin,
+        plan_id: Option<u64>,
+    ) -> Result<(), KernelError> {
+        let owner_exists = origin
+            .owner_work_item_id
+            .is_none_or(|w| self.work_items.contains_key(&w));
+        if plan_id != Some(origin.plan_id)
+            || self.budget.plan_digest(origin.plan_id) != Some(origin.plan_digest)
+            || origin.owner_bot_id.0.trim().is_empty()
+            || !(1..self.next_command_id).contains(&origin.origin_command_id)
+            || !owner_exists
+        {
+            return Err(KernelError::InvalidState(
+                "dispatch origin does not match an accepted plan".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Branch a merge into `target_ref` would really change. Refuses names that differ from an
+    /// existing or a protected branch only in letter case (B20).
+    fn canonical_target(&self, target_ref: TargetRef) -> Result<TargetRef, KernelError> {
+        if ade_policy::is_protected_branch_alias(&target_ref.0, self.policy.protected_branches()) {
+            return Err(KernelError::InvalidState(format!(
+                "target {} is a case-only alias of a protected branch",
+                target_ref.0
+            )));
+        }
+        let resolved = resolve_branch_ref(&self.authoritative_repo, &target_ref.0)?;
+        let same = resolved.strip_prefix("refs/heads/") == Some(target_ref.0.as_str());
+        Ok(if same { target_ref } else { TargetRef(resolved) })
     }
 
     fn reaches(&self, start: WorkItemId, target: WorkItemId) -> bool {
@@ -1119,6 +1535,11 @@ impl Kernel {
                 now_ms,
                 KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
+                        key: self.attention_key(
+                            AttentionScope::WorkItem(*dep_id),
+                            AttentionKind::DependencyUnsatisfiable,
+                            &work_item_id.0.to_string(),
+                        ),
                         dedupe_key: format!("dep-unsatisfiable:{}:{}", dep_id.0, work_item_id.0),
                         reason: WaitReason::DependencyFailure,
                         blocking: true,
@@ -1199,7 +1620,7 @@ impl Kernel {
         let (spec_rev, target_ref) = {
             let w = self
                 .work_items
-                .get_mut(&work_item_id)
+                .get(&work_item_id)
                 .ok_or_else(|| KernelError::NotFound(format!("work item {}", work_item_id.0)))?;
             if w.winner_attempt_id.is_some() || w.state.is_terminal() {
                 return Err(KernelError::WinnerAlreadySelected(work_item_id.0));
@@ -1216,10 +1637,10 @@ impl Kernel {
                     work_item_id.0
                 )));
             }
-            if w.spawn_budget_remaining == 0 {
+            // The persisted `AttemptCreated` event deducts the spawn.
+            if self.budget.available(work_item_id).spawns == 0 {
                 return Err(KernelError::SpawnBudgetExhausted(work_item_id.0));
             }
-            w.spawn_budget_remaining -= 1;
             (w.spec_revision, w.target_ref.clone())
         };
 
@@ -1267,7 +1688,9 @@ impl Kernel {
                 session_ref: None,
                 approved_protected_proof: None,
                 delegation_gen: DelegationGen(1),
-                child_delegation_gen: None,
+                child_delegation_gen: parent_attempt_id
+                    .and_then(|pid| self.attempts.get(&pid))
+                    .map(|p| p.delegation_gen),
                 execution_trust: {
                     let work_trust = self
                         .work_items
@@ -1283,6 +1706,15 @@ impl Kernel {
                 active_turn_id: None,
                 active_driver_instance_id: None,
                 last_yielded_turn_id: None,
+                max_consecutive_failures: MAX_CONSECUTIVE_FAILURES,
+                no_progress: NoProgress::default(),
+                published_digests: BTreeSet::new(),
+                published_since_settle: false,
+                interruption: None,
+                resume_count: 0,
+                last_turn_tree: None,
+                turn_from_human: false,
+                awaits_resumed_children: false,
             },
         );
 
@@ -1366,7 +1798,9 @@ impl Kernel {
     ///   WITHOUT decrementing failure or cooldown budgets.
     /// - `cooldown_retries_used < max_cooldown_retries && now_ms < cooldown_deadline_ms`:
     ///   transitions to `Cooldown` (releasing execution slot per T6).
-    /// - Otherwise: transitions to `WaitingHuman` + `AttentionRequired(RateLimitExhausted)`.
+    /// - Otherwise: the attempt is interrupted (B15). It never fails because of a transport limit.
+    ///
+    /// The driver process must have stopped, except for `auth_expired`.
     pub fn handle_rate_limit_or_offline(
         &mut self,
         attempt_id: AttemptId,
@@ -1375,6 +1809,20 @@ impl Kernel {
         retry_after_ms: Option<u64>,
         now_ms: u64,
     ) -> Result<AttemptState, KernelError> {
+        self.handle_transport_limit(attempt_id, reason, auth_expired, retry_after_ms, None, now_ms)
+    }
+
+    /// Same as [`Self::handle_rate_limit_or_offline`], with the usage of the turn that ended.
+    pub fn handle_transport_limit(
+        &mut self,
+        attempt_id: AttemptId,
+        reason: &str,
+        auth_expired: bool,
+        retry_after_ms: Option<u64>,
+        turn: Option<(u64, TurnUsage)>,
+        now_ms: u64,
+    ) -> Result<AttemptState, KernelError> {
+        self.ensure_not_interrupted(attempt_id)?;
         let (wid, target_ref, from_state, rev_from, epoch, can_cooldown) = {
             let a = self
                 .attempts
@@ -1432,6 +1880,11 @@ impl Kernel {
                 now_ms,
                 KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
+                        key: self.attention_key(
+                            AttentionScope::Attempt(attempt_id),
+                            AttentionKind::AuthExpired,
+                            "",
+                        ),
                         dedupe_key: format!("auth-expired:{}", attempt_id.0),
                         reason: WaitReason::AuthExpired,
                         blocking: true,
@@ -1467,60 +1920,20 @@ impl Kernel {
                     from: from_state,
                     to: AttemptState::Cooldown,
                     epoch,
-                    reason: Some(WaitReason::RateLimitExhausted),
+                    reason: None,
                 },
             );
             self.emit(e_st)?;
-            let _ = retry_after_ms;
             return Ok(AttemptState::Cooldown);
         }
 
-        {
-            let a = self.attempts.get_mut(&attempt_id).unwrap();
-            a.state = AttemptState::WaitingHuman;
-            a.state_revision = rev_to;
-        }
-        let e_st = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref.clone()),
-            Some(wid),
-            Some(attempt_id),
-            rev_from,
-            rev_to,
-            now_ms,
-            KernelDomainEvent::AttemptStateChanged {
-                from: from_state,
-                to: AttemptState::WaitingHuman,
-                epoch,
-                reason: Some(WaitReason::RateLimitExhausted),
-            },
-        );
-        self.emit(e_st)?;
-        let e_att = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref),
-            Some(wid),
-            Some(attempt_id),
-            rev_to,
-            rev_to,
-            now_ms,
-            KernelDomainEvent::AttentionRaised {
-                attention: AttentionRequired {
-                    dedupe_key: format!("rate-limit-exhausted:{}", attempt_id.0),
-                    reason: WaitReason::RateLimitExhausted,
-                    blocking: true,
-                    work_item_id: Some(wid),
-                    attempt_id: Some(attempt_id),
-                    request_id: None,
-                    summary: format!(
-                        "Rate limit / offline cooldown exhausted ({reason}); retry_after_ms={retry_after_ms:?}"
-                    ),
-                    manifest_digest_hex: None,
-                    protected_paths: Vec::new(),
-                },
-            },
-        );
-        self.emit(e_att)?;
+        let cause = InterruptionCause {
+            reason: InterruptionReason::CooldownExhausted,
+            exit_status: None,
+            retry_after_ms,
+            raw_cause: reason.to_string(),
+        };
+        self.interrupt_attempt(attempt_id, cause, turn, true, now_ms)?;
         Ok(AttemptState::WaitingHuman)
     }
 
@@ -1535,6 +1948,7 @@ impl Kernel {
         native_resume_ok: bool,
         now_ms: u64,
     ) -> Result<ResumeStrategy, KernelError> {
+        self.ensure_not_interrupted(attempt_id)?;
         let (
             wid,
             target_ref,
@@ -1543,7 +1957,7 @@ impl Kernel {
             rev_from,
             epoch,
             session_ref,
-            within_budget,
+            admitted_amount,
             spec_rev,
             base_oid,
             cand_oid,
@@ -1563,7 +1977,7 @@ impl Kernel {
                 )));
             }
             let w = self.work_items.get(&a.work_item_id).unwrap();
-            let within = a.active_wall_ms < a.active_wall_timeout_ms && a.turns_used < a.max_turns;
+            let turn = self.plan_turn(attempt_id, self.attempt_turn_kind(attempt_id), true).ok();
             (
                 w.id,
                 w.target_ref.clone(),
@@ -1572,7 +1986,7 @@ impl Kernel {
                 a.state_revision,
                 a.epoch,
                 a.session_ref.clone(),
-                within,
+                turn,
                 a.spec_revision,
                 a.base_oid.clone(),
                 a.candidate_oid.clone(),
@@ -1581,7 +1995,7 @@ impl Kernel {
         };
 
         let rev_to = rev_from + 1;
-        if !within_budget {
+        let Some(turn_amount) = admitted_amount else {
             {
                 let a = self.attempts.get_mut(&attempt_id).unwrap();
                 a.state = AttemptState::WaitingHuman;
@@ -1613,6 +2027,11 @@ impl Kernel {
                 now_ms,
                 KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
+                        key: self.attention_key(
+                            AttentionScope::Attempt(attempt_id),
+                            AttentionKind::BudgetExhausted,
+                            "",
+                        ),
                         dedupe_key: format!("resume-escalate:{}", attempt_id.0),
                         reason: WaitReason::BudgetExhausted,
                         blocking: true,
@@ -1628,15 +2047,12 @@ impl Kernel {
             );
             self.emit(e_att)?;
             return Ok(ResumeStrategy::EscalateToHuman);
-        }
+        };
+        let turn_kind = self.attempt_turn_kind(attempt_id);
+        let e_budget = self.reservation_event(attempt_id, turn_kind, true, turn_amount, now_ms);
 
         if native_resume_ok {
             if let Some(sref) = session_ref {
-                {
-                    let a = self.attempts.get_mut(&attempt_id).unwrap();
-                    a.state = AttemptState::Executing;
-                    a.state_revision = rev_to;
-                }
                 let e_st = self.build_envelope(
                     Principal::Kernel,
                     Some(target_ref),
@@ -1652,17 +2068,17 @@ impl Kernel {
                         reason: None,
                     },
                 );
-                self.emit(e_st)?;
+                self.append_atomic(vec![e_budget, e_st])?;
+                {
+                    let a = self.attempts.get_mut(&attempt_id).unwrap();
+                    a.state = AttemptState::Executing;
+                    a.state_revision = rev_to;
+                }
                 self.sync_work_item_running(wid, attempt_id, now_ms)?;
                 return Ok(ResumeStrategy::NativeSessionResume(sref));
             }
         }
 
-        {
-            let a = self.attempts.get_mut(&attempt_id).unwrap();
-            a.state = AttemptState::Executing;
-            a.state_revision = rev_to;
-        }
         let e_st = self.build_envelope(
             Principal::Kernel,
             Some(target_ref),
@@ -1678,7 +2094,12 @@ impl Kernel {
                 reason: None,
             },
         );
-        self.emit(e_st)?;
+        self.append_atomic(vec![e_budget, e_st])?;
+        {
+            let a = self.attempts.get_mut(&attempt_id).unwrap();
+            a.state = AttemptState::Executing;
+            a.state_revision = rev_to;
+        }
         self.sync_work_item_running(wid, attempt_id, now_ms)?;
         let diff_excerpt: String = last_diff
             .unwrap_or_default()
@@ -1827,7 +2248,7 @@ impl Kernel {
                 .attempts
                 .get(&attempt_id)
                 .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
-            if a.state.is_terminal() {
+            if a.state.is_terminal() || self.current_interruption(attempt_id).is_some() {
                 return Ok(());
             }
             let w = self.work_items.get(&a.work_item_id).unwrap();
@@ -1870,6 +2291,11 @@ impl Kernel {
             now_ms,
             KernelDomainEvent::AttentionRaised {
                 attention: AttentionRequired {
+                    key: self.attention_key(
+                        AttentionScope::Attempt(attempt_id),
+                        AttentionKind::DriverEscalation,
+                        dedupe_prefix,
+                    ),
                     dedupe_key: format!("{dedupe_prefix}:{}", attempt_id.0),
                     reason,
                     blocking: true,
@@ -1893,7 +2319,6 @@ impl Kernel {
         &mut self,
         attempt_id: AttemptId,
         summary_note: &str,
-        sandbox_tier: SandboxTier,
         now_ms: u64,
     ) -> Result<Vec<String>, KernelError> {
         let (wid, target_ref, ws_id, base_oid, rev_from, epoch, state) = {
@@ -1952,7 +2377,7 @@ impl Kernel {
             &format!("attempt-{}", attempt_id.0),
         )?;
         let protected_hits =
-            ade_policy::find_protected_paths(&fetched.changed_paths, &self.extra_recipe_paths);
+            ade_policy::find_protected_paths(&fetched.changed_paths, self.policy.protected_paths());
         let safe_diff = sanitize_diff_for_event(&fetched.diff_text);
 
         // F-10: Persist DiffUpdated to WAL BEFORE mutating visible in-memory Attempt fields.
@@ -1997,10 +2422,12 @@ impl Kernel {
                 tree_oid: fetched.tree_oid.clone(),
                 target_resource: target_ref.0.clone(),
                 expected_old: Some(base_oid),
-                policy_revision: self.policy_revision,
+                policy_deps: self.action_policy_deps(attempt_id)?,
                 affected_paths: protected_hits.clone(),
+                identity: Default::default(),
             };
-            let _ = self.request_action(attempt_id, manifest, sandbox_tier, now_ms)?;
+            let note = bound_attention_note(summary_note);
+            let _ = self.request_action_with_note(attempt_id, manifest, Some(note), now_ms)?;
             self.sync_work_item_waiting_human(wid, attempt_id, now_ms)?;
         } else {
             let rev_to = rev_from + 1;
@@ -2035,6 +2462,11 @@ impl Kernel {
                 now_ms,
                 KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
+                        key: self.attention_key(
+                            AttentionScope::Attempt(attempt_id),
+                            AttentionKind::ReviewReady,
+                            "",
+                        ),
                         dedupe_key: format!("review-ready:{}", attempt_id.0),
                         reason: WaitReason::Approval,
                         blocking: false,
@@ -2080,6 +2512,11 @@ impl Kernel {
             .ok_or_else(|| KernelError::NotFound(format!("work item {}", work_item_id.0)))?
             .target_ref
             .clone();
+        let key = self.attention_key(
+            AttentionScope::WorkItem(work_item_id),
+            AttentionKind::DispatchBlocked,
+            &dedupe_key,
+        );
         let e_att = self.build_envelope(
             Principal::Kernel,
             Some(target_ref),
@@ -2090,6 +2527,7 @@ impl Kernel {
             now_ms,
             KernelDomainEvent::AttentionRaised {
                 attention: AttentionRequired {
+                    key,
                     dedupe_key,
                     reason,
                     blocking: true,
@@ -2104,79 +2542,6 @@ impl Kernel {
         );
         self.emit(e_att)?;
         Ok(())
-    }
-
-    pub fn issue_scoped_grant(
-        &mut self,
-        decision: &AuthenticatedHumanDecision,
-        action_class: ActionClass,
-        target_pattern: String,
-        max_uses: u32,
-        expires_at_ms: u64,
-        now_ms: u64,
-    ) -> Result<GrantId, KernelError> {
-        let gid = GrantId(self.next_grant_id);
-        self.next_grant_id += 1;
-        let grant = ScopedGrant::new(
-            gid,
-            action_class,
-            target_pattern.clone(),
-            max_uses,
-            expires_at_ms,
-            self.policy_revision,
-            Principal::Human(decision.principal().to_string()),
-            &self.protected_branch_patterns,
-        )?;
-        let env = self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
-            None,
-            None,
-            None,
-            self.policy_revision,
-            self.policy_revision,
-            now_ms,
-            KernelDomainEvent::ScopedGrantIssued {
-                grant_id: gid,
-                action_class,
-                target_pattern,
-                max_uses,
-                expires_at_ms,
-                policy_revision: self.policy_revision,
-            },
-        );
-        self.wal.persist_scoped_grant(&grant, &env)?;
-        self.record_already_persisted(env);
-        self.grants.push(grant);
-        Ok(gid)
-    }
-
-    pub fn amend_policy(
-        &mut self,
-        decision: &AuthenticatedHumanDecision,
-        proof: &PolicyAmendmentProof,
-        summary: String,
-        now_ms: u64,
-    ) -> Result<u64, KernelError> {
-        let _delta = proof.validate(self.policy_revision)?;
-        let old_rev = self.policy_revision;
-        let new_rev = old_rev + 1;
-        self.policy_revision = new_rev;
-        let env = self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
-            None,
-            None,
-            None,
-            old_rev,
-            new_rev,
-            now_ms,
-            KernelDomainEvent::PolicyAmended {
-                old_revision: old_rev,
-                new_revision: new_rev,
-                summary,
-            },
-        );
-        self.emit(env)?;
-        Ok(new_rev)
     }
 
     /// Provisions an isolated `GIT_DIR` workspace and acquires an unforgeable `ExclusiveWorktreeLease`.
@@ -2207,6 +2572,12 @@ impl Kernel {
             }
             (a.work_item_id, a.epoch, w.target_ref.clone())
         };
+        // B11: without budget for a whole turn nothing is provisioned.
+        let turn_kind = self.attempt_turn_kind(attempt_id);
+        let turn_amount = match self.plan_turn(attempt_id, turn_kind, true) {
+            Ok(amount) => amount,
+            Err(e) => return Err(self.refuse_turn(attempt_id, e, now_ms)),
+        };
 
         let branch = format!("ade/attempt-{}", attempt_id.0);
         let ws_id = self
@@ -2214,68 +2585,56 @@ impl Kernel {
             .provision(self.repo_id, &self.authoritative_repo, &branch)?;
         let lease = self
             .workspaces
-            .acquire_lease(ws_id, Principal::Attempt(attempt_id), epoch)?;
+            .acquire_lease(ws_id, LeaseHolder::Attempt(attempt_id), epoch)?;
         let ws_path = lease.path().to_path_buf();
         let gen = lease.generation();
         let base_oid = self.workspaces.base_oid(ws_id).unwrap_or("").to_string();
         self.active_leases.insert(attempt_id, lease);
 
-        let rev_from;
-        let rev_to;
-        {
-            let a = self.attempts.get_mut(&attempt_id).unwrap();
-            rev_from = a.state_revision;
-            rev_to = rev_from + 1;
-            a.state_revision = rev_to;
-            a.state = AttemptState::Executing;
-            a.workspace_id = Some(ws_id);
-            a.initial_base_oid = Some(base_oid.clone());
-            a.base_oid = Some(base_oid.clone());
-        }
+        let rev_from = self.attempts[&attempt_id].state_revision;
+        let rev_to = rev_from + 1;
         let prev_work_state = self
             .work_items
             .get(&wid)
             .map(|w| w.state)
             .unwrap_or(WorkState::Runnable);
-        if let Some(w) = self.work_items.get_mut(&wid) {
-            w.state = WorkState::Running;
-        }
 
-        let e_ws = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref.clone()),
-            Some(wid),
-            Some(attempt_id),
-            rev_from,
-            rev_to,
-            now_ms,
-            KernelDomainEvent::WorkspaceTransitioned {
-                workspace_id: ws_id,
-                from: WorkspaceState::Idle,
-                to: WorkspaceState::Leased,
-                generation: gen,
-                base_oid: Some(base_oid),
-            },
-        );
-        self.emit(e_ws)?;
-        let e_st = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref.clone()),
-            Some(wid),
-            Some(attempt_id),
-            rev_to,
-            rev_to,
-            now_ms,
-            KernelDomainEvent::AttemptStateChanged {
-                from: AttemptState::Queued,
-                to: AttemptState::Executing,
-                epoch,
-                reason: None,
-            },
-        );
-        self.emit(e_st)?;
+        let mut envs = vec![
+            self.reservation_event(attempt_id, turn_kind, true, turn_amount, now_ms),
+            self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_from,
+                rev_to,
+                now_ms,
+                KernelDomainEvent::WorkspaceTransitioned {
+                    workspace_id: ws_id,
+                    from: WorkspaceState::Idle,
+                    to: WorkspaceState::Leased,
+                    generation: gen,
+                    base_oid: Some(base_oid.clone()),
+                },
+            ),
+            self.build_envelope(
+                Principal::Kernel,
+                Some(target_ref.clone()),
+                Some(wid),
+                Some(attempt_id),
+                rev_to,
+                rev_to,
+                now_ms,
+                KernelDomainEvent::AttemptStateChanged {
+                    from: AttemptState::Queued,
+                    to: AttemptState::Executing,
+                    epoch,
+                    reason: None,
+                },
+            ),
+        ];
         if prev_work_state != WorkState::Running {
-            let e_work = self.build_envelope(
+            envs.push(self.build_envelope(
                 Principal::Kernel,
                 Some(target_ref),
                 Some(wid),
@@ -2288,8 +2647,18 @@ impl Kernel {
                     to: WorkState::Running,
                     winner_attempt_id: None,
                 },
-            );
-            self.emit(e_work)?;
+            ));
+        }
+        self.append_atomic(envs)?;
+        if let Some(a) = self.attempts.get_mut(&attempt_id) {
+            a.state_revision = rev_to;
+            a.state = AttemptState::Executing;
+            a.workspace_id = Some(ws_id);
+            a.initial_base_oid = Some(base_oid.clone());
+            a.base_oid = Some(base_oid);
+        }
+        if let Some(w) = self.work_items.get_mut(&wid) {
+            w.state = WorkState::Running;
         }
         Ok((ws_id, ws_path))
     }
@@ -2300,245 +2669,26 @@ impl Kernel {
         id
     }
 
-    /// Evaluates a capability request: either atomically deducts an eligible `ScopedGrant` (`Tx1`),
-    /// or freezes the Attempt in `WaitingHuman(Approval)` and posts `AttentionRequired` to inbox.
-    #[allow(clippy::too_many_arguments)]
-    pub fn request_action(
-        &mut self,
-        attempt_id: AttemptId,
-        manifest: ActionManifest,
-        sandbox_tier: SandboxTier,
-        now_ms: u64,
-    ) -> Result<Option<EffectId>, KernelError> {
-        let (wid, trust, target_ref, rev_from) = {
-            let a = self
-                .attempts
-                .get(&attempt_id)
-                .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
-            if a.state != AttemptState::Executing {
-                return Err(KernelError::InvalidState(format!(
-                    "attempt {} must be Executing",
-                    attempt_id.0
-                )));
-            }
-            let w = self.work_items.get(&a.work_item_id).unwrap();
-            let eff_trust = TrustLevel::min_trust(w.trust, a.execution_trust);
-            (w.id, eff_trust, w.target_ref.clone(), a.state_revision)
-        };
-
-        let eff_cap = self.cap_tree.effective_cap(attempt_id)?;
-        let decision = {
-            let ctx = PolicyEvalContext {
-                effective_cap: eff_cap,
-                trust,
-                sandbox_tier,
-                policy_revision: self.policy_revision,
-                now_ms,
-                protected_branch_patterns: &self.protected_branch_patterns,
-                extra_recipe_paths: &self.extra_recipe_paths,
-                grants: &self.grants,
-            };
-            evaluate_action(&manifest, &ctx)
-        };
-
-        match decision {
-            AuthorizationDecision::AuthorizedByScopedGrant { grant_id, .. } => {
-                let effect_id = EffectId(self.next_effect_id);
-                self.next_effect_id += 1;
-                let ef = EffectRecord {
-                    effect_id,
-                    attempt_id,
-                    action_class: manifest.action_class,
-                    target_resource: manifest.target_resource.clone(),
-                    operation_id: format!("op-{}-{}", attempt_id.0, effect_id.0),
-                    phase: EffectPhase::Intent,
-                    detail: format!("scoped grant {}", grant_id.0),
-                };
-                let seq = self.next_seq;
-                self.next_seq += 1;
-                let grant_idx = self
-                    .grants
-                    .iter()
-                    .position(|g| g.grant_id == grant_id)
-                    .ok_or_else(|| KernelError::NotFound(format!("grant {}", grant_id.0)))?;
-                let env = EventEnvelope {
-                    schema_version: EventEnvelope::CURRENT_SCHEMA_VERSION,
-                    event_id: seq,
-                    seq_id: seq,
-                    command_id: None,
-                    causation_id: None,
-                    transaction_id: seq,
-                    span_id: SpanId(seq),
-                    parent_span_id: None,
-                    correlation_id: None,
-                    principal: Principal::Kernel,
-                    repo_id: self.repo_id,
-                    target_ref: Some(target_ref),
-                    work_item_id: Some(wid),
-                    attempt_id: Some(attempt_id),
-                    state_revision_from: rev_from,
-                    state_revision_to: rev_from,
-                    timestamp_ms: now_ms,
-                    payload: KernelDomainEvent::ScopedGrantUsedAndEffectIntent {
-                        grant_id,
-                        effect_id,
-                        action_class: manifest.action_class,
-                        target_resource: manifest.target_resource.clone(),
-                        remaining_uses: self.grants[grant_idx].remaining_uses.saturating_sub(1),
-                    },
-                };
-                self.wal.tx1_deduct_scoped_grant_and_record_intent(
-                    &mut self.grants[grant_idx],
-                    manifest.action_class,
-                    eff_cap,
-                    &manifest.target_resource,
-                    self.policy_revision,
-                    now_ms,
-                    &self.protected_branch_patterns,
-                    &ef,
-                    &env,
-                )?;
-                self.record_already_persisted(env);
-                Ok(Some(effect_id))
-            }
-            AuthorizationDecision::RequireHumanApproval { reason, .. }
-            | AuthorizationDecision::Deny { reason } => {
-                // F-02: Capture authoritative T1 working tree OID at request_action time
-                // so approve_one_shot can reject any TOCTOU tree mutation between request & approval!
-                let live_tree = self
-                    .attempts
-                    .get(&attempt_id)
-                    .and_then(|a| a.workspace_id)
-                    .and_then(|ws| self.workspaces.path(ws))
-                    .and_then(|p| compute_working_tree_oid(p).ok());
-                let manifest_is_hex_oid = manifest.tree_oid.len() == 40
-                    && manifest.tree_oid.chars().all(|c| c.is_ascii_hexdigit());
-                if manifest_is_hex_oid {
-                    if let Some(ref lt) = live_tree {
-                        if lt != &manifest.tree_oid {
-                            return Err(KernelError::InvalidState(
-                                "manifest tree_oid does not match live workspace tree".to_string(),
-                            ));
-                        }
-                    }
-                }
-                let frozen_t1_tree = if manifest_is_hex_oid {
-                    manifest.tree_oid.clone()
-                } else {
-                    live_tree.unwrap_or_else(|| manifest.tree_oid.clone())
-                };
-
-                let protected_paths = ade_policy::find_protected_paths(
-                    &manifest.affected_paths,
-                    &self.extra_recipe_paths,
-                );
-                let digest_hex = manifest.canonical_digest_hex();
-                let req_id = manifest.request_id;
-                let rev_to = rev_from + 1;
-                {
-                    let a = self.attempts.get_mut(&attempt_id).unwrap();
-                    a.state = AttemptState::WaitingHuman;
-                    a.state_revision = rev_to;
-                    a.pending_manifest = Some(manifest.clone());
-                    a.pending_approval_tree_oid = Some(frozen_t1_tree);
-                }
-                let e_req = self.build_envelope(
-                    Principal::Attempt(attempt_id),
-                    Some(target_ref.clone()),
-                    Some(wid),
-                    Some(attempt_id),
-                    rev_from,
-                    rev_to,
-                    now_ms,
-                    KernelDomainEvent::ApprovalRequested {
-                        request_id: req_id,
-                        manifest,
-                        protected_paths: protected_paths.clone(),
-                    },
-                );
-                self.emit(e_req)?;
-                let e_att = self.build_envelope(
-                    Principal::Kernel,
-                    Some(target_ref),
-                    Some(wid),
-                    Some(attempt_id),
-                    rev_to,
-                    rev_to,
-                    now_ms,
-                    KernelDomainEvent::AttentionRaised {
-                        attention: AttentionRequired {
-                            dedupe_key: format!("approval:{}:{}", attempt_id.0, req_id.0),
-                            reason: WaitReason::Approval,
-                            blocking: true,
-                            work_item_id: Some(wid),
-                            attempt_id: Some(attempt_id),
-                            request_id: Some(req_id),
-                            summary: reason,
-                            manifest_digest_hex: Some(digest_hex),
-                            protected_paths,
-                        },
-                    },
-                );
-                self.emit(e_att)?;
-                Ok(None)
-            }
-            AuthorizationDecision::AutoAllow { .. } => {
-                let effect_id = EffectId(self.next_effect_id);
-                self.next_effect_id += 1;
-                let ef = EffectRecord {
-                    effect_id,
-                    attempt_id,
-                    action_class: manifest.action_class,
-                    target_resource: manifest.target_resource.clone(),
-                    operation_id: format!("op-{}-{}", attempt_id.0, effect_id.0),
-                    phase: EffectPhase::Intent,
-                    detail: "auto-allowed low-risk write".to_string(),
-                };
-                let seq = self.next_seq;
-                self.next_seq += 1;
-                let env = EventEnvelope {
-                    schema_version: EventEnvelope::CURRENT_SCHEMA_VERSION,
-                    event_id: seq,
-                    seq_id: seq,
-                    command_id: None,
-                    causation_id: None,
-                    transaction_id: seq,
-                    span_id: SpanId(seq),
-                    parent_span_id: None,
-                    correlation_id: None,
-                    principal: Principal::Kernel,
-                    repo_id: self.repo_id,
-                    target_ref: Some(target_ref),
-                    work_item_id: Some(wid),
-                    attempt_id: Some(attempt_id),
-                    state_revision_from: rev_from,
-                    state_revision_to: rev_from,
-                    timestamp_ms: now_ms,
-                    payload: KernelDomainEvent::EffectPhaseChanged {
-                        effect_id,
-                        from: EffectPhase::Intent,
-                        to: EffectPhase::Intent,
-                        detail: "auto-allow intent".to_string(),
-                    },
-                };
-                self.wal.tx1_record_auto_allow_intent(&ef, &env)?;
-                self.record_already_persisted(env);
-                Ok(Some(effect_id))
-            }
-        }
-    }
-
     /// Authenticated human OneShotApproval: mints single-use `ApprovalToken`, atomically consumes
     /// it in `Tx1` alongside `EffectRecord(Intent)`, binds the exact workspace tree/base/policy/lease
     /// proof (F-02), and returns the Attempt strictly to `Executing`.
     pub fn approve_one_shot(
         &mut self,
-        decision: &AuthenticatedHumanDecision,
+        decision: AuthenticatedHumanDecision<arbiter::ApproveOneShot>,
         attempt_id: AttemptId,
         request_id: RequestId,
         expires_at_ms: u64,
         now_ms: u64,
     ) -> Result<EffectId, KernelError> {
+        self.ensure_not_interrupted(attempt_id)?;
+        let human = self.admit_human(
+            &decision,
+            &arbiter::ApproveOneShot {
+                attempt_id,
+                request_id,
+                expires_at_ms,
+            },
+        )?;
         let (wid, target_ref, rev_from, manifest, ws_id_opt, base_oid_opt, expected_t1_opt) = {
             let a = self
                 .attempts
@@ -2569,6 +2719,8 @@ impl Kernel {
             )
         };
 
+        self.recheck_before_approval(&manifest, now_ms)?;
+
         // F-02 TOCTOU check: verify live working tree STILL equals manifest T1 captured at request_action!
         // NEVER silently rebind to a mutated T2!
         let expected_t1 = expected_t1_opt.unwrap_or_else(|| manifest.tree_oid.clone());
@@ -2586,12 +2738,17 @@ impl Kernel {
             }
         }
 
+        let card = self.build_card(&manifest, now_ms)?;
+        if !card.offered_tiers.contains(&ApprovalTier::Once) {
+            return Err(KernelError::TierNotOffered(ApprovalTier::Once));
+        }
+        let approver = decision.user().0.clone();
         let token_id = TokenId(self.next_token_id);
         self.next_token_id += 1;
-        let tok = arbiter::mint_token(decision, token_id, &manifest, expires_at_ms);
+        let tok = arbiter::mint_token(decision, token_id, &manifest, expires_at_ms)?;
 
-        let e_issue = self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
+        let mut e_issue = self.build_envelope(
+            human.clone(),
             Some(target_ref.clone()),
             Some(wid),
             Some(attempt_id),
@@ -2602,56 +2759,56 @@ impl Kernel {
                 token_id,
                 request_id,
                 epoch: manifest.attempt_epoch,
-                policy_revision: manifest.policy_revision,
+                policy_revision: manifest.policy_deps.issued_at_rev,
             },
         );
-        self.emit(e_issue)?;
 
-        let effect_id = EffectId(self.next_effect_id);
-        self.next_effect_id += 1;
-        let ef = EffectRecord {
-            effect_id,
-            attempt_id,
-            action_class: manifest.action_class,
-            target_resource: manifest.target_resource.clone(),
-            operation_id: format!("op-{}-{}", attempt_id.0, effect_id.0),
-            phase: EffectPhase::Intent,
-            detail: format!("approved by {}", decision.principal()),
-        };
+        let ef = self.new_effect(
+            &manifest,
+            AuthorizationSource::Token(token_id),
+            format!("approved by {approver}"),
+        );
+        let effect_id = ef.effect_id;
         let rev_to = rev_from + 1;
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let env_consume = EventEnvelope {
-            schema_version: EventEnvelope::CURRENT_SCHEMA_VERSION,
-            event_id: seq,
-            seq_id: seq,
-            command_id: None,
-            causation_id: None,
-            transaction_id: seq,
-            span_id: SpanId(seq),
-            parent_span_id: None,
-            correlation_id: None,
-            principal: Principal::Human(decision.principal().to_string()),
-            repo_id: self.repo_id,
-            target_ref: Some(target_ref.clone()),
-            work_item_id: Some(wid),
-            attempt_id: Some(attempt_id),
-            state_revision_from: rev_from,
-            state_revision_to: rev_to,
-            timestamp_ms: now_ms,
-            payload: KernelDomainEvent::TokenConsumedAndEffectIntent {
+        let mut e_consume = self.build_envelope(
+            human.clone(),
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(attempt_id),
+            rev_from,
+            rev_to,
+            now_ms,
+            KernelDomainEvent::TokenConsumedAndEffectIntent {
                 token_id,
                 request_id,
                 epoch: manifest.attempt_epoch,
-                policy_revision: manifest.policy_revision,
+                policy_revision: manifest.policy_deps.issued_at_rev,
                 effect_id,
                 action_class: manifest.action_class,
                 target_resource: manifest.target_resource.clone(),
             },
-        };
+        );
+        let mut e_decided = self.build_envelope(
+            human.clone(),
+            Some(target_ref.clone()),
+            Some(wid),
+            Some(attempt_id),
+            rev_from,
+            rev_to,
+            now_ms,
+            rule_ops::decided(&card, ApprovalTier::Once),
+        );
+        // Issue and consumption are one transaction, so a refused token leaves no trace.
+        let tx_id = e_issue.seq_id;
+        for env in [&mut e_issue, &mut e_consume, &mut e_decided] {
+            env.transaction_id = tx_id;
+        }
+        let envs = [e_issue, e_consume, e_decided];
         self.wal
-            .tx1_consume_token_and_record_intent(tok, &manifest, &ef, &env_consume, now_ms)?;
-        self.record_already_persisted(env_consume);
+            .tx1_consume_token_and_record_intent(tok, &manifest, &ef, &envs, now_ms)?;
+        for env in envs {
+            self.record_already_persisted(env);
+        }
 
         // Bind approved protected paths strictly to verified manifest T1 (NEVER recomputed T2 — F-02).
         let bound_lease_gen = ws_id_opt
@@ -2673,13 +2830,13 @@ impl Kernel {
             a.approved_protected_proof = Some(ApprovedProtectedProof {
                 tree_oid: expected_t1,
                 base_oid: base_oid_opt,
-                policy_revision: self.policy_revision,
+                policy_deps: manifest.policy_deps,
                 lease_generation: bound_lease_gen,
                 paths: norm_paths,
             });
         }
         let e_res = self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
+            human.clone(),
             Some(target_ref),
             Some(wid),
             Some(attempt_id),
@@ -2687,7 +2844,11 @@ impl Kernel {
             rev_to,
             now_ms,
             KernelDomainEvent::AttentionResolved {
-                dedupe_key: format!("approval:{}:{}", attempt_id.0, request_id.0),
+                key: AttentionKey::new(
+                    AttentionScope::Attempt(attempt_id),
+                    AttentionKind::Approval,
+                    request_id.0.to_string(),
+                ),
                 resolution: "approved".to_string(),
             },
         );
@@ -2698,13 +2859,23 @@ impl Kernel {
 
     pub fn comment_and_reject(
         &mut self,
-        decision: &AuthenticatedHumanDecision,
+        decision: AuthenticatedHumanDecision<arbiter::CommentAndReject>,
         attempt_id: AttemptId,
         request_id: RequestId,
         comment: String,
         fail_attempt: bool,
         now_ms: u64,
     ) -> Result<(), KernelError> {
+        self.ensure_not_interrupted(attempt_id)?;
+        let human = self.admit_human(
+            &decision,
+            &arbiter::CommentAndReject {
+                attempt_id,
+                request_id,
+                comment: comment.clone(),
+                fail_attempt,
+            },
+        )?;
         let (wid, target_ref, rev_from, epoch) = {
             let a = self
                 .attempts
@@ -2734,7 +2905,7 @@ impl Kernel {
             AttemptState::Executing
         };
         let e1 = self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
+            human.clone(),
             Some(target_ref.clone()),
             Some(wid),
             Some(attempt_id),
@@ -2759,7 +2930,7 @@ impl Kernel {
             a.state = next_state;
         }
         let e2 = self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
+            human.clone(),
             Some(target_ref),
             Some(wid),
             Some(attempt_id),
@@ -2767,7 +2938,11 @@ impl Kernel {
             rev_to,
             now_ms,
             KernelDomainEvent::AttentionResolved {
-                dedupe_key: format!("approval:{}:{}", attempt_id.0, request_id.0),
+                key: AttentionKey::new(
+                    AttentionScope::Attempt(attempt_id),
+                    AttentionKind::Approval,
+                    request_id.0.to_string(),
+                ),
                 resolution: format!("rejected: {comment}"),
             },
         );
@@ -2782,11 +2957,19 @@ impl Kernel {
 
     pub fn steer_attempt(
         &mut self,
-        decision: &AuthenticatedHumanDecision,
+        decision: AuthenticatedHumanDecision<arbiter::SteerAttempt>,
         attempt_id: AttemptId,
         instruction: String,
         now_ms: u64,
     ) -> Result<u64, KernelError> {
+        self.ensure_not_interrupted(attempt_id)?;
+        let human = self.admit_human(
+            &decision,
+            &arbiter::SteerAttempt {
+                attempt_id,
+                instruction: instruction.clone(),
+            },
+        )?;
         let (wid, target_ref, rev_from, epoch, cmd_seq) = {
             let a = self
                 .attempts
@@ -2805,7 +2988,7 @@ impl Kernel {
             (w.id, w.target_ref.clone(), a.state_revision, epoch, seq)
         };
         let ev = self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
+            human,
             Some(target_ref),
             Some(wid),
             Some(attempt_id),
@@ -2836,16 +3019,16 @@ impl Kernel {
     ///   with unchanged generation and verified physical identity.
     /// - Persists WAL events BEFORE mutating visible in-memory state (F-10) and resolves any superseded
     ///   `approval:{attempt_id}:{request_id}` attention item (F-11).
-    /// - Returns `(workspace_id, workspace_path, session_ref, next_turn_id)` without incrementing
-    ///   `turns_used` (the spawned driver task increments `turns_used` when execution begins).
+    /// - Reserves the whole turn in the same transaction (B11). A refused turn raises an inbox notice.
+    /// - Returns `(workspace_id, workspace_path, session_ref, next_turn_id)`.
     pub fn resume_attempt_for_followup(
         &mut self,
-        decision: &AuthenticatedHumanDecision,
+        authority: DecisionAuthority<arbiter::FollowUpAttempt>,
         attempt_id: AttemptId,
         instruction: &str,
         now_ms: u64,
     ) -> Result<(WorkspaceId, PathBuf, Option<SessionRef>, u32), KernelError> {
-        self.resume_attempt_for_followup_with_trust(decision, attempt_id, instruction, None, now_ms)
+        self.resume_attempt_for_followup_with_trust(authority, attempt_id, instruction, None, now_ms)
     }
 
     /// Resumes an attempt for follow-up while monotonically folding any planner-derived memory
@@ -2853,12 +3036,26 @@ impl Kernel {
     /// (Lean 4 `T4.4-d` / `t4_untrusted_input_blocks_auto_allow`, R1-03).
     pub fn resume_attempt_for_followup_with_trust(
         &mut self,
-        decision: &AuthenticatedHumanDecision,
+        authority: DecisionAuthority<arbiter::FollowUpAttempt>,
         attempt_id: AttemptId,
         instruction: &str,
         derived_trust: Option<TrustLevel>,
         now_ms: u64,
     ) -> Result<(WorkspaceId, PathBuf, Option<SessionRef>, u32), KernelError> {
+        self.ensure_not_interrupted(attempt_id)?;
+        let actor = self.admit_authority(
+            &authority,
+            &arbiter::FollowUpAttempt {
+                attempt_id,
+                instruction: instruction.to_string(),
+            },
+        )?;
+        if !matches!(authority, DecisionAuthority::Human(_)) && self.has_open_approval(attempt_id) {
+            return Err(KernelError::InvalidState(format!(
+                "attempt {} is waiting for a human approval; only a human can supersede it",
+                attempt_id.0
+            )));
+        }
         let (
             wid,
             target_ref,
@@ -2983,11 +3180,16 @@ impl Kernel {
         }
         // F-02: Verify live physical directory identity (dev/ino & containment) before resuming.
         let ws_path = self.workspaces.verify_workspace_identity(ws_id)?;
+        let autonomous = !matches!(authority, DecisionAuthority::Human(_));
+        let turn_kind = self.attempt_turn_kind(attempt_id);
+        let turn_amount = match self.plan_turn(attempt_id, turn_kind, autonomous) {
+            Ok(amount) => amount,
+            Err(e) => return Err(self.refuse_turn(attempt_id, e, now_ms)),
+        };
 
         let rev_to = rev_from + 1;
-        let human = Principal::Human(decision.principal().to_string());
         let e_st = self.build_envelope(
-            human.clone(),
+            actor.clone(),
             Some(target_ref.clone()),
             Some(wid),
             Some(attempt_id),
@@ -3004,9 +3206,16 @@ impl Kernel {
         // F-10 & T4.4-d: Persist state transition and monotone trust downgrade atomically
         // to WAL BEFORE mutating visible Attempt state.
         let mut atomic_events = vec![e_st];
+        atomic_events.push(self.reservation_event(
+            attempt_id,
+            turn_kind,
+            autonomous,
+            turn_amount,
+            now_ms,
+        ));
         if next_exec_trust != prev_exec_trust {
             let e_trust = self.build_envelope(
-                human.clone(),
+                actor.clone(),
                 Some(target_ref.clone()),
                 Some(wid),
                 Some(attempt_id),
@@ -3020,10 +3229,7 @@ impl Kernel {
             );
             atomic_events.push(e_trust);
         }
-        self.wal.append_events_atomic(&atomic_events)?;
-        for ev in atomic_events {
-            self.record_already_persisted(ev);
-        }
+        self.append_atomic(atomic_events)?;
 
         {
             let a = self.attempts.get_mut(&attempt_id).unwrap();
@@ -3035,14 +3241,24 @@ impl Kernel {
             a.pending_approval_tree_oid = None;
             a.approved_protected_proof = None;
             a.execution_trust = next_exec_trust;
+            a.turn_from_human = !autonomous;
             a.state = AttemptState::Executing;
             a.state_revision = rev_to;
         }
 
-        // F-11: Resolve exact superseded pending approval attention item if one existed.
-        if let Some(req_id) = superseded_req_id {
-            let e_res_approval = self.build_envelope(
-                human.clone(),
+        // F-11: Resolve the superseded approval and review-ready items if they are open.
+        let scope = AttentionScope::Attempt(attempt_id);
+        let superseded = [
+            superseded_req_id.and_then(|r| {
+                self.open_attention_key(scope, AttentionKind::Approval, &r.0.to_string())
+                    .map(|k| (k, "superseded-by-followup"))
+            }),
+            self.open_attention_key(scope, AttentionKind::ReviewReady, "")
+                .map(|k| (k, "resumed-for-followup")),
+        ];
+        for (key, resolution) in superseded.into_iter().flatten() {
+            let e_res = self.build_envelope(
+                actor.clone(),
                 Some(target_ref.clone()),
                 Some(wid),
                 Some(attempt_id),
@@ -3050,27 +3266,12 @@ impl Kernel {
                 rev_to,
                 now_ms,
                 KernelDomainEvent::AttentionResolved {
-                    dedupe_key: format!("approval:{}:{}", attempt_id.0, req_id.0),
-                    resolution: "superseded-by-followup".to_string(),
+                    key,
+                    resolution: resolution.to_string(),
                 },
             );
-            self.emit(e_res_approval)?;
+            self.emit(e_res)?;
         }
-
-        let e_res = self.build_envelope(
-            human,
-            Some(target_ref.clone()),
-            Some(wid),
-            Some(attempt_id),
-            rev_to,
-            rev_to,
-            now_ms,
-            KernelDomainEvent::AttentionResolved {
-                dedupe_key: format!("review-ready:{}", attempt_id.0),
-                resolution: "resumed-for-followup".to_string(),
-            },
-        );
-        self.emit(e_res)?;
         // The new turn also supersedes failed-verify, conflict, and driver-error notices.
         self.resolve_all_open_attentions_for_attempt(attempt_id, "resumed-for-followup", now_ms)?;
 
@@ -3083,22 +3284,23 @@ impl Kernel {
 
     pub fn abort_attempt(
         &mut self,
-        decision: &AuthenticatedHumanDecision,
+        authority: DecisionAuthority<arbiter::AbortAttempt>,
         attempt_id: AttemptId,
         now_ms: u64,
     ) -> Result<(), KernelError> {
-        self.abort_attempt_with_stop_confirmation(decision, attempt_id, true, now_ms)
+        self.abort_attempt_with_stop_confirmation(authority, attempt_id, true, now_ms)
     }
 
     /// Cancels an Attempt. Releases its exclusive workspace lease ONLY if `confirmed_stopped == true`;
     /// otherwise transitions into `Cancelling` and holds the lease conservatively (F-07 / T6).
     pub fn abort_attempt_with_stop_confirmation(
         &mut self,
-        decision: &AuthenticatedHumanDecision,
+        authority: DecisionAuthority<arbiter::AbortAttempt>,
         attempt_id: AttemptId,
         confirmed_stopped: bool,
         now_ms: u64,
     ) -> Result<(), KernelError> {
+        let actor = self.admit_authority(&authority, &arbiter::AbortAttempt { attempt_id })?;
         let target_state = if confirmed_stopped {
             AttemptState::Cancelled
         } else {
@@ -3115,6 +3317,7 @@ impl Kernel {
             a.pending_manifest = None;
             a.pending_approval_tree_oid = None;
             a.approved_protected_proof = None;
+            a.interruption = None;
             a.state = target_state;
             a.state_revision += 1;
             let w = self.work_items.get(&a.work_item_id).unwrap();
@@ -3127,29 +3330,16 @@ impl Kernel {
             }
         }
         // #16: Persist abort transition + ALL unresolved AttentionResolved rows atomically in ONE SQLite tx.
-        let mut unresolved_keys: BTreeSet<String> = self
-            .wal
-            .peek_open_attentions(attempt_id.0)?
-            .into_iter()
-            .collect();
-        for env in &self.event_log {
-            match &env.payload {
-                KernelDomainEvent::AttentionRaised { attention }
-                    if attention.attempt_id == Some(attempt_id) =>
-                {
-                    unresolved_keys.insert(attention.dedupe_key.clone());
-                }
-                KernelDomainEvent::AttentionResolved { dedupe_key, .. }
-                    if env.attempt_id == Some(attempt_id) =>
-                {
-                    unresolved_keys.remove(dedupe_key);
-                }
-                _ => {}
-            }
-        }
+        let mut unresolved_keys: BTreeSet<AttentionKey> =
+            self.wal.peek_open_attentions(attempt_id)?.into_iter().collect();
+        unresolved_keys.extend(
+            self.open_attention_keys()
+                .filter(|k| k.scope == AttentionScope::Attempt(attempt_id))
+                .cloned(),
+        );
         let mut envs = Vec::with_capacity(1 + unresolved_keys.len());
         envs.push(self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
+            actor.clone(),
             Some(target_ref),
             Some(wid),
             Some(attempt_id),
@@ -3163,9 +3353,9 @@ impl Kernel {
                 reason: None,
             },
         ));
-        for dedupe_key in unresolved_keys {
+        for key in unresolved_keys {
             envs.push(self.build_envelope(
-                Principal::Human(decision.principal().to_string()),
+                actor.clone(),
                 None,
                 Some(wid),
                 Some(attempt_id),
@@ -3173,17 +3363,19 @@ impl Kernel {
                 rev_from + 1,
                 now_ms,
                 KernelDomainEvent::AttentionResolved {
-                    dedupe_key,
+                    key,
                     resolution: "aborted".to_string(),
                 },
             ));
+        }
+        if confirmed_stopped {
+            envs.extend(self.close_turns_events(attempt_id, now_ms));
         }
         self.wal
             .append_events_and_clear_attentions_atomic(&envs, &[attempt_id.0])?;
         for env in envs {
             self.record_already_persisted(env);
         }
-        self.open_attentions.remove(&attempt_id);
 
         // If the parent WorkItem has no remaining non-terminal attempts and isn't terminal yet,
         // transition it to Cancelled so Board/Inbox/Badges stay consistent.
@@ -3214,7 +3406,7 @@ impl Kernel {
                         w.state = WorkState::Cancelled;
                     }
                     let e_ws = self.build_envelope(
-                        Principal::Human(decision.principal().to_string()),
+                        actor.clone(),
                         None,
                         Some(wid),
                         Some(attempt_id),
@@ -3283,83 +3475,84 @@ impl Kernel {
         Ok(())
     }
 
-    pub fn mark_effect_dispatching(
+    /// Human reconciliation of an `Unknown` effect, attributed to the human and linked to the
+    /// attempt that originally requested the effect.
+    pub fn resolve_unknown_effect(
         &mut self,
+        decision: AuthenticatedHumanDecision<arbiter::ResolveUnknownEffect>,
         effect_id: EffectId,
-        attempt_id: AttemptId,
+        mark_committed: bool,
+        receipt_id: &str,
         now_ms: u64,
     ) -> Result<(), KernelError> {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let env = EventEnvelope {
-            schema_version: EventEnvelope::CURRENT_SCHEMA_VERSION,
-            event_id: seq,
-            seq_id: seq,
-            command_id: None,
-            causation_id: None,
-            transaction_id: seq,
-            span_id: SpanId(seq),
-            parent_span_id: None,
-            correlation_id: None,
-            principal: Principal::Kernel,
-            repo_id: self.repo_id,
-            target_ref: None,
-            work_item_id: None,
-            attempt_id: Some(attempt_id),
-            state_revision_from: 0,
-            state_revision_to: 0,
-            timestamp_ms: now_ms,
-            payload: KernelDomainEvent::EffectPhaseChanged {
+        let human = self.admit_human(
+            &decision,
+            &arbiter::ResolveUnknownEffect {
                 effect_id,
-                from: EffectPhase::Intent,
-                to: EffectPhase::Dispatching,
-                detail: "dispatching".to_string(),
+                mark_committed,
+                receipt_id: receipt_id.to_string(),
             },
+        )?;
+        let from = self.wal.get_effect_phase(effect_id)?;
+        if from != EffectPhase::Unknown {
+            return Err(KernelError::EffectNotDispatchable(effect_id.0, from));
+        }
+        let to = if mark_committed {
+            EffectPhase::Committed
+        } else {
+            EffectPhase::FailedProven
         };
-        self.wal.tx2_mark_dispatching(effect_id, &env)?;
+        let attempt_id = self.wal.get_effect_attempt(effect_id)?;
+        let (wid, target_ref, rev) = match self.attempts.get(&attempt_id) {
+            Some(a) => (
+                Some(a.work_item_id),
+                self.work_items
+                    .get(&a.work_item_id)
+                    .map(|w| w.target_ref.clone()),
+                a.state_revision,
+            ),
+            None => (None, None, 0),
+        };
+        let env = self.build_envelope(
+            human,
+            target_ref,
+            wid,
+            Some(attempt_id),
+            rev,
+            rev,
+            now_ms,
+            KernelDomainEvent::EffectPhaseChanged {
+                effect_id,
+                from,
+                to,
+                detail: receipt_id.to_string(),
+            },
+        );
+        self.wal
+            .tx3_finalize_effect(effect_id, from, to, receipt_id, &env)?;
         self.record_already_persisted(env);
         Ok(())
     }
 
-    pub fn finalize_effect(
+    /// Leases a workspace to the authenticated human who sent the command.
+    pub fn take_over_workspace(
         &mut self,
-        effect_id: EffectId,
-        attempt_id: AttemptId,
-        from: EffectPhase,
-        to: EffectPhase,
-        detail: &str,
-        now_ms: u64,
-    ) -> Result<(), KernelError> {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        let env = EventEnvelope {
-            schema_version: EventEnvelope::CURRENT_SCHEMA_VERSION,
-            event_id: seq,
-            seq_id: seq,
-            command_id: None,
-            causation_id: None,
-            transaction_id: seq,
-            span_id: SpanId(seq),
-            parent_span_id: None,
-            correlation_id: None,
-            principal: Principal::Kernel,
-            repo_id: self.repo_id,
-            target_ref: None,
-            work_item_id: None,
-            attempt_id: Some(attempt_id),
-            state_revision_from: 0,
-            state_revision_to: 0,
-            timestamp_ms: now_ms,
-            payload: KernelDomainEvent::EffectPhaseChanged {
-                effect_id,
-                from,
-                to,
-                detail: detail.to_string(),
-            },
-        };
-        self.wal.tx3_finalize_effect(effect_id, to, detail, &env)?;
-        self.record_already_persisted(env);
-        Ok(())
+        decision: AuthenticatedHumanDecision<arbiter::TakeOverWorkspace>,
+        workspace_id: WorkspaceId,
+    ) -> Result<String, KernelError> {
+        self.admit_human(&decision, &arbiter::TakeOverWorkspace { workspace_id })?;
+        Ok(self
+            .workspaces
+            .human_takeover(workspace_id, decision.into_lease_holder())?)
+    }
+
+    pub fn return_workspace(
+        &mut self,
+        decision: AuthenticatedHumanDecision<arbiter::ReturnWorkspace>,
+        workspace_id: WorkspaceId,
+    ) -> Result<ade_workspace::HumanEditRecord, KernelError> {
+        self.admit_human(&decision, &arbiter::ReturnWorkspace { workspace_id })?;
+        Ok(self.workspaces.human_return(workspace_id)?)
     }
 
     fn has_valid_protected_approval(
@@ -3384,7 +3577,7 @@ impl Kernel {
             .unwrap_or(0);
         if proof.tree_oid != tree_oid
             || proof.base_oid.as_deref() != Some(base_oid)
-            || proof.policy_revision != self.policy_revision
+            || !self.action_deps_valid(attempt_id, &proof.policy_deps)
             || proof.lease_generation != cur_lease_gen
         {
             return false;
@@ -3405,7 +3598,7 @@ impl Kernel {
         diff_text: &str,
     ) -> (Vec<String>, Vec<String>) {
         let protected_hits =
-            ade_policy::find_protected_paths(changed_paths, &self.extra_recipe_paths);
+            ade_policy::find_protected_paths(changed_paths, self.policy.protected_paths());
         let mut reasons = Vec::new();
         let approved_exact =
             self.has_valid_protected_approval(attempt_id, tree_oid, base_oid, &protected_hits);
@@ -3429,7 +3622,7 @@ impl Kernel {
         let report = inspect_anti_tampering(
             diff_text,
             &paths_for_recipe_check,
-            &self.extra_recipe_paths,
+            self.policy.protected_paths(),
             None,
             None,
         );
@@ -3458,7 +3651,8 @@ impl Kernel {
         recipe: &VerificationRecipe,
         now_ms: u64,
     ) -> Result<PrepareVerifyResult, KernelError> {
-        let stale = self.wal.peek_open_attentions(attempt_id.0)?;
+        self.ensure_not_interrupted(attempt_id)?;
+        let stale = self.wal.peek_open_attentions(attempt_id)?;
         let log_len = self.event_log.len();
         let res = self.prepare_candidate_verification_inner(attempt_id, recipe, now_ms)?;
         if matches!(res, PrepareVerifyResult::Blocked(_)) {
@@ -3472,7 +3666,7 @@ impl Kernel {
     fn settle_unmerged_verification(
         &mut self,
         attempt_id: AttemptId,
-        stale_keys: &[String],
+        stale_keys: &[AttentionKey],
         log_len_before: usize,
         now_ms: u64,
     ) -> Result<(), KernelError> {
@@ -3484,13 +3678,13 @@ impl Kernel {
         else {
             return Ok(());
         };
-        let raised_since: BTreeSet<String> = self.event_log[log_len_before..]
+        let raised_since: BTreeSet<AttentionKey> = self.event_log[log_len_before..]
             .iter()
             .filter_map(|ev| match &ev.payload {
                 KernelDomainEvent::AttentionRaised { attention }
                     if attention.attempt_id == Some(attempt_id) =>
                 {
-                    Some(attention.dedupe_key.clone())
+                    Some(attention.key.clone())
                 }
                 _ => None,
             })
@@ -3506,7 +3700,7 @@ impl Kernel {
                 rev,
                 now_ms,
                 KernelDomainEvent::AttentionResolved {
-                    dedupe_key: key.clone(),
+                    key: key.clone(),
                     resolution: "superseded-by-verification".to_string(),
                 },
             );
@@ -3720,7 +3914,7 @@ impl Kernel {
                     candidate_oid: head_oid,
                     tree_oid,
                     outcome: VerifyOutcome::Invalidated,
-                    policy_revision: self.policy_revision,
+                    policy_revision: self.policy.revision(),
                     env_id: "pre-check".to_string(),
                     evidence_ref: format!("anti-tamper/protected-path blocked: {reason_text}"),
                 },
@@ -3752,6 +3946,11 @@ impl Kernel {
                 now_ms,
                 KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
+                        key: self.attention_key(
+                            AttentionScope::Attempt(attempt_id),
+                            AttentionKind::AntiTamper,
+                            "",
+                        ),
                         dedupe_key: format!("anti-tamper:{}", attempt_id.0),
                         reason: WaitReason::Approval,
                         blocking: true,
@@ -3768,6 +3967,8 @@ impl Kernel {
             return Ok(PrepareVerifyResult::Blocked(VerifyOutcome::Invalidated));
         }
 
+        self.sync_default_branch();
+        let policy_deps = self.candidate_policy_deps(&target_ref)?;
         let permit_id = self.permits.acquire(attempt_id, true)?;
         let rev_ver = rev_from + 1;
         {
@@ -3813,7 +4014,7 @@ impl Kernel {
             pre_tamper_reasons,
             permit_id,
             verification_id,
-            policy_revision: self.policy_revision,
+            policy_deps,
             private_integration_path: self.private_integration.path().to_path_buf(),
             repo_id: self.repo_id,
             recipe: isolated_recipe,
@@ -3829,13 +4030,8 @@ impl Kernel {
         sandbox: &dyn SandboxProvider,
     ) -> Result<(PreparedVerification, VerificationExecutionResult), KernelError> {
         let vres = execute_sandboxed_verification_without_permit(
-            prepared.repo_id,
-            &prepared.target_ref,
+            prepared.binding(),
             &prepared.private_integration_path,
-            &prepared.base_oid,
-            &prepared.head_oid,
-            &prepared.tree_oid,
-            prepared.policy_revision,
             &prepared.recipe,
             sandbox,
             prepared.verification_id.clone(),
@@ -3884,6 +4080,16 @@ impl Kernel {
     /// shutdown or quarantine intervenes (F-01), releasing its heavy permit and transitioning
     /// the attempt back from `Verifying` to `WaitingHuman` if still at the expected revision.
     pub fn abort_prepared_verification_on_shutdown(
+        &mut self,
+        prepared: PreparedVerification,
+        confirmed_stopped: bool,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        self.abort_prepared_verification(prepared, confirmed_stopped, now_ms)
+    }
+
+    /// Drops a verification without a usable result and hands the attempt back to a human.
+    fn abort_prepared_verification(
         &mut self,
         prepared: PreparedVerification,
         confirmed_stopped: bool,
@@ -3993,7 +4199,7 @@ impl Kernel {
         let attempt_id = prepared.attempt_id;
         let stale = self
             .wal
-            .peek_open_attentions(attempt_id.0)
+            .peek_open_attentions(attempt_id)
             .unwrap_or_default();
         let log_len = self.event_log.len();
         let step = self.apply_verification_result(
@@ -4027,6 +4233,21 @@ impl Kernel {
         now_ms: u64,
         shutting_down: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<FinalizeVerifyStep, KernelError> {
+        // R20: the result must come from this very candidate. Whether the processes behind a
+        // foreign result stopped says nothing about this permit, so it stays held as Unknown.
+        if vres.verification_id != prepared.verification_id
+            || vres
+                .verified
+                .as_ref()
+                .is_some_and(|p| *p.binding() != prepared.binding())
+        {
+            let rejected = KernelError::VerificationRejected(format!(
+                "verification result {} does not belong to candidate of attempt {}",
+                vres.verification_id, prepared.attempt_id.0
+            ));
+            self.abort_prepared_verification(prepared, false, now_ms)?;
+            return Err(rejected);
+        }
         self.permits.finalize(prepared.permit_id, vres.confirmed_stopped);
         vres.anti_tamper_reasons.extend(prepared.pre_tamper_reasons);
 
@@ -4078,7 +4299,7 @@ impl Kernel {
                     candidate_oid: prepared.head_oid,
                     tree_oid: prepared.tree_oid,
                     outcome: VerifyOutcome::Invalidated,
-                    policy_revision: self.policy_revision,
+                    policy_revision: self.policy.revision(),
                     env_id: format!("{env_tier:?}"),
                     evidence_ref: format!("anti-tamper blocked: {reason_text}"),
                 },
@@ -4110,6 +4331,11 @@ impl Kernel {
                 now_ms,
                 KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
+                        key: self.attention_key(
+                            AttentionScope::Attempt(attempt_id),
+                            AttentionKind::AntiTamper,
+                            "",
+                        ),
                         dedupe_key: format!("anti-tamper:{}", attempt_id.0),
                         reason: WaitReason::Approval,
                         blocking: true,
@@ -4150,7 +4376,7 @@ impl Kernel {
                 candidate_oid: prepared.head_oid.clone(),
                 tree_oid: prepared.tree_oid.clone(),
                 outcome: effective_outcome,
-                policy_revision: self.policy_revision,
+                policy_revision: self.policy.revision(),
                 env_id: format!("{env_tier:?}"),
                 evidence_ref: vres.evidence_summary.clone(),
             },
@@ -4188,7 +4414,7 @@ impl Kernel {
                 // T9.5: Commit AttemptState::Failed AND clear all open attentions in ONE atomic
                 // WAL transaction so a crash between them can never leave an orphan attention.
                 let mut batch_envs = vec![e_st];
-                for dedupe_key in self.wal.peek_open_attentions(attempt_id.0)? {
+                for key in self.wal.peek_open_attentions(attempt_id)? {
                     batch_envs.push(self.build_envelope(
                         Principal::Kernel,
                         Some(target_ref.clone()),
@@ -4198,7 +4424,7 @@ impl Kernel {
                         rev_after_ver,
                         now_ms,
                         KernelDomainEvent::AttentionResolved {
-                            dedupe_key,
+                            key,
                             resolution: "verify-failed".to_string(),
                         },
                     ));
@@ -4208,7 +4434,6 @@ impl Kernel {
                 for env in batch_envs {
                     self.record_already_persisted(env);
                 }
-                self.open_attentions.remove(&attempt_id);
                 if let Some(a) = self.attempts.get_mut(&attempt_id) {
                     a.state = target_state;
                     a.state_revision = rev_after_ver;
@@ -4229,6 +4454,11 @@ impl Kernel {
                     now_ms,
                     KernelDomainEvent::AttentionRaised {
                         attention: AttentionRequired {
+                            key: self.attention_key(
+                                AttentionScope::Attempt(attempt_id),
+                                AttentionKind::FlakyOrInfra,
+                                "",
+                            ),
                             dedupe_key: format!("flaky-or-infra:{}", attempt_id.0),
                             reason: WaitReason::FlakyOrInfra,
                             blocking: true,
@@ -4289,11 +4519,12 @@ impl Kernel {
         self.merge_queue
             .enqueue(self.repo_id, target_ref.clone(), attempt_id);
 
+        self.sync_default_branch();
         match self.merge_queue.commit_head(
             wid,
             attempt_id,
             proof,
-            self.policy_revision,
+            &self.policy,
             &self.private_integration,
             &self.authoritative_repo,
         ) {
@@ -4348,12 +4579,7 @@ impl Kernel {
                 }
                 // #16: Batch winner terminal transition, ALL winner AttentionResolved,
                 // WorkStateChanged(Succeeded), and sibling closures into ONE atomic SQLite tx.
-                let mut winner_attn_keys: BTreeSet<String> = self
-                    .wal
-                    .peek_open_attentions(attempt_id.0)?
-                    .into_iter()
-                    .collect();
-                winner_attn_keys.insert(format!("review-ready:{}", attempt_id.0));
+                let winner_attn_keys = self.wal.peek_open_attentions(attempt_id)?;
                 let mut clear_ids = vec![attempt_id.0];
                 let mut batch_envs = Vec::new();
                 batch_envs.push(self.build_envelope(
@@ -4371,7 +4597,7 @@ impl Kernel {
                         reason: None,
                     },
                 ));
-                for dedupe_key in winner_attn_keys {
+                for key in winner_attn_keys {
                     batch_envs.push(self.build_envelope(
                         Principal::Kernel,
                         Some(target_ref.clone()),
@@ -4381,7 +4607,7 @@ impl Kernel {
                         rev_int,
                         now_ms,
                         KernelDomainEvent::AttentionResolved {
-                            dedupe_key,
+                            key,
                             resolution: "verified-and-merged".to_string(),
                         },
                     ));
@@ -4420,7 +4646,6 @@ impl Kernel {
                     })
                     .map(|a| (a.id, a.state, a.epoch, a.state_revision))
                     .collect();
-                let mut sib_attn_to_clear: Vec<AttemptId> = Vec::new();
                 for &(sib, prev_state, sib_epoch, sib_rev) in &siblings {
                     batch_envs.push(self.build_envelope(
                         Principal::Kernel,
@@ -4439,8 +4664,7 @@ impl Kernel {
                     ));
                     if sibling_target_state == AttemptState::Cancelled {
                         clear_ids.push(sib.0);
-                        sib_attn_to_clear.push(sib);
-                        for dedupe_key in self.wal.peek_open_attentions(sib.0)? {
+                        for key in self.wal.peek_open_attentions(sib)? {
                             batch_envs.push(self.build_envelope(
                                 Principal::Kernel,
                                 Some(target_ref.clone()),
@@ -4450,7 +4674,7 @@ impl Kernel {
                                 sib_rev + 1,
                                 now_ms,
                                 KernelDomainEvent::AttentionResolved {
-                                    dedupe_key,
+                                    key,
                                     resolution: "sibling-cancelled-after-merge".to_string(),
                                 },
                             ));
@@ -4461,10 +4685,6 @@ impl Kernel {
                     .append_events_and_clear_attentions_atomic(&batch_envs, &clear_ids)?;
                 for env in batch_envs {
                     self.record_already_persisted(env);
-                }
-                self.open_attentions.remove(&attempt_id);
-                for sib in sib_attn_to_clear {
-                    self.open_attentions.remove(&sib);
                 }
 
                 // Release exclusive lease of winning attempt to Retained
@@ -4564,6 +4784,11 @@ impl Kernel {
                         now_ms,
                         KernelDomainEvent::AttentionRaised {
                             attention: AttentionRequired {
+                                key: self.attention_key(
+                                    AttentionScope::Attempt(attempt_id),
+                                    AttentionKind::ReverifyExhausted,
+                                    "",
+                                ),
                                 dedupe_key: format!("reverify-exhausted:{}", attempt_id.0),
                                 reason: WaitReason::ReverifyExhausted,
                                 blocking: true,
@@ -4645,6 +4870,11 @@ impl Kernel {
                             now_ms,
                             KernelDomainEvent::AttentionRaised {
                                 attention: AttentionRequired {
+                                    key: self.attention_key(
+                                        AttentionScope::Attempt(attempt_id),
+                                        AttentionKind::MergeConflict,
+                                        "",
+                                    ),
                                     dedupe_key: format!("merge-conflict:{}", attempt_id.0),
                                     reason: WaitReason::MergeConflict,
                                     blocking: true,
@@ -4753,6 +4983,11 @@ impl Kernel {
                         now_ms,
                         KernelDomainEvent::AttentionRaised {
                             attention: AttentionRequired {
+                                key: self.attention_key(
+                                    AttentionScope::Attempt(attempt_id),
+                                    AttentionKind::ReverifyTamper,
+                                    "",
+                                ),
                                 dedupe_key: format!("reverify-tamper:{}", attempt_id.0),
                                 reason: WaitReason::Approval,
                                 blocking: true,
@@ -4771,6 +5006,7 @@ impl Kernel {
                     return Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Invalidated));
                 }
 
+                let policy_deps = self.candidate_policy_deps(&target_ref)?;
                 let next_permit = match self.permits.acquire(attempt_id, true) {
                     Ok(p) => p,
                     Err(err) => {
@@ -4824,7 +5060,7 @@ impl Kernel {
                     pre_tamper_reasons: re_tamper_reasons,
                     permit_id: next_permit,
                     verification_id: rever_id,
-                    policy_revision: self.policy_revision,
+                    policy_deps,
                     private_integration_path: self.private_integration.path().to_path_buf(),
                     repo_id: self.repo_id,
                     recipe: prepared.recipe,
@@ -4932,6 +5168,14 @@ impl Kernel {
         confirmed_stopped: bool,
         now_ms: u64,
     ) -> Result<String, KernelError> {
+        // B10: while an interruption is open, the workspace manager refuses to delete its scene.
+        let in_use = self
+            .attempts
+            .values()
+            .any(|a| a.workspace_id == Some(ws_id) && !a.state.is_terminal());
+        if !in_use {
+            self.workspaces.release_interruption_hold(ws_id);
+        }
         let backup_ref =
             self.workspaces
                 .safe_gc(ws_id, &self.private_integration, confirmed_stopped)?;
@@ -5043,118 +5287,20 @@ impl Kernel {
         verify_recipe_digest: [u8; 32],
         now_ms: u64,
     ) -> Result<WorkItemId, KernelError> {
-        if candidate_count == 0 {
-            return Err(KernelError::InvalidState(
-                "deferred launch candidate_count must be >= 1".to_string(),
-            ));
-        }
-        // E6/F13: creation_trust folds declared trust with all upstream dependencies (lowest dominates).
-        let mut creation_trust = declared_trust;
-        for dep in &dependencies {
-            if !self.work_items.contains_key(dep) {
-                return Err(KernelError::NotFound(format!(
-                    "dependency work item {}",
-                    dep.0
-                )));
-            }
-            if let Some(dw) = self.work_items.get(dep) {
-                creation_trust = TrustLevel::min_trust(creation_trust, dw.trust);
-            }
-        }
-        let deps_succeeded = dependencies.iter().all(|d| {
-            self.work_items
-                .get(d)
-                .map(|w| w.state == WorkState::Succeeded)
-                .unwrap_or(false)
-        });
-        let init_state = if deps_succeeded {
-            WorkState::Runnable
-        } else {
-            WorkState::Blocked
-        };
-        let wid = WorkItemId(self.next_work_id);
-        self.next_work_id += 1;
-        let title_s = title.into();
-        let payload_hash = Self::hash_payload(&title_s);
-        let ev_created = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref.clone()),
-            Some(wid),
-            None,
-            0,
-            1,
-            now_ms,
-            KernelDomainEvent::WorkItemCreated {
-                title: title_s.clone(),
-                spec_revision: 1,
-                payload_hash,
-                trust: creation_trust,
-                dependencies: dependencies.clone(),
-            },
-        );
-        let ev_def = self.build_envelope(
-            Principal::Kernel,
-            Some(target_ref.clone()),
-            Some(wid),
-            None,
-            1,
-            1,
-            now_ms,
-            KernelDomainEvent::DeferredLaunchRecorded {
-                phase: DeferredLaunchPhase::Pending,
-                candidate_count,
-                verify_recipe_digest,
-            },
-        );
-        let mut envs = vec![ev_created, ev_def];
-        // #12/#21: Emit Blocked -> Runnable immediately for dependency-free deferred work items
-        // so WAL replay and DagProjector agree with live state.
-        if init_state == WorkState::Runnable {
-            envs.push(self.build_envelope(
-                Principal::Kernel,
-                Some(target_ref.clone()),
-                Some(wid),
-                None,
-                1,
-                2,
-                now_ms,
-                KernelDomainEvent::WorkStateChanged {
-                    from: WorkState::Blocked,
-                    to: WorkState::Runnable,
-                    winner_attempt_id: None,
-                },
-            ));
-        }
-        self.wal.record_deferred_work_item_atomic(
-            wid.0,
-            candidate_count,
-            spawn_budget,
-            verify_recipe_digest,
-            &envs,
-        )?;
-        for env in envs {
-            self.record_already_persisted(env);
-        }
-        self.work_items.insert(
-            wid,
-            WorkItemRecord {
-                id: wid,
-                repo_id: self.repo_id,
+        let budget = self.direct_budget(spawn_budget);
+        self.create_root_work_item(
+            NewWorkItem {
+                title: title.into(),
                 target_ref,
-                title: title_s,
-                state: init_state,
-                spec_revision: 1,
-                payload_hash,
-                trust: creation_trust,
+                declared_trust,
                 dependencies,
-                spawn_budget_remaining: spawn_budget,
-                winner_attempt_id: None,
-                completion_kind: None,
-                deferred_phase: Some(DeferredLaunchPhase::Pending),
-                verify_recipe: None,
+                budget,
+                plan_id: None,
+                dispatch_origin: None,
+                deferred_launch: Some((candidate_count, verify_recipe_digest)),
             },
-        );
-        Ok(wid)
+            now_ms,
+        )
     }
 
     /// Atomically claims a `Pending` deferred launch once when Runnable with sufficient budget (E1/F01).
@@ -5190,7 +5336,7 @@ impl Kernel {
             (
                 w.target_ref.clone(),
                 deps_ok,
-                w.spawn_budget_remaining,
+                self.budget.available(work_item_id).spawns,
                 w.trust,
                 w.spec_revision,
             )
@@ -5201,7 +5347,7 @@ impl Kernel {
                 work_item_id.0
             )));
         }
-        if candidate_count == 0 || candidate_count > budget {
+        if candidate_count == 0 || u64::from(candidate_count) > budget {
             return Err(KernelError::SpawnBudgetExhausted(work_item_id.0));
         }
 
@@ -5310,12 +5456,20 @@ impl Kernel {
                     active_turn_id: None,
                     active_driver_instance_id: None,
                     last_yielded_turn_id: None,
+                    max_consecutive_failures: MAX_CONSECUTIVE_FAILURES,
+                    no_progress: NoProgress::default(),
+                    published_digests: BTreeSet::new(),
+                    published_since_settle: false,
+                interruption: None,
+                resume_count: 0,
+                last_turn_tree: None,
+                turn_from_human: false,
+                awaits_resumed_children: false,
                 },
             );
         }
         if let Some(w) = self.work_items.get_mut(&work_item_id) {
             w.deferred_phase = Some(DeferredLaunchPhase::Launched);
-            w.spawn_budget_remaining -= candidate_count;
         }
         Ok(claimed)
     }
@@ -5394,7 +5548,7 @@ impl Kernel {
             if w.winner_attempt_id.is_some() {
                 return Err(KernelError::WinnerAlreadySelected(w.id.0));
             }
-            if w.spawn_budget_remaining == 0 {
+            if self.budget.available(w.id).spawns == 0 {
                 return Err(KernelError::SpawnBudgetExhausted(w.id.0));
             }
             if p.depth >= p.max_depth {
@@ -5467,9 +5621,6 @@ impl Kernel {
         self.cap_tree
             .insert_child(child_id, caller.attempt_id, child_cap, CapSet::DEFAULT_LOCAL_SAFE)?;
 
-        if let Some(w) = self.work_items.get_mut(&wid) {
-            w.spawn_budget_remaining -= 1;
-        }
         if let Some(p) = self.attempts.get_mut(&caller.attempt_id) {
             p.state = AttemptState::WaitingChildren;
             p.state_revision = parent_rev + 1;
@@ -5519,6 +5670,15 @@ impl Kernel {
                 active_turn_id: None,
                 active_driver_instance_id: None,
                 last_yielded_turn_id: None,
+                max_consecutive_failures: MAX_CONSECUTIVE_FAILURES,
+                no_progress: NoProgress::default(),
+                published_digests: BTreeSet::new(),
+                published_since_settle: false,
+                interruption: None,
+                resume_count: 0,
+                last_turn_tree: None,
+                turn_from_human: false,
+                awaits_resumed_children: false,
             },
         );
 
@@ -5618,7 +5778,7 @@ impl Kernel {
         }
         let child_trust = TrustLevel::min_trust(base_trust, meta.trust);
 
-        let resolved_keys = self.wal.peek_open_attentions(child_id.0)?;
+        let resolved_keys = self.wal.peek_open_attentions(child_id)?;
         let mut envs = Vec::with_capacity(1 + resolved_keys.len());
         envs.push(self.build_envelope(
             Principal::Attempt(child_id),
@@ -5646,7 +5806,7 @@ impl Kernel {
                 rev_from + 1,
                 now_ms,
                 KernelDomainEvent::AttentionResolved {
-                    dedupe_key: key.clone(),
+                    key: key.clone(),
                     resolution: "child returned".to_string(),
                 },
             ));
@@ -5656,7 +5816,6 @@ impl Kernel {
         for env in envs {
             self.record_already_persisted(env);
         }
-        self.open_attentions.remove(&child_id);
         if let Some(c) = self.attempts.get_mut(&child_id) {
             c.state = AttemptState::Returned;
             c.state_revision = rev_from + 1;
@@ -5676,7 +5835,7 @@ impl Kernel {
     }
 
     /// Resumes a `WaitingChildren` parent atomically once ALL children of the current
-    /// `delegation_gen` have terminated, lowering parent trust by `min_trust` (E2/F04 + E6/F13).
+    /// `delegation_gen` have terminated or are interrupted (B03), lowering parent trust by `min_trust` (E2/F04 + E6/F13).
     pub fn resume_parent_from_children(
         &mut self,
         parent_id: AttemptId,
@@ -5708,7 +5867,7 @@ impl Kernel {
                 )));
             }
             let w = self.work_items.get(&p.work_item_id).unwrap();
-            if w.spawn_budget_remaining == 0 {
+            if self.budget.available(w.id).spawns == 0 {
                 return Err(KernelError::SpawnBudgetExhausted(w.id.0));
             }
             if w.winner_attempt_id.is_some() {
@@ -5748,7 +5907,11 @@ impl Kernel {
                     terminal_state: c.state,
                     trust: c.execution_trust,
                     artifact_ref: c.return_evidence_ref.clone(),
-                    summary: format!("child {} finished with {:?}", c.id.0, c.state),
+                    summary: match self.current_interruption(c.id) {
+                        Some(_) => format!("child {} was interrupted", c.id.0),
+                        None => format!("child {} finished with {:?}", c.id.0, c.state),
+                    },
+                    interruption: self.current_interruption(c.id).cloned(),
                 })
                 .collect();
             if kids.is_empty() {
@@ -5756,9 +5919,13 @@ impl Kernel {
                     "parent has no children in current delegation_gen".to_string(),
                 ));
             }
-            if !kids.iter().all(|k| k.terminal_state.is_terminal()) {
+            // F04 condition 1 (B03): an interrupted child does not hold its siblings' results back.
+            if !kids
+                .iter()
+                .all(|k| k.terminal_state.is_terminal() || k.interruption.is_some())
+            {
                 return Err(KernelError::InvalidState(
-                    "not all children are terminal yet".to_string(),
+                    "not all children are terminal or interrupted yet".to_string(),
                 ));
             }
             (
@@ -5770,6 +5937,9 @@ impl Kernel {
                 kids,
             )
         };
+
+        let turn_kind = self.attempt_turn_kind(parent_id);
+        let turn_amount = self.plan_turn(parent_id, turn_kind, true)?;
 
         let mut eff_trust = parent_trust;
         for c in &children {
@@ -5791,8 +5961,8 @@ impl Kernel {
                 effective_trust: eff_trust,
             },
         );
-        self.wal.append_events_atomic(std::slice::from_ref(&env))?;
-        self.record_already_persisted(env);
+        let e_budget = self.reservation_event(parent_id, turn_kind, true, turn_amount, now_ms);
+        self.append_atomic(vec![env, e_budget])?;
 
         if let Some(p) = self.attempts.get_mut(&parent_id) {
             p.state = AttemptState::Executing;
@@ -5801,7 +5971,9 @@ impl Kernel {
             p.delegation_gen = DelegationGen(deleg_gen.0.saturating_add(1));
             p.active_turn_id = None;
             p.active_driver_instance_id = None;
+            p.turn_from_human = false;
         }
+        self.carry_interrupted_children(parent_id, deleg_gen);
 
         Ok(ChildrenDigest {
             delegation_gen: deleg_gen,
@@ -5818,13 +5990,26 @@ impl Kernel {
     /// - closes winner + cancelled siblings + ALL open attentions in ONE SQLite transaction.
     pub fn adopt_attempt_non_code(
         &mut self,
-        decision: &AuthenticatedHumanDecision,
+        decision: AuthenticatedHumanDecision<arbiter::AdoptOption>,
         attempt_id: AttemptId,
         base_tree_oid: &str,
         candidate_tree_oid: &str,
         decision_summary: &str,
         now_ms: u64,
     ) -> Result<Vec<AttemptId>, KernelError> {
+        self.ensure_not_interrupted(attempt_id)?;
+        let work_item_id = self
+            .attempts
+            .get(&attempt_id)
+            .map(|a| a.work_item_id)
+            .ok_or_else(|| KernelError::NotFound(format!("attempt {}", attempt_id.0)))?;
+        let human = self.admit_human(
+            &decision,
+            &arbiter::AdoptOption {
+                work_item_id,
+                attempt_id,
+            },
+        )?;
         if base_tree_oid.trim().is_empty() || candidate_tree_oid.trim().is_empty() {
             return Err(KernelError::AdoptionRequiresVerifiedMerge(
                 "missing tree OID".to_string(),
@@ -5933,7 +6118,7 @@ impl Kernel {
             }
         }
         envs.push(self.build_envelope(
-            Principal::Human(decision.principal().to_string()),
+            human,
             Some(target_ref.clone()),
             Some(wid),
             Some(attempt_id),
@@ -5948,7 +6133,7 @@ impl Kernel {
                 decision_summary: decision_summary.to_string(),
             },
         ));
-        let winner_attn_keys = self.wal.peek_open_attentions(attempt_id.0)?;
+        let winner_attn_keys = self.wal.peek_open_attentions(attempt_id)?;
         for key in winner_attn_keys {
             envs.push(self.build_envelope(
                 Principal::Kernel,
@@ -5959,7 +6144,7 @@ impl Kernel {
                 rev_from + 1,
                 now_ms,
                 KernelDomainEvent::AttentionResolved {
-                    dedupe_key: key,
+                    key,
                     resolution: "non-code decision adopted".to_string(),
                 },
             ));
@@ -5984,7 +6169,7 @@ impl Kernel {
                     reason: None,
                 },
             ));
-            let sib_attn_keys = self.wal.peek_open_attentions(sib_id.0)?;
+            let sib_attn_keys = self.wal.peek_open_attentions(sib_id)?;
             for key in sib_attn_keys {
                 envs.push(self.build_envelope(
                     Principal::Kernel,
@@ -5995,7 +6180,7 @@ impl Kernel {
                     sib_rev + 1,
                     now_ms,
                     KernelDomainEvent::AttentionResolved {
-                        dedupe_key: key,
+                        key,
                         resolution: "sibling cancelled after adoption".to_string(),
                     },
                 ));
@@ -6068,7 +6253,6 @@ impl Kernel {
         if let Some(lease) = self.active_leases.remove(&attempt_id) {
             let _ = self.workspaces.release_to_retained(lease);
         }
-        self.open_attentions.remove(&attempt_id);
         for sib_id in &cancelled_ids {
             if let Some(s) = self.attempts.get_mut(sib_id) {
                 s.state = AttemptState::Cancelled;
@@ -6077,7 +6261,6 @@ impl Kernel {
             if let Some(sib_lease) = self.active_leases.remove(sib_id) {
                 let _ = self.workspaces.release_to_retained(sib_lease);
             }
-            self.open_attentions.remove(sib_id);
         }
         if let Some(w) = self.work_items.get_mut(&wid) {
             w.state = WorkState::Succeeded;
@@ -6099,7 +6282,7 @@ impl Kernel {
         resolution: &str,
         now_ms: u64,
     ) -> Result<usize, KernelError> {
-        let keys = self.wal.peek_open_attentions(attempt_id.0)?;
+        let keys = self.wal.peek_open_attentions(attempt_id)?;
         if keys.is_empty() {
             return Ok(0);
         }
@@ -6125,7 +6308,7 @@ impl Kernel {
                 rev,
                 now_ms,
                 KernelDomainEvent::AttentionResolved {
-                    dedupe_key: key.clone(),
+                    key: key.clone(),
                     resolution: resolution.to_string(),
                 },
             ));
@@ -6135,7 +6318,6 @@ impl Kernel {
         for env in envs {
             self.record_already_persisted(env);
         }
-        self.open_attentions.remove(&attempt_id);
         Ok(keys.len())
     }
 }

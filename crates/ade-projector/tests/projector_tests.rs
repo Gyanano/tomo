@@ -4,7 +4,7 @@ use ade_projector::{
     TimelineSwimlaneDelta, TimelineSwimlaneProjector, ViewProjector,
 };
 use ade_proto::{
-    ActionClass, ActionManifest, AttemptEpoch, AttemptId, AttemptState, AttentionRequired,
+    ActionClass, ActionManifest, AttemptEpoch, AttemptId, AttemptState, AttentionKey, AttentionKind, AttentionRequired, AttentionScope,
     CompletionKind, EventEnvelope, KernelDomainEvent, Principal, RepoId, RequestId, SpanId,
     TrustLevel, WaitReason, WorkItemId, WorkState,
 };
@@ -27,6 +27,8 @@ fn make_event_with_ids(
         parent_span_id: None,
         correlation_id: None,
         principal: Principal::Kernel,
+        auth_method: None,
+        origin_mount_generation: None,
         repo_id: RepoId(1),
         target_ref: None,
         work_item_id,
@@ -83,7 +85,7 @@ fn trust_from_idx(idx: u8) -> TrustLevel {
 }
 
 fn wait_reason_from_idx(idx: u8) -> Option<WaitReason> {
-    match idx % 12 {
+    match idx % 13 {
         0 => None,
         1 => Some(WaitReason::Approval),
         2 => Some(WaitReason::Clarification),
@@ -95,7 +97,8 @@ fn wait_reason_from_idx(idx: u8) -> Option<WaitReason> {
         8 => Some(WaitReason::ExternalSpecDrift),
         9 => Some(WaitReason::RecoveryUnknown),
         10 => Some(WaitReason::FlakyOrInfra),
-        _ => Some(WaitReason::AuthExpired),
+        11 => Some(WaitReason::AuthExpired),
+        _ => Some(WaitReason::Interrupted(ade_proto::InterruptionId(u64::from(idx)))),
     }
 }
 
@@ -141,6 +144,13 @@ fn assert_watermark_duplicate_and_gap<P: ViewProjector>(mut projector: P) {
     assert_eq!(projector.cursor(), 1);
 }
 
+/// Two attempts, two local ids each, mixing frozen v4 keys with reusable legacy keys.
+fn inbox_key(i: usize) -> AttentionKey {
+    let scope = AttentionScope::Attempt(AttemptId((i % 2) as u64));
+    let kind = if i.is_multiple_of(3) { AttentionKind::Legacy } else { AttentionKind::Approval };
+    AttentionKey::new(scope, kind, format!("k-{}", i % 4 / 2))
+}
+
 proptest! {
     #[test]
     fn t9_inbox_snapshot_delta_prefix_equivalence(
@@ -152,6 +162,7 @@ proptest! {
             match op {
                 0 => make_event(seq, KernelDomainEvent::AttentionRaised {
                     attention: AttentionRequired {
+                        key: inbox_key(i),
                         dedupe_key: format!("k-{}", i % 4),
                         reason: WaitReason::Approval,
                         blocking: true,
@@ -164,7 +175,7 @@ proptest! {
                     },
                 }),
                 1 => make_event(seq, KernelDomainEvent::AttentionResolved {
-                    dedupe_key: format!("k-{}", i % 4),
+                    key: inbox_key(i),
                     resolution: "ok".to_string(),
                 }),
                 _ => make_event(seq, KernelDomainEvent::HeartbeatTick { workspace_id: None }),
@@ -229,6 +240,9 @@ proptest! {
                         payload_hash: [0u8; 32],
                         trust: trust_from_idx(*trust),
                         dependencies: vec![],
+                        root_budget: None,
+                        plan_id: None,
+                        dispatch_origin: None,
                     },
                 ),
                 1 | 2 => make_event_with_ids(
@@ -287,6 +301,9 @@ proptest! {
                         payload_hash: [0u8; 32],
                         trust: TrustLevel::HumanAuthored,
                         dependencies: if *wid > 1 { vec![WorkItemId(wid - 1)] } else { vec![] },
+                        root_budget: None,
+                        plan_id: None,
+                        dispatch_origin: None,
                     },
                 ),
                 1 => make_event_with_ids(
@@ -385,6 +402,9 @@ fn kanban_groups_by_state_and_sorts_by_work_item_id() {
             payload_hash: [0u8; 32],
             trust: TrustLevel::HumanAuthored,
             dependencies: vec![],
+            root_budget: None,
+            plan_id: None,
+            dispatch_origin: None,
         },
     );
     let e2 = make_event_with_ids(
@@ -397,6 +417,9 @@ fn kanban_groups_by_state_and_sorts_by_work_item_id() {
             payload_hash: [0u8; 32],
             trust: TrustLevel::TrustedKernel,
             dependencies: vec![],
+            root_budget: None,
+            plan_id: None,
+            dispatch_origin: None,
         },
     );
     let e3 = make_event_with_ids(
@@ -454,6 +477,9 @@ fn dag_tracks_dependencies_attempts_and_state_transitions() {
             payload_hash: [0u8; 32],
             trust: TrustLevel::HumanAuthored,
             dependencies: vec![],
+            root_budget: None,
+            plan_id: None,
+            dispatch_origin: None,
         },
     );
     let e2 = make_event_with_ids(
@@ -466,6 +492,9 @@ fn dag_tracks_dependencies_attempts_and_state_transitions() {
             payload_hash: [0u8; 32],
             trust: TrustLevel::InternalDerived,
             dependencies: vec![WorkItemId(1)],
+            root_budget: None,
+            plan_id: None,
+            dispatch_origin: None,
         },
     );
     let e3 = make_event_with_ids(
@@ -585,10 +614,12 @@ fn non_code_decision_adopted_integrates_attempt_in_diff_and_timeline() {
                     tree_oid: "tree".to_string(),
                     target_resource: "Cargo.lock".to_string(),
                     expected_old: None,
-                    policy_revision: 1,
+                    policy_deps: ade_proto::PolicyDeps::unknown(),
                     affected_paths: Vec::new(),
+                    identity: Default::default(),
                 },
                 protected_paths: vec!["Cargo.lock".to_string()],
+                bot_note: None,
             },
         ),
         at(

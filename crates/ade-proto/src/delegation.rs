@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ArtifactRef, AttemptEpoch, AttemptId, DelegationGen, TurnId};
+use crate::interruption::InterruptionFact;
 use crate::sandbox::SandboxTier;
 use crate::states::{AttemptState, TrustLevel};
 
@@ -62,6 +63,9 @@ pub struct ChildReturnSummary {
     #[serde(default)]
     pub artifact_ref: Option<ArtifactRef>,
     pub summary: String,
+    /// Set while the child waits because of an interruption (B03).
+    #[serde(default)]
+    pub interruption: Option<InterruptionFact>,
 }
 
 /// Digest delivered to the parent attempt upon atomic `resume_parent_from_children`.

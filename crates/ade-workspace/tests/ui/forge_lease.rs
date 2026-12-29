@@ -1,4 +1,4 @@
-use ade_proto::{AttemptEpoch, Principal, RepoId, WorkspaceId};
+use ade_proto::{AttemptEpoch, AttemptId, LeaseHolder, RepoId, WorkspaceId};
 use ade_workspace::{ExclusiveWorktreeLease, PhysicalIdentity};
 
 fn main() {
@@ -13,7 +13,7 @@ fn main() {
             #[cfg(not(unix))]
             path_digest: [0; 32],
         },
-        holder: Principal::Kernel,
+        holder: LeaseHolder::Attempt(AttemptId(1)),
         generation: 1,
         epoch: AttemptEpoch(1),
         path: std::path::PathBuf::from("/tmp"),

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  ListChecks,
   ArrowRight,
   CheckCircle,
   Checks,
@@ -14,7 +15,12 @@ import {
   X,
   XCircle,
 } from "@phosphor-icons/react";
-import type { InboxItem, UserSettings, ViewsSnapshot } from "@/lib/types";
+import type {
+  InboxItem,
+  InterruptionFact,
+  UserSettings,
+  ViewsSnapshot,
+} from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
 import { usePreferences } from "@/lib/preferences";
 import {
@@ -41,8 +47,10 @@ import { getAttemptMergeReadiness } from "@/lib/mergeReadiness";
 import { stripAttentionPrefix } from "@/lib/noise";
 import {
   classifyAttention,
+  isRuleProposal,
   getAttemptDriverState,
   getAttemptEvents,
+  getAttemptInterruption,
   getAttemptMeta,
   getPendingAttentionItems,
   isAttemptAbortable,
@@ -51,6 +59,7 @@ import {
 import { COLLAPSE_TRANSITION, VIEW_TRANSITION } from "@/lib/motion";
 import { cn } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
+import { InterruptionCard } from "./InterruptionCard";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -82,6 +91,7 @@ interface ActivityEntry {
   /** `result` is a delivered answer. It stays in the feed but asks for no decision. */
   category: "decision" | "result" | "working" | "issue" | "done";
   attentionItem?: InboxItem;
+  interruption?: InterruptionFact;
   /** Markdown shown when the card is expanded. */
   body?: string;
   canVerifyMerge?: boolean;
@@ -133,7 +143,9 @@ export function useActivity(
         attentionClass === "result"
           ? t("inbox.resultReady")
           : humanizeAttentionReason(t, att.reason, attentionClass);
-      const body = stripAttentionPrefix(att.summary);
+      const body = isRuleProposal(item)
+        ? t("rules.proposalNotice")
+        : stripAttentionPrefix(att.summary);
       const wiTitle =
         att.work_item_id !== undefined
           ? views.diffs.work_items[String(att.work_item_id)]?.title ||
@@ -143,7 +155,13 @@ export function useActivity(
         typeof attemptId === "number"
           ? getAttemptMergeReadiness(views, attemptId)
           : null;
-      const key = `att-${att.dedupe_key}`;
+      const interruption =
+        typeof attemptId === "number" && typeof att.reason === "object"
+          ? (getAttemptInterruption(views, attemptId) ?? undefined)
+          : undefined;
+      const key = interruption
+        ? `att-${att.dedupe_key}-${interruption.interruption_id}`
+        : `att-${att.dedupe_key}`;
       list.push({
         key,
         tsMs: lastTs,
@@ -154,11 +172,15 @@ export function useActivity(
         summary,
         category: attentionClass === "result" ? "result" : "decision",
         attentionItem: item,
-        body,
+        interruption,
+        // The card says it better than the kernel's summary line.
+        body: interruption ? undefined : body,
         canVerifyMerge: readiness?.canVerifyMerge,
         canAdopt: readiness?.canAdopt,
         canAbort:
-          typeof attemptId === "number" && isAttemptAbortable(views, attemptId),
+          !interruption &&
+          typeof attemptId === "number" &&
+          isAttemptAbortable(views, attemptId),
         isUnread: !readKeys.has(key),
       });
     }
@@ -267,11 +289,14 @@ interface InboxViewProps {
   onOpenAttempt: (workItemId: number, attemptId: number) => void;
   onApprove: (item: InboxItem) => void;
   onOpenReject: (target: RejectTarget) => void;
+  onOpenRules: () => void;
   onVerifyMerge: (attemptId: number) => void;
   onAbort: (attemptId: number) => void;
   onAdoptDecision?: (attemptId: number) => void | Promise<void>;
   /** Opens the recipe dialog. Falls back to `onVerifyMerge`. */
   onOpenVerifyMerge?: (attemptId: number) => void;
+  onResumeInterrupted: (fact: InterruptionFact) => void;
+  onAbandonInterrupted: (fact: InterruptionFact) => void;
 }
 
 export function InboxView({
@@ -282,10 +307,13 @@ export function InboxView({
   onOpenAttempt,
   onApprove,
   onOpenReject,
+  onOpenRules,
   onVerifyMerge,
   onAbort,
   onAdoptDecision,
   onOpenVerifyMerge,
+  onResumeInterrupted,
+  onAbandonInterrupted,
 }: InboxViewProps) {
   const { t } = useI18n();
   const { entries, unreadCount, markRead, handleMarkAllRead } = activity;
@@ -609,6 +637,17 @@ export function InboxView({
                         className="relative overflow-hidden"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        {entry.interruption && (
+                          <div className="pl-8 pt-1">
+                            <InterruptionCard
+                              fact={entry.interruption}
+                              hasToken={hasToken}
+                              busyAction={busyAction}
+                              onResume={onResumeInterrupted}
+                              onAbandon={onAbandonInterrupted}
+                            />
+                          </div>
+                        )}
                         {(entry.body || entry.canAdopt) && (
                           <div className="flex flex-col gap-1.5 pl-8 pt-1 text-xs leading-relaxed text-fg-muted">
                             {entry.body && (
@@ -623,6 +662,16 @@ export function InboxView({
                         )}
                         <ConfirmationActions className="pl-8 pt-2">
                           {entry.attentionItem &&
+                            isRuleProposal(entry.attentionItem) && (
+                              <ConfirmationAction
+                                variant="outline"
+                                onClick={onOpenRules}
+                              >
+                                <ListChecks className="h-3.5 w-3.5" />
+                                {t("rules.openPage")}
+                              </ConfirmationAction>
+                            )}
+                          {entry.attentionItem &&
                             typeof entry.attentionItem.attention.request_id ===
                               "number" && (
                               <>
@@ -633,7 +682,7 @@ export function InboxView({
                                   tooltip={readonlyTip}
                                 >
                                   <CheckCircle className="h-3.5 w-3.5" />
-                                  {t("inbox.approveContinue")}
+                                  {t("approval.review")}
                                 </ConfirmationAction>
                                 <ConfirmationAction
                                   variant="danger"

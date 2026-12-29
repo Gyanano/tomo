@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/policy_holds_lease.rs:6:47
+  |
+6 |     let _ = mgr.acquire_lease(WorkspaceId(1), holder, AttemptEpoch(1));
+  |                 -------------                 ^^^^^^ expected `LeaseHolder`, found `Principal`
+  |                 |
+  |                 arguments to this method are incorrect
+  |
+note: method defined here
+ --> src/lease.rs
+  |
+  |     pub fn acquire_lease(
+  |            ^^^^^^^^^^^^^

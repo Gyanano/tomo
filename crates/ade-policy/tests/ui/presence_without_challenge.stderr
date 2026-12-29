@@ -1,0 +1,19 @@
+error[E0308]: mismatched types
+ --> tests/ui/presence_without_challenge.rs:6:36
+  |
+6 |     let _ = decision.with_presence(report);
+  |                      ------------- ^^^^^^ expected `PresenceEvidence`, found `PresenceAttestation`
+  |                      |
+  |                      arguments to this method are incorrect
+  |
+note: method defined here
+ --> src/evidence.rs
+  |
+  |     pub fn with_presence(
+  |            ^^^^^^^^^^^^^
+
+error[E0599]: no method named `clone` found for struct `PresenceChallenge` in the current scope
+  --> tests/ui/presence_without_challenge.rs:10:16
+   |
+10 |     (challenge.clone(), challenge)
+   |                ^^^^^ method not found in `PresenceChallenge`

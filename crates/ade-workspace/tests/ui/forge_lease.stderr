@@ -10,7 +10,7 @@ error[E0451]: fields `repo_id`, `workspace_id`, `physical_identity`, `holder`, `
  8 |         physical_identity: PhysicalIdentity {
    |         ^^^^^^^^^^^^^^^^^ private field
 ...
-16 |         holder: Principal::Kernel,
+16 |         holder: LeaseHolder::Attempt(AttemptId(1)),
    |         ^^^^^^ private field
 17 |         generation: 1,
    |         ^^^^^^^^^^ private field

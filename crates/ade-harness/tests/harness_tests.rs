@@ -81,6 +81,7 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
         denied_read_paths: vec![secret.clone()],
         kernel_port: None,
         read_only_cwd: false,
+        read_only_paths: vec![],
         auto_system_proxy: false,
         proxy_env_overrides: BTreeMap::new(),
     };
@@ -160,6 +161,7 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
         denied_read_paths: vec![],
         kernel_port: Some(kernel_port),
         read_only_cwd: false,
+        read_only_paths: vec![],
         auto_system_proxy: true,
         proxy_env_overrides: BTreeMap::new(),
     };
@@ -233,6 +235,7 @@ async fn supervised_process_tree_kills_child_and_grandchild() {
         denied_read_paths: vec![],
         kernel_port: None,
         read_only_cwd: false,
+        read_only_paths: vec![],
         auto_system_proxy: false,
         proxy_env_overrides: BTreeMap::new(),
     };
@@ -362,6 +365,7 @@ async fn state_dir_denied_read_and_write_in_seatbelt() {
         denied_read_paths: vec![state_dir.clone()],
         kernel_port: None,
         read_only_cwd: false,
+        read_only_paths: vec![],
         auto_system_proxy: true,
         proxy_env_overrides: BTreeMap::new(),
     };
@@ -460,6 +464,7 @@ async fn macos_seatbelt_read_only_cwd_physically_blocks_writes() {
         denied_read_paths: vec![],
         kernel_port: None,
         read_only_cwd: true,
+        read_only_paths: vec![],
         auto_system_proxy: true,
         proxy_env_overrides: BTreeMap::new(),
     };
@@ -573,6 +578,7 @@ fi
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        read_only_paths: Vec::new(),
         binary_override: None,
         keep_user_mcp: None,
         auto_system_proxy: None,
@@ -676,6 +682,7 @@ fi
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        read_only_paths: Vec::new(),
         binary_override: None,
         keep_user_mcp: None,
         auto_system_proxy: None,
@@ -735,6 +742,7 @@ fi
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        read_only_paths: Vec::new(),
         binary_override: None,
         keep_user_mcp: None,
         auto_system_proxy: None,
@@ -805,6 +813,7 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        read_only_paths: Vec::new(),
         binary_override: None,
         keep_user_mcp: None,
         auto_system_proxy: None,
@@ -851,6 +860,7 @@ echo '{"type":"turn.completed","summary":"codex done"}'
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        read_only_paths: Vec::new(),
         binary_override: None,
         keep_user_mcp: None,
         auto_system_proxy: None,
@@ -928,6 +938,7 @@ fn codex_args_and_rich_event_parser() {
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        read_only_paths: Vec::new(),
         binary_override: None,
         keep_user_mcp: None,
         auto_system_proxy: None,
@@ -1053,6 +1064,7 @@ fn claude_args_tiers_and_multi_block_stream_parser() {
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        read_only_paths: Vec::new(),
         binary_override: None,
         keep_user_mcp: None,
         auto_system_proxy: None,
@@ -1189,6 +1201,7 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"override 
         kernel_port: None,
         denied_read_paths: vec![],
         extra_writable_paths: vec![],
+        read_only_paths: Vec::new(),
         binary_override: Some(shim.to_string_lossy().to_string()),
         keep_user_mcp: Some(true),
         auto_system_proxy: Some(false),
@@ -1230,4 +1243,74 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"override 
     assert!(parse_editor_spec("app:-n").is_err());
     assert!(launch_external_editor("app:../Evil", work_dir.as_path()).is_err());
     assert!(launch_external_editor("code;whoami", work_dir.as_path()).is_err());
+}
+
+/// B08, B16, B18: Git metadata and protected Bot directories stay read-only even when a parent is
+/// writable, and the reported capabilities describe the command that was actually prepared.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_keeps_git_metadata_and_bot_homes_read_only() {
+    use ade_harness::{MacOsSeatbeltSandbox, SandboxProvider};
+    use std::fs;
+
+    // Below /private/tmp, which the profile leaves writable, so every rename has a target.
+    let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("runtime/bots/b1");
+    fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(ws.join(".git/config"), "clean").unwrap();
+    fs::write(home.join("MEMORY.md"), "clean").unwrap();
+    let base = CommandSpec {
+        program: "/bin/sh".into(),
+        args: vec![],
+        cwd: ws.clone(),
+        env_allowlist: BTreeMap::new(),
+        network_allowed: true,
+        writable_paths: vec![ws.clone(), tmp.path().join("runtime")],
+        denied_read_paths: vec![],
+        kernel_port: None,
+        read_only_cwd: false,
+        read_only_paths: vec![tmp.path().join("runtime/bots")],
+        auto_system_proxy: false,
+        proxy_env_overrides: BTreeMap::new(),
+    };
+    let run = |script: String| {
+        let spec = CommandSpec { args: vec!["-c".into(), script], ..base.clone() };
+        async move {
+            let mut p =
+                SupervisedProcess::spawn(&MacOsSeatbeltSandbox.prepare(&spec).unwrap()).unwrap();
+            p.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code()
+        }
+    };
+    let dir = tmp.path().display();
+    assert_eq!(run("echo ok > file.txt && mkdir -p d && mv d e".into()).await, Some(0));
+    for script in [
+        "echo x >> .git/config".to_string(),
+        "echo x >> .GIT/config".into(),
+        "echo x > .git/hooks/pre-commit".into(),
+        "mv .git g2".into(),
+        "rm -rf .git".into(),
+        "ln .git/config hard && echo x >> hard".into(),
+        "ln -s .git/config soft && echo x >> soft".into(),
+        format!("mv '{dir}/ws' '{dir}/moved' && echo x >> '{dir}/moved/.git/config'"),
+        format!("echo x >> '{}/MEMORY.md'", home.display()),
+        format!("mkdir '{}/skills'", home.display()),
+        format!("mv '{dir}/runtime' '{dir}/r2' && echo x >> '{dir}/r2/bots/b1/MEMORY.md'"),
+    ] {
+        assert_ne!(run(script.clone()).await, Some(0), "{script}");
+        assert_eq!(fs::read_to_string(ws.join(".git/config")).unwrap(), "clean", "{script}");
+        assert_eq!(fs::read_to_string(home.join("MEMORY.md")).unwrap(), "clean", "{script}");
+    }
+    assert_eq!(fs::read_dir(ws.join(".git/hooks")).unwrap().count(), 0);
+
+    let sb = MacOsSeatbeltSandbox;
+    let caps = sb.enforced_for(&base);
+    assert!(caps.git_dir_readonly && caps.bot_home_readonly && !caps.network_denied);
+    let open_home = CommandSpec { read_only_paths: vec![], network_allowed: false, ..base.clone() };
+    let caps = sb.enforced_for(&open_home);
+    assert!(caps.network_denied && !caps.bot_home_readonly);
+    // /private/tmp is shared with other attempts, so the write restriction is not claimed.
+    assert!(!caps.workspace_only_write);
+    assert_eq!(caps.effective_tier(), SandboxTier::LocalTrusted);
 }

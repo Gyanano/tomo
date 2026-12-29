@@ -1,11 +1,15 @@
+use std::collections::BTreeSet;
+
 use ade_policy::{
-    arbiter::{self, AuthMethod, AuthenticatedHumanDecision},
-    evaluate_action, is_protected_branch, is_protected_path, normalize_repo_path,
-    CapSet, CapabilityTree, PolicyAmendmentProof, PolicyError, PolicyEvalContext, ScopedGrant,
+    arbiter::{self, AuthenticatedHumanDecision, IssueScopedGrant},
+    canonical_branch, check_cap_change, evaluate_action, is_protected_branch, is_protected_path,
+    normalize_repo_path, AuthorizationDecision, CapSet, CapabilityTree, DepObject,
+    EntryBlobs, PolicyChange, PolicyEnvelope, PolicyError, PolicyEvalContext, ScopedGrant,
 };
 use ade_proto::{
-    ActionClass, ActionManifest, AttemptEpoch, AttemptId, GrantId, Principal, RequestId,
-    SandboxTier, TokenId, TrustLevel,
+    ActionClass, ActionManifest, AttemptEpoch, AttemptId, AuthMethod, AuthorizationSource, BotId,
+    DenyReason, GrantId, IsolationCapabilities, PolicyDeps, Principal, RepoInstanceId, RequestId, SandboxTier, TargetRef,
+    TokenId, TrustLevel, WorkItemId,
 };
 use proptest::prelude::*;
 
@@ -24,8 +28,9 @@ fn sample_manifest(class: ActionClass, target: &str, affected: Vec<&str>) -> Act
         tree_oid: "abc123tree".to_string(),
         target_resource: target.to_string(),
         expected_old: Some("000000".to_string()),
-        policy_revision: 1,
+        policy_deps: PolicyDeps { issued_at_rev: 1, deps_digest: [7; 32] },
         affected_paths: affected.into_iter().map(str::to_string).collect(),
+        identity: Default::default(),
     }
 }
 
@@ -120,197 +125,349 @@ fn capability_tree_prevents_bot_out_of_subtree_ratchet_dos() {
     assert!(tree.effective_cap(child2).unwrap().le(root_limit));
 }
 
+const HOUR_MS: u64 = 3_600_000;
+
+fn isolation(all: bool) -> IsolationCapabilities {
+    IsolationCapabilities {
+        tier: SandboxTier::NativeLightweight,
+        network_denied: all,
+        workspace_only_write: all,
+        git_dir_readonly: all,
+        bot_home_readonly: all,
+        ..IsolationCapabilities::tier0_local("test", "")
+    }
+}
+
+/// State of one root attempt (`AttemptId(1)` in work item 7) with every guard satisfied.
+struct World {
+    policy: PolicyEnvelope,
+    chain: BTreeSet<BotId>,
+    isolation: IsolationCapabilities,
+    repo: RepoInstanceId,
+    bot: BotId,
+    blobs: EntryBlobs,
+}
+
+impl World {
+    fn new() -> Self {
+        Self {
+            policy: PolicyEnvelope::new(
+                CapSet::DEFAULT_LOCAL_SAFE,
+                &TargetRef("refs/heads/main".into()),
+            ),
+            chain: BTreeSet::from([BotId::unassigned()]),
+            isolation: isolation(true),
+            repo: RepoInstanceId("repo-a".into()),
+            bot: BotId::unassigned(),
+            blobs: EntryBlobs::new(),
+        }
+    }
+
+    fn ctx(&self) -> PolicyEvalContext<'_> {
+        PolicyEvalContext {
+            policy: &self.policy,
+            cap_chain: &self.chain,
+            root_cap_chain: &self.chain,
+            effective_cap: CapSet::DEFAULT_LOCAL_SAFE,
+            trust: TrustLevel::HumanAuthored,
+            isolation: &self.isolation,
+            work_item_id: WorkItemId(7),
+            lineage: &[AttemptId(1)],
+            work_live: true,
+            mount_generation: 3,
+            now_ms: 1_000,
+            resolved_target: None,
+            repo_instance_id: &self.repo,
+            bot: &self.bot,
+            entry_blobs: &self.blobs,
+        }
+    }
+
+    fn manifest(&self, class: ActionClass, target: &str, affected: Vec<&str>) -> ActionManifest {
+        ActionManifest {
+            policy_deps: self.policy.issue_deps(&DepObject::Action, &self.chain).unwrap(),
+            ..sample_manifest(class, target, affected)
+        }
+    }
+
+    fn grant(&self, terms: IssueScopedGrant) -> Result<ScopedGrant, PolicyError> {
+        ScopedGrant::issue(GrantId(4), &terms, Principal::Human("alice".into()), &self.ctx())
+    }
+}
+
+fn terms(action_class: ActionClass, pattern: &str) -> IssueScopedGrant {
+    IssueScopedGrant {
+        work_item_id: WorkItemId(7),
+        root_attempt_id: AttemptId(1),
+        action_class,
+        target_pattern: pattern.into(),
+        max_uses: 2,
+        expires_at_ms: 1_000 + HOUR_MS,
+        taint_ack: false,
+    }
+}
+
 #[test]
-fn scoped_grant_allows_routine_and_blocks_all_forbidden_classes() {
-    let forbidden = [
+fn scoped_grant_blocks_forbidden_classes_targets_and_limits() {
+    let w = World::new();
+    for cls in [
         ActionClass::ProtectedBranchPush,
         ActionClass::PolicyRelax,
         ActionClass::ProtectedPathWrite,
         ActionClass::CredentialOrSandboxWeaken,
         ActionClass::DestructiveDelete,
         ActionClass::UnknownExternalWrite,
-    ];
-    for cls in forbidden {
+    ] {
         assert!(matches!(
-            ScopedGrant::new(
-                GrantId(1),
-                cls,
-                "ade/*".to_string(),
-                5,
-                1000,
-                1,
-                Principal::Human("alice".to_string()),
-                &[],
-            ),
+            w.grant(terms(cls, "ade/*")),
             Err(PolicyError::ForbiddenForScopedGrant(_))
         ));
     }
+    let push = ActionClass::NonProtectedBranchPush;
+    for pat in ["", "*", "refs/heads/*", "main", "Main", "m*", "release/v1*", "rel*", "HEAD", "a*b"] {
+        assert!(
+            matches!(w.grant(terms(push, pat)), Err(PolicyError::ForbiddenGrantTarget(_))),
+            "{pat}"
+        );
+    }
+    assert!(w.grant(terms(ActionClass::WorkspaceShell, "cargo *")).is_err());
+    assert!(w.grant(terms(ActionClass::WorkspaceShell, "cargo test")).is_ok());
 
-    // Wildcard '*' and protected branch patterns are rejected
-    assert!(matches!(
-        ScopedGrant::new(
-            GrantId(2),
-            ActionClass::NonProtectedBranchPush,
-            "*".to_string(),
-            5,
-            1000,
-            1,
-            Principal::Human("alice".to_string()),
-            &[],
-        ),
-        Err(PolicyError::ForbiddenGrantTarget(_))
-    ));
-    assert!(matches!(
-        ScopedGrant::new(
-            GrantId(3),
-            ActionClass::NonProtectedBranchPush,
-            "main".to_string(),
-            5,
-            1000,
-            1,
-            Principal::Human("alice".to_string()),
-            &[],
-        ),
-        Err(PolicyError::ForbiddenGrantTarget(_))
-    ));
-
-    let mut grant = ScopedGrant::new(
-        GrantId(4),
-        ActionClass::NonProtectedBranchPush,
-        "ade/*".to_string(),
-        2,
-        10_000,
-        1,
-        Principal::Human("alice".to_string()),
-        &[],
-    )
-    .unwrap();
-    assert_eq!(
-        grant.try_deduct(
-            ActionClass::NonProtectedBranchPush,
-            CapSet::DEFAULT_LOCAL_SAFE,
-            "refs/heads/ade/t1",
-            1,
-            500,
-            &[]
-        ),
-        Ok(GrantId(4))
-    );
-    assert_eq!(grant.remaining_uses, 1);
-    assert!(grant
-        .try_deduct(
-            ActionClass::NonProtectedBranchPush,
-            CapSet::DEFAULT_LOCAL_SAFE,
-            "refs/heads/main",
-            1,
-            500,
-            &[]
-        )
-        .is_err());
-    assert_eq!(grant.remaining_uses, 1);
+    let limits = |max_uses, lifetime, taint_ack| {
+        w.grant(IssueScopedGrant {
+            max_uses,
+            expires_at_ms: 1_000 + lifetime,
+            taint_ack,
+            ..terms(ActionClass::Proposal, "rule")
+        })
+        .is_ok()
+    };
+    for (uses, lifetime, taint_ack, ok) in [
+        (0, 1, false, false),
+        (50, 24 * HOUR_MS, false, true),
+        (51, 1, false, false),
+        (1, 24 * HOUR_MS + 1, false, false),
+        (1, 0, false, false),
+        (10, HOUR_MS, true, true),
+        (11, HOUR_MS, true, false),
+        (10, HOUR_MS + 1, true, false),
+    ] {
+        assert_eq!(limits(uses, lifetime, taint_ack), ok, "{uses} {lifetime} {taint_ack}");
+    }
+    let past = IssueScopedGrant { expires_at_ms: 0, ..terms(push, "ade/*") };
+    assert!(w.grant(past).is_err());
+    // K4 is outside what a tainted attempt may ever do through a grant.
+    let k4 = IssueScopedGrant { taint_ack: true, ..terms(push, "ade/*") };
+    assert!(w.grant(k4).is_err());
 }
 
 #[test]
-fn evaluator_blocks_untrusted_tier0_and_protected_paths() {
-    let grant = ScopedGrant::new(
-        GrantId(10),
-        ActionClass::NonProtectedBranchPush,
-        "ade/*".to_string(),
-        5,
-        10_000,
-        1,
-        Principal::Human("alice".to_string()),
-        &[],
-    )
-    .unwrap();
+fn every_deduction_guard_is_necessary() {
+    let w = World::new();
+    let push = ActionClass::NonProtectedBranchPush;
+    let grant = w.grant(terms(push, "ade/*")).unwrap();
+    let m = w.manifest(push, "refs/heads/ade/t1", vec!["src/lib.rs"]);
+    assert_eq!(grant.check(&m, &w.ctx()), Ok(()));
 
-    // Case-insensitive protected path hit overrides ScopedGrant
-    let m_prot = sample_manifest(
-        ActionClass::NonProtectedBranchPush,
-        "ade/task-1",
-        vec![".GITHUB/Workflows/ci.yml"],
-    );
-    let ctx = PolicyEvalContext {
-        effective_cap: CapSet::DEFAULT_LOCAL_SAFE,
-        trust: TrustLevel::HumanAuthored,
-        sandbox_tier: SandboxTier::NativeLightweight,
-        policy_revision: 1,
-        now_ms: 100,
-        protected_branch_patterns: &[],
-        extra_recipe_paths: &[],
-        grants: std::slice::from_ref(&grant),
+    let child = PolicyEvalContext { lineage: &[AttemptId(2), AttemptId(1)], ..w.ctx() };
+    assert_eq!(grant.check(&m, &child), Ok(()), "descendants are in scope");
+    for (name, ctx) in [
+        ("sibling", PolicyEvalContext { lineage: &[AttemptId(2)], ..w.ctx() }),
+        ("other work item", PolicyEvalContext { work_item_id: WorkItemId(8), ..w.ctx() }),
+        ("terminal or drifted", PolicyEvalContext { work_live: false, ..w.ctx() }),
+        ("remounted", PolicyEvalContext { mount_generation: 4, ..w.ctx() }),
+        ("expired", PolicyEvalContext { now_ms: 1_000 + HOUR_MS, ..w.ctx() }),
+        ("capability", PolicyEvalContext { effective_cap: CapSet::CAP_READ_REPO, ..w.ctx() }),
+        ("tainted", PolicyEvalContext { trust: TrustLevel::UntrustedExternal, ..w.ctx() }),
+        ("symbolic main", PolicyEvalContext { resolved_target: Some("main"), ..w.ctx() }),
+    ] {
+        assert!(grant.check(&m, &ctx).is_err(), "{name}");
+    }
+    let spent = ScopedGrant { remaining_uses: 0, ..grant.clone() };
+    assert!(spent.check(&m, &w.ctx()).is_err());
+    let revoked = ScopedGrant { revoked_at_ms: Some(1), ..grant.clone() };
+    assert_eq!(revoked.check(&m, &w.ctx()), Err(PolicyError::GrantRevoked));
+    let mut other = m.clone();
+    other.target_resource = "refs/heads/main".into();
+    assert!(grant.check(&other, &w.ctx()).is_err());
+
+    // A tightened host section kills the grant; an unrelated section does not.
+    let mut w2 = World::new();
+    let auto_continue = Some(true);
+    w2.policy = w2.policy.amend(PolicyChange { auto_continue, ..Default::default() }).unwrap();
+    assert_eq!(grant.check(&m, &w2.ctx()), Ok(()));
+    let host_cap = Some(CapSet::CAP_PUSH_NON_PROTECTED);
+    w2.policy = w2.policy.amend(PolicyChange { host_cap, ..Default::default() }).unwrap();
+    assert_eq!(grant.check(&m, &w2.ctx()), Err(PolicyError::StalePolicyDeps));
+}
+
+#[test]
+fn acknowledged_taint_covers_low_classes_only_while_isolation_is_enforced() {
+    let mut w = World::new();
+    let ack = IssueScopedGrant { taint_ack: true, ..terms(ActionClass::WorkspaceFileWrite, "src/*") };
+    let grant = w.grant(ack.clone()).unwrap();
+    let plain = w.grant(IssueScopedGrant { taint_ack: false, ..ack }).unwrap();
+    let m = w.manifest(ActionClass::WorkspaceFileWrite, "src/a.rs", vec!["src/a.rs"]);
+    let tainted = |w: &World, g: &ScopedGrant, m: &ActionManifest| {
+        let ctx = PolicyEvalContext { trust: TrustLevel::UntrustedExternal, ..w.ctx() };
+        evaluate_action(m, &ctx, std::slice::from_ref(g))
     };
-    match evaluate_action(&m_prot, &ctx) {
-        ade_policy::AuthorizationDecision::RequireHumanApproval { protected_paths, .. } => {
+    let allowed = |d: &AuthorizationDecision| matches!(d, AuthorizationDecision::Allow { .. });
+    assert!(allowed(&tainted(&w, &grant, &m)));
+    assert!(!allowed(&tainted(&w, &plain, &m)), "taint was not acknowledged");
+    for paths in [vec!["src/a.rs", "docs/x"], vec![], vec!["/etc/passwd"], vec!["src/../.git/config"]] {
+        let mut wide = m.clone();
+        wide.affected_paths = paths.iter().map(|p| p.to_string()).collect();
+        assert!(!allowed(&tainted(&w, &grant, &wide)), "{paths:?}");
+    }
+
+    // Losing any single enforced capability after issue ends the grant, whatever the tier label.
+    for missing in 0..4 {
+        let mut iso = isolation(true);
+        iso.tier = SandboxTier::ContainerOrRemote;
+        *[
+            &mut iso.network_denied,
+            &mut iso.workspace_only_write,
+            &mut iso.git_dir_readonly,
+            &mut iso.bot_home_readonly,
+        ][missing] = false;
+        assert_eq!(iso.effective_tier(), SandboxTier::LocalTrusted);
+        assert!(!iso.enforced_isolation());
+        w.isolation = iso;
+        assert!(!allowed(&tainted(&w, &grant, &m)), "capability {missing}");
+    }
+    let mut label_only = isolation(true);
+    label_only.tier = SandboxTier::LocalTrusted;
+    assert!(!label_only.enforced_isolation());
+
+    // K1b claims confinement, so even a trusted attempt needs the sandbox to enforce it.
+    w.isolation = isolation(true);
+    let shell = w.grant(terms(ActionClass::WorkspaceShell, "cargo fmt")).unwrap();
+    let m = w.manifest(ActionClass::WorkspaceShell, "cargo fmt", vec![]);
+    assert_eq!(shell.check(&m, &w.ctx()), Ok(()));
+    w.isolation = isolation(false);
+    assert_eq!(shell.check(&m, &w.ctx()), Err(PolicyError::IsolationNotEnforced));
+}
+
+#[test]
+fn evaluation_is_a_strict_three_way_split() {
+    let w = World::new();
+    let push = ActionClass::NonProtectedBranchPush;
+    let grant = w.grant(terms(push, "ade/*")).unwrap();
+    let eval = |m: &ActionManifest, ctx: &PolicyEvalContext<'_>| {
+        evaluate_action(m, ctx, std::slice::from_ref(&grant))
+    };
+    let denied = |m: &ActionManifest, ctx: &PolicyEvalContext<'_>| match eval(m, ctx) {
+        AuthorizationDecision::Deny { reason } => reason,
+        other => panic!("expected Deny, got {other:?}"),
+    };
+    let ok = w.manifest(push, "ade/task-1", vec!["src/lib.rs"]);
+    assert_eq!(
+        eval(&ok, &w.ctx()),
+        AuthorizationDecision::Allow {
+            source: AuthorizationSource::Grant(GrantId(4)),
+            risk: ade_proto::RiskLevel::Medium,
+        }
+    );
+
+    // Case-insensitive protected path hit overrides the grant.
+    let protected = w.manifest(push, "ade/task-1", vec![".GITHUB/Workflows/ci.yml"]);
+    match eval(&protected, &w.ctx()) {
+        AuthorizationDecision::RequireHumanApproval { protected_paths, .. } => {
             assert_eq!(protected_paths, vec![".GITHUB/Workflows/ci.yml".to_string()]);
         }
         other => panic!("expected RequireHumanApproval, got {other:?}"),
     }
+    // No authorization source means a human decides, however low the risk and high the trust.
+    let ticket = w.manifest(ActionClass::TicketWriteback, "ticket:local/1", vec![]);
+    let main = w.manifest(push, "main", vec![]);
+    for m in [&ticket, &main] {
+        assert!(matches!(
+            eval(m, &w.ctx()),
+            AuthorizationDecision::RequireHumanApproval { .. }
+        ));
+    }
 
-    // UntrustedExternal + Tier 0 LocalTrusted must NOT AutoAllow or bypass approval
-    let m_ok = sample_manifest(
-        ActionClass::TicketWriteback,
-        "ticket:local/1",
-        vec!["src/lib.rs"],
-    );
-    let ctx_t0 = PolicyEvalContext {
-        trust: TrustLevel::UntrustedExternal,
-        sandbox_tier: SandboxTier::LocalTrusted,
-        ..ctx.clone()
+    let weak = PolicyEvalContext { effective_cap: CapSet::CAP_READ_REPO, ..w.ctx() };
+    assert_eq!(denied(&ok, &weak), DenyReason::ExceedsEffectiveCap);
+    assert_eq!(denied(&protected, &weak), DenyReason::ExceedsEffectiveCap);
+    for k9 in [ActionClass::PolicyRelax, ActionClass::CredentialOrSandboxWeaken] {
+        let top = PolicyEvalContext { effective_cap: CapSet::TOP, ..w.ctx() };
+        assert_eq!(denied(&w.manifest(k9, "x", vec![]), &top), DenyReason::PolicyRelaxation);
+    }
+    for alias in ["refs/heads/Main", "MASTER", "Release/v1"] {
+        assert_eq!(
+            denied(&w.manifest(push, alias, vec![]), &w.ctx()),
+            DenyReason::ProtectedBranchAlias
+        );
+    }
+    let mut stale = ok.clone();
+    stale.policy_deps = PolicyDeps::unknown();
+    assert_eq!(denied(&stale, &w.ctx()), DenyReason::StalePolicyDeps);
+    let mut foreign = ok.clone();
+    foreign.attempt_id = AttemptId(9);
+    assert_eq!(denied(&foreign, &w.ctx()), DenyReason::ManifestMismatch);
+}
+
+fn approve(
+    m: &ActionManifest,
+    expires_at_ms: u64,
+) -> AuthenticatedHumanDecision<arbiter::ApproveOneShot> {
+    let evidence = arbiter::verify_arbiter_channel(
+        arbiter::ArbiterChannelRequest {
+            presented_session_token: "s",
+            expected_session_token: "s",
+            presented_repo_instance: "r",
+            presented_mount_generation: 1,
+            live_repo_instance: "r",
+            live_mount_generation: 1,
+            user: ade_proto::UserId("alice".into()),
+            command_id: 1,
+        },
+        &arbiter::ApproveOneShot {
+            attempt_id: m.attempt_id,
+            request_id: m.request_id,
+            expires_at_ms,
+        },
+    )
+    .unwrap();
+    AuthenticatedHumanDecision::from_evidence(evidence)
+}
+
+#[test]
+fn approval_of_one_request_cannot_mint_a_token_for_another() {
+    let m = sample_manifest(ActionClass::ProtectedPathWrite, "ade/t2", vec![".mcp.json"]);
+    let mut other = m.clone();
+    other.request_id = ade_proto::RequestId(m.request_id.0 + 1);
+    let mint = |manifest: &ActionManifest, expires| {
+        arbiter::mint_token(approve(&m, 5000), TokenId(1), manifest, expires).err()
     };
-    assert!(matches!(
-        evaluate_action(&m_ok, &ctx_t0),
-        ade_policy::AuthorizationDecision::RequireHumanApproval { .. }
-    ));
-
-    // Routine NonProtectedBranchPush with ScopedGrant succeeds
-    let m_push = sample_manifest(
-        ActionClass::NonProtectedBranchPush,
-        "ade/task-1",
-        vec!["src/lib.rs"],
-    );
-    assert_eq!(
-        evaluate_action(&m_push, &ctx),
-        ade_policy::AuthorizationDecision::AuthorizedByScopedGrant {
-            grant_id: GrantId(10),
-            risk: ade_proto::RiskLevel::Medium,
-        }
-    );
+    assert_eq!(mint(&other, 5000), Some(PolicyError::EvidencePayloadMismatch));
+    assert_eq!(mint(&m, 9000), Some(PolicyError::EvidencePayloadMismatch));
+    assert_eq!(mint(&m, 5000), None);
 }
 
 #[test]
 fn approval_token_binding_and_amendment_proof() {
     let m = sample_manifest(ActionClass::ProtectedPathWrite, "ade/t2", vec![".mcp.json"]);
-    let dec = AuthenticatedHumanDecision::from_verified_channel(
-        "alice".to_string(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .unwrap();
-    let tok = arbiter::mint_token(&dec, TokenId(99), &m, 5000);
+    let tok = arbiter::mint_token(approve(&m, 5000), TokenId(99), &m, 5000).unwrap();
     let mut tampered = m.clone();
     tampered.tree_oid = "tampered".to_string();
     assert_eq!(tok.consume(&tampered, 1000), Err(PolicyError::TokenBindingMismatch));
 
-    let tok2 = arbiter::mint_token(&dec, TokenId(100), &m, 5000);
+    let tok2 = arbiter::mint_token(approve(&m, 5000), TokenId(100), &m, 5000).unwrap();
     assert_eq!(tok2.consume(&m, 5000), Err(PolicyError::TokenExpired));
 
-    let tok3 = arbiter::mint_token(&dec, TokenId(101), &m, 5000);
+    let tok3 = arbiter::mint_token(approve(&m, 5000), TokenId(101), &m, 5000).unwrap();
     let receipt = tok3.consume(&m, 4999).unwrap();
     assert_eq!(receipt.token_id, TokenId(101));
 
-    let proof = PolicyAmendmentProof {
-        old_revision: 1,
-        cap_before: CapSet::CAP_READ_REPO,
-        cap_after: CapSet(CapSet::CAP_READ_REPO.0 | CapSet::CAP_WRITE_WORKTREE.0),
-        host_max: CapSet::DEFAULT_LOCAL_SAFE,
-        scope_covered: true,
-        respects_host_isolation: true,
-        os_presence_verified: false,
-    };
-    assert!(proof.validate(1).is_err());
-    let mut ok_proof = proof;
-    ok_proof.os_presence_verified = true;
-    assert_eq!(ok_proof.validate(1), Ok(CapSet::CAP_WRITE_WORKTREE));
+    let (before, after) = (CapSet::CAP_READ_REPO, CapSet::DEFAULT_LOCAL_SAFE);
+    let check = |after, auth| check_cap_change(1, 1, before, after, CapSet::HOST_CEILING, auth);
+    assert_eq!(check(after, AuthMethod::ChannelSession), Err(PolicyError::PresenceRequired));
+    assert_eq!(check(after, AuthMethod::Presence), Ok(after.diff(before)));
+    assert_eq!(check(CapSet::BOTTOM, AuthMethod::ChannelSession), Ok(CapSet::BOTTOM));
+    assert!(check(CapSet::TOP, AuthMethod::Presence).is_err(), "above the host ceiling");
 }
 
 #[test]
@@ -325,6 +482,18 @@ fn protected_path_and_branch_edge_cases() {
     assert!(is_protected_branch("refs/heads/main", &[]));
     assert!(is_protected_branch("release/v2", &[]));
     assert!(!is_protected_branch("ade/task-42", &[]));
+    for p in [".git", ".GIT/config", ".git/hooks/pre-commit", "x/../.git/HEAD"] {
+        assert!(is_protected_path(p, &[]), "{p}");
+    }
+    assert!(!is_protected_path(".gitignore", &[]));
+    // The floor holds even if a configured set omits it, and names that are not one plain
+    // branch count as protected.
+    for b in ["main", "refs/heads/Main", "MASTER", "HEAD", "@", "refs/Heads/main", "heads/main",
+        "refs/remotes/origin/x", "ade/x~1", "a..b", "a b", "", "x.lock", "ade/x:main"]
+    {
+        assert!(is_protected_branch(b, &["develop".to_string()]), "{b:?}");
+    }
+    assert_eq!(canonical_branch("refs/heads/ade/x").as_deref(), Some("ade/x"));
 }
 
 proptest! {

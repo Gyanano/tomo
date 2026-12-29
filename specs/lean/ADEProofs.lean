@@ -1,6 +1,13 @@
 import ADEProofs.PermissionAlgebra
-import ADEProofs.CoreKernelInvariants
-import ADEProofs.ProjectionDeterminism
-import ADEProofs.TrustTaint
 import ADEProofs.DeferredLaunch
+import ADEProofs.TrustTaint
+import ADEProofs.ProjectionDeterminism
+import ADEProofs.PolicyDeps
+import ADEProofs.MigrationNoForge
+import ADEProofs.AuthorizationTiers
+import ADEProofs.AutonomyNonInterference
+import ADEProofs.AutonomyBudget
+import ADEProofs.AutoMerge
+import ADEProofs.CoreKernelInvariants
+import ADEProofs.InterruptionResume
 import ADEProofs.Audit

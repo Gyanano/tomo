@@ -10,6 +10,10 @@ use crate::error::KernelError;
 
 /// Maps live `ade-kernel` WAL `EventEnvelope`s onto `CanonicalTraceRecord` JSONL
 /// accepted by `specs/traces/trace_validator.mjs` (G9 continuous refinement check).
+///
+/// The export is a schema v3 projection. v3 has no action for an interruption or a resume, so an
+/// attempt keeps its first `AcquireLease` record across them. It has no action for a standing rule
+/// either, so effects that rest on one are left out.
 pub fn export_wal_events_to_jsonl(
     events: &[EventEnvelope],
     out_path: &Path,
@@ -17,9 +21,31 @@ pub fn export_wal_events_to_jsonl(
     let mut records = Vec::new();
     let mut pending_cand: std::collections::BTreeMap<u64, String> = Default::default();
     let mut last_ws: std::collections::BTreeMap<u64, (u64, u64, String)> = Default::default();
+    let mut interrupted: std::collections::BTreeSet<ade_proto::AttemptId> = Default::default();
+
+    let by_rule: std::collections::BTreeSet<ade_proto::EffectId> = events
+        .iter()
+        .filter_map(|ev| match &ev.payload {
+            KernelDomainEvent::PolicyDecisionApplied { effect_id, .. } => Some(*effect_id),
+            _ => None,
+        })
+        .collect();
 
     for ev in events {
         let mut rec = match &ev.payload {
+            KernelDomainEvent::EffectPhaseChanged { effect_id, .. }
+                if by_rule.contains(effect_id) =>
+            {
+                None
+            }
+            KernelDomainEvent::WorkspaceTransitioned {
+                to: ade_proto::WorkspaceState::Leased,
+                ..
+            } if ev.attempt_id.is_some_and(|a| interrupted.remove(&a)) => None,
+            KernelDomainEvent::AttemptInterrupted { fact } => {
+                interrupted.insert(fact.attempt_id);
+                None
+            }
             KernelDomainEvent::WorkspaceTransitioned {
                 workspace_id,
                 to: ade_proto::WorkspaceState::Leased,

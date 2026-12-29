@@ -38,6 +38,26 @@ impl ProcessIdentity {
             Err(_) => false,
         }
     }
+
+    /// True only if neither the process nor any member of the process group it led still exists.
+    pub fn is_group_gone(&self) -> bool {
+        if self.boot_id != current_boot_id() {
+            return true;
+        }
+        if self.is_same_process_alive() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use nix::{errno::Errno, sys::signal::killpg, unistd::Pid};
+            i32::try_from(self.pid)
+                .is_ok_and(|pid| killpg(Pid::from_raw(pid), None) == Err(Errno::ESRCH))
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
 }
 
 fn current_boot_id() -> String {

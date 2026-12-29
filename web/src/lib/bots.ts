@@ -7,6 +7,7 @@ import type {
   UserSettings,
   ViewsSnapshot,
 } from "./types";
+import type { TranslateFn } from "./i18n";
 import { getAttemptDriver, getAttemptMeta } from "./selectors";
 import { isValidAvatarKitId } from "./avatar-kit";
 
@@ -238,6 +239,16 @@ export function findBotById(
   const list = getAvailableBots(settings);
   const found = list.find((b) => b.id === botId) ?? DEFAULT_BOT_MAP.get(botId);
   return found ? toResolved(found) : null;
+}
+
+/** The kernel uses `<unassigned>` for attempts that run without a configured Bot. */
+export function botDisplayName(
+  t: TranslateFn,
+  settings: UserSettings | null,
+  botId: string,
+): string {
+  if (botId.startsWith("<")) return t("rules.noBot");
+  return findBotById(settings, botId)?.name ?? botId;
 }
 
 export function fallbackBotForDriver(

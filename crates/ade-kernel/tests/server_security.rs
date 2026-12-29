@@ -7,6 +7,8 @@ use ade_kernel::server::{build_router, generate_session_token, spawn_projector_p
 
 /// Test-only wrapper attaching live `(X-Tomo-Repo-Instance, X-Tomo-Mount-Gen)` headers when absent,
 /// preserving legacy HTTP tests while production `build_router` stays strictly fail-closed (#8).
+mod common;
+
 fn bound_router_for_legacy_test(state: AppState) -> axum::Router {
     let bind_state = state.clone();
     build_router(state).layer(axum::middleware::from_fn(
@@ -106,10 +108,12 @@ async fn arbiter_channel_enforces_host_origin_token_and_csp() {
         tree_oid: "t0".into(),
         target_resource: "ade/attempt-1".into(),
         expected_old: None,
-        policy_revision: 1,
+        policy_deps: kernel.action_policy_deps(a).unwrap(),
         affected_paths: vec![".claude/settings.json".into()],
+        identity: Default::default(),
     };
-    assert!(kernel.request_action(a, m, SandboxTier::NativeLightweight, 40).unwrap().is_none());
+    assert!(kernel.request_action(a, m, 40).unwrap().is_none());
+    let card = kernel.approval_card(a, req_id, 40).unwrap();
 
     let port = 49152u16;
     let token = generate_session_token();
@@ -143,10 +147,13 @@ async fn arbiter_channel_enforces_host_origin_token_and_csp() {
     assert!(!csp.contains("img-src *") && !csp.contains("http:"));
     assert!(csp.contains("font-src 'none'"));
 
-    let body = serde_json::to_string(&KernelCommand::ApproveOneShot {
+    let body = serde_json::to_string(&KernelCommand::Approve {
         attempt_id: a,
         request_id: req_id,
-        expires_at_ms: u64::MAX / 2,
+        manifest_digest: hex::encode(card.manifest_digest),
+        scope_digest: hex::encode(card.scope_digest),
+        tier: ade_proto::ApprovalTier::Once,
+        max_uses: None,
     })
     .unwrap();
 
@@ -307,10 +314,17 @@ async fn readonly_websocket_streams_monotonic_cursor_deltas() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::to_string(&KernelCommand::IssueScopedGrant {
+                        work_item_id: w,
+                        root_attempt_id: a,
                         action_class: ActionClass::TicketWriteback,
                         target_pattern: "ticket:local/*".into(),
                         max_uses: 2,
-                        expires_at_ms: u64::MAX / 2,
+                        expires_at_ms: std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64
+                            + 60_000,
+                        taint_ack: false,
                     })
                     .unwrap(),
                 ))
@@ -1437,11 +1451,6 @@ async fn live_diff_followup_and_readonly_review() {
 
     // 8. Verify kernel `resume_attempt_for_followup` rejects disallowed states & missing/quarantined leases
     {
-        let decision = ade_policy::arbiter::AuthenticatedHumanDecision::from_verified_channel(
-            "alice".to_string(),
-            ade_policy::arbiter::AuthMethod::IpcSessionSecret,
-        )
-        .unwrap();
         let mut k = state.kernel.lock().await;
         for disallowed in [
             ade_proto::AttemptState::Executing,
@@ -1451,8 +1460,10 @@ async fn live_diff_followup_and_readonly_review() {
             ade_proto::AttemptState::Cancelled,
         ] {
             k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().state = disallowed;
+            let authority =
+                common::human_followup(&mut k, ade_proto::AttemptId(aid), "nope");
             let err = k
-                .resume_attempt_for_followup(&decision, ade_proto::AttemptId(aid), "nope", 999)
+                .resume_attempt_for_followup(authority, ade_proto::AttemptId(aid), "nope", 999)
                 .unwrap_err();
             assert!(
                 err.to_string().contains("cannot resume for follow-up"),
@@ -1467,8 +1478,10 @@ async fn live_diff_followup_and_readonly_review() {
         let orig_turns = k.attempts[&ade_proto::AttemptId(aid)].turns_used;
         let max_turns = k.attempts[&ade_proto::AttemptId(aid)].max_turns;
         k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().turns_used = max_turns;
+        let authority =
+            common::human_followup(&mut k, ade_proto::AttemptId(aid), "over turns");
         let tb_err = k
-            .resume_attempt_for_followup(&decision, ade_proto::AttemptId(aid), "over turns", 1000)
+            .resume_attempt_for_followup(authority, ade_proto::AttemptId(aid), "over turns", 1000)
             .unwrap_err();
         assert!(tb_err.to_string().contains("turn budget"), "got: {tb_err}");
         k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().turns_used = orig_turns;
@@ -1476,16 +1489,27 @@ async fn live_diff_followup_and_readonly_review() {
         let orig_wall = k.attempts[&ade_proto::AttemptId(aid)].active_wall_ms;
         let wall_cap = k.attempts[&ade_proto::AttemptId(aid)].active_wall_timeout_ms;
         k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().active_wall_ms = wall_cap;
+        let authority =
+            common::human_followup(&mut k, ade_proto::AttemptId(aid), "over wall");
         let wb_err = k
-            .resume_attempt_for_followup(&decision, ade_proto::AttemptId(aid), "over wall", 1001)
+            .resume_attempt_for_followup(authority, ade_proto::AttemptId(aid), "over wall", 1001)
             .unwrap_err();
         assert!(wb_err.to_string().contains("wall-clock budget"), "got: {wb_err}");
         k.attempts.get_mut(&ade_proto::AttemptId(aid)).unwrap().active_wall_ms = orig_wall;
 
         // F-11: Stale/mismatched CommentAndReject request_id MUST be rejected
+        let rejection = common::decide(
+            &mut k,
+            &ade_policy::arbiter::CommentAndReject {
+                attempt_id: ade_proto::AttemptId(aid),
+                request_id: ade_proto::RequestId(9999),
+                comment: "stale".into(),
+                fail_attempt: false,
+            },
+        );
         let stale_rej = k
             .comment_and_reject(
-                &decision,
+                rejection,
                 ade_proto::AttemptId(aid),
                 ade_proto::RequestId(9999),
                 "stale".into(),
@@ -1500,8 +1524,10 @@ async fn live_diff_followup_and_readonly_review() {
 
         let ws_id = k.attempts[&ade_proto::AttemptId(aid)].workspace_id.unwrap();
         k.workspaces.mark_quarantined(ws_id).unwrap();
+        let authority =
+            common::human_followup(&mut k, ade_proto::AttemptId(aid), "nope");
         let q_err = k
-            .resume_attempt_for_followup(&decision, ade_proto::AttemptId(aid), "nope", 1003)
+            .resume_attempt_for_followup(authority, ade_proto::AttemptId(aid), "nope", 1003)
             .unwrap_err();
         assert!(
             q_err.to_string().contains("Quarantined"),
@@ -2038,13 +2064,9 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
         k.attempts[&ade_proto::AttemptId(aid)].workspace_id.unwrap()
     };
     {
-        let decision = ade_policy::arbiter::AuthenticatedHumanDecision::from_verified_channel(
-            "alice".to_string(),
-            ade_policy::arbiter::AuthMethod::IpcSessionSecret,
-        )
-        .unwrap();
         let mut k = state.kernel.lock().await;
-        k.abort_attempt_with_stop_confirmation(&decision, ade_proto::AttemptId(aid), true, 9999)
+        let abort = common::human_abort(&mut k, ade_proto::AttemptId(aid));
+        k.abort_attempt_with_stop_confirmation(abort, ade_proto::AttemptId(aid), true, 9999)
             .unwrap();
     }
     let rev_cancelled = app
@@ -2602,6 +2624,7 @@ fn ensure_settings_config_dir_creates_private_dir_and_seatbelt_subpath_deny() {
             denied_read_paths: deny_paths.clone(),
             kernel_port: None,
             read_only_cwd: false,
+            read_only_paths: vec![],
             auto_system_proxy: false,
             proxy_env_overrides: Default::default(),
         };
@@ -4364,11 +4387,11 @@ async fn wave_d_adopt_reclaims_sibling_reveals_attribution_and_contracts_roundtr
             .unwrap();
         let a1 = k.spawn_attempt(wi1, None, CapSet::DEFAULT_LOCAL_SAFE, 11).unwrap();
         let _ = k.start_attempt(a1, 12).unwrap();
-        k.record_candidate_diff_and_attention(a1, "Option 1 summary", SandboxTier::LocalTrusted, 13)
+        k.record_candidate_diff_and_attention(a1, "Option 1 summary", 13)
             .unwrap();
         let a2 = k.spawn_attempt(wi1, None, CapSet::DEFAULT_LOCAL_SAFE, 14).unwrap();
         let _ = k.start_attempt(a2, 15).unwrap();
-        k.record_candidate_diff_and_attention(a2, "Option 2 summary", SandboxTier::LocalTrusted, 16)
+        k.record_candidate_diff_and_attention(a2, "Option 2 summary", 16)
             .unwrap();
 
         let wi2 = k
@@ -4376,7 +4399,7 @@ async fn wave_d_adopt_reclaims_sibling_reveals_attribution_and_contracts_roundtr
             .unwrap();
         let a3 = k.spawn_attempt(wi2, None, CapSet::DEFAULT_LOCAL_SAFE, 18).unwrap();
         let _ = k.start_attempt(a3, 19).unwrap();
-        k.record_candidate_diff_and_attention(a3, "Other summary", SandboxTier::LocalTrusted, 20)
+        k.record_candidate_diff_and_attention(a3, "Other summary", 20)
             .unwrap();
         (wi1, a1, a2, wi2, a3)
     };
@@ -5328,7 +5351,6 @@ async fn r2_02_partial_over_budget_dag_step_stays_failed_and_is_not_dispatched()
 #[tokio::test]
 async fn r1_03_followup_downgrades_execution_trust_and_chat_recall_keeps_untrusted_tag() {
     use ade_kernel::chat::{ChatRole, DispatchMode, DispatchPlanRecord, RouterEngine};
-    use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
 
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
@@ -5355,13 +5377,12 @@ async fn r1_03_followup_downgrades_execution_trust_and_chat_recall_keeps_untrust
             .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 11)
             .unwrap();
         let _ = k.start_attempt(aid, 12).unwrap();
-        k.record_candidate_diff_and_attention(aid, "ready", SandboxTier::LocalTrusted, 13)
+        k.record_candidate_diff_and_attention(aid, "ready", 13)
             .unwrap();
-        let decision =
-            AuthenticatedHumanDecision::from_verified_channel("alice".to_string(), AuthMethod::IpcSessionSecret)
-                .unwrap();
+        let authority =
+            common::human_followup(&mut k, aid, "continue using recalled external note");
         k.resume_attempt_for_followup_with_trust(
-            &decision,
+            authority,
             aid,
             "continue using recalled external note",
             Some(TrustLevel::UntrustedExternal),
@@ -5388,11 +5409,12 @@ async fn r1_03_followup_downgrades_execution_trust_and_chat_recall_keeps_untrust
             tree_oid: "t0".into(),
             target_resource: "ticket:local/1".into(),
             expected_old: None,
-            policy_revision: 1,
+            policy_deps: k.action_policy_deps(aid).unwrap(),
             affected_paths: vec![],
+            identity: Default::default(),
         };
         let eff = k
-            .request_action(aid, manifest, SandboxTier::NativeLightweight, 15)
+            .request_action(aid, manifest, 15)
             .unwrap();
         assert!(eff.is_none(), "UntrustedExternal follow-up must block AutoAllow");
         (wid, aid)
@@ -5506,6 +5528,11 @@ struct TestApi {
 
 impl TestApi {
     fn new() -> Self {
+        Self::with_state(|_| {})
+    }
+
+    /// `configure` runs before the router takes its copy of the state.
+    fn with_state(configure: impl FnOnce(&mut AppState)) -> Self {
         let tmp = TempDir::new().unwrap();
         let repo = tmp.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -5516,8 +5543,9 @@ impl TestApi {
         let kernel =
             Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4)
                 .unwrap();
-        let state =
+        let mut state =
             AppState::new(kernel, generate_session_token(), 49_777, "echo".into(), "alice".into());
+        configure(&mut state);
         let _pump = spawn_projector_pump(state.clone());
         Self {
             app: bound_router_for_legacy_test(state.clone()),
@@ -5613,7 +5641,7 @@ impl TestApi {
             .items
             .iter()
             .filter(|(_, item)| !item.resolved)
-            .map(|(key, _)| key.clone())
+            .map(|(_, item)| item.attention.dedupe_key.clone())
             .collect()
     }
 
@@ -5735,7 +5763,7 @@ async fn zero_diff_attempt_returns_conflict_and_refused_adoption_keeps_winner() 
             .unwrap();
         let aid = k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 11).unwrap();
         k.start_attempt(aid, 12).unwrap();
-        k.record_candidate_diff_and_attention(aid, "Just an answer", SandboxTier::LocalTrusted, 13)
+        k.record_candidate_diff_and_attention(aid, "Just an answer", 13)
             .unwrap();
         (wid, aid)
     };
@@ -6001,4 +6029,546 @@ async fn quarantined_workspace_gc_and_delete_completed_work_item_record() {
         .as_array()
         .unwrap()
         .contains(&serde_json::json!(wid)));
+}
+
+#[tokio::test]
+async fn failed_launch_is_rolled_back_by_the_kernel_and_not_by_a_human() {
+    use ade_proto::{AttemptState, Principal};
+    let api = TestApi::new();
+    // Attempt workspaces cannot be provisioned once their parent directory is a file.
+    let ws_dir = api.state.kernel.lock().await.workspaces_dir().to_path_buf();
+    fs::remove_dir_all(&ws_dir).unwrap();
+    fs::write(&ws_dir, "not a directory").unwrap();
+
+    let body = serde_json::json!({
+        "title": "t", "prompt": "p", "driver": "mock", "sandbox_tier": test_sandbox_tier()
+    });
+    let (status, json) = api.call("POST", "/api/v1/arbiter/tasks", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let k = api.state.kernel.lock().await;
+    assert!(k.attempts.values().all(|a| a.state == AttemptState::Cancelled));
+    assert_eq!(k.attempts.len(), 1);
+    assert!(k.event_log().iter().all(|e| !matches!(e.principal, Principal::Human(_))));
+}
+
+#[tokio::test]
+async fn human_commands_persist_command_id_and_auth_method() {
+    use ade_proto::{
+        AuthMethod, EffectId, EffectPhase, KernelDomainEvent, Principal, WorkspaceState,
+    };
+    let api = TestApi::new();
+    let (_, aid) = api.mock_task(serde_json::Value::Null).await;
+    let aid = ade_proto::AttemptId(aid);
+    let mount = api.state.kernel.lock().await.mount_generation;
+
+    // An `Unknown` effect of this attempt is reconciled by the human.
+    {
+        let mut k = api.state.kernel.lock().await;
+        let ev = k.event_log().last().unwrap().clone();
+        let mut ev = ade_proto::EventEnvelope {
+            seq_id: ev.seq_id + 1000,
+            event_id: ev.seq_id + 1000,
+            transaction_id: ev.seq_id + 1000,
+            principal: Principal::Kernel,
+            payload: KernelDomainEvent::HeartbeatTick { workspace_id: None },
+            ..ev
+        };
+        let effect = ade_kernel::wal::EffectRecord {
+            effect_id: EffectId(1),
+            attempt_id: aid,
+            action_class: ActionClass::TicketWriteback,
+            target_resource: "ticket:local/1".into(),
+            operation_id: "op".into(),
+            phase: EffectPhase::Intent,
+            detail: String::new(),
+            authorization: Some(ade_proto::AuthorizationSource::Rule(
+                ade_proto::RuleId(1),
+                ade_proto::PolicyProofRef {
+                    kind: ade_proto::PolicyDecisionKind::ExecuteStandingRule(ade_proto::RuleId(1)),
+                    input_digest: [0; 32],
+                    policy_deps: ade_proto::PolicyDeps::unknown(),
+                },
+            )),
+            policy_deps: None,
+            exe_digest: None,
+        };
+        k.wal.tx1_record_policy_intent(&effect, &ev).unwrap();
+        let mut next = || {
+            ev.seq_id += 1;
+            ev.event_id += 1;
+            ev.transaction_id += 1;
+            ev.clone()
+        };
+        let (dispatched, lost) = (next(), next());
+        k.wal.tx2_mark_dispatching(EffectId(1), &dispatched).unwrap();
+        let (from, to) = (EffectPhase::Dispatching, EffectPhase::Unknown);
+        k.wal.tx3_finalize_effect(EffectId(1), from, to, "?", &lost).unwrap();
+    }
+    let resolve = serde_json::json!({
+        "kind": "ResolveUnknownEffect", "effect_id": 1, "mark_committed": true, "receipt_id": "r-1"
+    });
+    let (status, json) = api.call("POST", "/api/v1/arbiter/command", resolve).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (status, _) = api
+        .call(
+            "POST",
+            &format!("/api/v1/arbiter/attempts/{}/followup", aid.0),
+            serde_json::json!({ "prompt": "more" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    api.settle(aid.0).await;
+    let abort = serde_json::json!({ "kind": "Abort", "attempt_id": aid.0, "reason": "x" });
+    let (status, _) = api.call("POST", "/api/v1/arbiter/command", abort).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let ws = {
+        let k = api.state.kernel.lock().await;
+        let human: Vec<_> = k
+            .event_log()
+            .iter()
+            .filter(|e| matches!(e.principal, Principal::Human(_)))
+            .collect();
+        assert!(human.iter().all(|e| {
+            e.command_id.is_some()
+                && e.auth_method == Some(AuthMethod::ChannelSession)
+                && e.origin_mount_generation == Some(mount)
+        }));
+        let commands: std::collections::BTreeSet<_> =
+            human.iter().filter_map(|e| e.command_id).collect();
+        assert_eq!(commands.len(), 3, "resolve, follow-up and abort are three commands");
+        let resolved = human
+            .iter()
+            .find(|e| matches!(e.payload, KernelDomainEvent::EffectPhaseChanged { .. }))
+            .expect("ResolveUnknownEffect is attributed to the human");
+        assert_eq!(resolved.attempt_id, Some(aid));
+        k.attempts[&aid].workspace_id.unwrap()
+    };
+
+    // A self-reported name is rejected on both takeover routes; the workspace stays free.
+    let forged = serde_json::json!({
+        "kind": "TakeOverWorkspace", "workspace_id": ws.0, "human_id": "eve"
+    });
+    let (status, _) = api.call("POST", "/api/v1/arbiter/command", forged).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let forged =
+        serde_json::json!({ "workspace_id": ws.0, "mode": "take_over", "human_id": "eve" });
+    let (status, _) = api.call("POST", "/api/v1/arbiter/open-editor", forged).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let state_of = || async { api.state.kernel.lock().await.workspaces.state(ws) };
+    assert_eq!(state_of().await, Some(WorkspaceState::Retained));
+    let take = serde_json::json!({ "kind": "TakeOverWorkspace", "workspace_id": ws.0 });
+    let (status, _) = api.call("POST", "/api/v1/arbiter/command", take).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state_of().await, Some(WorkspaceState::Leased));
+}
+
+// ==================== v2.2 stage 3: only tightening ====================
+
+/// B08: whatever a Bot planted in `.git` is gone before an editor sees the workspace, in read-only
+/// mode too. A workspace whose `.git` was relocated is not opened at all.
+#[cfg(unix)]
+#[tokio::test]
+async fn opening_an_editor_resets_git_config_and_hooks_first() {
+    let api = TestApi::new();
+    let (_, aid) = api.mock_task(serde_json::Value::Null).await;
+    let (ws_id, git_dir) = {
+        let k = api.state.kernel.lock().await;
+        let ws_id = k.attempts[&ade_proto::AttemptId(aid)].workspace_id.unwrap();
+        (ws_id, k.workspaces.path(ws_id).unwrap().join(".git"))
+    };
+    let open = serde_json::json!({ "workspace_id": ws_id.0, "mode": "read_only" });
+    let mut config = fs::read_to_string(git_dir.join("config")).unwrap();
+    config.push_str("[core]\n\tfsmonitor = touch /tmp/pwned\n");
+    fs::write(git_dir.join("config"), config).unwrap();
+    fs::create_dir_all(git_dir.join("hooks")).unwrap();
+    fs::write(git_dir.join("hooks/post-checkout"), "#!/bin/sh\n").unwrap();
+    let (status, json) = api.call("POST", "/api/v1/arbiter/open-editor", open.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(!fs::read_to_string(git_dir.join("config")).unwrap().contains("fsmonitor"));
+    assert_eq!(fs::read_dir(git_dir.join("hooks")).unwrap().count(), 0);
+
+    let elsewhere = api.repo.parent().unwrap().join("relocated");
+    fs::rename(&git_dir, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &git_dir).unwrap();
+    let (status, _) = api.call("POST", "/api/v1/arbiter/open-editor", open).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+/// B18: external content cannot reach later tasks through Bot memory, neither as a note nor by
+/// writing files, and memory of unknown origin taints whoever reads it.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn memory_of_tainted_attempts_is_not_laundered() {
+    use ade_kernel::memory::BotWorkspaceStore;
+
+    // The kernel state directory is unreadable for Bots, so the Bot homes live next to it.
+    let api = TestApi::with_state(|state| {
+        let home = state.settings_path.ancestors().find(|p| p.ends_with("tomo-home")).unwrap();
+        state.settings_path = home.with_file_name("user").join("config/settings.json");
+    });
+    let store = BotWorkspaceStore::from_settings_path(&api.state.settings_path).unwrap();
+    let shim = api.repo.parent().unwrap().join("claude-remembers");
+    write_shim(
+        &shim,
+        r##"#!/bin/sh
+echo "${TOMO_BOT_HOME:-none}" > home.txt
+echo topic > "$BOT_DIR_FOR_TEST/memory/topic.md" 2>/dev/null
+printf '%s' "$*" | grep -q 'REMEMBERED FACT' && echo yes > saw-memory.txt
+git add -A 2>/dev/null && echo yes > wrote-git.txt
+echo '{"type":"assistant","message":{"content":[{"type":"text","text":"ok <tomo_memory>REMEMBERED FACT</tomo_memory>"}]}}'
+echo '{"type":"result","is_error":false,"result":"done SECRET-SUMMARY"}'
+"##,
+    );
+    let bot = {
+        let mut settings = api.state.settings.write().await;
+        settings.claude_bin = shim.to_string_lossy().to_string();
+        let bot = settings.bots.iter_mut().find(|b| b.enabled).unwrap();
+        bot.driver = "claude".into();
+        bot.id.clone()
+    };
+    let bot_dir = store.bot_dir(&bot);
+    write_shim(
+        &shim,
+        &fs::read_to_string(&shim)
+            .unwrap()
+            .replace("$BOT_DIR_FOR_TEST", &bot_dir.to_string_lossy()),
+    );
+    let run = |trust: &'static str| {
+        let (api, bot) = (&api, &bot);
+        async move {
+            let body = serde_json::json!({
+                "title": "T", "prompt": "p", "driver": "claude", "bot_ids": [bot],
+                "sandbox_tier": "native", "trust": trust
+            });
+            let (status, json) = api.call("POST", "/api/v1/arbiter/tasks", body).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            let aid = json["attempt_ids"][0].as_u64().unwrap();
+            api.settle(aid).await;
+            let k = api.state.kernel.lock().await;
+            let a = &k.attempts[&ade_proto::AttemptId(aid)];
+            let ws = k.workspaces.path(a.workspace_id.unwrap()).unwrap().to_path_buf();
+            (a.execution_trust, k.attempt_isolation(a.id), ws)
+        }
+    };
+    let memory = || store.read_file(&bot, "MEMORY.md", None).unwrap().content.unwrap();
+    let daily_logs = || -> String {
+        fs::read_dir(bot_dir.join("memory"))
+            .unwrap()
+            .flatten()
+            .map(|e| fs::read_to_string(e.path()).unwrap())
+            .collect()
+    };
+
+    let (trust, isolation, ws) = run("UntrustedExternal").await;
+    assert_eq!(trust, TrustLevel::UntrustedExternal);
+    assert_eq!(memory(), "", "the note was dropped");
+    assert_eq!(fs::read_to_string(ws.join("home.txt")).unwrap().trim(), "none");
+    assert!(!bot_dir.join("memory/topic.md").exists(), "the sandbox blocks direct writes");
+    assert!(!ws.join("wrote-git.txt").exists(), ".git is read-only");
+    assert!(!daily_logs().contains("SECRET-SUMMARY"));
+    // Reported per launch: this process has network access, so it is no isolated one.
+    assert!(isolation.git_dir_readonly && isolation.bot_home_readonly);
+    assert!(!isolation.network_denied && !isolation.enforced_isolation());
+
+    let (trust, isolation, _) = run("HumanAuthored").await;
+    assert_eq!(trust, TrustLevel::HumanAuthored);
+    assert!(!isolation.bot_home_readonly);
+    assert!(memory().contains("REMEMBERED FACT"));
+    for (file, text) in [("MEMORY.md", memory()), ("memory/topic.md", "topic\n".into())] {
+        assert_eq!(store.memory_trust(&bot, file, &text), Some(TrustLevel::InternalDerived));
+    }
+
+    // The next task reads that note and is at most as trusted as its author.
+    let (trust, _, ws) = run("HumanAuthored").await;
+    assert!(ws.join("saw-memory.txt").exists());
+    assert_eq!(trust, TrustLevel::InternalDerived);
+
+    // Text of unknown origin taints its reader until the human saves the file.
+    fs::write(bot_dir.join("MEMORY.md"), "legacy or planted\n").unwrap();
+    let (trust, _, _) = run("HumanAuthored").await;
+    assert_eq!(trust, TrustLevel::UntrustedExternal);
+    assert_eq!(memory(), "legacy or planted\n");
+    let uri = format!("/api/v1/bots/{bot}/memory");
+    let reviewed = serde_json::json!({ "content": "reviewed by a human" });
+    let (status, json) = api.call("PUT", &uri, reviewed).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (trust, _, _) = run("HumanAuthored").await;
+    assert_eq!(trust, TrustLevel::HumanAuthored);
+}
+
+// ==================== v2.2 stage 2: root budget over HTTP ====================
+
+#[cfg(unix)]
+fn write_shim(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, script).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn reserved_wall_clock_ends_the_process_and_unreported_tokens_cost_the_reservation() {
+    let api = TestApi::new();
+    let shim = api.repo.parent().unwrap().join("claude-sleeps");
+    write_shim(&shim, "#!/bin/sh\necho $$ > pid.txt\nexec sleep 60\n");
+    api.state.settings.write().await.claude_bin = shim.to_string_lossy().to_string();
+    let caps = {
+        let mut k = api.state.kernel.lock().await;
+        k.turn_caps.coding_wall_ms = 1_500;
+        k.turn_caps
+    };
+    let started = std::time::Instant::now();
+    let body = serde_json::json!({
+        "title": "Slow", "prompt": "p", "driver": "claude", "sandbox_tier": test_sandbox_tier()
+    });
+    let (status, json) = api.call("POST", "/api/v1/arbiter/tasks", body).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    let (wid, aid) = (
+        ade_proto::WorkItemId(json["work_item_id"].as_u64().unwrap()),
+        json["attempt_ids"][0].as_u64().unwrap(),
+    );
+    while api.attempt_state(aid).await != ade_proto::AttemptState::WaitingHuman {
+        assert!(started.elapsed() < Duration::from_secs(20), "the turn must be cut off");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    api.settle(aid).await;
+    assert!(started.elapsed() >= Duration::from_millis(1_500));
+    let (ws, issued, left) = {
+        let k = api.state.kernel.lock().await;
+        let ws_id = k.attempts[&ade_proto::AttemptId(aid)].workspace_id.unwrap();
+        (
+            k.workspaces.path(ws_id).unwrap().to_path_buf(),
+            k.issued_root_budget(wid),
+            k.root_budget(wid),
+        )
+    };
+    let pid = fs::read_to_string(ws.join("pid.txt")).unwrap();
+    let alive = Command::new("kill").args(["-0", pid.trim()]).output().unwrap();
+    assert!(!alive.status.success(), "process {pid} must be gone");
+    assert_eq!(issued.tokens - left.tokens, caps.tokens);
+    assert_eq!(issued.turns - left.turns, 1);
+    assert!(issued.active_wall_ms - left.active_wall_ms >= 1_500);
+}
+
+#[tokio::test]
+async fn exhausted_budget_blocks_followup_and_review_until_a_human_tops_up() {
+    let api = TestApi::new();
+    let (wid, aid) = api.mock_task(serde_json::Value::Null).await;
+    let left = || async {
+        let k = api.state.kernel.lock().await;
+        k.root_budget(ade_proto::WorkItemId(wid))
+    };
+    let review = format!("/api/v1/arbiter/attempts/{aid}/review");
+    let followup = format!("/api/v1/arbiter/attempts/{aid}/followup");
+    let as_mock = serde_json::json!({ "reviewer_driver": "mock" });
+    let instruction = serde_json::json!({ "prompt": "again", "driver": "mock" });
+
+    let before = left().await;
+    let (status, json) = api.call("POST", &review, as_mock.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    api.settle(aid).await;
+    assert_eq!(left().await.turns, before.turns - 1, "a review is a paid turn");
+
+    // Make one turn cost more than what is left.
+    let caps = {
+        let mut k = api.state.kernel.lock().await;
+        let caps = k.turn_caps;
+        k.turn_caps.tokens = before.tokens + 1;
+        caps
+    };
+    for (uri, body) in [(&review, &as_mock), (&followup, &instruction)] {
+        let (status, json) = api.call("POST", uri, body.clone()).await;
+        assert!(status.is_client_error(), "{json}");
+        assert!(json.to_string().contains("BudgetExhausted"), "{json}");
+    }
+    api.settle(aid).await;
+    let notice = format!("budget-exhausted:{aid}");
+    assert_eq!(api.open_attentions().await.iter().filter(|k| **k == notice).count(), 1);
+
+    let top_up = serde_json::json!({
+        "kind": "TopUpBudget", "work_item_id": wid, "amounts": { "tokens": caps.tokens }
+    });
+    let no_tokens = serde_json::json!({
+        "kind": "TopUpBudget", "work_item_id": wid, "amounts": { "turns": 1 }
+    });
+    let (status, _) = api.call("POST", "/api/v1/arbiter/command", no_tokens).await;
+    assert!(status.is_client_error(), "tokens is mandatory");
+    let resp = api
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/arbiter/command")
+                .header(header::HOST, "127.0.0.1:49777")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(top_up.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let before_top_up = left().await;
+    let (status, json) = api.call("POST", "/api/v1/arbiter/command", top_up).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(left().await.tokens, before_top_up.tokens + caps.tokens);
+    assert!(!api.open_attentions().await.contains(&notice));
+    let (status, json) = api.call("POST", &followup, instruction).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    api.settle(aid).await;
+}
+
+#[tokio::test]
+async fn confirmed_dispatch_plan_fixes_the_total_of_all_its_work_items() {
+    use ade_proto::{KernelDomainEvent, Principal, RootBudget};
+    let api = TestApi::new();
+    let content = "1. 实现导出接口\n2. 实现导出按钮";
+    for auto_dispatch in [false, true] {
+        let from = api.state.kernel.lock().await.event_log().len();
+        let (status, json) = api
+            .call(
+                "POST",
+                "/api/v1/chat/channels/superagent/messages",
+                serde_json::json!({
+                    "content": content, "force_mock": true, "auto_dispatch": auto_dispatch,
+                    "router_mode": "rule_only"
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        if !auto_dispatch {
+            let id = &json["reply_messages"][0]["id"];
+            let uri = format!("/api/v1/chat/messages/{id}/confirm");
+            let (status, json) = api.call("POST", &uri, serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+        }
+        let k = api.state.kernel.lock().await;
+        let new = &k.event_log()[from..];
+        let plans: Vec<_> = new
+            .iter()
+            .filter_map(|e| match &e.payload {
+                KernelDomainEvent::DispatchPlanAccepted {
+                    plan_id,
+                    origin_command_id,
+                    plan_budget,
+                    ..
+                } => Some((e.principal.clone(), *plan_id, *origin_command_id, *plan_budget)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(plans.len(), 1);
+        let (principal, plan, command, total) = &plans[0];
+        assert_eq!(*total, k.root_budget_default);
+        if auto_dispatch {
+            assert_eq!((principal, *command), (&Principal::Kernel, None));
+        } else {
+            assert!(matches!(principal, Principal::Human(_)) && command.is_some());
+        }
+        let shares: Vec<RootBudget> = new
+            .iter()
+            .filter_map(|e| match &e.payload {
+                KernelDomainEvent::WorkItemCreated { root_budget, plan_id, .. } => {
+                    assert_eq!(plan_id.as_ref(), Some(plan));
+                    *root_budget
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(shares.len() >= 2, "{shares:?}");
+        let sum = shares
+            .into_iter()
+            .fold(RootBudget::ZERO, |acc, b| acc.checked_add(b).unwrap());
+        assert!(sum.fits_within(*total));
+    }
+}
+
+/// R24: the stronger tier a specialist asks for must confine the process that is really started.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn r24_specialist_tier_reaches_the_real_child_process() {
+    use ade_kernel::server::register_worker_bridge_session;
+    use ade_proto::{AttemptState, IsolationCapabilities, TurnId};
+    let api = TestApi::new();
+    let base = api.repo.parent().unwrap().to_path_buf();
+    // Seatbelt permits writes below TMPDIR, so the escape target lies outside of it.
+    let outside = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let shim = base.join("claude-escapes");
+    write_shim(
+        &shim,
+        &format!(
+            "#!/bin/sh\nn=$(basename \"$PWD\")\n(echo x > \"{0}/escape-$n\") 2>/dev/null\n\
+             echo x > inside.txt\n\
+             echo '{{\"type\":\"result\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s\"}}'\n",
+            outside.path().display()
+        ),
+    );
+    api.state.settings.write().await.claude_bin = shim.to_string_lossy().to_string();
+
+    for (requested, confined) in [(None, false), (Some("NativeLightweight"), true)] {
+        let (parent, ws, state_dir) = {
+            let mut k = api.state.kernel.lock().await;
+            let target = TargetRef("refs/heads/main".into());
+            let wid = k
+                .create_work_item("parent", target, TrustLevel::HumanAuthored, vec![], 5, 1)
+                .unwrap();
+            let aid = k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 2).unwrap();
+            let (_, ws) = k.start_attempt(aid, 3).unwrap();
+            k.bind_active_turn(aid, TurnId(1), 7).unwrap();
+            (aid, ws, k.state_dir().to_path_buf())
+        };
+        let (token, _guard) = register_worker_bridge_session(
+            &api.state,
+            parent,
+            AttemptEpoch(1),
+            TurnId(1),
+            7,
+            "claude".into(),
+            ws,
+            state_dir,
+            api.repo.clone(),
+            "t".into(),
+            "p".into(),
+            None,
+            SandboxTier::LocalTrusted,
+            IsolationCapabilities::tier0_local("local", "test"),
+            false,
+            Default::default(),
+            None,
+        );
+        let mut args = serde_json::json!({ "prompt": "work" });
+        if let Some(tier) = requested {
+            args["specialist"] = serde_json::json!({
+                "name": "S", "role": "r", "instructions": "i",
+                "requested_cap_bits": 7, "requested_tier": tier
+            });
+        }
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "spawn_worker", "arguments": args }
+        });
+        let uri = format!("/api/v1/internal/mcp/worker-bridge/{token}");
+        let (status, json) = api.call("POST", &uri, call).await;
+        assert_eq!((status, &json["result"]["isError"]), (StatusCode::OK, &false.into()), "{json}");
+
+        let mut child_ws = None;
+        for _ in 0..200 {
+            let k = api.state.kernel.lock().await;
+            if let Some(c) = k
+                .attempts
+                .values()
+                .find(|a| a.parent_attempt_id == Some(parent) && a.state == AttemptState::Returned)
+            {
+                child_ws = k.workspaces.path(c.workspace_id.unwrap()).map(|p| p.to_path_buf());
+                break;
+            }
+            drop(k);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let child_ws = child_ws.expect("child must return");
+        assert!(child_ws.join("inside.txt").exists());
+        let name = child_ws.file_name().unwrap().to_string_lossy().to_string();
+        let escaped = outside.path().join(format!("escape-{name}")).exists();
+        assert_eq!(escaped, !confined, "requested tier {requested:?}");
+    }
 }

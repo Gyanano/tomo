@@ -1,0 +1,17 @@
+error[E0599]: no method named `clone` found for struct `ArbiterChannelEvidence<C>` in the current scope
+  --> tests/ui/clone_evidence.rs:10:15
+   |
+10 |     let _ = a.clone();
+   |               ^^^^^ method not found in `ArbiterChannelEvidence<AbortAttempt>`
+
+error[E0599]: no method named `clone` found for struct `PresenceEvidence` in the current scope
+  --> tests/ui/clone_evidence.rs:11:15
+   |
+11 |     let _ = b.clone();
+   |               ^^^^^ method not found in `PresenceEvidence`
+
+error[E0599]: no method named `clone` found for struct `PolicyDecisionProof` in the current scope
+  --> tests/ui/clone_evidence.rs:12:15
+   |
+12 |     let _ = c.clone();
+   |               ^^^^^ method not found in `PolicyDecisionProof`

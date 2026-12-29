@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/ui/takeover_with_self_reported_name.rs:5:48
+  |
+5 |     let _ = mgr.human_takeover(WorkspaceId(1), "alice");
+  |                 --------------                 ^^^^^^^ expected `HumanLeaseHolder`, found `&str`
+  |                 |
+  |                 arguments to this method are incorrect
+  |
+note: method defined here
+ --> src/lease.rs
+  |
+  |     pub fn human_takeover(
+  |            ^^^^^^^^^^^^^^

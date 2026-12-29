@@ -1,9 +1,7 @@
-use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
+use ade_policy::arbiter::{AbortAttempt, ArbiterChannelEvidence, AuthenticatedHumanDecision};
 
-fn main() {
-    let _ = AuthenticatedHumanDecision {
-        principal: "evil-bot".to_string(),
-        method: AuthMethod::IpcSessionSecret,
-        _priv: (),
-    };
+fn forge(evidence: ArbiterChannelEvidence<AbortAttempt>) {
+    let _ = AuthenticatedHumanDecision { evidence };
 }
+
+fn main() {}

@@ -59,6 +59,64 @@ pub trait KernelToolBridge: Send + Sync + std::fmt::Debug {
         specialist: Option<SpecialistSpec>,
         persist_bot_proposal: bool,
     ) -> Result<SpawnWorkerOutcome, String>;
+
+    /// Runs one of [`BRIDGE_TOOLS`]. None of them ends the turn.
+    fn call_bridge_tool(
+        &self,
+        name: &str,
+        _arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!("tool '{name}' is not available"))
+    }
+}
+
+/// Bridge tools offered to API turns next to `spawn_worker`.
+pub const BRIDGE_TOOLS: [&str; 4] = [
+    "read_interruptions",
+    "resume_interrupted",
+    "abandon_interrupted",
+    "propose_rule_from_action",
+];
+
+/// Specifications shared by the in-process bridge and the MCP bridge.
+pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value)> {
+    let target = json!({
+        "attempt_id": { "type": "integer", "description": "Interrupted attempt" },
+        "interruption_id": { "type": "integer", "description": "From read_interruptions" }
+    });
+    let mut with_note = target.clone();
+    with_note["note"] = json!({
+        "type": "string",
+        "description": "Optional advice for the resumed turn, such as a changed approach"
+    });
+    vec![
+        (
+            BRIDGE_TOOLS[0],
+            "List interrupted attempts that you dispatched and may resume, with the recorded facts: exit status, reason, retry time, unresolved effects, workspace state, budget, and resume count. Read-only.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        (
+            BRIDGE_TOOLS[1],
+            "Give one interrupted attempt another turn in its preserved workspace and session. Refused before not_before_ms, after 3 resumes without progress, while an external effect is unresolved, or without budget. If it is your child worker, you wait for it after your turn ends.",
+            json!({ "type": "object", "properties": with_note, "required": ["attempt_id", "interruption_id"] }),
+        ),
+        (
+            BRIDGE_TOOLS[2],
+            "Give up one interrupted attempt that you dispatched. It cannot be resumed afterwards.",
+            json!({ "type": "object", "properties": target, "required": ["attempt_id", "interruption_id"] }),
+        ),
+        (
+            BRIDGE_TOOLS[3],
+            "Ask the human to always allow one action that you requested in this attempt and that a human already approved. You only name the request; the kernel derives the exact rule. Refused after you read external content, for a rule the human rejected before, or while 3 of your proposals wait. The approved action is not repeated.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "request_id": { "type": "integer", "description": "Your approved request" }
+                },
+                "required": ["request_id"]
+            }),
+        ),
+    ]
 }
 
 /// LLM-facing tool arguments for `spawn_worker` (any `caller` field supplied by a model is ignored).
@@ -148,7 +206,8 @@ pub fn resolve_confined_path(
         .next()
         .and_then(|c| c.as_os_str().to_str())
         .unwrap_or("");
-    if first_comp == ".git" {
+    // APFS and NTFS ignore letter case, so `.GIT/config` is the same file.
+    if first_comp.eq_ignore_ascii_case(".git") {
         if allow_missing_leaf {
             return Err("modifying files inside .git is forbidden".into());
         }
@@ -157,7 +216,7 @@ pub fn resolve_confined_path(
             .nth(1)
             .and_then(|c| c.as_os_str().to_str())
             .unwrap_or("");
-        if second_comp == "hooks" || second_comp == "config" {
+        if second_comp.eq_ignore_ascii_case("hooks") || second_comp.eq_ignore_ascii_case("config") {
             return Err("accessing .git/hooks or .git/config is forbidden".into());
         }
     }
@@ -199,6 +258,9 @@ pub fn resolve_confined_path(
 
     if !resolved.starts_with(&base) {
         return Err(format!("symlink or path escapes work_dir: '{trimmed}'"));
+    }
+    if allow_missing_leaf && resolved.starts_with(base.join(".git")) {
+        return Err("modifying files inside .git is forbidden".into());
     }
     for denied in denied_read_paths {
         let canon_denied = denied.canonicalize().unwrap_or_else(|_| denied.clone());
@@ -291,6 +353,14 @@ pub fn builtin_tool_definitions(role: DriverRole) -> Vec<ToolDefinition> {
             }),
             mcp_route: None,
         });
+        tools.extend(bridge_tool_specs().into_iter().map(
+            |(name, description, input_schema)| ToolDefinition {
+                name: name.into(),
+                description: description.into(),
+                input_schema,
+                mcp_route: None,
+            },
+        ));
     }
 
     tools
@@ -576,6 +646,16 @@ pub async fn execute_tool_call_with_outcome(
         };
     }
 
+    if BRIDGE_TOOLS.contains(&call.name.as_str()) {
+        let out = match &ctx.kernel_bridge {
+            Some(bridge) => bridge
+                .call_bridge_tool(&call.name, call.arguments.clone())
+                .map_or_else(|e| format!("error: {e}"), |v| v.to_string()),
+            None => format!("error: {} requires an active kernel bridge", call.name),
+        };
+        return (out, None);
+    }
+
     let out = execute_builtin_non_worker(ctx, call).await;
     (out, None)
 }
@@ -751,6 +831,7 @@ async fn run_sandboxed_shell(ctx: &ToolExecutionContext, cmd_str: &str) -> Strin
         denied_read_paths: ctx.denied_read_paths.clone(),
         kernel_port: ctx.kernel_port,
         read_only_cwd: false,
+        read_only_paths: vec![],
         auto_system_proxy: ctx.auto_system_proxy,
         proxy_env_overrides: ctx.proxy_env_overrides.clone(),
     };

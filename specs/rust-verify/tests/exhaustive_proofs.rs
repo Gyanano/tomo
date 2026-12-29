@@ -11,6 +11,31 @@ use ade_phase0_verify::policy::{
 use ade_phase0_verify::projector::{DeltaBatch, SumProjector};
 use proptest::prelude::*;
 
+/// 经通道校验产出 1 份 `Approve` 裁决。
+fn approve_decision(
+    command_id: u64,
+    command_digest: [u8; 32],
+) -> AuthenticatedHumanDecision<ade_phase0_verify::evidence::ApproveCommand> {
+    use ade_phase0_verify::evidence::*;
+    let raw = RawArbiterRequest {
+        command_id,
+        command_kind: ArbiterCommandKind::Approve,
+        command_digest,
+        repo_instance_id: RepoInstanceId(1),
+        mount_generation: MountGeneration(1),
+        expected_revision: 1,
+        session_key_digest: [7; 32],
+    };
+    let state = ArbiterSessionState {
+        repo_instance_id: RepoInstanceId(1),
+        mount_generation: MountGeneration(1),
+        current_revision: 1,
+        session_key_digest: [7; 32],
+        user: UserId(1),
+    };
+    AuthenticatedHumanDecision::from_evidence(verify_channel_request(&raw, &state).unwrap())
+}
+
 #[test]
 fn exhaustive_4_atom_lattice_and_parent_child_671_regression() {
     let mut triples = 0usize;
@@ -133,15 +158,24 @@ fn token_binding_exact_and_four_value_verify() {
     tampered.tree_oid = "t2".into();
     assert_ne!(m.canonical_digest(), tampered.canonical_digest());
 
-    let decision = AuthenticatedHumanDecision::from_verified_ipc("user:alice".into());
-    let tok_bad = mint_token(&decision, 1, &m, 1000);
+    let digest = m.canonical_digest();
+    let tok_bad = mint_token(approve_decision(1, digest), 1, &m, 1000).unwrap();
     assert_eq!(
         tok_bad.consume(&tampered, 500),
         Err(PolicyError::TokenBindingMismatch)
     );
 
-    let tok_exp = mint_token(&decision, 2, &m, 1000);
+    let tok_exp = mint_token(approve_decision(2, digest), 2, &m, 1000).unwrap();
     assert_eq!(tok_exp.consume(&m, 1000), Err(PolicyError::TokenExpired));
+
+    let tok_ok = mint_token(approve_decision(3, digest), 3, &m, 1000).unwrap();
+    assert_eq!(tok_ok.consume(&m, 999).unwrap().token_id, 3);
+
+    // v2.2：为 m 批准的裁决不能给另一个 manifest 铸造令牌
+    assert_eq!(
+        mint_token(approve_decision(4, digest), 4, &tampered, 1000).err(),
+        Some(PolicyError::TokenBindingMismatch)
+    );
 
     // Flaky / InfraError / Failed 严禁构造 VerifiedCandidate
     for outcome in [VerifyOutcome::Failed, VerifyOutcome::Flaky, VerifyOutcome::InfraError] {
@@ -345,6 +379,387 @@ fn exhaustive_specialist_caps_and_tier_floor() {
     }
     assert_eq!(triples, 27);
     assert!(raised > 0);
+}
+
+/// v2.2（T4.8 b、B52）：K1a~K5 × 信任 4 值 × Tier 3 值 × 4 能力位 × 受保护命中 = 2688 组。
+/// 期望值是手写的矩阵，不调用 `row()`。
+#[test]
+fn exhaustive_v22_tier_matrix() {
+    use ade_phase0_verify::policy::{SandboxTier, TrustLevel};
+    use ade_phase0_verify::tiers::{
+        card_always_requires_presence, offered_tiers, ActionClass as K, ActionClassSet,
+        ApprovalTier, IsolationCapabilities, RuleActionClass, RuleCapacity, ShellIdentity,
+    };
+
+    // (类, 卡片提供 Always, 污点尝试可用 Session)
+    let matrix = [
+        (K::K1a, true, true),
+        (K::K1b, true, true),
+        (K::K1c, true, false),
+        (K::K2, true, true),
+        (K::K3, true, true),
+        (K::K4, false, false),
+        (K::K5, false, false),
+    ];
+    let shell = ShellIdentity {
+        has_exe_digest: true,
+        entry_closure_nonempty: true,
+        is_batch_script: false,
+        shim_chain_empty: true,
+    };
+    let room = RuleCapacity { active_rules: 49 };
+    let full = RuleCapacity { active_rules: 50 };
+
+    let (mut cells, mut taint_sessions, mut always_cells) = (0, 0, 0);
+    for (class, card_always, taint_session) in matrix {
+        let set = ActionClassSet::of(&[class]);
+        assert!(RuleActionClass::from_action(class).is_some());
+        for trust in TrustLevel::ALL {
+            for tier in SandboxTier::ALL {
+                for bits in 0u8..16 {
+                    for protected in [false, true] {
+                        cells += 1;
+                        let iso = IsolationCapabilities {
+                            tier,
+                            network_denied: bits & 1 != 0,
+                            workspace_only_write: bits & 2 != 0,
+                            git_dir_readonly: bits & 4 != 0,
+                            bot_home_readonly: bits & 8 != 0,
+                        };
+                        let enforced = bits == 15 && tier != SandboxTier::LocalTrusted;
+                        assert_eq!(iso.enforced_isolation(), enforced);
+
+                        let tainted = trust == TrustLevel::UntrustedExternal;
+                        let session = !protected && (!tainted || (taint_session && enforced));
+                        let always = !protected && !tainted && card_always;
+
+                        let out = offered_tiers(set, protected, trust, &iso, Some(&shell), room);
+                        assert!(out.contains(ApprovalTier::Once));
+                        assert_eq!(out.contains(ApprovalTier::Session), session);
+                        assert_eq!(out.contains(ApprovalTier::Always), always);
+
+                        // 规则条数达到 50 时只去掉 Always
+                        let capped = offered_tiers(set, protected, trust, &iso, Some(&shell), full);
+                        assert_eq!(capped, out.without(ApprovalTier::Always));
+
+                        // 没有强制隔离，或类是 K1c 时，卡片 Always 恒需在场证明
+                        if always && (!enforced || class == K::K1c) {
+                            assert!(card_always_requires_presence(set, &iso));
+                        }
+                        taint_sessions += (tainted && session) as usize;
+                        always_cells += always as usize;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 7 * 4 * 3 * 16 * 2);
+    // 正向见证：4 个类 × 2 个档位；5 个类 × 3 个信任值 × 3 个档位 × 16 个能力组合
+    assert_eq!(taint_sessions, 8);
+    assert_eq!(always_cells, 5 * 3 * 3 * 16);
+}
+
+/// v2.2：K6~K8 只有 `Once`，K9 没有任何档位；4 类都不能表达为规则类。
+#[test]
+fn v22_hard_prohibited_classes_never_reusable() {
+    use ade_phase0_verify::policy::{SandboxTier, TrustLevel};
+    use ade_phase0_verify::tiers::*;
+
+    let iso = IsolationCapabilities {
+        tier: SandboxTier::ContainerOrRemote,
+        network_denied: true,
+        workspace_only_write: true,
+        git_dir_readonly: true,
+        bot_home_readonly: true,
+    };
+    let room = RuleCapacity { active_rules: 0 };
+    let offer = |set| offered_tiers(set, false, TrustLevel::TrustedKernel, &iso, None, room);
+
+    for class in [
+        ActionClass::K6,
+        ActionClass::K7,
+        ActionClass::K8,
+        ActionClass::K9,
+    ] {
+        let expected = if class == ActionClass::K9 {
+            TierSet::EMPTY
+        } else {
+            TierSet::ONCE
+        };
+        assert_eq!(offer(ActionClassSet::of(&[class])), expected);
+        // 与低风险类同时命中时仍取交集
+        let mixed = ActionClassSet::of(&[ActionClass::K1a, class]);
+        assert_eq!(offer(mixed), expected);
+        assert_eq!(RuleActionClass::from_action(class), None);
+        assert_eq!(
+            SessionGrant::issue(mixed, 1, 1, 0, false),
+            Err(SessionError::ClassNotGrantable)
+        );
+    }
+    assert_eq!(offer(ActionClassSet::EMPTY), TierSet::EMPTY);
+    assert_eq!(ActionClassSet::from_bits(1 << 11), None);
+    // 命令类缺少可执行身份时不提供 Always
+    assert_eq!(
+        offer(ActionClassSet::of(&[ActionClass::K1b])),
+        TierSet::ONCE_SESSION
+    );
+}
+
+/// v2.2：`deps_digest` 用真实 SHA-256 核对失效与不失效的情形（变异 S01、S02、S03）。
+#[test]
+fn v22_policy_deps_invalidate_exactly_dependents() {
+    use ade_phase0_verify::deps::*;
+
+    let (bot, other, target, rule) = (BotId(1), BotId(2), TargetRef(1), RuleId(1));
+    let mut policy = PolicyEnvelope::new(AutonomySwitches::default());
+    policy.set_section(SectionKey::CapHost, b"host").unwrap();
+    policy.set_section(SectionKey::CapBot(bot), b"bot").unwrap();
+    policy.set_section(SectionKey::Protected, b"main").unwrap();
+    policy
+        .set_section(SectionKey::Recipe(target), b"recipe")
+        .unwrap();
+    policy.create_rule(rule, b"predicate").unwrap();
+
+    let grant = dep_keys(DepObject::ScopedGrant, &[bot]).unwrap();
+    let candidate = dep_keys(DepObject::VerifiedCandidate(target), &[]).unwrap();
+    let by_rule = dep_keys(DepObject::ExecuteStandingRule(rule), &[bot]).unwrap();
+    let turn = dep_keys(DepObject::ContinueTurn, &[]).unwrap();
+    let all = [grant, candidate, by_rule, turn];
+    let deps = all.map(|k| issue_deps(&policy, &k).unwrap());
+    let valid = |p: &PolicyEnvelope| -> Vec<bool> {
+        all.iter()
+            .zip(&deps)
+            .map(|(k, d)| deps_valid(d, p, k))
+            .collect()
+    };
+    assert_eq!(valid(&policy), [true; 4]);
+
+    // 新建无关规则、修改无关 Bot：revision 变化，全部对象仍有效
+    let mut p = policy.clone();
+    p.create_rule(RuleId(2), b"new").unwrap();
+    p.set_section(SectionKey::CapBot(other), b"other").unwrap();
+    assert_ne!(p.revision(), policy.revision());
+    assert_eq!(valid(&p), [true; 4]);
+
+    let mut p = policy.clone();
+    p.revoke_rule(rule).unwrap();
+    assert_eq!(valid(&p), [true, true, false, true]);
+    assert_eq!(p.create_rule(rule, b"predicate"), None);
+
+    let mut p = policy.clone();
+    p.set_section(SectionKey::Protected, b"main+dev").unwrap();
+    assert_eq!(valid(&p), [false, false, false, true]);
+
+    let mut p = policy.clone();
+    p.set_section(SectionKey::CapBot(bot), b"less").unwrap();
+    assert_eq!(valid(&p), [false, true, false, true]);
+
+    let mut p = policy.clone();
+    p.set_autonomy(AutonomySwitches {
+        auto_continue: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(valid(&p), [true, true, true, false]);
+
+    // 权限链是集合：顺序和重复不影响键；空链、超长链、缺节失败关闭
+    let ab = dep_keys(DepObject::ScopedGrant, &[bot, other]);
+    assert_eq!(ab, dep_keys(DepObject::ScopedGrant, &[other, bot, other]));
+    assert_eq!(dep_keys(DepObject::ScopedGrant, &[]), None);
+    assert_eq!(
+        dep_keys(DepObject::ScopedGrant, &[bot; MAX_CAP_CHAIN + 1]),
+        None
+    );
+    assert_eq!(deps_digest(&policy, &ab.unwrap()), None);
+}
+
+/// v2.2（T4.7、B35）：策略证明绑定用途、对象、仓库、输入摘要与当前策略。
+#[test]
+fn v22_policy_proof_bound_and_revalidated() {
+    use ade_phase0_verify::deps::*;
+    use ade_phase0_verify::evidence::*;
+    use ade_phase0_verify::interruption::{OwnerFacts, TargetFacts};
+    use ade_phase0_verify::policy::TrustLevel;
+
+    let on = AutonomySwitches {
+        auto_continue: true,
+        auto_complete_noncode: true,
+        auto_merge: false,
+    };
+    let mut policy = PolicyEnvelope::new(on);
+    let binding = PolicyProofBinding {
+        kind: PolicyDecisionKind::CompleteNonCode,
+        subject: AttemptId(1),
+        repo_instance_id: RepoInstanceId(1),
+        input_digest: [1; 32],
+    };
+    let prove = |b: PolicyProofBinding, trust, p: &PolicyEnvelope| {
+        PolicyDecisionProof::compute(b, trust, None, &[BotId(1)], p)
+    };
+    let trusted = TrustLevel::InternalDerived;
+
+    let proof = prove(binding, trusted, &policy).unwrap();
+    assert_eq!(proof.consume(&binding, &[], &policy), Ok(()));
+
+    for wrong in [
+        PolicyProofBinding {
+            kind: PolicyDecisionKind::ContinueTurn,
+            ..binding
+        },
+        PolicyProofBinding {
+            subject: AttemptId(2),
+            ..binding
+        },
+        PolicyProofBinding {
+            repo_instance_id: RepoInstanceId(2),
+            ..binding
+        },
+        PolicyProofBinding {
+            input_digest: [2; 32],
+            ..binding
+        },
+    ] {
+        let proof = prove(binding, trusted, &policy).unwrap();
+        assert_eq!(
+            proof.consume(&wrong, &[], &policy),
+            Err(PolicyProofError::BindingMismatch)
+        );
+    }
+
+    // 污点、开关关闭、依赖键未定时都不签发
+    let kind = |kind| PolicyProofBinding { kind, ..binding };
+    for (b, trust, err) in [
+        (
+            binding,
+            TrustLevel::UntrustedExternal,
+            PolicyProofError::NotAuthorized,
+        ),
+        (
+            kind(PolicyDecisionKind::EnqueueAutoMerge(TargetRef(1))),
+            trusted,
+            PolicyProofError::NotAuthorized,
+        ),
+        (
+            kind(PolicyDecisionKind::ExecuteStandingRule(RuleId(1))),
+            trusted,
+            PolicyProofError::NotAuthorized,
+        ),
+        (
+            kind(PolicyDecisionKind::DispatchApprovedPlan),
+            trusted,
+            PolicyProofError::DepsUnavailable,
+        ),
+    ] {
+        assert_eq!(prove(b, trust, &policy).err(), Some(err));
+    }
+
+    // 归属者续接不依赖 auto_continue；非归属者被拒
+    let off = PolicyEnvelope::new(AutonomySwitches::default());
+    let resume = kind(PolicyDecisionKind::ResumeInterrupted(InterruptionId(1)));
+    let mut owner = OwnerFacts {
+        attempt_id: AttemptId(9),
+        executing: true,
+        delegation_gen: 1,
+        caller_bot: BotId(1),
+        is_root: true,
+        work_item_id: WorkItemId(1),
+        turn_from_human_message: false,
+    };
+    let target = TargetFacts {
+        parent: Some(AttemptId(9)),
+        delegation_gen: 1,
+        work_terminal: false,
+        dispatch_origin: None,
+    };
+    let try_resume = |o: &OwnerFacts| {
+        PolicyDecisionProof::compute(resume, trusted, Some((o, &target)), &[], &off).is_ok()
+    };
+    assert!(try_resume(&owner));
+    owner.delegation_gen = 2;
+    assert!(!try_resume(&owner));
+
+    // 签发后策略变化：消费失败
+    let proof = prove(binding, trusted, &policy).unwrap();
+    policy.set_autonomy(AutonomySwitches::default()).unwrap();
+    assert_eq!(
+        proof.consume(&binding, &[], &policy),
+        Err(PolicyProofError::StaleDeps)
+    );
+}
+
+/// v2.2（B54）：在场证据只能升级同一命令的裁决；放宽策略的入口核对载荷摘要。
+#[test]
+fn v22_presence_upgrade_requires_same_command() {
+    use ade_phase0_verify::evidence::*;
+
+    let digest = [3u8; 32];
+    let decision = || {
+        let raw = RawArbiterRequest {
+            command_id: 5,
+            command_kind: ArbiterCommandKind::AmendPolicy,
+            command_digest: digest,
+            repo_instance_id: RepoInstanceId(1),
+            mount_generation: MountGeneration(1),
+            expected_revision: 1,
+            session_key_digest: [7; 32],
+        };
+        let state = ArbiterSessionState {
+            repo_instance_id: RepoInstanceId(1),
+            mount_generation: MountGeneration(1),
+            current_revision: 1,
+            session_key_digest: [7; 32],
+            user: UserId(1),
+        };
+        AuthenticatedHumanDecision::<AmendPolicyCommand>::from_evidence(
+            verify_channel_request(&raw, &state).unwrap(),
+        )
+    };
+    let good = PresenceBinding {
+        nonce: 1,
+        command_digest: digest,
+        user: UserId(1),
+        repo_instance_id: RepoInstanceId(1),
+        mount_generation: MountGeneration(1),
+        policy_revision: 1,
+    };
+    let presence = |b: PresenceBinding| {
+        PresenceChallenge::issue(b, 0)
+            .unwrap()
+            .verify(&b, PresenceProvider::LocalOsPresence, false, 1)
+            .unwrap()
+    };
+
+    let present = decision().with_presence(presence(good)).unwrap();
+    let audit = relax_policy(present, &digest).unwrap();
+    assert_eq!((audit.command_id, audit.user), (5, UserId(1)));
+    assert_eq!(audit.auth_method, AuthMethod::Presence);
+
+    let present = decision().with_presence(presence(good)).unwrap();
+    assert_eq!(relax_policy(present, &[4; 32]), None);
+
+    for bad in [
+        PresenceBinding {
+            command_digest: [4; 32],
+            ..good
+        },
+        PresenceBinding {
+            user: UserId(2),
+            ..good
+        },
+        PresenceBinding {
+            repo_instance_id: RepoInstanceId(2),
+            ..good
+        },
+        PresenceBinding {
+            mount_generation: MountGeneration(2),
+            ..good
+        },
+    ] {
+        assert_eq!(
+            decision().with_presence(presence(bad)).err(),
+            Some(PresenceError::WrongCommand)
+        );
+    }
 }
 
 proptest! {

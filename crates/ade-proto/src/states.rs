@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::ids::InterruptionId;
+
 /// 8-state WorkItem lifecycle (`docs/ade-spec.md` v2.0 §4.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WorkState {
@@ -67,13 +69,15 @@ pub enum DeferredLaunchPhase {
     Cancelled,
 }
 
-/// 11-variant orthogonal wait reason (`docs/ade-spec.md` v2.0 §4.3).
+/// Orthogonal wait reason (`docs/ade-spec.md` v2.2 §4.3). An interruption is a reason of
+/// `WaitingHuman`, not a state of its own (B49).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WaitReason {
     Approval,
     Clarification,
     DependencyFailure,
     BudgetExhausted,
+    /// Read from v3 history only. A v4 kernel records `Interrupted` instead (B15).
     RateLimitExhausted,
     MergeConflict,
     ReverifyExhausted,
@@ -81,6 +85,7 @@ pub enum WaitReason {
     RecoveryUnknown,
     FlakyOrInfra,
     AuthExpired,
+    Interrupted(InterruptionId),
 }
 
 /// 7-variant orthogonal verification outcome (`docs/ade-spec.md` v2.0 §4.3).

@@ -1,0 +1,2 @@
+{"schema_version":4,"seq_id":1,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":4,"seq_id":2,"action_name":"HeartbeatOk","attempt_id":1,"authorization_source":"Rule"}

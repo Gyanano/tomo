@@ -13,6 +13,20 @@ pub enum PolicyError {
     ForbiddenGrantTarget(String),
     #[error("ScopedGrant exhausted or expired")]
     GrantExhaustedOrExpired,
+    #[error("ScopedGrant was revoked")]
+    GrantRevoked,
+    #[error("ScopedGrant does not cover this attempt, mount or work item state")]
+    GrantOutOfScope,
+    #[error("ScopedGrant limit: {0}")]
+    GrantLimit(&'static str),
+    #[error("ScopedGrant does not cover an attempt that read external content")]
+    TaintNotCovered,
+    #[error("the sandbox does not enforce the isolation this action class needs")]
+    IsolationNotEnforced,
+    #[error("policy sections this authorization depends on have changed")]
+    StalePolicyDeps,
+    #[error("action denied: {0}")]
+    Denied(ade_proto::DenyReason),
     #[error("ScopedGrant target mismatch: '{0}' does not match '{1}'")]
     GrantTargetMismatch(String, String),
     #[error("policy revision mismatch: expected {expected}, got {actual}")]
@@ -29,6 +43,21 @@ pub enum PolicyError {
     AmendmentRejected(&'static str),
     #[error("authenticated human principal must not be empty")]
     EmptyPrincipal,
+    #[error("arbiter channel rejected: {0}")]
+    ChannelRejected(&'static str),
+    #[error("human decision was issued for a different command payload")]
+    EvidencePayloadMismatch,
+    #[error("policy decision proof does not match this use")]
+    PolicyProofMismatch,
+    /// The change needs a completed presence challenge (B33).
+    #[error("PresenceRequired: this change needs system-level confirmation by a human")]
+    PresenceRequired,
+    #[error("PresenceRejected: {0}")]
+    PresenceRejected(#[from] crate::presence::PresenceRejection),
+    #[error("standing rule rejected: {0}")]
+    RuleRejected(&'static str),
+    #[error("standing rule does not apply: {0}")]
+    RuleNotApplicable(&'static str),
     #[error("trust violation: {0}")]
     TrustViolation(&'static str),
 }
@@ -60,6 +89,11 @@ impl CapSet {
             | Self::CAP_TICKET_WRITEBACK.0
             | Self::CAP_PUSH_NON_PROTECTED.0,
     );
+
+    /// `HostMaximum` can never contain more. The missing atoms are the hard-prohibited ones
+    /// (K6~K8), which only a human approval of one request may stand in for.
+    pub const HOST_CEILING: Self =
+        Self(Self::DEFAULT_LOCAL_SAFE.0 | Self::CAP_NET_EGRESS.0 | Self::CAP_INSTALL_DEPS.0);
 
     pub const fn le(self, other: Self) -> bool {
         (self.0 & !other.0) == 0

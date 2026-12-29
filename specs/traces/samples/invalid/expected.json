@@ -15,7 +15,21 @@
   "14_v3_returned_child_open_attention.jsonl": { "theorem": "T9.5", "event": 5, "guard_contains": "open_attentions(a)" },
   "15_v3_resume_before_children_done.jsonl": { "theorem": "T6.2", "event": 3, "guard_contains": "all children terminal" },
   "16_v3_deferred_double_dispatch.jsonl": { "theorem": "T8.3", "event": 4, "guard_contains": "physical dispatch at most once" },
-  "17_v3_unknown_future_schema.jsonl": { "theorem": "A02", "event": 1, "guard_contains": "schema_version <= 3" },
+  "17_v3_unknown_future_schema.jsonl": { "theorem": "A02", "event": 1, "guard_contains": "schema_version <= 4" },
   "18_v3_sibling_cancel_no_resolve.jsonl": { "theorem": "T9.5", "event": 6, "guard_contains": "open_attentions(a)" },
-  "19_v3_action_in_v2_trace.jsonl": { "theorem": "A02", "event": 1, "guard_contains": "v3 action requires schema_version == 3" }
+  "19_v3_action_in_v2_trace.jsonl": { "theorem": "A02", "event": 1, "guard_contains": "v3 action requires schema_version == 3" },
+  "20_v4_nonowner_resume.jsonl": { "theorem": "T5.2", "event": 5, "guard_contains": "NotOwnerOfTarget" },
+  "21_v4_resume_with_unknown_effect.jsonl": { "theorem": "T5.2", "event": 7, "guard_contains": "ResumeBlockedByUnresolvedEffect" },
+  "22_v4_self_resume_before_backoff.jsonl": { "theorem": "T6.3", "event": 5, "guard_contains": "now >= not_before(i)" },
+  "23_v4_revoked_rule_dispatch.jsonl": { "theorem": "T4.8", "event": 5, "guard_contains": "rule revoked" },
+  "24_v4_human_event_without_command.jsonl": { "theorem": "T4.7", "event": 2, "guard_contains": "authenticated arbiter command" },
+  "25_v4_tainted_noncode_completion.jsonl": { "theorem": "T1.5", "event": 4, "guard_contains": "ExecutionTrust(a) >= InternalDerived" },
+  "26_v4_tier_not_offered.jsonl": { "theorem": "T4.8", "event": 3, "guard_contains": "tier is in OfferedTiers" },
+  "27_v4_yield_without_object.jsonl": { "theorem": "T5", "event": 2, "guard_contains": "real wait object" },
+  "28_v4_hidden_security_field.jsonl": { "theorem": "V01", "event": 2, "guard_contains": "hidden action carries security field" },
+  "29_v4_unmapped_security_event.jsonl": { "theorem": "V01", "event": 2, "guard_contains": "unknown action_name: GrantExtended" },
+  "30_v4_interruption_not_visible.jsonl": { "theorem": "T5.2", "event": 2, "guard_contains": "VisibleAtRootInbox" },
+  "31_v4_k4_rule_without_presence.jsonl": { "theorem": "T4.8", "event": 1, "guard_contains": "PresenceFree" },
+  "32_v4_action_in_v3_trace.jsonl": { "theorem": "A02", "event": 1, "guard_contains": "v4 action requires schema_version == 4" },
+  "33_v4_illegal_endpoint.jsonl": { "theorem": "T5", "event": 1, "guard_contains": "legal v4 endpoint" }
 }

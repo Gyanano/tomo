@@ -5,10 +5,7 @@ use std::time::Duration;
 
 use ade_harness::auto_select_sandbox;
 use ade_kernel::{export_wal_events_to_jsonl, JsonRpcTicketClient, Kernel, VerificationRecipe};
-use ade_policy::{
-    arbiter::{AuthMethod, AuthenticatedHumanDecision},
-    CapSet,
-};
+use ade_policy::{arbiter, CapSet};
 use ade_proto::{
     ActionClass, ActionManifest, AttemptEpoch, AttemptId, EffectPhase, ExternalTicketSnapshot,
     LogicalOperation, RepoId, SandboxTier, TargetRef, TrustLevel, VerifyOutcome, WorkState,
@@ -17,6 +14,9 @@ use ade_proto::{
 use ade_workspace::CloneStrategy;
 use serde_json::json;
 use tempfile::TempDir;
+
+mod common;
+use common::{grant, decide, human_abort};
 
 fn init_repo(dir: &Path) -> String {
     let git = |args: &[&str]| {
@@ -44,6 +44,7 @@ fn commit_in(dir: &Path, file: &str, content: &str, msg: &str) {
 }
 
 fn mk_manifest(
+    k: &Kernel,
     req: ade_proto::RequestId,
     aid: AttemptId,
     class: ActionClass,
@@ -64,8 +65,9 @@ fn mk_manifest(
         tree_oid: "tree-oid".into(),
         target_resource: target.into(),
         expected_old: None,
-        policy_revision: 1,
+        policy_deps: k.action_policy_deps(aid).unwrap(),
         affected_paths: affected.into_iter().map(str::to_string).collect(),
+        identity: Default::default(),
     }
 }
 
@@ -124,33 +126,6 @@ async fn phase1_five_ticket_end_to_end_closed_loop_and_live_trace_validation() {
         Duration::from_secs(5),
         None,
     );
-    let human = AuthenticatedHumanDecision::from_verified_channel(
-        "alice".into(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .unwrap();
-
-    // Issue Phase 1 native ScopedGrants for routine work
-    kernel
-        .issue_scoped_grant(
-            &human,
-            ActionClass::TicketWriteback,
-            "ticket:local/*".into(),
-            5,
-            100_000,
-            100,
-        )
-        .unwrap();
-    kernel
-        .issue_scoped_grant(
-            &human,
-            ActionClass::NonProtectedBranchPush,
-            "ade/*".into(),
-            5,
-            100_000,
-            100,
-        )
-        .unwrap();
 
     // ===== Ticket 1: Routine ScopedGrant + sandbox verify + CAS merge + Safe GC =====
     let w1 = kernel
@@ -161,13 +136,10 @@ async fn phase1_five_ticket_end_to_end_closed_loop_and_live_trace_validation() {
     commit_in(&ws1_path, "app.txt", "v0\nticket1\n", "ticket 1");
 
     let req1 = kernel.next_request_id();
+    grant(&mut kernel, a1, ActionClass::TicketWriteback, "ticket:local/*", 125).unwrap();
+    let m1 = mk_manifest(&kernel, req1, a1, ActionClass::TicketWriteback, "ticket:local/T-1", vec!["app.txt"]);
     let ef1 = kernel
-        .request_action(
-            a1,
-            mk_manifest(req1, a1, ActionClass::TicketWriteback, "ticket:local/T-1", vec!["app.txt"]),
-            sandbox.tier(),
-            130,
-        )
+        .request_action(a1, m1, 130)
         .unwrap()
         .expect("ScopedGrant should authorize routine ticket writeback");
     kernel.mark_effect_dispatching(ef1, a1, 131).unwrap();
@@ -186,7 +158,7 @@ async fn phase1_five_ticket_end_to_end_closed_loop_and_live_trace_validation() {
     // Idempotent retry returns AlreadyApplied
     let out1_retry = connector.writeback(&wb_op).unwrap();
     assert!(matches!(out1_retry, WritebackOutcome::AlreadyApplied { revision: 2, .. }));
-    kernel.finalize_effect(ef1, a1, EffectPhase::Dispatching, EffectPhase::Committed, "applied r2", 132).unwrap();
+    kernel.finalize_effect(ef1, a1, EffectPhase::Committed, "applied r2", 132).unwrap();
 
     assert_eq!(kernel.verify_and_merge(a1, &recipe, sandbox.as_ref(), 140).await.unwrap(), VerifyOutcome::Passed);
     assert_eq!(kernel.work_items.get(&w1).unwrap().state, WorkState::Succeeded);
@@ -202,18 +174,19 @@ async fn phase1_five_ticket_end_to_end_closed_loop_and_live_trace_validation() {
     commit_in(&ws2_path, ".github/workflows/ci.yml", "name: ci\n", "touch workflow");
 
     let req2 = kernel.next_request_id();
+    grant(&mut kernel, a2, ActionClass::NonProtectedBranchPush, "ade/*", 225).unwrap();
+    let m2 = mk_manifest(&kernel, req2, a2, ActionClass::NonProtectedBranchPush, "ade/attempt-2", vec![".github/workflows/ci.yml"]);
     let auto2 = kernel
-        .request_action(
-            a2,
-            mk_manifest(req2, a2, ActionClass::NonProtectedBranchPush, "ade/attempt-2", vec![".github/workflows/ci.yml"]),
-            sandbox.tier(),
-            230,
-        )
+        .request_action(a2, m2, 230)
         .unwrap();
     assert!(auto2.is_none(), "protected path MUST NOT be bypassed by ScopedGrant");
-    let ef2 = kernel.approve_one_shot(&human, a2, req2, 10_000, 240).unwrap();
+    let approval = decide(
+        &mut kernel,
+        &arbiter::ApproveOneShot { attempt_id: a2, request_id: req2, expires_at_ms: 10_000 },
+    );
+    let ef2 = kernel.approve_one_shot(approval, a2, req2, 10_000, 240).unwrap();
     kernel.mark_effect_dispatching(ef2, a2, 241).unwrap();
-    kernel.finalize_effect(ef2, a2, EffectPhase::Dispatching, EffectPhase::Committed, "ok", 242).unwrap();
+    kernel.finalize_effect(ef2, a2, EffectPhase::Committed, "ok", 242).unwrap();
     assert_eq!(kernel.verify_and_merge(a2, &recipe, sandbox.as_ref(), 250).await.unwrap(), VerifyOutcome::Passed);
 
     // ===== Ticket 3: UntrustedExternal under Tier 0 MUST require human approval =====
@@ -223,23 +196,37 @@ async fn phase1_five_ticket_end_to_end_closed_loop_and_live_trace_validation() {
     let a3 = kernel.spawn_attempt(w3, None, CapSet::DEFAULT_LOCAL_SAFE, 310).unwrap();
     let (_ws3, _ws3_path) = kernel.start_attempt(a3, 320).unwrap();
     let req3 = kernel.next_request_id();
+    let m3 = mk_manifest(&kernel, req3, a3, ActionClass::TicketWriteback, "ticket:local/T-3", vec!["app.txt"]);
     let auto3 = kernel
-        .request_action(
-            a3,
-            mk_manifest(req3, a3, ActionClass::TicketWriteback, "ticket:local/T-3", vec!["app.txt"]),
-            SandboxTier::LocalTrusted,
-            330,
-        )
+        .request_action(a3, m3, 330)
         .unwrap();
     assert!(auto3.is_none(), "UntrustedExternal under Tier 0 must block AutoAllow/ScopedGrant");
-    kernel.comment_and_reject(&human, a3, req3, "switch to Tier 1 first".into(), false, 340).unwrap();
-    let _cmd_seq = kernel.steer_attempt(&human, a3, "avoid network calls".into(), 350).unwrap();
-    kernel.abort_attempt(&human, a3, 360).unwrap();
+    let rejection = decide(
+        &mut kernel,
+        &arbiter::CommentAndReject {
+            attempt_id: a3,
+            request_id: req3,
+            comment: "switch to Tier 1 first".into(),
+            fail_attempt: false,
+        },
+    );
+    kernel.comment_and_reject(rejection, a3, req3, "switch to Tier 1 first".into(), false, 340).unwrap();
+    let steer = decide(
+        &mut kernel,
+        &arbiter::SteerAttempt { attempt_id: a3, instruction: "avoid network calls".into() },
+    );
+    let _cmd_seq = kernel.steer_attempt(steer, a3, "avoid network calls".into(), 350).unwrap();
+    let abort = human_abort(&mut kernel, a3);
+    kernel.abort_attempt(abort, a3, 360).unwrap();
 
     // ===== Ticket 4: Protected branch push forbidden for ScopedGrant =====
-    assert!(kernel
-        .issue_scoped_grant(&human, ActionClass::ProtectedBranchPush, "refs/heads/main".into(), 1, 10_000, 400)
-        .is_err());
+    let w4 = kernel
+        .create_work_item("T-4 push", TargetRef("refs/heads/main".into()), TrustLevel::HumanAuthored, vec![], 1, 390)
+        .unwrap();
+    let a4 = kernel.spawn_attempt(w4, None, CapSet::DEFAULT_LOCAL_SAFE, 391).unwrap();
+    for class in [ActionClass::ProtectedBranchPush, ActionClass::NonProtectedBranchPush] {
+        assert!(grant(&mut kernel, a4, class, "refs/heads/main", 400).is_err());
+    }
 
     // ===== Ticket 5: DAG guard (Succeeded-only) + DependencyUnsatisfiable + Best-of-N unique winner =====
     let w5_upstream_fail = kernel

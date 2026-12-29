@@ -1,0 +1,7 @@
+error[E0451]: fields `binding` and `_priv` of struct `PresenceEvidence` are private
+ --> tests/ui/v22_forge_presence_evidence.rs:4:32
+  |
+4 |     let _ = PresenceEvidence { binding, _priv: () };
+  |                                ^^^^^^^  ^^^^^ private field
+  |                                |
+  |                                private field

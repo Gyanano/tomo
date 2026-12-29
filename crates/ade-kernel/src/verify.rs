@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use ade_harness::{CommandSpec, SandboxProvider, SupervisedProcess};
 use ade_proto::{
-    AttemptId, GitOpClass, HeavyPhase, ProcessState, RepoId, TargetRef, TerminalVerifyOutcome,
+    AttemptId, GitOpClass, HeavyPhase, ProcessState, TerminalVerifyOutcome,
 };
 use ade_workspace::{git_stdout, materialize_frozen_tree};
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 
-use crate::credentials::VerifiedCandidate;
+use crate::credentials::{CandidateBinding, VerifiedCandidate};
 use crate::error::KernelError;
 
 /// Suspicious test-tampering audit report (neutralizes A6 test skip / recipe edit / test count drop).
@@ -499,6 +499,7 @@ async fn execute_recipe_on_tree(
         denied_read_paths,
         kernel_port: None,
         read_only_cwd: false,
+        read_only_paths: vec![],
         auto_system_proxy: false,
         proxy_env_overrides: BTreeMap::new(),
     };
@@ -721,19 +722,27 @@ fn check_package_scripts_unchanged(
 }
 
 /// Crate-internal lock-free sandboxed verification execution (caller acquires/finalizes heavy permit under lock — F-21).
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_sandboxed_verification_without_permit(
-    repo_id: RepoId,
-    target_ref: &TargetRef,
+    binding: CandidateBinding,
     private_integration_repo: &Path,
-    base_oid: &str,
-    head_oid: &str,
-    tree_oid: &str,
-    policy_revision: u64,
     recipe: &VerificationRecipe,
     sandbox: &dyn SandboxProvider,
     verification_id: String,
 ) -> Result<VerificationExecutionResult, KernelError> {
+    let base_oid = binding.base_oid.as_str();
+    let tree_oid = binding.tree_oid.as_str();
+    // The recipe runs on `tree_oid` while the merge advances to `head_oid`: they must be the same
+    // content, whatever the caller recorded.
+    let head_tree = git_stdout(
+        private_integration_repo,
+        GitOpClass::ReadOnly,
+        &["rev-parse", &format!("{}^{{tree}}", binding.head_oid)],
+    )?;
+    if head_tree.trim() != tree_oid || recipe.recipe_hash != binding.recipe_hash {
+        return Err(KernelError::VerificationRejected(
+            "candidate commit, tree and recipe do not belong together".to_string(),
+        ));
+    }
     if let Some(reason) = check_package_scripts_unchanged(
         private_integration_repo,
         base_oid,
@@ -806,13 +815,7 @@ pub(crate) async fn execute_sandboxed_verification_without_permit(
     let verified = if outcome == TerminalVerifyOutcome::Passed && anti_tamper_reasons.is_empty() {
         VerifiedCandidate::mint_from_kernel_verification(
             outcome,
-            repo_id,
-            target_ref.clone(),
-            base_oid.to_string(),
-            head_oid.to_string(),
-            tree_oid.to_string(),
-            recipe.recipe_hash,
-            policy_revision,
+            binding.clone(),
             env_id.clone(),
             verification_id.clone(),
         )
@@ -849,49 +852,6 @@ pub(crate) async fn execute_sandboxed_verification_without_permit(
         anti_tamper_reasons,
         confirmed_stopped,
     })
-}
-
-/// Executes verification inside a clean, credential-free, offline sandbox over the frozen `tree_oid`.
-/// Zero Bot-writable caches are mounted. Mints `VerifiedCandidate` ONLY on `Passed` with zero anti-tamper hits.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_sandboxed_verification(
-    repo_id: RepoId,
-    target_ref: &TargetRef,
-    private_integration_repo: &Path,
-    base_oid: &str,
-    head_oid: &str,
-    tree_oid: &str,
-    policy_revision: u64,
-    recipe: &VerificationRecipe,
-    sandbox: &dyn SandboxProvider,
-    permits: &mut HeavyPermitLedger,
-    attempt_id: AttemptId,
-    verification_id: String,
-) -> Result<VerificationExecutionResult, KernelError> {
-    let permit_id = permits.acquire(attempt_id, true)?;
-    let res = execute_sandboxed_verification_without_permit(
-        repo_id,
-        target_ref,
-        private_integration_repo,
-        base_oid,
-        head_oid,
-        tree_oid,
-        policy_revision,
-        recipe,
-        sandbox,
-        verification_id,
-    )
-    .await;
-    match res {
-        Ok(vres) => {
-            permits.finalize(permit_id, vres.confirmed_stopped);
-            Ok(vres)
-        }
-        Err(e) => {
-            permits.finalize(permit_id, true);
-            Err(e)
-        }
-    }
 }
 
 #[cfg(test)]

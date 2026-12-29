@@ -3,7 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use ade_proto::{
-    AttemptEpoch, GitOpClass, Principal, RepoId, WorkspaceId, WorkspaceState,
+    AttemptEpoch, GitOpClass, HumanLeaseHolder, InterruptionId, LeaseHolder, Principal, RepoId, WorkspaceId,
+    WorkspaceState,
 };
 use serde::{Deserialize, Serialize};
 #[cfg(not(unix))]
@@ -69,7 +70,7 @@ pub struct ExclusiveWorktreeLease {
     repo_id: RepoId,
     workspace_id: WorkspaceId,
     physical_identity: PhysicalIdentity,
-    holder: Principal,
+    holder: LeaseHolder,
     generation: u64,
     epoch: AttemptEpoch,
     path: PathBuf,
@@ -86,7 +87,7 @@ impl ExclusiveWorktreeLease {
     pub fn physical_identity(&self) -> &PhysicalIdentity {
         &self.physical_identity
     }
-    pub fn holder(&self) -> &Principal {
+    pub fn holder(&self) -> &LeaseHolder {
         &self.holder
     }
     pub fn generation(&self) -> u64 {
@@ -129,6 +130,17 @@ struct WorkspaceRecord {
     last_tree_oid: String,
     takeover_prev_tree_oid: Option<String>,
     backup_ref: Option<String>,
+    /// The scene of this interruption must survive: GC is refused while it is set (B10).
+    interruption_hold: Option<InterruptionId>,
+}
+
+/// Full copy of a working tree in the kernel's private repository.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSnapshot {
+    pub tree_oid: String,
+    pub snapshot_ref: String,
+    /// The tree differs from the last commit of the attempt.
+    pub dirty: bool,
 }
 
 /// Manages isolated `GIT_DIR` workspaces (abandoning shared-`.git` `git worktree`).
@@ -327,6 +339,7 @@ impl WorkspaceManager {
                 last_tree_oid,
                 takeover_prev_tree_oid: None,
                 backup_ref: None,
+                interruption_hold: None,
             },
         );
         Ok(ws_id)
@@ -335,7 +348,7 @@ impl WorkspaceManager {
     pub fn acquire_lease(
         &mut self,
         ws_id: WorkspaceId,
-        holder: Principal,
+        holder: LeaseHolder,
         epoch: AttemptEpoch,
     ) -> Result<ExclusiveWorktreeLease, WorkspaceError> {
         let rec = self
@@ -350,7 +363,7 @@ impl WorkspaceManager {
         debug_assert!(gen > rec.generation);
         rec.generation = gen;
         rec.state = WorkspaceState::Leased;
-        rec.active_holder = Some(holder.clone());
+        rec.active_holder = Some(holder.principal());
         Ok(ExclusiveWorktreeLease {
             repo_id: rec.repo_id,
             workspace_id: rec.id,
@@ -449,6 +462,7 @@ impl WorkspaceManager {
                 last_tree_oid: String::new(),
                 takeover_prev_tree_oid: None,
                 backup_ref: None,
+                interruption_hold: None,
             },
         );
     }
@@ -476,10 +490,12 @@ impl WorkspaceManager {
     }
 
     /// Explicit human takeover at a turn boundary (distinct from read-only editor open).
+    /// Consumes a holder derived from an accepted arbiter command; a caller-supplied name is not
+    /// accepted (v2.2 B09).
     pub fn human_takeover(
         &mut self,
         ws_id: WorkspaceId,
-        human_id: &str,
+        human: HumanLeaseHolder,
     ) -> Result<String, WorkspaceError> {
         let rec = self
             .records
@@ -492,7 +508,7 @@ impl WorkspaceManager {
         }
         let tree_oid = compute_working_tree_oid(&rec.path)?;
         rec.takeover_prev_tree_oid = Some(tree_oid.clone());
-        rec.active_holder = Some(Principal::Human(human_id.to_string()));
+        rec.active_holder = Some(LeaseHolder::Human(human).principal());
         rec.state = WorkspaceState::Leased;
         rec.generation = self.next_gen;
         self.next_gen += 1;
@@ -525,6 +541,130 @@ impl WorkspaceManager {
         })
     }
 
+    /// Copies the full working tree (untracked files included) to `dest_ref` of the private
+    /// repository. The workspace itself is not changed.
+    fn snapshot_to_ref(
+        &self,
+        ws_id: WorkspaceId,
+        private_integration: &PrivateIntegrationRepo,
+        dest_ref: &str,
+        message: &str,
+    ) -> Result<WorkspaceSnapshot, WorkspaceError> {
+        let path = self.verify_workspace_identity(ws_id)?;
+        let tree_oid = compute_working_tree_oid(&path)?;
+        let head = git_stdout(&path, GitOpClass::ReadOnly, &["rev-parse", "HEAD"])?;
+        let head_tree = git_stdout(&path, GitOpClass::ReadOnly, &["rev-parse", "HEAD^{tree}"])?;
+        let commit = git_stdout(
+            &path,
+            GitOpClass::WorktreeLocal,
+            &["commit-tree", &tree_oid, "-p", &head, "-m", message],
+        )?;
+        private_integration.fetch_object_to_ref(&path, &commit, dest_ref)?;
+        Ok(WorkspaceSnapshot {
+            dirty: tree_oid != head_tree,
+            tree_oid,
+            snapshot_ref: dest_ref.to_string(),
+        })
+    }
+
+    /// Saves the scene of an interrupted attempt. The writer must be confirmed stopped.
+    pub fn snapshot_interrupted(
+        &self,
+        ws_id: WorkspaceId,
+        interruption: InterruptionId,
+        private_integration: &PrivateIntegrationRepo,
+    ) -> Result<WorkspaceSnapshot, WorkspaceError> {
+        let gen = self.generation(ws_id).ok_or(WorkspaceError::NotFound(ws_id.0))?;
+        let dest_ref = format!(
+            "refs/ade-interrupted/ws-{}-gen-{gen}-int-{}",
+            ws_id.0, interruption.0
+        );
+        let message = format!("ade interruption {} of ws-{}", interruption.0, ws_id.0);
+        self.snapshot_to_ref(ws_id, private_integration, &dest_ref, &message)
+    }
+
+    /// `Leased -> Retained` for an interrupted attempt. GC is refused until
+    /// [`Self::release_interruption_hold`] or a new lease.
+    pub fn retain_interrupted(
+        &mut self,
+        lease: ExclusiveWorktreeLease,
+        interruption: InterruptionId,
+        snapshot: &WorkspaceSnapshot,
+    ) -> Result<(), WorkspaceError> {
+        let rec = self
+            .records
+            .get_mut(&lease.workspace_id)
+            .ok_or(WorkspaceError::NotFound(lease.workspace_id.0))?;
+        if rec.generation != lease.generation {
+            return Err(WorkspaceError::LeaseMismatch {
+                workspace_id: lease.workspace_id.0,
+                expected: rec.generation,
+                actual: lease.generation,
+            });
+        }
+        rec.last_tree_oid = snapshot.tree_oid.clone();
+        rec.active_holder = None;
+        rec.state = WorkspaceState::Retained;
+        rec.interruption_hold = Some(interruption);
+        Ok(())
+    }
+
+    /// Same as [`Self::retain_interrupted`] after a restart, when no lease value survives. Only a
+    /// workspace replayed as `Quarantined` qualifies, and only once its writer is known to be gone.
+    pub fn retain_replayed(
+        &mut self,
+        ws_id: WorkspaceId,
+        interruption: Option<InterruptionId>,
+    ) -> Result<(), WorkspaceError> {
+        self.verify_workspace_identity(ws_id)?;
+        let rec = self
+            .records
+            .get_mut(&ws_id)
+            .ok_or(WorkspaceError::NotFound(ws_id.0))?;
+        if rec.state != WorkspaceState::Quarantined || rec.active_holder.is_some() {
+            return Err(WorkspaceError::CannotGrantLease(ws_id.0, rec.state));
+        }
+        rec.state = WorkspaceState::Retained;
+        rec.interruption_hold = interruption;
+        Ok(())
+    }
+
+    /// True if the workspace still preserves the scene of exactly this interruption.
+    pub fn holds_interruption(&self, ws_id: WorkspaceId, interruption: InterruptionId) -> bool {
+        self.records.get(&ws_id).is_some_and(|r| {
+            r.state == WorkspaceState::Retained
+                && r.active_holder.is_none()
+                && r.interruption_hold == Some(interruption)
+        })
+    }
+
+    /// Lets GC reclaim the workspace again. The caller must know that the attempt is terminal.
+    pub fn release_interruption_hold(&mut self, ws_id: WorkspaceId) {
+        if let Some(rec) = self.records.get_mut(&ws_id) {
+            rec.interruption_hold = None;
+        }
+    }
+
+    /// Leases a retained workspace again under a higher generation (T2) and ends the hold.
+    pub fn regrant_retained(
+        &mut self,
+        ws_id: WorkspaceId,
+        holder: LeaseHolder,
+        epoch: AttemptEpoch,
+    ) -> Result<ExclusiveWorktreeLease, WorkspaceError> {
+        self.verify_workspace_identity(ws_id)?;
+        let rec = self
+            .records
+            .get_mut(&ws_id)
+            .ok_or(WorkspaceError::NotFound(ws_id.0))?;
+        if rec.state != WorkspaceState::Retained || rec.active_holder.is_some() {
+            return Err(WorkspaceError::CannotGrantLease(ws_id.0, rec.state));
+        }
+        rec.state = WorkspaceState::Idle;
+        rec.interruption_hold = None;
+        self.acquire_lease(ws_id, holder, epoch)
+    }
+
     /// Safe GC enforcing T2:
     /// 1. State MUST be `Retained`, no active holder, and `live_writer_confirmed_stopped == true`.
     /// 2. Full backup commit (including untracked files) MUST be fetched into the kernel private repo;
@@ -546,6 +686,12 @@ impl WorkspaceManager {
         if rec.active_holder.is_some() {
             return Err(WorkspaceError::GcRefused(ws_id.0, "active lease holder exists"));
         }
+        if rec.interruption_hold.is_some() {
+            return Err(WorkspaceError::GcRefused(
+                ws_id.0,
+                "workspace of an interrupted attempt must be kept",
+            ));
+        }
         if !live_writer_confirmed_stopped {
             return Err(WorkspaceError::GcRefused(
                 ws_id.0,
@@ -553,25 +699,9 @@ impl WorkspaceManager {
             ));
         }
 
-        let verified_path = self.verify_workspace_identity(ws_id)?;
-
-        // Snapshot full working tree (including untracked files) via temp index.
-        let tree_oid = compute_working_tree_oid(&verified_path)?;
-        let parent_head = git_stdout(&verified_path, GitOpClass::ReadOnly, &["rev-parse", "HEAD"])?;
-        let backup_commit = git_stdout(
-            &verified_path,
-            GitOpClass::WorktreeLocal,
-            &[
-                "commit-tree",
-                &tree_oid,
-                "-p",
-                &parent_head,
-                "-m",
-                &format!("ade safe-gc backup ws-{} gen-{}", ws_id.0, rec.generation),
-            ],
-        )?;
         let backup_ref = format!("refs/ade-backup/ws-{}-gen-{}", ws_id.0, rec.generation);
-        private_integration.fetch_object_to_ref(&verified_path, &backup_commit, &backup_ref)?;
+        let message = format!("ade safe-gc backup ws-{} gen-{}", ws_id.0, rec.generation);
+        self.snapshot_to_ref(ws_id, private_integration, &backup_ref, &message)?;
 
         // Backup succeeded; freeze generation and transition Deleting -> Absent.
         let rec_mut = self.records.get_mut(&ws_id).unwrap();

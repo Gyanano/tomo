@@ -20,6 +20,7 @@ import type {
   BotProfile,
   ChatAttachmentRef,
   InboxItem,
+  InterruptionFact,
   UserSettings,
   ViewsSnapshot,
 } from "@/lib/types";
@@ -40,12 +41,14 @@ import {
   stripAttentionPrefix,
 } from "@/lib/noise";
 import {
+  type AttentionClass,
   classifyAttention,
   getAttemptDiff,
   getAttemptDriver,
   getAttemptDriverState,
   getAttemptEvents,
   getAttemptIdsForWorkItem,
+  getAttemptInterruption,
   getAttemptMeta,
   getAttemptPendingAttention,
   getAttemptWorkspaceId,
@@ -54,7 +57,6 @@ import {
   isAttemptReviewing,
   isNoCodeAttempt,
   isTerminalState,
-  type AttentionClass,
 } from "@/lib/selectors";
 import { LIVE_EVENT_TRANSITION, SPRING_SMOOTH } from "@/lib/motion";
 import { cn, formatClock, formatElapsed, stateTone } from "@/lib/utils";
@@ -147,6 +149,7 @@ import {
 } from "@/components/ai/context";
 import { Shimmer } from "@/components/ai/shimmer";
 import { Suggestion, Suggestions } from "@/components/ai/suggestion";
+import { InterruptionCard } from "./InterruptionCard";
 import type { RejectTarget } from "./RejectDialog";
 
 interface ThreadViewProps {
@@ -190,6 +193,8 @@ interface ThreadViewProps {
   onAdoptDecision?: (attemptId: number) => void | Promise<void>;
   /** Opens the recipe dialog. Falls back to `onVerifyMerge`. */
   onOpenVerifyMerge?: (attemptId: number) => void;
+  onResumeInterrupted: (fact: InterruptionFact) => void;
+  onAbandonInterrupted: (fact: InterruptionFact) => void;
 }
 
 /** Attempt states that must win over a work item that still says `Running`. */
@@ -242,6 +247,8 @@ export function ThreadView({
   onStopFollowUp,
   onAdoptDecision,
   onOpenVerifyMerge,
+  onResumeInterrupted,
+  onAbandonInterrupted,
 }: ThreadViewProps) {
   const { t } = useI18n();
   // Keyed by attempt, so a failed send restores its draft to the attempt it came from.
@@ -321,10 +328,16 @@ export function ThreadView({
     activeAttemptId !== null
       ? (views?.attempt_logs[String(activeAttemptId)] ?? [])
       : [];
+  const interruption =
+    activeAttemptId !== null && !isEffectivelyTerminal
+      ? getAttemptInterruption(views, activeAttemptId)
+      : null;
   const pendingAttention =
     activeAttemptId !== null && !isEffectivelyTerminal
       ? getAttemptPendingAttention(views, activeAttemptId).filter(
-          (item) => classifyAttention(views, item) !== "result",
+          (item) =>
+            classifyAttention(views, item) !== "result" &&
+            !(interruption && typeof item.attention.reason === "object"),
         )
       : [];
 
@@ -1106,6 +1119,16 @@ export function ThreadView({
                     {t("thread.cancelledTitle")}
                   </AlertTitle>
                 </Alert>
+              )}
+
+              {interruption && (
+                <InterruptionCard
+                  fact={interruption}
+                  hasToken={hasToken}
+                  busyAction={busyAction}
+                  onResume={onResumeInterrupted}
+                  onAbandon={onAbandonInterrupted}
+                />
               )}
 
               {/* Inline pending Confirmation cards */}
@@ -2083,7 +2106,7 @@ function AttentionCard({
             tooltip={readonlyTip}
           >
             <CheckCircle className="h-3.5 w-3.5" />
-            {t("thread.approve")}
+            {t("approval.review")}
           </ConfirmationAction>
         )}
         <ConfirmationAction

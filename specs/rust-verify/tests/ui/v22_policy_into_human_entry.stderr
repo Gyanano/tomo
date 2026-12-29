@@ -1,0 +1,15 @@
+error[E0308]: mismatched types
+ --> tests/ui/v22_policy_into_human_entry.rs:7:24
+  |
+7 |     let _ = mint_token(authority, 1, m, 100);
+  |             ---------- ^^^^^^^^^ expected `AuthenticatedHumanDecision<...>`, found `DecisionAuthority<ApproveCommand>`
+  |             |
+  |             arguments to this function are incorrect
+  |
+  = note: expected struct `AuthenticatedHumanDecision<ApproveCommand>`
+               found enum `DecisionAuthority<ApproveCommand>`
+note: function defined here
+ --> src/policy.rs
+  |
+  |     pub fn mint_token(
+  |            ^^^^^^^^^^

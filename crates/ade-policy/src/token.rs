@@ -1,4 +1,4 @@
-use ade_proto::{ActionManifest, AttemptEpoch, AttemptId, RequestId, TokenId};
+use ade_proto::{ActionManifest, AttemptEpoch, AttemptId, PolicyDeps, RequestId, TokenId};
 
 use crate::capset::PolicyError;
 
@@ -12,7 +12,7 @@ pub struct ApprovalToken {
     request_id: RequestId,
     manifest_digest: [u8; 32],
     fence: u64,
-    policy_revision: u64,
+    policy_deps: PolicyDeps,
     expires_at_ms: u64,
     _private: (),
 }
@@ -24,7 +24,7 @@ pub struct ConsumedTokenReceipt {
     pub attempt_epoch: AttemptEpoch,
     pub request_id: RequestId,
     pub manifest_digest: [u8; 32],
-    pub policy_revision: u64,
+    pub policy_deps: PolicyDeps,
 }
 
 impl ApprovalToken {
@@ -36,8 +36,8 @@ impl ApprovalToken {
         self.request_id
     }
 
-    pub fn policy_revision(&self) -> u64 {
-        self.policy_revision
+    pub fn policy_deps(&self) -> &PolicyDeps {
+        &self.policy_deps
     }
 
     /// Consume by value (move), verifying exact 6-field binding and expiry.
@@ -52,7 +52,7 @@ impl ApprovalToken {
             || self.request_id != actual_manifest.request_id
             || self.manifest_digest != actual_digest
             || self.fence != actual_manifest.lease_generation
-            || self.policy_revision != actual_manifest.policy_revision
+            || self.policy_deps != actual_manifest.policy_deps
         {
             return Err(PolicyError::TokenBindingMismatch);
         }
@@ -65,7 +65,7 @@ impl ApprovalToken {
             attempt_epoch: self.attempt_epoch,
             request_id: self.request_id,
             manifest_digest: actual_digest,
-            policy_revision: self.policy_revision,
+            policy_deps: self.policy_deps,
         })
     }
 }
@@ -73,60 +73,32 @@ impl ApprovalToken {
 pub mod arbiter {
     use super::*;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum AuthMethod {
-        IpcSessionSecret,
-        OsPresenceConfirmed,
-    }
+    pub use crate::evidence::*;
+    pub use ade_proto::AuthMethod;
 
-    /// Proof that a human decision entered via the separated, authenticated Arbiter channel.
-    pub struct AuthenticatedHumanDecision {
-        principal: String,
-        method: AuthMethod,
-        _priv: (),
-    }
-
-    impl AuthenticatedHumanDecision {
-        pub fn from_verified_channel(
-            principal: String,
-            method: AuthMethod,
-        ) -> Result<Self, PolicyError> {
-            if principal.trim().is_empty() {
-                return Err(PolicyError::EmptyPrincipal);
-            }
-            Ok(Self {
-                principal,
-                method,
-                _priv: (),
-            })
-        }
-
-        pub fn principal(&self) -> &str {
-            &self.principal
-        }
-
-        pub fn method(&self) -> AuthMethod {
-            self.method
-        }
-    }
-
-    /// Sole minting entry point for `ApprovalToken`.
+    /// Sole minting entry point for `ApprovalToken`. Consumes the decision, so one human approval
+    /// yields at most one token, and only for the exact request it approved.
     pub fn mint_token(
-        _decision: &AuthenticatedHumanDecision,
+        decision: AuthenticatedHumanDecision<ApproveOneShot>,
         token_id: TokenId,
         manifest: &ActionManifest,
         expires_at_ms: u64,
-    ) -> ApprovalToken {
-        ApprovalToken {
+    ) -> Result<ApprovalToken, PolicyError> {
+        decision.verify_payload(&ApproveOneShot {
+            attempt_id: manifest.attempt_id,
+            request_id: manifest.request_id,
+            expires_at_ms,
+        })?;
+        Ok(ApprovalToken {
             token_id,
             attempt_id: manifest.attempt_id,
             attempt_epoch: manifest.attempt_epoch,
             request_id: manifest.request_id,
             manifest_digest: manifest.canonical_digest(),
             fence: manifest.lease_generation,
-            policy_revision: manifest.policy_revision,
+            policy_deps: manifest.policy_deps,
             expires_at_ms,
             _private: (),
-        }
+        })
     }
 }

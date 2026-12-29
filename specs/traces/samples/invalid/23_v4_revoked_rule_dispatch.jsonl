@@ -1,0 +1,5 @@
+{"schema_version":4,"seq_id":1,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","state_revision_to":1}
+{"schema_version":4,"seq_id":2,"action_name":"StandingRuleCreated","principal_kind":"Human","auth_method":"Presence","command_id":"cmd-1","origin_mount_generation":1,"transaction_id":"tx-1","rule_id":"r1","rule_classes":["K1b"],"origin":"RulesPage","bots":"One"}
+{"schema_version":4,"seq_id":3,"action_name":"PolicyDecisionApplied","principal_kind":"Policy","attempt_id":1,"decision_kind":"ExecuteStandingRule","rule_id":"r1","action_classes":["K1b"],"protected_hit":false,"authorization_source":"Rule","policy_deps_digest":"d1","effect_id":1}
+{"schema_version":4,"seq_id":4,"action_name":"StandingRuleRevoked","principal_kind":"Human","auth_method":"Session","command_id":"cmd-2","origin_mount_generation":1,"transaction_id":"tx-2","rule_id":"r1"}
+{"schema_version":4,"seq_id":5,"action_name":"DispatchEffect","effect_id":1}

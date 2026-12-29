@@ -948,6 +948,8 @@ pub async fn test_api_provider_connection(cfg: &ApiTurnConfig) -> ApiConnectionT
 }
 
 struct DirectApiActorHandler {
+    /// `None` while a request is in flight and after any response without usage.
+    reported_tokens: Arc<Mutex<Option<u64>>>,
     driver_instance_id: u64,
     events: Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
     session_ref: Arc<Mutex<Option<SessionRef>>>,
@@ -982,6 +984,10 @@ impl ActorHandler for DirectApiActorHandler {
 
     fn is_process_stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
+    }
+
+    fn reported_tokens(&self) -> Option<u64> {
+        self.reported_tokens.lock().ok().and_then(|t| *t)
     }
 
     fn driver_instance_id(&self) -> u64 {
@@ -1076,6 +1082,8 @@ impl DirectApiDriver {
         let stopped = Arc::new(AtomicBool::new(false));
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
 
+        let reported_tokens = Arc::new(Mutex::new(Some(0u64)));
+        let tokens_bg = reported_tokens.clone();
         let events_bg = events.clone();
         let verbatim_bg = verbatim_assistant.clone();
         let yielded_bg = yielded_outcome.clone();
@@ -1130,12 +1138,16 @@ impl DirectApiDriver {
             };
 
             let mut total_in_tokens = 0u64;
+            let mut usage_complete = true;
             let mut total_out_tokens = 0u64;
             let mut total_tool_calls = 0usize;
             let mut final_reply = String::new();
             let max_iters = if enable_tools { max_tool_steps } else { 1 };
 
             'step_loop: for step in 0..max_iters {
+                if let Ok(mut slot) = tokens_bg.lock() {
+                    *slot = None;
+                }
                 let is_last_step = step + 1 == max_iters;
                 let active_tools: &[ToolDefinition] = if enable_tools && !is_last_step {
                     &tool_defs
@@ -1365,6 +1377,10 @@ impl DirectApiDriver {
                 let (in_tok, out_tok) = parse_token_usage(vendor, &parsed_json);
                 total_in_tokens = total_in_tokens.saturating_add(in_tok);
                 total_out_tokens = total_out_tokens.saturating_add(out_tok);
+                usage_complete &= in_tok > 0 || out_tok > 0;
+                if let Ok(mut slot) = tokens_bg.lock() {
+                    *slot = usage_complete.then(|| total_in_tokens.saturating_add(total_out_tokens));
+                }
 
                 let parsed = match parse_api_response(vendor, &parsed_json) {
                     Ok(p) => p,
@@ -1601,6 +1617,7 @@ impl DirectApiDriver {
         });
 
         Ok(Box::new(DirectApiActorHandler {
+            reported_tokens,
             driver_instance_id,
             events,
             session_ref,

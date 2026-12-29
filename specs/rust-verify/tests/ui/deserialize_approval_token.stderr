@@ -1,10 +1,10 @@
-error[E0277]: the trait bound `ApprovalToken: serde::Deserialize<'de>` is not satisfied
+error[E0277]: the trait bound `ade_phase0_verify::policy::ApprovalToken: serde::Deserialize<'de>` is not satisfied
  --> tests/ui/deserialize_approval_token.rs:4:28
   |
 4 |     let _: ApprovalToken = serde_json::from_str("{}").unwrap();
-  |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `serde_core::de::Deserialize<'_>` is not implemented for `ApprovalToken`
+  |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `serde_core::de::Deserialize<'_>` is not implemented for `ade_phase0_verify::policy::ApprovalToken`
   |
-  = note: for local types consider adding `#[derive(serde::Deserialize)]` to your `ApprovalToken` type
+  = note: for local types consider adding `#[derive(serde::Deserialize)]` to your `ade_phase0_verify::policy::ApprovalToken` type
   = note: for types from other crates check whether the crate offers a `serde` feature flag
   = help: the following other types implement trait `serde_core::de::Deserialize<'de>`:
             &'a Path

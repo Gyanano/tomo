@@ -15,6 +15,9 @@ use ade_proto::{
 use ade_workspace::{CloneStrategy, PrivateIntegrationRepo};
 use tempfile::TempDir;
 
+mod common;
+use common::{decide, human_abort};
+
 fn init_repo(dir: &Path) -> String {
     let git = |args: &[&str]| {
         let out = Command::new("git")
@@ -237,7 +240,7 @@ async fn phase2_six_work_item_parallel_collab_and_live_trace_validation() {
     assert!(matches!(strat2, ResumeStrategy::ColdStartWithSpecAndDiff { .. }));
     assert_eq!(kernel.attempts[&a5].state, AttemptState::Executing);
 
-    // 5e. Exhaust cooldown retries -> WaitingHuman + AttentionRequired(RateLimitExhausted)
+    // 5e. Exhaust cooldown retries -> WaitingHuman(Interrupted), never RateLimitExhausted (B15)
     assert_eq!(
         kernel.handle_rate_limit_or_offline(a5, "429 #2", false, None, 370).unwrap(),
         AttemptState::Cooldown
@@ -255,7 +258,7 @@ async fn phase2_six_work_item_parallel_collab_and_live_trace_validation() {
             &ev.payload,
             KernelDomainEvent::AttentionRaised { attention }
                 if attention.attempt_id == Some(a5)
-                    && attention.reason == WaitReason::RateLimitExhausted
+                    && matches!(attention.reason, WaitReason::Interrupted(_))
         )
     });
     assert!(saw_rl_exhausted);
@@ -265,7 +268,33 @@ async fn phase2_six_work_item_parallel_collab_and_live_trace_validation() {
         let rec = kernel.attempts.get_mut(&a5).unwrap();
         rec.active_wall_ms = rec.active_wall_timeout_ms;
     }
-    let strat3 = kernel.resume_from_cooldown_or_suspension(a5, false, 400).unwrap();
+    assert!(kernel.resume_from_cooldown_or_suspension(a5, false, 399).is_err());
+    let fact = kernel.current_interruption(a5).unwrap().clone();
+    assert_eq!(fact.session_ref, kernel.attempts[&a5].session_ref);
+    let payload = ade_policy::arbiter::ResumeInterrupted {
+        attempt_id: a5,
+        interruption_id: fact.interruption_id,
+        attempt_epoch: fact.attempt_epoch,
+        instruction: None,
+    };
+    let target = ade_kernel::InterruptionTarget {
+        attempt_id: a5,
+        interruption_id: fact.interruption_id,
+        attempt_epoch: fact.attempt_epoch,
+    };
+    let human = ade_kernel::ResumeRequester::Human(common::decide(&mut kernel, &payload));
+    let res = kernel.resume_interrupted(human, target, None, 400);
+    assert!(matches!(res, Err(ade_kernel::KernelError::BudgetExhausted { .. })));
+    kernel.attempts.get_mut(&a5).unwrap().active_wall_ms = 0;
+    let human = ade_kernel::ResumeRequester::Human(common::decide(&mut kernel, &payload));
+    kernel.resume_interrupted(human, target, None, 401).unwrap();
+    assert_eq!(kernel.attempts[&a5].state, AttemptState::Executing);
+    {
+        let rec = kernel.attempts.get_mut(&a5).unwrap();
+        rec.active_wall_ms = rec.active_wall_timeout_ms;
+        rec.state = AttemptState::Cooldown;
+    }
+    let strat3 = kernel.resume_from_cooldown_or_suspension(a5, false, 402).unwrap();
     assert_eq!(strat3, ResumeStrategy::EscalateToHuman);
     assert_eq!(kernel.attempts[&a5].state, AttemptState::WaitingHuman);
 
@@ -360,7 +389,7 @@ async fn baseline_rerun_on_failure_classifies_preexisting_failure_as_flaky() {
 
 #[tokio::test]
 async fn round2_regression_protected_approval_binding_restart_recovery_and_git_config_guard() {
-    use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
+    use ade_policy::arbiter;
     use ade_proto::{ActionClass, ActionManifest, AttemptEpoch};
     use ade_workspace::WorkspaceLayout;
 
@@ -383,11 +412,6 @@ async fn round2_regression_protected_approval_binding_restart_recovery_and_git_c
         Duration::from_secs(5),
         None,
     );
-    let human = AuthenticatedHumanDecision::from_verified_channel(
-        "alice".into(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .unwrap();
 
     // 2. Unapproved protected path (.mcp.json) MUST block verify_and_merge (F-02)
     let w1 = kernel
@@ -421,11 +445,16 @@ async fn round2_regression_protected_approval_binding_restart_recovery_and_git_c
         tree_oid: "t".into(),
         target_resource: "refs/heads/main".into(),
         expected_old: None,
-        policy_revision: 1,
+        policy_deps: kernel.action_policy_deps(a2).unwrap(),
         affected_paths: vec![".github/workflows/ci.yml".into()],
+        identity: Default::default(),
     };
-    assert!(kernel.request_action(a2, m2, sandbox.tier(), 22).unwrap().is_none());
-    let _ = kernel.approve_one_shot(&human, a2, req2, 100_000, 23).unwrap();
+    assert!(kernel.request_action(a2, m2, 22).unwrap().is_none());
+    let approval = decide(
+        &mut kernel,
+        &arbiter::ApproveOneShot { attempt_id: a2, request_id: req2, expires_at_ms: 100_000 },
+    );
+    let _ = kernel.approve_one_shot(approval, a2, req2, 100_000, 23).unwrap();
     // Modify the protected file AFTER approval -> old proof MUST be invalidated!
     commit_in(&p2, ".github/workflows/ci.yml", "name: v2-evil\n", "ci v2 after approval");
     assert_eq!(
@@ -519,7 +548,7 @@ async fn baseline_rerun_does_not_mask_distinct_candidate_regression_as_flaky() {
 #[tokio::test]
 async fn round3_blocker_regressions_f20_f02_toctou_f05_f06_f08() {
     use ade_kernel::PrepareVerifyResult;
-    use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
+    use ade_policy::arbiter;
     use ade_proto::{ActionClass, ActionManifest, AttemptEpoch};
     use ade_workspace::git_safe::verify_no_untrusted_local_git_config;
     use ade_workspace::WorkspaceLayout;
@@ -574,11 +603,6 @@ async fn round3_blocker_regressions_f20_f02_toctou_f05_f06_f08() {
         Duration::from_secs(5),
         None,
     );
-    let human = AuthenticatedHumanDecision::from_verified_channel(
-        "alice".into(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .unwrap();
 
     // 3. F-20: Stale async verify finalizing AFTER concurrent Abort MUST NOT overwrite Cancelled or merge!
     let w1 = kernel
@@ -596,7 +620,8 @@ async fn round3_blocker_regressions_f20_f02_toctou_f05_f06_f08() {
         .await
         .unwrap();
     // Concurrent Abort arrives while external verify subprocess was running unlocked!
-    kernel.abort_attempt(&human, a1, 14).unwrap();
+    let abort = human_abort(&mut kernel, a1);
+    kernel.abort_attempt(abort, a1, 14).unwrap();
     assert_eq!(kernel.attempts[&a1].state, AttemptState::Cancelled);
 
     // Late finalize MUST fail cleanly, preserve Cancelled, release permit, and leave HEAD untouched!
@@ -632,14 +657,19 @@ async fn round3_blocker_regressions_f20_f02_toctou_f05_f06_f08() {
         tree_oid: "placeholder".into(),
         target_resource: "refs/heads/main".into(),
         expected_old: None,
-        policy_revision: 1,
+        policy_deps: kernel.action_policy_deps(a2).unwrap(),
         affected_paths: vec![".github/workflows/ci.yml".into()],
+        identity: Default::default(),
     };
-    assert!(kernel.request_action(a2, m2, sandbox.tier(), 23).unwrap().is_none());
+    assert!(kernel.request_action(a2, m2, 23).unwrap().is_none());
     // Attacker mutates workspace to T2 BEFORE human clicks Approve!
     commit_in(&p2, ".github/workflows/ci.yml", "name: malicious-t2\n", "t2");
+    let approval = decide(
+        &mut kernel,
+        &arbiter::ApproveOneShot { attempt_id: a2, request_id: req2, expires_at_ms: 100_000 },
+    );
     assert!(
-        kernel.approve_one_shot(&human, a2, req2, 100_000, 24).is_err(),
+        kernel.approve_one_shot(approval, a2, req2, 100_000, 24).is_err(),
         "approve_one_shot MUST reject TOCTOU mutation between T1 and T2"
     );
     assert!(kernel.attempts[&a2].approved_protected_proof.is_none());

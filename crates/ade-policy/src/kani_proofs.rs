@@ -1,9 +1,9 @@
 #[cfg(kani)]
 mod proofs {
-    use ade_proto::{ActionClass, GrantId, Principal};
+    use ade_proto::{ActionClass, ControlClass, TrustLevel};
 
     use crate::capset::CapSet;
-    use crate::grants::{PolicyAmendmentProof, ScopedGrant};
+    use crate::grants::{check_grant_limits, trust_permits};
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     struct TokenBinding {
@@ -115,72 +115,82 @@ mod proofs {
 
     #[kani::proof]
     fn scoped_grant_blocks_all_forbidden_classes() {
-        let remaining: u32 = kani::any();
-        let expires: u64 = kani::any();
-        let rev: u64 = kani::any();
+        for cls in [
+            ActionClass::ProtectedBranchPush,
+            ActionClass::PolicyRelax,
+            ActionClass::ProtectedPathWrite,
+            ActionClass::CredentialOrSandboxWeaken,
+            ActionClass::DestructiveDelete,
+            ActionClass::UnknownExternalWrite,
+        ] {
+            assert!(!cls.is_scoped_grant_allowed());
+            assert!(!cls.control_class().allowed_when_tainted());
+        }
+    }
+
+    #[kani::proof]
+    fn scoped_grant_limits_hold_without_overflow() {
+        let uses: u32 = kani::any();
         let now: u64 = kani::any();
-        let choice: u8 = kani::any();
-        kani::assume(choice < 6);
-        let cls = match choice {
-            0 => ActionClass::ProtectedBranchPush,
-            1 => ActionClass::PolicyRelax,
-            2 => ActionClass::ProtectedPathWrite,
-            3 => ActionClass::CredentialOrSandboxWeaken,
-            4 => ActionClass::DestructiveDelete,
-            _ => ActionClass::UnknownExternalWrite,
+        let expires: u64 = kani::any();
+        let taint_ack: bool = kani::any();
+        if check_grant_limits(uses, now, expires, taint_ack).is_ok() {
+            assert!(uses >= 1 && uses <= 50 && expires > now);
+            assert!(expires - now <= 24 * 60 * 60 * 1000);
+            assert!(!taint_ack || (uses <= 10 && expires - now <= 60 * 60 * 1000));
+        }
+    }
+
+    #[kani::proof]
+    fn tainted_attempt_needs_ack_low_class_and_isolation() {
+        let class = match kani::any::<u8>() % 11 {
+            0 => ControlClass::K1a,
+            1 => ControlClass::K1b,
+            9 => ControlClass::K1c,
+            10 => ControlClass::K5,
+            2 => ControlClass::K2,
+            3 => ControlClass::K3,
+            4 => ControlClass::K4,
+            5 => ControlClass::K6,
+            6 => ControlClass::K7,
+            7 => ControlClass::K8,
+            _ => ControlClass::K9,
         };
-        let mut g = ScopedGrant {
-            grant_id: GrantId(1),
-            action_class: cls,
-            target_pattern: "ade/*".to_string(),
-            remaining_uses: remaining,
-            expires_at_ms: expires,
-            policy_revision: rev,
-            issued_by: Principal::Human("alice".to_string()),
-        };
-        assert!(g
-            .try_deduct(cls, CapSet(kani::any()), "ade/task-1", rev, now, &[])
-            .is_err());
-        assert_eq!(g.remaining_uses, remaining);
+        let taint_ack: bool = kani::any();
+        let isolated: bool = kani::any();
+        if trust_permits(class, TrustLevel::UntrustedExternal, taint_ack, isolated).is_ok() {
+            assert!(taint_ack && isolated && class.allowed_when_tainted());
+        }
     }
 
     #[kani::proof]
     fn policy_amendment_enforces_host_max_and_presence() {
+        use crate::amendment::check_cap_change;
+        use ade_proto::AuthMethod;
         let old_rev: u64 = kani::any();
         let cur_rev: u64 = kani::any();
         let cap_before = CapSet(kani::any());
         let cap_after = CapSet(kani::any());
         let host_max = CapSet(kani::any());
-        let scope_covered: bool = kani::any();
-        let respects_host_isolation: bool = kani::any();
-        let os_presence_verified: bool = kani::any();
-
-        let proof = PolicyAmendmentProof {
-            old_revision: old_rev,
-            cap_before,
-            cap_after,
-            host_max,
-            scope_covered,
-            respects_host_isolation,
-            os_presence_verified,
-        };
-        let res = proof.validate(cur_rev);
-        if let Ok(delta) = res {
-            assert_eq!(old_rev, cur_rev);
-            assert!(scope_covered);
-            assert!(cap_after.le(host_max));
-            assert!(respects_host_isolation);
-            assert!(os_presence_verified);
-            assert!(delta.le(cap_after));
-            assert_eq!(delta.meet(cap_before), CapSet::BOTTOM);
+        let auth = if kani::any() {
+            AuthMethod::Presence
         } else {
-            assert!(
+            AuthMethod::ChannelSession
+        };
+        let relaxes = !cap_after.le(cap_before);
+        match check_cap_change(old_rev, cur_rev, cap_before, cap_after, host_max, auth) {
+            Ok(delta) => {
+                assert_eq!(old_rev, cur_rev);
+                assert!(cap_after.le(host_max));
+                assert!(delta.le(cap_after));
+                assert_eq!(delta.meet(cap_before), CapSet::BOTTOM);
+                assert!(!relaxes || auth == AuthMethod::Presence);
+            }
+            Err(_) => assert!(
                 old_rev != cur_rev
-                    || !scope_covered
                     || !cap_after.le(host_max)
-                    || !respects_host_isolation
-                    || !os_presence_verified
-            );
+                    || (relaxes && auth == AuthMethod::ChannelSession)
+            ),
         }
     }
 
@@ -196,5 +206,18 @@ mod proofs {
             }
             None => assert!(cost > initial),
         }
+    }
+
+    #[kani::proof]
+    fn resume_backoff_is_bounded_and_never_overflows() {
+        use crate::interruption::{resume_backoff_ms, resume_not_before};
+        let count: u32 = kani::any();
+        let at: u64 = kani::any();
+        let retry: Option<u64> = kani::any();
+        let delay = resume_backoff_ms(count);
+        assert!((30_000..=1_800_000).contains(&delay));
+        let due = resume_not_before(at, count, retry);
+        assert!(due >= at);
+        assert!(due == u64::MAX || due - at >= delay);
     }
 }

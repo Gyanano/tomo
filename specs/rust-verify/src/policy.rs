@@ -266,39 +266,32 @@ pub struct ApprovalToken {
 
 pub mod arbiter {
     use super::*;
+    use crate::evidence::ApproveCommand;
+    pub use crate::evidence::AuthenticatedHumanDecision;
 
-    /// 模拟已通过独立认证人类裁决后的唯一签发入口
-    pub struct AuthenticatedHumanDecision {
-        pub principal: String,
-        _priv: (),
-    }
-
-    impl AuthenticatedHumanDecision {
-        pub fn from_verified_ipc(principal: String) -> Self {
-            Self {
-                principal,
-                _priv: (),
-            }
-        }
-    }
-
+    /// 令牌的唯一签发入口（v2.2 B34）。裁决按值消费，因此 1 份裁决至多铸造 1 枚令牌。
+    /// `Approve` 命令的载荷摘要必须等于该 manifest 的规范化摘要。
     pub fn mint_token(
-        _decision: &AuthenticatedHumanDecision,
+        decision: AuthenticatedHumanDecision<ApproveCommand>,
         token_id: u64,
         manifest: &ActionManifest,
         expires_at_ms: u64,
-    ) -> ApprovalToken {
-        ApprovalToken {
+    ) -> Result<ApprovalToken, PolicyError> {
+        let manifest_digest = manifest.canonical_digest();
+        if *decision.command_digest() != manifest_digest {
+            return Err(PolicyError::TokenBindingMismatch);
+        }
+        Ok(ApprovalToken {
             token_id,
             attempt_id: manifest.attempt_id,
             attempt_epoch: manifest.attempt_epoch,
             request_id: manifest.request_id,
-            manifest_digest: manifest.canonical_digest(),
+            manifest_digest,
             fence: manifest.lease_generation,
             policy_revision: manifest.policy_revision,
             expires_at_ms,
             _private: (),
-        }
+        })
     }
 }
 

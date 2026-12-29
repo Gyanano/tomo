@@ -341,6 +341,126 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
     Ok(())
 }
 
+/// Settings that describe how the repository is stored. Everything else in a workspace's
+/// `.git/config` is dropped by [`rebuild_git_control_files`].
+fn storage_setting(key: &str, value: &str) -> Option<(&'static str, &'static str, String)> {
+    let boolean = matches!(value, "true" | "false");
+    let (section, name, ok) = match key {
+        "core.repositoryformatversion" => {
+            ("core", "repositoryformatversion", matches!(value, "0" | "1"))
+        }
+        "core.filemode" => ("core", "filemode", boolean),
+        "core.symlinks" => ("core", "symlinks", boolean),
+        "core.ignorecase" => ("core", "ignorecase", boolean),
+        "core.precomposeunicode" => ("core", "precomposeunicode", boolean),
+        "extensions.objectformat" => {
+            ("extensions", "objectformat", matches!(value, "sha1" | "sha256"))
+        }
+        _ => return None,
+    };
+    ok.then(|| (section, name, value.to_string()))
+}
+
+/// Replaces `.git/config` and hooks of an isolated workspace with the kernel's own template, so an
+/// editor or IDE that runs Git there executes nothing a Bot planted (v2.2 B08).
+pub fn rebuild_git_control_files(workspace: &Path) -> Result<(), WorkspaceError> {
+    let refuse = |stderr: String| WorkspaceError::GitFailed {
+        cmd: "rebuild_git_control_files".to_string(),
+        stderr,
+    };
+    let git_dir = fs::canonicalize(workspace)?.join(".git");
+    // The kernel provisions a plain directory. A link or gitfile here is someone else's work.
+    if !fs::symlink_metadata(&git_dir)?.file_type().is_dir() {
+        return Err(refuse("workspace .git is not a plain directory".into()));
+    }
+    for redirect in ["commondir", "gitdir"] {
+        if fs::symlink_metadata(git_dir.join(redirect)).is_ok() {
+            return Err(refuse(format!("workspace has an unexpected .git/{redirect}")));
+        }
+    }
+
+    let config = git_dir.join("config");
+    let mut kept = Vec::new();
+    if fs::symlink_metadata(&config).is_ok_and(|m| {
+        m.file_type().is_file() && m.len() <= MAX_LOCAL_GIT_CONFIG_BYTES
+    }) {
+        let out = Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["config", "--no-includes", "--file"])
+            .arg(&config)
+            .args(["--list", "-z"])
+            .output()?;
+        // An unparsable file contributes nothing; the template alone is used.
+        for entry in out.stdout.split(|&b| b == 0) {
+            let entry = String::from_utf8_lossy(entry);
+            if let Some((key, value)) = entry.split_once('\n') {
+                kept.extend(storage_setting(&key.to_ascii_lowercase(), value));
+            }
+        }
+    }
+    let mut text = String::from("[core]\n\tbare = false\n\tlogallrefupdates = true\n");
+    for (section, name, value) in kept {
+        text.push_str(&format!("[{section}]\n\t{name} = {value}\n"));
+    }
+    text.push_str("[user]\n\tname = ADE Bot\n\temail = ade-bot@local\n");
+
+    // Rename replaces a planted symlink instead of writing through it.
+    let staged = git_dir.join(format!("config.tomo-{}", std::process::id()));
+    let _ = fs::remove_file(&staged);
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()))?;
+    fs::rename(&staged, &config)?;
+
+    for name in ["hooks", "config.worktree", "info/attributes"] {
+        let path = git_dir.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_dir() => fs::remove_dir_all(&path)?,
+            Ok(_) => fs::remove_file(&path)?,
+            Err(_) => {}
+        }
+    }
+    fs::create_dir(git_dir.join("hooks"))?;
+    Ok(())
+}
+
+/// Resolves a branch reference to the full name of the ref that a write would change, following
+/// symbolic references. A branch that does not exist yet resolves to itself. Fails if the name
+/// differs from an existing branch only in letter case (v2.2 B20).
+pub fn resolve_branch_ref(repo: &Path, reference: &str) -> Result<String, WorkspaceError> {
+    let mut full = if reference.starts_with("refs/") {
+        reference.to_string()
+    } else {
+        format!("refs/heads/{reference}")
+    };
+    for _ in 0..5 {
+        match git_stdout(repo, GitOpClass::ReadOnly, &["symbolic-ref", "-q", &full]) {
+            Ok(target) if !target.is_empty() => full = target,
+            Ok(_) | Err(WorkspaceError::GitFailed { .. }) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    let branches = git_stdout(
+        repo,
+        GitOpClass::ReadOnly,
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+    )?;
+    if !branches.lines().any(|b| b == full) {
+        if let Some(existing) = branches.lines().find(|b| b.eq_ignore_ascii_case(&full)) {
+            return Err(WorkspaceError::GitFailed {
+                cmd: "resolve_branch_ref".to_string(),
+                stderr: format!("`{full}` differs from existing branch `{existing}` only in case"),
+            });
+        }
+    }
+    Ok(full)
+}
+
 /// Inspects a repository's local git configuration using NUL-delimited
 /// `git config --no-includes --local --list -z` without executing hooks or filters,
 /// returning `true` if any `filter.*.smudge`/`clean`/`process` driver or
@@ -454,6 +574,38 @@ pub fn compute_working_tree_oid(repo_dir: &Path) -> Result<String, WorkspaceErro
 
     let _ = run_with_idx(&["add", "-A"])?;
     run_with_idx(&["write-tree"])
+}
+
+/// Blob ID of a file as it is in the working tree now, without any filter. `None` if there is no
+/// regular file at that path, or if a symbolic link is involved: a link could be redirected
+/// without changing the path.
+pub fn working_blob_oid(repo_dir: &Path, rel: &str) -> Result<Option<String>, WorkspaceError> {
+    let mut path = repo_dir.to_path_buf();
+    for part in Path::new(rel).components() {
+        let std::path::Component::Normal(name) = part else {
+            return Ok(None);
+        };
+        path.push(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_symlink() => {}
+            _ => return Ok(None),
+        }
+    }
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let args = ["hash-object", "--no-filters", "--", rel];
+    git_stdout(repo_dir, GitOpClass::ReadOnly, &args).map(Some)
+}
+
+/// `true` if Git ignores the path, so that no snapshot of the working tree contains it.
+pub fn is_ignored_path(repo_dir: &Path, rel: &str) -> Result<bool, WorkspaceError> {
+    match run_safe_git(repo_dir, GitOpClass::ReadOnly, &["check-ignore", "-q", "--", rel]) {
+        Ok(_) => Ok(true),
+        // Exit code 1 without a message means "not ignored".
+        Err(WorkspaceError::GitFailed { stderr, .. }) if stderr.is_empty() => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Materializes a frozen `tree_oid` into `dest_dir` safely (refusing `..` or absolute paths

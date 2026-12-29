@@ -31,6 +31,7 @@ import {
   PencilSimple,
   PlugCharging,
   Plus,
+  ListChecks,
   ShieldCheck,
   SlidersHorizontal,
   SpinnerGap,
@@ -75,6 +76,7 @@ import {
   useI18n,
 } from "@/lib/i18n";
 import {
+  botDisplayName,
   BUILTIN_SKILL_SOURCE,
   DEFAULT_BOTS,
   getInstalledRealProviders,
@@ -82,6 +84,7 @@ import {
   isBotSkillEnabled,
   withBotSkill,
 } from "@/lib/bots";
+import { RulesPane } from "@/components/RulesPane";
 import {
   SOFT_CONTEXT_BUDGET_OPTIONS,
   EFFORT_LABELS,
@@ -550,6 +553,7 @@ type SettingsPane =
   | "team"
   | "models"
   | "workflows"
+  | "rules"
   | "integrations"
   | "runtime";
 
@@ -1565,6 +1569,7 @@ export function SettingsDialog({
         { id: "team", label: t("settings.tabTeam"), icon: Users },
         { id: "models", label: t("settings.tabModels"), icon: Cpu },
         { id: "workflows", label: t("settings.tabWorkflows"), icon: FlowArrow },
+        { id: "rules", label: t("settings.tabRules"), icon: ListChecks },
       ],
     },
     {
@@ -3368,6 +3373,14 @@ export function SettingsDialog({
                   <div>API: {effectiveApiProxy}</div>
                 </div>
               </div>
+            )}
+
+            {tab === "rules" && (
+              <RulesPane
+                token={token}
+                hasToken={hasToken}
+                botName={(id) => botDisplayName(t, settings, id)}
+              />
             )}
 
             {tab === "workflows" && (

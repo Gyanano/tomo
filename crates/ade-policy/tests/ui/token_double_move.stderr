@@ -1,15 +1,15 @@
 error[E0382]: use of moved value: `tok`
-  --> tests/ui/token_double_move.rs:25:13
-   |
-23 |     let tok = arbiter::mint_token(&d, TokenId(1), &m, 100);
-   |         --- move occurs because `tok` has type `ApprovalToken`, which does not implement the `Copy` trait
-24 |     let _ = tok.consume(&m, 10);
-   |                 --------------- `tok` moved due to this method call
-25 |     let _ = tok.consume(&m, 11);
-   |             ^^^ value used here after move
-   |
+ --> tests/ui/token_double_move.rs:6:13
+  |
+4 | fn consume_twice(tok: ApprovalToken, m: &ActionManifest) {
+  |                  --- move occurs because `tok` has type `ApprovalToken`, which does not implement the `Copy` trait
+5 |     let _ = tok.consume(m, 10);
+  |                 -------------- `tok` moved due to this method call
+6 |     let _ = tok.consume(m, 11);
+  |             ^^^ value used here after move
+  |
 note: `ApprovalToken::consume` takes ownership of the receiver `self`, which moves `tok`
-  --> src/token.rs
-   |
-   |         self,
-   |         ^^^^
+ --> src/token.rs
+  |
+  |         self,
+  |         ^^^^

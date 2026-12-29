@@ -36,6 +36,8 @@ fn mk_ev(seq: u64, attempt_id: Option<AttemptId>, payload: KernelDomainEvent) ->
         parent_span_id: None,
         correlation_id: None,
         principal: Principal::Kernel,
+        auth_method: None,
+        origin_mount_generation: None,
         repo_id: RepoId(1),
         target_ref: None,
         work_item_id: None,
@@ -50,11 +52,6 @@ fn mk_ev(seq: u64, attempt_id: Option<AttemptId>, payload: KernelDomainEvent) ->
 #[test]
 fn t8_crash_recovery_probes_three_outcomes_and_blocks_unknown_blind_retry() {
     let mut wal = WalStore::open_in_memory().unwrap();
-    let dec = ade_policy::arbiter::AuthenticatedHumanDecision::from_verified_channel(
-        "alice".into(),
-        ade_policy::arbiter::AuthMethod::IpcSessionSecret,
-    )
-    .unwrap();
 
     // Seed 3 Dispatching effects (committed, not-applied, inconclusive)
     for eid in [1u64, 2, 3] {
@@ -72,10 +69,31 @@ fn t8_crash_recovery_probes_three_outcomes_and_blocks_unknown_blind_retry() {
             tree_oid: "t".into(),
             target_resource: format!("ticket:local/{eid}"),
             expected_old: None,
-            policy_revision: 1,
+            policy_deps: ade_proto::PolicyDeps::unknown(),
             affected_paths: vec![],
+            identity: Default::default(),
         };
-        let tok = ade_policy::arbiter::mint_token(&dec, ade_proto::TokenId(eid), &m, 9999);
+        let evidence = ade_policy::arbiter::verify_arbiter_channel(
+            ade_policy::arbiter::ArbiterChannelRequest {
+                presented_session_token: "s",
+                expected_session_token: "s",
+                presented_repo_instance: "r",
+                presented_mount_generation: 1,
+                live_repo_instance: "r",
+                live_mount_generation: 1,
+                user: ade_proto::UserId("alice".into()),
+                command_id: eid,
+            },
+            &ade_policy::arbiter::ApproveOneShot {
+                attempt_id: m.attempt_id,
+                request_id: m.request_id,
+                expires_at_ms: 9999,
+            },
+        )
+        .unwrap();
+        let dec = ade_policy::arbiter::AuthenticatedHumanDecision::from_evidence(evidence);
+        let tok =
+            ade_policy::arbiter::mint_token(dec, ade_proto::TokenId(eid), &m, 9999).unwrap();
         let ef = EffectRecord {
             effect_id: EffectId(eid),
             attempt_id: AttemptId(1),
@@ -84,12 +102,15 @@ fn t8_crash_recovery_probes_three_outcomes_and_blocks_unknown_blind_retry() {
             operation_id: format!("op-{eid}"),
             phase: EffectPhase::Intent,
             detail: "intent".into(),
+            authorization: Some(ade_proto::AuthorizationSource::Token(ade_proto::TokenId(eid))),
+            policy_deps: Some(m.policy_deps),
+            exe_digest: Some(m.exe_digest),
         };
         wal.tx1_consume_token_and_record_intent(
             tok,
             &m,
             &ef,
-            &mk_ev(eid * 10, Some(AttemptId(1)), KernelDomainEvent::HeartbeatTick { workspace_id: None }),
+            &[mk_ev(eid * 10, Some(AttemptId(1)), KernelDomainEvent::HeartbeatTick { workspace_id: None })],
             100,
         )
         .unwrap();
@@ -119,6 +140,15 @@ fn t8_crash_recovery_probes_three_outcomes_and_blocks_unknown_blind_retry() {
         ),
         Err(KernelError::EffectNotDispatchable(3, EffectPhase::Unknown))
     ));
+    // Neither can a late result overwrite one that is already settled (B42 Tx3).
+    let late = mk_ev(1_000, None, KernelDomainEvent::HeartbeatTick { workspace_id: None });
+    for (effect, from) in [(1, EffectPhase::Dispatching), (2, EffectPhase::Unknown)] {
+        let to = EffectPhase::Committed;
+        assert!(wal.tx3_finalize_effect(EffectId(effect), from, to, "late", &late).is_err());
+    }
+    assert_eq!(wal.get_effect_phase(EffectId(2)).unwrap(), EffectPhase::FailedProven);
+    assert!(!wal.is_halted(), "a lost race is not a storage failure");
+    assert!(wal.load_raw_events().unwrap().iter().all(|r| r.0 != 1_000));
 }
 
 #[test]

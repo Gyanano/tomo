@@ -1,3 +1,6 @@
+mod authorization;
+mod interruption;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -22,17 +25,21 @@ use crate::context_budget::{
     DEFAULT_KEEP_RECENT_MESSAGES,
 };
 use crate::search_index::{SearchDocument, SearchIndex};
-use ade_policy::arbiter::{AuthMethod, AuthenticatedHumanDecision};
-use ade_policy::{CapSet, PolicyAmendmentProof};
+use ade_policy::arbiter::{
+    self, ArbiterChannelRequest, ArbiterCommand, AuthenticatedHumanDecision, DecisionAuthority,
+    KernelCleanupReason,
+};
+use ade_policy::CapSet;
 use ade_projector::{
     ArbiterInboxProjector, DagTopologyProjector, DiffArtifactProjector, KanbanBoardProjector,
     ProjectionError, TimelineSwimlaneProjector, ViewProjector,
 };
 use ade_proto::{
     ActorEvent, ActorToolCaller, ArtifactId, ArtifactRef, AttemptEpoch, AttemptId, AttemptState,
-    DeferredLaunchPhase, EventEnvelope, KernelCommand, KernelDomainEvent, Principal, SandboxTier,
+    BotId, DeferredLaunchPhase, DispatchOrigin, EventEnvelope, InterruptionFact,
+    InterruptionReason, KernelCommand, KernelDomainEvent, Principal, SandboxTier,
     SessionRef, SpawnWorkerOutcome, SpawnWorkerRequest, SpecialistSpec, TrustLevel, TurnId,
-    VerifyOutcome, WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
+    UserId, VerifyOutcome, WaitReason, WorkItemId, WorkState, WorkspaceId, WorkspaceState,
 };
 use sha2::{Digest, Sha256};
 use axum::body::Bytes;
@@ -47,6 +54,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 
 use crate::builtin_skills::{build_tomo_skills_prompt_block, builtin_skills_are_readable};
+use crate::budget::{AdmittedTurn, TurnUsage};
+use crate::presence::{platform_verifier, PresenceVerifier};
 use crate::chat::{
     attempt_allowed_in_channel, plan_dispatch, resolve_channel_candidates, validate_channel_id,
     ActionProposalKind, ActionProposalRecord, ActionProposalStatus, ActiveAttemptSummary,
@@ -63,10 +72,15 @@ use crate::error::KernelError;
 use crate::logging::{default_logs_dir_from_settings, read_recent_log_lines};
 use crate::memory::{
     discover_local_skills_for_bot, extract_memory_updates_from_text, format_bot_context_prompt,
-    resolve_skills_prompt_and_writable_dirs, validate_bot_id, BotMemoryRecord,
+    persistent_bot_dirs, resolve_skills_prompt_and_writable_dirs, validate_bot_id, BotMemoryRecord,
     BotWorkspaceFileContent, BotWorkspaceListing, BotWorkspaceSearchResult, BotWorkspaceStore,
 };
-use crate::orchestrator::{FinalizeVerifyStep, Kernel, PrepareVerifyResult};
+use crate::memory_provenance::{MemoryAuthor, MemorySnapshot};
+use crate::orchestrator::{
+    FinalizeVerifyStep, InterruptionTarget, Kernel, NewWorkItem, PrepareVerifyResult,
+    ResumeRequester,
+};
+use self::interruption::{DriverProcess, LaunchNote, ResumeOrigin, ResumeRequest};
 use crate::scheduler::{self, CreateScheduleRequest, ScheduleKind, ScheduleStore};
 use crate::settings::{
     canonical_driver_id, canonical_settings_deny_paths, check_bot_repo_allowed, ensure_settings_config_dir,
@@ -722,6 +736,10 @@ pub struct AppState {
     pub human_principal: String,
     pub allow_tauri_origin: bool,
     pub shutting_down: Arc<AtomicBool>,
+    /// Asks the operating system whether a human is present (B54).
+    pub presence: Arc<dyn PresenceVerifier>,
+    /// Held while a system prompt is open.
+    pub presence_prompt: Arc<Mutex<()>>,
 }
 
 impl AppState {
@@ -773,6 +791,7 @@ impl AppState {
             .or_else(|_| SearchIndex::open_in_memory())
             .expect("in-memory FTS5 search index must initialize");
         let mut kernel = kernel;
+        let restored_meta = interruption::reconcile_on_mount(&mut kernel);
         // #15: Surface any deferred launch that became Runnable before restart so it is never silently stranded (T5.1).
         let stale_deferred: Vec<WorkItemId> = kernel
             .work_items
@@ -810,7 +829,7 @@ impl AppState {
             active_turn_started_at: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_logs: Arc::new(RwLock::new(BTreeMap::new())),
             attempt_events: Arc::new(RwLock::new(BTreeMap::new())),
-            attempt_meta: Arc::new(RwLock::new(BTreeMap::new())),
+            attempt_meta: Arc::new(RwLock::new(restored_meta)),
             attempt_outputs: Arc::new(RwLock::new(BTreeMap::new())),
             adopting_work_items: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             publishing_handoffs: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
@@ -844,6 +863,8 @@ impl AppState {
             human_principal,
             allow_tauri_origin: false,
             shutting_down: Arc::new(AtomicBool::new(false)),
+            presence: platform_verifier(),
+            presence_prompt: Arc::new(Mutex::new(())),
         }
     }
 
@@ -1232,6 +1253,7 @@ async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OpenEditorRequest {
     pub workspace_id: WorkspaceId,
     pub mode: EditorMode,
@@ -1384,6 +1406,9 @@ pub struct ViewsResponse {
     pub verify_presets: Vec<VerifyRecipePreset>,
     #[serde(default)]
     pub hidden_work_items: Vec<u64>,
+    /// Open interruption of each interrupted attempt.
+    #[serde(default)]
+    pub interruptions: BTreeMap<u64, InterruptionFact>,
 }
 
 fn now_ms() -> u64 {
@@ -1790,6 +1815,75 @@ async fn require_repo_binding_headers(
         .map_err(|e| (StatusCode::CONFLICT, e.to_string()))
 }
 
+/// One authenticated arbiter request, kept as raw input so evidence can be derived from it later.
+/// Exists only after the channel and repository checks passed; background work never owns one.
+struct ArbiterSession {
+    presented_token: String,
+    repo_instance: String,
+    mount_generation: u64,
+}
+
+impl ArbiterSession {
+    async fn authenticate(
+        headers: &HeaderMap,
+        state: &AppState,
+    ) -> Result<Self, (StatusCode, String)> {
+        verify_arbiter_request(headers, state).map_err(|(code, msg)| (code, msg.to_string()))?;
+        require_repo_binding_headers(headers, state).await?;
+        let text = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string()
+        };
+        Ok(Self {
+            presented_token: text("x-ade-arbiter-token"),
+            repo_instance: text("x-tomo-repo-instance"),
+            mount_generation: text("x-tomo-mount-gen").parse().unwrap_or_default(),
+        })
+    }
+
+    /// Derives a single-use human decision for exactly `payload` under a fresh command ID.
+    fn decide<C: ArbiterCommand>(
+        &self,
+        state: &AppState,
+        k: &mut Kernel,
+        payload: &C,
+    ) -> Result<AuthenticatedHumanDecision<C>, KernelError> {
+        let command_id = k.allocate_command_id();
+        let evidence = arbiter::verify_arbiter_channel(
+            ArbiterChannelRequest {
+                presented_session_token: &self.presented_token,
+                expected_session_token: &state.session_token,
+                presented_repo_instance: &self.repo_instance,
+                presented_mount_generation: self.mount_generation,
+                live_repo_instance: k.repo_instance_id.as_str(),
+                live_mount_generation: k.mount_generation,
+                user: UserId(state.human_principal.clone()),
+                command_id,
+            },
+            payload,
+        )?;
+        Ok(AuthenticatedHumanDecision::from_evidence(evidence))
+    }
+}
+
+/// Who asked for a follow-up turn.
+#[derive(Clone)]
+enum FollowUpOrigin {
+    Human(Arc<ArbiterSession>),
+    /// Planned by a model for an authenticated chat message and dispatched without per-plan
+    /// confirmation.
+    BotMessage {
+        session: Arc<ArbiterSession>,
+        bot: BotId,
+    },
+    /// Same, but started by a schedule. No human sent anything.
+    AutoDispatch,
+}
+
 fn verify_loopback_host(
     headers: &HeaderMap,
     bound_port: u16,
@@ -1831,7 +1925,13 @@ async fn notify_chat_channel_for_event(state: &AppState, ev: &EventEnvelope) {
             (
                 wid.0,
                 attention.attempt_id.or(ev.attempt_id).map(|a| a.0),
-                format!("需要你的确认（任务 #{}）：{}", wid.0, attention.summary),
+                match attention.reason {
+                    WaitReason::Interrupted(_) => format!(
+                        "任务 #{} 的执行中断了，工作区和会话已保留。你可以在收件箱里恢复或放弃它。",
+                        wid.0
+                    ),
+                    _ => format!("需要你的确认（任务 #{}）：{}", wid.0, attention.summary),
+                },
             )
         }
         KernelDomainEvent::MergeCasCommitted { .. } => {
@@ -1919,8 +2019,17 @@ pub fn spawn_projector_pump(state: AppState) -> tokio::task::JoinHandle<()> {
             (k.subscribe(), k.event_log().to_vec())
         };
         *state.views.write().await = ProjectedViews::rebuild_from(&initial);
+        interruption::wake_parents_on_mount(&state).await;
+        let mut recovery = interruption::recovery_ticker();
         loop {
-            match rx.recv().await {
+            let received = tokio::select! {
+                received = rx.recv() => received,
+                _ = recovery.tick() => {
+                    interruption::run_recovery_tick(&state);
+                    continue;
+                }
+            };
+            match received {
                 Ok(ev) => {
                     apply_event_or_resync(&state, &ev).await;
                     notify_chat_channel_for_event(&state, &ev).await;
@@ -2248,6 +2357,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         workspaces_dir,
         attempt_workspaces,
         attempt_revisions,
+        interruptions,
     ) = {
         let k = state.kernel.lock().await;
         let ws_map: BTreeMap<u64, u64> = k
@@ -2269,6 +2379,10 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
             k.workspaces_dir().to_string_lossy().to_string(),
             ws_map,
             rev_map,
+            k.attempts
+                .keys()
+                .filter_map(|id| Some((id.0, k.current_interruption(*id)?.clone())))
+                .collect::<BTreeMap<_, _>>(),
         )
     };
 
@@ -2352,6 +2466,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         timeline,
         verify_presets,
         hidden_work_items,
+        interruptions,
     })
 }
 
@@ -2576,6 +2691,12 @@ async fn update_settings(
             "settings updated and persisted"
         );
         *state.settings.write().await = req.clone();
+        let bot_permissions = req
+            .bots
+            .iter()
+            .map(|b| (BotId(b.id.clone()), bot_permission_digest(b)))
+            .collect();
+        state.kernel.lock().await.sync_bot_permissions(&bot_permissions);
         let settings_for_scan = req.clone();
         let (cli_paths, unresolved_verify) = tokio::task::spawn_blocking(move || {
             (
@@ -3457,11 +3578,6 @@ async fn gc_work_item_workspaces(
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     require_repo_binding_headers(&headers, &state).await?;
-    let _decision = AuthenticatedHumanDecision::from_verified_channel(
-        state.human_principal.clone(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
     let mut k = state.kernel.lock().await;
     let (reclaimed, skipped) =
         reclaim_work_item_workspaces_locked(&mut k, &state, WorkItemId(work_item_id), false);
@@ -3481,11 +3597,6 @@ async fn delete_work_item_record(
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     require_repo_binding_headers(&headers, &state).await?;
-    let _decision = AuthenticatedHumanDecision::from_verified_channel(
-        state.human_principal.clone(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
     let target_wi = WorkItemId(work_item_id);
     let (reclaimed, skipped) = {
         let mut k = state.kernel.lock().await;
@@ -3926,7 +4037,6 @@ pub struct ServerKernelToolBridge {
     attempt_epoch: AttemptEpoch,
     turn_id: TurnId,
     driver_instance_id: u64,
-    next_parent_turn_num: u32,
     state_dir: PathBuf,
     auth_repo: PathBuf,
     parent_title: String,
@@ -3988,7 +4098,6 @@ pub fn register_worker_bridge_session(
         attempt_epoch,
         turn_id,
         driver_instance_id,
-        next_parent_turn_num: (turn_id.0 as u32).saturating_add(1),
         state_dir,
         auth_repo,
         parent_title: title,
@@ -4017,6 +4126,30 @@ pub fn register_worker_bridge_session(
     (token, guard)
 }
 
+/// Admits the sandbox a child worker really runs in. The strongest of the specialist request, the
+/// parent tier and the trust floor wins, and the selected provider is checked against it (T4.3).
+fn admit_child_sandbox(
+    parent_tier: SandboxTier,
+    requested_tier: Option<SandboxTier>,
+    trust: TrustLevel,
+) -> Result<Box<dyn SandboxProvider>, String> {
+    let required = requested_tier.map_or(parent_tier, |t| t.join(parent_tier));
+    if required == SandboxTier::ContainerOrRemote {
+        return Err(
+            "ContainerOrRemote sandbox tier is not supported on this host; refusing silent downgrade"
+                .to_string(),
+        );
+    }
+    let sandbox = select_admitted_sandbox(required, trust).map_err(|(_, msg)| msg)?;
+    if sandbox.tier() < required {
+        return Err(format!(
+            "sandbox tier {:?} is weaker than the required {required:?}",
+            sandbox.tier()
+        ));
+    }
+    Ok(sandbox)
+}
+
 async fn execute_spawn_worker_async(
     bridge: ServerKernelToolBridge,
     call_id: String,
@@ -4025,16 +4158,18 @@ async fn execute_spawn_worker_async(
     persist_bot_proposal: bool,
 ) -> Result<SpawnWorkerOutcome, String> {
     // #12: Refuse silent downgrade when ContainerOrRemote isolation is requested.
-    let effective_tier = specialist
-        .as_ref()
-        .map(|s| s.requested_tier.join(bridge.parent_sandbox_tier))
-        .unwrap_or(bridge.parent_sandbox_tier);
-    if effective_tier == SandboxTier::ContainerOrRemote {
-        return Err(
-            "ContainerOrRemote sandbox tier is not supported on this host; refusing silent downgrade"
-                .to_string(),
-        );
-    }
+    let parent_trust = {
+        let k = bridge.state.kernel.lock().await;
+        k.attempts
+            .get(&bridge.parent_attempt_id)
+            .map(|a| a.execution_trust)
+            .ok_or_else(|| format!("attempt {} not found", bridge.parent_attempt_id.0))?
+    };
+    let child_sandbox = admit_child_sandbox(
+        bridge.parent_sandbox_tier,
+        specialist.as_ref().map(|s| s.requested_tier),
+        parent_trust,
+    )?;
     let settings_snap = bridge.state.settings.read().await.clone();
     let creator_allowlist = bridge
         .parent_bot_id
@@ -4121,7 +4256,8 @@ async fn execute_spawn_worker_async(
         .map(|d| canonical_driver_id(d.trim()).to_string())
         .unwrap_or_else(|| bridge.parent_driver_kind.clone());
     tokio::spawn(async move {
-        run_child_worker_and_resume_parent(bridge_bg, child_id, child_driver, child_prompt).await;
+        run_child_worker(&bridge_bg, child_id, child_driver, child_prompt, child_sandbox).await;
+        resume_parent_after_children(bridge_bg).await;
     });
     Ok(outcome)
 }
@@ -4156,7 +4292,7 @@ fn worker_bridge_tool_specs() -> serde_json::Value {
         "required": ["kind"]
     });
     // One `json!` per tool: a single literal this large would exceed the macro recursion limit.
-    serde_json::Value::Array(vec![
+    let mut tools = vec![
         serde_json::json!({
             "name": "spawn_worker",
             "description": "Delegate one independent subtask to a child worker. This can be called once per turn and ends your turn immediately: save your own edits first. You resume in a new turn with the child's result. The child cannot see this conversation, so the prompt must be self-contained: goal, relevant files, constraints, how to verify, and what to report. Call list_team first when you want to match an existing teammate's role or driver.",
@@ -4237,7 +4373,13 @@ fn worker_bridge_tool_specs() -> serde_json::Value {
                 "required": ["name", "prompt", "schedule_kind"]
             }
         }),
-    ])
+    ];
+    tools.extend(ade_harness::bridge_tool_specs().into_iter().map(
+        |(name, description, schema)| {
+            serde_json::json!({ "name": name, "description": description, "inputSchema": schema })
+        },
+    ));
+    serde_json::Value::Array(tools)
 }
 
 /// Bridge tools other than `spawn_worker`. None of them yields the turn or consumes the token.
@@ -4250,7 +4392,7 @@ fn is_worker_bridge_aux_tool(name: &str) -> bool {
             | "propose_contract_update"
             | "request_review"
             | "propose_schedule"
-    )
+    ) || ade_harness::BRIDGE_TOOLS.contains(&name)
 }
 
 #[derive(Debug, Deserialize)]
@@ -4319,6 +4461,10 @@ async fn execute_worker_bridge_aux_tool(
         }
         "request_review" => bridge_request_review(bridge, parse_tool_args(args)?).await,
         "propose_schedule" => bridge_propose_schedule(bridge, parse_tool_args(args)?).await,
+        "propose_rule_from_action" => authorization::bridge_propose_rule(bridge, args).await,
+        name if ade_harness::BRIDGE_TOOLS.contains(&name) => {
+            interruption::bridge_interruption_tool(bridge, name, args).await
+        }
         other => Err(format!("unknown tool '{other}'")),
     }
 }
@@ -4914,37 +5060,142 @@ impl KernelToolBridge for ServerKernelToolBridge {
             ))
         })
     }
+
+    fn call_bridge_tool(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let handle = tokio::runtime::Handle::try_current()
+            .map_err(|e| format!("missing tokio runtime: {e}"))?;
+        if handle.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
+            return Err(format!("{name} requires a multi-threaded runtime"));
+        }
+        tokio::task::block_in_place(|| {
+            handle.block_on(interruption::bridge_interruption_tool(self, name, arguments))
+        })
+    }
 }
 
-async fn run_child_worker_and_resume_parent(
-    bridge: ServerKernelToolBridge,
+/// One paid turn of a child worker in its leased workspace.
+struct ChildTurn {
+    state: AppState,
+    child_id: AttemptId,
+    state_dir: PathBuf,
+    auth_repo: PathBuf,
+    bot_id: Option<String>,
+    driver: String,
+    prompt: String,
+    sandbox: Box<dyn SandboxProvider>,
+    ws_path: PathBuf,
+    turn_num: u32,
+    turn: AdmittedTurn,
+    resume: Option<SessionRef>,
+}
+
+async fn run_child_worker(
+    bridge: &ServerKernelToolBridge,
     child_id: AttemptId,
     child_driver: String,
     child_prompt: String,
+    child_sandbox: Box<dyn SandboxProvider>,
 ) {
     let state = bridge.state.clone();
-    let ws_res = {
+    let started = {
         let mut k = state.kernel.lock().await;
         k.start_attempt(child_id, now_ms())
+            .and_then(|(ws_id, path)| Ok((ws_id, path, k.take_admitted_turn(child_id)?)))
     };
-    let (_ws_id, ws_path) = match ws_res {
+    let (ws_id, ws_path, turn) = match started {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(child_id = child_id.0, error = %e, "failed to start child worker workspace");
-            if let Ok(dec) = AuthenticatedHumanDecision::from_verified_channel(
-                state.human_principal.clone(),
-                AuthMethod::IpcSessionSecret,
-            ) {
-                let mut k = state.kernel.lock().await;
-                let _ = k.abort_attempt_with_stop_confirmation(&dec, child_id, true, now_ms());
-            }
+            let mut k = state.kernel.lock().await;
+            let _ = k.abort_attempt_with_stop_confirmation(
+                DecisionAuthority::Kernel(KernelCleanupReason::ChildWorkerFailed),
+                child_id,
+                true,
+                now_ms(),
+            );
             return;
         }
     };
+    {
+        let mut k = state.kernel.lock().await;
+        let ts = now_ms();
+        let meta = AttemptRuntimeMeta {
+            attempt_id: child_id.0,
+            work_item_id: k.attempts.get(&child_id).map_or(0, |a| a.work_item_id.0),
+            title: bridge.parent_title.clone(),
+            prompt: redact_attachment_excerpts_for_meta(&child_prompt),
+            driver: child_driver.clone(),
+            sandbox_tier: sandbox_tier_label(child_sandbox.tier()).to_string(),
+            workspace_id: Some(ws_id.0),
+            workspace_path: Some(ws_path.to_string_lossy().to_string()),
+            session_id: None,
+            turns_used: 0,
+            started_at_ms: ts,
+            elapsed_ms: 0,
+            verify_program: None,
+            verify_args: Vec::new(),
+            bot_id: bridge.parent_bot_id.clone(),
+            bot_name: None,
+            bot_role: None,
+            bot_avatar: None,
+            reviewer_bot_id: None,
+            updated_at_ms: ts,
+            state_revision: None,
+        };
+        let note = LaunchNote {
+            meta,
+            auto_review: false,
+        };
+        interruption::note_launch(&mut k, child_id, &note);
+    }
+    run_child_turn(ChildTurn {
+        state,
+        child_id,
+        state_dir: bridge.state_dir.clone(),
+        auth_repo: bridge.auth_repo.clone(),
+        bot_id: bridge.parent_bot_id.clone(),
+        driver: child_driver,
+        prompt: child_prompt,
+        sandbox: child_sandbox,
+        ws_path,
+        turn_num: 1,
+        turn,
+        resume: None,
+    })
+    .await;
+}
+
+/// Runs the turn to its end. A child that delivers no result is interrupted, so its parent or a
+/// human can continue it; its siblings are not affected.
+async fn run_child_turn(child: ChildTurn) {
+    let ChildTurn {
+        state,
+        child_id,
+        state_dir,
+        auth_repo,
+        bot_id,
+        driver: child_driver,
+        prompt: child_prompt,
+        sandbox: child_sandbox,
+        ws_path,
+        turn_num,
+        turn,
+        resume,
+    } = child;
+    let child_tier = child_sandbox.tier();
+    interruption::note_process(
+        &mut *state.kernel.lock().await,
+        child_id,
+        &DriverProcess::InHost,
+    );
 
     let settings_snap = state.settings.read().await.clone();
     // #2: Inherit full credential/state/repo deny-read isolation paths on child workers.
-    let mut child_denied_read_paths = vec![bridge.state_dir.clone(), bridge.auth_repo.clone()];
+    let mut child_denied_read_paths = vec![state_dir, auth_repo];
     for p in canonical_settings_deny_paths(&state.settings_path) {
         if !child_denied_read_paths.contains(&p) {
             child_denied_read_paths.push(p);
@@ -4966,21 +5217,31 @@ async fn run_child_worker_and_resume_parent(
         DriverRole::ReviewerReadOnly
     };
     let (child_model, child_effort) =
-        bot_model_for_driver(&settings_snap, bridge.parent_bot_id.as_deref(), &child_driver);
+        bot_model_for_driver(&settings_snap, bot_id.as_deref(), &child_driver);
     let (child_binary, child_keep_mcp, _, _) =
         driver_overrides_from_settings(&settings_snap, &child_driver);
+    append_attempt_log(
+        &state,
+        child_id.0,
+        format!("[worker] Starting driver '{child_driver}' in sandbox {child_tier:?}"),
+    )
+    .await;
+    let started_at = Instant::now();
+    let deadline = started_at + Duration::from_millis(turn.wall_ms);
+    let mut tokens_used = Some(0u64);
     let spec = TurnStartSpec {
         attempt_id: child_id,
         epoch: AttemptEpoch(1),
-        turn_id: TurnId(1),
+        turn_id: TurnId(u64::from(turn_num)),
         work_dir: ws_path.clone(),
         prompt: child_prompt.clone(),
         role: child_role,
-        resume: None,
-        sandbox_tier: bridge.parent_sandbox_tier,
+        resume,
+        sandbox_tier: child_tier,
         kernel_port: Some(state.bound_port),
         denied_read_paths: child_denied_read_paths,
         extra_writable_paths: Vec::new(),
+        read_only_paths: persistent_bot_dirs(&state.settings_path),
         binary_override: child_binary,
         keep_user_mcp: child_keep_mcp,
         auto_system_proxy: Some(settings_snap.auto_system_proxy),
@@ -4991,6 +5252,7 @@ async fn run_child_worker_and_resume_parent(
         reasoning_effort: child_effort,
     };
     let mut worker_output = String::new();
+    let mut cause = (InterruptionReason::DriverExited, None, None);
     let mut worker_ok = false;
     let mut child_confirmed_stopped = true;
     if child_driver == "mock" {
@@ -5004,7 +5266,7 @@ async fn run_child_worker_and_resume_parent(
         match build_api_turn_config(
             &settings_snap,
             &child_driver,
-            bridge.parent_bot_id.as_deref(),
+            bot_id.as_deref(),
             None,
             true,
             Vec::new(),
@@ -5013,60 +5275,86 @@ async fn run_child_worker_and_resume_parent(
                 // Prevent recursive worker bombs inside child workers.
                 api_cfg.kernel_bridge = None;
                 api_cfg.driver_instance_id_override = None;
-                if let Ok(mut handler) = DirectApiDriver::new().start_api_turn(&spec, api_cfg) {
-                    let mut terminated = false;
-                    for _ in 0..1800 {
-                        while let Some(ev) = handler.poll_domain_event() {
-                            if let ActorEvent::TurnTerminated {
-                                exit_code, summary, ..
-                            } = ev.payload
-                            {
-                                worker_ok = exit_code == Some(0);
-                                if worker_output.is_empty() {
-                                    worker_output = summary;
+                match DirectApiDriver::new().start_api_turn(&spec, api_cfg) {
+                    Err(e) => {
+                        cause.0 = InterruptionReason::DriverStartFailed;
+                        worker_output = format!("child worker API start error: {e}");
+                    }
+                    Ok(mut handler) => {
+                        let mut terminated = false;
+                        while Instant::now() < deadline {
+                            while let Some(ev) = handler.poll_domain_event() {
+                                match ev.payload {
+                                    ActorEvent::RateLimitedOrOffline {
+                                        retry_after_ms,
+                                        auth_expired,
+                                        ..
+                                    } => {
+                                        cause.0 = if auth_expired {
+                                            InterruptionReason::AuthExpired
+                                        } else {
+                                            InterruptionReason::RateLimited
+                                        };
+                                        cause.2 = retry_after_ms;
+                                    }
+                                    ActorEvent::TurnTerminated {
+                                        exit_code, summary, ..
+                                    } => {
+                                        worker_ok = exit_code == Some(0);
+                                        cause.1 = exit_code;
+                                        if worker_output.is_empty() {
+                                            worker_output = summary;
+                                        }
+                                        terminated = true;
+                                    }
+                                    _ => {}
                                 }
-                                terminated = true;
                             }
+                            if terminated {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                         }
-                        if terminated {
-                            break;
+                        if !terminated {
+                            cause.0 = InterruptionReason::TurnTimedOut;
+                            let _ = handler.cancel_turn();
                         }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    if !terminated {
-                        let _ = handler.cancel_turn();
-                    }
-                    // #5: Await physical stop confirmation before releasing lease or allowing GC.
-                    for _ in 0..40 {
-                        if handler.is_process_stopped() {
-                            break;
+                        // #5: Await physical stop confirmation before releasing lease or allowing GC.
+                        for _ in 0..40 {
+                            if handler.is_process_stopped() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
                         }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    child_confirmed_stopped = handler.is_process_stopped();
-                    if let Some(v) = handler.verbatim_assistant_output() {
-                        if !v.trim().is_empty() {
-                            worker_output = v;
+                        child_confirmed_stopped = handler.is_process_stopped();
+                        tokens_used = handler.reported_tokens();
+                        if let Some(v) = handler.verbatim_assistant_output() {
+                            if !v.trim().is_empty() {
+                                worker_output = v;
+                            }
                         }
                     }
                 }
             }
             Err(e) => {
+                cause.0 = InterruptionReason::DriverStartFailed;
                 worker_output = format!("child worker API config error: {e}");
             }
         }
-    } else if let Ok(sb) = select_sandbox_strict(bridge.parent_sandbox_tier) {
+    } else {
+        let iso = child_sandbox.capabilities();
+        let sb = child_sandbox;
         // Non-API CLI child workers run with NO MCP worker bridge (prevents recursive worker bombs).
         let started = match child_driver.as_str() {
-            "claude" => ClaudeCodeDriver::new(bridge.parent_sandbox_iso.clone())
+            "claude" => ClaudeCodeDriver::new(iso)
                 .start_live_turn_with_sandbox(&spec, sb),
-            "codex" => CodexDriver::new(bridge.parent_sandbox_iso.clone())
+            "codex" => CodexDriver::new(iso)
                 .start_live_turn_with_sandbox(&spec, sb),
-            "agy" => AgyDriver::new(bridge.parent_sandbox_iso.clone())
+            "agy" => AgyDriver::new(iso)
                 .start_live_turn_with_sandbox(&spec, sb),
-            "opencode" => OpenCodeDriver::new(bridge.parent_sandbox_iso.clone())
+            "opencode" => OpenCodeDriver::new(iso)
                 .start_live_turn_with_sandbox(&spec, sb),
-            "pi" => PiDriver::new(bridge.parent_sandbox_iso.clone())
+            "pi" => PiDriver::new(iso)
                 .start_live_turn_with_sandbox(&spec, sb),
             other => Err(ade_harness::HarnessError::Driver(format!(
                 "unsupported child worker driver '{other}'"
@@ -5074,18 +5362,42 @@ async fn run_child_worker_and_resume_parent(
         };
         match started {
             Ok(mut handler) => {
+                {
+                    let mut k = state.kernel.lock().await;
+                    k.report_isolation(child_id, handler.isolation());
+                    interruption::note_process(
+                        &mut k,
+                        child_id,
+                        &DriverProcess::of_cli(handler.as_ref()),
+                    );
+                }
                 let mut terminated = false;
-                for _ in 0..1800 {
+                while Instant::now() < deadline {
                     while let Some(ev) = handler.poll_domain_event() {
-                        if let ActorEvent::TurnTerminated {
-                            exit_code, summary, ..
-                        } = ev.payload
-                        {
-                            worker_ok = exit_code == Some(0);
-                            if worker_output.is_empty() {
-                                worker_output = summary;
+                        match ev.payload {
+                            ActorEvent::RateLimitedOrOffline {
+                                retry_after_ms,
+                                auth_expired,
+                                ..
+                            } => {
+                                cause.0 = if auth_expired {
+                                    InterruptionReason::AuthExpired
+                                } else {
+                                    InterruptionReason::RateLimited
+                                };
+                                cause.2 = retry_after_ms;
                             }
-                            terminated = true;
+                            ActorEvent::TurnTerminated {
+                                exit_code, summary, ..
+                            } => {
+                                worker_ok = exit_code == Some(0);
+                                cause.1 = exit_code;
+                                if worker_output.is_empty() {
+                                    worker_output = summary;
+                                }
+                                terminated = true;
+                            }
+                            _ => {}
                         }
                     }
                     if terminated {
@@ -5094,6 +5406,7 @@ async fn run_child_worker_and_resume_parent(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 if !terminated {
+                    cause.0 = InterruptionReason::TurnTimedOut;
                     let _ = handler.cancel_turn();
                 }
                 // #5: Await physical stop confirmation before releasing lease or allowing GC.
@@ -5104,6 +5417,12 @@ async fn run_child_worker_and_resume_parent(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 child_confirmed_stopped = handler.is_process_stopped();
+                tokens_used = handler.reported_tokens();
+                if let Some(sref) = handler.session_ref() {
+                    if let Some(a) = state.kernel.lock().await.attempts.get_mut(&child_id) {
+                        a.session_ref = Some(sref);
+                    }
+                }
                 if let Some(v) = handler.verbatim_assistant_output() {
                     if !v.trim().is_empty() {
                         worker_output = v;
@@ -5111,13 +5430,24 @@ async fn run_child_worker_and_resume_parent(
                 }
             }
             Err(e) => {
+                cause.0 = InterruptionReason::DriverStartFailed;
                 worker_output = format!("child worker CLI start error: {e}");
             }
         }
-    } else {
-        worker_output = format!("child worker sandbox unavailable for '{child_driver}'");
     }
 
+    let usage = TurnUsage {
+        tokens: tokens_used,
+        active_wall_ms: started_at.elapsed().as_millis() as u64,
+        tree_oid: turn_end_tree(ws_path, child_confirmed_stopped).await,
+    };
+    if child_confirmed_stopped {
+        interruption::note_process(
+            &mut *state.kernel.lock().await,
+            child_id,
+            &DriverProcess::Stopped,
+        );
+    }
     if worker_ok && child_confirmed_stopped {
         if worker_output.trim().is_empty() {
             worker_output = format!("child worker #{} completed", child_id.0);
@@ -5128,7 +5458,7 @@ async fn run_child_worker_and_resume_parent(
             content_hash: Sha256::digest(worker_output.as_bytes()).into(),
         };
         let mut k = state.kernel.lock().await;
-        if let Ok((trust, _)) = k.publish_artifact(
+        let published = k.publish_artifact(
             art_ref.clone(),
             "worker_report",
             Principal::Attempt(child_id),
@@ -5136,28 +5466,48 @@ async fn run_child_worker_and_resume_parent(
             &worker_output,
             TrustLevel::InternalDerived,
             now_ms(),
-        ) {
+        );
+        settle_driver_turn(&mut k, child_id, turn, usage);
+        if let Ok((trust, _)) = published {
             let _ = k.complete_child_attempt(child_id, art_ref, trust, now_ms());
         }
-    } else if let Ok(dec) = AuthenticatedHumanDecision::from_verified_channel(
-        state.human_principal.clone(),
-        AuthMethod::IpcSessionSecret,
-    ) {
+    } else {
+        let (reason, exit_status, retry_after_ms) = cause;
+        let cause = interruption::turn_cause(reason, exit_status, retry_after_ms, worker_output);
+        let turn_usage = Some((turn.reservation_id, usage));
         let mut k = state.kernel.lock().await;
-        let _ = k.abort_attempt_with_stop_confirmation(
-            &dec,
-            child_id,
-            child_confirmed_stopped,
-            now_ms(),
-        );
+        let ts = now_ms();
+        if let Err(e) =
+            k.interrupt_attempt(child_id, cause, turn_usage, child_confirmed_stopped, ts)
+        {
+            tracing::error!(child_id = child_id.0, error = %e, "failed to interrupt child worker");
+        }
     }
+}
 
+/// Continues the parent once all children of its delegation generation are terminal, or puts it
+/// in the inbox when it cannot continue.
+async fn resume_parent_after_children(bridge: ServerKernelToolBridge) {
+    let state = bridge.state.clone();
     let resumed = {
         let mut k = state.kernel.lock().await;
         k.resume_parent_from_children(bridge.parent_attempt_id, now_ms())
+            .map(|digest| {
+                let facts: Vec<&InterruptionFact> = digest
+                    .children
+                    .iter()
+                    .filter_map(|c| c.interruption.as_ref())
+                    .collect();
+                let block = interruption::interrupted_children_block(&k, &facts);
+                let turn_num = k
+                    .attempts
+                    .get(&bridge.parent_attempt_id)
+                    .map_or(1, |a| a.turns_used);
+                (digest, block, turn_num)
+            })
     };
     match resumed {
-        Ok(digest) => {
+        Ok((digest, interrupted_block, turn_num)) => {
             // #1: Wait for the yielded parent's old driver task to settle back to Idle, then
             // atomically transition Idle -> Starting before launching the resumed driver.
             let mut acquired_starting = false;
@@ -5223,14 +5573,15 @@ async fn run_child_worker_and_resume_parent(
                 })
                 .collect();
             let resumed_prompt = format!(
-                "All delegated child workers for generation {} have finished:\n{}\n\nContinue completing the task:\n{}",
+                "All delegated child workers for generation {} have stopped:\n{}{}\n\nContinue completing the task:\n{}",
                 digest.delegation_gen.0,
                 summary_lines.join("\n"),
+                interrupted_block,
                 bridge.parent_original_prompt
             );
             let resume_launch = DriverTurnLaunch {
                 attempt_id: bridge.parent_attempt_id,
-                turn_num: bridge.next_parent_turn_num,
+                turn_num,
                 ws_path: bridge.parent_ws_path,
                 state_dir: bridge.state_dir,
                 auth_repo: bridge.auth_repo,
@@ -5262,7 +5613,9 @@ async fn run_child_worker_and_resume_parent(
                             c.parent_attempt_id == Some(p.id)
                                 && c.child_delegation_gen == Some(p.delegation_gen)
                         })
-                        .all(|c| c.state.is_terminal())
+                        .all(|c| {
+                            c.state.is_terminal() || k.current_interruption(c.id).is_some()
+                        })
                 })
                 .unwrap_or(false);
             if still_waiting_and_all_done {
@@ -5280,7 +5633,114 @@ async fn run_child_worker_and_resume_parent(
     }
 }
 
-async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
+/// Working tree at the end of a turn, for the no-progress check (B14). Unknown while a process may
+/// still write to it.
+async fn turn_end_tree(ws_path: PathBuf, confirmed_stopped: bool) -> Option<String> {
+    if !confirmed_stopped {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || ade_workspace::compute_working_tree_oid(&ws_path).ok())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Settles a finished turn. On error the reservation stays held, which only lowers the budget.
+fn settle_driver_turn(
+    k: &mut Kernel,
+    attempt_id: AttemptId,
+    turn: AdmittedTurn,
+    usage: TurnUsage,
+) -> u64 {
+    let elapsed_ms = usage.active_wall_ms;
+    k.settle_turn(attempt_id, turn.reservation_id, usage, now_ms())
+        .unwrap_or_else(|err| {
+            tracing::error!(attempt_id = attempt_id.0, error = %err, "failed to settle turn budget");
+            elapsed_ms
+        })
+}
+
+/// Permissions the human configured for a Bot. Other profile fields do not affect them.
+fn bot_permission_digest(bot: &BotProfile) -> [u8; 32] {
+    let permissions = serde_json::json!([bot.enabled, bot.sandbox_tier, bot.allowed_repo_paths]);
+    Sha256::digest(permissions.to_string().as_bytes()).into()
+}
+
+/// Records what a stopped turn left in the Bot home and, after a clean exit, keeps its
+/// `<tomo_memory>` notes and a daily log line. Notes of an attempt that read external content are
+/// dropped (B18). Returns a line for the attempt log.
+async fn persist_bot_memory(
+    state: &AppState,
+    launch: &DriverTurnLaunch,
+    bot_id: &str,
+    home_before: Option<&MemorySnapshot>,
+    clean_exit: Option<(&str, Option<&str>)>,
+) -> Option<String> {
+    let store = BotWorkspaceStore::from_settings_path(&state.settings_path).ok()?;
+    store.ensure_safe_for_repo(&launch.auth_repo).ok()?;
+    let (execution_trust, repo_instance_id) = {
+        let k = state.kernel.lock().await;
+        let trust = k
+            .execution_trust(launch.attempt_id)
+            .unwrap_or(TrustLevel::UntrustedExternal);
+        (trust, k.repo_instance_id.as_str().to_string())
+    };
+    let author = MemoryAuthor::Attempt {
+        attempt_id: launch.attempt_id,
+        repo_instance_id,
+        execution_trust,
+    };
+    if let Some(before) = home_before {
+        if let Err(e) = store.record_attempt_writes(bot_id, before, &author) {
+            tracing::warn!(bot_id, error = %e, "bot files written by this turn stay untrusted");
+        }
+    }
+
+    let (summary, verbatim) = clean_exit?;
+    let tainted = execution_trust == TrustLevel::UntrustedExternal;
+    let (date_str, hhmm_str) = format_utc_date_hhmm(now_ms());
+    let summary_line: String = summary.replace(['\r', '\n'], " ").chars().take(180).collect();
+    let summary_line = match summary_line.as_str() {
+        _ if tainted => "Turn completed (summary withheld: the attempt read external content)",
+        "" => "Turn completed",
+        text => text,
+    };
+    let log_entry = format!(
+        "- [{hhmm_str} UTC] #{} ({}) {summary_line}",
+        launch.attempt_id.0, launch.driver_kind,
+    );
+    // The withheld line contains no text of the attempt, so it does not taint the log.
+    let log_author = match &author {
+        MemoryAuthor::Attempt { attempt_id, repo_instance_id, .. } if tainted => {
+            MemoryAuthor::Attempt {
+                attempt_id: *attempt_id,
+                repo_instance_id: repo_instance_id.clone(),
+                execution_trust: TrustLevel::InternalDerived,
+            }
+        }
+        other => other.clone(),
+    };
+    let _ = store.append_daily_log(bot_id, &date_str, &log_entry, &log_author);
+
+    let mut seen = BTreeSet::new();
+    let notes: Vec<String> = extract_memory_updates_from_text(verbatim?)
+        .into_iter()
+        .filter(|n| !n.trim().is_empty() && seen.insert(n.clone()))
+        .collect();
+    if notes.is_empty() {
+        return None;
+    }
+    if tainted {
+        return Some(format!(
+            "[memory] dropped {} note(s) for bot '{bot_id}': this attempt read external content",
+            notes.len()
+        ));
+    }
+    store.append_memory(bot_id, &notes, &author).ok()?;
+    Some(format!("[memory] saved {} note(s) for bot '{bot_id}'", notes.len()))
+}
+
+async fn spawn_attempt_driver_task(state: AppState, mut launch: DriverTurnLaunch) {
     let attempt_id = launch.attempt_id;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (stop_tx, stop_rx) = watch::channel(DriverStopState::Running);
@@ -5335,21 +5795,42 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             .insert(attempt_id.0, started_at);
 
         let turn_num = launch.turn_num.max(1);
-        let new_turns_used = {
+        // B11: a driver runs only on a turn the kernel admitted and paid for.
+        let admitted = {
             let mut k = state.kernel.lock().await;
-            if let Some(a) = k.attempts.get_mut(&attempt_id) {
-                a.turns_used = a.turns_used.saturating_add(1);
-                a.turns_used
-            } else {
-                turn_num
+            k.take_admitted_turn(attempt_id)
+                .map(|turn| (turn, k.attempts.get(&attempt_id).map_or(turn_num, |a| a.turns_used)))
+        };
+        let (turn, new_turns_used) = match admitted {
+            Ok(v) => v,
+            Err(err) => {
+                append_attempt_log(&state, attempt_id.0, format!("[error] Turn not started: {err}"))
+                    .await;
+                state.active_turn_started_at.write().await.remove(&attempt_id.0);
+                op_guard.finish_confirmed_stopped();
+                return;
             }
         };
+        let turn_deadline = started_at + Duration::from_millis(turn.wall_ms);
         {
             let mut meta = state.attempt_meta.write().await;
             if let Some(m) = meta.get_mut(&attempt_id.0) {
                 m.turns_used = new_turns_used;
                 m.driver = launch.driver_kind.clone();
                 m.workspace_path = Some(launch.ws_path.to_string_lossy().to_string());
+            }
+        }
+
+        {
+            let meta = state.attempt_meta.read().await.get(&attempt_id.0).cloned();
+            let mut k = state.kernel.lock().await;
+            interruption::note_process(&mut k, attempt_id, &DriverProcess::InHost);
+            if let Some(meta) = meta {
+                let note = LaunchNote {
+                    meta,
+                    auto_review: launch.auto_review,
+                };
+                interruption::note_launch(&mut k, attempt_id, &note);
             }
         }
 
@@ -5382,12 +5863,6 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
 
             let (log_msg, total_elapsed_ms, clean_snapshot_recorded) = {
                 let mut k = state.kernel.lock().await;
-                let total = if let Some(a) = k.attempts.get_mut(&attempt_id) {
-                    a.active_wall_ms = a.active_wall_ms.saturating_add(elapsed_ms);
-                    a.active_wall_ms
-                } else {
-                    elapsed_ms
-                };
                 let (msg, recorded) = match write_res {
                     Ok(()) => {
                         if let Err(err) = k.commit_working_tree_if_dirty(
@@ -5412,7 +5887,6 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                             match k.record_candidate_diff_and_attention(
                                 attempt_id,
                                 &summary,
-                                launch.sandbox_tier,
                                 now_ms(),
                             ) {
                                 Ok(_) => (format!("[assistant] {summary}"), true),
@@ -5444,6 +5918,15 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                         (msg, false)
                     }
                 };
+                let tree_oid = recorded
+                    .then(|| k.attempts.get(&attempt_id)?.candidate_tree_oid.clone())
+                    .flatten();
+                let usage = TurnUsage {
+                    tokens: Some(0),
+                    active_wall_ms: elapsed_ms,
+                    tree_oid,
+                };
+                let total = settle_driver_turn(&mut k, attempt_id, turn, usage);
                 (msg, total, recorded)
             };
             {
@@ -5497,7 +5980,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             return;
         }
 
-        let mut admitted_sandbox_opt = launch.sandbox;
+        let mut admitted_sandbox_opt = launch.sandbox.take();
         let mut current_resume = launch
             .resume
             .clone()
@@ -5507,11 +5990,18 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
         let mut final_exit_code: Option<i32> = None;
         let mut saw_terminated = false;
         let mut was_cancelled = false;
-        let mut saw_rate_limit_or_auth = false;
+        let mut auth_expired_seen = false;
+        // `(reason, retry_after_ms)` of the latest transport limit in this turn.
+        let mut transport_limit: Option<(String, Option<u64>)> = None;
+        let mut start_error: Option<String> = None;
         let mut confirmed_stopped = true;
         let mut start_failed = false;
         let mut last_verbatim_output: Option<String> = None;
         let mut turn_yielded = false;
+        // Bot files as they were before the first pass that could write them.
+        let mut bot_home_before: Option<MemorySnapshot> = None;
+        // Sum over passes; `None` once any started pass did not report its usage.
+        let mut tokens_used = Some(0u64);
 
         for attempt_pass in 0..2u8 {
             let pass_started = Instant::now();
@@ -5560,6 +6050,23 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 }
             }
             let mut extra_writable_paths = Vec::new();
+            let mut attempt_trust = {
+                let mut k = state.kernel.lock().await;
+                if let Some(bot) = settings_snap
+                    .bots
+                    .iter()
+                    .find(|b| Some(&b.id) == launch.bot_id.as_ref())
+                {
+                    let bound = (BotId(bot.id.clone()), bot_permission_digest(bot));
+                    if let Err(e) = k.bind_attempt_bots(attempt_id, vec![bound]) {
+                        tracing::warn!(attempt_id = attempt_id.0, error = %e, "cannot bind bot");
+                    }
+                }
+                // Nothing is known to be enforced until the new process reports it.
+                k.report_isolation(attempt_id, None);
+                k.execution_trust(attempt_id)
+                    .unwrap_or(TrustLevel::UntrustedExternal)
+            };
             let mut extra_env = BTreeMap::new();
             let mut prompt_preamble = String::new();
             let mut resolved_bot_ws_dir: Option<PathBuf> = None;
@@ -5587,16 +6094,54 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                                 .ok()
                                 .and_then(|f| f.content)
                                 .unwrap_or_default();
+                            // B18: every memory injected below counts as read by the attempt.
+                            let injected = [
+                                ("SOUL.md", &soul),
+                                ("MEMORY.md", &mem),
+                                ("USER.md", &user_prefs),
+                            ];
+                            let mut untrusted = Vec::new();
+                            for (file, text) in injected {
+                                let Some(trust) = ws_store.memory_trust(bid, file, text) else {
+                                    continue;
+                                };
+                                if trust == TrustLevel::UntrustedExternal {
+                                    untrusted.push(file);
+                                }
+                                attempt_trust = state
+                                    .kernel
+                                    .lock()
+                                    .await
+                                    .fold_execution_trust(attempt_id, trust, now_ms())
+                                    .unwrap_or(TrustLevel::UntrustedExternal);
+                            }
+                            if !untrusted.is_empty() {
+                                append_attempt_log(
+                                    &state,
+                                    attempt_id.0,
+                                    format!(
+                                        "[memory] {} of bot '{bid}' has no trusted origin, so this attempt counts as having read external content. Review and save it in the Bot workspace to clear this.",
+                                        untrusted.join(", ")
+                                    ),
+                                )
+                                .await;
+                            }
+                            // A tainted attempt must not leave anything behind for later tasks.
+                            let writable_home = (attempt_trust != TrustLevel::UntrustedExternal)
+                                .then_some(bot_dir.as_path());
                             let ctx_block =
-                                format_bot_context_prompt(&soul, &mem, &user_prefs, Some(&bot_dir));
+                                format_bot_context_prompt(&soul, &mem, &user_prefs, writable_home);
                             if !ctx_block.is_empty() {
                                 prompt_preamble.push_str(&ctx_block);
                             }
-                            extra_env.insert(
-                                "TOMO_BOT_HOME".to_string(),
-                                bot_dir.to_string_lossy().to_string(),
-                            );
-                            if !extra_writable_paths.contains(&bot_dir) {
+                            if writable_home.is_some() {
+                                if bot_home_before.is_none() {
+                                    bot_home_before = ws_store.snapshot_memory(bid).ok();
+                                }
+                                extra_env.insert(
+                                    "TOMO_BOT_HOME".to_string(),
+                                    bot_dir.to_string_lossy().to_string(),
+                                );
                                 extra_writable_paths.push(bot_dir.clone());
                             }
                             resolved_bot_ws_dir = Some(bot_dir);
@@ -5630,11 +6175,44 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                                     prompt_preamble.push_str(&skills_block);
                                 }
                                 for d in skill_dirs {
-                                    if !extra_writable_paths.contains(&d) {
+                                    if attempt_trust != TrustLevel::UntrustedExternal
+                                        && !extra_writable_paths.contains(&d)
+                                    {
                                         extra_writable_paths.push(d);
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            // §6.2: an attempt that read external content never runs unconfined, even if it was
+            // admitted before its memory was read.
+            let tainted = attempt_trust == TrustLevel::UntrustedExternal;
+            let mut turn_tier = launch.sandbox_tier;
+            let mut read_only_paths = Vec::new();
+            if tainted {
+                read_only_paths = persistent_bot_dirs(&state.settings_path);
+                if turn_tier == SandboxTier::LocalTrusted {
+                    match select_admitted_sandbox(turn_tier, attempt_trust) {
+                        Ok(sb) => {
+                            turn_tier = sb.tier();
+                            admitted_sandbox_opt = Some(sb);
+                        }
+                        Err((_, err)) => {
+                            let msg = format!(
+                                "[error] This attempt read external content and needs a sandbox: {err}"
+                            );
+                            append_attempt_log(&state, attempt_id.0, msg.clone()).await;
+                            let _ = state.kernel.lock().await.escalate_attempt_to_human(
+                                attempt_id,
+                                WaitReason::FlakyOrInfra,
+                                "tainted-without-sandbox",
+                                msg,
+                                now_ms(),
+                            );
+                            start_failed = true;
+                            break;
                         }
                     }
                 }
@@ -5661,7 +6239,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             // (NativeLightweight Seatbelt intentionally blocks kernel_port; API turns use in-process ServerKernelToolBridge).
             if ApiVendor::from_driver_id(&launch.driver_kind).is_none()
                 && launch.driver_kind != "mock"
-                && launch.sandbox_tier == SandboxTier::LocalTrusted
+                && turn_tier == SandboxTier::LocalTrusted
             {
                 let drv_opt = {
                     let mut k = state.kernel.lock().await;
@@ -5771,10 +6349,11 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 prompt: turn_prompt_with_preamble,
                 role: DriverRole::Coder,
                 resume: current_resume.clone(),
-                sandbox_tier: launch.sandbox_tier,
+                sandbox_tier: turn_tier,
                 kernel_port: Some(state.bound_port),
                 denied_read_paths,
                 extra_writable_paths,
+                read_only_paths,
                 binary_override,
                 keep_user_mcp,
                 auto_system_proxy,
@@ -5828,7 +6407,6 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                                 attempt_epoch: AttemptEpoch(1),
                                 turn_id: TurnId(u64::from(turn_num)),
                                 driver_instance_id: drv_id,
-                                next_parent_turn_num: turn_num.saturating_add(1),
                                 state_dir: launch.state_dir.clone(),
                                 auth_repo: launch.auth_repo.clone(),
                                 parent_title: launch.title.clone(),
@@ -5848,7 +6426,7 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             } else {
                 let pass_sandbox = match admitted_sandbox_opt.take() {
                     Some(sb) => Ok(sb),
-                    None => select_sandbox_strict(launch.sandbox_tier),
+                    None => select_sandbox_strict(turn_tier),
                 };
                 match pass_sandbox {
                     Ok(sb) => match launch.driver_kind.as_str() {
@@ -5870,6 +6448,15 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                             )
                             .await;
                             state.active_turn_started_at.write().await.remove(&attempt_id.0);
+                            settle_driver_turn(
+                                &mut *state.kernel.lock().await,
+                                attempt_id,
+                                turn,
+                                TurnUsage {
+                                    tokens: Some(0),
+                                    ..TurnUsage::default()
+                                },
+                            );
                             op_guard.finish_confirmed_stopped();
                             return;
                         }
@@ -5886,34 +6473,39 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                         launch.driver_kind
                     );
                     append_attempt_log(&state, attempt_id.0, msg.clone()).await;
-                    let mut k = state.kernel.lock().await;
-                    let _ = k.escalate_attempt_to_human(
-                        attempt_id,
-                        WaitReason::FlakyOrInfra,
-                        "driver-start-failed",
-                        msg,
-                        now_ms(),
-                    );
-                    start_failed = true;
+                    start_error = Some(msg);
                     break;
                 }
             };
+
+            {
+                let mut k = state.kernel.lock().await;
+                k.report_isolation(attempt_id, handler.isolation());
+                if ApiVendor::from_driver_id(&launch.driver_kind).is_none() {
+                    let process = DriverProcess::of_cli(handler.as_ref());
+                    interruption::note_process(&mut k, attempt_id, &process);
+                }
+            }
 
             final_summary = format!("{} turn completed", launch.driver_kind);
             final_exit_code = None;
             saw_terminated = false;
             was_cancelled = false;
-            saw_rate_limit_or_auth = false;
+            let mut saw_rate_limit_or_auth = false;
+            transport_limit = None;
             let mut saw_side_effect_or_output = false;
-            let max_ticks = 6_000u32;
 
-            for _ in 0..max_ticks {
+            // The kernel ends the process when the reserved active wall clock is used up (B11).
+            while Instant::now() < turn_deadline {
                 if cancel_rx.try_recv().is_ok() {
                     was_cancelled = true;
                     let _ = handler.cancel_turn();
                     break;
                 }
                 while let Some(ev) = handler.poll_domain_event() {
+                    if Instant::now() >= turn_deadline {
+                        break;
+                    }
                     if let Some(sref) = handler.session_ref() {
                         let sid = sref.session_id.clone();
                         {
@@ -5957,14 +6549,20 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                             )
                             .await;
                             saw_rate_limit_or_auth = true;
-                            let mut k = state.kernel.lock().await;
-                            let _ = k.handle_rate_limit_or_offline(
-                                attempt_id,
-                                &reason,
-                                auth_expired,
-                                retry_after_ms,
-                                now_ms(),
-                            );
+                            if auth_expired {
+                                auth_expired_seen = true;
+                                let mut k = state.kernel.lock().await;
+                                let _ = k.handle_rate_limit_or_offline(
+                                    attempt_id,
+                                    &reason,
+                                    true,
+                                    retry_after_ms,
+                                    now_ms(),
+                                );
+                            } else {
+                                // The attempt changes state once its process has stopped.
+                                transport_limit = Some((reason, retry_after_ms));
+                            }
                         }
                         ActorEvent::TurnTerminated {
                             exit_code, summary, ..
@@ -6054,6 +6652,13 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             confirmed_stopped = handler.is_process_stopped();
+            if confirmed_stopped {
+                let mut k = state.kernel.lock().await;
+                interruption::note_process(&mut k, attempt_id, &DriverProcess::Stopped);
+            }
+            tokens_used = tokens_used
+                .zip(handler.reported_tokens())
+                .map(|(sum, pass)| sum.saturating_add(pass));
             if let Some(verbatim) = handler.verbatim_assistant_output() {
                 last_verbatim_output = Some(verbatim);
             }
@@ -6121,24 +6726,33 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
 
         state.active_turn_started_at.write().await.remove(&attempt_id.0);
         let elapsed_ms = started_at.elapsed().as_millis() as u64;
-        let total_elapsed_ms = {
-            let mut k = state.kernel.lock().await;
-            if let Some(a) = k.attempts.get_mut(&attempt_id) {
-                a.active_wall_ms = a.active_wall_ms.saturating_add(elapsed_ms);
-                a.active_wall_ms
-            } else {
-                elapsed_ms
-            }
-        };
-        {
-            let mut meta = state.attempt_meta.write().await;
-            if let Some(m) = meta.get_mut(&attempt_id.0) {
-                m.elapsed_ms = total_elapsed_ms;
-                m.updated_at_ms = m.updated_at_ms.max(now_ms());
-            }
-        }
-
         let mut clean_snapshot_recorded = false;
+        let mut waits_for_children = false;
+        // Why the turn ended without a result. Cancelled and yielded turns are not interruptions.
+        let failure = if let Some(msg) = start_error.take() {
+            Some((InterruptionReason::DriverStartFailed, None, msg))
+        } else if start_failed || turn_yielded || was_cancelled {
+            None
+        } else if !saw_terminated {
+            let msg = format!(
+                "[error] Driver '{}' timed out before completing turn",
+                launch.driver_kind
+            );
+            Some((InterruptionReason::TurnTimedOut, None, msg))
+        } else if final_exit_code != Some(0) {
+            let msg = format!(
+                "[error] Driver '{}' exited with code {final_exit_code:?}: {final_summary}",
+                launch.driver_kind
+            );
+            Some((InterruptionReason::DriverExited, final_exit_code, msg))
+        } else if !confirmed_stopped {
+            let msg =
+                "[error] Physical driver process stop could not be confirmed; workspace quarantined"
+                    .to_string();
+            Some((InterruptionReason::DriverExited, final_exit_code, msg))
+        } else {
+            None
+        };
         // F-03(B): Keep `attempt_ops == Running` until ALL post-turn git snapshots and
         // WAL commits (`record_candidate_diff_and_attention` / `escalate_attempt_to_human`) finish!
         if !start_failed {
@@ -6157,49 +6771,47 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                     "[status] Driver cancelled by human".to_string(),
                 )
                 .await;
-            } else if !saw_terminated {
-                let msg = format!(
-                    "[error] Driver '{}' timed out before completing turn",
-                    launch.driver_kind
-                );
+            } else if let Some((reason, exit_status, msg)) = failure {
                 append_attempt_log(&state, attempt_id.0, msg.clone()).await;
+                let usage = TurnUsage {
+                    tokens: tokens_used,
+                    active_wall_ms: elapsed_ms,
+                    tree_oid: None,
+                };
+                let ended = Some((turn.reservation_id, usage));
+                let ts = now_ms();
                 let mut k = state.kernel.lock().await;
-                let _ = k.escalate_attempt_to_human(
-                    attempt_id,
-                    WaitReason::BudgetExhausted,
-                    "driver-timeout",
-                    msg,
-                    now_ms(),
-                );
-            } else if final_exit_code != Some(0) {
-                let msg = format!(
-                    "[error] Driver '{}' exited with code {final_exit_code:?}: {final_summary}",
-                    launch.driver_kind
-                );
-                append_attempt_log(&state, attempt_id.0, msg.clone()).await;
-                if !saw_rate_limit_or_auth {
-                    let mut k = state.kernel.lock().await;
-                    let _ = k.escalate_attempt_to_human(
-                        attempt_id,
-                        WaitReason::FlakyOrInfra,
-                        "driver-nonzero-exit",
-                        msg,
-                        now_ms(),
-                    );
+                let res = match transport_limit.take() {
+                    // An expired login already waits for the human.
+                    _ if auth_expired_seen && confirmed_stopped => Ok(()),
+                    Some((limit, retry_after_ms)) if confirmed_stopped => k
+                        .handle_transport_limit(attempt_id, &limit, false, retry_after_ms, ended, ts)
+                        .map(drop),
+                    limit => {
+                        let retry_after_ms = limit.and_then(|(_, retry)| retry);
+                        let cause =
+                            interruption::turn_cause(reason, exit_status, retry_after_ms, msg);
+                        k.interrupt_attempt(attempt_id, cause, ended, confirmed_stopped, ts)
+                            .map(drop)
+                    }
+                };
+                if let Err(e) = res {
+                    tracing::error!(attempt_id = attempt_id.0, error = %e, "failed to stop attempt");
                 }
-            } else if !confirmed_stopped {
-                let msg =
-                    "[error] Physical driver process stop could not be confirmed; workspace quarantined"
-                        .to_string();
-                append_attempt_log(&state, attempt_id.0, msg.clone()).await;
-                let mut k = state.kernel.lock().await;
-                let _ = k.escalate_attempt_to_human(
-                    attempt_id,
-                    WaitReason::RecoveryUnknown,
-                    "driver-unconfirmed-stop",
-                    msg,
-                    now_ms(),
-                );
+            } else if state
+                .kernel
+                .lock()
+                .await
+                .yield_to_resumed_children(attempt_id, now_ms())
+                .unwrap_or(false)
+            {
+                waits_for_children = true;
+                append_attempt_log(
+                    &state,
+                    attempt_id.0,
+                    "[worker] Turn finished; waiting for resumed child worker(s)".to_string(),
+                )
+                .await;
             } else {
                 let reply_text = last_verbatim_output
                     .as_deref()
@@ -6221,7 +6833,6 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
                             match k.record_candidate_diff_and_attention(
                                 attempt_id,
                                 reply_text,
-                                launch.sandbox_tier,
                                 now_ms(),
                             ) {
                                 Ok(_) => Ok(committed),
@@ -6279,76 +6890,47 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             }
         }
 
-        // F-15: Persist `<tomo_memory>...</tomo_memory>` and structured daily log entry ONLY on
-        // clean exit_code == Some(0) and confirmed OS stop (zero extra LLM token cost for logs).
-        if !start_failed && !was_cancelled && final_exit_code == Some(0) && confirmed_stopped {
-            if let Some(ref bid) = launch.bot_id {
-                if let Ok(ws_store) = BotWorkspaceStore::from_settings_path(&state.settings_path) {
-                    if ws_store.ensure_safe_for_repo(&launch.auth_repo).is_ok() {
-                        let (date_str, hhmm_str) = format_utc_date_hhmm(now_ms());
-                        let summary_line = final_summary
-                            .replace(['\r', '\n'], " ")
-                            .chars()
-                            .take(180)
-                            .collect::<String>();
-                        let log_entry = format!(
-                            "- [{hhmm_str} UTC] #{} ({}) {}",
-                            attempt_id.0,
-                            launch.driver_kind,
-                            if summary_line.is_empty() {
-                                "Turn completed"
-                            } else {
-                                summary_line.as_str()
-                            }
-                        );
-                        let _ = ws_store.append_daily_log(bid, &date_str, &log_entry);
+        // B11: settle before the op state is released, so the next turn sees the refunded budget.
+        let tree_oid = if clean_snapshot_recorded {
+            let k = state.kernel.lock().await;
+            k.attempts
+                .get(&attempt_id)
+                .and_then(|a| a.candidate_tree_oid.clone())
+        } else {
+            turn_end_tree(launch.ws_path.clone(), confirmed_stopped).await
+        };
+        let total_elapsed_ms = settle_driver_turn(
+            &mut *state.kernel.lock().await,
+            attempt_id,
+            turn,
+            TurnUsage {
+                tokens: tokens_used,
+                active_wall_ms: elapsed_ms,
+                tree_oid,
+            },
+        );
+        {
+            let mut meta = state.attempt_meta.write().await;
+            if let Some(m) = meta.get_mut(&attempt_id.0) {
+                m.elapsed_ms = total_elapsed_ms;
+                m.updated_at_ms = m.updated_at_ms.max(now_ms());
+            }
+        }
 
-                        if let Some(ref verbatim) = last_verbatim_output {
-                            let raw_notes = extract_memory_updates_from_text(verbatim);
-                            let mut seen_notes = BTreeSet::new();
-                            let notes: Vec<String> = raw_notes
-                                .into_iter()
-                                .filter(|n| seen_notes.insert(n.clone()))
-                                .collect();
-                            if !notes.is_empty() {
-                                let existing = ws_store
-                                    .read_file(bid, "MEMORY.md", None)
-                                    .ok()
-                                    .and_then(|f| f.content)
-                                    .unwrap_or_default();
-                                let mut combined = existing;
-                                let mut saved = 0usize;
-                                for note in notes {
-                                    if !note.trim().is_empty() {
-                                        if combined.trim().is_empty() {
-                                            combined = format!("{}\n", note.trim());
-                                        } else {
-                                            combined = format!(
-                                                "{}\n\n{}\n",
-                                                combined.trim_end(),
-                                                note.trim()
-                                            );
-                                        }
-                                        saved += 1;
-                                    }
-                                }
-                                if saved > 0
-                                    && ws_store
-                                        .write_text_file(bid, "MEMORY.md", &combined)
-                                        .is_ok()
-                                {
-                                    append_attempt_log(
-                                        &state,
-                                        attempt_id.0,
-                                        format!(
-                                            "[memory] saved {saved} note(s) for bot '{bid}'"
-                                        ),
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                    }
+        if confirmed_stopped {
+            if let Some(ref bid) = launch.bot_id {
+                let note = persist_bot_memory(
+                    &state,
+                    &launch,
+                    bid,
+                    bot_home_before.as_ref(),
+                    // F-15: notes and the daily log are kept only after a clean exit.
+                    (!start_failed && !was_cancelled && final_exit_code == Some(0))
+                        .then_some((final_summary.as_str(), last_verbatim_output.as_deref())),
+                )
+                .await;
+                if let Some(line) = note {
+                    append_attempt_log(&state, attempt_id.0, line).await;
                 }
             }
         }
@@ -6389,6 +6971,10 @@ async fn spawn_attempt_driver_task(state: AppState, launch: DriverTurnLaunch) {
             } else {
                 op_guard.finish_confirmed_stopped();
             }
+            if waits_for_children {
+                // The children may have finished while this turn was still running.
+                tokio::spawn(interruption::wake_parent(state.clone(), attempt_id));
+            }
             if clean_snapshot_recorded && !state.shutting_down.load(Ordering::SeqCst) {
                 maybe_post_multi_option_comparison(&state, attempt_id).await;
             }
@@ -6421,11 +7007,8 @@ async fn launch_work_item_attempts(
         sandboxes.push(select_admitted_sandbox(admitted_tier, trust)?);
     }
 
-    let rollback_decision = AuthenticatedHumanDecision::from_verified_channel(
-        state.human_principal.clone(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+    // A rollback is the kernel cleaning up after itself, whoever asked for the launch.
+    let rollback = || DecisionAuthority::Kernel(KernelCleanupReason::LaunchRollback);
 
     let (state_dir, auth_repo, launched) = {
         let settings_guard = state.settings.read().await;
@@ -6536,7 +7119,7 @@ async fn launch_work_item_attempts(
                     Ok(v) => v,
                     Err(e) => {
                         let _ = k.abort_attempt_with_stop_confirmation(
-                            &rollback_decision,
+                            rollback(),
                             aid,
                             true,
                             ts,
@@ -6561,7 +7144,7 @@ async fn launch_work_item_attempts(
             let started_count = launched.len();
             for (prev_aid, prev_ws, _, _, _, _) in launched {
                 let aborted_ok = k
-                    .abort_attempt_with_stop_confirmation(&rollback_decision, prev_aid, true, ts)
+                    .abort_attempt_with_stop_confirmation(rollback(), prev_aid, true, ts)
                     .is_ok();
                 if aborted_ok {
                     let _ = k.safe_gc_workspace(prev_ws, true, ts);
@@ -6584,7 +7167,7 @@ async fn launch_work_item_attempts(
                         .unwrap_or(true);
                     if !already_terminal {
                         let _ = k.abort_attempt_with_stop_confirmation(
-                            &rollback_decision,
+                            rollback(),
                             unstarted_aid,
                             true,
                             ts,
@@ -6963,12 +7546,23 @@ struct CreateTaskOutcome {
     sandbox_tier: SandboxTier,
 }
 
+/// Position of a work item inside an accepted dispatch plan (B13).
+#[derive(Clone)]
+struct PlanSlot {
+    plan_id: u64,
+    /// `None` for schedules: no Bot owns what no human asked for (B05).
+    dispatch_origin: Option<DispatchOrigin>,
+    /// Work items of the plan still to be created, this one included.
+    items_left: u64,
+}
+
 async fn create_task_internal(
     state: &AppState,
     req: CreateTaskRequest,
     force_mock_driver: bool,
     origin_channel_id: Option<&str>,
     contract_id: Option<&str>,
+    plan_slot: Option<PlanSlot>,
 ) -> Result<CreateTaskOutcome, (StatusCode, String)> {
     reject_if_shutting_down(state)?;
 
@@ -7133,7 +7727,14 @@ async fn create_task_internal(
     };
 
     let requested_tier = parse_sandbox_tier(&req.sandbox_tier)?;
-    let trust = req.trust.unwrap_or(TrustLevel::HumanAuthored);
+    let deps: Vec<WorkItemId> = req.depends_on.into_iter().map(WorkItemId).collect();
+    // R23: tainted dependencies lower the trust before the sandbox is chosen, not only on record.
+    let trust = state
+        .kernel
+        .lock()
+        .await
+        .fold_dependency_trust(req.trust.unwrap_or(TrustLevel::HumanAuthored), &deps)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     // F-04: Strictly admit sandbox capabilities (no silent Tier 0 downgrade!).
     let admitted_sandbox = select_admitted_sandbox(requested_tier, trust)?;
     let admitted_tier = admitted_sandbox.tier();
@@ -7153,7 +7754,6 @@ async fn create_task_internal(
         None => (None, None, Vec::new()),
     };
 
-    let deps: Vec<WorkItemId> = req.depends_on.into_iter().map(WorkItemId).collect();
     let dep_ids_raw: Vec<u64> = deps.iter().map(|d| d.0).collect();
     let ts = now_ms();
     // F-12 / M1: Acquire `pending_dag_launches` -> `kernel` -> `chat_store` without EVER
@@ -7181,33 +7781,43 @@ async fn create_task_internal(
                 .map(|w| w.state != WorkState::Succeeded)
                 .unwrap_or(true)
         });
-        let wid = if will_be_blocked {
-            let recipe_digest = frozen_recipe
-                .as_ref()
-                .map(|r| r.recipe_hash)
-                .unwrap_or([0u8; 32]);
-            k.create_work_item_with_deferred_launch(
-                title.clone(),
-                target_ref.clone(),
-                trust,
-                deps,
-                (driver_list.len() as u32).max(3),
-                driver_list.len() as u32,
-                recipe_digest,
-                ts,
-            )
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
-        } else {
-            k.create_work_item(
-                title.clone(),
-                target_ref.clone(),
-                trust,
-                deps,
-                (driver_list.len() as u32).max(3),
-                ts,
-            )
-            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+        let candidates = driver_list.len() as u32;
+        let budget = match &plan_slot {
+            Some(slot) => k
+                .plan_share(slot.plan_id, slot.items_left, u64::from(candidates.max(3)))
+                .ok_or_else(|| {
+                    (
+                        StatusCode::CONFLICT,
+                        format!("dispatch plan {} is unknown", slot.plan_id),
+                    )
+                })?,
+            None => k.direct_budget(candidates.max(3)),
         };
+        if budget.spawns < u64::from(candidates) {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("BudgetExhausted: the plan cannot pay for {candidates} attempt(s)"),
+            ));
+        }
+        let recipe_digest = frozen_recipe
+            .as_ref()
+            .map(|r| r.recipe_hash)
+            .unwrap_or([0u8; 32]);
+        let wid = k
+            .create_root_work_item(
+                NewWorkItem {
+                    title: title.clone(),
+                    target_ref: target_ref.clone(),
+                    declared_trust: trust,
+                    dependencies: deps,
+                    budget,
+                    plan_id: plan_slot.as_ref().map(|slot| slot.plan_id),
+                    dispatch_origin: plan_slot.and_then(|slot| slot.dispatch_origin),
+                    deferred_launch: will_be_blocked.then_some((candidates, recipe_digest)),
+                },
+                ts,
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         if let Some(recipe) = frozen_recipe {
             k.set_work_item_recipe(wid, recipe)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -7329,7 +7939,7 @@ async fn create_task(
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     require_repo_binding_headers(&headers, &state).await?;
-    let outcome = create_task_internal(&state, req, false, None, None).await?;
+    let outcome = create_task_internal(&state, req, false, None, None, None).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "status": outcome.status,
@@ -7352,12 +7962,39 @@ async fn followup_attempt_internal(
     prompt: String,
     requested_driver: Option<String>,
     derived_trust: Option<TrustLevel>,
+    origin: FollowUpOrigin,
 ) -> Result<FollowUpOutcome, (StatusCode, String)> {
     reject_if_shutting_down(&state)?;
 
     let prompt = prompt.trim().to_string();
     if prompt.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "prompt must not be empty".to_string()));
+    }
+
+    // An interrupted attempt holds no lease, so the message becomes a resume with its own fences.
+    let interrupted = {
+        let k = state.kernel.lock().await;
+        interruption::current_target(&k, AttemptId(attempt_id))
+    };
+    if let Some(target) = interrupted {
+        let origin = match origin {
+            FollowUpOrigin::Human(session) => ResumeOrigin::Human(session),
+            FollowUpOrigin::BotMessage { session, bot } => ResumeOrigin::BotMessage { session, bot },
+            FollowUpOrigin::AutoDispatch => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("attempt {attempt_id} is interrupted; a schedule cannot resume it"),
+                ));
+            }
+        };
+        let req = ResumeRequest {
+            target,
+            origin,
+            note: Some(prompt),
+            note_trust: derived_trust,
+            driver: requested_driver,
+        };
+        return interruption::resume_attempt(state, req).await;
     }
 
     // F-03(D): Run state transition + driver spawn inside a detached task so HTTP client
@@ -7458,12 +8095,6 @@ async fn followup_attempt_internal(
         let admitted_tier = admitted_sandbox.tier();
         let admitted_iso = admitted_sandbox.capabilities();
 
-        let decision = AuthenticatedHumanDecision::from_verified_channel(
-            state.human_principal.clone(),
-            AuthMethod::IpcSessionSecret,
-        )
-        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
-
         let ts = now_ms();
         let (
             ws_id,
@@ -7481,8 +8112,25 @@ async fn followup_attempt_internal(
             let mut k = state.kernel.lock().await;
             // F-03: Re-check shutting_down inside kernel lock right before resuming follow-up.
             reject_if_shutting_down(&state)?;
+            let authority = match &origin {
+                FollowUpOrigin::Human(session) => DecisionAuthority::Human(
+                    session
+                        .decide(
+                            &state,
+                            &mut k,
+                            &arbiter::FollowUpAttempt {
+                                attempt_id: aid,
+                                instruction: prompt.clone(),
+                            },
+                        )
+                        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?,
+                ),
+                FollowUpOrigin::BotMessage { .. } | FollowUpOrigin::AutoDispatch => {
+                    DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch)
+                }
+            };
             let (ws_id, ws_path, session_ref, next_turn_id) = k
-                .resume_attempt_for_followup_with_trust(&decision, aid, &prompt, derived_trust, ts)
+                .resume_attempt_for_followup_with_trust(authority, aid, &prompt, derived_trust, ts)
                 .map_err(|e| match e {
                     KernelError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
                     other => (StatusCode::BAD_REQUEST, other.to_string()),
@@ -7637,10 +8285,16 @@ async fn followup_attempt(
     Path(attempt_id): Path<u64>,
     Json(req): Json<FollowUpRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
-    let outcome = followup_attempt_internal(state, attempt_id, req.prompt, req.driver, None).await?;
+    let session = ArbiterSession::authenticate(&headers, &state).await?;
+    let outcome = followup_attempt_internal(
+        state,
+        attempt_id,
+        req.prompt,
+        req.driver,
+        None,
+        FollowUpOrigin::Human(Arc::new(session)),
+    )
+    .await?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "attempt_id": outcome.attempt_id,
@@ -7856,14 +8510,22 @@ async fn start_readonly_review_for_attempt_inner(
     let admitted_tier = admitted_sandbox.tier();
     let admitted_iso = admitted_sandbox.capabilities();
 
-    {
-        let mut reviews = state.active_reviews.lock().await;
-        if !reviews.insert(attempt_id) {
-            return Err((
-                StatusCode::CONFLICT,
-                "a review is already running for this attempt".to_string(),
-            ));
-        }
+    // A review is a turn of the reviewed attempt's root budget (B11).
+    let review_turn = {
+        let mut k = state.kernel.lock().await;
+        k.admit_review_turn(aid, now_ms())
+            .map_err(|e| (StatusCode::CONFLICT, e.to_string()))?
+    };
+    let unused = TurnUsage {
+        tokens: Some(0),
+        ..TurnUsage::default()
+    };
+    if !state.active_reviews.lock().await.insert(attempt_id) {
+        settle_driver_turn(&mut *state.kernel.lock().await, aid, review_turn, unused);
+        return Err((
+            StatusCode::CONFLICT,
+            "a review is already running for this attempt".to_string(),
+        ));
     }
 
     // F-04(A) & F-04(3): Under `review_drivers` lock, re-verify we STILL own `Reviewing` AND
@@ -7885,6 +8547,7 @@ async fn start_readonly_review_for_attempt_inner(
         if !still_reviewing || cancel_requested {
             drop(review_drivers);
             state.active_reviews.lock().await.remove(&attempt_id);
+            settle_driver_turn(&mut *state.kernel.lock().await, aid, review_turn, unused);
             if still_reviewing && cancel_requested {
                 op_guard.complete_idle();
             } else {
@@ -7916,7 +8579,10 @@ async fn start_readonly_review_for_attempt_inner(
     let state_clone = state.clone();
     let reviewer_clone = reviewer_driver.clone();
     let reviewer_bot_id_clone = resolved_reviewer_bot_id.clone();
+    let settle_state = state.clone();
     tokio::spawn(async move {
+        let review_started = Instant::now();
+        let tokens: Option<u64> = async move {
         let mut review_op_guard = LiveProcessOpGuard::new(
             state_clone.attempt_ops.clone(),
             aid,
@@ -7984,7 +8650,7 @@ async fn start_readonly_review_for_attempt_inner(
             }
             state_clone.active_reviews.lock().await.remove(&attempt_id);
             review_op_guard.finish_confirmed_stopped();
-            return;
+            return Some(0);
         }
 
         let review_prompt = format!(
@@ -8006,7 +8672,7 @@ async fn start_readonly_review_for_attempt_inner(
             .await;
             state_clone.active_reviews.lock().await.remove(&attempt_id);
             review_op_guard.finish_confirmed_stopped();
-            return;
+            return Some(0);
         }
         // F-02: Include exact settings_path (literal + canonical) in reviewer sandbox deny-read set.
         let mut denied_read_paths = vec![state_dir, auth_repo];
@@ -8032,6 +8698,7 @@ async fn start_readonly_review_for_attempt_inner(
             kernel_port: Some(state_clone.bound_port),
             denied_read_paths,
             extra_writable_paths: Vec::new(),
+            read_only_paths: persistent_bot_dirs(&state_clone.settings_path),
             binary_override,
             keep_user_mcp,
             auto_system_proxy,
@@ -8075,7 +8742,7 @@ async fn start_readonly_review_for_attempt_inner(
                     .await;
                     state_clone.active_reviews.lock().await.remove(&attempt_id);
                     review_op_guard.finish_confirmed_stopped();
-                    return;
+                    return Some(0);
                 }
             }
         };
@@ -8091,13 +8758,13 @@ async fn start_readonly_review_for_attempt_inner(
                 .await;
                 state_clone.active_reviews.lock().await.remove(&attempt_id);
                 review_op_guard.finish_confirmed_stopped();
-                return;
+                return Some(0);
             }
         };
 
         // F-04(3): Enforce an internal wall-clock deadline (including inside the drain loop)
         // and honor cancel_rx so a hung/chatty reviewer always terminates cleanly.
-        let deadline = Instant::now() + Duration::from_secs(180);
+        let deadline = review_started + Duration::from_millis(review_turn.wall_ms);
         let mut saw_terminated = false;
         let mut was_cancelled = false;
         let mut timed_out = false;
@@ -8215,6 +8882,20 @@ async fn start_readonly_review_for_attempt_inner(
             .await;
             review_op_guard.finish_quarantined();
         }
+        handler.reported_tokens()
+        }
+        .await;
+        let usage = TurnUsage {
+            tokens,
+            active_wall_ms: review_started.elapsed().as_millis() as u64,
+            tree_oid: None,
+        };
+        settle_driver_turn(
+            &mut *settle_state.kernel.lock().await,
+            aid,
+            review_turn,
+            usage,
+        );
     });
 
     Ok((reviewer_driver, resolved_reviewer_bot_id))
@@ -8700,21 +9381,43 @@ async fn arbiter_command(
     headers: HeaderMap,
     Json(cmd): Json<KernelCommand>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
+    let session = ArbiterSession::authenticate(&headers, &state).await?;
 
-    let decision = AuthenticatedHumanDecision::from_verified_channel(
-        state.human_principal.clone(),
-        AuthMethod::IpcSessionSecret,
-    )
-    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+    let cmd = match cmd {
+        KernelCommand::ResumeInterrupted {
+            attempt_id,
+            interruption_id,
+            attempt_epoch,
+            instruction,
+        } => {
+            let req = ResumeRequest {
+                target: InterruptionTarget {
+                    attempt_id,
+                    interruption_id,
+                    attempt_epoch,
+                },
+                origin: ResumeOrigin::Human(Arc::new(session)),
+                note: instruction,
+                note_trust: None,
+                driver: None,
+            };
+            let out = interruption::resume_attempt(state, req).await?;
+            return Ok(Json(serde_json::json!({
+                "ok": true,
+                "attempt_id": out.attempt_id,
+                "turn_id": out.turn_id,
+                "driver": out.driver,
+            })));
+        }
+        other => other,
+    };
 
     // B2: Reject Steer/Abort/Approve/Reject commands targeting a WorkItem currently undergoing adoption.
     let target_attempt_for_cmd = match &cmd {
         KernelCommand::Steer { attempt_id, .. }
         | KernelCommand::Abort { attempt_id, .. }
-        | KernelCommand::ApproveOneShot { attempt_id, .. }
+        | KernelCommand::Approve { attempt_id, .. }
+        | KernelCommand::AbandonInterrupted { attempt_id, .. }
         | KernelCommand::CommentAndReject { attempt_id, .. } => Some(*attempt_id),
         _ => None,
     };
@@ -8734,6 +9437,10 @@ async fn arbiter_command(
                 ));
             }
         }
+    }
+
+    if authorization::handles(&cmd) {
+        return authorization::run(&state, &session, cmd).await;
     }
 
     // F-07, F-03 & F-04: On Abort, skip already-terminal attempts cleanly instead of reporting
@@ -8839,60 +9546,66 @@ async fn arbiter_command(
     let result = {
         let mut k = state.kernel.lock().await;
         match cmd {
-            KernelCommand::ApproveOneShot {
-                attempt_id,
-                request_id,
-                expires_at_ms,
-            } => k
-                .approve_one_shot(&decision, attempt_id, request_id, expires_at_ms, ts)
-                .map(|eid| serde_json::json!({ "ok": true, "effect_id": eid.0 })),
             KernelCommand::IssueScopedGrant {
+                work_item_id,
+                root_attempt_id,
                 action_class,
                 target_pattern,
                 max_uses,
                 expires_at_ms,
-            } => k
-                .issue_scoped_grant(
-                    &decision,
+                taint_ack,
+            } => {
+                let terms = arbiter::IssueScopedGrant {
+                    work_item_id,
+                    root_attempt_id,
                     action_class,
                     target_pattern,
                     max_uses,
                     expires_at_ms,
-                    ts,
-                )
-                .map(|gid| serde_json::json!({ "ok": true, "grant_id": gid.0 })),
-            KernelCommand::AmendPolicy {
-                expected_revision,
-                cap_after_bits,
-                scope_covered,
-                os_presence_verified,
-                summary,
-            } => {
-                let proof = PolicyAmendmentProof {
-                    old_revision: expected_revision,
-                    cap_before: ade_policy::CapSet::DEFAULT_LOCAL_SAFE,
-                    cap_after: ade_policy::CapSet(cap_after_bits),
-                    host_max: k.cap_tree.host_max(),
-                    scope_covered,
-                    respects_host_isolation: true,
-                    os_presence_verified,
+                    taint_ack,
                 };
-                k.amend_policy(&decision, &proof, summary, ts)
-                    .map(|rev| serde_json::json!({ "ok": true, "policy_revision": rev }))
+                session
+                    .decide(&state, &mut k, &terms)
+                    .and_then(|d| k.issue_scoped_grant(d, terms, ts))
+                    .map(|gid| serde_json::json!({ "ok": true, "grant_id": gid.0 }))
             }
+            KernelCommand::RevokeScopedGrant { grant_id } => session
+                .decide(&state, &mut k, &arbiter::RevokeScopedGrant { grant_id })
+                .and_then(|d| k.revoke_scoped_grant(d, grant_id, ts))
+                .map(|_| serde_json::json!({ "ok": true })),
             KernelCommand::CommentAndReject {
                 attempt_id,
                 request_id,
                 comment,
                 fail_attempt,
-            } => k
-                .comment_and_reject(&decision, attempt_id, request_id, comment, fail_attempt, ts)
+            } => session
+                .decide(
+                    &state,
+                    &mut k,
+                    &arbiter::CommentAndReject {
+                        attempt_id,
+                        request_id,
+                        comment: comment.clone(),
+                        fail_attempt,
+                    },
+                )
+                .and_then(|d| {
+                    k.comment_and_reject(d, attempt_id, request_id, comment, fail_attempt, ts)
+                })
                 .map(|_| serde_json::json!({ "ok": true })),
             KernelCommand::Steer {
                 attempt_id,
                 instruction,
-            } => k
-                .steer_attempt(&decision, attempt_id, instruction, ts)
+            } => session
+                .decide(
+                    &state,
+                    &mut k,
+                    &arbiter::SteerAttempt {
+                        attempt_id,
+                        instruction: instruction.clone(),
+                    },
+                )
+                .and_then(|d| k.steer_attempt(d, attempt_id, instruction, ts))
                 .map(|seq| serde_json::json!({ "ok": true, "command_seq": seq })),
             KernelCommand::Abort { attempt_id, .. } => {
                 // R1-08: Verify no newer turn started while awaiting stop (covers Reviewing too).
@@ -8938,12 +9651,16 @@ async fn arbiter_command(
                         })));
                     }
                 }
-                k.abort_attempt_with_stop_confirmation(
-                    &decision,
-                    attempt_id,
-                    abort_confirmed_stopped,
-                    ts,
-                )
+                session
+                    .decide(&state, &mut k, &arbiter::AbortAttempt { attempt_id })
+                    .and_then(|d| {
+                        k.abort_attempt_with_stop_confirmation(
+                            DecisionAuthority::Human(d),
+                            attempt_id,
+                            abort_confirmed_stopped,
+                            ts,
+                        )
+                    })
                 .map(|_| {
                     serde_json::json!({
                         "ok": true,
@@ -8951,46 +9668,78 @@ async fn arbiter_command(
                     })
                 })
             }
+            KernelCommand::ResumeInterrupted { .. }
+            | KernelCommand::Approve { .. }
+            | KernelCommand::AmendPolicy { .. }
+            | KernelCommand::CreateStandingRule { .. }
+            | KernelCommand::RevokeStandingRule { .. }
+            | KernelCommand::ConfirmRuleProposal { .. }
+            | KernelCommand::RejectRuleProposal { .. } => Err(KernelError::InvalidState(
+                "this command is handled before this point".to_string(),
+            )),
+            KernelCommand::AbandonInterrupted {
+                attempt_id,
+                interruption_id,
+                attempt_epoch,
+            } => session
+                .decide(
+                    &state,
+                    &mut k,
+                    &arbiter::AbandonInterrupted {
+                        attempt_id,
+                        interruption_id,
+                        attempt_epoch,
+                    },
+                )
+                .and_then(|d| {
+                    let target = InterruptionTarget {
+                        attempt_id,
+                        interruption_id,
+                        attempt_epoch,
+                    };
+                    k.abandon_interrupted(ResumeRequester::Human(d), target, ts)
+                })
+                .map(|_| serde_json::json!({ "ok": true })),
             KernelCommand::ResolveUnknownEffect {
                 effect_id,
                 mark_committed,
                 receipt_id,
-            } => match k.wal.get_effect_phase(effect_id) {
-                Ok(ade_proto::EffectPhase::Unknown) => {
-                    let to = if mark_committed {
-                        ade_proto::EffectPhase::Committed
-                    } else {
-                        ade_proto::EffectPhase::FailedProven
-                    };
-                    k.finalize_effect(
+            } => session
+                .decide(
+                    &state,
+                    &mut k,
+                    &arbiter::ResolveUnknownEffect {
                         effect_id,
-                        ade_proto::AttemptId(0),
-                        ade_proto::EffectPhase::Unknown,
-                        to,
-                        &receipt_id,
-                        ts,
-                    )
-                    .map(|_| serde_json::json!({ "ok": true }))
-                }
-                Ok(other) => Err(crate::error::KernelError::EffectNotDispatchable(
-                    effect_id.0,
-                    other,
-                )),
-                Err(e) => Err(e),
-            },
-            KernelCommand::TakeOverWorkspace {
-                workspace_id,
-                human_id,
-            } => k
-                .workspaces
-                .human_takeover(workspace_id, &human_id)
-                .map(|tree| serde_json::json!({ "ok": true, "prev_tree_oid": tree }))
-                .map_err(Into::into),
-            KernelCommand::ReturnWorkspace { workspace_id, .. } => k
-                .workspaces
-                .human_return(workspace_id)
-                .map(|rec| serde_json::json!({ "ok": true, "changed_paths": rec.changed_paths }))
-                .map_err(Into::into),
+                        mark_committed,
+                        receipt_id: receipt_id.clone(),
+                    },
+                )
+                .and_then(|d| {
+                    k.resolve_unknown_effect(d, effect_id, mark_committed, &receipt_id, ts)
+                })
+                .map(|_| serde_json::json!({ "ok": true })),
+            KernelCommand::TakeOverWorkspace { workspace_id } => session
+                .decide(&state, &mut k, &arbiter::TakeOverWorkspace { workspace_id })
+                .and_then(|d| k.take_over_workspace(d, workspace_id))
+                .map(|tree| serde_json::json!({ "ok": true, "prev_tree_oid": tree })),
+            KernelCommand::TopUpBudget {
+                work_item_id,
+                amounts,
+            } => session
+                .decide(
+                    &state,
+                    &mut k,
+                    &arbiter::TopUpRootBudget {
+                        work_item_id,
+                        amounts,
+                    },
+                )
+                .and_then(|d| k.top_up_budget(d, work_item_id, amounts, ts))
+                .map(|left| serde_json::json!({ "ok": true, "available_budget": left })),
+            KernelCommand::ReturnWorkspace { workspace_id, .. } => session
+                .decide(&state, &mut k, &arbiter::ReturnWorkspace { workspace_id })
+                .and_then(|d| k.return_workspace(d, workspace_id))
+                .map(|rec| serde_json::json!({ "ok": true, "changed_paths": rec.changed_paths })),
         }
     };
 
@@ -9005,9 +9754,7 @@ async fn open_editor(
     headers: HeaderMap,
     Json(req): Json<OpenEditorRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
+    let session = ArbiterSession::authenticate(&headers, &state).await?;
 
     // F-11: Explicit CLI `--editor` override takes precedence over persisted settings.
     let editor_cmd = if let Some(ref cli_ed) = state.cli_overrides.editor {
@@ -9033,9 +9780,17 @@ async fn open_editor(
             .path(req.workspace_id)
             .ok_or_else(|| (StatusCode::NOT_FOUND, "workspace not found".to_string()))?
             .to_path_buf();
+        // B08: an editor runs Git in this directory, so nothing a Bot could have planted in its
+        // config or hooks may be left.
+        ade_workspace::rebuild_git_control_files(&path)
+            .map_err(|e| (StatusCode::CONFLICT, format!("unsafe workspace: {e}")))?;
         if is_takeover {
-            k.workspaces
-                .human_takeover(req.workspace_id, &state.human_principal)
+            let payload = arbiter::TakeOverWorkspace {
+                workspace_id: req.workspace_id,
+            };
+            session
+                .decide(&state, &mut k, &payload)
+                .and_then(|d| k.take_over_workspace(d, req.workspace_id))
                 .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         }
         path
@@ -10063,18 +10818,8 @@ async fn bot_append_memory(
     store
         .ensure_safe_for_repo(&auth_repo)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let cur = store
-        .read_file(&bot_id, "MEMORY.md", None)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .content
-        .unwrap_or_default();
-    let combined = if cur.trim().is_empty() {
-        format!("{trimmed}\n")
-    } else {
-        format!("{}\n\n{trimmed}\n", cur.trim_end())
-    };
     let fc = store
-        .write_text_file(&bot_id, "MEMORY.md", &combined)
+        .append_memory(&bot_id, &[trimmed.to_string()], &MemoryAuthor::Human)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if let Some(ch) = event_channel {
         {
@@ -10757,11 +11502,46 @@ fn default_chat_sandbox_tier(bot_tier: &str, force_mock: bool) -> String {
     }
 }
 
+/// Digest of what a dispatch plan does, independent of its execution status.
+fn dispatch_plan_digest(plan: &DispatchPlanRecord) -> [u8; 32] {
+    let steps: Vec<_> = plan
+        .steps
+        .iter()
+        .map(|s| {
+            serde_json::json!([
+                s.step_index,
+                s.bot_id,
+                s.driver,
+                s.action,
+                s.title,
+                s.prompt,
+                s.depends_on_steps,
+                s.best_of_n,
+                s.target_attempt_id,
+                s.project_name,
+            ])
+        })
+        .collect();
+    let body = serde_json::json!([plan.mode, plan.derived_trust, steps]).to_string();
+    let mut h = Sha256::new();
+    h.update(b"ADE-DISPATCH-PLAN-V1\0");
+    h.update(body.as_bytes());
+    h.finalize().into()
+}
+
+/// Bot that speaks in a channel: the Bot of a direct chat, the SuperAgent everywhere else.
+fn dispatcher_bot(channel_id: &str) -> BotId {
+    channel_id
+        .strip_prefix("bot:")
+        .map_or_else(BotId::superagent, |id| BotId(id.to_string()))
+}
+
 async fn execute_dispatch_plan(
     state: &AppState,
     channel_id: &str,
     plan: &mut DispatchPlanRecord,
     force_mock: bool,
+    origin: FollowUpOrigin,
 ) -> (Vec<u64>, Vec<u64>) {
     let settings_snap = state.settings.read().await.clone();
     // F-03: Re-resolve current channel candidates live (guards both initial dispatch AND /confirm
@@ -10854,11 +11634,75 @@ async fn execute_dispatch_plan(
     } else {
         None
     };
+    // B13: all work items of this plan share one total, fixed before the first one exists.
+    let pays = |s: &crate::chat::DispatchStepRecord| {
+        s.action == DispatchAction::CreateWorkItem && s.status != DispatchStepStatus::Failed
+    };
+    let mut items_left = plan.steps.iter().filter(|s| pays(s)).count() as u64;
+    let accepted_plan: Option<Result<(u64, Option<DispatchOrigin>), String>> = if items_left == 0 {
+        None
+    } else {
+        let plan_digest = dispatch_plan_digest(plan);
+        let mut k = state.kernel.lock().await;
+        let owner_bot_id = dispatcher_bot(channel_id);
+        let accepted = (|| {
+            let (authority, origin_command_id) = match &origin {
+                FollowUpOrigin::Human(session) => {
+                    let command = arbiter::AcceptDispatchPlan { plan_digest };
+                    let decision = session.decide(state, &mut k, &command)?;
+                    let id = decision.command_id();
+                    (DecisionAuthority::Human(decision), Some(id))
+                }
+                FollowUpOrigin::BotMessage { session, bot } => {
+                    let message = arbiter::MessageBot {
+                        bot_id: bot.clone(),
+                        message_digest: plan_digest,
+                    };
+                    let id = session.decide(state, &mut k, &message)?.command_id();
+                    let authority = DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch);
+                    (authority, Some(id))
+                }
+                FollowUpOrigin::AutoDispatch => (
+                    DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch),
+                    None,
+                ),
+            };
+            let plan_id = k.accept_dispatch_plan(authority, plan_digest, now_ms())?;
+            let dispatch_origin = origin_command_id.map(|origin_command_id| DispatchOrigin {
+                plan_id,
+                owner_bot_id,
+                owner_work_item_id: None,
+                origin_command_id,
+                plan_digest,
+            });
+            Ok::<_, KernelError>((plan_id, dispatch_origin))
+        })();
+        Some(accepted.map_err(|e| e.to_string()))
+    };
     for step in &mut plan.steps {
         // R2-02: Never dispatch or reset steps that already failed budget preflight.
         if step.status == DispatchStepStatus::Failed {
             continue;
         }
+        let plan_slot = if step.action == DispatchAction::CreateWorkItem {
+            let slot_items = items_left;
+            items_left = items_left.saturating_sub(1);
+            match &accepted_plan {
+                Some(Ok((plan_id, dispatch_origin))) => Some(PlanSlot {
+                    plan_id: *plan_id,
+                    dispatch_origin: dispatch_origin.clone(),
+                    items_left: slot_items,
+                }),
+                Some(Err(err)) => {
+                    step.status = DispatchStepStatus::Failed;
+                    step.error = Some(err.clone());
+                    continue;
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         if step.action != DispatchAction::DirectReply {
             let Some(bot_cfg) = live_candidates.iter().find(|b| b.id == step.bot_id) else {
                 step.status = DispatchStepStatus::Failed;
@@ -11025,6 +11869,7 @@ async fn execute_dispatch_plan(
                     step.prompt.clone(),
                     drv_opt,
                     parse_derived_trust(plan.derived_trust.as_deref()),
+                    origin.clone(),
                 )
                 .await
                 {
@@ -11149,6 +11994,7 @@ async fn execute_dispatch_plan(
                     force_mock,
                     Some(channel_id),
                     pre_contract_id.as_deref(),
+                    plan_slot,
                 )
                 .await
                 {
@@ -11697,9 +12543,7 @@ async fn adopt_work_item_option(
     Path(work_item_id): Path<u64>,
     Json(req): Json<AdoptOptionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
+    let session = ArbiterSession::authenticate(&headers, &state).await?;
     reject_if_shutting_down(&state)?;
 
     // B3: Reject blank expected_repo_path explicitly.
@@ -11984,11 +12828,20 @@ async fn adopt_work_item_option(
         }
         let priv_out = priv_opt.unwrap();
 
-        let decision = AuthenticatedHumanDecision::from_verified_channel(
-            state.human_principal.clone(),
-            AuthMethod::IpcSessionSecret,
-        )
-        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+        let decision = session
+            .decide(
+                &state,
+                &mut *state.kernel.lock().await,
+                &arbiter::AdoptOption {
+                    work_item_id: wid,
+                    attempt_id: win_aid,
+                },
+            )
+            .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?;
+        // Losing siblings are cancelled by the kernel as a consequence of this command.
+        let superseded_by = KernelCleanupReason::SiblingSuperseded {
+            command_id: decision.command_id(),
+        };
 
         // M2: Mark side-effects started on winner and all fenced siblings BEFORE first cancel.
         win_op_guard.mark_side_effects_started();
@@ -12110,7 +12963,7 @@ async fn adopt_work_item_option(
                     );
                 };
                 match k.adopt_attempt_non_code(
-                    &decision,
+                    decision,
                     win_aid,
                     &live_tree,
                     &live_tree,
@@ -12170,14 +13023,19 @@ async fn adopt_work_item_option(
                             .insert(sib, AttemptOpState::UnknownQuarantined);
                         k = state.kernel.lock().await;
                         let _ = k.abort_attempt_with_stop_confirmation(
-                            &decision,
+                            DecisionAuthority::Kernel(superseded_by),
                             sib,
                             false,
                             now_ms(),
                         );
                         continue;
                     }
-                    match k.abort_attempt_with_stop_confirmation(&decision, sib, true, now_ms()) {
+                    match k.abort_attempt_with_stop_confirmation(
+                        DecisionAuthority::Kernel(superseded_by),
+                        sib,
+                        true,
+                        now_ms(),
+                    ) {
                         Ok(()) => {
                             if let Some(ws_id) =
                                 k.attempts.get(&sib).and_then(|a| a.workspace_id)
@@ -12456,15 +13314,26 @@ async fn chat_get_state(
     Ok(Json(build_chat_state_response(&state).await))
 }
 
+/// Request extension set by the scheduler, which shares this route. HTTP clients cannot set it, so
+/// a scheduled message never counts as sent by a human.
+#[derive(Clone, Copy)]
+pub(crate) struct ScheduledMessage;
+
 async fn chat_post_message(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(channel_id): Path<String>,
+    scheduled: Option<axum::Extension<ScheduledMessage>>,
     Json(req): Json<PostChatMessageRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
+    let session = ArbiterSession::authenticate(&headers, &state).await?;
+    let origin = match scheduled {
+        Some(_) => FollowUpOrigin::AutoDispatch,
+        None => FollowUpOrigin::BotMessage {
+            session: Arc::new(session),
+            bot: dispatcher_bot(&channel_id),
+        },
+    };
     reject_if_shutting_down(&state)?;
 
     validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -12475,7 +13344,7 @@ async fn chat_post_message(
     )?;
     // Detached so a dropped connection cannot stop dispatch halfway and leave WorkItems without a
     // reply. Clients stop a pending request through `/messages/cancel` instead.
-    tokio::spawn(process_chat_message(state, channel_id, req, guard))
+    tokio::spawn(process_chat_message(state, channel_id, req, guard, origin))
         .await
         .map_err(|e| {
             (
@@ -12554,6 +13423,7 @@ async fn process_chat_message(
     channel_id: String,
     req: PostChatMessageRequest,
     guard: ChatRequestGuard,
+    origin: FollowUpOrigin,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let content = req.content.trim().to_string();
     if content.is_empty() && req.attachments.is_empty() {
@@ -12881,8 +13751,14 @@ async fn process_chat_message(
             (true, Vec::new(), Vec::new())
         } else {
             let (wids, aids) =
-                execute_dispatch_plan(&state, &channel_id, &mut plan_out.plan, req.force_mock)
-                    .await;
+                execute_dispatch_plan(
+                    &state,
+                    &channel_id,
+                    &mut plan_out.plan,
+                    req.force_mock,
+                    origin,
+                )
+                .await;
             (false, wids, aids)
         };
 
@@ -12931,9 +13807,7 @@ async fn chat_confirm_message(
     Path(message_id): Path<u64>,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
+    let session = ArbiterSession::authenticate(&headers, &state).await?;
     reject_if_shutting_down(&state)?;
 
     let req: ConfirmChatMessageRequest = if body.is_empty() {
@@ -13032,8 +13906,15 @@ async fn chat_confirm_message(
             .steps
             .iter()
             .all(|s| s.driver == "mock" && !plan.steps.is_empty());
-    let (linked_wids, linked_aids) =
-        execute_dispatch_plan(&state, &channel_id, &mut plan, effective_force_mock).await;
+    // The human confirmed these exact steps, so each follow-up is that human's command.
+    let (linked_wids, linked_aids) = execute_dispatch_plan(
+        &state,
+        &channel_id,
+        &mut plan,
+        effective_force_mock,
+        FollowUpOrigin::Human(Arc::new(session)),
+    )
+    .await;
     let summary_text = summarize_dispatch_reply(&plan, false, None);
 
     // Phase 2: Persist final dispatch results; on save error, roll back ONLY message `message_id`
@@ -13405,6 +14286,15 @@ pub fn build_router(state: AppState) -> Router {
             post(review_attempt),
         )
         .route("/api/v1/arbiter/command", post(arbiter_command))
+        .route(
+            "/api/v1/arbiter/attempts/{attempt_id}/interruption",
+            get(interruption::get_interruption),
+        )
+        .route(
+            "/api/v1/arbiter/attempts/{attempt_id}/approval-card",
+            get(authorization::get_card),
+        )
+        .route("/api/v1/arbiter/rules", get(authorization::get_rules))
         .route("/api/v1/arbiter/open-editor", post(open_editor))
         // Wave E: Ephemeral per-turn CLI worker-bridge endpoints (256-bit single-use token auth)
         .route(
@@ -14141,6 +15031,9 @@ async fn sync_search_index_if_stale(state: &AppState) {
                     }
                     if let Ok(fc) = ws_store.read_file(&bot.id, &entry.rel_path, persona_opt) {
                         if let Some(body) = fc.content {
+                            let trust = ws_store
+                                .memory_trust(&bot.id, &entry.rel_path, &body)
+                                .unwrap_or(TrustLevel::InternalDerived);
                             docs.push(SearchDocument {
                                 doc_id: format!("botfile:{}:{}", bot.id, entry.rel_path),
                                 kind: "bot_file".into(),
@@ -14151,7 +15044,7 @@ async fn sync_search_index_if_stale(state: &AppState) {
                                 body,
                                 source_path: entry.rel_path,
                                 updated_at_ms: entry.updated_at_ms,
-                                trust: "internal_derived".to_string(),
+                                trust: trust_label(trust).to_string(),
                             });
                         }
                     }
@@ -14207,7 +15100,7 @@ mod tests {
     use super::*;
     use tower::ServiceExt;
 
-    const TEST_PORT: u16 = 49_390;
+    pub(super) const TEST_PORT: u16 = 49_390;
 
     fn run_git(dir: &FsPath, args: &[&str]) {
         let status = std::process::Command::new("git")
@@ -14219,7 +15112,7 @@ mod tests {
         assert!(status.success(), "git {args:?} failed");
     }
 
-    fn test_state(tmp: &tempfile::TempDir) -> AppState {
+    pub(super) fn test_state(tmp: &tempfile::TempDir) -> AppState {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         run_git(&repo, &["init", "-b", "main"]);
@@ -14254,7 +15147,7 @@ mod tests {
     }
 
     /// Creates a work item and returns its ID with `attempts` spawned attempts.
-    async fn seed_work_item(state: &AppState, attempts: usize) -> (u64, Vec<AttemptId>) {
+    pub(super) async fn seed_work_item(state: &AppState, attempts: usize) -> (u64, Vec<AttemptId>) {
         let mut k = state.kernel.lock().await;
         let wid = k
             .create_work_item(
@@ -14275,7 +15168,7 @@ mod tests {
         (wid.0, ids)
     }
 
-    async fn register_bridge(
+    pub(super) async fn register_bridge(
         state: &AppState,
         attempt_id: AttemptId,
         bot_id: Option<String>,
@@ -14305,7 +15198,7 @@ mod tests {
         )
     }
 
-    async fn read_json(resp: Response) -> (StatusCode, serde_json::Value) {
+    pub(super) async fn read_json(resp: Response) -> (StatusCode, serde_json::Value) {
         let status = resp.status();
         let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
             .await
@@ -14317,7 +15210,7 @@ mod tests {
     }
 
     /// Calls a bridge tool over HTTP and returns `(is_error, text)`.
-    async fn call_tool(
+    pub(super) async fn call_tool(
         state: &AppState,
         token: &str,
         name: &str,
@@ -14350,7 +15243,7 @@ mod tests {
         )
     }
 
-    async fn tool_ok(
+    pub(super) async fn tool_ok(
         state: &AppState,
         token: &str,
         name: &str,
@@ -14362,7 +15255,7 @@ mod tests {
     }
 
     /// Sends an arbiter-authenticated POST with valid repo-binding headers.
-    async fn post_arbiter(
+    pub(super) async fn post_arbiter(
         state: &AppState,
         uri: &str,
         body: serde_json::Value,
@@ -14487,6 +15380,257 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    /// Root attempt in `Executing` with saved launch settings but no driver.
+    async fn executing(state: &AppState, driver: &str) -> AttemptId {
+        let (_, ids) = seed_work_item(state, 1).await;
+        let mut k = state.kernel.lock().await;
+        let (ws_id, path) = k.start_attempt(ids[0], 102).unwrap();
+        save_launch(state, &mut k, ids[0], driver, ws_id, &path).await;
+        ids[0]
+    }
+
+    async fn save_launch(
+        state: &AppState,
+        k: &mut Kernel,
+        aid: AttemptId,
+        driver: &str,
+        ws_id: WorkspaceId,
+        path: &FsPath,
+    ) {
+        let meta: AttemptRuntimeMeta = serde_json::from_value(serde_json::json!({
+            "attempt_id": aid.0,
+            "work_item_id": k.attempts[&aid].work_item_id.0,
+            "title": "t",
+            "prompt": "p",
+            "driver": driver,
+            "sandbox_tier": sandbox_tier_label(SandboxTier::LocalTrusted),
+            "workspace_id": ws_id.0,
+            "workspace_path": path,
+            "session_id": null,
+            "turns_used": 0,
+            "started_at_ms": 1,
+            "elapsed_ms": 0,
+            "verify_program": null,
+            "verify_args": [],
+        }))
+        .unwrap();
+        state.attempt_meta.write().await.insert(aid.0, meta.clone());
+        interruption::note_launch(k, aid, &LaunchNote { meta, auto_review: false });
+    }
+
+    fn interrupt_long_ago(k: &mut Kernel, aid: AttemptId) -> InterruptionTarget {
+        let cause = interruption::turn_cause(InterruptionReason::DriverExited, Some(1), None, "raw");
+        k.interrupt_attempt(aid, cause, None, true, now_ms() - 3_600_000).unwrap();
+        interruption::current_target(k, aid).unwrap()
+    }
+
+    async fn wait_for(state: &AppState, aid: AttemptId, want: AttemptState) {
+        for _ in 0..200 {
+            if state.kernel.lock().await.attempts[&aid].state == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let k = state.kernel.lock().await;
+        panic!("attempt is {:?}, expected {want:?}", k.attempts[&aid].state);
+    }
+
+    #[tokio::test]
+    async fn failed_driver_is_interrupted_and_a_human_command_resumes_it() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let cli = tmp.path().join("claude");
+        std::fs::write(&cli, "#!/bin/sh\necho 'boom detail' >&2\nexit 3\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        state.settings.write().await.claude_bin = cli.to_string_lossy().to_string();
+        let aid = executing(&state, "claude").await;
+        let target = interrupt_long_ago(&mut *state.kernel.lock().await, aid);
+
+        let resume = |t: InterruptionTarget| {
+            serde_json::json!({
+                "kind": "ResumeInterrupted",
+                "attempt_id": t.attempt_id.0,
+                "interruption_id": t.interruption_id.0,
+                "attempt_epoch": t.attempt_epoch.0,
+                "instruction": "try again",
+            })
+        };
+        let (status, body) = post_arbiter(&state, "/api/v1/arbiter/command", resume(target)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The fake CLI exits with 3, so the resumed turn ends in a new interruption.
+        let next = {
+            let mut found = None;
+            for _ in 0..200 {
+                let k = state.kernel.lock().await;
+                found = interruption::current_target(&k, aid)
+                    .filter(|t| t.interruption_id != target.interruption_id);
+                if found.is_some() {
+                    break;
+                }
+                drop(k);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            found.expect("the failed turn must be interrupted")
+        };
+        {
+            let k = state.kernel.lock().await;
+            let fact = k.current_interruption(aid).unwrap();
+            assert_eq!(fact.observed.exit_status, Some(3));
+            assert_eq!(fact.resume_count, 1);
+            assert!(k.interruption_evidence(fact).unwrap().unwrap().contains("boom detail"));
+        }
+        let Json(views) = query_views(State(state.clone())).await;
+        assert_eq!(views.interruptions[&aid.0].interruption_id, next.interruption_id);
+
+        let (status, body) = post_arbiter(&state, "/api/v1/arbiter/command", resume(target)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let abandon = serde_json::json!({
+            "kind": "AbandonInterrupted",
+            "attempt_id": aid.0,
+            "interruption_id": next.interruption_id.0,
+            "attempt_epoch": next.attempt_epoch.0,
+        });
+        let (status, body) = post_arbiter(&state, "/api/v1/arbiter/command", abandon).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        wait_for(&state, aid, AttemptState::Failed).await;
+    }
+
+    #[tokio::test]
+    async fn parent_resumes_its_child_through_the_bridge() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let parent = executing(&state, "mock").await;
+        let stranger = executing(&state, "mock").await;
+        let child = {
+            let mut k = state.kernel.lock().await;
+            let c = k.spawn_child_attempt(parent, CapSet::DEFAULT_LOCAL_SAFE, 200).unwrap();
+            let (ws_id, path) = k.start_attempt(c, 201).unwrap();
+            save_launch(&state, &mut k, c, "mock", ws_id, &path).await;
+            state.attempt_meta.write().await.remove(&c.0);
+            interrupt_long_ago(&mut k, c);
+            k.resume_parent_from_children(parent, 202).unwrap();
+            for a in [parent, stranger] {
+                k.bind_active_turn(a, TurnId(1), 1).unwrap();
+            }
+            c
+        };
+        let (foreign, _g1) = register_bridge(&state, stranger, None).await;
+        let (token, _g2) = register_bridge(&state, parent, None).await;
+
+        let none = tool_ok(&state, &foreign, "read_interruptions", serde_json::json!({})).await;
+        assert_eq!(none["interruptions"], serde_json::json!([]));
+        let mine = tool_ok(&state, &token, "read_interruptions", serde_json::json!({})).await;
+        let item = &mine["interruptions"][0];
+        assert_eq!(item["attempt_id"], child.0);
+        assert!(!item.to_string().contains("raw"));
+
+        let args = serde_json::json!({
+            "attempt_id": child.0,
+            "interruption_id": item["interruption_id"],
+            "note": "use smaller steps",
+        });
+        let (is_error, text) =
+            call_tool(&state, &foreign, "resume_interrupted", args.clone()).await;
+        assert!(is_error && text.contains("NotOwnerOfTarget"), "{text}");
+        tool_ok(&state, &token, "resume_interrupted", args).await;
+        wait_for(&state, child, AttemptState::Returned).await;
+        let mut k = state.kernel.lock().await;
+        assert!(k.yield_to_resumed_children(parent, now_ms()).unwrap());
+        assert_eq!(k.resume_parent_from_children(parent, now_ms()).unwrap().children.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn only_the_bot_that_dispatched_resumes_from_a_chat_message() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let digest = [3; 32];
+        let session = {
+            let k = state.kernel.lock().await;
+            let (repo_instance, mount_generation) = k.repo_binding();
+            Arc::new(ArbiterSession {
+                presented_token: state.session_token.to_string(),
+                repo_instance: repo_instance.as_str().to_string(),
+                mount_generation,
+            })
+        };
+        let aid = {
+            let mut k = state.kernel.lock().await;
+            let command_id = k.allocate_command_id();
+            let authority = DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch);
+            let plan_id = k.accept_dispatch_plan(authority, digest, 5).unwrap();
+            let item = NewWorkItem {
+                title: "t".into(),
+                target_ref: k.default_target_ref().clone(),
+                declared_trust: TrustLevel::HumanAuthored,
+                dependencies: vec![],
+                budget: k.plan_share(plan_id, 1, 3).unwrap(),
+                plan_id: Some(plan_id),
+                dispatch_origin: Some(DispatchOrigin {
+                    plan_id,
+                    owner_bot_id: dispatcher_bot("group:g"),
+                    owner_work_item_id: None,
+                    origin_command_id: command_id,
+                    plan_digest: digest,
+                }),
+                deferred_launch: None,
+            };
+            let wid = k.create_root_work_item(item, 6).unwrap();
+            let aid = k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 7).unwrap();
+            let (ws_id, path) = k.start_attempt(aid, 8).unwrap();
+            save_launch(&state, &mut k, aid, "mock", ws_id, &path).await;
+            interrupt_long_ago(&mut k, aid);
+            aid
+        };
+        let send = |origin| {
+            followup_attempt_internal(state.clone(), aid.0, "continue".into(), None, None, origin)
+        };
+        let from = |channel: &str| FollowUpOrigin::BotMessage {
+            session: session.clone(),
+            bot: dispatcher_bot(channel),
+        };
+        let refused = send(FollowUpOrigin::AutoDispatch).await.err().unwrap();
+        assert_eq!(refused.0, StatusCode::CONFLICT);
+        let refused = send(from("bot:bot-ui")).await.err().unwrap();
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+        assert!(send(from("superagent")).await.is_ok());
+        wait_for(&state, aid, AttemptState::WaitingHuman).await;
+        let k = state.kernel.lock().await;
+        assert!(k.current_interruption(aid).is_none(), "the mock turn finished");
+    }
+
+    #[tokio::test]
+    async fn restart_interrupts_attempts_whose_driver_is_gone() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let gone = executing(&state, "mock").await;
+        let unknown = executing(&state, "mock").await;
+        {
+            let mut k = state.kernel.lock().await;
+            interruption::note_process(&mut k, gone, &DriverProcess::InHost);
+            interruption::note_process(&mut k, unknown, &DriverProcess::Unidentified);
+        }
+        drop(state);
+        let kernel = Kernel::new(
+            ade_proto::RepoId(1),
+            tmp.path().join("repo"),
+            &tmp.path().join("state"),
+            ade_workspace::CloneStrategy::CowLocalNoHardlinks,
+            2,
+        )
+        .unwrap();
+        let token = generate_session_token();
+        let state = AppState::new(kernel, token, TEST_PORT, "echo".into(), "alice".into());
+        assert_eq!(state.attempt_meta.read().await[&gone.0].driver, "mock");
+        let k = state.kernel.lock().await;
+        assert!(k.current_interruption(gone).is_some());
+        assert!(k.current_interruption(unknown).is_none());
+        assert_eq!(k.attempts[&unknown].state, AttemptState::WaitingHuman);
     }
 
     #[tokio::test]

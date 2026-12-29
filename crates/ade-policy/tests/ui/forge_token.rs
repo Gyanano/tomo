@@ -1,5 +1,5 @@
 use ade_policy::ApprovalToken;
-use ade_proto::{AttemptEpoch, AttemptId, RequestId, TokenId};
+use ade_proto::{AttemptEpoch, AttemptId, PolicyDeps, RequestId, TokenId};
 
 fn main() {
     let _ = ApprovalToken {
@@ -9,7 +9,7 @@ fn main() {
         request_id: RequestId(1),
         manifest_digest: [0; 32],
         fence: 1,
-        policy_revision: 1,
+        policy_deps: PolicyDeps::unknown(),
         expires_at_ms: 9999,
         _private: (),
     };

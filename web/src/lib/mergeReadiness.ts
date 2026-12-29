@@ -1,6 +1,7 @@
 import type { TranslationKey } from "./i18n";
 import {
   getAttemptDiff,
+  getAttemptInterruption,
   getAttemptPendingAttention,
   isAttemptReviewing,
   isNoCodeAttempt,
@@ -24,6 +25,8 @@ export interface MergeReadinessInput {
   workState?: string | null;
   driverState?: string | null;
   isReviewing?: boolean;
+  /** The kernel refuses both decisions until the attempt is resumed or abandoned. */
+  isInterrupted?: boolean;
   hasPendingApproval?: boolean;
   isNoCode?: boolean;
 }
@@ -73,6 +76,7 @@ export function getMergeReadiness(
     return blocked("merge.reasonInProgress");
   }
   if (driver === "unknown") return blocked("human.recoveryUnknown");
+  if (input.isInterrupted) return blocked("human.interrupted");
   if (input.hasPendingApproval) return blocked("merge.reasonApproval");
   if (attempt !== "waitinghuman" && attempt !== "executing") {
     return blocked("merge.reasonNotReady");
@@ -115,5 +119,6 @@ export function getAttemptMergeReadiness(
       (item) => typeof item.attention.request_id === "number",
     ),
     isNoCode: isNoCodeAttempt(diff),
+    isInterrupted: getAttemptInterruption(views, attemptId) !== null,
   });
 }

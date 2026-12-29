@@ -1,0 +1,13 @@
+{"schema_version":4,"seq_id":1,"action_name":"AcquireLease","work_item_id":100,"attempt_id":1,"attempt_epoch":1,"tree_id":1,"fencing_token":1,"base_oid":"h0","execution_trust":"InternalDerived","state_revision_to":1}
+{"schema_version":4,"seq_id":2,"action_name":"StandingRuleCreated","principal_kind":"Human","auth_method":"Presence","command_id":"cmd-1","origin_mount_generation":1,"transaction_id":"tx-1","rule_id":"r1","rule_classes":["K1b"],"origin":"RulesPage","bots":"One"}
+{"schema_version":4,"seq_id":3,"action_name":"PolicyAmended","principal_kind":"Human","auth_method":"Presence","command_id":"cmd-1","origin_mount_generation":1,"transaction_id":"tx-1","old_revision":1,"new_revision":2,"changed_sections":["Rule(r1)"]}
+{"schema_version":4,"seq_id":4,"action_name":"PolicyDecisionApplied","principal_kind":"Policy","attempt_id":1,"decision_kind":"ExecuteStandingRule","rule_id":"r1","action_classes":["K1b"],"protected_hit":false,"authorization_source":"Rule","policy_deps_digest":"d1","effect_id":1}
+{"schema_version":4,"seq_id":5,"action_name":"DispatchEffect","effect_id":1}
+{"schema_version":4,"seq_id":6,"action_name":"EffectCommitted","principal_kind":"Kernel","effect_id":1}
+{"schema_version":4,"seq_id":7,"action_name":"PolicyDecisionApplied","principal_kind":"Policy","attempt_id":1,"decision_kind":"ExecuteStandingRule","rule_id":"r1","action_classes":["K1b"],"protected_hit":false,"authorization_source":"Rule","policy_deps_digest":"d1","effect_id":2}
+{"schema_version":4,"seq_id":8,"action_name":"StandingRuleRevoked","principal_kind":"Human","auth_method":"Session","command_id":"cmd-2","origin_mount_generation":1,"transaction_id":"tx-2","rule_id":"r1"}
+{"schema_version":4,"seq_id":9,"action_name":"PolicyAmended","principal_kind":"Human","auth_method":"Session","command_id":"cmd-2","origin_mount_generation":1,"transaction_id":"tx-2","old_revision":2,"new_revision":3,"changed_sections":["Rule(r1)"]}
+{"schema_version":4,"seq_id":10,"action_name":"EffectCancelledBeforeDispatch","principal_kind":"Kernel","effect_id":2}
+{"schema_version":4,"seq_id":11,"action_name":"SubmitCandidate","attempt_id":1,"attempt_epoch":1,"candidate_oid":"c1","state_revision_to":2}
+{"schema_version":4,"seq_id":12,"action_name":"VerifyPassed","attempt_id":1,"attempt_epoch":1,"base_oid":"h0","candidate_oid":"c1","verified_oid":"c1","verify_outcome":"Passed","state_revision_to":3}
+{"schema_version":4,"seq_id":13,"action_name":"MergeCasCommitted","attempt_id":1,"attempt_epoch":1,"old_oid":"h0","new_oid":"c1","completion_kind":"VerifiedMerge","state_revision_to":4}

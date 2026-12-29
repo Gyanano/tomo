@@ -1,15 +1,15 @@
 error[E0382]: use of moved value: `tok`
-  --> tests/ui/token_double_move.rs:24:13
-   |
-22 |     let tok = mint_token(&d, 1, &m, 100);
-   |         --- move occurs because `tok` has type `ApprovalToken`, which does not implement the `Copy` trait
-23 |     let _ = tok.consume(&m, 10);
-   |                 --------------- `tok` moved due to this method call
-24 |     let _ = tok.consume(&m, 10); // ERROR: use of moved value
-   |             ^^^ value used here after move
-   |
-note: `ApprovalToken::consume` takes ownership of the receiver `self`, which moves `tok`
-  --> src/policy.rs
-   |
-   |         self,
-   |         ^^^^
+ --> tests/ui/token_double_move.rs:5:13
+  |
+3 | fn consume_twice(tok: ApprovalToken, m: &ActionManifest) {
+  |                  --- move occurs because `tok` has type `ade_phase0_verify::policy::ApprovalToken`, which does not implement the `Copy` trait
+4 |     let _ = tok.consume(m, 10);
+  |                 -------------- `tok` moved due to this method call
+5 |     let _ = tok.consume(m, 10); // ERROR: use of moved value
+  |             ^^^ value used here after move
+  |
+note: `ade_phase0_verify::policy::ApprovalToken::consume` takes ownership of the receiver `self`, which moves `tok`
+ --> src/policy.rs
+  |
+  |         self,
+  |         ^^^^

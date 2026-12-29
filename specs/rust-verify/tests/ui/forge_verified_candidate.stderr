@@ -1,4 +1,4 @@
-error[E0451]: fields `base_oid`, `candidate_oid`, `tree_oid`, `policy_revision`, `evidence_ref` and `_priv` of struct `VerifiedCandidate` are private
+error[E0451]: fields `base_oid`, `candidate_oid`, `tree_oid`, `policy_revision`, `evidence_ref` and `_priv` of struct `ade_phase0_verify::credentials::VerifiedCandidate` are private
   --> tests/ui/forge_verified_candidate.rs:5:9
    |
  4 |     let _ = VerifiedCandidate {

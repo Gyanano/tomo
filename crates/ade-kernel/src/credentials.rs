@@ -1,48 +1,46 @@
 use ade_policy::{ApprovalToken, PolicyError};
 use ade_proto::{
-    ActionManifest, AttemptEpoch, AttemptId, RepoId, TargetRef, TerminalVerifyOutcome, WorkItemId,
+    ActionManifest, AttemptEpoch, AttemptId, PolicyDeps, RepoId, TargetRef, TerminalVerifyOutcome,
+    WorkItemId,
 };
 use ade_workspace::ExclusiveWorktreeLease;
+
+/// Exact object one verification run judged. The proof keeps all of it, so a result cannot be
+/// credited to another attempt, work item, commit or tree (T1, T7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CandidateBinding {
+    pub attempt_id: AttemptId,
+    pub work_item_id: WorkItemId,
+    pub repo_id: RepoId,
+    pub target_ref: TargetRef,
+    pub base_oid: String,
+    pub head_oid: String,
+    pub tree_oid: String,
+    pub recipe_hash: [u8; 32],
+    /// `Protected` and `Recipe(target_ref)` as they were when verification started.
+    pub policy_deps: PolicyDeps,
+}
 
 /// Unforgeable proof minted ONLY inside `crate::verify` when kernel sandbox verification passes.
 /// Private fields, NO `Clone`/`Copy`/`Deserialize`.
 #[must_use = "VerifiedCandidate must be consumed by the merge queue"]
 pub struct VerifiedCandidate {
-    repo_id: RepoId,
-    target_ref: TargetRef,
-    base_oid: String,
-    head_oid: String,
-    tree_oid: String,
-    recipe_hash: [u8; 32],
-    policy_revision: u64,
+    binding: CandidateBinding,
     env_id: String,
     evidence_ref: String,
     _priv: (),
 }
 
 impl VerifiedCandidate {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn mint_from_kernel_verification(
         outcome: TerminalVerifyOutcome,
-        repo_id: RepoId,
-        target_ref: TargetRef,
-        base_oid: String,
-        head_oid: String,
-        tree_oid: String,
-        recipe_hash: [u8; 32],
-        policy_revision: u64,
+        binding: CandidateBinding,
         env_id: String,
         evidence_ref: String,
     ) -> Result<Self, &'static str> {
         match outcome {
             TerminalVerifyOutcome::Passed => Ok(Self {
-                repo_id,
-                target_ref,
-                base_oid,
-                head_oid,
-                tree_oid,
-                recipe_hash,
-                policy_revision,
+                binding,
                 env_id,
                 evidence_ref,
                 _priv: (),
@@ -53,26 +51,35 @@ impl VerifiedCandidate {
         }
     }
 
+    pub(crate) fn binding(&self) -> &CandidateBinding {
+        &self.binding
+    }
+    pub fn attempt_id(&self) -> AttemptId {
+        self.binding.attempt_id
+    }
+    pub fn work_item_id(&self) -> WorkItemId {
+        self.binding.work_item_id
+    }
     pub fn repo_id(&self) -> RepoId {
-        self.repo_id
+        self.binding.repo_id
     }
     pub fn target_ref(&self) -> &TargetRef {
-        &self.target_ref
+        &self.binding.target_ref
     }
     pub fn base_oid(&self) -> &str {
-        &self.base_oid
+        &self.binding.base_oid
     }
     pub fn head_oid(&self) -> &str {
-        &self.head_oid
+        &self.binding.head_oid
     }
     pub fn tree_oid(&self) -> &str {
-        &self.tree_oid
+        &self.binding.tree_oid
     }
     pub fn recipe_hash(&self) -> &[u8; 32] {
-        &self.recipe_hash
+        &self.binding.recipe_hash
     }
-    pub fn policy_revision(&self) -> u64 {
-        self.policy_revision
+    pub fn policy_deps(&self) -> &PolicyDeps {
+        &self.binding.policy_deps
     }
     pub fn env_id(&self) -> &str {
         &self.env_id

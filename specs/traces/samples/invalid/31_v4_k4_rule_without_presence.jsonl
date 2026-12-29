@@ -1,0 +1,1 @@
+{"schema_version":4,"seq_id":1,"action_name":"StandingRuleCreated","principal_kind":"Human","auth_method":"Session","command_id":"cmd-1","origin_mount_generation":1,"transaction_id":"tx-1","rule_id":"r1","rule_classes":["K4"],"origin":"RulesPage","bots":"One"}

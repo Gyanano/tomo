@@ -6,7 +6,10 @@
 //   - v3 adds 9 non-hidable actions: SpawnWorker, ChildReturned, ResumeFromChildren, AdoptNonCode,
 //     RecordDeferredLaunch, ClaimDeferredLaunch, DispatchDeferredAttempt, AttentionRaised,
 //     AttentionResolved, plus the `Returned` attempt state.
-//   - schema_version > 3 is rejected (fail-closed, A02).
+//   - v4 (ADE v2.2) maps every event of §5.2 to one model action; see V4_PRINCIPALS. An unmapped event,
+//     or a hidden action that carries a security field, is rejected. Legal endpoints also include
+//     non-code completion and a visible interruption.
+//   - schema_version > 4 is rejected (fail-closed, A02).
 //   - A05: every invalid sample must be rejected for its EXPECTED theorem, event index and guard,
 //     as listed in `<invalid-dir>/expected.json`. A rejection for any other reason is a failure.
 import fs from "node:fs";
@@ -34,7 +37,451 @@ const V3_ONLY_ACTIONS = new Set([
 ]);
 
 const TERMINAL_STATES = new Set(["Integrated", "Returned", "Failed", "Cancelled"]);
-const MAX_SCHEMA_VERSION = 3;
+const MAX_SCHEMA_VERSION = 4;
+
+// ==================== v4 (ADE v2.2, §4.4 / B50) ====================
+// π: every v4 event -> the principal kinds that may write it (§5.2 event table).
+// All of them are non-hidable. An event missing from every table is rejected, never skipped.
+const V4_PRINCIPALS = {
+  AuthorizationCardRaised: ["Kernel"],
+  AuthorizationDecided: ["Human"],
+  AuthorizationDenied: ["Kernel"],
+  AuthorizationRejectedByHuman: ["Human"],
+  PolicyAmended: ["Human"],
+  StandingRuleCreated: ["Human"],
+  StandingRuleRevoked: ["Human"],
+  StandingRuleProposed: ["Attempt"],
+  StandingRuleProposalRejected: ["Kernel", "Human"],
+  HumanAnswered: ["Human"],
+  AutonomyGrantProposed: ["Attempt"],
+  AutonomyGrantProposalRejected: ["Kernel", "Human"],
+  AutonomyGrantCreated: ["Human"],
+  AutonomyGrantRevoked: ["Human"],
+  TurnOutcomeDeclared: ["Attempt"],
+  PolicyDecisionApplied: ["Policy"],
+  BudgetReserved: ["Kernel"],
+  BudgetSettled: ["Kernel"],
+  BudgetToppedUp: ["Human"],
+  MergeIntentRecorded: ["Kernel"],
+  MergeReceiptRecorded: ["Kernel"],
+  ReviewProofRecorded: ["Kernel"],
+  AttemptInterrupted: ["Kernel"],
+  AttemptResumed: ["Human", "Policy"],
+  InterruptedAbandoned: ["Human", "Policy"],
+  ResumeRejected: ["Kernel"],
+  DispatchPlanAccepted: ["Human", "Policy"],
+  // Effect ledger transitions of T4.8(f) and Tx3 that v2/v3 traces had no action for.
+  EffectCancelledBeforeDispatch: ["Kernel"],
+  EffectCommitted: ["Kernel"],
+};
+// τ actions may be hidden only while they carry none of these fields.
+const SECURITY_FIELDS = [
+  "authorization_source", "tier", "rule_id", "grant_id", "token_id", "effect_id", "fencing_token",
+  "budget_reserved", "budget_settled", "interruption_id", "resume_authority", "merge_operation_id",
+  "turn_outcome", "command_id", "completion_kind",
+];
+const RULE_CLASSES = new Set(["K1a", "K1b", "K1c", "K2", "K3", "K4", "K5"]);
+const PRESENCE_CLASSES = new Set(["K1c", "K4", "K5"]);
+const MAX_RESUMES = 3;
+const MAX_ACTIVE_RULES = 50;
+const MAX_ALL_BOTS_RULES = 10;
+const TRUST_RANK = { UntrustedExternal: 0, InternalDerived: 1, Human: 2, Kernel: 3 };
+
+const reject = (theorem, guard) => ({ ok: false, guard, theorem });
+const isInterrupted = (a) => a.state === "WaitingHuman" && a.interruption !== null;
+const isTrusted = (a) => TRUST_RANK[a.trust] >= TRUST_RANK.InternalDerived;
+const nonEmpty = (v) => typeof v === "string" && v.trim().length > 0;
+
+function activeRules(s) {
+  return Object.values(s.rules).filter((r) => !r.revoked);
+}
+
+// Owns(o, t, s) (domain 8): parent route, or dispatch-plan route.
+function owns(s, ev, target) {
+  const o = s.attempts[ev.owner_attempt_id];
+  if (o && String(target.parent) === String(ev.owner_attempt_id)) {
+    return o.state === "Executing" && o.delegation_gen === target.delegation_gen;
+  }
+  const w = target.work_id === null ? null : s.works[target.work_id];
+  const plan = w?.plan_id ? s.plans[w.plan_id] : null;
+  if (!plan || w.winner !== null || plan.owner_bot_id !== ev.owner_bot_id) return false;
+  const rootTurn = !!o && o.parent === null && o.state === "Executing" && o.work_id === plan.owner_work_item_id;
+  return rootTurn || nonEmpty(ev.trigger_human_command_id);
+}
+
+// T4.7(a)(b)(d): the principal is allowed to write this event and a Human event is bound to one command.
+function checkPrincipal(s, ev) {
+  const allowed = V4_PRINCIPALS[ev.action_name];
+  if (!allowed.includes(ev.principal_kind)) {
+    return reject("T4.7", `principal_kind permitted for ${ev.action_name}`);
+  }
+  if (ev.principal_kind !== "Human") return null;
+  if (!nonEmpty(ev.command_id) || !nonEmpty(ev.auth_method) || ev.origin_mount_generation === undefined) {
+    return reject("T4.7", "Human event is bound to an authenticated arbiter command");
+  }
+  const tx = eventTxId(ev);
+  if (tx === null) return reject("T4.7", "Human event carries its authorization transaction id");
+  const prev = s.commands[ev.command_id];
+  if (prev !== undefined && prev !== tx) {
+    return reject("T4.7", "one command authorizes at most one transaction");
+  }
+  s.commands[ev.command_id] = tx;
+  return null;
+}
+
+// Guard shared by AttemptResumed and InterruptedAbandoned: identity of the interruption and the authority.
+function checkInterruptAuthority(s, ev, a) {
+  if (!isInterrupted(a) || a.interruption.id !== ev.interruption_id) {
+    return reject("T5.2", "state(t) == WaitingHuman(Interrupted(i))");
+  }
+  if (ev.attempt_epoch !== a.epoch) return reject("T5.2", "CurrentEpoch(t, i)");
+  if ((ev.resume_authority === "Human") !== (ev.principal_kind === "Human")) {
+    return reject("T4.7", "non-human resume never carries a Human principal");
+  }
+  if (ev.resume_authority === "Human") return null;
+  if (ev.resume_authority === "Owner") {
+    return owns(s, ev, a) ? null : reject("T5.2", "Owns(o, t, s) (NotOwnerOfTarget)");
+  }
+  if (ev.resume_authority === "SelfTriage") {
+    if (s.autonomy.auto_continue !== true) return reject("T5.2", "SelfTriage requires autonomy.auto_continue");
+    return isTrusted(a) ? null : reject("T5.2", "SelfTriage requires ExecutionTrust >= InternalDerived");
+  }
+  return reject("T5.2", "resume_authority is Human, Owner or SelfTriage");
+}
+
+function stepV4(s, ev) {
+  const principalErr = checkPrincipal(s, ev);
+  if (principalErr) return principalErr;
+  const done = { ok: true, next: s };
+  const a = ev.attempt_id === undefined ? null : s.attempts[ev.attempt_id];
+  const needsAttempt = !new Set([
+    "PolicyAmended", "StandingRuleCreated", "StandingRuleRevoked", "StandingRuleProposalRejected",
+    "AutonomyGrantProposalRejected", "AutonomyGrantCreated", "AutonomyGrantRevoked",
+    "BudgetToppedUp", "DispatchPlanAccepted", "EffectCancelledBeforeDispatch", "EffectCommitted",
+  ]).has(ev.action_name);
+  if (needsAttempt && !a) return reject("V01", "attempt exists for v4 event");
+
+  switch (ev.action_name) {
+    case "AuthorizationCardRaised": {
+      if (a.state !== "Executing") return reject("T4", "attempt.state == Executing");
+      if (!nonEmpty(ev.request_id) || s.requests[ev.request_id]) return reject("T4", "request_id is fresh");
+      if (!Array.isArray(ev.offered_tiers)) return reject("T4.8", "offered_tiers present");
+      if (ev.protected_hit === true && ev.offered_tiers.some((t) => t !== "Once")) {
+        return reject("T4.8", "ProtectedHit(m) => OfferedTiers is a subset of {Once}");
+      }
+      if (!isTrusted(a) && ev.offered_tiers.includes("Always")) {
+        return reject("T4.8", "UntrustedExternal => Always is not offered");
+      }
+      s.requests[ev.request_id] = {
+        attempt_id: ev.attempt_id, manifest_digest: ev.manifest_digest, scope_digest: ev.scope_digest,
+        action_class: ev.action_class, offered: ev.offered_tiers, phase: "Open", tier: null, tx: null,
+      };
+      s.open_attn[`${ev.attempt_id}|approval:${ev.request_id}`] = true;
+      a.state = "WaitingHuman";
+      return done;
+    }
+    case "AuthorizationDecided":
+    case "AuthorizationRejectedByHuman": {
+      const r = s.requests[ev.request_id];
+      if (!r || r.phase !== "Open" || String(r.attempt_id) !== String(ev.attempt_id)) {
+        return reject("T4", "authorization request is open");
+      }
+      if (ev.action_name === "AuthorizationDecided") {
+        if (ev.manifest_digest !== r.manifest_digest || ev.scope_digest !== r.scope_digest) {
+          return reject("T4", "decision binds the displayed manifest and scope");
+        }
+        if (!r.offered.includes(ev.tier)) return reject("T4.8", "Decide(m, tier) => tier is in OfferedTiers");
+        r.phase = "Decided";
+        r.tier = ev.tier;
+        r.tx = eventTxId(ev);
+      } else {
+        r.phase = "Rejected";
+      }
+      delete s.open_attn[`${ev.attempt_id}|approval:${ev.request_id}`];
+      a.state = "Executing";
+      return done;
+    }
+    case "PolicyAmended": {
+      if (ev.old_revision !== s.policy_revision && s.policy_revision !== null) {
+        return reject("T4", "old_revision == current policy revision");
+      }
+      if (ev.new_revision !== ev.old_revision + 1) return reject("T4", "new_revision == old_revision + 1");
+      s.policy_revision = ev.new_revision;
+      if (ev.autonomy) s.autonomy = { ...s.autonomy, ...ev.autonomy };
+      return done;
+    }
+    case "StandingRuleCreated": {
+      const classes = Array.isArray(ev.rule_classes) ? ev.rule_classes : [];
+      if (!nonEmpty(ev.rule_id) || s.rules[ev.rule_id]) return reject("T4.8", "rule_id is fresh");
+      if (classes.length === 0 || !classes.every((c) => RULE_CLASSES.has(c))) {
+        return reject("T4.8", "class(r) is in {K1a..K5}");
+      }
+      const allBots = ev.bots === "AllBots";
+      const presenceNeeded = ev.origin !== "Card" || allBots || classes.some((c) => PRESENCE_CLASSES.has(c));
+      if (presenceNeeded && ev.auth_method !== "Presence") {
+        return reject("T4.8", "not PresenceFree(r, s) => auth(r) >= Presence");
+      }
+      if (ev.origin === "Card") {
+        const r = s.requests[ev.request_id];
+        if (!r || r.tier !== "Always" || r.tx !== eventTxId(ev)) {
+          return reject("T4.8", "card rule is written in the transaction of its Always decision");
+        }
+        if (ev.scope_digest !== r.scope_digest) {
+          return reject("T4.8", "predicate(r) stays within DisplayedScope");
+        }
+      }
+      const active = activeRules(s);
+      if (active.length >= MAX_ACTIVE_RULES || (allBots && active.filter((r) => r.all_bots).length >= MAX_ALL_BOTS_RULES)) {
+        return reject("T4.8", "active rule count stays within its bounds");
+      }
+      s.rules[ev.rule_id] = { classes, all_bots: allBots, revoked: false };
+      return done;
+    }
+    case "StandingRuleRevoked": {
+      const r = s.rules[ev.rule_id];
+      if (!r || r.revoked) return reject("T4.8", "revoked rule was active");
+      r.revoked = true;
+      return done;
+    }
+    case "PolicyDecisionApplied": {
+      if (!nonEmpty(ev.policy_deps_digest)) return reject("T4.7", "ValidPolicyProof carries policy_deps_digest");
+      return applyPolicyDecision(s, ev, a);
+    }
+    case "HumanAnswered": {
+      const key = `${ev.attempt_id}|${ev.attention_key}`;
+      if (!nonEmpty(ev.attention_key) || !s.open_attn[key]) return reject("T9.5", "answered ask is open");
+      if (/^(approval|interrupted):/.test(ev.attention_key)) {
+        return reject("T4.7", "HumanAnswered never closes an approval or interruption item");
+      }
+      if (ev.authorization_source !== undefined || ev.trust_after !== undefined) {
+        return reject("T4.7", "HumanAnswered leaves AuthorizationState unchanged");
+      }
+      delete s.open_attn[key];
+      if (a.state === "WaitingHuman" && !isInterrupted(a)) a.state = "Executing";
+      return done;
+    }
+    case "TurnOutcomeDeclared": {
+      if (a.state !== "Executing") return reject("T5", "attempt.state == Executing");
+      if (ev.turn_outcome === "Yield") {
+        if (!nonEmpty(ev.waiting_on)) return reject("T5", "Yield names a real wait object");
+        if (ev.waiting_on === "Children") return reject("T5", "Yield(Children) is produced by SpawnWorker");
+        a.state = "WaitingHuman";
+        s.open_attn[`${ev.attempt_id}|${ev.waiting_on}`] = true;
+      } else if (ev.turn_outcome === "AskHuman") {
+        if (!nonEmpty(ev.attention_key)) return reject("T5", "AskHuman raises a visible attention item");
+        s.open_attn[`${ev.attempt_id}|${ev.attention_key}`] = true;
+        a.state = "WaitingHuman";
+      } else if (!["Continue", "CompleteNonCode", "SubmitCandidate"].includes(ev.turn_outcome)) {
+        return reject("V01", "known turn_outcome");
+      }
+      a.last_outcome = ev.turn_outcome;
+      return done;
+    }
+    case "BudgetReserved": {
+      if (!(ev.budget_reserved > 0) || !(ev.budget_left >= 0)) return reject("T6.3", "positive reservation on a known balance");
+      const b = (s.budgets[ev.root_attempt_id] ??= { left: ev.budget_left, reserved: 0 });
+      if (b.left !== ev.budget_left) return reject("T6.3", "budget_left matches the durable balance");
+      if (b.reserved + ev.budget_reserved > b.left) return reject("T6.3", "reservation fits the available budget");
+      b.reserved += ev.budget_reserved;
+      a.reservation = { root: ev.root_attempt_id, amount: ev.budget_reserved };
+      return done;
+    }
+    case "BudgetSettled": {
+      const r = a.reservation;
+      if (!r) return reject("T6.3", "settlement has a matching reservation");
+      if (!(ev.budget_settled >= 0) || ev.budget_settled > r.amount) return reject("T6.3", "0 <= settled <= reserved");
+      s.budgets[r.root].reserved -= r.amount;
+      s.budgets[r.root].left -= ev.budget_settled;
+      a.reservation = null;
+      return done;
+    }
+    case "BudgetToppedUp": {
+      const b = s.budgets[ev.root_attempt_id];
+      if (!b || !(ev.amount > 0)) return reject("T6.3", "top-up targets a known root budget");
+      if (s.topups[ev.command_id]) return reject("T6.3", "one command tops up at most once");
+      s.topups[ev.command_id] = true;
+      b.left += ev.amount;
+      return done;
+    }
+    case "AttemptInterrupted": {
+      if (a.state !== "Executing") return reject("T5.2", "interrupted attempt was running");
+      if (!nonEmpty(ev.interruption_id) || s.interruptions[ev.interruption_id]) {
+        return reject("T5.2", "interruption_id is fresh");
+      }
+      if (ev.snapshot_backed_up !== true) return reject("T5.2", "SnapshotBackedUp(t, i)");
+      if (ev.attention_key !== `interrupted:${ev.interruption_id}`) return reject("T5.2", "VisibleAtRootInbox(t, i)");
+      if (ev.resume_count !== a.resume_count) return reject("T6.3", "resume_count is carried over, never reset");
+      s.interruptions[ev.interruption_id] = true;
+      a.interruption = { id: ev.interruption_id, not_before_ms: ev.not_before_ms ?? 0 };
+      a.state = "WaitingHuman";
+      s.open_attn[`${ev.attempt_id}|${ev.attention_key}`] = true;
+      releaseTree(s, a);
+      return done;
+    }
+    case "AttemptResumed": {
+      const authErr = checkInterruptAuthority(s, ev, a);
+      if (authErr) return authErr;
+      const unresolved = Object.values(s.effects).some(
+        (e) => String(e.attempt_id) === String(ev.attempt_id) && (e.phase === "Dispatching" || e.phase === "Unknown")
+      );
+      if (unresolved) return reject("T5.2", "no Dispatching or Unknown effect (ResumeBlockedByUnresolvedEffect)");
+      if (a.work_id !== null && ensureWork(s, a.work_id).winner !== null) return reject("T5.2", "ActiveWork(t)");
+      if (ev.resume_authority !== "Human") {
+        if (!(ev.now_ms >= a.interruption.not_before_ms)) return reject("T6.3", "now >= not_before(i)");
+        if (a.resume_count >= MAX_RESUMES) return reject("T6.3", "resume_count(i) < MaxResumes");
+      }
+      if (ev.resume_count !== a.resume_count + 1) return reject("T6.3", "resume_count increases by 1");
+      if (!a.reservation) return reject("T5.2", "BudgetReserved(root(t), s, s')");
+      const t = s.trees[a.tree_id];
+      if (!t || t.owner !== null || t.live_writers > 0) return reject("T5.2", "NoUnconfirmedPhysicalWriter(t)");
+      if (!(ev.fencing_token > t.generation)) return reject("T5.2", "fencing_token > prev_generation");
+      t.owner = ev.attempt_id;
+      t.live_writers = 1;
+      t.generation = ev.fencing_token;
+      a.fence = ev.fencing_token;
+      delete s.open_attn[`${ev.attempt_id}|interrupted:${a.interruption.id}`];
+      a.interruption = null;
+      a.resume_count = ev.resume_count;
+      a.state = "Executing";
+      return done;
+    }
+    case "InterruptedAbandoned": {
+      const authErr = checkInterruptAuthority(s, ev, a);
+      if (authErr) return authErr;
+      delete s.open_attn[`${ev.attempt_id}|interrupted:${a.interruption.id}`];
+      a.interruption = null;
+      a.state = "Failed";
+      markClosed(s, ev.attempt_id, eventTxId(ev));
+      return done;
+    }
+    case "ResumeRejected": {
+      // A rejection is a strict no-op, and the kernel may not refuse a genuine owner as a non-owner.
+      if (!nonEmpty(ev.reason)) return reject("T5.2", "ResumeRejected carries a reason");
+      if (ev.reason === "NotOwnerOfTarget" && owns(s, ev, a)) return reject("T5.2", "NotOwnerOfTarget => not Owns(o, t, s)");
+      return done;
+    }
+    case "ReviewProofRecorded": {
+      if (ev.candidate_oid !== a.cand_oid || !nonEmpty(ev.policy_deps_digest)) {
+        return reject("T7.5", "ReviewProof binds the submitted candidate");
+      }
+      a.review_proof = { candidate_oid: ev.candidate_oid };
+      return done;
+    }
+    case "MergeIntentRecorded": {
+      if (a.state !== "ReadyToMerge") return reject("T7", "attempt.state == ReadyToMerge");
+      if (!nonEmpty(ev.merge_operation_id) || s.merge_ops[ev.merge_operation_id]) return reject("T7.5", "merge_operation_id is fresh");
+      if (!["Token", "AutoMerge"].includes(ev.authorization_source)) return reject("T4", "merge intent names its authorization source");
+      if (ev.authorization_source === "AutoMerge") {
+        if (a.review_proof?.candidate_oid !== a.verified_cand) return reject("T7.5", "ReviewProofBound(a)");
+        if (ev.protected_target !== false) return reject("T7.5", "canonical target is not protected");
+        if (s.autonomy.auto_merge !== true) return reject("T7.5", "autonomy.auto_merge == On");
+        if (!isTrusted(a)) return reject("T7.5", "ExecutionTrust(a) >= InternalDerived");
+      }
+      s.merge_ops[ev.merge_operation_id] = { attempt_id: ev.attempt_id, receipt: false };
+      return done;
+    }
+    case "MergeReceiptRecorded": {
+      const op = s.merge_ops[ev.merge_operation_id];
+      if (!op || String(op.attempt_id) !== String(ev.attempt_id)) return reject("T7.5", "receipt matches a recorded merge intent");
+      if (op.receipt) return reject("T7.5", "merge receipt recorded at most once");
+      if (a.state !== "Integrated") return reject("T7", "receipt follows a committed CAS");
+      op.receipt = true;
+      return done;
+    }
+    case "DispatchPlanAccepted": {
+      if (!nonEmpty(ev.plan_id) || s.plans[ev.plan_id] || !Array.isArray(ev.member_work_item_ids)) {
+        return reject("T3", "dispatch plan is fresh and lists its members");
+      }
+      s.plans[ev.plan_id] = { owner_bot_id: ev.owner_bot_id, owner_work_item_id: ev.owner_work_item_id };
+      for (const wid of ev.member_work_item_ids) ensureWork(s, wid).plan_id = ev.plan_id;
+      return done;
+    }
+    case "EffectCancelledBeforeDispatch": {
+      const e = s.effects[ev.effect_id];
+      if (!e || e.phase !== "Intent") return reject("T4.8", "only an undispatched Intent can be cancelled");
+      e.phase = "CancelledBeforeDispatch";
+      return done;
+    }
+    case "EffectCommitted": {
+      const e = s.effects[ev.effect_id];
+      if (!e || e.phase !== "Dispatching") return reject("T8", "effect.phase == Dispatching");
+      e.phase = "Committed";
+      return done;
+    }
+    // Mapped events whose abstract effect is the identity on the authorization projection πauth.
+    case "AuthorizationDenied":
+    case "StandingRuleProposed":
+    case "StandingRuleProposalRejected":
+    case "AutonomyGrantProposed":
+    case "AutonomyGrantProposalRejected":
+    case "AutonomyGrantCreated":
+    case "AutonomyGrantRevoked":
+      return done;
+    default:
+      return reject("V01", `unmapped security event: ${ev.action_name}`);
+  }
+}
+
+function applyPolicyDecision(s, ev, a) {
+  switch (ev.decision_kind) {
+    case "ExecuteStandingRule": {
+      const r = s.rules[ev.rule_id];
+      if (!r) return reject("T4.8", "matched rule exists");
+      if (r.revoked) return reject("T4.8", "matched rule is not revoked");
+      if (a.state !== "Executing") return reject("T4", "attempt.state == Executing");
+      if (!isTrusted(a)) return reject("T4.8", "rule release requires ExecutionTrust >= InternalDerived");
+      if (ev.protected_hit !== false) return reject("T4.8", "rule release never covers a protected hit");
+      const classes = Array.isArray(ev.action_classes) ? ev.action_classes : [];
+      if (classes.length === 0 || !classes.every((c) => r.classes.includes(c))) {
+        return reject("T4.8", "Matches(r, m) for every class of m");
+      }
+      if (ev.effect_id === undefined || s.effects[ev.effect_id]) return reject("T8", "effect_id is fresh");
+      s.effects[ev.effect_id] = {
+        phase: "Intent", dispatch_count: 0, ext_count: 0, attempt_id: ev.attempt_id, rule_id: ev.rule_id,
+      };
+      return { ok: true, next: s };
+    }
+    case "CompleteNonCode": {
+      if (a.parent !== null) return reject("T1.5", "Parent(a) == None");
+      if (a.state !== "Executing" || a.last_outcome !== "CompleteNonCode") {
+        return reject("T1.5", "running attempt declared CompleteNonCode");
+      }
+      if (a.work_id === null) return reject("T1.5", "attempt is bound to a work item");
+      const siblings = Object.values(s.attempts).filter((x) => x.work_id === a.work_id && x.parent === null);
+      if (siblings.length !== 1) return reject("T1.5", "Candidates(Work(a)) == {a}");
+      if (!isTrusted(a)) return reject("T1.5", "ExecutionTrust(a) >= InternalDerived");
+      if (s.autonomy.auto_complete_noncode !== true) return reject("T1.5", "autonomy.auto_complete_noncode");
+      const oids = [ev.base_tree_oid, ev.candidate_tree_oid, ev.live_tree_oid];
+      if (!oids.every(nonEmpty) || new Set(oids).size !== 1 || ev.clean_snapshot !== true) {
+        return reject("T1.5", "candidate, base and live tree are identical and clean");
+      }
+      if (Object.keys(s.open_attn).some((k) => k.split("|")[0] === String(ev.attempt_id))) {
+        return reject("T1.5", "open_attentions(a) == {}");
+      }
+      const unresolved = Object.values(s.effects).some(
+        (e) => String(e.attempt_id) === String(ev.attempt_id) && ["Intent", "Dispatching", "Unknown"].includes(e.phase)
+      );
+      if (unresolved) return reject("T1.5", "UnresolvedEffects(a) == {}");
+      if (ev.completion_kind !== "NonCodeDecision") return reject("T1.5", "completion_kind == NonCodeDecision");
+      if (ev.new_oid !== undefined && ev.new_oid !== s.expected_head) return reject("T1.5", "HEAD is unchanged");
+      const rejected = electWinner(s, ev.attempt_id, "NonCodeDecision", eventTxId(ev));
+      if (rejected) return rejected;
+      a.state = "Integrated";
+      releaseTree(s, a);
+      return { ok: true, next: s };
+    }
+    case "ContinueTurn": {
+      if (a.state !== "Executing" || a.last_outcome !== "Continue") return reject("T6.3", "turn declared Continue");
+      if (!isTrusted(a)) return reject("T6.3", "autonomous turn requires ExecutionTrust >= InternalDerived");
+      if (!a.reservation) return reject("T6.3", "turn admission reserves budget in the same transaction");
+      a.last_outcome = null;
+      return { ok: true, next: s };
+    }
+    default:
+      // ResumeInterrupted, EnqueueAutoMerge and DispatchApprovedPlan are carried by their own events.
+      return reject("V01", `unmapped policy decision kind: ${ev.decision_kind}`);
+  }
+}
 
 function clone(obj) {
   return JSON.parse(JSON.stringify(obj));
@@ -56,6 +503,18 @@ function initialStates() {
       proj_sum: 0,
       expected_head: null,
       merge_count: 0,
+      // v4 (ADE v2.2)
+      schema: 2,          // highest schema_version seen
+      commands: {},       // command_id -> transaction id (T4.7 b)
+      requests: {},       // request_id -> authorization card
+      rules: {},          // rule_id -> { classes, all_bots, revoked }
+      policy_revision: null,
+      autonomy: {},       // observed autonomy section; absent means Off (fail-closed)
+      budgets: {},        // root_attempt_id -> { left, reserved }
+      topups: {},         // command_id -> true
+      interruptions: {},  // interruption_id -> true
+      plans: {},          // plan_id -> { owner_bot_id, owner_work_item_id }
+      merge_ops: {},      // merge_operation_id -> { attempt_id, receipt }
     },
   ];
 }
@@ -84,6 +543,12 @@ function newAttempt() {
     cand_tree_oid: null,
     verified_tree_oid: null,
     repo_id: null,
+    trust: "InternalDerived",
+    interruption: null,   // { id, not_before_ms } while WaitingHuman(Interrupted(i))
+    resume_count: 0,
+    reservation: null,    // { root, amount }
+    last_outcome: null,
+    review_proof: null,
   };
 }
 
@@ -223,11 +688,16 @@ function stepState(state, ev) {
   const schema = ev.schema_version ?? 2;
 
   if (schema > MAX_SCHEMA_VERSION) {
-    return { ok: false, guard: "schema_version <= 3 (unknown future schema is rejected fail-closed)", theorem: "A02" };
+    return { ok: false, guard: "schema_version <= 4 (unknown future schema is rejected fail-closed)", theorem: "A02" };
   }
   if (V3_ONLY_ACTIONS.has(act) && schema < 3) {
     return { ok: false, guard: "v3 action requires schema_version == 3", theorem: "A02" };
   }
+  const isV4Action = Object.hasOwn(V4_PRINCIPALS, act);
+  if (isV4Action && schema < 4) {
+    return { ok: false, guard: "v4 action requires schema_version == 4", theorem: "A02" };
+  }
+  s.schema = Math.max(s.schema, schema);
 
   const repoErr = checkRepoBinding(s, ev);
   if (repoErr) return repoErr;
@@ -243,10 +713,14 @@ function stepState(state, ev) {
     att.repo_id = ev.repo_id;
   }
 
-  // 允许隐藏的 τ 动作（纯读面心跳/视图刷新）。v3 新增的 9 个动作都不可隐藏。
+  // 允许隐藏的 τ 动作（纯读面心跳/视图刷新）。v3 与 v4 新增的动作都不可隐藏。
+  // τ 动作携带安全相关字段时，它不是纯读面事件，校验直接失败。
   if (act === "HeartbeatOk" || act === "ViewRefresh") {
+    const leaked = SECURITY_FIELDS.find((f) => ev[f] !== undefined);
+    if (leaked) return { ok: false, guard: `hidden action carries security field: ${leaked}`, theorem: "V01" };
     return { ok: true, next: s };
   }
+  if (isV4Action) return stepV4(s, ev);
 
   switch (act) {
     case "AcquireLease": {
@@ -270,6 +744,10 @@ function stepState(state, ev) {
       t.generation = ev.fencing_token;
       a.state = "Executing";
       a.epoch = ev.attempt_epoch;
+      if (ev.execution_trust !== undefined) {
+        if (!Object.hasOwn(TRUST_RANK, ev.execution_trust)) return { ok: false, guard: "known execution_trust", theorem: "T4.4" };
+        a.trust = ev.execution_trust;
+      }
       a.tree_id = ev.tree_id;
       a.fence = ev.fencing_token;
       a.base_oid = ev.base_oid;
@@ -324,7 +802,7 @@ function stepState(state, ev) {
       a.state = "Executing";
       a.pending_req = null;
       a.rev = ev.state_revision_to;
-      s.effects[ev.effect_id] = { phase: "Intent", dispatch_count: 0, ext_count: 0 };
+      s.effects[ev.effect_id] = { phase: "Intent", dispatch_count: 0, ext_count: 0, attempt_id: ev.attempt_id };
       return { ok: true, next: s };
     }
     case "UseScopedGrant": {
@@ -353,7 +831,7 @@ function stepState(state, ev) {
           return { ok: false, guard: "driver_instance_id matches active driver session", theorem: "F08" };
         }
       }
-      s.effects[ev.effect_id] = { phase: "Intent", dispatch_count: 0, ext_count: 0 };
+      s.effects[ev.effect_id] = { phase: "Intent", dispatch_count: 0, ext_count: 0, attempt_id: ev.attempt_id };
       return { ok: true, next: s };
     }
     case "SubmitCandidate": {
@@ -459,6 +937,10 @@ function stepState(state, ev) {
       const ef = s.effects[ev.effect_id];
       if (!ef) return { ok: false, guard: "effect exists", theorem: "T8" };
       if (ef.phase !== "Intent") return { ok: false, guard: "effect.phase == Intent (never blind-retry Unknown)", theorem: "T8" };
+      // T4.8(f): Tx2 重检授权来源；规则已撤销的 Intent 只能转 CancelledBeforeDispatch
+      if (ef.rule_id !== undefined && s.rules[ef.rule_id].revoked) {
+        return { ok: false, guard: "SourceStillValid(src(e)) at Tx2 (rule revoked)", theorem: "T4.8" };
+      }
       ef.phase = "Dispatching";
       ef.dispatch_count += 1;
       ef.ext_count += 1;
@@ -473,6 +955,9 @@ function stepState(state, ev) {
     case "SafeGC": {
       const t = ensureTree(s, ev.tree_id);
       if (t.owner !== null || t.live_writers > 0) return { ok: false, guard: "tree free & live_writers == 0", theorem: "T2" };
+      if (Object.values(s.attempts).some((x) => isInterrupted(x) && String(x.tree_id) === String(ev.tree_id))) {
+        return { ok: false, guard: "WorkspaceRetained(t) while Interrupted(i)", theorem: "T5.2" };
+      }
       delete s.trees[ev.tree_id];
       return { ok: true, next: s };
     }
@@ -572,14 +1057,17 @@ function stepState(state, ev) {
         (x) => String(x.parent) === String(ev.attempt_id) && x.delegation_gen === p.delegation_gen
       );
       if (kids.length === 0) return { ok: false, guard: "parent has at least one child", theorem: "T6.2" };
-      if (!kids.every((k) => TERMINAL_STATES.has(k.state))) {
+      // v4（F04 条件 ①）：中断暂挂的子尝试也允许唤醒父尝试
+      const settled = (k) => TERMINAL_STATES.has(k.state) || (schema >= 4 && isInterrupted(k));
+      if (!kids.every(settled)) {
         return { ok: false, guard: "all children terminal before resume", theorem: "T6.2" };
       }
       if (p.work_id !== null && ensureWork(s, p.work_id).winner !== null) {
         return { ok: false, guard: "work has no winner yet", theorem: "T6.2" };
       }
       p.state = "Executing";
-      p.delegation_gen += 1;
+      // 仍有中断暂挂的子尝试时，本代委派没有结束；代际不变，父尝试仍是归属者
+      if (kids.every((k) => TERMINAL_STATES.has(k.state))) p.delegation_gen += 1;
       if (ev.state_revision_to !== undefined) p.rev = ev.state_revision_to;
       return { ok: true, next: s };
     }
@@ -688,6 +1176,18 @@ function finalCheck(state) {
     const a = state.attempts[aid];
     if (a && TERMINAL_STATES.has(a.state)) {
       return { ok: false, guard: "Terminal(a) => open_attentions(a) == {}", theorem: "T9.5" };
+    }
+  }
+  // v4 合法终点：每个尝试已结束（验证合并、非合并完结、返回、失败、取消），
+  // 或者停在 WaitingHuman 并且收件箱可见（含中断暂挂）。
+  if (state.schema >= 4) {
+    for (const [aid, a] of Object.entries(state.attempts)) {
+      if (TERMINAL_STATES.has(a.state)) continue;
+      const prefix = isInterrupted(a) ? `${aid}|interrupted:${a.interruption.id}` : `${aid}|`;
+      const visible = Object.keys(state.open_attn).some((k) => k.startsWith(prefix));
+      if (a.state !== "WaitingHuman" || !visible) {
+        return { ok: false, guard: "legal v4 endpoint: terminal, or WaitingHuman and visible in the inbox", theorem: "T5" };
+      }
     }
   }
   return { ok: true };

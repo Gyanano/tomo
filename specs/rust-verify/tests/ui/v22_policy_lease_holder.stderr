@@ -1,0 +1,5 @@
+error[E0599]: no variant, associated function, or constant named `Policy` found for enum `LeaseHolder` in the current scope
+ --> tests/ui/v22_policy_lease_holder.rs:4:26
+  |
+4 |     let _ = LeaseHolder::Policy(PolicyDecisionKind::ContinueTurn);
+  |                          ^^^^^^ variant, associated function, or constant not found in `LeaseHolder`
