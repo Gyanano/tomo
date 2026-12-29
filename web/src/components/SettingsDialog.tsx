@@ -1460,7 +1460,6 @@ export function SettingsDialog({
       builtin: false,
       mode: "single",
       driver: draft.default_driver,
-      auto_review: false,
       prompt_prefix: "",
       second_stage_title: "",
       second_stage_prompt_prefix: "",
@@ -3431,11 +3430,6 @@ export function SettingsDialog({
                                     {translateDriver(t, wf.driver)}
                                   </Badge>
                                 )}
-                                {wf.auto_review && (
-                                  <Badge variant="accent">
-                                    {t("composer.autoReviewBadge")}
-                                  </Badge>
-                                )}
                                 {wf.builtin && (
                                   <Badge variant="info">
                                     {t("settings.builtin")}
@@ -3580,20 +3574,6 @@ export function SettingsDialog({
                                     </SelectContent>
                                   </Select>
                                 </div>
-                              </div>
-
-                              <div className="flex items-center justify-between gap-2 rounded-md border border-border bg-bg-surface px-3 py-2">
-                                <span className="text-xs text-fg">
-                                  {t("settings.wfAutoReview")}
-                                </span>
-                                <Switch
-                                  checked={wf.auto_review}
-                                  onCheckedChange={(checked) =>
-                                    updateWorkflow(wf.id, {
-                                      auto_review: checked,
-                                    })
-                                  }
-                                />
                               </div>
 
                               <div className="flex flex-col gap-1">

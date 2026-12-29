@@ -1020,6 +1020,8 @@ impl Kernel {
                     protected_paths,
                     protected_branches,
                     auto_continue,
+                    auto_complete_noncode,
+                    auto_merge,
                     ..
                 } => self.policy.replay_amendment(
                     *new_revision,
@@ -1028,6 +1030,8 @@ impl Kernel {
                         protected_paths: protected_paths.clone(),
                         protected_branches: protected_branches.clone(),
                         auto_continue: *auto_continue,
+                        auto_complete_noncode: *auto_complete_noncode,
+                        auto_merge: auto_merge.clone(),
                         ..Default::default()
                     },
                     ev.auth_method == Some(AuthMethod::Presence),
@@ -4128,7 +4132,15 @@ impl Kernel {
         env_tier: SandboxTier,
         now_ms: u64,
     ) -> Result<FinalizeVerifyStep, KernelError> {
-        self.finalize_prepared_verification_inner(prepared, vres, env_tier, false, now_ms, None)
+        self.finalize_prepared_verification_inner(
+            prepared,
+            vres,
+            env_tier,
+            false,
+            now_ms,
+            None,
+            (ActorStamp::from(Principal::Kernel), MergeAuthorization::Unattributed),
+        )
     }
 
     /// Variant of [`Self::finalize_prepared_verification`] that re-checks an external
@@ -4149,6 +4161,37 @@ impl Kernel {
             false,
             now_ms,
             shutting_down,
+            (ActorStamp::from(Principal::Kernel), MergeAuthorization::Unattributed),
+        )
+    }
+
+    /// Variant of [`Self::finalize_prepared_verification_with_shutdown`] that records the
+    /// authenticated human `VerifyMerge` command on the durable merge intent and receipt.
+    pub fn finalize_prepared_verification_with_human(
+        &mut self,
+        prepared: PreparedVerification,
+        vres: VerificationExecutionResult,
+        env_tier: SandboxTier,
+        now_ms: u64,
+        shutting_down: Option<&std::sync::atomic::AtomicBool>,
+        decision: &AuthenticatedHumanDecision<arbiter::VerifyMerge>,
+    ) -> Result<FinalizeVerifyStep, KernelError> {
+        let actor = ActorStamp {
+            principal: Principal::Human(decision.user().0.clone()),
+            command_id: Some(decision.command_id()),
+            auth_method: Some(decision.auth_method()),
+        };
+        let auth = MergeAuthorization::Human {
+            command_id: decision.command_id(),
+        };
+        self.finalize_prepared_verification_inner(
+            prepared,
+            vres,
+            env_tier,
+            false,
+            now_ms,
+            shutting_down,
+            (actor, auth),
         )
     }
 
@@ -4263,6 +4306,7 @@ impl Kernel {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_prepared_verification_inner(
         &mut self,
         prepared: PreparedVerification,
@@ -4271,6 +4315,7 @@ impl Kernel {
         release_sibling_leases_immediately: bool,
         now_ms: u64,
         shutting_down: Option<&std::sync::atomic::AtomicBool>,
+        merge_auth: (ActorStamp, MergeAuthorization),
     ) -> Result<FinalizeVerifyStep, KernelError> {
         let attempt_id = prepared.attempt_id;
         let stale = self
@@ -4285,6 +4330,7 @@ impl Kernel {
             release_sibling_leases_immediately,
             now_ms,
             shutting_down,
+            merge_auth,
         );
         match &step {
             Ok(FinalizeVerifyStep::Completed(VerifyOutcome::Passed))
@@ -4300,6 +4346,7 @@ impl Kernel {
         step
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_verification_result(
         &mut self,
         prepared: PreparedVerification,
@@ -4308,7 +4355,9 @@ impl Kernel {
         release_sibling_leases_immediately: bool,
         now_ms: u64,
         shutting_down: Option<&std::sync::atomic::AtomicBool>,
+        merge_auth: (ActorStamp, MergeAuthorization),
     ) -> Result<FinalizeVerifyStep, KernelError> {
+        let (merge_actor, authorization_source) = merge_auth;
         // R20: the result must come from this very candidate. Whether the processes behind a
         // foreign result stopped says nothing about this permit, so it stays held as Unknown.
         if vres.verification_id != prepared.verification_id
@@ -4627,11 +4676,11 @@ impl Kernel {
             tree_oid: proof.tree_oid().to_string(),
             verification_context_digest: intent_digest,
             review_proof_digest: None,
-            authorization_source: MergeAuthorization::Unattributed,
+            authorization_source,
             policy_deps: *proof.policy_deps(),
         };
         let e_intent = self.build_envelope(
-            Principal::Kernel,
+            merge_actor.clone(),
             Some(target_ref.clone()),
             Some(wid),
             Some(attempt_id),
@@ -4675,7 +4724,7 @@ impl Kernel {
                 let mut clear_ids = vec![attempt_id.0];
                 let mut batch_envs = Vec::new();
                 batch_envs.push(self.build_envelope(
-                    Principal::Kernel,
+                    merge_actor.clone(),
                     Some(target_ref.clone()),
                     Some(wid),
                     Some(attempt_id),
@@ -4687,7 +4736,7 @@ impl Kernel {
                         old_oid: receipt.old_oid().to_string(),
                         new_oid: receipt.new_oid().to_string(),
                         tree_oid: receipt.tree_oid().to_string(),
-                        authorization_source: MergeAuthorization::Unattributed,
+                        authorization_source,
                     },
                 ));
                 batch_envs.push(self.build_envelope(
@@ -5274,6 +5323,7 @@ impl Kernel {
                 false,
                 now_ms,
                 None,
+                (ActorStamp::from(Principal::Kernel), MergeAuthorization::Unattributed),
             )? {
                 FinalizeVerifyStep::Completed(out) => return Ok(out),
                 FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,

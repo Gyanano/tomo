@@ -41,10 +41,10 @@ impl DriverProcess {
 }
 
 /// What is needed to start another turn of an attempt, kept across restarts.
+/// Unknown legacy fields such as `auto_review` are ignored on deserialization.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct LaunchNote {
     pub(super) meta: AttemptRuntimeMeta,
-    pub(super) auto_review: bool,
 }
 
 fn put_note<T: Serialize>(k: &mut Kernel, attempt_id: AttemptId, kind: &str, value: &T) {
@@ -75,17 +75,14 @@ pub(super) fn note_launch(k: &mut Kernel, attempt_id: AttemptId, note: &LaunchNo
 }
 
 /// Live metadata if there is any, otherwise what was saved at the last launch.
-async fn launch_note(state: &AppState, attempt_id: AttemptId) -> Option<LaunchNote> {
+pub(super) async fn load_launch_note(state: &AppState, attempt_id: AttemptId) -> Option<LaunchNote> {
     let saved: Option<LaunchNote> = {
         let k = state.kernel.lock().await;
         read_note(&k, attempt_id, LAUNCH_NOTE)
     };
     let live = state.attempt_meta.read().await.get(&attempt_id.0).cloned();
     match (live, saved) {
-        (Some(meta), saved) => Some(LaunchNote {
-            meta,
-            auto_review: saved.is_some_and(|s| s.auto_review),
-        }),
+        (Some(meta), _) => Some(LaunchNote { meta }),
         (None, saved) => saved,
     }
 }
@@ -267,7 +264,7 @@ async fn resume_attempt_inner(
             format!("the message must not exceed {MAX_RESUME_NOTE_CHARS} characters"),
         ));
     }
-    let launch = launch_note(&state, aid).await.ok_or_else(|| {
+    let launch = load_launch_note(&state, aid).await.ok_or_else(|| {
         (
             StatusCode::CONFLICT,
             format!("the launch settings of attempt {} are not known", aid.0),
@@ -452,7 +449,7 @@ async fn resume_attempt_inner(
             sandbox_tier: tier,
             sandbox_iso: iso,
             sandbox: Some(sandbox),
-            auto_review: launch.auto_review,
+            pre_started_turn: None,
         },
     )
     .await;
@@ -470,7 +467,7 @@ pub(super) fn wake_parent(
 }
 
 async fn wake_parent_inner(state: AppState, parent: AttemptId) {
-    let Some(launch) = launch_note(&state, parent).await else {
+    let Some(launch) = load_launch_note(&state, parent).await else {
         tracing::warn!(attempt_id = parent.0, "cannot wake a parent without launch settings");
         return;
     };
@@ -501,7 +498,6 @@ async fn wake_parent_inner(state: AppState, parent: AttemptId) {
             parent_bot_id: launch.meta.bot_id,
             parent_sandbox_tier: tier,
             parent_sandbox_iso: iso,
-            parent_auto_review: launch.auto_review,
             parent_ws_path: ws_path,
         }
     };

@@ -1526,4 +1526,11 @@ export const zhCN: Messages = {
   "mergeReconcile.happened": "已生效",
   "mergeReconcile.notHappened": "未生效",
   "mergeReconcile.toastResolved": "已记录合并结果",
+  "palette.goPanorama": "前往全景",
+  "dag.exitFocus": "返回全景",
+  "prefs.missingDigest": "该提议缺少文本摘要，暂时无法确认。",
+  "autonomy.save": "保存自主开关",
+  "autonomy.summary": "更新自主开关",
+  "autonomy.autoMergePatternsPlaceholder": "feat/*, fix/*",
+  "approval.details": "操作详情",
 };

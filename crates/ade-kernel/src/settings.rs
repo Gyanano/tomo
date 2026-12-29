@@ -232,8 +232,6 @@ pub struct WorkflowPreset {
     pub mode: String,
     pub driver: String,
     #[serde(default)]
-    pub auto_review: bool,
-    #[serde(default)]
     pub prompt_prefix: String,
     #[serde(default)]
     pub second_stage_title: String,
@@ -658,7 +656,6 @@ pub fn default_workflows() -> Vec<WorkflowPreset> {
             builtin: true,
             mode: "single".to_string(),
             driver: "claude".to_string(),
-            auto_review: false,
             prompt_prefix: "Before editing code, inspect assumptions, invariants, edge cases, and failure modes, then implement the minimal clean fix.\n\n".to_string(),
             second_stage_title: String::new(),
             second_stage_prompt_prefix: String::new(),
@@ -673,7 +670,6 @@ pub fn default_workflows() -> Vec<WorkflowPreset> {
             builtin: true,
             mode: "compare".to_string(),
             driver: "compare".to_string(),
-            auto_review: false,
             prompt_prefix: String::new(),
             second_stage_title: String::new(),
             second_stage_prompt_prefix: String::new(),
@@ -688,7 +684,6 @@ pub fn default_workflows() -> Vec<WorkflowPreset> {
             builtin: true,
             mode: "single".to_string(),
             driver: "claude".to_string(),
-            auto_review: true,
             prompt_prefix: "Implement cleanly with focused tests covering both happy and failure paths.\n\n".to_string(),
             second_stage_title: String::new(),
             second_stage_prompt_prefix: String::new(),
@@ -703,7 +698,6 @@ pub fn default_workflows() -> Vec<WorkflowPreset> {
             builtin: true,
             mode: "fullstack_dag".to_string(),
             driver: "claude".to_string(),
-            auto_review: true,
             prompt_prefix: "[Stage 1: Backend] Implement the backend API, strict validation, and tests first.\n\n".to_string(),
             second_stage_title: "Frontend integration".to_string(),
             second_stage_prompt_prefix: "[Stage 2: Frontend] Build the UI against the merged backend API contract and verify typecheck/build.\n\n".to_string(),
@@ -718,7 +712,6 @@ pub fn default_workflows() -> Vec<WorkflowPreset> {
             builtin: true,
             mode: "single".to_string(),
             driver: "claude".to_string(),
-            auto_review: false,
             prompt_prefix: "Follow minimalist, high-contrast UI craft: zero decorative bloat, symmetric spacing, responsive layout, and accessible keyboard/focus states.\n\n".to_string(),
             second_stage_title: String::new(),
             second_stage_prompt_prefix: String::new(),
@@ -2906,8 +2899,18 @@ mod tests {
             ]
         );
         assert_eq!(s.workflows[1].mode, "compare");
-        assert!(s.workflows[2].auto_review);
         assert_eq!(s.workflows[3].mode, "fullstack_dag");
+        // Legacy settings files containing `auto_review` must deserialize cleanly and ignore it.
+        let legacy_json = serde_json::json!({
+            "id": "legacy",
+            "name": "Legacy",
+            "mode": "single",
+            "driver": "claude",
+            "auto_review": true
+        });
+        let parsed: WorkflowPreset =
+            serde_json::from_value(legacy_json).expect("legacy auto_review must be ignored");
+        assert_eq!(parsed.id, "legacy");
         assert_eq!(s.bots.len(), 3);
         let bot_ids: Vec<&str> = s.bots.iter().map(|b| b.id.as_str()).collect();
         assert_eq!(bot_ids, vec!["bot-arch", "bot-codex", "bot-ui"]);

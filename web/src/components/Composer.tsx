@@ -318,7 +318,6 @@ export function Composer({
     if (!canSubmit || !hasToken || isLaunching) return;
 
     const verifyRecipe = buildVerifyRecipe();
-    const autoReview = Boolean(activePreset?.auto_review);
 
     if (isDagMode && activePreset) {
       const s1Prompt = combinePrefix(activePreset.prompt_prefix, prompt);
@@ -380,7 +379,6 @@ export function Composer({
         sandbox_tier: sandbox,
         depends_on: dependsOn.length > 0 ? dependsOn : undefined,
         verify_recipe: verifyRecipe,
-        auto_review: autoReview || undefined,
       };
       const stage2Body: CreateTaskBody = {
         title: s2Title,
@@ -395,7 +393,6 @@ export function Composer({
         best_of_n: stage1Compare ? 2 : 1,
         sandbox_tier: sandbox,
         verify_recipe: verifyRecipe,
-        auto_review: autoReview || undefined,
       };
 
       await launch(() => onSubmitFullstackDag(stage1Body, stage2Body));
@@ -451,7 +448,6 @@ export function Composer({
       sandbox_tier: sandbox,
       depends_on: dependsOn.length > 0 ? dependsOn : undefined,
       verify_recipe: verifyRecipe,
-      auto_review: autoReview || undefined,
     };
 
     await launch(() => onSubmit(body));
@@ -493,11 +489,6 @@ export function Composer({
                     <span className="text-[11px] font-semibold text-fg">
                       {t("composer.stage1Label")}
                     </span>
-                    {activePreset?.auto_review && (
-                      <Badge variant="accent">
-                        {t("composer.autoReviewBadge")}
-                      </Badge>
-                    )}
                   </div>
                   <Input
                     value={title}
@@ -571,11 +562,6 @@ export function Composer({
                       className="flex-1 border-transparent bg-transparent px-0 text-xs font-medium focus-visible:border-transparent focus-visible:ring-0"
                       aria-label={t("composer.titleAria")}
                     />
-                    {activePreset?.auto_review && (
-                      <Badge variant="accent">
-                        {t("composer.autoReviewBadge")}
-                      </Badge>
-                    )}
                   </div>
                 </div>
 
@@ -866,11 +852,6 @@ export function Composer({
                                 <FlowArrow className="h-3 w-3 shrink-0" />
                               )}
                               <span>{wf.name}</span>
-                              {wf.auto_review && (
-                                <span className="rounded bg-bg-base/70 px-1 py-px text-[9px] uppercase tracking-wide text-fg-muted">
-                                  {t("composer.autoReviewBadge")}
-                                </span>
-                              )}
                             </Button>
                           );
                         })}

@@ -32,7 +32,13 @@ import {
 import { Tip } from "./ui/tooltip";
 
 export type WorkspaceView = AppView | "schedule" | "plugins";
-export const taskTabs = ["threads", "board", "dag", "timeline"] as const;
+export const taskTabs = [
+  "panorama",
+  "threads",
+  "board",
+  "dag",
+  "timeline",
+] as const;
 export type RailPreferences = {
   schedule: boolean;
   plugins: boolean;
@@ -68,7 +74,7 @@ export function IconRail({
   const items = [
     ["chat", ChatCircleDots, t("chat.navTab")],
     ["inbox", Bell, t("inbox.activityTitle")],
-    ["threads", ListChecks, t("rail.tasks")],
+    ["panorama", ListChecks, t("rail.tasks")],
     ["schedule", CalendarDots, t("rail.schedule")],
     ["plugins", PuzzlePiece, t("rail.plugins")],
   ] as const;
@@ -91,7 +97,7 @@ export function IconRail({
               id === "plugins"
                 ? view === "plugins" && activePluginId == null
                 : id === view ||
-                  (id === "threads" && taskTabs.some((tab) => tab === view));
+                  (id === "panorama" && taskTabs.some((tab) => tab === view));
             return (
               <SidebarMenuItem key={id}>
                 <Tip label={label} side="right">

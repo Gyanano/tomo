@@ -541,6 +541,8 @@ fn wal_refuses_events_with_unproven_authority() {
             protected_paths: None,
             protected_branches: None,
             auto_continue: None,
+            auto_complete_noncode: None,
+            auto_merge: None,
         },
     };
     assert!(wal.append_event(&ev).is_err());

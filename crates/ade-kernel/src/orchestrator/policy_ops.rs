@@ -470,6 +470,9 @@ impl Kernel {
             protected_paths: protected.then(|| next.protected_paths().to_vec()),
             protected_branches: protected.then(|| next.protected_branches().to_vec()),
             auto_continue: changed(&SectionKey::Autonomy).then_some(next.auto_continue()),
+            auto_complete_noncode: changed(&SectionKey::Autonomy)
+                .then_some(next.auto_complete_noncode()),
+            auto_merge: changed(&SectionKey::Autonomy).then(|| next.auto_merge().clone()),
             changed_sections: review.changed_sections.clone(),
         };
         let revision = self.commit_policy(next, human, vec![payload], now_ms)?;
@@ -498,6 +501,8 @@ impl Kernel {
             protected_paths: None,
             protected_branches: None,
             auto_continue: None,
+            auto_complete_noncode: None,
+            auto_merge: None,
         };
         let revoked = KernelDomainEvent::StandingRuleRevoked { rule_id };
         self.commit_policy(next, human, vec![amended, revoked], now_ms)

@@ -1527,4 +1527,11 @@ export const ja: Messages = {
   "mergeReconcile.happened": "反映された",
   "mergeReconcile.notHappened": "反映されていない",
   "mergeReconcile.toastResolved": "マージ結果を記録しました",
+  "palette.goPanorama": "パノラマへ移動",
+  "dag.exitFocus": "パノラマに戻る",
+  "prefs.missingDigest": "この提案にはテキストダイジェストがないため、まだ確認できません。",
+  "autonomy.save": "自律スイッチを保存",
+  "autonomy.summary": "自律スイッチを更新",
+  "autonomy.autoMergePatternsPlaceholder": "feat/*, fix/*",
+  "approval.details": "操作の詳細",
 };

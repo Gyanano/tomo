@@ -32,6 +32,7 @@ import type {
   KernelLocks,
   LanguageSetting,
   LiveDiffResponse,
+  PanoramaResponse,
   ProjectSummary,
   ReasoningEffort,
   ResolvedTheme,
@@ -63,6 +64,7 @@ import {
   deleteWorkItemRecord,
   gcWorkItemWorkspaces,
   getChatState,
+  getPanorama,
   openEditor,
   readArbiterToken,
   redetectSettings,
@@ -172,6 +174,7 @@ import { PluginHubView } from "@/components/PluginHubView";
 import { InboxView, useActivity } from "@/components/InboxView";
 import { BoardView } from "@/components/BoardView";
 import { DagView } from "@/components/DagView";
+import { PanoramaView } from "@/components/PanoramaView";
 import { TimelineView } from "@/components/TimelineView";
 import { CommandPalette } from "@/components/CommandPalette";
 import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
@@ -428,6 +431,15 @@ export function App() {
   );
   const [composing, setComposing] = useState(true);
   const [composerDeps, setComposerDeps] = useState<number[]>([]);
+  const [panoramaData, setPanoramaData] = useState<PanoramaResponse | null>(
+    null,
+  );
+  const [panoramaError, setPanoramaError] = useState<string | null>(null);
+  const [panoramaRetryTick, setPanoramaRetryTick] = useState(0);
+  const [panoramaVisited, setPanoramaVisited] = useState(false);
+  const [dagFocusWorkItemId, setDagFocusWorkItemId] = useState<number | null>(
+    null,
+  );
 
   const [rail, setRail] = usePreferences<RailPreferences>("tomo.rail", {
     schedule: true,
@@ -660,6 +672,10 @@ export function App() {
       }
       lastCursorRef.current = -1;
       setViews(null);
+      setPanoramaData(null);
+      setPanoramaError(null);
+      setPanoramaVisited(false);
+      setDagFocusWorkItemId(null);
       chatStateRef.current = null;
       setChatState(null);
       setDrafts({});
@@ -944,6 +960,40 @@ export function App() {
       }
     };
   }, [hasBackendConnection, backendEpoch, refreshViews]);
+
+  useEffect(() => {
+    if (activeView === "panorama") {
+      setPanoramaVisited(true);
+    }
+  }, [activeView]);
+
+  const panoramaCursor = views?.cursor ?? null;
+  useEffect(() => {
+    if (!hasBackendConnection || panoramaCursor === null) return;
+    const repoEpoch = backendEpochRef.current;
+    const controller = new AbortController();
+    void getPanorama(activeRepoPath, controller.signal)
+      .then((data) => {
+        if (controller.signal.aborted || repoEpoch !== backendEpochRef.current) {
+          return;
+        }
+        setPanoramaData(data);
+        setPanoramaError(null);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted || repoEpoch !== backendEpochRef.current) {
+          return;
+        }
+        setPanoramaError(err instanceof Error ? err.message : String(err));
+      });
+    return () => controller.abort();
+  }, [
+    hasBackendConnection,
+    backendEpoch,
+    activeRepoPath,
+    panoramaCursor,
+    panoramaRetryTick,
+  ]);
 
   useEffect(() => {
     if (!hasBackendConnection) return;
@@ -1457,6 +1507,7 @@ export function App() {
         best_of_n: 1,
         sandbox_tier:
           bot.sandbox_tier || settings?.default_sandbox_tier || "native",
+        external_source: `${issue.provider}:${issue.key}`,
       });
     },
     [handleCreateTask, settings?.default_sandbox_tier],
@@ -1468,7 +1519,11 @@ export function App() {
       if (taskTabs.some((tab) => tab === v)) {
         setTaskPlatform("tomo");
       }
+      if (v === "dag") {
+        setDagFocusWorkItemId(null);
+      }
       if (
+        v === "panorama" ||
         v === "board" ||
         v === "plugins" ||
         v === "schedule" ||
@@ -1485,6 +1540,28 @@ export function App() {
     },
     [selectedWorkItemId, rail.autoHide],
   );
+
+  const handleOpenPanoramaThread = useCallback(
+    (workItemId: number, attemptId: number | null) => {
+      setSelectedWorkItemId(workItemId);
+      setSelectedAttemptId(attemptId ?? getPrimaryAttemptId(views, workItemId));
+      setComposing(false);
+      setTaskPlatform("tomo");
+      setActiveView("threads");
+      if (settings?.auto_open_diff && window.innerWidth >= 1100) {
+        setInspectorOpen(true);
+      }
+      if (!getIsDesktop()) setSidebarOpen(false);
+    },
+    [views, settings?.auto_open_diff],
+  );
+
+  const handleOpenPanoramaLineage = useCallback((workItemId: number) => {
+    setDagFocusWorkItemId(workItemId);
+    setTaskPlatform("tomo");
+    setActiveView("dag");
+    setInspectorOpen(false);
+  }, []);
 
   const handleSelectThread = useCallback(
     (workItemId: number) => {
@@ -2717,6 +2794,7 @@ export function App() {
     onAdoptDecision: handleAdoptDecision,
     onResumeInterrupted: handleResumeInterrupted,
     onAbandonInterrupted: handleAbandonInterrupted,
+    onDecided: () => void refreshViews(),
   };
 
   const activeSendingChannels = useMemo(() => {
@@ -2925,7 +3003,7 @@ export function App() {
               const next = value as "tomo" | TrackerProviderId;
               setTaskPlatform(next);
               if (next === "tomo" && !taskTabs.some((tab) => tab === activeView)) {
-                setActiveView("threads");
+                setActiveView("panorama");
               }
             }}
           >
@@ -2958,12 +3036,12 @@ export function App() {
             <div className="flex items-center gap-1.5">
               <Tabs
                 value={
-                  activeView === "threads" || activeView === "board"
+                  activeView === "panorama" || activeView === "threads"
                     ? activeView
                     : ""
                 }
                 onValueChange={(value) => {
-                  if (value === "threads" || value === "board") {
+                  if (value === "panorama" || value === "threads") {
                     handleSelectView(value);
                   }
                 }}
@@ -2973,16 +3051,16 @@ export function App() {
                   className="rounded-xl border-transparent bg-muted p-1"
                 >
                   <TabsTrigger
+                    value="panorama"
+                    className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
+                  >
+                    {t("sidebar.navPanorama")}
+                  </TabsTrigger>
+                  <TabsTrigger
                     value="threads"
                     className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
                   >
                     {t("sidebar.navThreads")}
-                  </TabsTrigger>
-                  <TabsTrigger
-                    value="board"
-                    className="rounded-lg border-none px-3 text-xs data-[state=active]:bg-background data-[state=active]:shadow-sm"
-                  >
-                    {t("sidebar.navBoard")}
                   </TabsTrigger>
                 </TabsList>
               </Tabs>
@@ -2990,22 +3068,29 @@ export function App() {
                 <DropdownMenuTrigger asChild>
                   <Button
                     variant={
-                      activeView === "dag" || activeView === "timeline"
+                      activeView === "board" ||
+                      activeView === "dag" ||
+                      activeView === "timeline"
                         ? "secondary"
                         : "ghost"
                     }
                     size="sm"
                     className="h-8 gap-1 px-2.5 text-xs"
                   >
-                    {activeView === "dag"
-                      ? t("sidebar.navDag")
-                      : activeView === "timeline"
-                        ? t("sidebar.navTimeline")
-                        : t("tasks.moreViews")}
+                    {activeView === "board"
+                      ? t("sidebar.navBoard")
+                      : activeView === "dag"
+                        ? t("sidebar.navDag")
+                        : activeView === "timeline"
+                          ? t("sidebar.navTimeline")
+                          : t("tasks.moreViews")}
                     <CaretDown className="h-3.5 w-3.5" />
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end">
+                  <DropdownMenuItem onSelect={() => handleSelectView("board")}>
+                    {t("sidebar.navBoard")}
+                  </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => handleSelectView("dag")}>
                     {t("sidebar.navDag")}
                   </DropdownMenuItem>
@@ -3040,7 +3125,43 @@ export function App() {
         </Alert>
       )}
 
+      {/* Keep PanoramaView mounted via Activity so filters survive opening a thread or lineage and returning. */}
+      {(panoramaVisited || activeView === "panorama") && hasBackendConnection && (
+        <Activity
+          key={`panorama-${backendEpoch}`}
+          mode={
+            activeView === "panorama" &&
+            taskPlatform === "tomo" &&
+            (views !== null ||
+              loadError !== null ||
+              panoramaData !== null ||
+              panoramaError !== null)
+              ? "visible"
+              : "hidden"
+          }
+        >
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <PanoramaView
+              data={panoramaData}
+              loadError={panoramaError}
+              settings={settings}
+              onOpenThread={handleOpenPanoramaThread}
+              onOpenLineage={handleOpenPanoramaLineage}
+              onRetry={() => setPanoramaRetryTick((n) => n + 1)}
+            />
+          </div>
+        </Activity>
+      )}
+
       {/* Views fade in at once. An exit animation would delay the click, so there is none. */}
+      {!(
+        activeView === "panorama" &&
+        taskPlatform === "tomo" &&
+        (views !== null ||
+          loadError !== null ||
+          panoramaData !== null ||
+          panoramaError !== null)
+      ) && (
         <motion.div
           key={activeContentKey}
           initial={activeView === "chat" ? false : { opacity: 0, y: 5 }}
@@ -3208,6 +3329,9 @@ export function App() {
               settings={settings}
               hasToken={hasToken}
               busyAction={busyAction}
+              token={token}
+              repoPath={activeRepoPath}
+              onDecided={() => void refreshViews()}
               onOpenAttempt={handleOpenAttempt}
               onApprove={handleApprove}
               onOpenReject={setRejectTarget}
@@ -3232,6 +3356,13 @@ export function App() {
               chatState={chatState}
               hasToken={hasToken}
               busyAction={busyAction}
+              focusWorkItemId={dagFocusWorkItemId}
+              onExitFocus={() => {
+                setDagFocusWorkItemId(null);
+                setTaskPlatform("tomo");
+                setActiveView("panorama");
+                setInspectorOpen(false);
+              }}
               onOpenAttempt={handleOpenAttempt}
               onSelectThread={handleSelectThread}
               onAddDependentTask={(parentId) => handleNewThread([parentId])}
@@ -3251,6 +3382,7 @@ export function App() {
             />
           )}
         </motion.div>
+      )}
     </main>
   );
 

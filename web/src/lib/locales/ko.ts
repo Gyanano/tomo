@@ -1527,4 +1527,11 @@ export const ko: Messages = {
   "mergeReconcile.happened": "반영됨",
   "mergeReconcile.notHappened": "반영되지 않음",
   "mergeReconcile.toastResolved": "병합 결과를 기록했습니다",
+  "palette.goPanorama": "파노라마로 이동",
+  "dag.exitFocus": "파노라마로 돌아가기",
+  "prefs.missingDigest": "이 제안에는 텍스트 다이제스트가 없어 아직 확인할 수 없습니다.",
+  "autonomy.save": "자율성 스위치 저장",
+  "autonomy.summary": "자율성 스위치 업데이트",
+  "autonomy.autoMergePatternsPlaceholder": "feat/*, fix/*",
+  "approval.details": "작업 세부정보",
 };

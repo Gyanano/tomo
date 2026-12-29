@@ -1849,7 +1849,8 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
     assert!(rd_json["installed_clis"].is_array());
     assert!(rd_json["detected_editors"].is_array());
 
-    // 6. auto_review: true on mock task automatically emits [review] events cleanly after turn completion
+    // 6. Legacy `auto_review: true` JSON field on task creation is accepted and ignored cleanly;
+    //    no automatic review runs without the policy auto_merge flow.
     let task_resp = app
         .clone()
         .oneshot(
@@ -1862,8 +1863,8 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     serde_json::json!({
-                        "title": "Auto-review mock task",
-                        "prompt": "Generate summary and auto-review",
+                        "title": "Legacy auto_review ignored task",
+                        "prompt": "Generate summary without legacy auto-review",
                         "driver": "mock",
                         "sandbox_tier": test_sandbox_tier(),
                         "auto_review": true
@@ -1879,7 +1880,7 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
         serde_json::from_slice(&to_bytes(task_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
     let aid = task_json["attempt_ids"][0].as_u64().unwrap();
 
-    let mut saw_auto_review = false;
+    let mut saw_assistant = false;
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let v_resp = app
@@ -1897,24 +1898,15 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
             serde_json::from_slice(&to_bytes(v_resp.into_body(), 256 * 1024).await.unwrap())
                 .unwrap();
         if let Some(evts) = vj["attempt_events"][aid.to_string()].as_array() {
-            let has_assistant = evts.iter().any(|e| e["kind"] == "assistant");
-            let has_review_verdict = evts.iter().any(|e| {
-                e["kind"] == "review" && e["detail"].as_str().unwrap_or("").contains("Verdict")
-            });
-            let active_empty = vj["active_reviews"]
-                .as_array()
-                .map(|a| a.is_empty())
-                .unwrap_or(false);
-            if has_assistant && has_review_verdict && active_empty {
-                saw_auto_review = true;
+            if evts.iter().any(|e| e["kind"] == "assistant") {
+                saw_assistant = true;
+                let has_review = evts.iter().any(|e| e["kind"] == "review");
+                assert!(!has_review, "legacy auto_review must be ignored");
                 break;
             }
         }
     }
-    assert!(
-        saw_auto_review,
-        "auto_review: true MUST automatically run read-only mock review and emit [review] verdict"
-    );
+    assert!(saw_assistant, "mock task should finish its turn cleanly");
     assert_eq!(
         state.kernel.lock().await.attempts[&ade_proto::AttemptId(aid)].state,
         ade_proto::AttemptState::WaitingHuman
@@ -5283,7 +5275,7 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
     let arch_mem = ade_kernel::chat::format_router_memory_block(
         "bot:bot-arch",
         &ade_kernel::chat::RouterMemoryContext::default(),
-        &[arch_outcome.clone()],
+        std::slice::from_ref(&arch_outcome),
         &bots_snap,
     );
     assert!(

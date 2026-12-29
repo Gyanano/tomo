@@ -15,6 +15,7 @@ import {
   Moon,
   Plus,
   PuzzlePiece,
+  SquaresFour,
   StopCircle,
   Sun,
   Tray,
@@ -295,6 +296,10 @@ export function CommandPalette({
               <CommandItem onSelect={() => run(() => onSelectView("inbox"))}>
                 <Tray className="h-3.5 w-3.5" />
                 {t("palette.goInbox")}
+              </CommandItem>
+              <CommandItem onSelect={() => run(() => onSelectView("panorama"))}>
+                <SquaresFour className="h-3.5 w-3.5" />
+                {t("palette.goPanorama")}
               </CommandItem>
               <CommandItem onSelect={() => run(() => onSelectView("threads"))}>
                 <ChatText className="h-3.5 w-3.5" />

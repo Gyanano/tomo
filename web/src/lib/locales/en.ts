@@ -1550,6 +1550,13 @@ export const en = {
   "mergeReconcile.happened": "It landed",
   "mergeReconcile.notHappened": "It did not land",
   "mergeReconcile.toastResolved": "Merge outcome recorded",
+  "palette.goPanorama": "Go to Panorama",
+  "dag.exitFocus": "Back to panorama",
+  "prefs.missingDigest": "This proposal is missing its text digest and cannot be confirmed yet.",
+  "autonomy.save": "Save autonomy switches",
+  "autonomy.summary": "Update autonomy switches",
+  "autonomy.autoMergePatternsPlaceholder": "feat/*, fix/*",
+  "approval.details": "Action details",
 } as const;
 
 export type TranslationKey = keyof typeof en;

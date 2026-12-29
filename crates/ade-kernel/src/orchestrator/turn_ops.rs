@@ -201,6 +201,7 @@ impl Kernel {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_ask_human(
         &mut self,
         attempt_id: AttemptId,
@@ -296,6 +297,7 @@ impl Kernel {
         Ok((outcome, spec.downgrade))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn downgrade_to_ask_human(
         &mut self,
         attempt_id: AttemptId,

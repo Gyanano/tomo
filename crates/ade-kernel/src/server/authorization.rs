@@ -310,7 +310,7 @@ pub(super) async fn run(
     Ok(Json(out))
 }
 
-async fn presence_available(state: &AppState) -> bool {
+pub(super) async fn presence_available(state: &AppState) -> bool {
     let verifier = state.presence.clone();
     tokio::task::spawn_blocking(move || verifier.is_available())
         .await
@@ -410,6 +410,14 @@ pub(super) async fn get_rules(
         "grants": k.active_grants(ts),
         "proposals": proposals,
         "candidates": candidates,
+        "policy": {
+            "host_cap_bits": k.policy().host_cap().0,
+            "auto_continue": k.policy().auto_continue(),
+            "auto_complete_noncode": k.policy().auto_complete_noncode(),
+            "auto_merge": k.policy().auto_merge(),
+            "protected_branches": k.policy().protected_branches(),
+            "presence_available": available,
+        },
     })))
 }
 
@@ -630,6 +638,12 @@ mod tests {
         // The rules page lists it, offers the one-off approval as a candidate, and revokes it.
         let page = get(&state, "/api/v1/arbiter/rules").await;
         assert_eq!(page["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(page["policy"]["auto_continue"], false);
+        assert_eq!(page["policy"]["auto_complete_noncode"], false);
+        assert_eq!(page["policy"]["auto_merge"], serde_json::json!({"kind": "Off"}));
+        assert_eq!(page["policy"]["presence_available"], true);
+        assert!(page["policy"]["host_cap_bits"].is_number());
+        assert!(page["policy"]["protected_branches"].is_array());
         assert_eq!(page["rules"][0]["auth_method"], "Presence");
         assert_eq!(page["grants"].as_array().unwrap().len(), 0, "its only use is spent");
         let candidates = page["candidates"].as_array().unwrap();

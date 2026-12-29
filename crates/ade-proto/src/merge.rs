@@ -11,6 +11,7 @@ pub struct MergeOperationId(pub u64);
 
 /// Policy switch governing optional auto-merge into non-protected branches (B20/B23).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind")]
 pub enum AutoMergeMode {
     #[default]
     Off,

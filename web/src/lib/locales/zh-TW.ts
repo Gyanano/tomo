@@ -1526,4 +1526,11 @@ export const zhTW: Messages = {
   "mergeReconcile.happened": "已生效",
   "mergeReconcile.notHappened": "未生效",
   "mergeReconcile.toastResolved": "已記錄合併結果",
+  "palette.goPanorama": "前往全景",
+  "dag.exitFocus": "返回全景",
+  "prefs.missingDigest": "此提議缺少文字摘要，暫時無法確認。",
+  "autonomy.save": "儲存自主開關",
+  "autonomy.summary": "更新自主開關",
+  "autonomy.autoMergePatternsPlaceholder": "feat/*, fix/*",
+  "approval.details": "操作詳情",
 };

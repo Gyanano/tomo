@@ -241,7 +241,7 @@ export interface CreateTaskBody {
   sandbox_tier: string;
   depends_on?: number[];
   verify_recipe?: VerifyRecipeBody | null;
-  auto_review?: boolean;
+  external_source?: string;
 }
 
 export interface CreateTaskResponse {
@@ -363,6 +363,11 @@ export interface RulesPageData {
     bot_id: string;
     predicate: ActionPredicate;
   }[];
+  policy?: PolicySwitches & {
+    host_cap_bits: number;
+    protected_branches?: string[];
+    presence_available?: boolean;
+  };
 }
 
 export type ArbiterCommandBody =
@@ -613,6 +618,7 @@ export interface AutonomyProposal {
   bot_id: string;
   attempt_id?: number | null;
   text: string;
+  text_digest: string;
   created_at_ms: number;
 }
 
@@ -988,7 +994,6 @@ export interface WorkflowPreset {
   builtin: boolean;
   mode: WorkflowMode;
   driver: DriverChoice;
-  auto_review: boolean;
   prompt_prefix: string;
   second_stage_title: string;
   second_stage_prompt_prefix: string;

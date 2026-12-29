@@ -289,6 +289,12 @@ pub enum KernelDomainEvent {
         /// New value of the switch, if this amendment changed it.
         #[serde(default)]
         auto_continue: Option<bool>,
+        /// New value of `auto_complete_noncode`, if this amendment changed it.
+        #[serde(default)]
+        auto_complete_noncode: Option<bool>,
+        /// New value of `auto_merge`, if this amendment changed it.
+        #[serde(default)]
+        auto_merge: Option<AutoMergeMode>,
     },
     StandingRuleCreated {
         rule: StandingRule,

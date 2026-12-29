@@ -1553,4 +1553,11 @@ export const fr: Messages = {
   "mergeReconcile.happened": "Appliquée",
   "mergeReconcile.notHappened": "Non appliquée",
   "mergeReconcile.toastResolved": "Issue de la fusion enregistrée",
+  "palette.goPanorama": "Aller au Panorama",
+  "dag.exitFocus": "Retour au panorama",
+  "prefs.missingDigest": "Cette proposition ne contient pas de condensat de texte et ne peut pas encore être confirmée.",
+  "autonomy.save": "Enregistrer les options d'autonomie",
+  "autonomy.summary": "Mettre à jour les options d'autonomie",
+  "autonomy.autoMergePatternsPlaceholder": "feat/*, fix/*",
+  "approval.details": "Détails de l'action",
 };
