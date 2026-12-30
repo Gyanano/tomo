@@ -40,7 +40,7 @@ export function Conversation({
 }: {
   className?: string;
   children: ReactNode;
-  /** A new value means another conversation, which opens at its newest message. */
+  /** A new value shows the newest message: another conversation, or something the reader sent. */
   resetKey?: string | number | null;
 }) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
@@ -49,16 +49,23 @@ export function Conversation({
   // Follows the newest content until the reader scrolls up, and again once they return.
   const followRef = useRef(true);
   const lastTopRef = useRef(0);
+  const lastHeightRef = useRef(0);
 
   const checkPosition = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     // Content can grow before the event of our own scrolling arrives. Only a move upwards means
-    // that the reader wants to stay where they are.
+    // that the reader wants to stay where they are, unless the browser made it because the
+    // content changed its height.
     if (distance < 72) followRef.current = true;
-    else if (el.scrollTop < lastTopRef.current - 2) followRef.current = false;
+    else if (
+      el.scrollTop < lastTopRef.current - 2 &&
+      el.scrollHeight === lastHeightRef.current
+    )
+      followRef.current = false;
     lastTopRef.current = el.scrollTop;
+    lastHeightRef.current = el.scrollHeight;
     setIsAtBottom(followRef.current || distance < 72);
   }, []);
 
@@ -85,6 +92,8 @@ export function Conversation({
     if (!el || !content) return;
     const observer = new ResizeObserver(() => {
       if (followRef.current) el.scrollTop = el.scrollHeight;
+      lastTopRef.current = el.scrollTop;
+      lastHeightRef.current = el.scrollHeight;
     });
     observer.observe(content);
     observer.observe(el);

@@ -510,6 +510,10 @@ export function ChatView({
       ? messageWindow.count
       : MESSAGE_PAGE_SIZE;
   const hiddenCount = Math.max(0, messages.length - visibleCount);
+  const lastSentId = useMemo(
+    () => messages.reduce((id, m) => (m.role === "user" ? m.id : id), 0),
+    [messages],
+  );
   const visibleMessages = useMemo(
     () => (hiddenCount > 0 ? messages.slice(hiddenCount) : messages),
     [messages, hiddenCount],
@@ -1399,6 +1403,7 @@ export function ChatView({
           ) : (
           <Conversation
             key={channelId}
+            resetKey={optimisticMessage ? "sending" : lastSentId}
           >
             <ConversationContent
               className={
