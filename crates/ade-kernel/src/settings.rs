@@ -22,9 +22,7 @@ use crate::verify::DEFAULT_VERIFY_TIMEOUT;
 #[cfg(unix)]
 static SETTINGS_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub const ALLOWED_LANGUAGES: &[&str] = &[
-    "auto", "en", "zh-CN", "zh-TW", "ja", "ko", "es", "fr", "de",
-];
+pub const ALLOWED_LANGUAGES: &[&str] = &["auto", "en", "zh-CN"];
 pub const ALLOWED_THEMES: &[&str] = &["dark", "light", "system"];
 pub const ALLOWED_DRIVERS: &[&str] = &[
     "claude",
@@ -2440,6 +2438,10 @@ pub fn load_settings(path: &Path) -> UserSettings {
             return UserSettings::default();
         }
     };
+    // A language that is no longer shipped must not reset the other preferences.
+    if !ALLOWED_LANGUAGES.contains(&parsed.language.as_str()) {
+        parsed.language = "auto".to_string();
+    }
     // F-08 / F-18: Migrate legacy bot/category/group IDs containing delimiters (`:`, `/`, `\`,
     // `..`) so older settings.json files are never wiped to defaults during load.
     let sanitize_legacy_id = |raw: &str| -> String {
@@ -3049,7 +3051,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let real_file = tmp.path().join("real-settings.json");
         let custom = UserSettings {
-            language: "ja".to_string(),
+            language: "zh-CN".to_string(),
             ..Default::default()
         };
         save_settings_atomic(&real_file, &custom).unwrap();
@@ -3389,7 +3391,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.json");
         let mut s = UserSettings {
-            language: "fr".to_string(),
+            language: "en".to_string(),
             ..Default::default()
         };
         s.bots[0].model_override = "my model".to_string();
@@ -3400,7 +3402,7 @@ mod tests {
         std::fs::write(&path, raw).unwrap();
 
         let loaded = load_settings(&path);
-        assert_eq!(loaded.language, "fr");
+        assert_eq!(loaded.language, "en");
         assert!(loaded.bots[0].model_override.is_empty());
         assert!(loaded.bots[0].reasoning_effort.is_empty());
         assert!(loaded.bots[0].soft_context_budget.is_none());
@@ -3412,7 +3414,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.json");
         let mut s = UserSettings {
-            language: "fr".to_string(),
+            language: "en".to_string(),
             ..Default::default()
         };
         s.bots[0].persona_prompt = "keep me".to_string();
@@ -3451,7 +3453,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("settings.json");
         let mut raw = serde_json::to_value(UserSettings {
-            language: "ja".to_string(),
+            language: "zh-CN".to_string(),
             ..Default::default()
         })
         .unwrap();
@@ -3467,7 +3469,7 @@ mod tests {
         std::fs::write(&path, raw.to_string()).unwrap();
 
         let loaded = load_settings(&path);
-        assert_eq!(loaded.language, "ja", "unrelated prefs must survive");
+        assert_eq!(loaded.language, "zh-CN", "unrelated prefs must survive");
         assert_eq!(loaded.default_driver, "agy");
         assert_eq!(loaded.default_review_driver, "agy");
         assert_eq!(loaded.workflows[0].driver, "agy");
@@ -3481,7 +3483,7 @@ mod tests {
     #[test]
     fn verify_program_resolution_reports_missing_tools_and_load_drops_only_invalid_ones() {
         let mut s = UserSettings {
-            language: "fr".to_string(),
+            language: "en".to_string(),
             default_verify_program: "tomo-missing-tool".to_string(),
             ..Default::default()
         };
@@ -3495,7 +3497,7 @@ mod tests {
         s.default_verify_program = "bash".to_string();
         std::fs::write(&path, serde_json::to_string(&s).unwrap()).unwrap();
         let loaded = load_settings(&path);
-        assert_eq!(loaded.language, "fr");
+        assert_eq!(loaded.language, "en");
         assert!(loaded.default_verify_program.is_empty());
     }
 

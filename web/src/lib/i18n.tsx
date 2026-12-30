@@ -10,12 +10,6 @@ import {
 import type { LanguageSetting, LocaleCode } from "./types";
 import { en, type Messages, type TranslationKey } from "./locales/en";
 import { zhCN } from "./locales/zh-CN";
-import { zhTW } from "./locales/zh-TW";
-import { ja } from "./locales/ja";
-import { ko } from "./locales/ko";
-import { es } from "./locales/es";
-import { fr } from "./locales/fr";
-import { de } from "./locales/de";
 
 export type { TranslationKey };
 
@@ -27,23 +21,11 @@ export const SUPPORTED_LOCALES: ReadonlyArray<{
 }> = [
   { code: "en", nativeName: "English" },
   { code: "zh-CN", nativeName: "简体中文" },
-  { code: "zh-TW", nativeName: "繁體中文" },
-  { code: "ja", nativeName: "日本語" },
-  { code: "ko", nativeName: "한국어" },
-  { code: "es", nativeName: "Español" },
-  { code: "fr", nativeName: "Français" },
-  { code: "de", nativeName: "Deutsch" },
 ];
 
 const MESSAGES: Record<LocaleCode, Messages> = {
   en,
   "zh-CN": zhCN,
-  "zh-TW": zhTW,
-  ja,
-  ko,
-  es,
-  fr,
-  de,
 };
 
 export function isLanguageSetting(value: string): value is LanguageSetting {
@@ -65,20 +47,7 @@ export function resolveLocale(
     (typeof navigator !== "undefined" ? navigator.language : "en")
   ).toLowerCase();
 
-  if (
-    raw.startsWith("zh-tw") ||
-    raw.startsWith("zh-hk") ||
-    raw.startsWith("zh-mo") ||
-    raw.includes("hant")
-  ) {
-    return "zh-TW";
-  }
   if (raw.startsWith("zh")) return "zh-CN";
-  if (raw.startsWith("ja")) return "ja";
-  if (raw.startsWith("ko")) return "ko";
-  if (raw.startsWith("es")) return "es";
-  if (raw.startsWith("fr")) return "fr";
-  if (raw.startsWith("de")) return "de";
   return "en";
 }
 

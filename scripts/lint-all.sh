@@ -10,7 +10,7 @@ run_fast_checks() {
   echo "[1/5] UI & CSP guard (lint:shadcn)"
   pnpm --dir web run lint:shadcn
 
-  echo "[2/5] 8-Locale parity & reference guard (lint:i18n)"
+  echo "[2/5] zh-CN/en locale parity & reference guard (lint:i18n)"
   pnpm --dir web run lint:i18n
 
   echo "[3/5] Architecture, Rust<->TS contracts & Tauri CSP guard (lint:contracts)"
@@ -29,7 +29,7 @@ case "$MODE" in
   --strict)
     echo "[1/5] UI & CSP guard (lint:shadcn)"
     pnpm --dir web run lint:shadcn
-    echo "[2/5] 8-Locale parity & reference guard (lint:i18n)"
+    echo "[2/5] zh-CN/en locale parity & reference guard (lint:i18n)"
     pnpm --dir web run lint:i18n
     echo "[3/5] Architecture, Rust<->TS contracts, dist freshness & Tauri CSP guard (lint:contracts --strict)"
     node scripts/lint-contracts.mjs --strict
@@ -47,8 +47,8 @@ case "$MODE" in
     ;;
   default|"")
     run_fast_checks
-    echo "[5/5] Formal guard (auto-run specs/run-all-gates.sh if stale)"
-    node scripts/lint-formal-guard.mjs --run-if-stale
+    echo "[5/5] Formal guard (reports a stale stamp; proofs run only with --full)"
+    node scripts/lint-formal-guard.mjs --check
     ;;
   *)
     echo "Usage: bash scripts/lint-all.sh [--fast | --strict | --full]" >&2

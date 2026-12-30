@@ -23,24 +23,16 @@ const FORMAL_DIRS = [
   "specs/probes",
 ];
 
-const KERNEL_INVARIANT_DIRS = [
-  "crates/ade-proto/src",
-  "crates/ade-policy/src",
-  "crates/ade-workspace/src",
-  "crates/ade-harness/src",
-  "crates/ade-projector/src",
-  "crates/ade-kernel/src/orchestrator",
-];
+// Only the frozen algebra and the durability core block a push. Runtime tuning code (budgets, drivers,
+// sandbox profiles, turn orchestration, server) is covered by the normal test suite and by a manual
+// `scripts/lint-all.sh --full`; see AGENTS.md section 5.
+const KERNEL_INVARIANT_DIRS = ["crates/ade-policy/src"];
 
 const KERNEL_INVARIANT_FILES = [
-  "crates/ade-kernel/src/orchestrator.rs",
-  "crates/ade-kernel/src/budget.rs",
   "crates/ade-kernel/src/history.rs",
   "crates/ade-kernel/src/merge_queue.rs",
   "crates/ade-kernel/src/recovery.rs",
   "crates/ade-kernel/src/wal.rs",
-  "crates/ade-kernel/src/verify.rs",
-  "crates/ade-kernel/src/trace_emitter.rs",
   "crates/ade-kernel/src/credentials.rs",
 ];
 

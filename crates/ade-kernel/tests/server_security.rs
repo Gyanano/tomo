@@ -4087,7 +4087,7 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
     fs::write(
         &legacy_path,
         serde_json::json!({
-            "language": "ja",
+            "language": "zh-CN",
             "bots": [{
                 "id": "bot-custom",
                 "name": "Custom",
@@ -4105,7 +4105,7 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
     .unwrap();
     let migrated = ade_kernel::load_settings(&legacy_path);
     assert_eq!(
-        migrated.language, "ja",
+        migrated.language, "zh-CN",
         "legacy settings with custom bots MUST migrate cleanly instead of resetting to defaults"
     );
     assert!(migrated.chat_groups.is_empty());

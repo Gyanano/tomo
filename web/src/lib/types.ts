@@ -1023,15 +1023,7 @@ export type ReviewDriverChoice =
   | DirectApiDriverId
   | "mock";
 export type SandboxChoice = "native" | "local";
-export type LocaleCode =
-  | "en"
-  | "zh-CN"
-  | "zh-TW"
-  | "ja"
-  | "ko"
-  | "es"
-  | "fr"
-  | "de";
+export type LocaleCode = "en" | "zh-CN";
 export type LanguageSetting = "auto" | LocaleCode;
 export type WorkflowMode = "single" | "compare" | "fullstack_dag";
 

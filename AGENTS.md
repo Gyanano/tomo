@@ -1,29 +1,29 @@
 # ADE 多模型统一协作规约（AGENTS.md）
 
-本文件为本仓库内所有本地模型与协作者（Claude、Codex、Gemini 等）的共同行为宪章。任何任务开工前必须先遵守以下四条铁律。
+本文件为本仓库内所有本地模型与协作者（Claude、Codex、Gemini 等）的共同行为宪章。任何任务开工前必须先遵守以下核心原则。
 
-## 一、四大核心铁律
+> **2026-12-30 路线转向（路线 B：架构瘦身）**：维护者已正式授权降级形式化流程。与本文件旧版本或 `docs/ade-spec.md` 冲突时，以本文件当前内容为准。
 
-### 1. 单一事实源（Single Source of Truth）
-- `docs/ade-spec.md` 是本项目架构设计、形式化建模、评审与后续实现的唯一权威基线。
-- 未经双模型独立盲测评审与 `reviews/synthesis.md` 交叉收敛裁决（并经人类维护者确认），**严禁擅自修改 `docs/ade-spec.md`**。
-- 所有评审意见、状态机修订与契约改动均必须引用 `docs/ade-spec.md` 中的具体章节、原语域或定理编号。
+## 一、核心原则
 
-### 2. 盲测隔离原则（Blind Review Isolation）
-- 执行独立盲测评审时，评审模型**绝对禁止读取** `reviews/` 目录下除自身提示词以外的任何文件（包括但不限于 `reviews/opus-5.6.md`、`reviews/astra-6.3.md`、`reviews/synthesis.md`）。
-- 盲测评审必须仅基于 `docs/ade-spec.md` 独立推导问题、攻击路径或反例轨迹，杜绝锚定偏差与从众幻觉。
-- 仅在所有独立盲测产出均已落盘后，才允许执行 `reviews/prompts/synthesis.md` 读取全部评审结果进行交叉收敛与冲突裁决。
+### 1. TOMO 只管环境、结果和呈现
+- TOMO 负责四件事：提供隔离的工作环境、聚合多家订阅、检查最终结果、让人看清状态。
+- TOMO 不替模型规定过程。正常的读取、推理和长程执行不设短上限。
+- 只在两种情况下熔断：驱动连续无输出超过空闲阈值，或者驱动反复发出同一个调用。阈值在设置里可调，默认空闲 30 分钟，单回合总上限 8 小时。
+- 规划器、交付前自检、自愈循环、无进展硬锁和回合结论 JSON 都是可选项，默认关闭或不强制。
 
-### 3. 前置锁定 vs 后置扩展判准（P0 / P1 / P2 Triage）
-所有评审发现、风险项与修订建议必须严格归入以下三级分类之一，禁止含糊其辞：
+### 2. 人只处理需要人的事
+- 检查通过的任务自动合入仓库默认分支，只在本地合并，不自动推送。冲突或检查失败时才通知人。
+- 任何中断都要先保留工作区改动，再改变任务状态。
+- 不得把内核的英文报错放进「来自 Bot 的提问」。提问卡只承载 Bot 真正提出的问题。
 
-- **`[P0-前置锁定]`**：直接影响微内核数据模型、状态机不变量、安全/权限边界、合并队列线性化、或 WAL/崩溃恢复协议的根本约束。**必须在编码前先修订 `docs/ade-spec.md` 与 `specs/` 形式化模型**。
-- **`[P1-预留锚点]`**：具体功能留给后续阶段实现，但微内核接口、事件信封（`EventEnvelope`）、错误语义或协议契约**现在必须预留最小正交锚点**，避免日后推翻核心模型。
-- **`[P2-后置扩展]`**：完全可以通过进程外插件、外部连接器、CLI 适配器或只读视图投影（`ViewProjector`）实现，**严禁塞入微内核**。
+### 3. 形式化资产冻结
+- `docs/ade-spec.md` 和 `specs/` 作为历史设计资料保留，不再扩写，也不再是新功能的前置条件。
+- 修改事件日志、WAL、崩溃恢复、合并队列或策略代数时，仍要保持已有不变量，并跑完整测试。
 
-### 4. 先证核后编码（Spec-First & Verify Before Coding）
-- 在 `docs/ade-spec.md` v2.0 正式冻结、且 `specs/` 下 Phase 0 形式化模型（Quint / TLA+ 对九大核心定理 T1~T9 的检验及 Rust 策略/令牌代数约束）验证通过之前，**严禁在 `crates/` 中写入任何 Rust 业务源码，也严禁提前初始化前端业务代码**。
-- 任何后续编码阶段均须围绕已验证的不变量与最小接口契约推进；若发现规约与实现矛盾，先回到规约与模型修订，再同步代码。
+### 4. 用真实任务验收
+- 验收以模拟项目的实际结果为准，不以测试数量为准。记录放在 `VibeProject/TomoProject` 下按序号命名的项目目录里。
+- 每条记录写明三项：效果是否变好、阻塞情况和次数、错误和原因。
 
 ## 二、仓库目录结构
 
@@ -32,7 +32,7 @@
 ├── AGENTS.md                        # 多模型统一协作规约（本文件）
 ├── .gitignore                       # Rust / Node / Quint / TLA+ / OS / IDE 通用忽略规则
 ├── docs/
-│   └── ade-spec.md                  # 主架构规约（单一事实源）
+│   └── ade-spec.md                  # 主架构规约（已冻结的历史设计资料）
 ├── reviews/
 │   ├── prompts/
 │   │   ├── opus-5.6-review.md       # 架构与红队盲测评审指令
@@ -47,13 +47,12 @@
     └── README.md                    # Phase 0+ Rust Workspace 规划说明（暂不含源码）
 ```
 
-## 三、标准协作推进流程
+## 三、迭代流程
 
-1. 锁定基线：`docs/ade-spec.md` 入库并提交基线。
-2. 并行盲测：隔离运行 `reviews/prompts/opus-5.6-review.md` 与 `reviews/prompts/astra-6.3-review.md`，分别产出 `reviews/opus-5.6.md` 与 `reviews/astra-6.3.md`。
-3. 交叉收敛：人类确认后运行 `reviews/prompts/synthesis.md`，产出 `reviews/synthesis.md`，形成 v2.0 最小修订清单。
-4. 规约冻结与证核：按裁决更新 `docs/ade-spec.md` 至 v2.0，在 `specs/` 完成 Phase 0 形式化建模与验证门禁。
-5. 分阶段实现：证核全部通过后，按 `crates/README.md` 规划启动 Rust 微内核与最小闭环开发。
+1. 用模拟项目复现问题，或者从运行记录里定位问题。
+2. 修改代码，并为改动的行为补测试。
+3. 运行 `bash scripts/lint-all.sh --fast` 和相关测试。
+4. 构建未签名的 App，实机跑模拟项目，更新该项目的记录。
 
 ## 四、前端 UI 铁律（严格官方 shadcn/ui 组件规范）
 
@@ -79,17 +78,16 @@
 
 ## 五、全局 Lint 与形式化回归门禁
 
-本仓库在前端、跨语言协议、桌面 CSP 与形式化证明五层启用自动化门禁，统一入口为 `scripts/lint-all.sh` 并通过 `.githooks/` 自动触发：
+本仓库在前端、跨语言协议、桌面 CSP 与形式化资产各层启用自动化门禁，统一入口为 `scripts/lint-all.sh` 并通过 `.githooks/` 自动触发：
 
 1. **UI 与严格 CSP 门禁（`pnpm --dir web run lint:shadcn`）**：校验 `web/src/components/ui/*` 官方白名单、零裸写原生交互控件、零 `innerHTML`、零外部 URL、零 `blob:` / `URL.createObjectURL`。
-2. **8 语言全局适配门禁（`pnpm --dir web run lint:i18n`）**：强制 `en`、`zh-CN`、`zh-TW`、`ja`、`ko`、`es`、`fr`、`de` 精确 8 文件并在 `SUPPORTED_LOCALES` 注册；校验零重复键、零空翻译、键集合与 `{var}` 插值占位符 100% 对齐、零破折号（`—`）、`t("...")` 字面量引用，并拦截业务 JSX 中裸写的硬编码 CJK 文案。
+2. **中英双语门禁（`pnpm --dir web run lint:i18n`）**：强制 `en`、`zh-CN` 精确 2 文件并在 `SUPPORTED_LOCALES` 注册；校验零重复键、零空翻译、键集合与 `{var}` 插值占位符 100% 对齐、零破折号（`—`）、`t("...")` 字面量引用，并拦截业务 JSX 中裸写的硬编码 CJK 文案。
 3. **架构与前后端契约门禁（`node scripts/lint-contracts.mjs`）**：校验 `crates/` 严格 6 crate 与依赖隔离、`KernelCommand` ↔ `ArbiterCommandBody` 字段必填性一致、`tauri.conf.json` CSP 安全红线、嵌入前端 `dist` 产物存在性及新鲜度（`--strict` 下 `web/src` 新于 `dist` 直接拦截）。
 4. **TypeScript 类型门禁（`pnpm --dir web run typecheck`）**：`tsc --noEmit` 零错误。
-5. **形式化证明条件变更门禁（`node scripts/lint-formal-guard.mjs`）**：静态禁绝 Lean 4 `sorry`/`admit`/`axiom`，保护 `docs/ade-spec.md` 单一事实源；对 `docs/ade-spec.md` + `specs/*` 与内核不变量文件计算 SHA-256 指纹并写入 `.git/tomo-formal-gate.stamp`。一旦条件或内核核心文件变更，推送或执行门禁时强制重跑 `specs/run-all-gates.sh`：
-   - 提交前快速检查（自动）：`bash scripts/lint-all.sh --fast`（`.githooks/pre-commit`）
-   - 推送前严格检查（自动）：`bash scripts/lint-all.sh --strict`（`.githooks/pre-push`）
-   - 变更自动补跑：`bash scripts/lint-all.sh`（指纹过期时自动跑完整五阶段证明并更新印章）
-   - 全量重跑并盖章：`bash scripts/lint-all.sh --full`（包含 Lean 4、Quint、TLC、Kani、全量测试、Clippy 与 Tauri 桌面测试）
+5. **形式化资产门禁（`node scripts/lint-formal-guard.mjs`）**：静态禁绝 Lean 4 `sorry`/`admit`/`axiom`，并对下列文件计算 SHA-256 指纹：`docs/ade-spec.md`、`specs/*`、`crates/ade-policy/src`，以及内核的 `history.rs`、`merge_queue.rs`、`recovery.rs`、`wal.rs`、`credentials.rs`。预算、驱动、沙箱、回合编排和服务端代码不在指纹内。
+   - 提交前快速检查（自动）：`bash scripts/lint-all.sh --fast`，指纹过期只提示
+   - 推送前严格检查（自动）：`bash scripts/lint-all.sh --strict`，指纹过期会拦截
+   - 完整证明（只在手动执行时运行）：`bash scripts/lint-all.sh --full`
 
 ## 六、版本发布与语义化版本铁律
 

@@ -11,12 +11,6 @@ const i18nFile = path.join(srcRoot, "lib", "i18n.tsx");
 const REQUIRED_LOCALES = [
   "en",
   "zh-CN",
-  "zh-TW",
-  "ja",
-  "ko",
-  "es",
-  "fr",
-  "de",
 ];
 
 const ENTRY_RE = /^\s*"([^"]+)"\s*:\s*"((?:\\.|[^"\\])*)"\s*,?\s*$/gm;
@@ -65,7 +59,7 @@ function walk(dir, out = []) {
   return out;
 }
 
-// 1. Validate exact 8 locale files exist
+// 1. Validate the exact locale files exist
 if (!fs.existsSync(localesDir)) {
   console.error(`lint:i18n FAILED: missing locales directory ${localesDir}`);
   process.exit(1);
@@ -85,11 +79,11 @@ for (const code of requiredSorted) {
 }
 for (const code of actualFiles) {
   if (!requiredSorted.includes(code)) {
-    errors.push(`[i18n-locale] unexpected locale file: web/src/lib/locales/${code}.ts (expected exact 8 locales)`);
+    errors.push(`[i18n-locale] unexpected locale file: web/src/lib/locales/${code}.ts (expected exactly en and zh-CN)`);
   }
 }
 
-// 2. Ensure all 8 required locales are registered in SUPPORTED_LOCALES
+// 2. Ensure all required locales are registered in SUPPORTED_LOCALES
 if (fs.existsSync(i18nFile)) {
   const i18nSrc = fs.readFileSync(i18nFile, "utf8");
   const supportedMatch = i18nSrc.match(/SUPPORTED_LOCALES[\s\S]*?=\s*\[([\s\S]*?)\];/);
@@ -203,5 +197,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `lint:i18n PASSED (8 locales, ${en.map.size} keys each, 0 violations)`,
+  `lint:i18n PASSED (${REQUIRED_LOCALES.length} locales, ${en.map.size} keys each, 0 violations)`,
 );
