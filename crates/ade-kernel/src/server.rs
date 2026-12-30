@@ -8537,9 +8537,11 @@ async fn create_task(
 }
 
 struct FollowUpOutcome {
+    work_item_id: u64,
     attempt_id: u64,
     turn_id: u32,
     driver: String,
+    reopened: bool,
 }
 
 async fn followup_attempt_internal(
@@ -8658,9 +8660,13 @@ async fn followup_attempt_internal(
             ));
         }
 
-        // F-15 & R1-03(a): Fold live work_item trust, attempt execution_trust, and planner-derived
-        // memory trust BEFORE admitting strict sandbox and mutating kernel state!
-        let base_trust = {
+        // Inspect live attempt/work-item state under kernel lock:
+        // - Preserve T4.4 trust monotonicity by folding live work_item trust, attempt execution_trust,
+        //   and planner-derived memory trust.
+        // - If the attempt or its parent WorkItem is already terminal (`Cancelled`, `Integrated`,
+        //   `Returned`, or `Failed` without a resumable workspace), seamlessly reopen into a new
+        //   WorkItem + Attempt carrying prior context (never bypassing live `BudgetExhausted` guards).
+        let (base_trust, reopen_info) = {
             let k = state.kernel.lock().await;
             let a = k
                 .attempts
@@ -8670,9 +8676,123 @@ async fn followup_attempt_internal(
                 .work_items
                 .get(&a.work_item_id)
                 .ok_or_else(|| (StatusCode::NOT_FOUND, "work item not found".to_string()))?;
-            TrustLevel::min_trust(w.trust, a.execution_trust)
+            let ws_resumable = a
+                .workspace_id
+                .and_then(|ws_id| k.workspaces.state(ws_id))
+                == Some(WorkspaceState::Leased);
+            let needs_reopen = matches!(
+                a.state,
+                AttemptState::Cancelled | AttemptState::Integrated | AttemptState::Returned
+            ) || w.state.is_terminal()
+                || (a.state == AttemptState::Failed && !ws_resumable);
+            let folded = TrustLevel::min_trust(w.trust, a.execution_trust);
+            let info = if needs_reopen {
+                Some((
+                    w.id,
+                    w.title.clone(),
+                    w.verify_recipe.clone(),
+                    a.last_diff_summary.clone(),
+                    format!("{:?}", a.state),
+                ))
+            } else {
+                None
+            };
+            (folded, info)
         };
         let trust = derived_trust.map_or(base_trust, |dt| TrustLevel::min_trust(base_trust, dt));
+
+        if let Some((prev_wid, prev_title, prev_recipe, prev_diff_summary, prev_state_label)) =
+            reopen_info
+        {
+            if matches!(origin, FollowUpOrigin::AutoDispatch) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!(
+                        "attempt {attempt_id} is {prev_state_label}; a schedule cannot reopen it"
+                    ),
+                ));
+            }
+            // Drop reservation on the terminal attempt cleanly (no side effects started on it).
+            drop(op_guard);
+            let origin_channel = state
+                .chat_store
+                .lock()
+                .await
+                .work_item_channel(prev_wid.0)
+                .map(str::to_string);
+            let prev_output_excerpt = state
+                .attempt_outputs
+                .read()
+                .await
+                .get(&attempt_id)
+                .and_then(|o| o.last_output_excerpt.clone())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.chars().take(1200).collect::<String>());
+            let mut cont_parts = vec![format!(
+                "Continuing reopened task '{prev_title}' (previous work item #{}, attempt #{attempt_id}, status: {prev_state_label}).",
+                prev_wid.0
+            )];
+            if let Some(ds) = prev_diff_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                let clipped: String = ds.chars().take(600).collect();
+                cont_parts.push(format!("Previous diff summary:\n{clipped}"));
+            }
+            if let Some(excerpt) = prev_output_excerpt {
+                cont_parts.push(format!("Previous last output:\n{excerpt}"));
+            }
+            cont_parts.push(format!("Follow-up instruction:\n{prompt}"));
+            let continuation_prompt = cont_parts.join("\n\n");
+
+            let prev_bot_id = existing_meta.as_ref().and_then(|m| m.bot_id.clone());
+            let prev_sandbox_tier = existing_meta
+                .as_ref()
+                .map(|m| m.sandbox_tier.clone())
+                .unwrap_or_else(default_sandbox_tier);
+            let verify_recipe = prev_recipe.map(|r| VerifyRecipeInput {
+                program: r.program,
+                args: r.args,
+                min_test_count: r.min_test_count,
+                baseline_rerun_on_failure: r.baseline_rerun_on_failure,
+            });
+            let reopen_req = CreateTaskRequest {
+                title: prev_title,
+                prompt: continuation_prompt,
+                driver: Some(driver_kind.clone()),
+                drivers: prev_bot_id.as_ref().map(|_| vec![driver_kind.clone()]),
+                bot_ids: prev_bot_id.map(|bid| vec![bid]),
+                best_of_n: 1,
+                sandbox_tier: prev_sandbox_tier,
+                depends_on: Vec::new(),
+                verify_recipe,
+                trust: Some(trust),
+                external_source: None,
+            };
+            let created = create_task_internal(
+                &state,
+                reopen_req,
+                false,
+                origin_channel.as_deref(),
+                None,
+                None,
+            )
+            .await?;
+            let new_aid = created.attempt_ids.first().copied().ok_or_else(|| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "reopened task did not launch an attempt".to_string(),
+                )
+            })?;
+            return Ok(FollowUpOutcome {
+                work_item_id: created.work_item_id,
+                attempt_id: new_aid,
+                turn_id: 1,
+                driver: driver_kind,
+                reopened: true,
+            });
+        }
+
         let requested_tier = existing_meta
             .as_ref()
             .and_then(|m| parse_sandbox_tier(&m.sandbox_tier).ok())
@@ -8870,9 +8990,11 @@ async fn followup_attempt_internal(
         .await;
 
         Ok(FollowUpOutcome {
+            work_item_id: wid.0,
             attempt_id,
             turn_id: next_turn_id,
             driver: driver_kind,
+            reopened: false,
         })
     })
     .await
@@ -8903,9 +9025,11 @@ async fn followup_attempt(
     .await?;
     Ok(Json(serde_json::json!({
         "ok": true,
+        "work_item_id": outcome.work_item_id,
         "attempt_id": outcome.attempt_id,
         "turn_id": outcome.turn_id,
         "driver": outcome.driver,
+        "reopened": outcome.reopened,
     })))
 }
 
@@ -12008,7 +12132,13 @@ async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
 }
 
 async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
-    let work_item_channels = state.chat_store.lock().await.work_item_channels().clone();
+    let (work_item_channels, hidden_work_items) = {
+        let store = state.chat_store.lock().await;
+        (
+            store.work_item_channels().clone(),
+            store.hidden_work_items().clone(),
+        )
+    };
     let attempt_meta = state.attempt_meta.read().await.clone();
     let attempt_outputs = state.attempt_outputs.read().await.clone();
     let bot_names: BTreeMap<String, String> = state
@@ -12129,39 +12259,20 @@ async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
     recent_outcomes.truncate(40);
 
     let mut recent_active = Vec::new();
+    let mut reopenable_by_wi: BTreeMap<u64, ActiveAttemptSummary> = BTreeMap::new();
     for (aid, a) in &k.attempts {
         if a.state == AttemptState::WaitingHuman {
             waiting_count += 1;
         }
-        // F-10: Only advertise attempts strictly eligible for Kernel `resume_attempt_for_followup`
-        // (matching `orchestrator.rs:2450`: WaitingHuman | Cooldown | Failed, within turn/wall
-        // budgets, and parent WorkItem in Runnable | Running | WaitingHuman — NEVER Executing!).
-        if !matches!(
-            a.state,
-            AttemptState::WaitingHuman | AttemptState::Cooldown | AttemptState::Failed
-        ) {
-            continue;
-        }
-        if a.turns_used >= a.max_turns || a.active_wall_ms >= a.active_wall_timeout_ms {
-            continue;
-        }
         let Some(w) = k.work_items.get(&a.work_item_id) else {
             continue;
         };
-        if !matches!(
-            w.state,
-            WorkState::Runnable | WorkState::Running | WorkState::WaitingHuman
-        ) {
+        if hidden_work_items.contains(&w.id.0) {
             continue;
         }
-        let state_label = match a.state {
-            AttemptState::WaitingHuman => "WaitingHuman",
-            AttemptState::Cooldown => "Cooldown",
-            AttemptState::Failed => "Failed",
-            _ => continue,
-        };
         let meta = attempt_meta.get(&aid.0);
-        recent_active.push(ActiveAttemptSummary {
+        let updated_at_ms = meta.map(|m| m.updated_at_ms).unwrap_or(0);
+        let make_summary = |state_label: &str| ActiveAttemptSummary {
             attempt_id: aid.0,
             work_item_id: a.work_item_id.0,
             title: w.title.clone(),
@@ -12171,9 +12282,69 @@ async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
                 .map(|m| m.driver.clone())
                 .unwrap_or_else(|| "mock".to_string()),
             origin_channel_id: work_item_channels.get(&a.work_item_id.0).cloned(),
-            updated_at_ms: meta.map(|m| m.updated_at_ms).unwrap_or(0),
-        });
+            updated_at_ms,
+        };
+
+        // Live resumable attempts (WaitingHuman | Cooldown | Failed within budgets on active WorkItems).
+        if matches!(
+            a.state,
+            AttemptState::WaitingHuman | AttemptState::Cooldown | AttemptState::Failed
+        ) && a.turns_used < a.max_turns
+            && a.active_wall_ms < a.active_wall_timeout_ms
+            && matches!(
+                w.state,
+                WorkState::Runnable | WorkState::Running | WorkState::WaitingHuman
+            )
+        {
+            let state_label = match a.state {
+                AttemptState::WaitingHuman => "WaitingHuman",
+                AttemptState::Cooldown => "Cooldown",
+                AttemptState::Failed => "Failed",
+                _ => continue,
+            };
+            recent_active.push(make_summary(state_label));
+            continue;
+        }
+
+        // Also expose the latest attempt of terminal (Cancelled / Failed / Completed) WorkItems so
+        // Bots and SuperAgent can autonomously reopen them via `followup_attempt` (never Executing).
+        if w.state.is_terminal()
+            && matches!(
+                a.state,
+                AttemptState::Cancelled | AttemptState::Failed | AttemptState::Integrated
+            )
+        {
+            let state_label = match w.state {
+                WorkState::Cancelled => "Cancelled",
+                WorkState::Failed => "Failed",
+                WorkState::Succeeded => "Completed",
+                _ => continue,
+            };
+            let replace = reopenable_by_wi
+                .get(&w.id.0)
+                .map(|prev| {
+                    updated_at_ms > prev.updated_at_ms
+                        || (updated_at_ms == prev.updated_at_ms && aid.0 > prev.attempt_id)
+                })
+                .unwrap_or(true);
+            if replace {
+                reopenable_by_wi.insert(w.id.0, make_summary(state_label));
+            }
+        }
     }
+    recent_active.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| b.attempt_id.cmp(&a.attempt_id))
+    });
+    let mut reopenable: Vec<ActiveAttemptSummary> = reopenable_by_wi.into_values().collect();
+    reopenable.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| b.attempt_id.cmp(&a.attempt_id))
+    });
+    reopenable.truncate(12);
+    recent_active.extend(reopenable);
 
     RepoStatusSummary {
         repo_name,
@@ -12570,13 +12741,14 @@ async fn execute_dispatch_plan(
                 {
                     Ok(out) => {
                         step.status = DispatchStepStatus::Dispatched;
+                        step.work_item_id = Some(out.work_item_id);
                         step.attempt_id = Some(out.attempt_id);
                         step.error = None;
                         if !linked_aids.contains(&out.attempt_id) {
                             linked_aids.push(out.attempt_id);
                         }
-                        if !linked_wids.contains(&live_attempt.work_item_id) {
-                            linked_wids.push(live_attempt.work_item_id);
+                        if !linked_wids.contains(&out.work_item_id) {
+                            linked_wids.push(out.work_item_id);
                         }
                     }
                     Err((_, err)) => {
@@ -16413,6 +16585,97 @@ mod tests {
         wait_for(&state, aid, AttemptState::WaitingHuman).await;
         let k = state.kernel.lock().await;
         assert!(k.current_interruption(aid).is_none(), "the mock turn finished");
+    }
+
+    #[tokio::test]
+    async fn followup_reopens_cancelled_task_preserving_trust_and_blocking_schedule() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let session = {
+            let k = state.kernel.lock().await;
+            let (repo_instance, mount_generation) = k.repo_binding();
+            Arc::new(ArbiterSession {
+                presented_token: state.session_token.to_string(),
+                repo_instance: repo_instance.as_str().to_string(),
+                mount_generation,
+            })
+        };
+        let (orig_wid, orig_aid) = {
+            let mut k = state.kernel.lock().await;
+            let budget = k.direct_budget(3);
+            let target_ref = k.default_target_ref().clone();
+            let wid = k
+                .create_root_work_item(
+                    crate::orchestrator::NewWorkItem {
+                        title: "Tainted cancelled task".into(),
+                        target_ref,
+                        declared_trust: TrustLevel::UntrustedExternal,
+                        dependencies: vec![],
+                        budget,
+                        plan_id: None,
+                        dispatch_origin: None,
+                        deferred_launch: None,
+                    },
+                    10,
+                )
+                .unwrap();
+            let aid = k
+                .spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 11)
+                .unwrap();
+            let (ws_id, path) = k.start_attempt(aid, 12).unwrap();
+            save_launch(&state, &mut k, aid, "mock", ws_id, &path).await;
+            let abort_auth = DecisionAuthority::Human(
+                session
+                    .decide(
+                        &state,
+                        &mut k,
+                        &arbiter::AbortAttempt {
+                            attempt_id: aid,
+                        },
+                    )
+                    .unwrap(),
+            );
+            k.abort_attempt_with_stop_confirmation(abort_auth, aid, true, 13)
+                .unwrap();
+            (wid, aid)
+        };
+
+        // Schedules MUST NOT resurrect cancelled tasks.
+        let sched_err = followup_attempt_internal(
+            state.clone(),
+            orig_aid.0,
+            "try again".into(),
+            Some("mock".into()),
+            None,
+            FollowUpOrigin::AutoDispatch,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(sched_err.0, StatusCode::CONFLICT);
+
+        // Human follow-up seamlessly reopens into a new WorkItem + Attempt keeping UntrustedExternal.
+        let reopened = followup_attempt_internal(
+            state.clone(),
+            orig_aid.0,
+            "continue safely".into(),
+            Some("mock".into()),
+            Some(TrustLevel::HumanAuthored),
+            FollowUpOrigin::Human(session),
+        )
+        .await
+        .unwrap();
+        assert!(reopened.reopened);
+        assert_ne!(reopened.work_item_id, orig_wid.0);
+        assert_ne!(reopened.attempt_id, orig_aid.0);
+
+        let k = state.kernel.lock().await;
+        let new_w = k.work_items.get(&WorkItemId(reopened.work_item_id)).unwrap();
+        assert_eq!(
+            new_w.trust,
+            TrustLevel::UntrustedExternal,
+            "T4.4: reopening a tainted cancelled task MUST NOT launder trust"
+        );
     }
 
     #[tokio::test]

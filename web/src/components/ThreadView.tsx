@@ -1461,7 +1461,9 @@ export function ThreadView({
                       ? t("thread.followUpReviewing")
                       : isRunning
                         ? t("thread.followUpRunning")
-                        : t("handoff.followUpPlaceholder")
+                        : isEffectivelyTerminal
+                          ? t("handoff.reopenPlaceholder")
+                          : t("handoff.followUpPlaceholder")
                 }
               />
               <PromptInputToolbar>
@@ -1471,7 +1473,9 @@ export function ThreadView({
                       ? t("thread.followUpHintReviewing")
                       : isRunning
                         ? t("thread.followUpHintRunning")
-                        : t("thread.followUpHintIdle")}
+                        : isEffectivelyTerminal
+                          ? t("handoff.reopenHint")
+                          : t("thread.followUpHintIdle")}
                   </span>
                   {diff && (
                     <span className="font-mono">

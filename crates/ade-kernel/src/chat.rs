@@ -2649,7 +2649,7 @@ async fn try_llm_plan_dispatch(
          Rules: the host performs NO keyword, affinity, or ordering routing, so you MUST supply every structured field explicitly:\n\
          - Executing bot: set step.bot_id explicitly from Candidates for every step.\n\
          - Dependencies: for split_dag, express execution order explicitly in step.depends_on_steps (0-based indices satisfying dep < step_index); leave [] for independent steps.\n\
-         - Follow-up target: for mode=\"merge_followup\" / action=\"followup_attempt\", set step.target_attempt_id explicitly to an eligible attempt owned by that step.bot_id in Eligible attempts.\n\
+         - Follow-up target: for mode=\"merge_followup\" / action=\"followup_attempt\", set step.target_attempt_id explicitly to an eligible attempt owned by that step.bot_id in Eligible attempts. Targets marked Cancelled, Failed, or Completed will automatically reopen into a new task preserving prior context, so Bots can resume or reopen them autonomously without asking the user to recreate the task.\n\
          - Compare candidates: set step.best_of_n to 2 or 3 explicitly ONLY on action=\"create_work_item\" when the user asks to compare multiple options/approaches/brainstorm (leave 1 otherwise).\n\
          - New project: use action=\"create_project\" with an explicit safe step.project_name only for standalone single_ticket requests to start a brand-new repository.\n\
          - Request size guard: at most {MAX_DISPATCH_STEPS} steps per plan.\n\

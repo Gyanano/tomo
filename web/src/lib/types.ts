@@ -302,9 +302,11 @@ export interface CreateTaskResponse {
 
 export interface FollowUpResponse {
   ok: boolean;
+  work_item_id?: number;
   attempt_id: number;
   turn_id: number | string;
   driver: string;
+  reopened?: boolean;
 }
 
 export interface ReviewResponse {

@@ -124,6 +124,26 @@ function isPinnedEntry(entry: ActivityEntry): boolean {
   return Boolean(entry.attentionItem) && entry.category !== "result";
 }
 
+/** True only when an Activity card has inline controls/content beyond jumping to the thread. */
+function hasInlineExpandable(entry: ActivityEntry): boolean {
+  if (entry.interruption) return true;
+  if (entry.body) return true;
+  if (entry.canAdopt || entry.canVerifyMerge || entry.canAbort) return true;
+  const att = entry.attentionItem;
+  if (att) {
+    if (
+      entry.attentionClass === "question" ||
+      isMergeReconcile(att) ||
+      isRuleProposal(att) ||
+      isAutonomyProposal(att) ||
+      typeof att.attention.request_id === "number"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Pending decisions and active/running items can never be dismissed into limbo. */
 function canDismissEntry(entry: ActivityEntry): boolean {
   return (
@@ -269,6 +289,17 @@ export function useActivity(
     for (const att of attempts) {
       if (attentionByAttempt.has(att.attempt_id)) continue;
       if (att.work_item_id !== undefined && hidden.has(att.work_item_id)) {
+        continue;
+      }
+      // Manually cancelled tasks shouldn't spam Activity or show up as unread notifications.
+      const wiStateLower =
+        att.work_item_id !== undefined
+          ? (views.diffs.work_items[String(att.work_item_id)]?.state ?? "").toLowerCase()
+          : "";
+      if (
+        att.state.toLowerCase().includes("cancel") ||
+        wiStateLower.includes("cancel")
+      ) {
         continue;
       }
       if (att.work_item_id !== undefined) {
@@ -442,6 +473,7 @@ interface InboxViewProps {
   hasToken: boolean;
   busyKeys: ReadonlySet<string>;
   onOpenAttempt: (workItemId: number, attemptId: number) => void;
+  onOpenWorkItem?: (workItemId: number) => void;
   onApprove: (item: InboxItem) => void;
   onOpenReject: (target: RejectTarget) => void;
   onOpenRules: () => void;
@@ -464,6 +496,7 @@ export function InboxView({
   hasToken,
   busyKeys,
   onOpenAttempt,
+  onOpenWorkItem,
   onApprove,
   onOpenReject,
   onOpenRules,
@@ -725,8 +758,9 @@ export function InboxView({
             </div>
           ) : (
             filteredEntries.map((entry) => {
+              const expandable = hasInlineExpandable(entry);
               const selected =
-                selectedKey === entry.key || isPinnedEntry(entry);
+                expandable && (selectedKey === entry.key || isPinnedEntry(entry));
               const relTime = formatRelativeTime(entry.tsMs, t);
               const refNum = entry.workItemId ?? entry.attemptId;
 
@@ -739,7 +773,7 @@ export function InboxView({
                   transition={VIEW_TRANSITION}
                   className={cn(
                     "group relative flex flex-col gap-2 rounded-xl border px-4 py-4 transition-colors",
-                    selectedKey === entry.key
+                    expandable && selectedKey === entry.key
                       ? "border-border-strong bg-bg-elevated/80"
                       : isPinnedEntry(entry)
                         ? "border-border bg-card hover:bg-secondary"
@@ -750,9 +784,20 @@ export function InboxView({
                     variant="ghost"
                     className="absolute inset-0 h-full w-full rounded-xl hover:bg-transparent"
                     aria-label={entry.title}
-                    aria-expanded={selected}
+                    aria-expanded={expandable ? selected : undefined}
                     onClick={() => {
                       markRead(entry.key);
+                      if (!expandable) {
+                        if (
+                          typeof entry.workItemId === "number" &&
+                          typeof entry.attemptId === "number"
+                        ) {
+                          onOpenAttempt(entry.workItemId, entry.attemptId);
+                        } else if (typeof entry.workItemId === "number") {
+                          onOpenWorkItem?.(entry.workItemId);
+                        }
+                        return;
+                      }
                       setSelectedKey((prev) =>
                         prev === entry.key ? null : entry.key,
                       );
@@ -776,11 +821,16 @@ export function InboxView({
                         />
                       )}
                     </div>
-                    {relTime && (
-                      <span className="shrink-0 font-mono text-[11px] tabular-nums text-fg-subtle">
-                        {relTime}
-                      </span>
-                    )}
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {!expandable && (
+                        <ArrowRight className="h-3.5 w-3.5 text-fg-subtle opacity-0 transition-opacity group-hover:opacity-100" />
+                      )}
+                      {relTime && (
+                        <span className="font-mono text-[11px] tabular-nums text-fg-subtle">
+                          {relTime}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {/* Row 2: Clean readable task title */}

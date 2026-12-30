@@ -401,9 +401,11 @@ async fn resume_attempt_inner(
     meta.workspace_path = Some(turn.workspace_path.to_string_lossy().to_string());
     meta.updated_at_ms = ts;
     let outcome = FollowUpOutcome {
+        work_item_id: meta.work_item_id,
         attempt_id: aid.0,
         turn_id: turn.turn_id,
         driver: meta.driver.clone(),
+        reopened: false,
     };
 
     if let (Some(parent), Some(admitted)) = (parent, admitted) {

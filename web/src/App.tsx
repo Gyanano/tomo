@@ -1658,8 +1658,17 @@ export function App() {
       const busyKey = `followup-${attemptId}`;
       addBusyKey(busyKey);
       try {
-        await sendFollowUp(token, attemptId, { prompt });
+        const res = await sendFollowUp(token, attemptId, { prompt });
         await refreshViews();
+        if (res.reopened && typeof res.work_item_id === "number") {
+          toast.success(t("toast.reopenedTask", { id: res.work_item_id }));
+          setSelectedWorkItemId(res.work_item_id);
+          setSelectedAttemptId(res.attempt_id);
+          if (activeView === "chat") {
+            setActiveBotSessionId(res.work_item_id);
+            void refreshChatState();
+          }
+        }
       } catch (err) {
         toast.error(t("toast.followUpFailed", { id: attemptId }), {
           description: err instanceof Error ? err.message : String(err),
@@ -1670,7 +1679,15 @@ export function App() {
         removeBusyKey(busyKey);
       }
     },
-    [token, refreshViews, t, addBusyKey, removeBusyKey],
+    [
+      token,
+      refreshViews,
+      refreshChatState,
+      activeView,
+      t,
+      addBusyKey,
+      removeBusyKey,
+    ],
   );
 
   const handleReview = useCallback(
@@ -3372,6 +3389,7 @@ export function App() {
               repoPath={activeRepoPath}
               onDecided={() => void refreshViews()}
               onOpenAttempt={handleOpenAttempt}
+              onOpenWorkItem={handleSelectThread}
               onApprove={handleApprove}
               onOpenReject={setRejectTarget}
               onOpenRules={() => openSettings("rules")}
