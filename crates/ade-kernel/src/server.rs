@@ -4332,7 +4332,7 @@ pub fn register_worker_bridge_session(
 }
 
 /// Sent on `chat_events` when a Bot changed the team, so an open window reloads its settings.
-const SETTINGS_EVENT: &str = "settings";
+pub(crate) const SETTINGS_EVENT: &str = "settings";
 
 /// Attempts one task may start, counting every teammate assignment of its lead.
 const TASK_SPAWNS: u64 = 200;

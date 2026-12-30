@@ -3,6 +3,7 @@ import { isUndeclaredOutcomeQuestion } from "./noise";
 import {
   classifyAttention,
   getAttemptDiff,
+  getAttemptDriverState,
   getAttemptInterruption,
   getAttemptPendingAttention,
   isAttemptReviewing,
@@ -121,7 +122,10 @@ export function getAttemptMergeReadiness(
     workState: work?.state,
     // Read the raw map: a missing entry means no driver was started, which does not block a
     // merge, while an explicit `Unknown` means the attempt is quarantined.
-    driverState: views?.attempt_drivers[String(attemptId)],
+    driverState:
+      getAttemptDriverState(views, attemptId) === "Running"
+        ? "Running"
+        : views?.attempt_drivers[String(attemptId)],
     isReviewing: isAttemptReviewing(views, attemptId),
     // `diff.pending_manifest` is not cleared after a decision, so use the open inbox request.
     hasPendingApproval: pending.some(

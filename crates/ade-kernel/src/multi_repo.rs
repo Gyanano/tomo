@@ -1678,9 +1678,10 @@ async fn handle_ws_readonly_pool(
                     break;
                 }
                 match chat_ev {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    ev @ (Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {
                         let msg = serde_json::json!({
                             "type": "chat_updated",
+                            "settings": ev.as_deref().ok() == Some(crate::server::SETTINGS_EVENT),
                         });
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                             break;

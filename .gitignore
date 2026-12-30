@@ -9,8 +9,6 @@
 # Node / Frontend artifacts
 node_modules/
 dist/
-!crates/ade-kernel/assets/dist/
-!crates/ade-kernel/assets/dist/**
 desktop/src-tauri/target/
 desktop/dist/
 desktop/node_modules/
