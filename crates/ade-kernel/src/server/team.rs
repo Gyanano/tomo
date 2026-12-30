@@ -220,7 +220,7 @@ pub(super) async fn create_bot(
         format!("[team] Added teammate {name} ({role})"),
     )
     .await;
-    let _ = state.chat_events.send("updated".to_string());
+    let _ = state.chat_events.send(SETTINGS_EVENT.to_string());
     Ok(serde_json::json!({ "bot_id": id, "status": "created" }))
 }
 

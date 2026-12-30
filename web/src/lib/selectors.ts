@@ -359,6 +359,18 @@ export function getAttemptDriverState(
   attemptId: number,
 ): DriverStopState {
   if (!views) return "Unknown";
+  // A lead has no process of its own while its teammates work, and teammates report none.
+  const isWorking = (id: number) =>
+    ["queued", "executing"].includes(
+      normalizeLifecycleState(getAttemptState(views, id)),
+    );
+  const isTeammate = Boolean(getAttemptMeta(views, attemptId)?.parent_attempt_id);
+  if (
+    getTeammateIds(views, attemptId).some(isWorking) ||
+    (isTeammate && isWorking(attemptId))
+  ) {
+    return "Running";
+  }
   return views.attempt_drivers[String(attemptId)] ?? "Unknown";
 }
 

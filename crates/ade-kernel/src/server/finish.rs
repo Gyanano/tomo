@@ -212,17 +212,19 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
         guard.complete_idle();
         result
     };
-    match checked {
+    let result = match checked {
         Err((why, detail)) => return hand_to_user(state, attempt_id, why, &detail).await,
         Ok(Some(cmd)) => {
             append_attempt_log(state, aid, format!("[verify] Checks passed: {cmd}")).await;
+            "passed"
         }
         Ok(None) => {
             let line = "[verify] No checks apply to this change; merging without tests";
             append_attempt_log(state, aid, line.to_string()).await;
+            "none"
         }
-    }
-    update_handoff(state, aid, |h| h.preflight = Some("passed".to_string())).await;
+    };
+    update_handoff(state, aid, |h| h.preflight = Some(result.to_string())).await;
 
     // The checks above ran on this exact tree, so the kernel only has to prove a clean merge.
     let recipe = VerificationRecipe::new(

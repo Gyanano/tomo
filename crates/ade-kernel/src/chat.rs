@@ -2232,6 +2232,22 @@ pub fn validate_dispatch_plan(
     Ok(())
 }
 
+/// First sentence of a message, as the name of its task.
+fn short_title(content: &str) -> String {
+    let line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(content);
+    let ends = ['。', '！', '？', '；', '：', '，', '（', '(', '!', '?', ';'];
+    let cut = line
+        .char_indices()
+        .enumerate()
+        .find(|(n, (_, c))| *n >= 6 && ends.contains(c))
+        .map_or(line.len(), |(_, (at, _))| at);
+    truncate_chars(line[..cut].trim_end(), 48)
+}
+
 /// Hands the message as it is to one Bot, which then leads the task: it plans, builds a team and
 /// answers questions itself. The lead is the first mentioned Bot, or the first one whose harness is
 /// installed.
@@ -2271,7 +2287,6 @@ pub fn assign_to_lead(req: &PlanRequest) -> Result<PlanOutput, String> {
             team.join(", ")
         ));
     }
-    let first_line = content.lines().find(|l| !l.trim().is_empty()).unwrap_or(&content);
     Ok(PlanOutput {
         plan: DispatchPlanRecord {
             mode: DispatchMode::SingleTicket,
@@ -2286,7 +2301,7 @@ pub fn assign_to_lead(req: &PlanRequest) -> Result<PlanOutput, String> {
                 bot_name: lead.name.clone(),
                 driver: if req.force_mock { "mock".to_string() } else { lead.driver.clone() },
                 action: DispatchAction::CreateWorkItem,
-                title: truncate_chars(first_line.trim(), 72),
+                title: short_title(&content),
                 prompt,
                 depends_on_steps: Vec::new(),
                 best_of_n: 1,

@@ -285,7 +285,32 @@ export function QuestionCard({
           </Alert>
         )}
 
-        {card.options.length > 0 && (
+        {card.host_command && !answered && !stale && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="success"
+              size="sm"
+              disabled={!hasToken || submitting}
+              data-testid="question-command-approve"
+              onClick={() => void submitChoice({ Option: "approve" })}
+            >
+              <CheckCircle className="h-3.5 w-3.5" />
+              {t("question.commandApprove")}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={!hasToken || submitting}
+              data-testid="question-command-deny"
+              onClick={() => void submitChoice({ Option: "deny" })}
+            >
+              <XCircle className="h-3.5 w-3.5" />
+              {t("question.commandDeny")}
+            </Button>
+          </div>
+        )}
+
+        {!card.host_command && card.options.length > 0 && (
           <ToggleGroup
             type="single"
             value={selectedOption}
@@ -314,13 +339,7 @@ export function QuestionCard({
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-medium leading-snug text-fg">
-                      {card.host_command
-                        ? t(
-                            opt.id === "approve"
-                              ? "question.commandApprove"
-                              : "question.commandDeny",
-                          )
-                        : opt.label}
+                      {opt.label}
                     </span>
                     {showRecommended && (
                       <Badge variant="accent">
@@ -328,8 +347,7 @@ export function QuestionCard({
                       </Badge>
                     )}
                   </div>
-                  {!card.host_command &&
-                    (opt.effect?.trim() || opt.future_tradeoff?.trim()) && (
+                  {(opt.effect?.trim() || opt.future_tradeoff?.trim()) && (
                       <div className="flex flex-col gap-0.5 text-[11px] leading-snug text-fg-muted">
                         {opt.effect?.trim() && (
                           <div className="flex gap-1.5 [overflow-wrap:anywhere]">
@@ -386,6 +404,7 @@ export function QuestionCard({
           </div>
         )}
 
+        {!card.host_command && (
         <div className="flex flex-col gap-1.5">
           <Label
             htmlFor={`question-free-text-${card.attempt_id}-${card.ask_id}`}
@@ -407,6 +426,7 @@ export function QuestionCard({
             className="min-h-[64px] text-xs"
           />
         </div>
+        )}
 
         <Separator />
 
@@ -420,6 +440,7 @@ export function QuestionCard({
               ? t("question.commandOnce")
               : t("question.noGrant")}
           </span>
+          {!card.host_command && (
           <Tip label={readonlyTip}>
             <span>
               <Button
@@ -436,6 +457,7 @@ export function QuestionCard({
               </Button>
             </span>
           </Tip>
+          )}
         </div>
       </CardContent>
     </Card>

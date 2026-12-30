@@ -1,26 +1,28 @@
 ---
 name: tomo-teamwork
-description: Delegate a subtask to a child worker with spawn_worker, or propose a new permanent teammate.
+description: Lead a task with teammates. Decide what to delegate, create missing roles, assign parallel tasks, and check the result.
 ---
 # Teamwork
 
-Do small work yourself. Delegate only a subtask that is independent and has a checkable result.
+Do small work yourself. Build a team when parts can run in parallel, need another skill, or need an independent check.
 
-## Before delegating
-Call `list_team` to see enabled teammates with their role, driver, and skills.
+## Plan first
+Write down the parts, who does each one, and which files each part owns. Two parts that change the same file do not run in parallel.
 
-## spawn_worker
-- One call per turn. It ends your turn immediately, so finish and save your own edits first.
-- You resume in a new turn that includes the child's result.
-- The child does not see this conversation. Its `prompt` must state the goal, relevant files, constraints, how to verify, and what to report back.
-- Never delegate the whole task, and never ask a child to delegate again.
+## Find or create teammates
+- `list_team` shows every Bot with its role and driver.
+- When nobody fits, call `create_bot` with a name, a role and instructions. It is permanent, so describe the role, not this one task.
+- Different drivers catch different mistakes. Give the check to another driver than the one that wrote the code.
 
-## Specialists
-- Pass `specialist` when the child needs a distinct role for this one task. Required fields: `name`, `role`, `instructions`, `requested_cap_bits` (7 = read, write, run tools; 1 = read-only), and `requested_tier` (`"NativeLightweight"`).
-- Add `persist_bot_proposal: true` only when the role will be needed again. The user must confirm before a permanent Bot is created.
-- A specialist never gains more permissions or repositories than you have.
+## spawn_workers
+- One call can hold several tasks. Your turn ends there, and you continue when all of them are done.
+- Teammates start from your current files, so write shared contracts, such as an interface or a data format, before you delegate.
+- A teammate does not see this conversation. Its prompt states the goal, the files it may change, the constraints, how to verify, and what to report.
+- Their files are merged into your workspace. Resolve any file listed under CONFLICTS before you go on.
+- Never delegate the whole task.
 
-## Reading teammates' work
-Use `read_attempt_result` with an `attempt_id` from the same task. Other tasks are off limits.
+## After they finish
+Read each report, open the files, and run the checks yourself. Assign another round when something is missing.
 
-When a requirement has multiple viable approaches, read `tomo-clarify` first.
+## When the sandbox blocks a tool
+First install it without approval, for example with npm, uv or a virtual environment. If it must be installed on the Mac itself, call `request_host_command` with the exact command and the reason, then end your turn.

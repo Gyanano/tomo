@@ -17,6 +17,8 @@ export type HandoffCardProps =
       botName: string;
       botAvatar?: string | null;
       reviewerName?: string | null;
+      /** False when the project had no check that applies to the change. */
+      checked: boolean;
       onViewChanges: () => void;
     }
   | {
@@ -83,7 +85,9 @@ export function HandoffCard(props: HandoffCardProps) {
           bot: props.botName,
           reviewer: props.reviewerName,
         })
-      : t("handoff.deliveredNoReview", { bot: props.botName });
+      : props.checked
+        ? t("handoff.deliveredNoReview", { bot: props.botName })
+        : t("handoff.deliveredUnchecked", { bot: props.botName });
     return (
       <Card className="border-status-ok/25 bg-bg-surface/80 p-3">
         <CardContent className="flex flex-wrap items-center justify-between gap-2 p-0">

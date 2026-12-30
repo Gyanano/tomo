@@ -2077,14 +2077,22 @@ async fn notify_chat_channel_for_event(state: &AppState, ev: &EventEnvelope) {
                 format!("```tomo-error-trace\n{detail}\n```"),
             )
         }
-        KernelDomainEvent::MergeCasCommitted { .. } => {
+        // The Bot's own closing words tell the result better than a status line.
+        KernelDomainEvent::MergeCasCommitted { .. }
+        | KernelDomainEvent::NonCodeDecisionAdopted { .. } => {
             let Some(wid) = ev.work_item_id else {
                 return;
             };
+            let aid = ev.attempt_id.map(|a| a.0);
+            let outputs = state.attempt_outputs.read().await;
+            let words = aid
+                .and_then(|a| outputs.get(&a))
+                .and_then(|o| o.last_output_excerpt.clone())
+                .filter(|t| !is_lifecycle_noise(t));
             (
                 wid.0,
-                ev.attempt_id.map(|a| a.0),
-                format!("任务 #{} 已通过校验并成功合并到目标分支。", wid.0),
+                aid,
+                words.unwrap_or_else(|| format!("任务 #{} 已完成。", wid.0)),
             )
         }
         KernelDomainEvent::WorkStateChanged {
@@ -4012,11 +4020,12 @@ async fn handle_ws_readonly(mut socket: WebSocket, state: AppState) {
         tokio::select! {
             chat_ev = chat_rx.recv() => {
                 match chat_ev {
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    ev @ (Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {
                         // F-15: Do NOT emit raw private channel/group/bot IDs on unauthenticated
                         // `/ws/readonly`; emit a minimal wake signal so authenticated UI refreshes.
                         let msg = serde_json::json!({
                             "type": "chat_updated",
+                            "settings": ev.as_deref().ok() == Some(SETTINGS_EVENT),
                         });
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                             break;
@@ -4315,6 +4324,9 @@ pub fn register_worker_bridge_session(
     };
     (token, guard)
 }
+
+/// Sent on `chat_events` when a Bot changed the team, so an open window reloads its settings.
+const SETTINGS_EVENT: &str = "settings";
 
 /// Attempts one task may start, counting every teammate assignment of its lead.
 const TASK_SPAWNS: u64 = 200;
@@ -5757,7 +5769,10 @@ async fn run_child_turn(child: ChildTurn) {
             if let Some(why) = stuck {
                 worker_output = format!("the driver was stopped: it {why}");
             } else if worker_ok {
-                if let Some(v) = handler.verbatim_assistant_output() {
+                if let Some(v) = handler
+                    .final_message()
+                    .or_else(|| handler.verbatim_assistant_output())
+                {
                     if !v.trim().is_empty() {
                         worker_output = v;
                     }
@@ -6359,7 +6374,9 @@ fn spawn_attempt_driver_task(
         let mut start_error: Option<String> = None;
         let mut confirmed_stopped = true;
         let mut start_failed = false;
+        // Everything the assistant wrote, and its closing message alone.
         let mut last_verbatim_output: Option<String> = None;
+        let mut final_message: Option<String> = None;
         let mut turn_yielded = false;
         // Bot files as they were before the first pass that could write them.
         let mut bot_home_before: Option<MemorySnapshot> = None;
@@ -7117,6 +7134,9 @@ fn spawn_attempt_driver_task(
             if let Some(verbatim) = handler.verbatim_assistant_output() {
                 last_verbatim_output = Some(verbatim);
             }
+            if let Some(text) = handler.final_message() {
+                final_message = Some(text);
+            }
             if matches!(handler.turn_outcome(), TurnOutcome::Yielded { .. }) {
                 turn_yielded = true;
             }
@@ -7288,8 +7308,9 @@ fn spawn_attempt_driver_task(
                 )
                 .await;
             } else {
-                let raw_reply_text = last_verbatim_output
+                let raw_reply_text = final_message
                     .as_deref()
+                    .or(last_verbatim_output.as_deref())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or(&final_summary);
                 let raw_reply_text = if is_lifecycle_noise(raw_reply_text) {

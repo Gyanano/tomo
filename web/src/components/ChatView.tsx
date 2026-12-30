@@ -2875,8 +2875,8 @@ const ChatMessageRow = memo(function ChatMessageRow({
           </MessageActions>
         )}
 
-        {/* Inline SuperAgent Dispatch Plan card (F-02 exact schema) */}
-        {message.dispatch && (
+        {/* A single hand-over to one Bot is already told by the reply and the task card. */}
+        {message.dispatch && !isPlainHandOver(message) && (
           <DispatchPlanCard
             plan={message.dispatch}
             botById={botById}
@@ -2898,8 +2898,23 @@ const ChatMessageRow = memo(function ChatMessageRow({
           />
         )}
 
-        {/* Embedded Live WorkItem Cards */}
-        {linkedIds.length > 0 && (
+        {/* The card with the live state stays at the message that started the task. */}
+        {!message.dispatch && linkedIds.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {linkedIds.map((wiId) => (
+              <Button
+                key={wiId}
+                variant="outline"
+                size="sm"
+                className="h-7 text-[11px]"
+                onClick={() => onOpenWorkItem(wiId)}
+              >
+                {t("chat.openTask", { id: wiId })}
+              </Button>
+            ))}
+          </div>
+        )}
+        {message.dispatch && linkedIds.length > 0 && (
           <div className="flex w-full flex-col gap-1.5">
             {linkedIds.map((wiId) => (
               <LinkedWorkItemCard
@@ -2926,6 +2941,16 @@ const ChatMessageRow = memo(function ChatMessageRow({
     </Message>
   );
 }, areRowPropsEqual);
+
+function isPlainHandOver(message: ChatMessage): boolean {
+  const steps = message.dispatch?.steps ?? [];
+  return (
+    message.dispatch?.router_engine === "rule" &&
+    !message.pending_confirmation &&
+    steps.length === 1 &&
+    steps[0].status === "dispatched"
+  );
+}
 
 function DispatchPlanCard({
   plan,

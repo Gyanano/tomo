@@ -868,7 +868,7 @@ export function ThreadView({
         </div>
 
         {/* Bot ownership & collaboration strip */}
-        {activeBot && (
+        {activeBot && teammateIds.length === 0 && (
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-fg-muted">
             {upstreamBot && (
               <span className="inline-flex items-center gap-1 rounded-full border border-border bg-bg-elevated px-2 py-0.5">
@@ -911,7 +911,7 @@ export function ThreadView({
         {attemptIds.length > 0 && (
           <div className="flex items-center justify-between gap-2 overflow-x-auto thin-scroll">
             <div className="flex items-center gap-1.5">
-              {attemptIds.map((aid) => {
+              {(attemptIds.length > 1 ? attemptIds : []).map((aid) => {
                 const aBot = resolveBotForAttempt(views, settings, aid);
                 const aRun =
                   getAttemptDriverState(views, aid) === "Running" &&
@@ -1215,6 +1215,7 @@ export function ThreadView({
               {activeHandoff?.merged && activeAttemptId !== null && (
                 <HandoffCard
                   variant="delivered"
+                  checked={activeHandoff.preflight === "passed"}
                   botName={activeBot?.name ?? t("common.unknown")}
                   botAvatar={activeBot?.avatar}
                   reviewerName={

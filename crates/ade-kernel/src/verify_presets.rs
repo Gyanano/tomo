@@ -311,6 +311,18 @@ pub struct WorkspaceCheck {
     pub command: String,
 }
 
+/// Test files that run without a `package.json`.
+fn plain_node_tests(ws: &Path) -> bool {
+    [".", "test", "tests"].iter().any(|dir| {
+        std::fs::read_dir(ws.join(dir)).is_ok_and(|entries| {
+            entries.flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                [".test.js", ".test.mjs", ".test.cjs"].iter().any(|s| name.ends_with(s))
+            })
+        })
+    })
+}
+
 /// Picks the test command, or a build when the project has no tests.
 pub fn detect_workspace_check(ws: &Path) -> Option<WorkspaceCheck> {
     let source = ManifestSource::WorkingTree(ws);
@@ -319,7 +331,13 @@ pub fn detect_workspace_check(ws: &Path) -> Option<WorkspaceCheck> {
         ["root-build", "web-test", "web-build"]
             .iter()
             .find_map(|id| all.iter().find(|p| p.id == *id).cloned())
-    })?;
+    });
+    let Some(preset) = preset else {
+        return plain_node_tests(ws).then(|| WorkspaceCheck {
+            install: None,
+            command: "node --test".to_string(),
+        });
+    };
     let in_web = preset.id.starts_with("web-");
     let is_node = in_web || preset.id.starts_with("root-");
     let (dir, prefix, manifest) = if in_web {

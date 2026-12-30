@@ -1082,6 +1082,7 @@ export function App() {
           const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
           if (msg.type === "chat_updated" || msg.kind === "chat_updated") {
             void refreshChatState();
+            if (msg.settings === true) void refreshSettings();
             return;
           }
           if (msg.kind === "log_update") {
@@ -1142,6 +1143,7 @@ export function App() {
     activeRepoPath,
     scheduleRefresh,
     refreshChatState,
+    refreshSettings,
   ]);
 
   const threads = useMemo(() => buildThreadSummaries(views), [views]);

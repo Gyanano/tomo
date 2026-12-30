@@ -20,12 +20,12 @@ pub struct BuiltinSkillDef {
 const BUILTIN_SKILLS: &[BuiltinSkillDef] = &[
     BuiltinSkillDef {
         name: "tomo-teamwork",
-        description: "Delegate a subtask to a child worker with spawn_worker, or propose a new permanent teammate.",
+        description: "Lead a task with teammates. Decide what to delegate, create missing roles, assign parallel tasks, and check the result.",
         body: include_str!("../builtin-skills/tomo-teamwork/SKILL.md"),
     },
     BuiltinSkillDef {
         name: "tomo-handoff",
-        description: "Write a final reply that becomes a useful handoff, and read shared contracts and sibling results.",
+        description: "Write the closing message of a task, and read shared contracts and sibling results.",
         body: include_str!("../builtin-skills/tomo-handoff/SKILL.md"),
     },
     BuiltinSkillDef {
@@ -222,7 +222,7 @@ mod tests {
             assert!(dirs.is_empty());
             assert!(is_reserved_skill_name(skill.name));
             assert!(
-                skill.body.len() <= 1536,
+                skill.body.len() <= 2_560,
                 "{} is {} bytes",
                 skill.name,
                 skill.body.len()

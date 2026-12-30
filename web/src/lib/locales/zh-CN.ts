@@ -1567,6 +1567,8 @@ export const zhCN: Messages = {
   "autonomy.summary": "更新自主开关",
   "autonomy.autoMergePatternsPlaceholder": "feat/*, fix/*",
   "approval.details": "操作详情",
+  "handoff.deliveredUnchecked": "{bot}改好了，已合入主分支。这次没有可运行的自动检查。",
+  "chat.openTask": "查看任务 #{id}",
   "team.lead": "负责人",
   "handoff.checkingPreflight": "{bot}正在自动自检中...",
   "handoff.checkingReview": "正在交叉评审{bot}的改动...",

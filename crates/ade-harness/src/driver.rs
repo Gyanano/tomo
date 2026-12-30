@@ -135,6 +135,10 @@ pub trait ActorHandler: Send {
     fn verbatim_assistant_output(&self) -> Option<String> {
         None
     }
+    /// The last complete message of the assistant: its closing words, without earlier comments.
+    fn final_message(&self) -> Option<String> {
+        None
+    }
     /// Tokens this turn used, taken from the structured usage report of the harness, never from
     /// text a model can write. `None` when the usage is unreported or incomplete.
     fn reported_tokens(&self) -> Option<u64> {
@@ -1257,6 +1261,7 @@ fn terminal_usage_tokens(line: &str) -> Option<u64> {
 
 struct LiveActorHandler {
     last_activity: Arc<Mutex<Instant>>,
+    final_message: Arc<Mutex<String>>,
     process_identity: Option<ProcessIdentity>,
     reported_tokens: Arc<Mutex<Option<u64>>>,
     driver_instance_id: u64,
@@ -1284,6 +1289,11 @@ impl ActorHandler for LiveActorHandler {
             let _ = tx.send(());
         }
         Ok(())
+    }
+
+    fn final_message(&self) -> Option<String> {
+        let text = self.final_message.lock().ok()?;
+        (!text.trim().is_empty()).then(|| text.clone())
     }
 
     fn last_activity(&self) -> Option<Instant> {
@@ -1611,6 +1621,8 @@ fn spawn_live_turn(
 
     let last_activity = Arc::new(Mutex::new(Instant::now()));
     let activity_bg = Arc::clone(&last_activity);
+    let final_message = Arc::new(Mutex::new(String::new()));
+    let final_bg = Arc::clone(&final_message);
     let reported_tokens = Arc::new(Mutex::new(None::<u64>));
     let tokens_bg = Arc::clone(&reported_tokens);
     let events_bg = Arc::clone(&events);
@@ -1669,6 +1681,12 @@ fn spawn_live_turn(
                                 if let Ok(mut buf) = verbatim_bg.lock() {
                                     append_bounded_verbatim(&mut buf, &raw_text);
                                 }
+                                if let Ok(mut last) = final_bg.lock() {
+                                    if harness_name != "agy" || last.is_empty() {
+                                        last.clear();
+                                        append_bounded_verbatim(&mut last, &raw_text);
+                                    }
+                                }
                             }
                             if let Some(tokens) = terminal_usage_tokens(&line) {
                                 if let Ok(mut slot) = tokens_bg.lock() {
@@ -1700,6 +1718,15 @@ fn spawn_live_turn(
                                 }
                             }
                             for ev in parsed_events {
+                                // The closing `result` of agy repeats every message of the turn.
+                                if let ActorEvent::ProgressUpdated { summary, .. } = &ev {
+                                    let said = summary.strip_prefix("[assistant]");
+                                    if let (true, Some(said), Ok(mut last)) =
+                                        (harness_name == "agy", said, final_bg.lock())
+                                    {
+                                        *last = said.trim().to_string();
+                                    }
+                                }
                                 if matches!(ev, ActorEvent::TurnTerminated { .. }) {
                                     // Hold TurnTerminated until OS child exit is confirmed (F-07)
                                     deferred_terminated = Some(ev);
@@ -1841,6 +1868,7 @@ fn spawn_live_turn(
 
     Ok(Box::new(LiveActorHandler {
         last_activity,
+        final_message,
         process_identity,
         isolation,
         reported_tokens,
@@ -2605,6 +2633,9 @@ pub fn build_agy_args(spec: &TurnStartSpec) -> Vec<String> {
         // Same rule as Claude and Codex: the outer Seatbelt confines the turn, and headless mode
         // has nobody to answer a permission prompt.
         args.push("--dangerously-skip-permissions".to_string());
+        // A second Seatbelt inside this one makes every command fail with exit code 71.
+        args.push("--settings".to_string());
+        args.push(r#"{"enableTerminalSandbox":false}"#.to_string());
     }
     let model = sanitize_model_arg(spec.model.as_deref());
     let (model, suffix) = match model.as_deref().and_then(split_legacy_agy_model) {
@@ -3307,6 +3338,8 @@ mod tests {
                 "--mode",
                 "accept-edits",
                 "--dangerously-skip-permissions",
+                "--settings",
+                r#"{"enableTerminalSandbox":false}"#,
                 "--effort",
                 "none",
                 "--resume",

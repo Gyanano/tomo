@@ -1,23 +1,24 @@
 ---
 name: tomo-handoff
-description: Write a final reply that becomes a useful handoff, and read shared contracts and sibling results.
+description: Write the closing message of a task, and read shared contracts and sibling results.
 ---
 # Handoff
 
-When your attempt is merged, TOMO appends one entry to the task contract under `## Handoffs & Decisions`. TOMO fills in the task, outcome, attempt, and changed files. The `Summary` is the start of your final reply, so put the handoff first and keep it under 900 bytes.
+Your closing message appears in the user's chat as the result of the task. TOMO also stores its start as the summary for later tasks.
 
-## Final reply format
-```
-Interfaces: changed APIs, types, schemas, or commands (or "none")
-Files: key paths and why each changed
-Verified: exact command and its result (or "not run" and why)
-Open: undecided questions and known risks (or "none")
-```
-Report failures as failures. Do not claim a check that you did not run.
+## Closing message
+Write in the user's language, for someone who did not watch you work:
+1. What is done and how to use or see it.
+2. What you checked, and what you did not check.
+3. What is still open or needs the user, if anything.
+
+Keep it short. Leave out file lists, interface lists and step logs unless the user needs them. Report failures as failures, and never claim a check that you did not run.
+
+If your result goes to a lead instead, add the changed files, new interfaces, and the exact commands you ran.
 
 ## Before you start
 - `read_contract` without arguments lists shared contracts. With `contract_id` it returns the content and `content_sha256`.
-- `read_attempt_result` returns the state, verification outcome, changed files, and output excerpt of an attempt in the same task.
+- `read_attempt_result` returns the state, changed files, and output excerpt of an attempt in the same task.
 
 ## Changing a contract
 Call `propose_contract_update` with the full new content and the `content_sha256` you read as `expected_sha256` (empty string for a new contract). Nothing changes until the user confirms. If the contract changed meanwhile, read it again and propose again.
