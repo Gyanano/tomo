@@ -2242,6 +2242,25 @@ pub fn validate_settings(
     Ok(())
 }
 
+/// Drops pins of chats that do not exist, such as the former main Bot. One stale pin must never
+/// make the whole file invalid, because that resets every setting.
+fn drop_stale_pins(settings: &mut UserSettings, path: &Path) {
+    let bots: BTreeSet<&str> = settings.bots.iter().map(|b| b.id.as_str()).collect();
+    let groups: BTreeSet<&str> = settings.chat_groups.iter().map(|g| g.id.as_str()).collect();
+    settings.pinned_channel_ids.retain(|ch| {
+        let known = match ch.split_once(':') {
+            Some(("bot", id)) => bots.contains(id),
+            Some(("group", id)) => groups.contains(id),
+            _ => false,
+        };
+        let keep = known && crate::chat::validate_channel_id(ch).is_ok();
+        if !keep {
+            warn!(path = %path.display(), channel = %ch, "dropping a pin of an unknown chat");
+        }
+        keep
+    });
+}
+
 /// Drops the retired built-in `bot-mock` and every reference to it. A user-defined bot that reuses
 /// the ID (`builtin: false`) is kept. Groups left without members are removed together with their
 /// pins, because an empty group fails validation and would reset all settings to defaults.
@@ -2646,6 +2665,7 @@ pub fn load_settings(path: &Path) -> UserSettings {
     for wf in &mut normalized.workflows {
         clear_invalid_program(&mut wf.verify_program, &mut wf.verify_args);
     }
+    drop_stale_pins(&mut normalized, path);
     if let Err(err) = validate_settings(&normalized, validate_verify_program) {
         warn!(
             path = %path.display(),
@@ -3445,6 +3465,22 @@ mod tests {
         assert!(loaded.bots[0].reasoning_effort.is_empty());
         assert!(loaded.bots[0].soft_context_budget.is_none());
         assert_eq!(loaded.bots[1].reasoning_effort, "high");
+    }
+
+    #[test]
+    fn a_stale_pin_does_not_reset_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut s = UserSettings::default();
+        s.bots[0].name = "My own Bot".to_string();
+        let kept = format!("bot:{}", s.bots[0].id);
+        s.pinned_channel_ids =
+            ["superagent", kept.as_str(), "bot:gone", "group:gone"].map(String::from).to_vec();
+        std::fs::write(&path, serde_json::to_vec(&s).unwrap()).unwrap();
+
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.bots[0].name, "My own Bot");
+        assert_eq!(loaded.pinned_channel_ids, vec![kept]);
     }
 
     #[test]
