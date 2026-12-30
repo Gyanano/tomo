@@ -17108,6 +17108,14 @@ mod tests {
         let state = test_state(&tmp);
         let gone = executing(&state, "mock").await;
         let unknown = executing(&state, "mock").await;
+        let lead = executing(&state, "mock").await;
+        let teammate = {
+            let mut k = state.kernel.lock().await;
+            let c = k.spawn_child_attempt(lead, CapSet::DEFAULT_LOCAL_SAFE, 200).unwrap();
+            let (ws_id, path) = k.start_attempt(c, 201).unwrap();
+            save_launch(&state, &mut k, c, "codex", ws_id, &path).await;
+            c
+        };
         {
             let mut k = state.kernel.lock().await;
             interruption::note_process(&mut k, gone, &DriverProcess::InHost);
@@ -17125,6 +17133,9 @@ mod tests {
         let token = generate_session_token();
         let state = AppState::new(kernel, token, TEST_PORT, "echo".into(), "alice".into());
         assert_eq!(state.attempt_meta.read().await[&gone.0].driver, "mock");
+        let restored = state.attempt_meta.read().await[&teammate.0].clone();
+        assert_eq!(restored.driver, "codex");
+        assert_eq!(restored.parent_attempt_id, Some(lead.0));
         let k = state.kernel.lock().await;
         assert!(k.current_interruption(gone).is_some());
         assert!(k.current_interruption(unknown).is_none());

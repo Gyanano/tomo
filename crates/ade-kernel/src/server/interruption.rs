@@ -90,11 +90,8 @@ pub(super) async fn load_launch_note(state: &AppState, attempt_id: AttemptId) ->
 /// Runs once when a repository is mounted, before any driver starts: attempts whose process is
 /// gone become interrupted, the others are quarantined. Returns the metadata saved for clients.
 pub(super) fn reconcile_on_mount(k: &mut Kernel) -> BTreeMap<u64, AttemptRuntimeMeta> {
-    let ids: Vec<(AttemptId, bool)> = k
-        .attempts
-        .values()
-        .map(|a| (a.id, a.parent_attempt_id.is_none()))
-        .collect();
+    let ids: Vec<(AttemptId, Option<AttemptId>)> =
+        k.attempts.values().map(|a| (a.id, a.parent_attempt_id)).collect();
     let stopped: BTreeSet<AttemptId> = ids
         .iter()
         .map(|(id, _)| *id)
@@ -106,8 +103,12 @@ pub(super) fn reconcile_on_mount(k: &mut Kernel) -> BTreeMap<u64, AttemptRuntime
         tracing::error!(error = %e, "failed to reconcile attempts after restart");
     }
     ids.into_iter()
-        .filter(|(_, is_root)| *is_root)
-        .filter_map(|(id, _)| Some((id.0, read_note::<LaunchNote>(k, id, LAUNCH_NOTE)?.meta)))
+        .filter_map(|(id, parent)| {
+            let mut meta = read_note::<LaunchNote>(k, id, LAUNCH_NOTE)?.meta;
+            // Without its lead a teammate would look like a second candidate of the task.
+            meta.parent_attempt_id = parent.map(|p| p.0);
+            Some((id.0, meta))
+        })
         .collect()
 }
 
