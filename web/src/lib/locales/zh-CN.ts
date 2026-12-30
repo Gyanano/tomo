@@ -1171,6 +1171,8 @@ export const zhCN: Messages = {
   "human.attentionResult": "任务已完成，没有改动代码。",
   "human.verifyInvalidated": "上次验证结果已失效，请重新验证。",
   "thread.technicalDetails": "技术详情",
+  "thread.incidentContinue": "继续任务",
+  "thread.incidentContinuePrompt": "请先检查当前进度，再继续完成整个任务。",
   "thread.failedTitle": "此尝试已失败",
   "thread.cancelledTitle": "此尝试已取消",
   "thread.verifyFailedTitle": "验证未通过",

@@ -1195,6 +1195,8 @@ export const en = {
   "human.attentionResult": "The task is finished. No code was changed.",
   "human.verifyInvalidated": "The last verification no longer counts. Please verify again.",
   "thread.technicalDetails": "Technical details",
+  "thread.incidentContinue": "Continue the task",
+  "thread.incidentContinuePrompt": "Check the current state first, then go on until the whole task is done.",
   "thread.failedTitle": "This attempt failed",
   "thread.cancelledTitle": "This attempt was cancelled",
   "thread.verifyFailedTitle": "Verification failed",

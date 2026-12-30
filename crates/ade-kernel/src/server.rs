@@ -5774,9 +5774,7 @@ async fn run_child_turn(child: ChildTurn) {
             child_confirmed_stopped = handler.is_process_stopped();
             tokens_used = handler.reported_tokens();
             if let Some(sref) = handler.session_ref() {
-                if let Some(a) = state.kernel.lock().await.attempts.get_mut(&child_id) {
-                    a.session_ref = Some(sref);
-                }
+                interruption::bind_session(&mut *state.kernel.lock().await, child_id, sref);
             }
             if let Some(why) = stuck {
                 worker_output = format!("the driver was stopped: it {why}");
@@ -6015,9 +6013,13 @@ async fn resume_parent_after_children(bridge: ServerKernelToolBridge) {
                 })
                 .unwrap_or(false);
             if still_waiting_and_all_done {
+                let reason = match &err {
+                    KernelError::BudgetExhausted { .. } => WaitReason::BudgetExhausted,
+                    _ => WaitReason::RecoveryUnknown,
+                };
                 let _ = k.escalate_attempt_to_human(
                     bridge.parent_attempt_id,
-                    WaitReason::BudgetExhausted,
+                    reason,
                     "parent-resume-blocked",
                     format!(
                         "Parent attempt could not auto-resume after child worker(s) finished: {err}"
@@ -6998,12 +7000,7 @@ fn spawn_attempt_driver_task(
                     watch.observe(&ev.payload);
                     if let Some(sref) = handler.session_ref() {
                         let sid = sref.session_id.clone();
-                        {
-                            let mut k = state.kernel.lock().await;
-                            if let Some(a) = k.attempts.get_mut(&attempt_id) {
-                                a.session_ref = Some(sref);
-                            }
-                        }
+                        interruption::bind_session(&mut *state.kernel.lock().await, attempt_id, sref);
                         {
                             let mut meta = state.attempt_meta.write().await;
                             if let Some(m) = meta.get_mut(&attempt_id.0) {
@@ -7162,12 +7159,7 @@ fn spawn_attempt_driver_task(
 
             if let Some(sref) = handler.session_ref() {
                 let sid = sref.session_id.clone();
-                {
-                    let mut k = state.kernel.lock().await;
-                    if let Some(a) = k.attempts.get_mut(&attempt_id) {
-                        a.session_ref = Some(sref);
-                    }
-                }
+                interruption::bind_session(&mut *state.kernel.lock().await, attempt_id, sref);
                 {
                     let mut meta = state.attempt_meta.write().await;
                     if let Some(m) = meta.get_mut(&attempt_id.0) {
@@ -17109,6 +17101,7 @@ mod tests {
         let gone = executing(&state, "mock").await;
         let unknown = executing(&state, "mock").await;
         let lead = executing(&state, "mock").await;
+        let asking = executing(&state, "mock").await;
         let teammate = {
             let mut k = state.kernel.lock().await;
             let c = k.spawn_child_attempt(lead, CapSet::DEFAULT_LOCAL_SAFE, 200).unwrap();
@@ -17120,6 +17113,16 @@ mod tests {
             let mut k = state.kernel.lock().await;
             interruption::note_process(&mut k, gone, &DriverProcess::InHost);
             interruption::note_process(&mut k, unknown, &DriverProcess::Unidentified);
+            let session = ade_proto::SessionRef {
+                harness: "claude".into(),
+                cli_version: "stream-v1".into(),
+                session_id: "s-1".into(),
+                last_turn: TurnId(1),
+            };
+            interruption::bind_session(&mut k, gone, session);
+            interruption::note_process(&mut k, asking, &DriverProcess::Stopped);
+            k.escalate_attempt_to_human(asking, WaitReason::Clarification, "q", "which one?".into(), 300)
+                .unwrap();
         }
         drop(state);
         let kernel = Kernel::new(
@@ -17138,8 +17141,14 @@ mod tests {
         assert_eq!(restored.parent_attempt_id, Some(lead.0));
         let k = state.kernel.lock().await;
         assert!(k.current_interruption(gone).is_some());
+        assert_eq!(k.attempts[&gone].session_ref.as_ref().unwrap().session_id, "s-1");
         assert!(k.current_interruption(unknown).is_none());
         assert_eq!(k.attempts[&unknown].state, AttemptState::WaitingHuman);
+        // A task that waited for the user keeps its workspace, so the answer can continue it.
+        let ws = k.attempts[&asking].workspace_id.unwrap();
+        assert_eq!(k.workspaces.state(ws), Some(WorkspaceState::Leased));
+        let ws = k.attempts[&unknown].workspace_id.unwrap();
+        assert_eq!(k.workspaces.state(ws), Some(WorkspaceState::Quarantined));
     }
 
     #[tokio::test]

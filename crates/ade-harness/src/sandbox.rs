@@ -840,6 +840,14 @@ impl MacOsSeatbeltSandbox {
             "(allow file-write* (subpath \"{}\"))",
             escape_sbpl_str(&scratch_dir(&cwd_real).to_string_lossy())
         ));
+        for cache in crate::driver::caches_with_repositories() {
+            if spec.writable_paths.iter().any(|w| cache.starts_with(w)) {
+                lines.push(format!(
+                    "(allow file-write* (subpath \"{}\"))",
+                    escape_sbpl_str(&canonicalize_existing_or_parent(&cache)?.to_string_lossy())
+                ));
+            }
+        }
         push_read_only_rules(&mut lines, &cwd_real.join(".git"));
         for path in &spec.read_only_paths {
             // A symlinked directory is protected both as a link and as its target.

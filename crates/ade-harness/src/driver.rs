@@ -1379,6 +1379,28 @@ fn package_cache_dirs(home: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+/// Package caches that keep Git repositories of dependencies, or mark their folders with `.git`.
+pub(crate) fn caches_with_repositories() -> Vec<PathBuf> {
+    let Ok(home) = std::env::var("HOME") else {
+        return Vec::new();
+    };
+    let home = PathBuf::from(home);
+    [
+        ".cache/uv",
+        ".cache/pip",
+        ".cargo/git",
+        ".local/share/uv",
+        "go/pkg/mod",
+        "Library/Caches/uv",
+        "Library/Caches/pip",
+        "Library/Caches/org.swift.swiftpm",
+    ]
+    .into_iter()
+    .map(|rel| home.join(rel))
+    .filter(|p| is_safe_home_subdir(&home, p))
+    .collect()
+}
+
 /// The package caches that exist on this machine and may be written by a sandboxed turn.
 pub(crate) fn writable_package_caches() -> Vec<PathBuf> {
     let Ok(home) = std::env::var("HOME") else {

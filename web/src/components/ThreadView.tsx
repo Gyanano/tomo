@@ -1375,6 +1375,16 @@ export function ThreadView({
                         ? () => openVerifyMerge(activeAttemptId)
                         : undefined
                     }
+                    onContinue={
+                      attentionClass === "incident" && activeAttemptId !== null
+                        ? () => {
+                            void onFollowUp(
+                              activeAttemptId,
+                              t("thread.incidentContinuePrompt"),
+                            );
+                          }
+                        : undefined
+                    }
                   />
                 );
               })}
@@ -2399,6 +2409,7 @@ function AttentionCard({
   onApprove,
   onReject,
   onVerifyMerge,
+  onContinue,
 }: {
   item: InboxItem;
   attentionClass: AttentionClass;
@@ -2408,6 +2419,7 @@ function AttentionCard({
   onApprove: () => void;
   onReject: () => void;
   onVerifyMerge?: () => void;
+  onContinue?: () => void;
 }) {
   const { t } = useI18n();
   const att = item.attention;
@@ -2432,10 +2444,25 @@ function AttentionCard({
             : humanizeAttentionReason(t, att.reason, attentionClass)}
       </ConfirmationTitle>
 
-      {body && (
+      {body && attentionClass !== "incident" && (
         <ConfirmationRequest>
           <SafeMarkdown text={body} />
         </ConfirmationRequest>
+      )}
+      {/* The text of an incident comes from the kernel and only helps when debugging. */}
+      {body && attentionClass === "incident" && (
+        <Collapsible>
+          <CollapsibleTrigger asChild>
+            <Button variant="ghost" size="sm" className="h-6 px-1 text-[11px] text-fg-subtle">
+              {t("thread.technicalDetails")}
+            </Button>
+          </CollapsibleTrigger>
+          <CollapsibleContent className="pt-1">
+            <ConfirmationRequest>
+              <SafeMarkdown text={body} />
+            </ConfirmationRequest>
+          </CollapsibleContent>
+        </Collapsible>
       )}
 
       {att.protected_paths.length > 0 && (
@@ -2453,6 +2480,17 @@ function AttentionCard({
       )}
 
       <ConfirmationActions>
+        {onContinue && !hasApprovalDigest && (
+          <ConfirmationAction
+            variant="success"
+            disabled={!hasToken || busy}
+            onClick={onContinue}
+            tooltip={readonlyTip}
+          >
+            <CheckCircle className="h-3.5 w-3.5" />
+            {t("thread.incidentContinue")}
+          </ConfirmationAction>
+        )}
         {hasApprovalDigest && (
           <ConfirmationAction
             variant="success"

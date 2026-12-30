@@ -12,6 +12,7 @@ use crate::orchestrator::{InterruptionTarget, ResumeNote, ResumeRequester};
 
 const PROCESS_NOTE: &str = "driver-process";
 const LAUNCH_NOTE: &str = "launch";
+const SESSION_NOTE: &str = "session";
 const MAX_RESUME_NOTE_CHARS: usize = 8_000;
 const RECOVERY_TICK: Duration = Duration::from_secs(5);
 
@@ -74,6 +75,19 @@ pub(super) fn note_launch(k: &mut Kernel, attempt_id: AttemptId, note: &LaunchNo
     put_note(k, attempt_id, LAUNCH_NOTE, note);
 }
 
+/// Remembers the harness session of an attempt. Without it a Bot starts from nothing after TOMO
+/// was restarted.
+pub(super) fn bind_session(k: &mut Kernel, attempt_id: AttemptId, session: SessionRef) {
+    let Some(a) = k.attempts.get_mut(&attempt_id) else {
+        return;
+    };
+    if a.session_ref.as_ref() == Some(&session) {
+        return;
+    }
+    a.session_ref = Some(session.clone());
+    put_note(k, attempt_id, SESSION_NOTE, &session);
+}
+
 /// Live metadata if there is any, otherwise what was saved at the last launch.
 pub(super) async fn load_launch_note(state: &AppState, attempt_id: AttemptId) -> Option<LaunchNote> {
     let saved: Option<LaunchNote> = {
@@ -99,6 +113,12 @@ pub(super) fn reconcile_on_mount(k: &mut Kernel) -> BTreeMap<u64, AttemptRuntime
             read_note::<DriverProcess>(k, *id, PROCESS_NOTE).is_some_and(|p| p.is_gone())
         })
         .collect();
+    for (id, _) in &ids {
+        let saved = read_note::<SessionRef>(k, *id, SESSION_NOTE);
+        if let Some(a) = k.attempts.get_mut(id).filter(|a| a.session_ref.is_none()) {
+            a.session_ref = saved;
+        }
+    }
     if let Err(e) = k.reconcile_after_restart(&stopped, now_ms()) {
         tracing::error!(error = %e, "failed to reconcile attempts after restart");
     }

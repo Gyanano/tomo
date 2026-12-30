@@ -1002,8 +1002,12 @@ impl Kernel {
                     };
                     self.interrupt_attempt(id, cause, None, is_stopped, now_ms)?;
                 }
-                // The parent stopped when it yielded, so its lease can be granted again (F04 ④).
-                (AttemptState::WaitingChildren, Some(ws_id)) if is_stopped => {
+                // The process stopped before the attempt began to wait, for its children (F04 ④) or
+                // for the user, so its lease can be granted again. Without the lease the attempt
+                // could never delegate, take a follow-up or be merged after a restart.
+                (AttemptState::WaitingChildren | AttemptState::WaitingHuman, Some(ws_id))
+                    if is_stopped && self.current_interruption(id).is_none() =>
+                {
                     if self.workspaces.retain_replayed(ws_id, None).is_err() {
                         continue;
                     }
@@ -1026,7 +1030,9 @@ impl Kernel {
                         },
                     );
                     self.emit(env)?;
-                    parents.push(id);
+                    if state == AttemptState::WaitingChildren {
+                        parents.push(id);
+                    }
                 }
                 _ => {}
             }
