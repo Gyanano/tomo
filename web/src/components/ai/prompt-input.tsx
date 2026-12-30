@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   type ClipboardEvent,
   type FormEvent,
@@ -19,6 +20,7 @@ import {
 } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
+import { useCaretFollow } from "@/components/ai/use-caret-follow";
 
 export type PromptSubmitStatus = "ready" | "submitted" | "streaming" | "error";
 
@@ -514,6 +516,7 @@ export const PromptInputRichEditor = forwardRef<
   forwardedRef,
 ) {
   const editorRef = useRef<HTMLDivElement | null>(null);
+  const followCaret = useCaretFollow(editorRef);
   const isComposingRef = useRef(false);
   const lastEmittedRef = useRef<string>(value);
   const lastTokenVersionRef = useRef<number>(tokenVersion);
@@ -659,7 +662,9 @@ export const PromptInputRichEditor = forwardRef<
       const hadFocus = document.activeElement === el;
       const liveOffset = hadFocus ? getCaretSerializedOffset(el) : null;
       const restoreOffset = liveOffset ?? savedOffsetRef.current;
+      const scrollTop = el.scrollTop;
       renderDomFromValue(el, value);
+      el.scrollTop = scrollTop;
       lastEmittedRef.current = value;
       lastTokenVersionRef.current = tokenVersion;
       if (hadFocus) {
@@ -674,11 +679,12 @@ export const PromptInputRichEditor = forwardRef<
         if (sel && sel.rangeCount > 0 && el.contains(sel.getRangeAt(0).startContainer)) {
           savedRangeRef.current = sel.getRangeAt(0).cloneRange();
         }
+        followCaret();
       } else if (restoreOffset !== null) {
         savedOffsetRef.current = Math.min(restoreOffset, value.length);
       }
     }
-  }, [value, tokenVersion, renderDomFromValue]);
+  }, [value, tokenVersion, renderDomFromValue, followCaret]);
 
   const insertTokenString = useCallback(
     (tokenStr: string, targetRange?: Range | null) => {
@@ -730,9 +736,10 @@ export const PromptInputRichEditor = forwardRef<
         placeCaretAfterNode(spacer);
         savedOffsetRef.current = getCaretSerializedOffset(el);
       }
+      followCaret(true);
       emitChangeFromDom();
     },
-    [emitChangeFromDom],
+    [emitChangeFromDom, followCaret],
   );
 
   const removeTokenById = useCallback(
@@ -956,6 +963,7 @@ export const PromptInputRichEditor = forwardRef<
     });
     range.insertNode(frag);
     if (lastNode) placeCaretAfterNode(lastNode);
+    followCaret(true);
     saveSelection();
     emitChangeFromDom();
     syncTrigger();
@@ -981,6 +989,8 @@ export const PromptInputRichEditor = forwardRef<
         aria-disabled={disabled}
         aria-placeholder={placeholder}
         onInput={() => {
+          // Dictation can stay in composition for a whole paragraph, so follow it there too.
+          followCaret();
           if (isComposingRef.current) return;
           saveSelection();
           emitChangeFromDom();
@@ -1067,15 +1077,20 @@ export const PromptInputTextarea = forwardRef<
   forwardedRef,
 ) {
   const innerRef = useRef<HTMLTextAreaElement | null>(null);
+  const followCaret = useCaretFollow(innerRef);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = innerRef.current;
     if (!el) return;
+    // Measuring with `height: auto` resets the scroll position.
+    const scrollTop = el.scrollTop;
     el.style.height = "auto";
     const nextHeight = Math.min(168, Math.max(50, el.scrollHeight));
     el.style.height = `${nextHeight}px`;
     el.style.overflowY = el.scrollHeight > 168 ? "auto" : "hidden";
-  }, [value]);
+    el.scrollTop = scrollTop;
+    followCaret();
+  }, [value, followCaret]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     onKeyDown?.(e);
