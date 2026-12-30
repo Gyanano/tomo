@@ -163,12 +163,14 @@ export function HandoffCard(props: HandoffCardProps) {
                     ? t("handoff.stuckConflict", { bot: props.botName })
                     : props.blockedBy === "merge"
                       ? t("handoff.stuckMerge", { bot: props.botName })
-                      : props.rounds > 0
-                        ? t("handoff.stuckTitle", {
-                            bot: props.botName,
-                            rounds: props.rounds,
-                          })
-                        : t("handoff.stuckChecks", { bot: props.botName })}
+                      : props.blockedBy === "untrusted"
+                        ? t("handoff.stuckUntrusted", { bot: props.botName })
+                        : props.rounds > 0
+                          ? t("handoff.stuckTitle", {
+                              bot: props.botName,
+                              rounds: props.rounds,
+                            })
+                          : t("handoff.stuckChecks", { bot: props.botName })}
                 </span>
               </div>
               {props.summary && (
@@ -179,23 +181,27 @@ export function HandoffCard(props: HandoffCardProps) {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!props.hasToken || props.busy}
-              onClick={props.onContinueFix}
-            >
-              <ArrowsClockwise className="h-3.5 w-3.5" />
-              {t("handoff.continueFix", { bot: props.botName })}
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!props.hasToken || props.busy}
-              onClick={props.onSwitchBot}
-            >
-              {t("handoff.switchBot")}
-            </Button>
+            {props.blockedBy !== "untrusted" && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!props.hasToken || props.busy}
+                  onClick={props.onContinueFix}
+                >
+                  <ArrowsClockwise className="h-3.5 w-3.5" />
+                  {t("handoff.continueFix", { bot: props.botName })}
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!props.hasToken || props.busy}
+                  onClick={props.onSwitchBot}
+                >
+                  {t("handoff.switchBot")}
+                </Button>
+              </>
+            )}
             <Button variant="ghost" size="sm" onClick={props.onInspect}>
               {t("handoff.inspect")}
             </Button>

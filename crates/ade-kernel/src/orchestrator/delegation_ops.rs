@@ -594,9 +594,8 @@ impl Kernel {
     }
 
     /// Closes any consultations left open (`finished: false`) across a crash/restart (`B19`).
-    /// Emits `TeammateConsultFinished` with `succeeded: false`, folds `UntrustedExternal`
-    /// (fail-closed) into the asker's execution trust, and settles any in-memory reservation
-    /// still held. Returns the number of consults closed.
+    /// Emits `TeammateConsultFinished` with `succeeded: false` and settles any in-memory reservation
+    /// still held. No answer reached the asker, so it keeps the trust of internal text. Returns the number of consults closed.
     pub(crate) fn close_open_consults_on_mount(&mut self, now_ms: u64) -> Result<usize, KernelError> {
         let open_ids: Vec<ConsultId> = self
             .delegation
@@ -615,7 +614,7 @@ impl Kernel {
             self.finish_consult(
                 cid,
                 false,
-                TrustLevel::UntrustedExternal,
+                TrustLevel::InternalDerived,
                 TurnUsage::default(),
                 now_ms,
             )?;
@@ -725,7 +724,7 @@ mod tests {
         );
         assert_eq!(
             reopened.attempts[&aid].execution_trust,
-            TrustLevel::UntrustedExternal
+            TrustLevel::InternalDerived
         );
 
         // Subsequent ask_teammate succeeds once the orphaned consult is closed.

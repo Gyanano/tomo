@@ -1585,6 +1585,7 @@ export const zhCN: Messages = {
   "handoff.stuckChecks": "{bot}改好了，但项目检查没通过。",
   "handoff.stuckConflict": "{bot}改好了，但和主分支有冲突。",
   "handoff.stuckMerge": "{bot}改好了，但没能合并到主分支。",
+  "handoff.stuckUntrusted": "{bot} 已完成，但读过外部来源的内容。请查看变更，再点「通过交付」合入。",
   "handoff.viewChanges": "查看改动",
   "handoff.approveDeliver": "通过交付",
   "handoff.sendBack": "退回修改",

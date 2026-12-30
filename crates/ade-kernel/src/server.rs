@@ -7522,6 +7522,9 @@ fn spawn_attempt_driver_task(
                             ) => {
                                 waits_for_children = true;
                             }
+                            (_, Some(ade_proto::TurnDowngrade::Tainted)) => {
+                                finish::wait_for_review(&state, attempt_id).await;
+                            }
                             _ => {}
                         }
                         append_attempt_log(

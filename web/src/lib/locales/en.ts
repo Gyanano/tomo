@@ -1609,6 +1609,7 @@ export const en = {
   "handoff.stuckChecks": "{bot} finished, but the project checks failed.",
   "handoff.stuckConflict": "{bot} finished, but the changes conflict with the main branch.",
   "handoff.stuckMerge": "{bot} finished, but the changes could not be merged.",
+  "handoff.stuckUntrusted": "{bot} is done, but read text from an outside source. Check the changes, then approve them.",
   "handoff.viewChanges": "View changes",
   "handoff.approveDeliver": "Deliver",
   "handoff.sendBack": "Request changes",

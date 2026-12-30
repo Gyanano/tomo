@@ -361,10 +361,11 @@ impl Drop for ConsultCleanupGuard {
                         active_wall_ms: wall_ms,
                         tree_oid: None,
                     };
+                    // The asker never saw an answer, so nothing can have changed its trust.
                     if let Err(err) = k.finish_consult(
                         consult_id,
                         false,
-                        TrustLevel::UntrustedExternal,
+                        TrustLevel::InternalDerived,
                         usage,
                         now_ms(),
                     ) {
@@ -462,7 +463,7 @@ pub(super) async fn bridge_ask_teammate(
         if k.finish_consult(
             consult_id,
             false,
-            TrustLevel::UntrustedExternal,
+            TrustLevel::InternalDerived,
             usage,
             now_ms(),
         )
@@ -1114,7 +1115,7 @@ mod tests {
         );
         assert_eq!(
             state.kernel.lock().await.attempts[&aid].execution_trust,
-            TrustLevel::UntrustedExternal
+            TrustLevel::InternalDerived
         );
 
         // Subsequent ask_teammate succeeds once the dropped consult is closed.

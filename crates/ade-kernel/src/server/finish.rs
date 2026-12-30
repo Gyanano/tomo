@@ -83,6 +83,15 @@ async fn hand_to_user(state: &AppState, attempt_id: AttemptId, why: &str, detail
     state.log_version.fetch_add(1, Ordering::SeqCst);
 }
 
+/// A result that contains text from outside sources is not merged before the user has seen it.
+pub(super) async fn wait_for_review(state: &AppState, attempt_id: AttemptId) {
+    if !state.settings.read().await.automation.auto_merge {
+        return;
+    }
+    let detail = "This task read text from an outside source, so it is not merged before you approve it";
+    hand_to_user(state, attempt_id, "untrusted", detail).await;
+}
+
 /// Brings the newest default branch into the workspace, so the checks run on the merged result.
 /// Returns the conflicting files, if any.
 fn sync_with_target(c: &Candidate) -> Result<Vec<String>, String> {
@@ -124,7 +133,7 @@ fn sync_with_target(c: &Candidate) -> Result<Vec<String>, String> {
 }
 
 /// Runs the checks. `Ok(None)` means the project has none that apply to this change.
-async fn run_checks(state: &AppState, c: &Candidate) -> Result<Option<String>, String> {
+async fn run_checks(state: &AppState, aid: u64, c: &Candidate) -> Result<Option<String>, String> {
     let changed = git_stdout(
         &c.ws,
         GitOpClass::ReadOnly,
@@ -141,6 +150,7 @@ async fn run_checks(state: &AppState, c: &Candidate) -> Result<Option<String>, S
     let Some(check) = detect_workspace_check(&c.ws) else {
         return Ok(None);
     };
+    append_attempt_log(state, aid, format!("[verify] Running checks: {}", check.command)).await;
     let limit = Duration::from_secs(state.settings.read().await.verify_timeout_secs)
         .max(MIN_CHECK_LIMIT);
     let mut denied = vec![c.state_dir.clone(), c.repo.clone()];
@@ -210,7 +220,7 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
                 "conflict",
                 format!("Conflicts with {}: {}", c.target, files.join(", ")),
             )),
-            Ok(_) => run_checks(state, &c).await.map_err(|e| ("checks", e)),
+            Ok(_) => run_checks(state, aid, &c).await.map_err(|e| ("checks", e)),
         };
         guard.complete_idle();
         result

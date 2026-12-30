@@ -2239,11 +2239,13 @@ fn short_title(content: &str) -> String {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or(content);
-    let ends = ['。', '！', '？', '；', '：', '，', '（', '(', '!', '?', ';'];
+    let ends = ['。', '！', '？', '；', '：', '!', '?', ';'];
+    // Text before a comma is often only the setting, such as "in the chat box, ...".
+    let pauses = ['，', '（', '('];
     let cut = line
         .char_indices()
         .enumerate()
-        .find(|(n, (_, c))| *n >= 6 && ends.contains(c))
+        .find(|(n, (_, c))| (*n >= 6 && ends.contains(c)) || (*n >= 14 && pauses.contains(c)))
         .map_or(line.len(), |(_, (at, _))| at);
     truncate_chars(line[..cut].trim_end(), 48)
 }
@@ -2959,6 +2961,15 @@ mod tests {
             planner_config: LlmPlannerConfig::default(),
             memory_context: RouterMemoryContext::default(),
         }
+    }
+
+    #[test]
+    fn short_title_keeps_the_point_of_the_request() {
+        let title = "聊天输入框里，用语音输入或粘贴一大段文字后";
+        let text = format!("{title}，输入框不会自动滚到最底部。请修好。");
+        assert_eq!(short_title(&text), title);
+        assert_eq!(short_title("写一个单位换算工具。写完后测试"), "写一个单位换算工具");
+        assert_eq!(short_title("\n  hi  "), "hi");
     }
 
     #[test]
