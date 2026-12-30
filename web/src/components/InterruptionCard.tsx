@@ -26,6 +26,8 @@ import { Tip } from "@/components/ui/tooltip";
 
 interface InterruptionCardProps {
   fact: InterruptionFact;
+  /** Whether the user lets TOMO continue interrupted tasks. */
+  autoResume: boolean;
   hasToken: boolean;
   busyKeys: ReadonlySet<string>;
   onResume: (fact: InterruptionFact) => void;
@@ -37,6 +39,7 @@ interface InterruptionCardProps {
 export function InterruptionCard({
   fact,
   hasToken,
+  autoResume,
   busyKeys,
   onResume,
   onAbandon,
@@ -47,8 +50,14 @@ export function InterruptionCard({
   const number = new Intl.NumberFormat(locale);
   const unresolved = [...fact.effects.dispatching, ...fact.effects.unknown];
   const blocked = unresolved.length > 0;
-  const waiting = fact.not_before_ms > Date.now();
-  const limitReached = fact.resume_count >= MAX_AUTOMATIC_RESUMES;
+  // TOMO retries by itself only for causes that can pass, and only a few times without progress.
+  const resumesItself =
+    autoResume &&
+    !blocked &&
+    fact.resume_count < MAX_AUTOMATIC_RESUMES &&
+    !["DriverStartFailed", "AuthExpired"].includes(
+      fact.observed.normalized_reason,
+    );
   const busy = isInterruptionBusy(
     busyKeys,
     fact.interruption_id,
@@ -70,13 +79,13 @@ export function InterruptionCard({
     ],
     [
       t("interruption.automaticResume"),
-      limitReached
-        ? t("interruption.humanOnly")
-        : waiting
-          ? t("interruption.notBefore", {
-              time: new Date(fact.not_before_ms).toLocaleTimeString(locale),
-            })
-          : t("interruption.backoffOver"),
+      resumesItself
+        ? t("interruption.resumesAt", {
+            time: new Date(
+              Math.max(fact.not_before_ms, Date.now()),
+            ).toLocaleTimeString(locale),
+          })
+        : t("interruption.waitsForYou"),
     ],
     [
       t("interruption.resumeCount"),

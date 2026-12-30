@@ -638,6 +638,49 @@ pub struct UserSettings {
     pub default_permission_preset: String,
     #[serde(default)]
     pub extra_writable_dirs: Vec<String>,
+    #[serde(default)]
+    pub automation: AutomationSettings,
+}
+
+/// How much TOMO steers a turn. By default the harness runs the task on its own; TOMO stops it
+/// only when it is stuck, then checks and merges the result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutomationSettings {
+    /// Minutes without any harness output before a turn counts as stuck.
+    pub turn_idle_timeout_mins: u32,
+    /// Overall limit of one turn, in hours.
+    pub turn_max_hours: u32,
+    /// Let a model split each message into steps before any Bot starts.
+    pub planner: bool,
+    /// Test every turn and send failures back to the Bot before the hand-off.
+    pub preflight: bool,
+    /// Merge a finished task into the default branch once its checks pass. Local only.
+    pub auto_merge: bool,
+}
+
+impl AutomationSettings {
+    /// Every step waits for the user: planned dispatch, checks before the hand-off, no merging.
+    pub fn manual() -> Self {
+        Self {
+            planner: true,
+            preflight: true,
+            auto_merge: false,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for AutomationSettings {
+    fn default() -> Self {
+        Self {
+            turn_idle_timeout_mins: 30,
+            turn_max_hours: 8,
+            planner: false,
+            preflight: false,
+            auto_merge: true,
+        }
+    }
 }
 
 pub fn default_permission_preset() -> String {
@@ -832,6 +875,7 @@ impl Default for UserSettings {
             pinned_channel_ids: default_pinned_channel_ids(),
             default_permission_preset: default_permission_preset(),
             extra_writable_dirs: Vec::new(),
+            automation: AutomationSettings::default(),
         }
     }
 }
@@ -1845,6 +1889,18 @@ pub fn validate_settings(
 
     if !settings.default_verify_program.trim().is_empty() {
         recipe_validator(settings.default_verify_program.trim())?;
+    }
+    if !(1..=240).contains(&settings.automation.turn_idle_timeout_mins) {
+        return Err(format!(
+            "invalid turn_idle_timeout_mins {} (expected 1..=240)",
+            settings.automation.turn_idle_timeout_mins
+        ));
+    }
+    if !(1..=24).contains(&settings.automation.turn_max_hours) {
+        return Err(format!(
+            "invalid turn_max_hours {} (expected 1..=24)",
+            settings.automation.turn_max_hours
+        ));
     }
     if !(10..=7_200).contains(&settings.verify_timeout_secs) {
         return Err(format!(

@@ -86,10 +86,12 @@ fn digest_hex(content: &[u8]) -> String {
     hex::encode(Sha256::digest(content))
 }
 
+/// Text without a record. It lies in the user's own TOMO folder, which no other task can write, so
+/// the user or one of their Bots wrote it. Only recorded external content counts as untrusted.
 fn unknown_origin(content: &[u8]) -> MemoryEntry {
     MemoryEntry {
         digest: digest_hex(content),
-        trust: TrustLevel::UntrustedExternal,
+        trust: TrustLevel::InternalDerived,
         source_attempt_id: None,
         source_repo: None,
         recorded_at_ms: 0,
@@ -168,9 +170,17 @@ impl BotWorkspaceStore {
         Some(
             entries
                 .iter()
-                .map(|e| e.trust)
+                .map(|e| {
+                    // Records written before this rule marked unknown text as external.
+                    let unknown = e.source_attempt_id.is_none() && e.recorded_at_ms == 0;
+                    if unknown {
+                        TrustLevel::InternalDerived
+                    } else {
+                        e.trust
+                    }
+                })
                 .min()
-                .unwrap_or(TrustLevel::UntrustedExternal),
+                .unwrap_or(TrustLevel::InternalDerived),
         )
     }
 
@@ -421,11 +431,11 @@ mod tests {
         store.write_text_file("b", "MEMORY.md", "reviewed\n").unwrap();
         assert_eq!(trust(), Some(TrustLevel::HumanAuthored));
 
-        // A writer the kernel does not know about.
-        std::fs::write(store.bot_dir("b").join("MEMORY.md"), "planted\n").unwrap();
-        assert_eq!(trust(), Some(TrustLevel::UntrustedExternal));
+        // Text the user typed into the file with an editor has no record and is not external.
+        std::fs::write(store.bot_dir("b").join("MEMORY.md"), "typed by hand\n").unwrap();
+        assert_eq!(trust(), Some(TrustLevel::InternalDerived));
         store.append_memory("b", &["fine".into()], &clean).unwrap();
-        assert_eq!(trust(), Some(TrustLevel::UntrustedExternal));
+        assert_eq!(trust(), Some(TrustLevel::InternalDerived));
     }
 
     #[test]
@@ -475,13 +485,13 @@ mod tests {
         std::fs::write(home.join("memory/topic.md"), "new\n").unwrap();
         std::fs::write(home.join("SOUL.md"), "edited\n").unwrap();
         std::fs::write(home.join("USER.md"), "edited\n").unwrap();
-        assert_eq!(trust("memory/topic.md"), Some(TrustLevel::UntrustedExternal));
+        assert_eq!(trust("memory/topic.md"), Some(TrustLevel::InternalDerived));
         store
             .record_attempt_writes("b", &before, &attempt(3, TrustLevel::InternalDerived))
             .unwrap();
         assert_eq!(trust("memory/topic.md"), Some(TrustLevel::InternalDerived));
         assert_eq!(trust("SOUL.md"), Some(TrustLevel::InternalDerived));
-        assert_eq!(trust("USER.md"), Some(TrustLevel::UntrustedExternal));
+        assert_eq!(trust("USER.md"), Some(TrustLevel::InternalDerived));
 
         let before = store.snapshot_memory("b").unwrap();
         std::fs::write(home.join("memory/topic.md"), "tainted\n").unwrap();

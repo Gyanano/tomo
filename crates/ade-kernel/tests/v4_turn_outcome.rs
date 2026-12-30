@@ -589,6 +589,7 @@ fn f01_answer_question_on_exhausted_budget_raises_budget_attention() {
     let (wid, aid) = mk_work_and_attempt(&mut k, TrustLevel::InternalDerived);
 
     // Spend all remaining turns before answering without triggering refuse_turn beforehand.
+    k.attempts.get_mut(&aid).unwrap().max_turns = 5;
     let turns_to_spend = u64::from(
         k.attempts[&aid]
             .max_turns

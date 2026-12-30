@@ -2,6 +2,7 @@ mod authorization;
 mod autonomy;
 #[doc(hidden)]
 pub mod delegation;
+mod finish;
 mod handoff_gate;
 mod integration_sync;
 mod interruption;
@@ -11,6 +12,8 @@ mod outcome;
 mod panorama;
 mod presets;
 pub mod scratch_workspace;
+mod team;
+mod turn_watch;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
@@ -95,6 +98,7 @@ use crate::orchestrator::{
 use self::interruption::{DriverProcess, LaunchNote, ResumeOrigin, ResumeRequest};
 use crate::scheduler::{self, CreateScheduleRequest, ScheduleKind, ScheduleStore};
 use crate::settings::{
+    AutomationSettings,
     canonical_driver_id, canonical_settings_deny_paths, check_bot_repo_allowed, ensure_settings_config_dir,
     load_settings, save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
     validate_verify_program, verify_program_is_resolvable, ApiProviderStatus, BotProfile,
@@ -779,6 +783,8 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// State without an application-wide settings file. Nobody chose any automation there, so it
+    /// starts in manual mode.
     pub fn new(
         kernel: Kernel,
         session_token: String,
@@ -788,6 +794,7 @@ impl AppState {
     ) -> Self {
         let settings_path = kernel.state_dir().join("config").join("settings.json");
         let mut settings = load_settings(&settings_path);
+        settings.automation = AutomationSettings::manual();
         if !editor_bin.trim().is_empty() {
             settings.editor = editor_bin.clone();
         }
@@ -1719,7 +1726,7 @@ fn build_api_turn_config(
         proxy_env_overrides: settings.proxy_env_overrides(),
         auto_system_proxy: settings.auto_system_proxy,
         enable_tools,
-        max_tool_steps: if mcp_servers.is_empty() { 10 } else { 14 },
+        max_tool_steps: 0,
         mcp_servers,
         kernel_bridge: None,
         driver_instance_id_override: None,
@@ -1886,6 +1893,8 @@ struct ArbiterSession {
     presented_token: String,
     repo_instance: String,
     mount_generation: u64,
+    /// Name recorded for the decision. `None` records the local user.
+    recorded_as: Option<&'static str>,
 }
 
 impl ArbiterSession {
@@ -1907,7 +1916,20 @@ impl ArbiterSession {
             presented_token: text("x-ade-arbiter-token"),
             repo_instance: text("x-tomo-repo-instance"),
             mount_generation: text("x-tomo-mount-gen").parse().unwrap_or_default(),
+            recorded_as: None,
         })
+    }
+
+    /// Acts on a standing decision the user made in Settings. The history names the setting, not
+    /// the user, so an automatic merge never looks like a click.
+    async fn by_setting(state: &AppState, setting: &'static str) -> Self {
+        let k = state.kernel.lock().await;
+        Self {
+            presented_token: state.session_token.as_str().to_string(),
+            repo_instance: k.repo_instance_id.as_str().to_string(),
+            mount_generation: k.mount_generation,
+            recorded_as: Some(setting),
+        }
     }
 
     /// Derives a single-use human decision for exactly `payload` under a fresh command ID.
@@ -1926,7 +1948,10 @@ impl ArbiterSession {
                 presented_mount_generation: self.mount_generation,
                 live_repo_instance: k.repo_instance_id.as_str(),
                 live_mount_generation: k.mount_generation,
-                user: UserId(state.human_principal.clone()),
+                user: UserId(
+                    self.recorded_as
+                        .map_or_else(|| state.human_principal.clone(), str::to_string),
+                ),
                 command_id,
             },
             payload,
@@ -2709,6 +2734,7 @@ async fn update_settings(
     let has_router_mode = raw_val.get("superagent_router_mode").is_some();
     let has_auto_dispatch = raw_val.get("superagent_auto_dispatch").is_some();
     let has_verify_timeout = raw_val.get("verify_timeout_secs").is_some();
+    let has_automation = raw_val.get("automation").is_some();
     let has_default_preset = raw_val.get("default_permission_preset").is_some();
     let has_extra_writable_dirs = raw_val.get("extra_writable_dirs").is_some();
     let req: UserSettings = serde_json::from_value(raw_val)
@@ -2737,6 +2763,9 @@ async fn update_settings(
         }
         if !has_verify_timeout {
             merged.verify_timeout_secs = existing.verify_timeout_secs;
+        }
+        if !has_automation {
+            merged.automation = existing.automation.clone();
         }
         if !has_default_preset {
             merged.default_permission_preset = existing.default_permission_preset;
@@ -4284,6 +4313,11 @@ pub fn register_worker_bridge_session(
     (token, guard)
 }
 
+/// Port of the listener that serves only the team tools (see `multi_repo::serve_team_bridge`).
+fn bridge_port(state: &AppState) -> u16 {
+    crate::multi_repo::team_bridge_port().unwrap_or(state.bound_port)
+}
+
 /// Admits the sandbox a child worker really runs in. The strongest of the specialist request, the
 /// parent tier and the trust floor wins, and the selected provider is checked against it (T4.3).
 fn admit_child_sandbox(
@@ -4414,7 +4448,19 @@ async fn execute_spawn_worker_async(
         .map(|d| canonical_driver_id(d.trim()).to_string())
         .unwrap_or_else(|| bridge.parent_driver_kind.clone());
     tokio::spawn(async move {
-        run_child_worker(&bridge_bg, child_id, child_driver, child_prompt, child_sandbox).await;
+        let assignment = ChildAssignment {
+            title: bridge_bg.parent_title.clone(),
+            bot: None,
+        };
+        run_child_worker(
+            &bridge_bg,
+            child_id,
+            child_driver,
+            child_prompt,
+            child_sandbox,
+            assignment,
+        )
+        .await;
         resume_parent_after_children(bridge_bg).await;
     });
     Ok(outcome)
@@ -4551,6 +4597,8 @@ fn is_worker_bridge_aux_tool(name: &str) -> bool {
             | "propose_contract_update"
             | "request_review"
             | "propose_schedule"
+            | "create_bot"
+            | "request_host_command"
     ) || (name != "spawn_workers" && ade_harness::BRIDGE_TOOLS.contains(&name))
 }
 
@@ -4625,6 +4673,8 @@ async fn execute_worker_bridge_aux_tool(
             outcome::bridge_declare(bridge, tool_name, args).await
         }
         "propose_autonomy_grant" => autonomy::bridge_propose(bridge, args).await,
+        "create_bot" => team::create_bot(bridge, args).await,
+        "request_host_command" => team::request_host_command(bridge, args).await,
         "ask_teammate" => {
             let call_id = format!(
                 "a{}:t{}:d{}:consult-{}",
@@ -5312,6 +5362,8 @@ impl KernelToolBridge for ServerKernelToolBridge {
                         outcome::bridge_declare(self, name, arguments).await
                     }
                     "propose_autonomy_grant" => autonomy::bridge_propose(self, arguments).await,
+                    "create_bot" => team::create_bot(self, arguments).await,
+                    "request_host_command" => team::request_host_command(self, arguments).await,
                     "propose_rule_from_action" => {
                         authorization::bridge_propose_rule(self, arguments).await
                     }
@@ -5361,12 +5413,19 @@ struct ChildTurn {
     resume: Option<SessionRef>,
 }
 
+/// Who runs a delegated task and what it is called.
+struct ChildAssignment {
+    title: String,
+    bot: Option<BotProfile>,
+}
+
 async fn run_child_worker(
     bridge: &ServerKernelToolBridge,
     child_id: AttemptId,
     child_driver: String,
     child_prompt: String,
     child_sandbox: Box<dyn SandboxProvider>,
+    assignment: ChildAssignment,
 ) {
     let state = bridge.state.clone();
     let started = {
@@ -5394,7 +5453,7 @@ async fn run_child_worker(
         let meta = AttemptRuntimeMeta {
             attempt_id: child_id.0,
             work_item_id: k.attempts.get(&child_id).map_or(0, |a| a.work_item_id.0),
-            title: bridge.parent_title.clone(),
+            title: assignment.title.clone(),
             prompt: redact_attachment_excerpts_for_meta(&child_prompt),
             driver: child_driver.clone(),
             sandbox_tier: sandbox_tier_label(child_sandbox.tier()).to_string(),
@@ -5406,23 +5465,44 @@ async fn run_child_worker(
             elapsed_ms: 0,
             verify_program: None,
             verify_args: Vec::new(),
-            bot_id: bridge.parent_bot_id.clone(),
-            bot_name: None,
-            bot_role: None,
-            bot_avatar: None,
+            bot_id: assignment.bot.as_ref().map(|b| b.id.clone()),
+            bot_name: assignment.bot.as_ref().map(|b| b.name.clone()),
+            bot_role: assignment.bot.as_ref().map(|b| b.role.clone()),
+            bot_avatar: assignment.bot.as_ref().map(|b| b.avatar.clone()),
             reviewer_bot_id: None,
             updated_at_ms: ts,
             state_revision: None,
         };
-        let note = LaunchNote { meta };
+        let note = LaunchNote { meta: meta.clone() };
         interruption::note_launch(&mut k, child_id, &note);
+        drop(k);
+        state.attempt_meta.write().await.insert(child_id.0, meta);
     }
+    if let Err(e) = team::seed_child_workspace(&state, &bridge.parent_ws_path, &ws_path).await {
+        append_attempt_log(
+            &state,
+            child_id.0,
+            format!("[error] Started from the default branch, not from the lead's files: {e}"),
+        )
+        .await;
+    }
+    let persona = assignment
+        .bot
+        .as_ref()
+        .map(|b| b.persona_prompt.trim())
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("{p}\n\n"))
+        .unwrap_or_default();
+    let child_prompt = format!(
+        "{}{persona}{child_prompt}",
+        team::teammate_guide(&bridge.parent_title)
+    );
     run_child_turn(ChildTurn {
         state,
         child_id,
         state_dir: bridge.state_dir.clone(),
         auth_repo: bridge.auth_repo.clone(),
-        bot_id: bridge.parent_bot_id.clone(),
+        bot_id: assignment.bot.map(|b| b.id),
         driver: child_driver,
         prompt: child_prompt,
         sandbox: child_sandbox,
@@ -5432,6 +5512,13 @@ async fn run_child_worker(
         resume: None,
     })
     .await;
+}
+
+async fn child_was_cancelled(state: &AppState, child_id: AttemptId) -> bool {
+    let k = state.kernel.lock().await;
+    k.attempts
+        .get(&child_id)
+        .is_none_or(|a| a.state.is_terminal() || a.state == AttemptState::Cancelling)
 }
 
 /// Runs the turn to its end. A child that delivers no result is interrupted, so its parent or a
@@ -5492,9 +5579,10 @@ async fn run_child_turn(child: ChildTurn) {
     )
     .await;
     let started_at = Instant::now();
-    let deadline = started_at + Duration::from_millis(turn.wall_ms);
+    let mut watch = turn_watch::TurnWatch::new(turn.wall_ms, &settings_snap.automation);
+    let mut stuck: Option<String> = None;
     let mut tokens_used = Some(0u64);
-    let spec = TurnStartSpec {
+    let mut spec = TurnStartSpec {
         attempt_id: child_id,
         epoch: AttemptEpoch(1),
         turn_id: TurnId(u64::from(turn_num)),
@@ -5520,184 +5608,173 @@ async fn run_child_turn(child: ChildTurn) {
     let mut cause = (InterruptionReason::DriverExited, None, None);
     let mut worker_ok = false;
     let mut child_confirmed_stopped = true;
-    if child_driver == "mock" {
+    // Teammates get no team tools of their own, so delegation cannot recurse.
+    let mut mcp_guard: Option<TempMcpConfigGuard> = None;
+    let mcp_specs = settings_snap.mcp_specs_for_bot(bot_id.as_deref());
+    let is_api = ApiVendor::from_driver_id(&child_driver).is_some();
+    if child_driver == "claude" && !mcp_specs.is_empty() {
+        let path = std::env::temp_dir().join(format!(
+            "tomo-mcp-{}-{}-{}.json",
+            std::process::id(),
+            child_id.0,
+            generate_csp_nonce()
+        ));
+        if write_mcp_config_json(&path, &mcp_specs).is_ok() {
+            spec.mcp_config_path = Some(path.clone());
+            mcp_guard = Some(TempMcpConfigGuard { path });
+        }
+    }
+    let started = if child_driver == "mock" {
         worker_output = format!(
             "child worker #{} completed mock task: {}",
             child_id.0,
             child_prompt.chars().take(120).collect::<String>()
         );
         worker_ok = true;
-    } else if ApiVendor::from_driver_id(&child_driver).is_some() {
-        match build_api_turn_config(
-            &settings_snap,
-            &child_driver,
-            bot_id.as_deref(),
-            None,
-            true,
-            Vec::new(),
-        ) {
-            Ok(mut api_cfg) => {
-                // Prevent recursive worker bombs inside child workers.
-                api_cfg.kernel_bridge = None;
-                api_cfg.driver_instance_id_override = None;
-                match DirectApiDriver::new().start_api_turn(&spec, api_cfg) {
-                    Err(e) => {
-                        cause.0 = InterruptionReason::DriverStartFailed;
-                        worker_output = format!("child worker API start error: {e}");
-                    }
-                    Ok(mut handler) => {
-                        let mut terminated = false;
-                        while Instant::now() < deadline {
-                            while let Some(ev) = handler.poll_domain_event() {
-                                match ev.payload {
-                                    ActorEvent::RateLimitedOrOffline {
-                                        retry_after_ms,
-                                        auth_expired,
-                                        ..
-                                    } => {
-                                        cause.0 = if auth_expired {
-                                            InterruptionReason::AuthExpired
-                                        } else {
-                                            InterruptionReason::RateLimited
-                                        };
-                                        cause.2 = retry_after_ms;
-                                    }
-                                    ActorEvent::TurnTerminated {
-                                        exit_code, summary, ..
-                                    } => {
-                                        worker_ok = exit_code == Some(0);
-                                        cause.1 = exit_code;
-                                        if worker_output.is_empty() {
-                                            worker_output = summary;
-                                        }
-                                        terminated = true;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            if terminated {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        if !terminated {
-                            cause.0 = InterruptionReason::TurnTimedOut;
-                            let _ = handler.cancel_turn();
-                        }
-                        // #5: Await physical stop confirmation before releasing lease or allowing GC.
-                        for _ in 0..40 {
-                            if handler.is_process_stopped() {
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        child_confirmed_stopped = handler.is_process_stopped();
-                        tokens_used = handler.reported_tokens();
-                        if let Some(v) = handler.verbatim_assistant_output() {
-                            if !v.trim().is_empty() {
-                                worker_output = v;
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                cause.0 = InterruptionReason::DriverStartFailed;
-                worker_output = format!("child worker API config error: {e}");
-            }
-        }
+        None
+    } else if is_api {
+        let cfg =
+            build_api_turn_config(&settings_snap, &child_driver, bot_id.as_deref(), None, true, mcp_specs);
+        Some(match cfg {
+            Ok(cfg) => DirectApiDriver::new()
+                .start_api_turn(&spec, cfg)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e),
+        })
     } else {
-        let iso = child_sandbox.capabilities();
-        let sb = child_sandbox;
-        // Non-API CLI child workers run with NO MCP worker bridge (prevents recursive worker bombs).
-        let started = match child_driver.as_str() {
-            "claude" => ClaudeCodeDriver::new(iso)
-                .start_live_turn_with_sandbox(&spec, sb),
-            "codex" => CodexDriver::new(iso)
-                .start_live_turn_with_sandbox(&spec, sb),
-            "agy" => AgyDriver::new(iso)
-                .start_live_turn_with_sandbox(&spec, sb),
-            "opencode" => OpenCodeDriver::new(iso)
-                .start_live_turn_with_sandbox(&spec, sb),
-            "pi" => PiDriver::new(iso)
-                .start_live_turn_with_sandbox(&spec, sb),
-            other => Err(ade_harness::HarnessError::Driver(format!(
-                "unsupported child worker driver '{other}'"
-            ))),
-        };
-        match started {
-            Ok(mut handler) => {
-                {
-                    let mut k = state.kernel.lock().await;
-                    k.report_isolation(child_id, handler.isolation());
-                    interruption::note_process(
-                        &mut k,
-                        child_id,
-                        &DriverProcess::of_cli(handler.as_ref()),
-                    );
+        let (iso, sb) = (child_sandbox.capabilities(), child_sandbox);
+        Some(
+            match child_driver.as_str() {
+                "claude" => ClaudeCodeDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
+                "codex" => CodexDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
+                "agy" => AgyDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
+                "opencode" => OpenCodeDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
+                "pi" => PiDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
+                other => Err(ade_harness::HarnessError::Driver(format!(
+                    "unsupported child worker driver '{other}'"
+                ))),
+            }
+            .map_err(|e| e.to_string()),
+        )
+    };
+    match started {
+        None => {}
+        Some(Err(e)) => {
+            cause.0 = InterruptionReason::DriverStartFailed;
+            worker_output = format!("child worker start error: {e}");
+        }
+        Some(Ok(mut handler)) => {
+            if !is_api {
+                let mut k = state.kernel.lock().await;
+                k.report_isolation(child_id, handler.isolation());
+                interruption::note_process(
+                    &mut k,
+                    child_id,
+                    &DriverProcess::of_cli(handler.as_ref()),
+                );
+            }
+            let mut terminated = false;
+            while !terminated {
+                stuck = watch.stuck(handler.as_ref());
+                if stuck.is_some() || child_was_cancelled(&state, child_id).await {
+                    break;
                 }
-                let mut terminated = false;
-                while Instant::now() < deadline {
-                    while let Some(ev) = handler.poll_domain_event() {
-                        match ev.payload {
-                            ActorEvent::RateLimitedOrOffline {
-                                retry_after_ms,
-                                auth_expired,
-                                ..
-                            } => {
-                                cause.0 = if auth_expired {
-                                    InterruptionReason::AuthExpired
-                                } else {
-                                    InterruptionReason::RateLimited
-                                };
-                                cause.2 = retry_after_ms;
-                            }
-                            ActorEvent::TurnTerminated {
-                                exit_code, summary, ..
-                            } => {
-                                worker_ok = exit_code == Some(0);
-                                cause.1 = exit_code;
-                                if worker_output.is_empty() {
-                                    worker_output = summary;
-                                }
-                                terminated = true;
-                            }
-                            _ => {}
+                while let Some(ev) = handler.poll_domain_event() {
+                    watch.observe(&ev.payload);
+                    match ev.payload {
+                        ActorEvent::PlanProposed { summary, .. } => {
+                            append_attempt_log(&state, child_id.0, format!("[plan] {summary}")).await;
                         }
+                        ActorEvent::ProgressUpdated { summary, .. } => {
+                            append_attempt_log(&state, child_id.0, summary).await;
+                        }
+                        ActorEvent::RateLimitedOrOffline {
+                            reason,
+                            retry_after_ms,
+                            auth_expired,
+                        } => {
+                            append_attempt_log(
+                                &state,
+                                child_id.0,
+                                format!("[rate-limit/auth={auth_expired}] {reason}"),
+                            )
+                            .await;
+                            cause.0 = if auth_expired {
+                                InterruptionReason::AuthExpired
+                            } else {
+                                InterruptionReason::RateLimited
+                            };
+                            cause.2 = retry_after_ms;
+                        }
+                        ActorEvent::TurnTerminated {
+                            exit_code, summary, ..
+                        } => {
+                            append_attempt_log(
+                                &state,
+                                child_id.0,
+                                format!("[exit={exit_code:?}] {summary}"),
+                            )
+                            .await;
+                            worker_ok = exit_code == Some(0);
+                            cause.1 = exit_code;
+                            worker_output = summary;
+                            terminated = true;
+                        }
+                        _ => {}
                     }
-                    if terminated {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 if !terminated {
-                    cause.0 = InterruptionReason::TurnTimedOut;
-                    let _ = handler.cancel_turn();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                // #5: Await physical stop confirmation before releasing lease or allowing GC.
-                for _ in 0..40 {
-                    if handler.is_process_stopped() {
-                        break;
-                    }
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            if !terminated {
+                cause.0 = InterruptionReason::TurnTimedOut;
+                let _ = handler.cancel_turn();
+            }
+            // #5: Await physical stop confirmation before releasing lease or allowing GC.
+            for _ in 0..40 {
+                if handler.is_process_stopped() {
+                    break;
                 }
-                child_confirmed_stopped = handler.is_process_stopped();
-                tokens_used = handler.reported_tokens();
-                if let Some(sref) = handler.session_ref() {
-                    if let Some(a) = state.kernel.lock().await.attempts.get_mut(&child_id) {
-                        a.session_ref = Some(sref);
-                    }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            child_confirmed_stopped = handler.is_process_stopped();
+            tokens_used = handler.reported_tokens();
+            if let Some(sref) = handler.session_ref() {
+                if let Some(a) = state.kernel.lock().await.attempts.get_mut(&child_id) {
+                    a.session_ref = Some(sref);
                 }
+            }
+            if let Some(why) = stuck {
+                worker_output = format!("the driver was stopped: it {why}");
+            } else if worker_ok {
                 if let Some(v) = handler.verbatim_assistant_output() {
                     if !v.trim().is_empty() {
                         worker_output = v;
                     }
                 }
             }
-            Err(e) => {
-                cause.0 = InterruptionReason::DriverStartFailed;
-                worker_output = format!("child worker CLI start error: {e}");
-            }
+        }
+    }
+    drop(mcp_guard);
+    // Interrupted or not, a teammate's files are committed before its state changes.
+    if child_confirmed_stopped {
+        let title = state
+            .attempt_meta
+            .read()
+            .await
+            .get(&child_id.0)
+            .map_or_else(|| format!("teammate #{}", child_id.0), |m| m.title.clone());
+        if worker_ok {
+            let note = match team::merge_child_into_lead(&state, child_id, &title).await {
+                Ok(note) => note,
+                Err(e) => format!("TOMO could not merge the files of this teammate: {e}"),
+            };
+            append_attempt_log(&state, child_id.0, format!("[status] {note}")).await;
+            worker_output = format!("{note}\n{worker_output}");
+        } else {
+            let k = state.kernel.lock().await;
+            let _ = k.commit_working_tree_if_dirty(&ws_path, &format!("tomo: {title} (interrupted)"));
         }
     }
 
@@ -5771,6 +5848,13 @@ async fn resume_parent_after_children(bridge: ServerKernelToolBridge) {
                 (digest, block, turn_num)
             })
     };
+    let resume_session = {
+        let k = state.kernel.lock().await;
+        k.attempts
+            .get(&bridge.parent_attempt_id)
+            .and_then(|a| a.session_ref.clone())
+            .filter(|s| session_matches_driver(s, &bridge.parent_driver_kind))
+    };
     match resumed {
         Ok((digest, interrupted_block, turn_num)) => {
             // #1: Wait for the yielded parent's old driver task to settle back to Idle, then
@@ -5838,7 +5922,7 @@ async fn resume_parent_after_children(bridge: ServerKernelToolBridge) {
                 })
                 .collect();
             let resumed_prompt = format!(
-                "All delegated child workers for generation {} have stopped:\n{}{}\n\nContinue completing the task:\n{}",
+                "The teammates you assigned (round {}) have stopped:\n{}{}\n\nCheck their results and continue until the whole task is done. The task was:\n{}",
                 digest.delegation_gen.0,
                 summary_lines.join("\n"),
                 interrupted_block,
@@ -5856,7 +5940,7 @@ async fn resume_parent_after_children(bridge: ServerKernelToolBridge) {
                 last_diff_summary: None,
                 driver_kind: bridge.parent_driver_kind,
                 bot_id: bridge.parent_bot_id,
-                resume: None,
+                resume: resume_session,
                 sandbox_tier: bridge.parent_sandbox_tier,
                 sandbox_iso: bridge.parent_sandbox_iso,
                 sandbox: None,
@@ -6099,7 +6183,9 @@ fn spawn_attempt_driver_task(
                 return;
             }
         };
-        let turn_deadline = started_at + Duration::from_millis(turn.wall_ms);
+        let mut watch =
+            turn_watch::TurnWatch::new(turn.wall_ms, &state.settings.read().await.automation);
+        let mut stuck: Option<String> = None;
         {
             let mut meta = state.attempt_meta.write().await;
             if let Some(m) = meta.get_mut(&attempt_id.0) {
@@ -6227,7 +6313,11 @@ fn spawn_attempt_driver_task(
             append_attempt_log(&state, attempt_id.0, log_msg).await;
             op_guard.finish_confirmed_stopped();
             if clean_snapshot_recorded && !state.shutting_down.load(Ordering::SeqCst) {
-                merge_api::on_candidate_ready(&state, attempt_id).await;
+                if state.settings.read().await.automation.auto_merge {
+                    finish::finish_attempt(&state, attempt_id).await;
+                } else {
+                    merge_api::on_candidate_ready(&state, attempt_id).await;
+                }
                 maybe_post_multi_option_comparison(&state, attempt_id).await;
             }
             return;
@@ -6522,11 +6612,12 @@ fn spawn_attempt_driver_task(
             let mut _worker_bridge_guard: Option<WorkerBridgeSessionGuard> = None;
             let mut bridge_yield_rx: Option<oneshot::Receiver<()>> = None;
             let bridge_yielded_flag = Arc::new(AtomicBool::new(false));
-            // #8: Only inject loopback HTTP MCP worker-bridge on LocalTrusted CLI turns
-            // (NativeLightweight Seatbelt intentionally blocks kernel_port; API turns use in-process ServerKernelToolBridge).
+            // Every root CLI turn gets the team tools. Seatbelt still blocks the main port: the
+            // bridge listens on its own port, which serves nothing else. API turns use the
+            // in-process ServerKernelToolBridge.
+            let mut team_helper: Option<PathBuf> = None;
             if ApiVendor::from_driver_id(&launch.driver_kind).is_none()
                 && launch.driver_kind != "mock"
-                && turn_tier == SandboxTier::LocalTrusted
             {
                 let drv_opt = {
                     let mut k = state.kernel.lock().await;
@@ -6577,18 +6668,31 @@ fn spawn_attempt_driver_task(
                             }
                         })
                         .collect();
-                    bot_mcp_specs.push(McpServerSpec {
-                        id: "tomo-worker-bridge".to_string(),
-                        name: "TOMO Worker Bridge".to_string(),
-                        transport: McpTransport::Http,
-                        command: String::new(),
-                        args: Vec::new(),
-                        url: format!(
-                            "http://127.0.0.1:{}/api/v1/internal/mcp/worker-bridge/{btok}?repo={encoded_repo}",
-                            state.bound_port
-                        ),
-                        env: BTreeMap::new(),
-                    });
+                    let port = bridge_port(&state);
+                    if launch.driver_kind == "claude" {
+                        bot_mcp_specs.push(McpServerSpec {
+                            id: "tomo-worker-bridge".to_string(),
+                            name: "TOMO Worker Bridge".to_string(),
+                            transport: McpTransport::Http,
+                            command: String::new(),
+                            args: Vec::new(),
+                            url: format!(
+                                "http://127.0.0.1:{port}/api/v1/internal/mcp/worker-bridge/{btok}?repo={encoded_repo}"
+                            ),
+                            env: BTreeMap::new(),
+                        });
+                    } else if let Some(helper) = team::materialize_helper() {
+                        extra_env.insert(
+                            "TOMO_TEAM".to_string(),
+                            helper.to_string_lossy().to_string(),
+                        );
+                        extra_env.insert(
+                            "TOMO_TEAM_URL".to_string(),
+                            format!("http://127.0.0.1:{port}/api/v1/internal/team/{btok}"),
+                        );
+                        extra_env.insert("TOMO_TEAM_REPO".to_string(), encoded_repo);
+                        team_helper = Some(helper);
+                    }
                     bridge_yield_rx = Some(y_rx);
                     _worker_bridge_guard = Some(bguard);
                 }
@@ -6626,6 +6730,10 @@ fn spawn_attempt_driver_task(
             } else {
                 None
             };
+            let is_api_turn = ApiVendor::from_driver_id(&launch.driver_kind).is_some();
+            if is_api_turn || team_helper.is_some() || _worker_bridge_guard.is_some() {
+                prompt_preamble.push_str(&team::lead_guide(team_helper.is_some()));
+            }
             let has_bridge_tools = ApiVendor::from_driver_id(&launch.driver_kind).is_some()
                 || (mcp_config_path.is_some() && _worker_bridge_guard.is_some());
             if launch.driver_kind != "mock" {
@@ -6821,17 +6929,18 @@ fn spawn_attempt_driver_task(
             transport_limit = None;
             let mut saw_side_effect_or_output = false;
 
-            // The kernel ends the process when the reserved active wall clock is used up (B11).
-            while Instant::now() < turn_deadline {
+            loop {
+                stuck = watch.stuck(handler.as_ref());
+                if stuck.is_some() {
+                    break;
+                }
                 if cancel_rx.try_recv().is_ok() {
                     was_cancelled = true;
                     let _ = handler.cancel_turn();
                     break;
                 }
                 while let Some(ev) = handler.poll_domain_event() {
-                    if Instant::now() >= turn_deadline {
-                        break;
-                    }
+                    watch.observe(&ev.payload);
                     if let Some(sref) = handler.session_ref() {
                         let sid = sref.session_id.clone();
                         {
@@ -7067,8 +7176,9 @@ fn spawn_attempt_driver_task(
             None
         } else if !saw_terminated {
             let msg = format!(
-                "[error] Driver '{}' timed out before completing turn",
-                launch.driver_kind
+                "[error] Driver '{}' was stopped: it {}",
+                launch.driver_kind,
+                stuck.as_deref().unwrap_or("ended without a result")
             );
             Some((InterruptionReason::TurnTimedOut, None, msg))
         } else if final_exit_code != Some(0) {
@@ -7113,6 +7223,19 @@ fn spawn_attempt_driver_task(
                 let ended = Some((turn.reservation_id, usage));
                 let ts = now_ms();
                 let mut k = state.kernel.lock().await;
+                // The work done so far must survive and be visible in the diff.
+                if confirmed_stopped {
+                    let note = format!(
+                        "tomo({}): {} (interrupted)",
+                        launch.driver_kind, launch.title
+                    );
+                    let saved = k
+                        .commit_working_tree_if_dirty(&launch.ws_path, &note)
+                        .and_then(|_| k.refresh_candidate_diff(attempt_id, ts));
+                    if let Err(e) = saved {
+                        tracing::warn!(attempt_id = attempt_id.0, error = %e, "cannot save interrupted work");
+                    }
+                }
                 let res = match transport_limit.take() {
                     // An expired login already waits for the human.
                     _ if auth_expired_seen && confirmed_stopped => Ok(()),
@@ -7170,7 +7293,11 @@ fn spawn_attempt_driver_task(
                     Ok(committed) => {
                         let attempt_preset =
                             presets::effective_preset_for_attempt(&state, attempt_id).await;
-                        let preflight = handoff_gate::run_preflight_gate(
+                        let initial_outcome = outcome::or_complete(initial_outcome);
+                        let preflight = if !state.settings.read().await.automation.preflight {
+                            handoff_gate::PreflightGateResult::skipped(initial_outcome)
+                        } else {
+                            handoff_gate::run_preflight_gate(
                             &state,
                             attempt_id,
                             &launch.ws_path,
@@ -7184,7 +7311,8 @@ fn spawn_attempt_driver_task(
                             initial_outcome,
                             Some(&mut cancel_rx),
                         )
-                        .await;
+                        .await
+                        };
                         if preflight.was_cancelled {
                             was_cancelled = true;
                             append_attempt_log(
@@ -7425,7 +7553,7 @@ fn spawn_attempt_driver_task(
                         auth_repo: launch.auth_repo,
                         title: launch.title,
                         original_prompt: launch.original_prompt,
-                        prompt: continue_prompt_override.unwrap_or_else(|| "Continue working toward completing the task. When finished, declare your turn outcome using the mounted outcome tool (`complete_turn`, `ask_human`, or `continue_turn`), or if bridge tools are not mounted, end your reply with a fenced `tomo-turn-outcome` JSON block.".to_string()),
+                        prompt: continue_prompt_override.unwrap_or_else(|| "Continue until the whole task is done.".to_string()),
                         last_diff_summary: launch.last_diff_summary,
                         driver_kind: launch.driver_kind,
                         bot_id: launch.bot_id,
@@ -7455,7 +7583,12 @@ fn spawn_attempt_driver_task(
                 // The children may have finished while this turn was still running.
                 tokio::spawn(interruption::wake_parent(state.clone(), attempt_id));
             }
-            if clean_snapshot_recorded && !state.shutting_down.load(Ordering::SeqCst) {
+            let auto_merge = state.settings.read().await.automation.auto_merge;
+            if clean_snapshot_recorded && auto_merge {
+                if !state.shutting_down.load(Ordering::SeqCst) {
+                    finish::finish_attempt(&state, attempt_id).await;
+                }
+            } else if clean_snapshot_recorded && !state.shutting_down.load(Ordering::SeqCst) {
                 if let Some(cached) = cached_preflight_review {
                     let cur_cand = state
                         .kernel
@@ -8243,6 +8376,7 @@ async fn create_task_internal(
         }
     };
 
+    let automation = state.settings.read().await.automation.clone();
     let session_preset = presets::effective_preset_for_session(state, origin_channel_id).await;
     let requested_tier = if session_preset == presets::PermissionPreset::FullAccess {
         SandboxTier::LocalTrusted
@@ -8351,6 +8485,11 @@ async fn create_task_internal(
             k.default_target_ref().clone()
         } else {
             integration_sync::resolve_ade_target_ref(&k)
+        };
+        let target_ref = if automation.auto_merge {
+            k.default_target_ref().clone()
+        } else {
+            target_ref
         };
         let will_be_blocked = deps.iter().any(|d| {
             k.work_items
@@ -9499,23 +9638,21 @@ async fn start_readonly_review_for_attempt_inner(
 
         // F-04(3): Enforce an internal wall-clock deadline (including inside the drain loop)
         // and honor cancel_rx so a hung/chatty reviewer always terminates cleanly.
-        let deadline = review_started + Duration::from_millis(review_turn.wall_ms);
+        let watch = turn_watch::TurnWatch::new(
+            review_turn.wall_ms,
+            &state_clone.settings.read().await.automation,
+        );
         let mut saw_terminated = false;
         let mut was_cancelled = false;
-        let mut timed_out = false;
         let mut finished_review_payload: Option<(String, String, String)> = None;
 
-        while Instant::now() < deadline {
+        while watch.stuck(handler.as_ref()).is_none() {
             if cancel_rx.try_recv().is_ok() {
                 was_cancelled = true;
                 let _ = handler.cancel_turn();
                 break;
             }
             while let Some(ev) = handler.poll_domain_event() {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    break;
-                }
                 if cancel_rx.try_recv().is_ok() {
                     was_cancelled = true;
                     break;
@@ -9591,7 +9728,7 @@ async fn start_readonly_review_for_attempt_inner(
                     _ => {}
                 }
             }
-            if saw_terminated || was_cancelled || timed_out {
+            if saw_terminated || was_cancelled {
                 break;
             }
             tokio::select! {
@@ -9720,7 +9857,18 @@ async fn verify_and_merge_attempt(
         serde_json::from_slice(&body)
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
     };
+    run_verify_merge(state, session, attempt_id, req, None).await
+}
 
+/// Verifies and merges one attempt. `checked_recipe` replaces every other recipe when the caller
+/// already ran the project's checks.
+async fn run_verify_merge(
+    state: AppState,
+    session: ArbiterSession,
+    attempt_id: u64,
+    req: VerifyMergeRequest,
+    checked_recipe: Option<VerificationRecipe>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // B21: Authenticate the human's VerifyMerge decision before running verification & merge.
     let verify_decision = {
         let mut k = state.kernel.lock().await;
@@ -9858,7 +10006,7 @@ async fn verify_and_merge_attempt(
                 )?),
                 None => None,
             };
-            let mut recipe = match human_recipe.or(frozen_recipe) {
+            let mut recipe = match checked_recipe.or(human_recipe).or(frozen_recipe) {
                 Some(r) => r,
                 None => {
                     return Err((
@@ -13411,6 +13559,15 @@ async fn adopt_work_item_option(
     Json(req): Json<AdoptOptionRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let session = ArbiterSession::authenticate(&headers, &state).await?;
+    run_adopt(state, session, work_item_id, req).await
+}
+
+async fn run_adopt(
+    state: AppState,
+    session: ArbiterSession,
+    work_item_id: u64,
+    req: AdoptOptionRequest,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     reject_if_shutting_down(&state)?;
 
     // B3: Reject blank expected_repo_path explicitly.
@@ -14583,9 +14740,13 @@ async fn process_chat_message(
     let mut plan_out = tokio::select! {
         biased;
         () = guard.cancelled() => return Ok(cancelled_chat_response(Some(&user_message))),
-        planned = plan_dispatch(&plan_req) => {
-            planned.map_err(|e| (StatusCode::BAD_REQUEST, e))?
-        }
+        planned = async {
+            if settings_snap.automation.planner {
+                plan_dispatch(&plan_req).await
+            } else {
+                crate::chat::assign_to_lead(&plan_req)
+            }
+        } => planned.map_err(|e| (StatusCode::BAD_REQUEST, e))?,
     };
     if let Some(budget_err_reply) = apply_dispatch_budget_preflight(
         &settings_snap,
@@ -15197,6 +15358,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/internal/mcp/worker-bridge/{bridge_token}",
             post(mcp_worker_bridge_route),
+        )
+        .route(
+            "/api/v1/internal/team/{bridge_token}/{tool}",
+            post(team::team_tool_route),
         )
         .route(
             "/api/v1/internal/worker-bridge/{bridge_token}/spawn",
@@ -16540,6 +16705,7 @@ mod tests {
                 presented_token: state.session_token.to_string(),
                 repo_instance: repo_instance.as_str().to_string(),
                 mount_generation,
+                recorded_as: None,
             })
         };
         let aid = {
@@ -16598,6 +16764,7 @@ mod tests {
                 presented_token: state.session_token.to_string(),
                 repo_instance: repo_instance.as_str().to_string(),
                 mount_generation,
+                recorded_as: None,
             })
         };
         let (orig_wid, orig_aid) = {

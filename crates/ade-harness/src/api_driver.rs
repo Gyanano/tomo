@@ -21,10 +21,11 @@ use crate::driver::{
 use crate::mcp_hub::McpServerSpec;
 use crate::sandbox::HarnessError;
 
-const DEFAULT_TURN_TIMEOUT_SECS: u64 = 180;
+/// Limit of one model request, not of the turn.
+const DEFAULT_TURN_TIMEOUT_SECS: u64 = 1_800;
 const TEST_CONNECTION_TIMEOUT_SECS: u64 = 15;
-const DEFAULT_MAX_TOOL_STEPS: usize = 12;
-const HARD_MAX_TOOL_STEPS: usize = 24;
+const DEFAULT_MAX_TOOL_STEPS: usize = 200;
+const HARD_MAX_TOOL_STEPS: usize = 1_000;
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 const MAX_ERROR_BODY_CHARS: usize = 2_000;
 const MAX_THINKING_PREVIEW_CHARS: usize = 8_000;

@@ -1812,6 +1812,47 @@ async fn create_scratch_workspace_pool(
     })))
 }
 
+static TEAM_BRIDGE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+
+/// Port of the team-tool listener of this process, once it runs.
+pub fn team_bridge_port() -> Option<u16> {
+    TEAM_BRIDGE_PORT.get().copied()
+}
+
+const TEAM_BRIDGE_PREFIX: &str = "/api/v1/internal/";
+
+/// Serves the per-turn team tools, and nothing else, on a loopback port of their own. Sandboxed
+/// turns may reach this port while the main port, with the user's commands, stays blocked. Every
+/// request still needs the 256-bit token of a running turn.
+pub async fn serve_team_bridge(pool: RepoPool) -> std::io::Result<u16> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+    let main_port = pool.bound_port;
+    let router = build_pool_router(pool).layer(middleware::from_fn(
+        move |mut req: Request, next: middleware::Next| async move {
+            let expected = format!("127.0.0.1:{port}");
+            let host_ok = req
+                .headers()
+                .get(header::HOST)
+                .is_some_and(|h| h.as_bytes() == expected.as_bytes());
+            if !host_ok || !req.uri().path().starts_with(TEAM_BRIDGE_PREFIX) {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if let Ok(host) = format!("127.0.0.1:{main_port}").parse() {
+                req.headers_mut().insert(header::HOST, host);
+            }
+            next.run(req).await
+        },
+    ));
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, router).await {
+            tracing::error!(error = %e, "team tool listener stopped");
+        }
+    });
+    let _ = TEAM_BRIDGE_PORT.set(port);
+    Ok(port)
+}
+
 pub fn build_pool_router(pool: RepoPool) -> Router {
     let allow_tauri_origin = pool.allow_tauri_origin;
     let router = Router::new()

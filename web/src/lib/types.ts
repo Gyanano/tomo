@@ -187,6 +187,8 @@ export interface AttemptHandoffMeta {
   review?: string | null;
   merged: boolean;
   reviewer_bot_name?: string | null;
+  /** Why the result waits for the user: `checks`, `conflict` or `merge`. */
+  blocked_by?: string | null;
 }
 
 export type PermissionPresetId =
@@ -646,6 +648,8 @@ export interface QuestionCardData {
   execution_trust?: string;
   tainted?: boolean;
   bot_id?: string | null;
+  /** Command that runs outside the sandbox once the user approves it. */
+  host_command?: string | null;
   answered?: boolean;
 }
 
@@ -1430,7 +1434,25 @@ export interface UserSettings {
   chat_groups?: ChatGroup[];
   bot_category_map?: Record<string, string>;
   pinned_channel_ids?: string[];
+  automation?: AutomationSettings;
 }
+
+/** Mirrors `AutomationSettings` in `crates/ade-kernel/src/settings.rs`. */
+export interface AutomationSettings {
+  turn_idle_timeout_mins: number;
+  turn_max_hours: number;
+  planner: boolean;
+  preflight: boolean;
+  auto_merge: boolean;
+}
+
+export const DEFAULT_AUTOMATION: AutomationSettings = {
+  turn_idle_timeout_mins: 30,
+  turn_max_hours: 8,
+  planner: false,
+  preflight: false,
+  auto_merge: true,
+};
 
 export interface SettingsResponse {
   settings: UserSettings;

@@ -929,6 +929,29 @@ impl Kernel {
             .collect()
     }
 
+    /// Interrupted root attempts that may simply try again now. Leaves out causes that only the
+    /// user can fix, such as an expired login, and attempts that already failed several times
+    /// without progress.
+    pub fn due_automatic_resumes(&self, now_ms: u64) -> Vec<InterruptionTarget> {
+        self.attempts
+            .values()
+            .filter(|a| a.parent_attempt_id.is_none())
+            .filter_map(|a| self.current_interruption(a.id))
+            .filter(|f| resumes_on_its_own(f.observed.normalized_reason))
+            .map(|f| InterruptionTarget {
+                attempt_id: f.attempt_id,
+                interruption_id: f.interruption_id,
+                attempt_epoch: f.attempt_epoch,
+            })
+            .filter(|t| {
+                matches!(self.check_resume(*t, false, now_ms), Ok(Ok(())))
+                    && self
+                        .plan_turn(t.attempt_id, self.attempt_turn_kind(t.attempt_id), true)
+                        .is_ok()
+            })
+            .collect()
+    }
+
     /// Turns every cooldown past its absolute deadline into an interruption (B15).
     pub fn expire_cooldowns(&mut self, now_ms: u64) -> Result<Vec<AttemptId>, KernelError> {
         let expired: Vec<AttemptId> = self
@@ -1125,6 +1148,18 @@ impl Kernel {
             .filter(|(_, quarantined, tombstoned)| !quarantined && !tombstoned)
             .map(|(text, _, _)| text)
             .filter(|text| !patch_contains_secret_indicator(text)))
+    }
+}
+
+/// Causes that can pass without the user doing anything.
+pub fn resumes_on_its_own(reason: InterruptionReason) -> bool {
+    match reason {
+        InterruptionReason::RateLimited
+        | InterruptionReason::CooldownExhausted
+        | InterruptionReason::DriverExited
+        | InterruptionReason::TurnTimedOut
+        | InterruptionReason::HostRestarted => true,
+        InterruptionReason::DriverStartFailed | InterruptionReason::AuthExpired => false,
     }
 }
 

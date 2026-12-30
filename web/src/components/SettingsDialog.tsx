@@ -68,6 +68,7 @@ import {
   type UserSettings,
   type WorkflowMode,
   type WorkflowPreset,
+  DEFAULT_AUTOMATION,
 } from "@/lib/types";
 import {
   SUPPORTED_LOCALES,
@@ -651,6 +652,29 @@ function makeFallbackSettings(
     bots: DEFAULT_BOTS.map((b) => ({ ...b })),
   };
 }
+
+const AUTOMATION_SWITCHES = [
+  ["auto_merge", "settings.autoMerge", "settings.autoMergeDesc"],
+  ["planner", "settings.planner", "settings.plannerDesc"],
+  ["preflight", "settings.preflight", "settings.preflightDesc"],
+] as const;
+
+const AUTOMATION_LIMITS = [
+  [
+    "turn_idle_timeout_mins",
+    "settings.idleTimeout",
+    "settings.idleTimeoutDesc",
+    "settings.minutesOption",
+    [10, 15, 30, 60, 120],
+  ],
+  [
+    "turn_max_hours",
+    "settings.turnLimit",
+    "settings.turnLimitDesc",
+    "settings.hoursOption",
+    [2, 4, 8, 12, 24],
+  ],
+] as const;
 
 function cloneSettings(s: UserSettings): UserSettings {
   return {
@@ -1336,6 +1360,8 @@ export function SettingsDialog({
   const compactThresholdOptions = COMPACT_THRESHOLDS.includes(compactThreshold)
     ? COMPACT_THRESHOLDS
     : [...COMPACT_THRESHOLDS, compactThreshold].sort((a, b) => a - b);
+
+  const automation = draft.automation ?? DEFAULT_AUTOMATION;
 
   const updateDraft = <K extends keyof UserSettings>(
     key: K,
@@ -3248,6 +3274,57 @@ export function SettingsDialog({
                     ? t("settings.sandboxLocalHonest")
                     : t("settings.sandboxNativeHonest")}
                 </p>
+                </div>
+
+                <div className="flex flex-col gap-3 rounded-lg border border-border bg-bg-base/50 p-3.5">
+                  <div className="text-xs font-semibold text-fg">
+                    {t("settings.automationSection")}
+                  </div>
+                  {AUTOMATION_SWITCHES.map(([key, label, desc]) => (
+                    <SettingRow key={key} label={t(label)} description={t(desc)}>
+                      <Switch
+                        checked={automation[key]}
+                        disabled={!canEditServerFields}
+                        onCheckedChange={(checked) =>
+                          void patchInstant("automation", {
+                            ...automation,
+                            [key]: checked,
+                          })
+                        }
+                        aria-label={t(label)}
+                      />
+                    </SettingRow>
+                  ))}
+                  {AUTOMATION_LIMITS.map(([key, label, desc, option, values]) => (
+                    <SettingRow key={key} label={t(label)} description={t(desc)}>
+                      <Select
+                        value={String(automation[key])}
+                        disabled={!canEditServerFields}
+                        onValueChange={(v) =>
+                          void patchInstant("automation", {
+                            ...automation,
+                            [key]: Number(v),
+                          })
+                        }
+                      >
+                        <SelectTrigger
+                          className="h-8 w-[130px] text-xs"
+                          aria-label={t(label)}
+                        >
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {[...new Set([...values, automation[key]])]
+                            .sort((a, b) => a - b)
+                            .map((n) => (
+                              <SelectItem key={n} value={String(n)}>
+                                {t(option, { count: n })}
+                              </SelectItem>
+                            ))}
+                        </SelectContent>
+                      </Select>
+                    </SettingRow>
+                  ))}
                 </div>
 
                 <SettingRow

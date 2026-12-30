@@ -1,0 +1,251 @@
+//! Finishes a task without the user when `automation.auto_merge` is on: runs the project's own
+//! checks in the workspace the Bot used, then merges into the default branch. The user is only
+//! asked when the checks fail or the merge conflicts.
+
+use std::path::Path;
+
+use ade_proto::GitOpClass;
+use ade_workspace::{git_stdout, run_safe_git};
+
+use super::handoff_gate::update_handoff;
+use super::*;
+use crate::verify_presets::detect_workspace_check;
+
+const MAX_CHECK_OUTPUT_BYTES: usize = 8 * 1024;
+
+/// Whether the attempt changed anything compared with the commit it started from.
+pub(super) async fn has_changes(state: &AppState, attempt_id: AttemptId, ws: &Path) -> bool {
+    let base = {
+        let k = state.kernel.lock().await;
+        k.attempts.get(&attempt_id).and_then(|a| a.base_oid.clone())
+    };
+    let Some(base) = base else {
+        return true;
+    };
+    git_stdout(
+        ws,
+        GitOpClass::ReadOnly,
+        &["diff", "--name-only", &base, "HEAD"],
+    )
+    .map_or(true, |out| !out.trim().is_empty())
+}
+
+struct Candidate {
+    work_item_id: WorkItemId,
+    ws: PathBuf,
+    repo: PathBuf,
+    state_dir: PathBuf,
+    target: String,
+    base: String,
+}
+
+async fn candidate(state: &AppState, attempt_id: AttemptId) -> Option<Candidate> {
+    let k = state.kernel.lock().await;
+    let a = k.attempts.get(&attempt_id)?;
+    let w = k.work_items.get(&a.work_item_id)?;
+    let ready = a.parent_attempt_id.is_none()
+        && a.state == AttemptState::WaitingHuman
+        && w.winner_attempt_id.is_none();
+    // Text from a public tracker can carry instructions, so the user looks at that result first.
+    let trusted = k
+        .execution_trust(attempt_id)
+        .is_ok_and(|t| t > TrustLevel::UntrustedExternal);
+    // With several candidates the user picks one.
+    let rivals = k.attempts.values().any(|o| {
+        o.work_item_id == a.work_item_id
+            && o.id != attempt_id
+            && o.parent_attempt_id.is_none()
+            && !matches!(o.state, AttemptState::Cancelled)
+    });
+    if !ready || !trusted || rivals {
+        return None;
+    }
+    Some(Candidate {
+        work_item_id: w.id,
+        ws: k.workspaces.path(a.workspace_id?)?.to_path_buf(),
+        repo: k.authoritative_repo.clone(),
+        state_dir: k.state_dir().to_path_buf(),
+        target: w.target_ref.0.clone(),
+        base: a.base_oid.clone()?,
+    })
+}
+
+/// Outcome the user has to look at, shown on the hand-off card.
+async fn hand_to_user(state: &AppState, attempt_id: AttemptId, why: &str, detail: &str) {
+    append_attempt_log(state, attempt_id.0, format!("[verify] {detail}")).await;
+    update_handoff(state, attempt_id.0, |h| {
+        h.preflight = Some("failed_needs_human".to_string());
+        h.blocked_by = Some(why.to_string());
+    })
+    .await;
+    state.log_version.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Brings the newest default branch into the workspace, so the checks run on the merged result.
+/// Returns the conflicting files, if any.
+fn sync_with_target(c: &Candidate) -> Result<Vec<String>, String> {
+    let git = |args: &[&str]| run_safe_git(&c.ws, GitOpClass::WorktreeLocal, args);
+    let source = c.repo.to_string_lossy();
+    git(&["fetch", "--no-tags", source.as_ref(), &c.target]).map_err(|e| e.to_string())?;
+    let read = |args: &[&str]| git_stdout(&c.ws, GitOpClass::ReadOnly, args);
+    let theirs = read(&["rev-parse", "FETCH_HEAD"]).map_err(|e| e.to_string())?;
+    let theirs = theirs.trim();
+    if read(&["merge-base", "--is-ancestor", theirs, "HEAD"]).is_ok() {
+        return Ok(Vec::new());
+    }
+    let merged = git(&[
+        "-c",
+        "user.name=TOMO Agent",
+        "-c",
+        "user.email=tomo-agent@local",
+        "merge",
+        "--no-ff",
+        "--no-verify",
+        "-m",
+        "tomo: update from the default branch",
+        theirs,
+    ]);
+    let Err(e) = merged else {
+        return Ok(Vec::new());
+    };
+    let conflicts: Vec<String> = read(&["diff", "--name-only", "--diff-filter=U"])
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect();
+    let _ = git(&["merge", "--abort"]);
+    if conflicts.is_empty() {
+        return Err(e.to_string());
+    }
+    Ok(conflicts)
+}
+
+/// Runs the checks. `Ok(None)` means the project has none that apply to this change.
+async fn run_checks(state: &AppState, c: &Candidate) -> Result<Option<String>, String> {
+    let changed = git_stdout(
+        &c.ws,
+        GitOpClass::ReadOnly,
+        &["diff", "--name-only", &c.base, "HEAD"],
+    )
+    .unwrap_or_default();
+    let only_docs = changed.lines().all(|f| {
+        let f = f.to_ascii_lowercase();
+        f.ends_with(".md") || f.ends_with(".txt") || f.starts_with("docs/")
+    });
+    if only_docs {
+        return Ok(None);
+    }
+    let Some(check) = detect_workspace_check(&c.ws) else {
+        return Ok(None);
+    };
+    let limit = Duration::from_secs(state.settings.read().await.verify_timeout_secs);
+    let mut denied = vec![c.state_dir.clone(), c.repo.clone()];
+    denied.extend(canonical_settings_deny_paths(&state.settings_path));
+    let run = |cmd: String| {
+        let (ws, denied) = (c.ws.clone(), denied.clone());
+        async move { ade_harness::run_workspace_command(&ws, &cmd, limit, denied).await }
+    };
+    if let Some(install) = check.install {
+        let (code, out) = run(install.clone()).await?;
+        if code != Some(0) {
+            return Err(format!("{install}: {out}"));
+        }
+    }
+    let (code, out) = run(check.command.clone()).await?;
+    let tail = crate::verify::tail_excerpt(&out, MAX_CHECK_OUTPUT_BYTES);
+    if code == Some(0) {
+        Ok(Some(check.command))
+    } else {
+        Err(format!("{} (exit {code:?})\n{tail}", check.command))
+    }
+}
+
+/// Called when an attempt has ended with a result.
+pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
+    let preset = presets::effective_preset_for_attempt(state, attempt_id).await;
+    let wanted = state.settings.read().await.automation.auto_merge;
+    if !wanted
+        || matches!(
+            preset,
+            presets::PermissionPreset::Ask | presets::PermissionPreset::AcceptEdits
+        )
+    {
+        return;
+    }
+    let Some(c) = candidate(state, attempt_id).await else {
+        return;
+    };
+    let session = ArbiterSession::by_setting(state, "setting:auto-merge").await;
+    let aid = attempt_id.0;
+    if !has_changes(state, attempt_id, &c.ws).await {
+        let req = AdoptOptionRequest {
+            attempt_id: aid,
+            reclaim_winner_workspace: true,
+            expected_revision: None,
+            expected_repo_path: c.repo.to_string_lossy().to_string(),
+            comparison_message_id: None,
+        };
+        if let Err((_, e)) = run_adopt(state.clone(), session, c.work_item_id.0, req).await {
+            append_attempt_log(state, aid, format!("[error] Could not close the task: {e}")).await;
+        }
+        return;
+    }
+
+    let checked = {
+        let Ok(mut guard) = reserve_attempt_op(state, attempt_id, AttemptOpState::Verifying) else {
+            return;
+        };
+        update_handoff(state, aid, |h| {
+            h.preflight = Some("running".to_string());
+            h.blocked_by = None;
+        })
+        .await;
+        let result = match sync_with_target(&c) {
+            Err(e) => Err(("conflict", format!("Could not update from {}: {e}", c.target))),
+            Ok(files) if !files.is_empty() => Err((
+                "conflict",
+                format!("Conflicts with {}: {}", c.target, files.join(", ")),
+            )),
+            Ok(_) => run_checks(state, &c).await.map_err(|e| ("checks", e)),
+        };
+        guard.complete_idle();
+        result
+    };
+    match checked {
+        Err((why, detail)) => return hand_to_user(state, attempt_id, why, &detail).await,
+        Ok(Some(cmd)) => {
+            append_attempt_log(state, aid, format!("[verify] Checks passed: {cmd}")).await;
+        }
+        Ok(None) => {
+            let line = "[verify] No checks apply to this change; merging without tests";
+            append_attempt_log(state, aid, line.to_string()).await;
+        }
+    }
+    update_handoff(state, aid, |h| h.preflight = Some("passed".to_string())).await;
+
+    // The checks above ran on this exact tree, so the kernel only has to prove a clean merge.
+    let recipe = VerificationRecipe::new(
+        "/usr/bin/true".to_string(),
+        Vec::new(),
+        Duration::from_secs(60),
+        None,
+    );
+    let merged = run_verify_merge(
+        state.clone(),
+        session,
+        aid,
+        VerifyMergeRequest::default(),
+        Some(recipe),
+    )
+    .await;
+    let problem = match merged {
+        Ok(Json(v)) if v["ok"] == true => None,
+        Ok(Json(v)) => Some(v["detail"].as_str().unwrap_or("not merged").to_string()),
+        Err((_, e)) => Some(e),
+    };
+    match problem {
+        None => update_handoff(state, aid, |h| h.merged = true).await,
+        Some(detail) => hand_to_user(state, attempt_id, "merge", &detail).await,
+    }
+}

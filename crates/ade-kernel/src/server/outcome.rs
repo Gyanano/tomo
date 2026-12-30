@@ -61,6 +61,14 @@ pub(super) async fn run(
         None
     };
 
+    let host_command = {
+        let k = state.kernel.lock().await;
+        let turns = k.attempts.get(&attempt_id).map_or(0, |a| a.turns_used);
+        let found = super::team::pending_host_command(k.state_dir(), attempt_id, turns);
+        super::team::clear_host_command(k.state_dir(), attempt_id);
+        found
+    };
+    let approved = matches!(&choice, AnswerChoice::Option(o) if o.0 == super::team::APPROVE_OPTION);
     let (resumed, prompt_text, display_text) = {
         let mut k = state.kernel.lock().await;
         if will_resume {
@@ -118,7 +126,32 @@ pub(super) async fn run(
     if resumed {
         super::handoff_gate::reset_heal_round(state, attempt_id.0).await;
         if let Some(prep) = prepared_launch {
-            launch_answered_question_turn(state.clone(), attempt_id, prompt_text, prep).await;
+            match host_command {
+                Some(cmd) => {
+                    let state = state.clone();
+                    // An install can take minutes; the click must not wait for it.
+                    tokio::spawn(async move {
+                        let prompt = if approved {
+                            let output =
+                                super::team::run_host_command(&state, attempt_id, &cmd.command).await;
+                            format!(
+                                "The user approved your command and TOMO ran it outside the sandbox.\nCommand: {}\nResult: {output}\nContinue the task.",
+                                cmd.command
+                            )
+                        } else {
+                            format!(
+                                "{prompt_text}\nTOMO did not run this command: {}\nFind another way or explain what cannot be done.",
+                                cmd.command
+                            )
+                        };
+                        launch_answered_question_turn(state, attempt_id, prompt, prep).await;
+                    });
+                }
+                None => {
+                    launch_answered_question_turn(state.clone(), attempt_id, prompt_text, prep)
+                        .await;
+                }
+            }
         }
     }
 
@@ -321,7 +354,7 @@ pub(super) async fn get_question(
     verify_arbiter_request(&headers, &state).map_err(|(code, msg)| (code, msg.to_string()))?;
     check_optional_repo_binding_headers(&headers, &state).await?;
     let aid = AttemptId(attempt_id);
-    let (question, execution_trust) = {
+    let (question, execution_trust, host_command) = {
         let k = state.kernel.lock().await;
         let q = k
             .pending_question(aid)
@@ -340,7 +373,9 @@ pub(super) async fn get_question(
             .and_then(|a| k.work_items.get(&a.work_item_id))
             .map(|w| w.trust)
             .unwrap_or(TrustLevel::UntrustedExternal);
-        (q, TrustLevel::min_trust(own, work_trust))
+        let turns = k.attempts.get(&aid).map_or(0, |a| a.turns_used);
+        let host_command = super::team::pending_host_command(k.state_dir(), aid, turns);
+        (q, TrustLevel::min_trust(own, work_trust), host_command)
     };
     let bot_id = state
         .attempt_meta
@@ -376,6 +411,7 @@ pub(super) async fn get_question(
         "execution_trust": trust_wire_label(execution_trust),
         "tainted": tainted,
         "bot_id": bot_id,
+        "host_command": host_command.map(|c| c.command),
         "answered": false,
     })))
 }
@@ -484,6 +520,24 @@ pub(super) async fn bridge_declare(
         "attempt_id": bridge.parent_attempt_id.0,
         "turn_id": bridge.turn_id.0,
     }))
+}
+
+/// A clean exit is a result: the Bot only has to declare a question or that more work remains.
+/// Whether files changed is decided later from the workspace, not from what the Bot declared.
+pub(super) fn or_complete(declared: Option<serde_json::Value>) -> Option<serde_json::Value> {
+    let keep = declared.as_ref().is_some_and(|v| {
+        matches!(
+            serde_json::from_value(v.clone()),
+            Ok(TurnOutcome::AskHuman { .. } | TurnOutcome::Continue | TurnOutcome::Yield { .. })
+        )
+    });
+    if keep {
+        return declared;
+    }
+    serde_json::to_value(TurnOutcome::Complete {
+        kind: CompleteKind::CodeCandidate,
+    })
+    .ok()
 }
 
 pub(super) fn take_declared_outcome(
@@ -829,6 +883,7 @@ mod tests {
                 .into_decision();
             k.amend_policy(dec, amend, 105).unwrap();
             // Exhaust turn budget before answering without triggering refuse_turn beforehand.
+            k.attempts.get_mut(&aid).unwrap().max_turns = 5;
             let wid = k.attempts[&aid].work_item_id;
             let turns_to_spend = u64::from(
                 k.attempts[&aid]

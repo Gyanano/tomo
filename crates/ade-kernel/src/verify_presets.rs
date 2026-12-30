@@ -304,6 +304,48 @@ pub fn detect_default_verify_preset(
         .or_else(|| default_from(&ManifestSource::WorkingTree(repo_root)))
 }
 
+/// The project's own check, run in the workspace the Bot worked in.
+pub struct WorkspaceCheck {
+    /// Installs dependencies first when the workspace has none yet.
+    pub install: Option<String>,
+    pub command: String,
+}
+
+/// Picks the test command, or a build when the project has no tests.
+pub fn detect_workspace_check(ws: &Path) -> Option<WorkspaceCheck> {
+    let source = ManifestSource::WorkingTree(ws);
+    let all = presets_from(&source);
+    let preset = default_from(&source).or_else(|| {
+        ["root-build", "web-test", "web-build"]
+            .iter()
+            .find_map(|id| all.iter().find(|p| p.id == *id).cloned())
+    })?;
+    let in_web = preset.id.starts_with("web-");
+    let is_node = in_web || preset.id.starts_with("root-");
+    let (dir, prefix, manifest) = if in_web {
+        ("web", "web/", WEB_PACKAGE)
+    } else {
+        ("", "", ROOT_PACKAGE)
+    };
+    let has_deps = source.read_json(manifest).is_some_and(|pkg| {
+        ["dependencies", "devDependencies"]
+            .iter()
+            .any(|k| pkg[*k].as_object().is_some_and(|d| !d.is_empty()))
+    });
+    let install = (is_node && has_deps && !ws.join(dir).join("node_modules").is_dir()).then(|| {
+        let pm = source.package_manager(prefix);
+        if in_web {
+            format!("cd web && {pm} install")
+        } else {
+            format!("{pm} install")
+        }
+    });
+    Some(WorkspaceCheck {
+        install,
+        command: preset.label,
+    })
+}
+
 /// Extracts `[package] name = "..."` from a Cargo.toml string without pulling a TOML crate.
 fn parse_cargo_package_name(toml_text: &str) -> Option<String> {
     let mut in_package = false;

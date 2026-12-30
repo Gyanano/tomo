@@ -514,6 +514,7 @@ fn repeated_trees_trip_the_breaker_and_a_human_clears_it() {
     let wid = root(&mut k, budget(50, 50_000, 500_000, 3));
     let aid = spawn(&mut k, wid);
     k.start_attempt(aid, 12).unwrap();
+    k.attempts.get_mut(&aid).unwrap().max_consecutive_failures = 3;
     end_turn(&mut k, aid, "same");
     for failures in 1..=3 {
         assert_eq!(budget_notices(&k), 0);

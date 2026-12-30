@@ -10,7 +10,10 @@ use ade_proto::{
 };
 
 use super::*;
-use crate::budget::{AdmittedTurn, NoProgress, TurnUsage, MAX_CONSECUTIVE_FAILURES};
+use crate::budget::{
+    AdmittedTurn, NoProgress, TurnUsage, ATTEMPT_MAX_TURNS, ATTEMPT_WALL_MS,
+    MAX_CONSECUTIVE_FAILURES,
+};
 use crate::error::KernelError;
 
 /// Active or completed read-only teammate consultation.
@@ -309,7 +312,7 @@ impl Kernel {
                     last_diff_summary: None,
                     pending_manifest: None,
                     pending_approval_tree_oid: None,
-                    max_turns: 10,
+                    max_turns: ATTEMPT_MAX_TURNS,
                     turns_used: 0,
                     max_cooldown_retries: 2,
                     cooldown_retries_used: 0,
@@ -319,7 +322,7 @@ impl Kernel {
                     depth: depth + 1,
                     max_depth,
                     active_wall_ms: 0,
-                    active_wall_timeout_ms: 1_800_000,
+                    active_wall_timeout_ms: ATTEMPT_WALL_MS,
                     cooldown_deadline_ms: now_ms.saturating_add(1_800_000),
                     session_ref: None,
                     approved_protected_proof: None,
@@ -674,7 +677,7 @@ mod tests {
                         budget: RootBudget {
                             turns: 10,
                             tokens: 1_000_000,
-                            active_wall_ms: 1_000_000,
+                            active_wall_ms: 1_000_000_000,
                             spawns: 2,
                             teammate_calls: 2,
                         },

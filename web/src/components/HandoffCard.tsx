@@ -35,6 +35,7 @@ export type HandoffCardProps =
       botName: string;
       botAvatar?: string | null;
       rounds: number;
+      blockedBy?: string | null;
       summary?: string | null;
       hasToken: boolean;
       busy: boolean;
@@ -154,10 +155,16 @@ export function HandoffCard(props: HandoffCardProps) {
               <div className="flex items-center gap-1.5">
                 <WarningCircle className="h-3.5 w-3.5 shrink-0 text-status-warn" weight="fill" />
                 <span className="text-xs font-medium text-fg">
-                  {t("handoff.stuckTitle", {
-                    bot: props.botName,
-                    rounds: props.rounds,
-                  })}
+                  {props.blockedBy === "conflict"
+                    ? t("handoff.stuckConflict", { bot: props.botName })
+                    : props.blockedBy === "merge"
+                      ? t("handoff.stuckMerge", { bot: props.botName })
+                      : props.rounds > 0
+                        ? t("handoff.stuckTitle", {
+                            bot: props.botName,
+                            rounds: props.rounds,
+                          })
+                        : t("handoff.stuckChecks", { bot: props.botName })}
                 </span>
               </div>
               {props.summary && (

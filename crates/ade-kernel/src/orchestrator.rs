@@ -65,7 +65,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::budget::{
-    AdmittedTurn, BudgetBook, NoProgress, TurnCaps, TurnUsage, MAX_CONSECUTIVE_FAILURES,
+    AdmittedTurn, BudgetBook, NoProgress, TurnCaps, TurnUsage, ATTEMPT_MAX_TURNS, ATTEMPT_WALL_MS, MAX_CONSECUTIVE_FAILURES,
     ROOT_BUDGET_DEFAULT,
 };
 use crate::credentials::{AttemptMachine, CandidateBinding, QueuedState};
@@ -803,7 +803,7 @@ impl Kernel {
                                 last_diff_summary: None,
                                 pending_manifest: None,
                                 pending_approval_tree_oid: None,
-                                max_turns: 20,
+                                max_turns: ATTEMPT_MAX_TURNS,
                                 turns_used: 0,
                                 max_cooldown_retries: 3,
                                 cooldown_retries_used: 0,
@@ -813,7 +813,7 @@ impl Kernel {
                                 depth,
                                 max_depth: 3,
                                 active_wall_ms: 0,
-                                active_wall_timeout_ms: 3_600_000,
+                                active_wall_timeout_ms: ATTEMPT_WALL_MS,
                                 cooldown_deadline_ms: ev.timestamp_ms.saturating_add(3_600_000),
                                 session_ref: None,
                                 approved_protected_proof: None,
@@ -1899,7 +1899,7 @@ impl Kernel {
                 last_diff_summary: None,
                 pending_manifest: None,
                 pending_approval_tree_oid: None,
-                max_turns: 20,
+                max_turns: ATTEMPT_MAX_TURNS,
                 turns_used: 0,
                 max_cooldown_retries: 3,
                 cooldown_retries_used: 0,
@@ -1909,7 +1909,7 @@ impl Kernel {
                 depth,
                 max_depth,
                 active_wall_ms: 0,
-                active_wall_timeout_ms: 3_600_000,
+                active_wall_timeout_ms: ATTEMPT_WALL_MS,
                 cooldown_deadline_ms: now_ms.saturating_add(3_600_000),
                 session_ref: None,
                 approved_protected_proof: None,
@@ -2642,6 +2642,15 @@ impl Kernel {
             fetched,
             protected_hits,
         })
+    }
+
+    /// Records what an attempt has changed so far without changing its state.
+    pub fn refresh_candidate_diff(
+        &mut self,
+        attempt_id: AttemptId,
+        now_ms: u64,
+    ) -> Result<(), KernelError> {
+        self.capture_candidate(attempt_id, now_ms).map(drop)
     }
 
     /// Fetches the current candidate commit from an Attempt's isolated workspace, emits `DiffUpdated`,
@@ -5745,7 +5754,7 @@ impl Kernel {
                     last_diff_summary: None,
                     pending_manifest: None,
                     pending_approval_tree_oid: None,
-                    max_turns: 20,
+                    max_turns: ATTEMPT_MAX_TURNS,
                     turns_used: 0,
                     max_cooldown_retries: 3,
                     cooldown_retries_used: 0,
@@ -5755,7 +5764,7 @@ impl Kernel {
                     depth: 0,
                     max_depth: 3,
                     active_wall_ms: 0,
-                    active_wall_timeout_ms: 3_600_000,
+                    active_wall_timeout_ms: ATTEMPT_WALL_MS,
                     cooldown_deadline_ms: now_ms.saturating_add(3_600_000),
                     session_ref: None,
                     approved_protected_proof: None,

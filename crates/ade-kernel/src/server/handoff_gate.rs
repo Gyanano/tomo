@@ -35,7 +35,7 @@ use super::{
     append_attempt_log, bot_model_for_driver, build_api_turn_config, canonical_settings_deny_paths,
     driver_overrides_from_settings, ensure_settings_config_dir, generate_csp_nonce, now_ms,
     persistent_bot_dirs, resolve_distinct_family_reviewer_driver, select_admitted_sandbox,
-    settle_driver_turn, AppState,
+    settle_driver_turn, turn_watch, AppState,
 };
 use crate::budget::TurnUsage;
 use crate::credentials::{CandidateBinding, ReviewProof};
@@ -102,6 +102,9 @@ pub struct AttemptHandoffMeta {
     pub review: Option<String>,
     pub merged: bool,
     pub reviewer_bot_name: Option<String>,
+    /// Why the result waits for the user: `checks`, `conflict` or `merge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
 }
 
 impl AttemptHandoffMeta {
@@ -113,6 +116,7 @@ impl AttemptHandoffMeta {
             review: None,
             merged: false,
             reviewer_bot_name: None,
+            blocked_by: None,
         }
     }
 }
@@ -133,6 +137,19 @@ pub(super) struct PreflightGateResult {
     pub(super) cached_review: Option<CachedApprovedReview>,
     pub(super) pending_heal: Option<PendingHeal>,
     pub(super) was_cancelled: bool,
+}
+
+impl PreflightGateResult {
+    /// Passes the declared outcome on unchanged.
+    pub(super) fn skipped(effective_outcome: Option<serde_json::Value>) -> Self {
+        Self {
+            effective_outcome,
+            continue_prompt: None,
+            cached_review: None,
+            pending_heal: None,
+            was_cancelled: false,
+        }
+    }
 }
 
 const MAX_QUESTION_CHARS: usize = 900;
@@ -260,7 +277,7 @@ pub(super) fn should_run_preflight(
     }
 }
 
-async fn update_handoff(
+pub(super) async fn update_handoff(
     state: &AppState,
     attempt_id: u64,
     f: impl FnOnce(&mut AttemptHandoffMeta),
@@ -340,13 +357,7 @@ pub(super) async fn run_preflight_gate(
     effective_outcome: Option<serde_json::Value>,
     cancel_rx: Option<&mut tokio::sync::oneshot::Receiver<()>>,
 ) -> PreflightGateResult {
-    let passthrough = |out| PreflightGateResult {
-        effective_outcome: out,
-        continue_prompt: None,
-        cached_review: None,
-        pending_heal: None,
-        was_cancelled: false,
-    };
+    let passthrough = PreflightGateResult::skipped;
     let cancelled_result = |out| PreflightGateResult {
         effective_outcome: out,
         continue_prompt: None,
@@ -897,13 +908,13 @@ pub(super) async fn run_preflight_gate(
     };
 
     let started = Instant::now();
-    let deadline = started + Duration::from_millis(review_turn.wall_ms);
+    let watch = turn_watch::TurnWatch::new(review_turn.wall_ms, &settings_snap.automation);
     let mut raw_output = String::new();
     let mut exit_code: Option<i32> = None;
     let mut saw_terminated = false;
     let mut review_cancelled = false;
 
-    while Instant::now() < deadline && !state.shutting_down.load(Ordering::Acquire) {
+    while watch.stuck(handler.as_ref()).is_none() && !state.shutting_down.load(Ordering::Acquire) {
         while let Some(ev) = handler.poll_domain_event() {
             if let ActorEvent::TurnTerminated {
                 exit_code: ec,

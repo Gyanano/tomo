@@ -36,27 +36,31 @@ export function useConversation() {
 export function Conversation({
   className,
   children,
-  itemCount = 0,
-  autoStick = true,
+  resetKey,
 }: {
   className?: string;
   children: ReactNode;
-  itemCount?: number;
-  autoStick?: boolean;
+  /** A new value means another conversation, which opens at its newest message. */
+  resetKey?: string | number | null;
 }) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const [isAtBottom, setIsAtBottom] = useState(true);
+  // Follows the newest content until the reader scrolls up, and again once they return.
+  const followRef = useRef(true);
 
   const checkPosition = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setIsAtBottom(distance < 72);
+    followRef.current = distance < 72;
+    setIsAtBottom(followRef.current);
   }, []);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
     const el = viewportRef.current;
     if (!el) return;
+    followRef.current = true;
     el.scrollTo({ top: el.scrollHeight, behavior });
     setIsAtBottom(true);
   }, []);
@@ -64,15 +68,23 @@ export function Conversation({
   // Open at the latest message, without scrolling through the history first.
   useLayoutEffect(() => {
     const el = viewportRef.current;
-    if (autoStick && el) el.scrollTop = el.scrollHeight;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    followRef.current = true;
+    setIsAtBottom(true);
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [resetKey]);
 
+  // Logs, Markdown and images arrive after the first render and change the height.
   useEffect(() => {
-    if (autoStick && isAtBottom) {
-      scrollToBottom("smooth");
-    }
-  }, [itemCount, autoStick, isAtBottom, scrollToBottom]);
+    const el = viewportRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    const observer = new ResizeObserver(() => {
+      if (followRef.current) el.scrollTop = el.scrollHeight;
+    });
+    observer.observe(content);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   return (
     <ConversationContext.Provider
@@ -84,7 +96,7 @@ export function Conversation({
           onScroll={checkPosition}
           className="min-h-0 flex-1 overflow-y-auto thin-scroll"
         >
-          {children}
+          <div ref={contentRef}>{children}</div>
         </div>
       </div>
     </ConversationContext.Provider>

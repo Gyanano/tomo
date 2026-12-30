@@ -73,6 +73,14 @@ fn init_repo(dir: &std::path::Path) {
     assert!(Command::new("git").current_dir(dir).args(["commit", "-m", "init"]).status().unwrap().success());
 }
 
+/// Settings for tests of the manual flow, where every step waits for the user.
+fn manual_settings() -> ade_kernel::settings::UserSettings {
+    ade_kernel::settings::UserSettings {
+        automation: ade_kernel::settings::AutomationSettings::manual(),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
 async fn arbiter_channel_enforces_host_origin_token_and_csp() {
     let tmp = TempDir::new().unwrap();
@@ -1588,7 +1596,8 @@ async fn settings_api_persistence_validation_redetect_and_auto_review() {
     let kernel =
         Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 4).unwrap();
     let settings_path = tomo_home.join("config").join("settings.json");
-    let initial_settings = ade_kernel::settings::load_settings(&settings_path);
+    let mut initial_settings = ade_kernel::settings::load_settings(&settings_path);
+    initial_settings.automation = ade_kernel::settings::AutomationSettings::manual();
 
     let port = 49215u16;
     let token = generate_session_token();
@@ -3399,7 +3408,8 @@ async fn chat_superagent_auth_org_dispatch_dag_and_confirm() {
     let port = 49320u16;
     let token = generate_session_token();
     let settings_path = tomo_home.join("config").join("settings.json");
-    let initial_settings = ade_kernel::load_settings(&settings_path);
+    let mut initial_settings = ade_kernel::load_settings(&settings_path);
+    initial_settings.automation = ade_kernel::settings::AutomationSettings::manual();
     let state = AppState::new_with_settings(
         kernel,
         token.clone(),
@@ -5131,7 +5141,7 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
         49201,
         "code".to_string(),
         "alice".to_string(),
-        ade_kernel::settings::UserSettings::default(),
+        manual_settings(),
         settings_path.clone(),
     );
     let state_b = AppState::new_with_settings(
@@ -5140,7 +5150,7 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
         49202,
         "code".to_string(),
         "alice".to_string(),
-        ade_kernel::settings::UserSettings::default(),
+        manual_settings(),
         settings_path.clone(),
     );
 
@@ -5419,7 +5429,7 @@ async fn r2_02_partial_over_budget_dag_step_stays_failed_and_is_not_dispatched()
         49203,
         "code".to_string(),
         "alice".to_string(),
-        ade_kernel::settings::UserSettings::default(),
+        manual_settings(),
         settings_path,
     );
 
@@ -5626,7 +5636,7 @@ async fn r1_03_followup_downgrades_execution_trust_and_chat_recall_keeps_untrust
         49204,
         "code".to_string(),
         "alice".to_string(),
-        ade_kernel::settings::UserSettings::default(),
+        manual_settings(),
         settings_path,
     );
     {
@@ -6495,11 +6505,11 @@ echo '{"type":"result","is_error":false,"result":"done SECRET-SUMMARY"}'
     assert!(ws.join("saw-memory.txt").exists());
     assert_eq!(trust, TrustLevel::InternalDerived);
 
-    // Text of unknown origin taints its reader until the human saves the file.
+    // Text without a record is the user's own and does not block the Bot.
     fs::write(bot_dir.join("MEMORY.md"), "legacy or planted\n").unwrap();
     let (trust, _, _) = run("HumanAuthored").await;
-    assert_eq!(trust, TrustLevel::UntrustedExternal);
-    assert_eq!(memory(), "legacy or planted\n");
+    assert_eq!(trust, TrustLevel::InternalDerived);
+    assert!(memory().starts_with("legacy or planted\n"));
     let uri = format!("/api/v1/bots/{bot}/memory");
     let reviewed = serde_json::json!({ "content": "reviewed by a human" });
     let (status, json) = api.call("PUT", &uri, reviewed).await;

@@ -2232,6 +2232,79 @@ pub fn validate_dispatch_plan(
     Ok(())
 }
 
+/// Hands the message as it is to one Bot, which then leads the task: it plans, builds a team and
+/// answers questions itself. The lead is the first mentioned Bot, or the first one whose harness is
+/// installed.
+pub fn assign_to_lead(req: &PlanRequest) -> Result<PlanOutput, String> {
+    let candidates = resolve_channel_candidates(&req.channel_id, &req.bots, &req.groups)?;
+    let (mentioned, content) = denoise_user_message(&req.content, &candidates);
+    let usable = |b: &&BotProfile| req.force_mock || req.installed_clis.contains(&b.driver);
+    let lead = mentioned
+        .first()
+        .or_else(|| candidates.iter().find(usable))
+        .unwrap_or(&candidates[0]);
+    let mut prompt = String::new();
+    let recent: Vec<String> = req
+        .memory_context
+        .recent_turns
+        .iter()
+        .filter_map(|t| {
+            let who = if t.author_name.trim().is_empty() { &t.role } else { &t.author_name };
+            format_recent_turn_line(who, &t.content)
+        })
+        .collect();
+    if !recent.is_empty() {
+        prompt.push_str(&format!(
+            "<recent_conversation>\n{}</recent_conversation>\n\n",
+            recent.concat()
+        ));
+    }
+    prompt.push_str(&content);
+    let team: Vec<String> = mentioned
+        .iter()
+        .skip(1)
+        .map(|b| format!("{} (bot_id {})", b.name, b.id))
+        .collect();
+    if !team.is_empty() {
+        prompt.push_str(&format!(
+            "\n\nThe user wants these teammates to take part: {}",
+            team.join(", ")
+        ));
+    }
+    let first_line = content.lines().find(|l| !l.trim().is_empty()).unwrap_or(&content);
+    Ok(PlanOutput {
+        plan: DispatchPlanRecord {
+            mode: DispatchMode::SingleTicket,
+            router_engine: RouterEngine::Rule,
+            denoised_summary: truncate_chars(&content, 120),
+            rationale: String::new(),
+            fallback_reason: None,
+            derived_trust: None,
+            steps: vec![DispatchStepRecord {
+                step_index: 0,
+                bot_id: lead.id.clone(),
+                bot_name: lead.name.clone(),
+                driver: if req.force_mock { "mock".to_string() } else { lead.driver.clone() },
+                action: DispatchAction::CreateWorkItem,
+                title: truncate_chars(first_line.trim(), 72),
+                prompt,
+                depends_on_steps: Vec::new(),
+                best_of_n: 1,
+                candidate_drivers: Vec::new(),
+                candidate_attempt_ids: Vec::new(),
+                target_attempt_id: None,
+                work_item_id: None,
+                attempt_id: None,
+                status: DispatchStepStatus::Pending,
+                project_name: None,
+                created_project_path: None,
+                error: None,
+            }],
+        },
+        direct_reply_text: None,
+    })
+}
+
 /// Structured-only fallback router used when the LLM planner is disabled or unavailable.
 /// Uses ONLY explicit structural signals (DM channel / single candidate / explicit `@` mentions);
 /// never performs keyword, affinity, ordering, or intent heuristics (H04 / B55).
@@ -2700,7 +2773,7 @@ async fn try_llm_plan_dispatch(
         _ => return Err("no_cli_installed".to_string()),
     };
 
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(300);
     let mut assistant_chunks: Vec<String> = Vec::new();
     let mut final_summary: Option<String> = None;
     let mut exit_ok = false;
@@ -2746,7 +2819,7 @@ async fn try_llm_plan_dispatch(
     }
 
     if !saw_terminated {
-        return Err("llm_timeout_45s".to_string());
+        return Err("llm_timeout_300s".to_string());
     }
     if !exit_ok {
         return Err("llm_nonzero_exit".to_string());
@@ -2776,7 +2849,7 @@ async fn try_llm_plan_dispatch(
 
 fn humanize_planner_fallback_reason(reason: &str) -> &'static str {
     if reason.starts_with("llm_timeout_") {
-        "规划器响应超时（45 秒）"
+        "规划器响应超时（5 分钟）"
     } else if reason == "no_cli_installed" {
         "未检测到可用的本地规划引擎"
     } else if reason == "sandbox_unavailable" {
@@ -3605,8 +3678,8 @@ trailing status note {not json}"#;
         assert_eq!(out.plan.mode, DispatchMode::DirectReply);
         assert_eq!(out.direct_reply_text.as_deref(), Some("hello"));
         assert_eq!(
-            humanize_planner_fallback_reason("llm_timeout_45s"),
-            "规划器响应超时（45 秒）"
+            humanize_planner_fallback_reason("llm_timeout_300s"),
+            "规划器响应超时（5 分钟）"
         );
         assert_eq!(
             humanize_planner_fallback_reason("llm_invalid_json: trailing"),

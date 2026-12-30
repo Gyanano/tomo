@@ -867,6 +867,7 @@ export function InboxView({
                           <div className="pl-8 pt-1">
                             <InterruptionCard
                               fact={entry.interruption}
+                              autoResume={settings?.automation?.auto_merge ?? false}
                               hasToken={hasToken}
                               busyKeys={busyKeys}
                               onResume={onResumeInterrupted}

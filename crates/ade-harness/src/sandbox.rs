@@ -790,6 +790,9 @@ impl MacOsSeatbeltSandbox {
             "(allow file-write* (literal \"/dev/tty\"))".to_string(),
             "(allow file-write* (literal \"/dev/ptmx\"))".to_string(),
             "(allow file-write* (subpath \"/dev/fd\"))".to_string(),
+            // A pseudo terminal this process tree opened itself. The kernel issues the extension
+            // to whoever opens /dev/ptmx, so terminals of other programs stay out of reach.
+            "(allow file-write* file-ioctl (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))".to_string(),
             "(allow file-write* (subpath \"/private/tmp\"))".to_string(),
         ];
 

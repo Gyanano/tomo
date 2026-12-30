@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use ade_harness::{detect_installed_clis, parse_editor_spec};
 use ade_kernel::ensure_git_repo_ready;
-use ade_kernel::multi_repo::{build_pool_router, RepoPool};
+use ade_kernel::multi_repo::{build_pool_router, serve_team_bridge, RepoPool};
 use ade_kernel::scheduler::spawn_scheduler_loop;
 use ade_kernel::server::{generate_session_token, CliOverrides};
 use ade_kernel::settings::{default_settings_path, load_settings, settings_path_overlaps_repo};
@@ -311,6 +311,9 @@ async fn main() {
     // F-04: On shutdown signal, immediately halt admission and abort the scheduler BEFORE waiting
     // for HTTP graceful shutdown, and bound the HTTP drain so kernel shutdown always runs promptly.
     let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    if let Err(e) = serve_team_bridge(pool.clone()).await {
+        tracing::error!(error = %e, "team tools are not available to sandboxed turns");
+    }
     let router = build_pool_router(pool.clone());
     let mut serve_task = tokio::spawn(async move {
         axum::serve(listener, router)

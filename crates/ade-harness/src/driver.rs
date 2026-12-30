@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ade_proto::{
     ActorEvent, ActorEventEnvelope, AttemptEpoch, AttemptId, HarnessCapabilities,
@@ -110,6 +110,11 @@ pub trait ActorHandler: Send {
     /// What the sandbox of the running process enforces. `None` means nothing is known to be
     /// enforced.
     fn isolation(&self) -> Option<IsolationCapabilities> {
+        None
+    }
+    /// When the harness last produced output of any kind. `None` when the handler cannot tell;
+    /// only the overall turn limit applies then.
+    fn last_activity(&self) -> Option<Instant> {
         None
     }
     /// Returns true ONLY when the underlying physical OS process has been confirmed stopped.
@@ -1251,6 +1256,7 @@ fn terminal_usage_tokens(line: &str) -> Option<u64> {
 }
 
 struct LiveActorHandler {
+    last_activity: Arc<Mutex<Instant>>,
     process_identity: Option<ProcessIdentity>,
     reported_tokens: Arc<Mutex<Option<u64>>>,
     driver_instance_id: u64,
@@ -1278,6 +1284,10 @@ impl ActorHandler for LiveActorHandler {
             let _ = tx.send(());
         }
         Ok(())
+    }
+
+    fn last_activity(&self) -> Option<Instant> {
+        self.last_activity.lock().ok().map(|t| *t)
     }
 
     fn isolation(&self) -> Option<IsolationCapabilities> {
@@ -1332,6 +1342,38 @@ fn opencode_runtime_dirs(home: &Path) -> Vec<PathBuf> {
     .into_iter()
     .map(|rel| home.join(rel))
     .collect()
+}
+
+/// Download caches of common toolchains. Without them an install either fails or puts a private
+/// store into the worktree.
+fn package_cache_dirs(home: &Path) -> Vec<PathBuf> {
+    [
+        ".npm",
+        ".cache",
+        ".bun/install/cache",
+        ".cargo/registry",
+        ".cargo/git",
+        "go/pkg/mod",
+        ".local/share/pnpm",
+        ".local/share/uv",
+        "Library/Caches",
+        "Library/pnpm",
+    ]
+    .into_iter()
+    .map(|rel| home.join(rel))
+    .collect()
+}
+
+/// The package caches that exist on this machine and may be written by a sandboxed turn.
+pub(crate) fn writable_package_caches() -> Vec<PathBuf> {
+    let Ok(home) = std::env::var("HOME") else {
+        return Vec::new();
+    };
+    let home = PathBuf::from(home);
+    package_cache_dirs(&home)
+        .into_iter()
+        .filter(|p| is_safe_home_subdir(&home, p))
+        .collect()
 }
 
 fn is_safe_home_subdir(home: &Path, candidate: &Path) -> bool {
@@ -1391,11 +1433,17 @@ fn build_turn_command_spec(
                 }
             }
         }
-        if dot_config_dir == ".opencode" {
-            for p in opencode_runtime_dirs(&home_path) {
-                if is_safe_home_subdir(&home_path, &p) {
-                    writable_paths.push(p);
-                }
+        let mut runtime_dirs = match dot_config_dir {
+            ".opencode" => opencode_runtime_dirs(&home_path),
+            ".gemini" => vec![home_path.join("Library/Application Support/antigravity")],
+            _ => Vec::new(),
+        };
+        if spec.role == DriverRole::Coder {
+            runtime_dirs.extend(package_cache_dirs(&home_path));
+        }
+        for p in runtime_dirs {
+            if is_safe_home_subdir(&home_path, &p) {
+                writable_paths.push(p);
             }
         }
     }
@@ -1505,6 +1553,12 @@ impl TurnStreamParser for StatelessLineParser {
     }
 }
 
+fn touch(at: &Mutex<Instant>) {
+    if let Ok(mut t) = at.lock() {
+        *t = Instant::now();
+    }
+}
+
 fn append_unparsed_tail(tail: &mut String, line: &str) {
     let line = line.trim();
     if line.is_empty() || line.starts_with('{') {
@@ -1555,6 +1609,8 @@ fn spawn_live_turn(
     let process_stopped = Arc::new(AtomicBool::new(false));
     let (cancel_tx, mut cancel_rx) = oneshot::channel();
 
+    let last_activity = Arc::new(Mutex::new(Instant::now()));
+    let activity_bg = Arc::clone(&last_activity);
     let reported_tokens = Arc::new(Mutex::new(None::<u64>));
     let tokens_bg = Arc::clone(&reported_tokens);
     let events_bg = Arc::clone(&events);
@@ -1568,6 +1624,7 @@ fn spawn_live_turn(
 
     rt.spawn(async move {
         let _prepared_guard = prepared;
+        let activity_err = Arc::clone(&activity_bg);
         let stderr_task = stderr.map(|mut err| {
             tokio::spawn(async move {
                 let mut buf = Vec::new();
@@ -1576,6 +1633,7 @@ fn spawn_live_turn(
                     if n == 0 {
                         break;
                     }
+                    touch(&activity_err);
                     if buf.len() < 4096 {
                         let take = (4096 - buf.len()).min(n);
                         buf.extend_from_slice(&chunk[..take]);
@@ -1604,6 +1662,7 @@ fn spawn_live_turn(
                 line_res = read_bounded_line(&mut reader, MAX_NDJSON_LINE_BYTES) => {
                     match line_res {
                         Ok(Some(line)) => {
+                            touch(&activity_bg);
                             if let Some(raw_text) =
                                 extract_verbatim_assistant_text(harness_name, &line)
                             {
@@ -1781,6 +1840,7 @@ fn spawn_live_turn(
     });
 
     Ok(Box::new(LiveActorHandler {
+        last_activity,
         process_identity,
         isolation,
         reported_tokens,
@@ -2541,6 +2601,11 @@ pub fn build_agy_args(spec: &TurnStartSpec) -> Vec<String> {
         "--mode".to_string(),
         mode.to_string(),
     ];
+    if spec.role == DriverRole::Coder && spec.sandbox_tier >= SandboxTier::NativeLightweight {
+        // Same rule as Claude and Codex: the outer Seatbelt confines the turn, and headless mode
+        // has nobody to answer a permission prompt.
+        args.push("--dangerously-skip-permissions".to_string());
+    }
     let model = sanitize_model_arg(spec.model.as_deref());
     let (model, suffix) = match model.as_deref().and_then(split_legacy_agy_model) {
         Some((base, suffix)) => (Some(base), Some(suffix)),
@@ -3241,6 +3306,7 @@ mod tests {
                 "stream-json",
                 "--mode",
                 "accept-edits",
+                "--dangerously-skip-permissions",
                 "--effort",
                 "none",
                 "--resume",

@@ -974,12 +974,7 @@ export function ThreadView({
       )}
 
       {/* Conversation stream with smart stick-to-bottom + floating jump button */}
-      <Conversation
-        itemCount={
-          events.length + rawLogs.length + (optimisticFollowUp !== null ? 1 : 0)
-        }
-        autoStick={isRunning}
-      >
+      <Conversation resetKey={activeAttemptId}>
         <ConversationContent>
           {activeAttemptId === null ? (
             <ConversationEmptyState
@@ -1215,7 +1210,8 @@ export function ThreadView({
                     variant="stuck"
                     botName={activeBot?.name ?? t("common.unknown")}
                     botAvatar={activeBot?.avatar}
-                    rounds={activeHandoff.heal_round || activeHandoff.heal_max || 3}
+                    rounds={activeHandoff.heal_round}
+                    blockedBy={activeHandoff.blocked_by}
                     hasToken={hasToken}
                     busy={isActiveBusy}
                     onContinueFix={() => {
@@ -1240,6 +1236,7 @@ export function ThreadView({
               {interruption && (
                 <InterruptionCard
                   fact={interruption}
+                  autoResume={settings?.automation?.auto_merge ?? false}
                   hasToken={hasToken}
                   busyKeys={busyKeys}
                   onResume={onResumeInterrupted}

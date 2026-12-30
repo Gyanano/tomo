@@ -1670,10 +1670,6 @@ export function ChatView({
           ) : (
           <Conversation
             key={channelId}
-            itemCount={
-              messages.length + (optimisticMessage ? 1 : 0) + (showStatus ? 1 : 0)
-            }
-            autoStick
           >
             <ConversationContent
               className={
@@ -3521,6 +3517,7 @@ function LinkedWorkItemCard({
         <div onClick={(e) => e.stopPropagation()}>
           <InterruptionCard
             fact={interruption}
+            autoResume={settings?.automation?.auto_merge ?? false}
             hasToken={hasToken}
             busyKeys={busyKeys}
             onResume={(f) => onResumeInterrupted?.(f)}

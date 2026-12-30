@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 
 use ade_proto::{AttemptId, BudgetTurnKind, EventEnvelope, KernelDomainEvent, RootBudget, WorkItemId};
 
-/// Per-turn ceilings. A turn reserves them in full before it starts.
+/// Per-turn ceilings. A turn reserves them in full before it starts. The wall clock is only a
+/// backstop: `server/turn_watch.rs` ends a turn that is stuck.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TurnCaps {
     pub tokens: u64,
@@ -17,28 +18,37 @@ pub struct TurnCaps {
     pub assist_wall_ms: u64,
 }
 
+const HOUR_MS: u64 = 3_600_000;
+
+/// Active wall clock one attempt may use over all of its turns.
+pub const ATTEMPT_WALL_MS: u64 = 30 * 24 * HOUR_MS;
+
+/// Turns one attempt may use.
+pub const ATTEMPT_MAX_TURNS: u32 = 500;
+
 impl Default for TurnCaps {
     fn default() -> Self {
         Self {
             tokens: 200_000,
-            coding_wall_ms: 600_000,
-            assist_wall_ms: 180_000,
+            coding_wall_ms: 24 * HOUR_MS,
+            assist_wall_ms: 24 * HOUR_MS,
         }
     }
 }
 
-/// Default budget of a root work item, and total of one dispatch plan (B13): 60 turns at the full
-/// per-turn ceilings. A plan has at most 4 steps with 3 candidates each, hence 12 spawns.
+/// Default budget of a root work item, and total of one dispatch plan (B13). It is a runaway
+/// guard, not a plan: subscriptions already meter normal use.
 pub const ROOT_BUDGET_DEFAULT: RootBudget = RootBudget {
-    turns: 60,
-    tokens: 12_000_000,
-    active_wall_ms: 36_000_000,
-    spawns: 12,
-    teammate_calls: 12,
+    turns: 10_000,
+    tokens: 2_000_000_000,
+    active_wall_ms: 90 * 24 * HOUR_MS,
+    spawns: 400,
+    teammate_calls: 1_000,
 };
 
 /// B14: autonomous turns without progress before the attempt stops and waits for a human.
-pub const MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Research and coordination turns change no file, so this only catches a real loop.
+pub const MAX_CONSECUTIVE_FAILURES: u32 = 50;
 
 /// A turn the kernel has admitted and paid for. The driver must stop at `wall_ms`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

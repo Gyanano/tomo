@@ -10,7 +10,7 @@ import {
 import { toast } from "sonner";
 import type { AnswerChoice, QuestionCardData } from "@/lib/types";
 import { getQuestionCard, sendCommand } from "@/lib/api";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -31,6 +31,18 @@ export interface QuestionCardProps {
   onAnswered?: () => void | Promise<void>;
   className?: string;
 }
+
+/** Start of each kernel notice (`default_question` in `turn_ops.rs`) and its text for the user. */
+const SYSTEM_NOTICES: [string, TranslationKey][] = [
+  ["The turn ended without declaring an outcome", "question.downgradeUndeclared"],
+  ["The declared turn outcome was invalid", "question.downgradeMalformed"],
+  ["Changes touched a protected path", "question.downgradeProtected"],
+  ["This attempt read untrusted external content", "question.downgradeTainted"],
+  ["Budget is exhausted", "question.downgradeBudget"],
+  ["An external effect has an unknown outcome", "question.downgradeEffect"],
+  ["Multiple candidate attempts exist", "question.downgradeCandidates"],
+  ["The declared turn outcome did not satisfy", "question.downgradeGuard"],
+];
 
 function isStaleError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -145,14 +157,13 @@ export function QuestionCard({
     await submitChoice(choice);
   };
 
+  // TOMO itself stopped the task; the kernel text is English and must not look like a Bot's words.
+  const systemNotice = SYSTEM_NOTICES.find(([start]) =>
+    (card?.question ?? "").trim().startsWith(start),
+  );
   const localizedQuestion = (() => {
     const raw = (card?.question ?? "").trim();
-    if (/^The turn ended without declaring an outcome\.?$/i.test(raw)) {
-      return t("question.downgradeUndeclared");
-    }
-    if (/^The declared turn outcome was invalid\.?$/i.test(raw)) {
-      return t("question.downgradeMalformed");
-    }
+    if (systemNotice) return t(systemNotice[1]);
     const exhaustedMatch = raw.match(
       /^\[TOMO_PREFLIGHT_EXHAUSTED:(verify|review):(\d+)\](?:\r?\n([\s\S]*))?$/,
     );
@@ -224,7 +235,11 @@ export function QuestionCard({
         <div className="flex min-w-0 items-center gap-2">
           <ChatCircleText className="h-4 w-4 shrink-0 text-accent" />
           <span className="text-xs font-semibold text-fg">
-            {t("question.title")}
+            {card.host_command
+              ? t("question.commandTitle")
+              : systemNotice
+                ? t("question.systemTitle")
+                : t("question.title")}
           </span>
         </div>
         {answered && (
@@ -239,6 +254,20 @@ export function QuestionCard({
         <p className="text-xs leading-relaxed text-fg [overflow-wrap:anywhere]">
           {localizedQuestion}
         </p>
+
+        {card.host_command && (
+          <div className="flex flex-col gap-1.5">
+            <pre
+              data-testid="question-host-command"
+              className="overflow-x-auto rounded-md border border-border bg-bg-base/60 px-3 py-2 font-mono text-[11px] whitespace-pre-wrap text-fg [overflow-wrap:anywhere]"
+            >
+              {card.host_command}
+            </pre>
+            <span className="text-[11px] text-fg-muted">
+              {t("question.commandHint")}
+            </span>
+          </div>
+        )}
 
         {isTainted && (
           <Alert variant="warn" data-testid="question-tainted-hint">
@@ -285,7 +314,13 @@ export function QuestionCard({
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs font-medium leading-snug text-fg">
-                      {opt.label}
+                      {card.host_command
+                        ? t(
+                            opt.id === "approve"
+                              ? "question.commandApprove"
+                              : "question.commandDeny",
+                          )
+                        : opt.label}
                     </span>
                     {showRecommended && (
                       <Badge variant="accent">
@@ -293,22 +328,27 @@ export function QuestionCard({
                       </Badge>
                     )}
                   </div>
-                  <div className="flex flex-col gap-0.5 text-[11px] leading-snug text-fg-muted">
-                    <div className="flex gap-1.5 [overflow-wrap:anywhere]">
-                      <span className="shrink-0 font-medium text-fg-subtle">
-                        {t("question.now")}:
-                      </span>
-                      <span>{opt.effect?.trim() || t("question.noEffect")}</span>
-                    </div>
-                    <div className="flex gap-1.5 [overflow-wrap:anywhere]">
-                      <span className="shrink-0 font-medium text-fg-subtle">
-                        {t("question.later")}:
-                      </span>
-                      <span>
-                        {opt.future_tradeoff?.trim() || t("question.noTradeoff")}
-                      </span>
-                    </div>
-                  </div>
+                  {!card.host_command &&
+                    (opt.effect?.trim() || opt.future_tradeoff?.trim()) && (
+                      <div className="flex flex-col gap-0.5 text-[11px] leading-snug text-fg-muted">
+                        {opt.effect?.trim() && (
+                          <div className="flex gap-1.5 [overflow-wrap:anywhere]">
+                            <span className="shrink-0 font-medium text-fg-subtle">
+                              {t("question.now")}:
+                            </span>
+                            <span>{opt.effect.trim()}</span>
+                          </div>
+                        )}
+                        {opt.future_tradeoff?.trim() && (
+                          <div className="flex gap-1.5 [overflow-wrap:anywhere]">
+                            <span className="shrink-0 font-medium text-fg-subtle">
+                              {t("question.later")}:
+                            </span>
+                            <span>{opt.future_tradeoff.trim()}</span>
+                          </div>
+                        )}
+                      </div>
+                    )}
                 </ToggleGroupItem>
               );
             })}
@@ -376,7 +416,9 @@ export function QuestionCard({
             className="inline-flex items-center gap-1.5 text-[11px] text-fg-subtle"
           >
             <Info className="h-3.5 w-3.5 shrink-0" />
-            {t("question.noGrant")}
+            {card.host_command
+              ? t("question.commandOnce")
+              : t("question.noGrant")}
           </span>
           <Tip label={readonlyTip}>
             <span>

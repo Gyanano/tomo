@@ -20,9 +20,9 @@ pub const MAX_WRITE_FILE_BYTES: usize = 256 * 1024;
 pub const MAX_LIST_FILES_ENTRIES: usize = 200;
 pub const MAX_SEARCH_HITS: usize = 50;
 pub const MAX_SHELL_OUTPUT_BYTES: usize = 16 * 1024;
-pub const SHELL_TIMEOUT_SECS: u64 = 30;
+pub const SHELL_TIMEOUT_SECS: u64 = 1_800;
 pub const MCP_PROBE_TIMEOUT_SECS: u64 = 5;
-pub const MCP_CALL_TIMEOUT_SECS: u64 = 20;
+pub const MCP_CALL_TIMEOUT_SECS: u64 = 600;
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -71,7 +71,7 @@ pub trait KernelToolBridge: Send + Sync + std::fmt::Debug {
 }
 
 /// Bridge tools offered to API turns next to `spawn_worker`.
-pub const BRIDGE_TOOLS: [&str; 10] = [
+pub const BRIDGE_TOOLS: [&str; 12] = [
     "read_interruptions",
     "resume_interrupted",
     "abandon_interrupted",
@@ -82,6 +82,8 @@ pub const BRIDGE_TOOLS: [&str; 10] = [
     "propose_autonomy_grant",
     "ask_teammate",
     "spawn_workers",
+    "create_bot",
+    "request_host_command",
 ];
 
 /// Specifications shared by the in-process bridge and the MCP bridge.
@@ -124,7 +126,7 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
         ),
         (
             BRIDGE_TOOLS[4],
-            "Ask the human one structured clarification question with optional choices and a recommended option.",
+            "Ask the user one question that only they can decide, with optional choices and a recommended option. End your turn afterwards; you continue with the answer.",
             json!({
                 "type": "object",
                 "properties": {
@@ -149,7 +151,7 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
         ),
         (
             BRIDGE_TOOLS[5],
-            "Declare that this turn completes the work item as either non_code (clean, empty diff) or code_candidate (ready for verification and review).",
+            "Optional. Ending your turn already completes the task.",
             json!({
                 "type": "object",
                 "properties": {
@@ -160,7 +162,7 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
         ),
         (
             BRIDGE_TOOLS[6],
-            "Request another autonomous turn when auto_continue is enabled and budget permits.",
+            "Optional. Asks for another turn when you must stop before the task is done.",
             json!({
                 "type": "object",
                 "properties": {}
@@ -191,7 +193,7 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
         ),
         (
             BRIDGE_TOOLS[9],
-            "Delegate a batch of independent subtasks to child worker attempts atomically and yield this turn until all children terminate.",
+            "Assign one or more tasks to teammates. They run in parallel, each in a copy of your current files. Your turn ends immediately and continues when all of them are done; their files are then merged into your workspace. A teammate does not see this conversation, so each prompt must state the goal, the relevant files, the files it may change, and what to report.",
             json!({
                 "type": "object",
                 "properties": {
@@ -201,15 +203,42 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
                         "items": {
                             "type": "object",
                             "properties": {
+                                "title": { "type": "string", "description": "Short task name the user sees" },
                                 "prompt": { "type": "string" },
-                                "specialist": { "type": "object" },
-                                "persist_bot_proposal": { "type": "boolean" }
+                                "bot_id": { "type": "string", "description": "Teammate from list_team or create_bot" }
                             },
-                            "required": ["prompt"]
+                            "required": ["title", "prompt", "bot_id"]
                         }
                     }
                 },
                 "required": ["workers"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[10],
+            "Add a permanent teammate when nobody in list_team fits a role the task needs. Returns its bot_id. It never gets more access than you have.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Short display name in the user's language" },
+                    "role": { "type": "string", "description": "Job title in the user's language" },
+                    "instructions": { "type": "string", "description": "How this teammate works and what it is responsible for" },
+                    "driver": { "type": "string", "description": "claude, codex, agy, opencode or pi. Defaults to yours." },
+                    "model": { "type": "string", "description": "Optional model ID for that driver" }
+                },
+                "required": ["name", "role", "instructions"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[11],
+            "Ask the user to approve one shell command that must run outside the sandbox on their Mac, for example `brew install ffmpeg`. The user sees the exact command and your reason. End your turn afterwards; you continue with its output.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "One line, non-interactive, without sudo" },
+                    "reason": { "type": "string", "description": "Why it is needed and what it changes, in the user's language" }
+                },
+                "required": ["command", "reason"]
             }),
         ),
     ]
@@ -923,51 +952,27 @@ async fn execute_builtin_non_worker(
 }
 
 async fn run_sandboxed_shell(ctx: &ToolExecutionContext, cmd_str: &str) -> String {
-    let sandbox = match select_sandbox_strict(ctx.sandbox_tier) {
-        Ok(sb) => sb,
-        Err(e) => return format!("error: sandbox unavailable: {e}"),
-    };
-    let mut env_allowlist = BTreeMap::new();
-    // PATH is intentionally absent: an allowlist entry would overwrite the augmented sandbox PATH.
-    for key in ["HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"] {
-        if let Ok(val) = std::env::var(key) {
-            env_allowlist.insert(key.to_string(), val);
-        }
-    }
-    let spec = CommandSpec {
-        program: "/bin/sh".into(),
-        args: vec!["-c".into(), cmd_str.to_string()],
-        cwd: ctx.work_dir.clone(),
-        env_allowlist,
-        network_allowed: true,
-        writable_paths: vec![],
-        denied_read_paths: ctx.denied_read_paths.clone(),
-        kernel_port: ctx.kernel_port,
-        read_only_cwd: false,
-        read_only_paths: vec![],
-        auto_system_proxy: ctx.auto_system_proxy,
-        proxy_env_overrides: ctx.proxy_env_overrides.clone(),
-    };
-    let prepared = match sandbox.prepare(&spec) {
-        Ok(p) => p,
-        Err(e) => return format!("error: failed to prepare sandboxed shell: {e}"),
-    };
-
-    let mut cmd = Command::new(&prepared.program);
-    cmd.args(&prepared.args)
-        .current_dir(&prepared.cwd)
-        .env_clear()
-        .envs(&prepared.env)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let out = tokio::time::timeout(Duration::from_secs(SHELL_TIMEOUT_SECS), cmd.output()).await;
-    drop(prepared);
-
-    match out {
-        Ok(Ok(output)) => {
+    let run = run_in_sandbox(
+        ctx.sandbox_tier,
+        CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), cmd_str.to_string()],
+            cwd: ctx.work_dir.clone(),
+            env_allowlist: shell_env(),
+            network_allowed: true,
+            writable_paths: crate::driver::writable_package_caches(),
+            denied_read_paths: ctx.denied_read_paths.clone(),
+            kernel_port: ctx.kernel_port,
+            read_only_cwd: false,
+            read_only_paths: vec![],
+            auto_system_proxy: ctx.auto_system_proxy,
+            proxy_env_overrides: ctx.proxy_env_overrides.clone(),
+        },
+        Duration::from_secs(SHELL_TIMEOUT_SECS),
+    )
+    .await;
+    match run {
+        Ok(output) => {
             let code = output.status.code().unwrap_or(-1);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -985,9 +990,76 @@ async fn run_sandboxed_shell(ctx: &ToolExecutionContext, cmd_str: &str) -> Strin
             }
             truncate_utf8_bytes(&combined, MAX_SHELL_OUTPUT_BYTES)
         }
-        Ok(Err(e)) => format!("error: shell spawn failed: {e}"),
-        Err(_) => format!("error: command timed out after {SHELL_TIMEOUT_SECS}s"),
+        Err(e) => format!("error: {e}"),
     }
+}
+
+fn shell_env() -> BTreeMap<String, String> {
+    // PATH is intentionally absent: an allowlist entry would overwrite the augmented sandbox PATH.
+    ["HOME", "LANG", "LC_ALL", "TERM", "TMPDIR"]
+        .into_iter()
+        .filter_map(|key| Some((key.to_string(), std::env::var(key).ok()?)))
+        .collect()
+}
+
+async fn run_in_sandbox(
+    tier: SandboxTier,
+    spec: CommandSpec,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    let sandbox = select_sandbox_strict(tier).map_err(|e| format!("sandbox unavailable: {e}"))?;
+    let prepared = sandbox
+        .prepare(&spec)
+        .map_err(|e| format!("failed to prepare the sandbox: {e}"))?;
+    let mut cmd = Command::new(&prepared.program);
+    cmd.args(&prepared.args)
+        .current_dir(&prepared.cwd)
+        .env_clear()
+        .envs(&prepared.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(limit, cmd.output()).await {
+        Ok(out) => out.map_err(|e| format!("the command could not start: {e}")),
+        Err(_) => Err(format!("command timed out after {}s", limit.as_secs())),
+    }
+}
+
+/// Runs one shell command in a Bot's workspace under the same sandbox the Bot had. Returns the
+/// exit code and the combined output.
+pub async fn run_workspace_command(
+    work_dir: &Path,
+    command: &str,
+    limit: Duration,
+    denied_read_paths: Vec<PathBuf>,
+) -> Result<(Option<i32>, String), String> {
+    let mut env_allowlist = shell_env();
+    env_allowlist.insert("CI".to_string(), "1".to_string());
+    let mut writable_paths = crate::driver::writable_package_caches();
+    writable_paths.extend(std::env::var("TMPDIR").ok().map(PathBuf::from));
+    let out = run_in_sandbox(
+        SandboxTier::NativeLightweight,
+        CommandSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), command.to_string()],
+            cwd: work_dir.to_path_buf(),
+            env_allowlist,
+            network_allowed: true,
+            writable_paths,
+            denied_read_paths,
+            kernel_port: None,
+            read_only_cwd: false,
+            read_only_paths: vec![],
+            auto_system_proxy: true,
+            proxy_env_overrides: BTreeMap::new(),
+        },
+        limit,
+    )
+    .await?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.code(), text))
 }
 
 #[cfg(test)]

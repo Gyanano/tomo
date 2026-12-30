@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ade_kernel::multi_repo::{build_pool_router, RepoPool};
+use ade_kernel::multi_repo::{build_pool_router, serve_team_bridge, RepoPool};
 use ade_kernel::scheduler::spawn_scheduler_loop;
 use ade_kernel::server::generate_session_token;
 use ade_kernel::settings::{
@@ -830,6 +830,9 @@ async fn spawn_embedded_daemon(repo: PathBuf) -> Result<EmbeddedDaemonHandle, St
     ade_kernel::builtin_skills::materialize_builtin_skills_or_warn();
     let scheduler_task = spawn_scheduler_loop(pool.clone());
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    if let Err(e) = serve_team_bridge(pool.clone()).await {
+        tracing::error!(error = %e, "team tools are not available to sandboxed turns");
+    }
     let router = build_pool_router(pool.clone());
     let server_task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, router)

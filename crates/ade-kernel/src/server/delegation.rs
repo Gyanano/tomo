@@ -25,6 +25,12 @@ struct SpawnWorkerItemArgs {
     specialist: Option<SpecialistSpec>,
     #[serde(default)]
     persist_bot_proposal: bool,
+    /// Name of the task the user sees.
+    #[serde(default)]
+    title: Option<String>,
+    /// Teammate that takes the task. Its driver, model and instructions apply.
+    #[serde(default)]
+    bot_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -90,6 +96,7 @@ struct PreparedChildLaunch {
     child_sandbox: Box<dyn SandboxProvider>,
     validated_specialist: Option<SpecialistSpec>,
     persist_bot_proposal: bool,
+    assignment: ChildAssignment,
 }
 
 fn validate_specialist_allowlist(
@@ -168,6 +175,33 @@ pub(super) async fn bridge_spawn_workers(
         let mut validated_specialist = item.specialist;
         validate_specialist_allowlist(&mut validated_specialist, &creator_allowlist, idx)?;
 
+        let bot = match item.bot_id.as_deref().and_then(non_empty_trimmed) {
+            Some(id) => {
+                let bot = settings_snap
+                    .bots
+                    .iter()
+                    .find(|b| b.enabled && (b.id == id || b.name == id))
+                    .cloned()
+                    .ok_or_else(|| {
+                        format!("workers[{idx}]: no enabled Bot '{id}'; call list_team first")
+                    })?;
+                check_bot_repo_allowed(&bot, &bridge.auth_repo)
+                    .map_err(|e| format!("workers[{idx}]: {e}"))?;
+                Some(bot)
+            }
+            None => None,
+        };
+        let title = item
+            .title
+            .as_deref()
+            .and_then(non_empty_trimmed)
+            .or_else(|| item.prompt.lines().find_map(non_empty_trimmed))
+            .unwrap_or_else(|| bridge.parent_title.clone());
+        let assignment = ChildAssignment {
+            title: title.chars().take(72).collect(),
+            bot,
+        };
+
         let child_driver = match validated_specialist
             .as_ref()
             .and_then(|s| s.driver_override.as_deref())
@@ -180,7 +214,10 @@ pub(super) async fn bridge_spawn_workers(
                     .map_err(|(_, msg)| format!("workers[{idx}]: {msg}"))?;
                 canon
             }
-            None => bridge.parent_driver_kind.clone(),
+            None => match &assignment.bot {
+                Some(bot) => canonical_driver_id(&bot.driver).to_string(),
+                None => bridge.parent_driver_kind.clone(),
+            },
         };
 
         let child_prompt = format_child_prompt(&item.prompt, validated_specialist.as_ref());
@@ -195,6 +232,7 @@ pub(super) async fn bridge_spawn_workers(
             child_sandbox,
             validated_specialist,
             persist_bot_proposal: item.persist_bot_proposal,
+            assignment,
         });
     }
 
@@ -273,6 +311,7 @@ pub(super) async fn bridge_spawn_workers(
                     prep.child_driver,
                     prep.child_prompt,
                     prep.child_sandbox,
+                    prep.assignment,
                 )
                 .await;
             });
@@ -436,7 +475,7 @@ pub(super) async fn bridge_ask_teammate(
         );
     }
 
-    let deadline = started_at + Duration::from_millis(admitted_turn.wall_ms);
+    let mut watch = turn_watch::TurnWatch::new(admitted_turn.wall_ms, &settings_snap.automation);
 
     let mut denied_read_paths = vec![bridge.state_dir.clone(), bridge.auth_repo.clone()];
     for p in canonical_settings_deny_paths(&bridge.state.settings_path) {
@@ -546,8 +585,9 @@ pub(super) async fn bridge_ask_teammate(
             Ok(mut handler) => {
                 let mut terminated = false;
                 let mut err_reason: Option<InterruptionReason> = None;
-                while Instant::now() < deadline {
+                while watch.stuck(handler.as_ref()).is_none() {
                     while let Some(ev) = handler.poll_domain_event() {
+                        watch.observe(&ev.payload);
                         match ev.payload {
                             ActorEvent::RateLimitedOrOffline { auth_expired, .. } => {
                                 err_reason = Some(if auth_expired {

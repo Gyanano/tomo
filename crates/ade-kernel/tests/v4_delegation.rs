@@ -92,7 +92,7 @@ fn spawn_workers_is_atomic_on_budget_failure_and_success() {
     let budget = RootBudget {
         turns: 10,
         tokens: 1_000_000,
-        active_wall_ms: 1_000_000,
+        active_wall_ms: 1_000_000_000,
         spawns: 3, // root takes 1 -> 2 remaining
         teammate_calls: 2,
     };
@@ -188,7 +188,7 @@ fn concurrent_spawn_requests_keep_budget_non_negative() {
     let budget = RootBudget {
         turns: 10,
         tokens: 1_000_000,
-        active_wall_ms: 1_000_000,
+        active_wall_ms: 1_000_000_000,
         spawns: 3, // root takes 1 -> 2 remaining
         teammate_calls: 2,
     };
@@ -244,7 +244,7 @@ fn spawn_worker_v3_delegates_to_batch_k1() {
     let budget = RootBudget {
         turns: 10,
         tokens: 1_000_000,
-        active_wall_ms: 1_000_000,
+        active_wall_ms: 1_000_000_000,
         spawns: 2, // root + 1 child
         teammate_calls: 1,
     };
@@ -280,7 +280,7 @@ fn ask_teammate_enforces_read_only_cap_depth_1_budget_and_trust_downgrade() {
     let budget = RootBudget {
         turns: 10,
         tokens: 1_000_000,
-        active_wall_ms: 1_000_000,
+        active_wall_ms: 1_000_000_000,
         spawns: 2,
         teammate_calls: 1,
     };

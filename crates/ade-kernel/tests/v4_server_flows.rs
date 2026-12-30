@@ -65,7 +65,10 @@ fn setup_server() -> (TempDir, AppState, String, u16) {
         port,
         String::new(),
         "alice".to_string(),
-        ade_kernel::settings::UserSettings::default(),
+        ade_kernel::settings::UserSettings {
+            automation: ade_kernel::settings::AutomationSettings::manual(),
+            ..Default::default()
+        },
         settings_path,
     );
     (tmp, state, token, port)

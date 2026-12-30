@@ -635,12 +635,27 @@ pub(super) fn run_recovery_tick(state: &AppState) {
     if let Err(e) = k.expire_cooldowns(ts) {
         tracing::error!(error = %e, "failed to expire cooldowns");
     }
-    for target in k.due_self_resumes(ts) {
+    let by_setting = state
+        .settings
+        .try_read()
+        .is_ok_and(|s| s.automation.auto_merge);
+    let due = if by_setting {
+        k.due_automatic_resumes(ts)
+    } else {
+        k.due_self_resumes(ts)
+    };
+    for target in due {
         let state = state.clone();
         tokio::spawn(async move {
+            let origin = if by_setting {
+                let session = ArbiterSession::by_setting(&state, "setting:auto-resume").await;
+                ResumeOrigin::Human(Arc::new(session))
+            } else {
+                ResumeOrigin::SelfTriage
+            };
             let req = ResumeRequest {
                 target,
-                origin: ResumeOrigin::SelfTriage,
+                origin,
                 note: None,
                 note_trust: None,
                 driver: None,
