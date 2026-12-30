@@ -5502,6 +5502,12 @@ impl Kernel {
         let backup_ref =
             self.workspaces
                 .safe_gc(ws_id, &self.private_integration, confirmed_stopped)?;
+        // The workspace is gone either way, so a leftover temp folder must not fail the GC.
+        if let Some(path) = self.workspaces.path(ws_id) {
+            if let Err(err) = ade_harness::remove_scratch_dir(path) {
+                tracing::warn!(ws_id = ws_id.0, error = %err, "failed to remove the temp folder of a reclaimed workspace");
+            }
+        }
         let ev = self.build_envelope(
             Principal::Kernel,
             None,

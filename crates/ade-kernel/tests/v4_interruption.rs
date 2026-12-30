@@ -715,3 +715,62 @@ fn abort_ends_an_interruption_and_a_closed_parent_blocks_resume() {
     let ws = k.attempts[&c].workspace_id.unwrap();
     k.safe_gc_workspace(ws, true, 104).unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn reclaiming_a_workspace_removes_only_its_own_temp_folder() {
+    use ade_harness::{CommandSpec, MacOsSeatbeltSandbox, SandboxProvider};
+    let temp_folder = |ws: &Path| {
+        let spec = CommandSpec {
+            program: "/usr/bin/true".into(),
+            args: vec![],
+            cwd: ws.to_path_buf(),
+            env_allowlist: Default::default(),
+            network_allowed: false,
+            writable_paths: vec![],
+            denied_read_paths: vec![],
+            kernel_port: None,
+            read_only_cwd: false,
+            read_only_paths: vec![],
+            auto_system_proxy: false,
+            proxy_env_overrides: Default::default(),
+        };
+        let dir = PathBuf::from(&MacOsSeatbeltSandbox.prepare(&spec).unwrap().env["TMPDIR"]);
+        assert!(dir.to_string_lossy().starts_with("/private/tmp/tomo-ws-"));
+        std::fs::write(dir.join("file"), "x").unwrap();
+        dir
+    };
+    let fx = Fixture::new();
+    let mut k = fx.open();
+    let (a, path_a) = running(&mut k);
+    let (b, path_b) = running(&mut k);
+    let (temp_a, temp_b) = (temp_folder(&path_a), temp_folder(&path_b));
+    let ws = |k: &Kernel, aid| k.attempts[&aid].workspace_id.unwrap();
+    let (ws_a, ws_b) = (ws(&k, a), ws(&k, b));
+
+    // A refused GC keeps the temp folder together with the workspace.
+    assert!(k.safe_gc_workspace(ws_a, true, 100).is_err());
+    assert!(temp_a.join("file").exists());
+
+    let abort = human_abort(&mut k, a);
+    k.abort_attempt(abort, a, 101).unwrap();
+    // The folder is still found after a restart.
+    drop(k);
+    let mut k = fx.open();
+    k.reconcile_quarantined_workspace_for_gc(ws_a, 102).unwrap();
+    k.safe_gc_workspace(ws_a, true, 102).unwrap();
+    assert!(!path_a.exists() && !temp_a.exists());
+    assert!(path_b.exists() && temp_b.join("file").exists());
+
+    // Something unexpected in place of the folder does not fail the GC.
+    std::fs::remove_dir_all(&temp_b).unwrap();
+    std::os::unix::fs::symlink(fx.dir.path(), &temp_b).unwrap();
+    let abort = human_abort(&mut k, b);
+    k.abort_attempt(abort, b, 103).unwrap();
+    k.reconcile_quarantined_workspace_for_gc(ws_b, 104).unwrap();
+    let reclaimed = k.safe_gc_workspace(ws_b, true, 104);
+    std::fs::remove_file(&temp_b).unwrap();
+    reclaimed.unwrap();
+    assert_eq!(k.workspaces.state(ws_b), Some(WorkspaceState::Absent));
+    assert!(fx.dir.path().join("repo/app.txt").exists());
+}

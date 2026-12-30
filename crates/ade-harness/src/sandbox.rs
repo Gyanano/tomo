@@ -899,10 +899,44 @@ fn scratch_dir(cwd_real: &Path) -> PathBuf {
 /// Returns false when the folder cannot be used, for example because a link is in its place.
 #[cfg(target_os = "macos")]
 fn create_scratch_dir(path: &Path) -> bool {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::DirBuilderExt;
     let _ = std::fs::DirBuilder::new().mode(0o700).create(path);
-    std::fs::symlink_metadata(path)
-        .is_ok_and(|m| m.is_dir() && m.uid() == nix::unistd::getuid().as_raw())
+    std::fs::symlink_metadata(path).is_ok_and(|m| is_own_dir(&m))
+}
+
+/// `meta` must come from `symlink_metadata`, so that a link never counts as a folder.
+#[cfg(target_os = "macos")]
+fn is_own_dir(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.is_dir() && meta.uid() == nix::unistd::getuid().as_raw()
+}
+
+/// Deletes the temp folder that the sandbox created for a workspace. Call it only after the
+/// workspace itself is gone and its processes have stopped. `workspace_real` is the canonical path
+/// the workspace had. It is not resolved again, because a link that took its place, or the place of
+/// a parent, could lead to the temp folder of another workspace. A missing folder is a success.
+/// Anything else, such as a link or a folder of another user, is left alone and reported.
+pub fn remove_scratch_dir(workspace_real: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::{Error, ErrorKind};
+        let scratch = scratch_dir(workspace_real);
+        let meta = match std::fs::symlink_metadata(&scratch) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        if !is_own_dir(&meta) {
+            return Err(Error::other(format!("{} is not a folder of this user", scratch.display())));
+        }
+        // Does not follow links, neither inside the folder nor one swapped in after the check.
+        std::fs::remove_dir_all(&scratch)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = workspace_real;
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1667,5 +1701,48 @@ mod tests {
         };
         let prepared = MacOsSeatbeltSandbox.prepare(&spec).unwrap();
         assert_eq!(prepared.env.get("PATH"), Some(&effective_verify_path()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn removing_a_scratch_dir_spares_other_workspaces_and_link_targets() {
+        use std::os::unix::fs::symlink;
+        let root_guard = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(root_guard.path()).unwrap();
+        // Same folder name under two parents, as in two projects.
+        let (one, two) = (root.join("a/ws-1"), root.join("b/ws-1"));
+        let scratch_of = |ws: &Path| {
+            std::fs::create_dir_all(ws).unwrap();
+            let scratch = scratch_dir(&std::fs::canonicalize(ws).unwrap());
+            assert!(create_scratch_dir(&scratch));
+            std::fs::write(scratch.join("file"), "x").unwrap();
+            scratch
+        };
+        let (scratch_one, scratch_two) = (scratch_of(&one), scratch_of(&two));
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("keep"), "x").unwrap();
+
+        // Links inside the folder disappear, their targets stay. The workspace is already gone, and
+        // a parent that now links to another project does not redirect the deletion.
+        symlink(&outside, scratch_one.join("link")).unwrap();
+        std::fs::remove_dir_all(root.join("a")).unwrap();
+        symlink(root.join("b"), root.join("a")).unwrap();
+        remove_scratch_dir(&one).unwrap();
+        assert!(!scratch_one.exists());
+        assert!(scratch_two.join("file").exists());
+        assert!(outside.join("keep").exists());
+        remove_scratch_dir(&one).unwrap();
+
+        // A link in place of the folder itself is reported and neither followed nor removed.
+        symlink(&outside, &scratch_one).unwrap();
+        let refused = remove_scratch_dir(&one);
+        let link_kept = scratch_one.is_symlink();
+        std::fs::remove_file(&scratch_one).unwrap();
+        assert!(refused.is_err() && link_kept);
+        assert!(outside.join("keep").exists());
+
+        remove_scratch_dir(&two).unwrap();
+        assert!(!scratch_two.exists());
     }
 }
