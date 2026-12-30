@@ -781,6 +781,8 @@ pub struct AppState {
     pub presence: Arc<dyn PresenceVerifier>,
     /// Held while a system prompt is open.
     pub presence_prompt: Arc<Mutex<()>>,
+    /// Consecutive turns of an attempt that asked to go on without having changed a file.
+    idle_continues: Arc<std::sync::Mutex<BTreeMap<AttemptId, u32>>>,
     /// Messages for Bots that were busy when the user sent them.
     queued_notes: Arc<std::sync::Mutex<BTreeMap<AttemptId, Vec<String>>>>,
     /// Model-declared turn outcomes awaiting settlement at turn end, keyed by `(attempt_id, turn_id)`.
@@ -921,6 +923,7 @@ impl AppState {
             shutting_down: Arc::new(AtomicBool::new(false)),
             presence: platform_verifier(),
             presence_prompt: Arc::new(Mutex::new(())),
+            idle_continues: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             queued_notes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             declared_outcomes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             external_sources: Arc::new(RwLock::new(BTreeMap::new())),
@@ -6230,6 +6233,9 @@ fn spawn_attempt_driver_task(
         let mut watch =
             turn_watch::TurnWatch::new(turn.wall_ms, &state.settings.read().await.automation);
         let mut stuck: Option<String> = None;
+        // The kernel counts the turns. A number that is used twice would make it refuse the tool
+        // calls of the second turn as replays.
+        let turn_num = new_turns_used.max(1);
         {
             let mut meta = state.attempt_meta.write().await;
             if let Some(m) = meta.get_mut(&attempt_id.0) {
@@ -7348,7 +7354,11 @@ fn spawn_attempt_driver_task(
                     Ok(committed) => {
                         let attempt_preset =
                             presets::effective_preset_for_attempt(&state, attempt_id).await;
-                        let initial_outcome = outcome::or_complete(initial_outcome);
+                        let mut initial_outcome = outcome::or_complete(initial_outcome);
+                        if attempt_preset != presets::PermissionPreset::Ask {
+                            initial_outcome =
+                                go_on_by_setting(&state, attempt_id, committed, initial_outcome).await;
+                        }
                         let preflight = if !state.settings.read().await.automation.preflight {
                             handoff_gate::PreflightGateResult::skipped(initial_outcome)
                         } else {
@@ -9251,8 +9261,8 @@ async fn queue_note_if_busy(
         let busy = lead.is_some() || waits(attempt_id) || runs;
         if busy && !text.is_empty() {
             let note = match lead {
-                Some(_) => format!("(sent to your teammate on task #{})\n{text}", attempt_id.0),
-                None => text.to_string(),
+                Some(_) => format!("The user wrote to your teammate on task #{}:\n{text}", attempt_id.0),
+                None => format!("The user added this while you were working:\n{text}"),
             };
             let mut notes = state
                 .queued_notes
@@ -9286,13 +9296,44 @@ async fn deliver_queued_notes(state: AppState, attempt_id: AttemptId, notes: Str
     }
 }
 
-/// Messages the user sent while the Bot was working, as one block for its next prompt.
+/// Messages that wait for the next turn, as one block for its prompt.
 fn take_queued_notes(state: &AppState, attempt_id: AttemptId) -> Option<String> {
     let notes = state.queued_notes.lock().ok()?.remove(&attempt_id)?;
-    Some(format!(
-        "The user added this while you were working:\n{}",
-        notes.join("\n\n")
-    ))
+    Some(notes.join("\n\n"))
+}
+
+/// Turns that may ask to go on in a row without changing a file, before the user is asked.
+const MAX_IDLE_CONTINUES: u32 = 5;
+
+/// Lets a Bot that asked for another turn have it. The policy switch for turns without a human is
+/// off by default, so the next turn runs on the user's automation setting, like a queued message.
+async fn go_on_by_setting(
+    state: &AppState,
+    attempt_id: AttemptId,
+    changed_files: bool,
+    declared: Option<serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let wants_more = declared.as_ref().is_some_and(|v| {
+        matches!(serde_json::from_value(v.clone()), Ok(ade_proto::TurnOutcome::Continue))
+    });
+    let idle = {
+        let mut map = state.idle_continues.lock().ok()?;
+        let idle = map.entry(attempt_id).or_insert(0);
+        *idle = if wants_more && !changed_files { *idle + 1 } else { 0 };
+        *idle
+    };
+    if !wants_more
+        || idle > MAX_IDLE_CONTINUES
+        || !state.settings.read().await.automation.auto_merge
+        || state.kernel.lock().await.policy().auto_continue()
+    {
+        return declared;
+    }
+    if let Ok(mut notes) = state.queued_notes.lock() {
+        let go_on = "You asked for another turn. Go on until the whole task is done.";
+        notes.entry(attempt_id).or_default().push(go_on.to_string());
+    }
+    outcome::or_complete(None)
 }
 
 async fn followup_attempt(
@@ -16840,6 +16881,29 @@ mod tests {
         let text = take_queued_notes(&state, lead).unwrap();
         assert!(text.contains("one") && text.contains("two") && !text.contains("late"), "{text}");
         assert!(take_queued_notes(&state, lead).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_bot_that_asks_for_another_turn_gets_it_unless_it_idles() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let aid = executing(&state, "mock").await;
+        let more = || serde_json::to_value(ade_proto::TurnOutcome::Continue).ok();
+        // Without the setting the policy decides, which asks the user.
+        assert_eq!(go_on_by_setting(&state, aid, true, more()).await, more());
+        assert!(take_queued_notes(&state, aid).is_none());
+
+        state.settings.write().await.automation.auto_merge = true;
+        let done = outcome::or_complete(None);
+        for _ in 0..MAX_IDLE_CONTINUES {
+            assert_eq!(go_on_by_setting(&state, aid, false, more()).await, done);
+            assert!(take_queued_notes(&state, aid).is_some());
+        }
+        assert_eq!(go_on_by_setting(&state, aid, false, more()).await, more());
+        assert!(take_queued_notes(&state, aid).is_none());
+        // A turn with changes starts the count again.
+        assert_eq!(go_on_by_setting(&state, aid, true, more()).await, done);
+        assert_eq!(go_on_by_setting(&state, aid, true, done.clone()).await, done);
     }
 
     #[tokio::test]

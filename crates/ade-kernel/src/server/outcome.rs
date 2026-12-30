@@ -102,7 +102,8 @@ pub(super) async fn run(
             if let Some(prep) = prepared_launch.as_mut() {
                 prep.op_guard.mark_side_effects_started();
                 if let Some(a) = k.attempts.get(&attempt_id) {
-                    prep.turn_num = a.turns_used.saturating_add(1);
+                    // The answer has already paid for this turn.
+                    prep.turn_num = a.turns_used;
                     prep.resume_session = a
                         .session_ref
                         .clone()
