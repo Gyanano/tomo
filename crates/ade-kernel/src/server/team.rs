@@ -364,6 +364,10 @@ pub(super) fn teammate_guide(lead_task: &str) -> String {
          finish, so change only what your part needs and do not run git commit, push or merge. \
          Your last message goes to the lead: state what you did, where the files are, how you \
          checked it, and what is still open.\n\
+         Only if your part is to check, test or review the work of others, end that message with \
+         one more line, exactly `TOMO_REVIEW_VERDICT: approved` when the result does what was \
+         asked, or `TOMO_REVIEW_VERDICT: changes_requested` when a problem is left that must be \
+         fixed.\n\
          </tomo_team>\n\n"
     )
 }

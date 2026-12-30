@@ -105,6 +105,9 @@ pub struct AttemptHandoffMeta {
     /// Why the result waits for the user: `checks`, `conflict` or `merge`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_by: Option<String>,
+    /// Teammate whose check did not pass, when nobody checked the result again after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failed_check_by: Option<String>,
 }
 
 impl AttemptHandoffMeta {
@@ -117,6 +120,7 @@ impl AttemptHandoffMeta {
             merged: false,
             reviewer_bot_name: None,
             blocked_by: None,
+            failed_check_by: None,
         }
     }
 }

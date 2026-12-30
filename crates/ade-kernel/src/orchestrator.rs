@@ -6105,10 +6105,12 @@ impl Kernel {
 
     /// Final report a teammate handed in, for its lead.
     pub fn worker_report(&self, child: &ChildReturnSummary) -> Option<String> {
-        let (text, quarantined, tombstoned) = self
-            .wal
-            .load_artifact_content(child.artifact_ref.as_ref()?)
-            .ok()??;
+        self.artifact_text(child.artifact_ref.as_ref()?)
+    }
+
+    /// Text of an artifact, unless it was quarantined or withdrawn.
+    pub fn artifact_text(&self, artifact: &ArtifactRef) -> Option<String> {
+        let (text, quarantined, tombstoned) = self.wal.load_artifact_content(artifact).ok()??;
         (!quarantined && !tombstoned).then_some(text)
     }
 

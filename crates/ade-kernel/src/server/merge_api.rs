@@ -139,6 +139,14 @@ pub(super) fn parse_review_verdict(text: &str) -> Option<ReviewVerdict> {
     }
 }
 
+/// Verdict a teammate wrote at the end of its report. It only drives a hint for the user, so
+/// Markdown around the line and text after it are accepted.
+pub(super) fn find_check_verdict(report: &str) -> Option<ReviewVerdict> {
+    report.lines().rev().find_map(|line| {
+        parse_review_verdict(line.trim().trim_matches(|c| matches!(c, '`' | '*' | '.')))
+    })
+}
+
 /// Removes an exact trailing `TOMO_REVIEW_VERDICT:` protocol line from displayed review prose.
 pub(super) fn strip_review_verdict_line(text: &str) -> String {
     let trimmed = text.trim_end();
@@ -217,6 +225,7 @@ async fn surface_manual_fallback(state: &AppState, author: AttemptId, reasons: &
 /// canonical target branch is non-protected and matches `target_patterns`, starts an independent
 /// read-only review via `super::start_readonly_review_for_attempt`.
 pub(super) async fn on_candidate_ready(state: &AppState, attempt_id: AttemptId) {
+    super::finish::note_failed_check(state, attempt_id).await;
     let preset = super::presets::effective_preset_for_attempt(state, attempt_id).await;
     if matches!(
         preset,

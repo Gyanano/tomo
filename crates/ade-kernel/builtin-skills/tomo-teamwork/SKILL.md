@@ -28,6 +28,7 @@ Read each report, open the files, and run the checks yourself. Assign another ro
 - Acceptance answers one question: does the result do what the user asked? Tell the checker so, and have it sort findings into "breaks the request or loses data in normal use" and "everything else".
 - Fix the first group. Put the rest into the documentation as known limits, unless a fix is trivial.
 - One check and one re-check are usually enough. After that, check your own small fixes yourself and finish.
+- TOMO tells the user when the last check did not pass. Say in your closing message what you fixed after it and how you checked the fix.
 
 ## When the sandbox blocks a tool
 First install it without approval, for example with npm, uv or a virtual environment. If it must be installed on the Mac itself, call `request_host_command` with the exact command and the reason, then end your turn.

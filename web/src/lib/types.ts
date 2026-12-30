@@ -191,6 +191,8 @@ export interface AttemptHandoffMeta {
   reviewer_bot_name?: string | null;
   /** Why the result waits for the user: `checks`, `conflict` or `merge`. */
   blocked_by?: string | null;
+  /** Teammate whose check did not pass, when nobody checked the result again after it. */
+  failed_check_by?: string | null;
 }
 
 export type PermissionPresetId =

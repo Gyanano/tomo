@@ -99,6 +99,7 @@ import { TeamStrip } from "@/components/TeamStrip";
 import { BotAvatar } from "./BotAvatar";
 import { PermissionPresetMenu } from "./PermissionPresetMenu";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
+import { FailedCheckHint } from "@/components/HandoffCard";
 import { InterruptionCard } from "./InterruptionCard";
 import { QuestionCard } from "./QuestionCard";
 import { classifyAssistantChatContent } from "@/lib/noise";
@@ -3540,6 +3541,12 @@ function LinkedWorkItemCard({
           </span>
         )}
       </div>
+
+      {activeAid !== undefined && !isRunning && (
+        <FailedCheckHint
+          by={views?.attempt_handoffs?.[String(activeAid)]?.failed_check_by}
+        />
+      )}
 
       {activeAid !== undefined && getTeammateIds(views, activeAid).length > 0 && (
         <TeamStrip

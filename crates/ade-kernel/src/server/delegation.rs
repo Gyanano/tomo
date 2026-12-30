@@ -898,6 +898,70 @@ mod tests {
         (state, bridge, wid, aid)
     }
 
+    /// Adds a finished teammate that ended its report with `ending`.
+    async fn add_report(state: &AppState, lead: AttemptId, id: u64, round: u64, ending: &str) {
+        let text = format!("Report of teammate {id}\n{ending}");
+        let artifact = ArtifactRef {
+            id: ArtifactId(format!("worker-return-{id}")),
+            version: 1,
+            content_hash: Sha256::digest(text.as_bytes()).into(),
+        };
+        let mut k = state.kernel.lock().await;
+        k.publish_artifact(
+            artifact.clone(),
+            "worker_report",
+            Principal::Attempt(lead),
+            Vec::new(),
+            &text,
+            TrustLevel::InternalDerived,
+            20 + id,
+        )
+        .unwrap();
+        let mut child = k.attempts[&lead].clone();
+        child.id = AttemptId(id);
+        child.parent_attempt_id = Some(lead);
+        child.child_delegation_gen = Some(ade_proto::DelegationGen(round));
+        child.state = AttemptState::Returned;
+        child.return_evidence_ref = Some(artifact);
+        k.attempts.insert(child.id, child);
+    }
+
+    #[tokio::test]
+    async fn the_hand_off_names_a_last_check_that_did_not_pass() {
+        const FAILED: &str = "**TOMO_REVIEW_VERDICT: changes_requested**";
+        const PASSED: &str = "TOMO_REVIEW_VERDICT: approved";
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _bridge, _wid, lead) = make_bridge_fixture(&tmp, TrustLevel::InternalDerived);
+        let noted = || async {
+            finish::note_failed_check(&state, lead).await;
+            let all = state.attempt_handoffs.read().await;
+            all.get(&lead.0).and_then(|h| h.failed_check_by.clone())
+        };
+
+        add_report(&state, lead, 101, 1, "Wrote the server.").await;
+        add_report(&state, lead, 102, 2, FAILED).await;
+        assert_eq!(noted().await, None, "the lead still works");
+
+        let set_state = |s| {
+            let state = state.clone();
+            async move { state.kernel.lock().await.attempts.get_mut(&lead).unwrap().state = s }
+        };
+        set_state(AttemptState::WaitingHuman).await;
+        assert_eq!(noted().await.as_deref(), Some(""), "no name is known");
+
+        // A later round that only fixed things is not a check.
+        add_report(&state, lead, 103, 3, "Fixed it.").await;
+        assert!(noted().await.is_some());
+
+        // Two checks in one round: one that did not pass is enough.
+        add_report(&state, lead, 104, 4, PASSED).await;
+        add_report(&state, lead, 105, 4, FAILED).await;
+        assert!(noted().await.is_some());
+
+        add_report(&state, lead, 106, 5, PASSED).await;
+        assert_eq!(noted().await, None, "the newest check passed");
+    }
+
     #[tokio::test]
     async fn bridge_spawn_workers_validates_and_rejects_atomically() {
         let tmp = tempfile::TempDir::new().unwrap();

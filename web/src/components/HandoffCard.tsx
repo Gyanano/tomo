@@ -16,6 +16,8 @@ export type HandoffCardProps =
       variant: "delivered";
       botName: string;
       botAvatar?: string | null;
+      /** Teammate whose last check did not pass; empty when its name is unknown. */
+      failedCheckBy?: string | null;
       reviewerName?: string | null;
       /** False when the project had no check that applies to the change. */
       checked: boolean;
@@ -25,6 +27,8 @@ export type HandoffCardProps =
       variant: "decision";
       botName: string;
       botAvatar?: string | null;
+      /** Teammate whose last check did not pass; empty when its name is unknown. */
+      failedCheckBy?: string | null;
       reviewerName?: string | null;
       preflightPassed?: boolean;
       hasToken: boolean;
@@ -36,6 +40,8 @@ export type HandoffCardProps =
       variant: "stuck";
       botName: string;
       botAvatar?: string | null;
+      /** Teammate whose last check did not pass; empty when its name is unknown. */
+      failedCheckBy?: string | null;
       rounds: number;
       blockedBy?: string | null;
       summary?: string | null;
@@ -58,6 +64,18 @@ export type HandoffCardProps =
       botAvatar?: string | null;
       stage: "preflight" | "review";
     };
+
+/** Tells the user that a teammate did not pass the result and nobody checked it again. */
+export function FailedCheckHint({ by }: { by?: string | null }) {
+  const { t } = useI18n();
+  if (by == null) return null;
+  return (
+    <p className="mt-1 flex items-start gap-1.5 text-[11px] text-fg-muted">
+      <WarningCircle className="mt-px h-3.5 w-3.5 shrink-0 text-status-warn" weight="fill" />
+      <span>{t("handoff.failedCheck", { checker: by || t("common.unknown") })}</span>
+    </p>
+  );
+}
 
 /**
  * Human-team delivery card (#12 reported composite: Card + Badge + Button + Avatar).
@@ -98,6 +116,7 @@ export function HandoffCard(props: HandoffCardProps) {
                 <CheckCircle className="h-3.5 w-3.5 shrink-0 text-status-ok" weight="fill" />
                 <span className="text-xs font-medium text-fg">{message}</span>
               </div>
+              <FailedCheckHint by={props.failedCheckBy} />
             </div>
           </div>
           <Button variant="outline" size="sm" onClick={props.onViewChanges}>
@@ -123,7 +142,10 @@ export function HandoffCard(props: HandoffCardProps) {
         <CardContent className="flex flex-col gap-2.5 p-0">
           <div className="flex items-center gap-2.5">
             <BotAvatar avatar={props.botAvatar ?? "avatar-arch"} size={24} label={props.botName} />
-            <span className="text-xs font-medium text-fg">{message}</span>
+            <div className="min-w-0">
+              <span className="text-xs font-medium text-fg">{message}</span>
+              <FailedCheckHint by={props.failedCheckBy} />
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button
@@ -173,6 +195,9 @@ export function HandoffCard(props: HandoffCardProps) {
                           : t("handoff.stuckChecks", { bot: props.botName })}
                 </span>
               </div>
+              {props.blockedBy === "untrusted" && (
+                <FailedCheckHint by={props.failedCheckBy} />
+              )}
               {props.summary && (
                 <p className="mt-1 line-clamp-2 text-[11px] text-fg-muted">
                   {props.summary}

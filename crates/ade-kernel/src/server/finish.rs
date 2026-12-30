@@ -72,6 +72,53 @@ async fn candidate(state: &AppState, attempt_id: AttemptId) -> Option<Candidate>
     })
 }
 
+/// The teammate that did not pass the result in the latest round of checks. A round without any
+/// verdict, such as one that only fixed things, does not replace an earlier one.
+fn failed_check(k: &Kernel, lead: AttemptId) -> Option<AttemptId> {
+    // While the lead still works or waits for teammates, another check can follow.
+    if k.attempts.get(&lead)?.state != AttemptState::WaitingHuman {
+        return None;
+    }
+    let verdicts: Vec<_> = k
+        .attempts
+        .values()
+        .filter(|c| c.parent_attempt_id == Some(lead))
+        .filter_map(|c| {
+            let report = k.artifact_text(c.return_evidence_ref.as_ref()?)?;
+            let verdict = merge_api::find_check_verdict(&report)?;
+            Some((c.child_delegation_gen, c.id, verdict))
+        })
+        .collect();
+    let latest = verdicts.iter().map(|v| v.0).max()?;
+    verdicts
+        .iter()
+        .find(|v| v.0 == latest && v.2 == ade_proto::ReviewVerdict::ChangesRequested)
+        .map(|v| v.1)
+}
+
+/// Records for the hand-off card whether the last check by a teammate did not pass. This never
+/// stops a merge.
+pub(super) async fn note_failed_check(state: &AppState, attempt_id: AttemptId) {
+    let failed = failed_check(&*state.kernel.lock().await, attempt_id);
+    let by = match failed {
+        Some(child) => {
+            let meta = state.attempt_meta.read().await;
+            let name = meta.get(&child.0).and_then(|m| m.bot_name.clone());
+            Some(name.unwrap_or_default())
+        }
+        None => None,
+    };
+    let known = state.attempt_handoffs.read().await.get(&attempt_id.0).cloned();
+    if known.and_then(|h| h.failed_check_by) == by {
+        return;
+    }
+    if by.is_some() {
+        let line = "[verify] The last check by a teammate did not pass, and nobody checked again";
+        append_attempt_log(state, attempt_id.0, line.to_string()).await;
+    }
+    update_handoff(state, attempt_id.0, |h| h.failed_check_by = by).await;
+}
+
 /// Outcome the user has to look at, shown on the hand-off card.
 async fn hand_to_user(state: &AppState, attempt_id: AttemptId, why: &str, detail: &str) {
     append_attempt_log(state, attempt_id.0, format!("[verify] {detail}")).await;
@@ -90,6 +137,7 @@ async fn hand_to_user(state: &AppState, attempt_id: AttemptId, why: &str, detail
 
 /// A result that contains text from outside sources is not merged before the user has seen it.
 pub(super) async fn wait_for_review(state: &AppState, attempt_id: AttemptId) {
+    note_failed_check(state, attempt_id).await;
     if !state.settings.read().await.automation.auto_merge {
         return;
     }
@@ -181,6 +229,7 @@ async fn run_checks(state: &AppState, aid: u64, c: &Candidate) -> Result<Option<
 
 /// Called when an attempt has ended with a result.
 pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
+    note_failed_check(state, attempt_id).await;
     let preset = presets::effective_preset_for_attempt(state, attempt_id).await;
     let wanted = state.settings.read().await.automation.auto_merge;
     if !wanted

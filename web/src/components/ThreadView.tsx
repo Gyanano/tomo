@@ -1214,6 +1214,7 @@ export function ThreadView({
               {activeHandoff?.merged && activeAttemptId !== null && (
                 <HandoffCard
                   variant="delivered"
+                  failedCheckBy={activeHandoff.failed_check_by}
                   checked={activeHandoff.preflight === "passed"}
                   botName={activeBot?.name ?? t("common.unknown")}
                   botAvatar={activeBot?.avatar}
@@ -1233,6 +1234,7 @@ export function ThreadView({
                 activeAttemptId !== null && (
                   <HandoffCard
                     variant="stuck"
+                    failedCheckBy={activeHandoff.failed_check_by}
                     botName={activeBot?.name ?? t("common.unknown")}
                     botAvatar={activeBot?.avatar}
                     rounds={activeHandoff.heal_round}
@@ -1338,6 +1340,7 @@ export function ThreadView({
                     <HandoffCard
                       key={item.attention.dedupe_key}
                       variant="decision"
+                      failedCheckBy={activeHandoff?.failed_check_by}
                       botName={activeBot?.name ?? t("common.unknown")}
                       botAvatar={activeBot?.avatar}
                       preflightPassed={activeHandoff?.preflight === "passed"}
