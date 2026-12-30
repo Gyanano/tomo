@@ -48,13 +48,18 @@ export function Conversation({
   const [isAtBottom, setIsAtBottom] = useState(true);
   // Follows the newest content until the reader scrolls up, and again once they return.
   const followRef = useRef(true);
+  const lastTopRef = useRef(0);
 
   const checkPosition = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    followRef.current = distance < 72;
-    setIsAtBottom(followRef.current);
+    // Content can grow before the event of our own scrolling arrives. Only a move upwards means
+    // that the reader wants to stay where they are.
+    if (distance < 72) followRef.current = true;
+    else if (el.scrollTop < lastTopRef.current - 2) followRef.current = false;
+    lastTopRef.current = el.scrollTop;
+    setIsAtBottom(followRef.current || distance < 72);
   }, []);
 
   const scrollToBottom = useCallback((behavior: ScrollBehavior = "smooth") => {
