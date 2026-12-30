@@ -311,6 +311,8 @@ export interface FollowUpResponse {
   turn_id: number | string;
   driver: string;
   reopened?: boolean;
+  /** The Bot is busy; it gets the message with its next turn. */
+  queued?: boolean;
 }
 
 export interface ReviewResponse {

@@ -529,7 +529,6 @@ export function ThreadView({
       activeAttemptId === null ||
       !text ||
       !hasToken ||
-      isBusy ||
       isSending ||
       isActiveBusy
     ) {
@@ -560,7 +559,7 @@ export function ThreadView({
 
   const submitStatus: PromptSubmitStatus = isSending
     ? "submitted"
-    : isBusy
+    : isBusy && !followUp.trim()
       ? "streaming"
       : "ready";
   const canStop = hasToken && (isBusy || isSending);
@@ -1525,8 +1524,12 @@ export function ThreadView({
                       disabled={
                         !hasToken || !followUp.trim() || isActiveBusy
                       }
-                      onStop={canStop ? handleStop : undefined}
-                      ariaLabel={canStop ? stopLabel : t("thread.followUpAria")}
+                      onStop={canStop && !followUp.trim() ? handleStop : undefined}
+                      ariaLabel={
+                        canStop && !followUp.trim()
+                          ? stopLabel
+                          : t("thread.followUpAria")
+                      }
                     />
                   </span>
                 </Tip>

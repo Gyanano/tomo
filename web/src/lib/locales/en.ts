@@ -177,14 +177,14 @@ export const en = {
   "thread.waitingForOutput": "Waiting for agent output...",
   "thread.noEvents": "No events recorded for this attempt yet.",
   "thread.followUpReviewing": "Cross-review is running...",
-  "thread.followUpRunning": "Agent is running...",
+  "thread.followUpRunning": "Add to the request while it runs...",
   "thread.followUpPlaceholder": "Send a follow-up to Attempt #{id}...",
   "thread.followUpSendTooltip": "Send follow-up (Enter)",
   "thread.followUpAria": "Send follow-up",
   "thread.followUpHintReviewing":
     "Cross-review is running... follow-up unlocks when review completes.",
   "thread.followUpHintRunning":
-    "Agent is running... follow-up unlocks when turn completes.",
+    "Send now; the Bot handles it after its current step.",
   "thread.followUpHintIdle": "Enter to send, Shift+Enter for newline.",
   "thread.filesMeta": "{state} / {count} files",
   "thread.defaultReviewTitle": "Cross-Review",

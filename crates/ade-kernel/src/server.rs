@@ -781,6 +781,8 @@ pub struct AppState {
     pub presence: Arc<dyn PresenceVerifier>,
     /// Held while a system prompt is open.
     pub presence_prompt: Arc<Mutex<()>>,
+    /// Messages for Bots that were busy when the user sent them.
+    queued_notes: Arc<std::sync::Mutex<BTreeMap<AttemptId, Vec<String>>>>,
     /// Model-declared turn outcomes awaiting settlement at turn end, keyed by `(attempt_id, turn_id)`.
     pub declared_outcomes: Arc<std::sync::Mutex<BTreeMap<(AttemptId, TurnId), serde_json::Value>>>,
     /// Host-recorded external intake provenance per work item ID (forces `UntrustedExternal`).
@@ -919,6 +921,7 @@ impl AppState {
             shutting_down: Arc::new(AtomicBool::new(false)),
             presence: platform_verifier(),
             presence_prompt: Arc::new(Mutex::new(())),
+            queued_notes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             declared_outcomes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             external_sources: Arc::new(RwLock::new(BTreeMap::new())),
         }
@@ -6643,6 +6646,9 @@ fn spawn_attempt_driver_task(
                 }
             }
             let mut staged_att_guard: Option<StagedAttachmentsGuard> = None;
+            if let Some(notes) = take_queued_notes(&state, attempt_id) {
+                current_prompt = format!("{current_prompt}\n\n{notes}");
+            }
             let mut turn_prompt_body = current_prompt.clone();
             if let Some((rewritten, guard)) =
                 stage_image_attachments_for_turn(&launch.state_dir, attempt_id.0, &turn_prompt_body)
@@ -7584,6 +7590,7 @@ fn spawn_attempt_driver_task(
             (launch.driver_kind.clone(), launch.sandbox_tier);
         // F-03(B) & F-04(2): Release op state ONLY at the very end after WAL commits complete!
         if confirmed_stopped {
+            let continues = continue_next_turn.is_some();
             if let Some(next_turn) = continue_next_turn {
                 // F-18: Atomically transition Running -> Starting without passing through Idle,
                 // and settle the pre-started reservation if handing off is impossible.
@@ -7633,7 +7640,12 @@ fn spawn_attempt_driver_task(
                 tokio::spawn(interruption::wake_parent(state.clone(), attempt_id));
             }
             let auto_merge = state.settings.read().await.automation.auto_merge;
-            if clean_snapshot_recorded && auto_merge {
+            let notes = (clean_snapshot_recorded && !waits_for_children && !continues)
+                .then(|| take_queued_notes(&state, attempt_id))
+                .flatten();
+            if let Some(notes) = notes {
+                tokio::spawn(deliver_queued_notes(state.clone(), attempt_id, notes));
+            } else if clean_snapshot_recorded && auto_merge {
                 if !state.shutting_down.load(Ordering::SeqCst) {
                     finish::finish_attempt(&state, attempt_id).await;
                 }
@@ -8774,6 +8786,8 @@ async fn followup_attempt_internal(
         return interruption::resume_attempt(state, req).await;
     }
 
+    let already_shown =
+        matches!(&origin, FollowUpOrigin::Human(s) if s.recorded_as == Some(QUEUED_MESSAGE));
     // F-03(D): Run state transition + driver spawn inside a detached task so HTTP client
     // disconnect/Future cancellation can never drop `OpReserveGuard` mid-transition!
     tokio::spawn(async move {
@@ -9149,7 +9163,9 @@ async fn followup_attempt_internal(
             }
         }
 
-        append_attempt_log(&state, attempt_id, format!("[user] {}", redact_attachment_excerpts_for_meta(&prompt))).await;
+        if !already_shown {
+            append_attempt_log(&state, attempt_id, format!("[user] {}", redact_attachment_excerpts_for_meta(&prompt))).await;
+        }
 
         op_guard.disarm();
         let preserved_bot_id = existing_meta
@@ -9196,6 +9212,86 @@ async fn followup_attempt_internal(
     })?
 }
 
+/// Marks a turn that delivers queued messages. They are already in the task's log.
+const QUEUED_MESSAGE: &str = "queued-message";
+
+/// Keeps a message for a Bot that is working right now. It is delivered with the next turn; a lead
+/// that finishes gets one more turn for it before anything is merged. A teammate has no later turn,
+/// so its lead receives the message.
+async fn queue_note_if_busy(
+    state: &AppState,
+    attempt_id: AttemptId,
+    prompt: &str,
+) -> Result<bool, (StatusCode, String)> {
+    let text = prompt.trim();
+    let queued = {
+        // Both locks stay held while the message is stored, so the turn that ends or starts next
+        // cannot miss it.
+        let k = state.kernel.lock().await;
+        let waits = |id: AttemptId| {
+            k.attempts.get(&id).is_some_and(|a| a.state == AttemptState::WaitingChildren)
+        };
+        let lead = k
+            .attempts
+            .get(&attempt_id)
+            .filter(|a| a.state == AttemptState::Executing)
+            .and_then(|a| a.parent_attempt_id)
+            .filter(|p| waits(*p));
+        let ops = state
+            .attempt_ops
+            .lock()
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "attempt_ops lock poisoned".to_string()))?;
+        let runs = matches!(
+            ops.get(&attempt_id),
+            Some(AttemptOpState::Starting | AttemptOpState::Running)
+        );
+        let busy = lead.is_some() || waits(attempt_id) || runs;
+        if busy && !text.is_empty() {
+            let note = match lead {
+                Some(_) => format!("(sent to your teammate on task #{})\n{text}", attempt_id.0),
+                None => text.to_string(),
+            };
+            let mut notes = state
+                .queued_notes
+                .lock()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "queue lock poisoned".to_string()))?;
+            notes.entry(lead.unwrap_or(attempt_id)).or_default().push(note);
+        }
+        busy
+    };
+    if queued && text.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "prompt must not be empty".to_string()));
+    }
+    if queued {
+        let line = format!("[user] {}", redact_attachment_excerpts_for_meta(text));
+        append_attempt_log(state, attempt_id.0, line).await;
+    }
+    Ok(queued)
+}
+
+/// Starts one more turn for messages that arrived while the last turn was ending.
+async fn deliver_queued_notes(state: AppState, attempt_id: AttemptId, notes: String) {
+    let session = ArbiterSession::by_setting(&state, QUEUED_MESSAGE).await;
+    let origin = FollowUpOrigin::Human(Arc::new(session));
+    let sent =
+        followup_attempt_internal(state.clone(), attempt_id.0, notes.clone(), None, None, origin).await;
+    if let Err((_, e)) = sent {
+        tracing::warn!(attempt_id = attempt_id.0, error = %e, "cannot deliver a queued message");
+        if let Ok(mut queue) = state.queued_notes.lock() {
+            queue.entry(attempt_id).or_default().insert(0, notes);
+        }
+    }
+}
+
+/// Messages the user sent while the Bot was working, as one block for its next prompt.
+fn take_queued_notes(state: &AppState, attempt_id: AttemptId) -> Option<String> {
+    let notes = state.queued_notes.lock().ok()?.remove(&attempt_id)?;
+    Some(format!(
+        "The user added this while you were working:\n{}",
+        notes.join("\n\n")
+    ))
+}
+
 async fn followup_attempt(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -9203,6 +9299,13 @@ async fn followup_attempt(
     Json(req): Json<FollowUpRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     let session = ArbiterSession::authenticate(&headers, &state).await?;
+    if queue_note_if_busy(&state, AttemptId(attempt_id), &req.prompt).await? {
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "attempt_id": attempt_id,
+            "queued": true,
+        })));
+    }
     handoff_gate::reset_heal_round(&state, attempt_id).await;
     let outcome = followup_attempt_internal(
         state,
@@ -16704,6 +16807,36 @@ mod tests {
         let (status, body) = post_arbiter(&state, "/api/v1/arbiter/command", abandon).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         wait_for(&state, aid, AttemptState::Failed).await;
+    }
+
+    #[tokio::test]
+    async fn messages_for_a_busy_bot_wait_for_its_next_turn_and_teammates_use_their_lead() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let state = test_state(&tmp);
+        let lead = executing(&state, "mock").await;
+        // Nothing runs, so the message takes the normal follow-up path.
+        assert!(!queue_note_if_busy(&state, lead, "now").await.unwrap());
+
+        state.attempt_ops.lock().unwrap().insert(lead, AttemptOpState::Running);
+        assert!(queue_note_if_busy(&state, lead, " one ").await.unwrap());
+        assert!(queue_note_if_busy(&state, lead, "  ").await.is_err());
+        // A merge that already started cannot take new requirements.
+        state.attempt_ops.lock().unwrap().insert(lead, AttemptOpState::Verifying);
+        assert!(!queue_note_if_busy(&state, lead, "late").await.unwrap());
+        state.attempt_ops.lock().unwrap().remove(&lead);
+
+        let child = {
+            let mut k = state.kernel.lock().await;
+            let c = k.spawn_child_attempt(lead, CapSet::DEFAULT_LOCAL_SAFE, 200).unwrap();
+            k.start_attempt(c, 201).unwrap();
+            assert_eq!(k.attempts[&lead].state, AttemptState::WaitingChildren);
+            c
+        };
+        assert!(queue_note_if_busy(&state, child, "two").await.unwrap());
+        assert!(take_queued_notes(&state, child).is_none());
+        let text = take_queued_notes(&state, lead).unwrap();
+        assert!(text.contains("one") && text.contains("two") && !text.contains("late"), "{text}");
+        assert!(take_queued_notes(&state, lead).is_none());
     }
 
     #[tokio::test]
