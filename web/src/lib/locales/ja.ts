@@ -448,6 +448,8 @@ export const ja: Messages = {
 
   // Conversational Activity Inbox
   "inbox.activityTitle": "アクティビティ",
+  "inbox.railTooltipPending": "アクティビティ（要対応 {count} 件）",
+  "inbox.pendingBadge": "要対応 {count} 件",
   "inbox.markAllRead": "すべて既読にする",
   "inbox.unreadOnly": "未読",
   "inbox.allBots": "全員",

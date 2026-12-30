@@ -117,7 +117,7 @@ import {
   getAttemptIdsForWorkItem,
   getAttemptMeta,
   getAttemptWorkspaceId,
-  getPendingAttentionItems,
+  getVisiblePendingAttentionItems,
   getPrimaryAttemptId,
   isTerminalState,
 } from "@/lib/selectors";
@@ -1295,7 +1295,9 @@ export function App() {
 
   const blockingAttentionItems = useMemo(
     () =>
-      getPendingAttentionItems(views).filter((item) => item.attention.blocking),
+      getVisiblePendingAttentionItems(views).filter(
+        (item) => item.attention.blocking,
+      ),
     [views],
   );
   const blockingAttentionCount = blockingAttentionItems.length;
@@ -1303,7 +1305,7 @@ export function App() {
   const pendingHumanCount = useMemo(() => {
     const workItemIds = new Set(threads.map((th) => th.workItemId));
     const attemptIds = new Set(threads.flatMap((th) => th.attemptIds));
-    const orphans = getPendingAttentionItems(views).filter((item) => {
+    const orphans = getVisiblePendingAttentionItems(views).filter((item) => {
       const { work_item_id, attempt_id } = item.attention;
       return (
         classifyAttention(views, item) !== "result" &&
@@ -3362,6 +3364,7 @@ export function App() {
           ) : activeView === "inbox" ? (
             <InboxView
               activity={activity}
+              pendingCount={pendingHumanCount}
               settings={settings}
               hasToken={hasToken}
               busyKeys={busyKeys}

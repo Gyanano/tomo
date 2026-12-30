@@ -447,6 +447,8 @@ export const zhTW: Messages = {
 
   // Conversational Activity Inbox
   "inbox.activityTitle": "活動",
+  "inbox.railTooltipPending": "活動 · {count} 項待處理",
+  "inbox.pendingBadge": "{count} 項待處理",
   "inbox.markAllRead": "全部標示已讀",
   "inbox.unreadOnly": "未讀",
   "inbox.allBots": "全部成員",

@@ -98,11 +98,15 @@ export function IconRail({
                 ? view === "plugins" && activePluginId == null
                 : id === view ||
                   (id === "panorama" && taskTabs.some((tab) => tab === view));
+            const tipLabel =
+              id === "inbox" && unread > 0
+                ? t("inbox.railTooltipPending", { count: unread })
+                : label;
             return (
               <SidebarMenuItem key={id}>
-                <Tip label={label} side="right">
+                <Tip label={tipLabel} side="right">
                   <SidebarMenuButton
-                    aria-label={label}
+                    aria-label={tipLabel}
                     aria-current={active ? "page" : undefined}
                     isActive={active}
                     className="relative h-9 w-9"

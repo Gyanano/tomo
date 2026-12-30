@@ -448,6 +448,8 @@ export const ko: Messages = {
 
   // Conversational Activity Inbox
   "inbox.activityTitle": "활동",
+  "inbox.railTooltipPending": "활동 (확인 필요 {count}건)",
+  "inbox.pendingBadge": "확인 필요 {count}건",
   "inbox.markAllRead": "모두 읽음으로 표시",
   "inbox.unreadOnly": "안 읽음",
   "inbox.allBots": "전체 팀원",

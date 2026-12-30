@@ -471,6 +471,8 @@ export const en = {
 
   // Conversational Activity Inbox
   "inbox.activityTitle": "Activity",
+  "inbox.railTooltipPending": "Activity ({count} pending)",
+  "inbox.pendingBadge": "{count} pending",
   "inbox.markAllRead": "Mark all read",
   "inbox.unreadOnly": "Unread",
   "inbox.allBots": "All teammates",

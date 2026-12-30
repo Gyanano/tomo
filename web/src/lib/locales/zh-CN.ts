@@ -447,6 +447,8 @@ export const zhCN: Messages = {
 
   // Conversational Activity Inbox
   "inbox.activityTitle": "活动",
+  "inbox.railTooltipPending": "活动 · {count} 项待处理",
+  "inbox.pendingBadge": "{count} 项待处理",
   "inbox.markAllRead": "全部标记已读",
   "inbox.unreadOnly": "未读",
   "inbox.allBots": "全部成员",
@@ -457,8 +459,8 @@ export const zhCN: Messages = {
   "inbox.searchPlaceholder": "搜索活动、任务或成员...",
   "inbox.searchToggle": "搜索活动",
   "inbox.emptyFiltered": "暂时没有符合筛选条件的动态。",
-  "inbox.verifyMergeAction": "验收并合并",
-  "inbox.changesReadyToMerge": "代码改动已就绪，等待确认合并。",
+  "inbox.verifyMergeAction": "通过交付",
+  "inbox.changesReadyToMerge": "改动已就绪，等待确认交付。",
   "chat.viewDiffAndEdit": "查看 Diff / 继续修改",
   "inbox.sendBack": "打回重改",
   "inbox.pauseAction": "先停一下",

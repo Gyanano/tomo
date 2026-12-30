@@ -57,7 +57,10 @@ import {
 } from "@/lib/noise";
 import {
   type AttentionClass,
+  buildThreadSummaries,
   classifyAttention,
+  getHiddenWorkItemSet,
+  getVisiblePendingAttentionItems,
   isAutonomyProposal,
   isMergeReconcile,
   isRuleProposal,
@@ -65,7 +68,6 @@ import {
   getAttemptEvents,
   getAttemptInterruption,
   getAttemptMeta,
-  getPendingAttentionItems,
   isAttemptAbortable,
   isAttemptReviewing,
 } from "@/lib/selectors";
@@ -74,6 +76,7 @@ import { cn } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { InterruptionCard } from "./InterruptionCard";
 import { QuestionCard } from "./QuestionCard";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -121,6 +124,15 @@ function isPinnedEntry(entry: ActivityEntry): boolean {
   return Boolean(entry.attentionItem) && entry.category !== "result";
 }
 
+/** Pending decisions and active/running items can never be dismissed into limbo. */
+function canDismissEntry(entry: ActivityEntry): boolean {
+  return (
+    !entry.attentionItem?.attention.blocking &&
+    entry.category !== "decision" &&
+    entry.category !== "working"
+  );
+}
+
 export function useActivity(
   views: ViewsSnapshot | null,
   settings: UserSettings | null,
@@ -129,17 +141,45 @@ export function useActivity(
   const [readKeys, setReadKeys] = useState<Set<string>>(() =>
     readActivityReadKeys(),
   );
+  const [dismissedPrefs, setDismissedPrefs] = usePreferences<{ keys: string }>(
+    "tomo.inbox.dismissed.v1",
+    { keys: "[]" },
+  );
+  const dismissedKeys = useMemo<string[]>(() => {
+    try {
+      const parsed = JSON.parse(dismissedPrefs.keys);
+      return Array.isArray(parsed)
+        ? parsed.filter((k): k is string => typeof k === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  }, [dismissedPrefs.keys]);
+  const dismissedSet = useMemo(() => new Set(dismissedKeys), [dismissedKeys]);
+
   const entries = useMemo<ActivityEntry[]>(() => {
     if (!views) return [];
     const list: ActivityEntry[] = [];
     const attentionByAttempt = new Set<number>();
+    const coveredWorkItems = new Set<number>();
+    const hidden = getHiddenWorkItemSet(views);
+    const threads = buildThreadSummaries(views);
+    const threadByWorkItem = new Map(threads.map((th) => [th.workItemId, th]));
 
-    // 1. Pending human decisions first
-    for (const item of getPendingAttentionItems(views)) {
+    // 1. Visible pending human decisions first (excludes hidden & settled work items)
+    for (const item of getVisiblePendingAttentionItems(views)) {
       const att = item.attention;
       const attemptId = att.attempt_id;
       if (typeof attemptId === "number") {
         attentionByAttempt.add(attemptId);
+      }
+      const resolvedWid =
+        att.work_item_id ??
+        (typeof attemptId === "number"
+          ? views.diffs.attempts[String(attemptId)]?.work_item_id
+          : undefined);
+      if (typeof resolvedWid === "number") {
+        coveredWorkItems.add(resolvedWid);
       }
       const meta =
         typeof attemptId === "number" ? getAttemptMeta(views, attemptId) : null;
@@ -228,6 +268,16 @@ export function useActivity(
     );
     for (const att of attempts) {
       if (attentionByAttempt.has(att.attempt_id)) continue;
+      if (att.work_item_id !== undefined && hidden.has(att.work_item_id)) {
+        continue;
+      }
+      if (att.work_item_id !== undefined) {
+        coveredWorkItems.add(att.work_item_id);
+      }
+      const th =
+        att.work_item_id !== undefined
+          ? threadByWorkItem.get(att.work_item_id)
+          : undefined;
       const meta = getAttemptMeta(views, att.attempt_id);
       const events = getAttemptEvents(views, att.attempt_id);
       const lastTs =
@@ -256,6 +306,7 @@ export function useActivity(
         isReviewing,
         hasReviewEvent,
         reviewerName: reviewerBot.name,
+        needsAttention: th?.needsAttention,
       });
       const wiTitle =
         att.work_item_id !== undefined
@@ -283,6 +334,38 @@ export function useActivity(
       });
     }
 
+    // 3. Ensure every sidebar "attention" or "active" work item appears even with 0 attempts
+    // (e.g. DAG-blocked/queued tasks or WaitingHuman work items lacking attempt diffs).
+    for (const th of threads) {
+      if (th.group !== "attention" && th.group !== "active") continue;
+      if (coveredWorkItems.has(th.workItemId)) continue;
+      const primaryAttemptId = th.attemptIds[0];
+      const bot =
+        primaryAttemptId !== undefined
+          ? resolveBotForAttempt(views, settings, primaryAttemptId)
+          : resolveBotForAttempt(views, settings, 0, th.drivers[0] ?? "claude");
+      const meta =
+        primaryAttemptId !== undefined
+          ? getAttemptMeta(views, primaryAttemptId)
+          : null;
+      const key = `wi-${th.workItemId}-${th.state}`;
+      list.push({
+        key,
+        tsMs: meta?.updated_at_ms || meta?.started_at_ms || 0,
+        workItemId: th.workItemId,
+        attemptId: primaryAttemptId,
+        bot,
+        title: th.title,
+        summary: th.needsAttention
+          ? t("human.needsDecision")
+          : th.state.toLowerCase().includes("block")
+            ? t("human.waitingUpstream")
+            : t("human.queuedReady"),
+        category: th.needsAttention ? "decision" : "working",
+        isUnread: !readKeys.has(key),
+      });
+    }
+
     return list.sort((a, b) => {
       const pinnedA = isPinnedEntry(a);
       if (pinnedA !== isPinnedEntry(b)) return pinnedA ? -1 : 1;
@@ -290,9 +373,15 @@ export function useActivity(
     });
   }, [views, settings, readKeys, t]);
 
+  const visibleEntries = useMemo(
+    () => entries.filter((e) => !(canDismissEntry(e) && dismissedSet.has(e.key))),
+    [entries, dismissedSet],
+  );
+
+  // Unread count strictly reflects visible entries (0 when the feed is empty).
   const unreadCount = useMemo(
-    () => entries.filter((e) => e.isUnread).length,
-    [entries],
+    () => visibleEntries.filter((e) => e.isUnread).length,
+    [visibleEntries],
   );
 
   const persistRead = (next: Set<string>) => {
@@ -309,17 +398,46 @@ export function useActivity(
 
   const handleMarkAllRead = () => {
     const next = new Set(readKeys);
+    for (const e of visibleEntries) {
+      next.add(e.key);
+    }
     for (const e of entries) {
       next.add(e.key);
     }
     persistRead(next);
   };
 
-  return { entries, unreadCount, markRead, handleMarkAllRead };
+  const dismissEntries = (keys: string[]) => {
+    if (keys.length === 0) return;
+    setDismissedPrefs({
+      keys: JSON.stringify(Array.from(new Set([...dismissedKeys, ...keys]))),
+    });
+    const nextRead = new Set(readKeys);
+    let changed = false;
+    for (const k of keys) {
+      if (!nextRead.has(k)) {
+        nextRead.add(k);
+        changed = true;
+      }
+    }
+    if (changed) {
+      persistRead(nextRead);
+    }
+  };
+
+  return {
+    entries,
+    visibleEntries,
+    unreadCount,
+    markRead,
+    handleMarkAllRead,
+    dismissEntries,
+  };
 }
 
 interface InboxViewProps {
   activity: ReturnType<typeof useActivity>;
+  pendingCount?: number;
   settings?: UserSettings | null;
   hasToken: boolean;
   busyKeys: ReadonlySet<string>;
@@ -341,6 +459,7 @@ interface InboxViewProps {
 
 export function InboxView({
   activity,
+  pendingCount,
   settings = null,
   hasToken,
   busyKeys,
@@ -359,52 +478,44 @@ export function InboxView({
   onDecided,
 }: InboxViewProps) {
   const { t } = useI18n();
-  const { entries, unreadCount, markRead, handleMarkAllRead } = activity;
+  const {
+    visibleEntries,
+    unreadCount,
+    markRead,
+    handleMarkAllRead,
+    dismissEntries,
+  } = activity;
   const [botFilter, setBotFilter] = useState<string>("all");
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [dismissedPrefs, setDismissedPrefs] = usePreferences<{ keys: string }>(
-    "tomo.inbox.dismissed.v1",
-    { keys: "[]" },
-  );
-  const dismissedKeys = useMemo<string[]>(() => {
-    try {
-      const parsed = JSON.parse(dismissedPrefs.keys);
-      return Array.isArray(parsed) ? parsed.filter((k) => typeof k === "string") : [];
-    } catch {
-      return [];
-    }
-  }, [dismissedPrefs.keys]);
-  const setDismissedKeys = (updater: (prev: string[]) => string[]) => {
-    setDismissedPrefs({ keys: JSON.stringify(updater(dismissedKeys)) });
-  };
-  const dismissedSet = useMemo(() => new Set(dismissedKeys), [dismissedKeys]);
 
   const availableBots = useMemo(() => getAvailableBots(settings), [settings]);
 
-  const canDismissEntry = (entry: ActivityEntry) =>
-    !entry.attentionItem?.attention.blocking && entry.category !== "decision";
+  const pendingDecisionCount = useMemo(
+    () =>
+      pendingCount ??
+      visibleEntries.filter((e) => e.category === "decision").length,
+    [pendingCount, visibleEntries],
+  );
 
   const clearableKeys = useMemo(
     () =>
-      entries
+      visibleEntries
         .filter(
           (e) =>
             (e.category === "done" || e.category === "issue") &&
-            canDismissEntry(e) &&
-            !dismissedSet.has(e.key),
+            canDismissEntry(e),
         )
         .map((e) => e.key),
-    [entries, dismissedSet],
+    [visibleEntries],
   );
 
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return entries.filter((entry) => {
-      if (canDismissEntry(entry) && dismissedSet.has(entry.key)) return false;
+    return visibleEntries.filter((entry) => {
       if (botFilter !== "all" && entry.bot.id !== botFilter) return false;
       if (unreadOnly && !entry.isUnread) return false;
       if (statusFilter !== "all" && entry.category !== statusFilter) {
@@ -417,7 +528,7 @@ export function InboxView({
       }
       return true;
     });
-  }, [entries, dismissedSet, botFilter, unreadOnly, statusFilter, searchQuery]);
+  }, [visibleEntries, botFilter, unreadOnly, statusFilter, searchQuery]);
 
   const readonlyTip = !hasToken ? t("common.readonlyTooltip") : undefined;
 
@@ -426,44 +537,66 @@ export function InboxView({
       {/* Header matching Orca clean Activity feed */}
       <header className="flex shrink-0 flex-col gap-2.5 mx-auto w-full max-w-3xl px-5 pb-2 pt-5">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-baseline gap-2">
+          <div className="flex items-center gap-2">
             <h1 className="text-[15px] font-semibold tracking-tight text-fg">
               {t("inbox.activityTitle")}
             </h1>
             <span className="font-mono text-xs font-medium text-fg-subtle">
               {filteredEntries.length}
             </span>
+            {pendingDecisionCount > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-auto p-0 hover:bg-transparent"
+                onClick={() =>
+                  setStatusFilter((prev) =>
+                    prev === "decision" ? "all" : "decision",
+                  )
+                }
+                aria-pressed={statusFilter === "decision"}
+              >
+                <Badge
+                  variant="warn"
+                  className={cn(
+                    "cursor-pointer tabular-nums",
+                    statusFilter === "decision" && "ring-1 ring-status-warn",
+                  )}
+                >
+                  {t("inbox.pendingBadge", { count: pendingDecisionCount })}
+                </Badge>
+              </Button>
+            )}
           </div>
-          {clearableKeys.length > 0 && (
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={() =>
-                setDismissedKeys((prev) =>
-                  Array.from(new Set([...prev, ...clearableKeys])),
-                )
-              }
-              className="gap-1 text-[11px] text-fg-muted hover:text-fg"
-            >
-              <Trash className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">{t("inbox.clearCompleted")}</span>
-            </Button>
-          )}
-          <Tip label={t("inbox.markAllRead")}>
-            <Button
-              variant="ghost"
-              size="sm"
-              className="gap-1.5 text-fg-muted hover:text-fg"
-              disabled={unreadCount === 0}
-              onClick={handleMarkAllRead}
-              aria-label={t("inbox.markAllRead")}
-            >
-              <Checks className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline text-[11px]">
-                {t("inbox.markAllRead")}
-              </span>
-            </Button>
-          </Tip>
+          <div className="flex items-center gap-1">
+            {clearableKeys.length > 0 && (
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => dismissEntries(clearableKeys)}
+                className="gap-1 text-[11px] text-fg-muted hover:text-fg"
+              >
+                <Trash className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{t("inbox.clearCompleted")}</span>
+              </Button>
+            )}
+            <Tip label={t("inbox.markAllRead")}>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="gap-1.5 text-fg-muted hover:text-fg"
+                disabled={unreadCount === 0}
+                onClick={handleMarkAllRead}
+                aria-label={t("inbox.markAllRead")}
+              >
+                <Checks className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline text-[11px]">
+                  {t("inbox.markAllRead")}
+                </span>
+              </Button>
+            </Tip>
+          </div>
         </div>
 
         {/* Compact filter strip */}
@@ -586,7 +719,7 @@ export function InboxView({
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-1.5 px-2 py-4 sm:px-4">
           {filteredEntries.length === 0 ? (
             <div className="py-16 text-center text-xs text-fg-subtle">
-              {entries.length === 0
+              {visibleEntries.length === 0
                 ? t("inbox.allClear")
                 : t("inbox.emptyFiltered")}
             </div>
@@ -874,11 +1007,7 @@ export function InboxView({
                   <ContextMenuTrigger asChild>{card}</ContextMenuTrigger>
                   <ContextMenuContent>
                     <ContextMenuItem
-                      onSelect={() =>
-                        setDismissedKeys((prev) =>
-                          prev.includes(entry.key) ? prev : [...prev, entry.key],
-                        )
-                      }
+                      onSelect={() => dismissEntries([entry.key])}
                     >
                       <EyeSlash className="h-3.5 w-3.5" />
                       {t("inbox.hideEntry")}

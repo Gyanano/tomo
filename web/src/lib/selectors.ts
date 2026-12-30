@@ -340,6 +340,26 @@ export function getPendingAttentionItems(
     });
 }
 
+/** Pending inbox items belonging to visible, unsettled work items (or orphaned daemon requests). */
+export function getVisiblePendingAttentionItems(
+  views: ViewsSnapshot | null,
+): InboxItem[] {
+  if (!views) return [];
+  const hidden = getHiddenWorkItemSet(views);
+  return getPendingAttentionItems(views).filter((item) => {
+    const { work_item_id, attempt_id } = item.attention;
+    const wid =
+      work_item_id ??
+      (typeof attempt_id === "number"
+        ? views.diffs.attempts[String(attempt_id)]?.work_item_id
+        : undefined);
+    if (typeof wid === "number" && (hidden.has(wid) || isWorkItemSettled(views, wid))) {
+      return false;
+    }
+    return true;
+  });
+}
+
 export function getAttemptPendingAttention(
   views: ViewsSnapshot | null,
   attemptId: number,

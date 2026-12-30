@@ -117,6 +117,24 @@ export function humanizeAttemptSummary(
     s.includes("executing") ||
     s.includes("verifying");
 
+  // Pending human decisions stay in "decision" even when the last verify failed,
+  // so `清理已完成` never sweeps away tasks still waiting on human action.
+  if (params.needsAttention || s.includes("waiting")) {
+    if (!isLive && (v.includes("fail") || s.includes("fail"))) {
+      return { text: t("human.failedRetry"), category: "decision" };
+    }
+    if (
+      !isLive &&
+      (v.includes("flaky") ||
+        v.includes("infra") ||
+        s.includes("flaky") ||
+        s.includes("infra"))
+    ) {
+      return { text: t("human.envIssue"), category: "decision" };
+    }
+    return { text: t("human.needsDecision"), category: "decision" };
+  }
+
   if (!isLive) {
     if (
       v.includes("flaky") ||
@@ -138,10 +156,6 @@ export function humanizeAttemptSummary(
     if (v.includes("invalidated")) {
       return { text: t("human.verifyInvalidated"), category: "issue" };
     }
-  }
-
-  if (params.needsAttention || s.includes("waiting")) {
-    return { text: t("human.needsDecision"), category: "decision" };
   }
 
   if (isLive) {
