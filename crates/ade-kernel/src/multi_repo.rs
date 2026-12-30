@@ -23,6 +23,7 @@ use tower::ServiceExt;
 use crate::ensure_git_repo_ready;
 use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
+use crate::server::main_chat::{self, MainChats};
 use crate::server::{
     build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
@@ -33,7 +34,6 @@ use crate::verify::HeavyPermitLedger;
 
 const TAURI_ALLOWED_ORIGINS: &[&str] = &["tauri://localhost", "http://tauri.localhost"];
 const SINGLE_REPO_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CHAT_ROUTE_INSPECT_BODY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectSummary {
@@ -169,6 +169,8 @@ pub struct RepoPool {
     closing_paths: Arc<Mutex<BTreeSet<String>>>,
     /// Canonical paths whose prior close left an unconfirmed `UnknownQuarantined` op (F-03).
     quarantined_paths: Arc<Mutex<BTreeSet<String>>>,
+    /// Chats with the Bots. They belong to no project.
+    pub main_chats: Arc<MainChats>,
 }
 
 impl RepoPool {
@@ -191,6 +193,7 @@ impl RepoPool {
         let schedule_store = ScheduleStore::load_or_default(&schedules_path);
         let max_concurrency = settings.max_concurrency.clamp(1, 8);
         let installed_clis = detect_cli_ids(&settings);
+        let main_chats = Arc::new(MainChats::load(&settings_path));
         Self {
             repos: Arc::new(RwLock::new(BTreeMap::new())),
             active_repo: Arc::new(RwLock::new(String::new())),
@@ -216,6 +219,7 @@ impl RepoPool {
             lifecycle_lock: Arc::new(Mutex::new(())),
             closing_paths: Arc::new(Mutex::new(BTreeSet::new())),
             quarantined_paths: Arc::new(Mutex::new(BTreeSet::new())),
+            main_chats,
         }
     }
 
@@ -234,6 +238,54 @@ impl RepoPool {
 
     pub async fn active_repo_path(&self) -> String {
         self.active_repo.read().await.clone()
+    }
+
+    /// Projects that are open now, in the order in which they were opened.
+    pub(crate) async fn open_entries(&self) -> Vec<Arc<RepoEntry>> {
+        let repos = self.repos.read().await;
+        let mut open: Vec<_> = repos
+            .values()
+            .filter(|e| !e.closing.load(Ordering::SeqCst))
+            .cloned()
+            .collect();
+        open.sort_by_key(|e| e.repo_id);
+        open
+    }
+
+    pub(crate) async fn repo_paths(&self) -> Vec<String> {
+        self.repos.read().await.keys().cloned().collect()
+    }
+
+    /// Runs one command of the user in a project.
+    pub(crate) async fn command(
+        &self,
+        entry: &RepoEntry,
+        command: &serde_json::Value,
+    ) -> Result<(), String> {
+        let (instance, generation) = {
+            let k = entry.state.kernel.lock().await;
+            let (i, g) = k.repo_binding();
+            (i.as_str().to_string(), g.to_string())
+        };
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/arbiter/command")
+            .header(header::HOST, format!("127.0.0.1:{}", self.bound_port))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-ade-arbiter-token", self.session_token.as_str())
+            .header("x-tomo-repo-instance", instance)
+            .header("x-tomo-mount-gen", generation)
+            .body(Body::from(command.to_string()))
+            .map_err(|e| e.to_string())?;
+        let resp = match entry.router.clone().oneshot(req).await {
+            Ok(resp) => resp,
+            Err(never) => match never {},
+        };
+        if resp.status().is_success() {
+            return Ok(());
+        }
+        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
+        Err(String::from_utf8_lossy(&body).into_owned())
     }
 
     pub async fn mounted_repo_paths(&self) -> Vec<PathBuf> {
@@ -615,6 +667,7 @@ impl RepoPool {
         app_state.installed_clis = self.installed_clis.clone();
         app_state.detected_editors = self.detected_editors.clone();
         app_state.session_token = self.session_token.clone();
+        app_state.main_chats = Some(self.main_chats.clone());
         app_state.schedules = self.schedules.clone();
         app_state.schedules_write_lock = self.schedules_write_lock.clone();
         app_state.schedules_path = self.schedules_path.clone();
@@ -832,6 +885,9 @@ impl RepoPool {
                 .min(Duration::from_millis(250));
             let _ = tokio::time::timeout(remaining, handle).await;
         }
+
+        let rest = deadline.saturating_duration_since(Instant::now());
+        self.main_chats.settle(rest.min(Duration::from_secs(2))).await;
 
         // Acquire lifecycle_lock to atomically mark every mounted repo closing and drain the map.
         let entries: Vec<Arc<RepoEntry>> = {
@@ -1194,56 +1250,10 @@ fn extract_repo_query_param(uri: &Uri) -> Result<Option<String>, (StatusCode, St
     Ok(None)
 }
 
-fn is_chat_channel_message_post(method: &Method, path: &str) -> bool {
-    *method == Method::POST
-        && path.starts_with("/api/v1/chat/channels/")
-        && path.ends_with("/messages")
-}
-
-fn extract_bot_dm_message_id(method: &Method, path: &str) -> Option<String> {
-    if !is_chat_channel_message_post(method, path) {
-        return None;
-    }
-    let rest = path.strip_prefix("/api/v1/chat/channels/")?;
-    let channel = rest.strip_suffix("/messages")?;
-    let decoded = percent_decode(channel).ok()?;
-    let bot_id = decoded.strip_prefix("bot:")?.trim();
-    if bot_id.is_empty() {
-        None
-    } else {
-        Some(bot_id.to_string())
-    }
-}
-
-fn header_has_non_empty_repo(headers: &HeaderMap) -> bool {
-    headers
-        .get("x-tomo-repo")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|s| !s.is_empty())
-}
-
-fn is_json_content_type(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"))
-}
-
 async fn resolve_target_repo(
     pool: &RepoPool,
-    method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
-) -> Result<Arc<RepoEntry>, (StatusCode, String)> {
-    resolve_target_repo_with_body_hint(pool, method, uri, headers, None).await
-}
-
-async fn resolve_target_repo_with_body_hint(
-    pool: &RepoPool,
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    body_repo_path: Option<&str>,
 ) -> Result<Arc<RepoEntry>, (StatusCode, String)> {
     if pool.shutting_down.load(Ordering::SeqCst) {
         return Err((
@@ -1251,8 +1261,6 @@ async fn resolve_target_repo_with_body_hint(
             "server is shutting down".to_string(),
         ));
     }
-
-    let dm_bot_id = extract_bot_dm_message_id(method, uri.path());
 
     // 1) Explicit X-TOMO-Repo header (F-28: percent-decoded for Unicode paths; 400 on malformed, 404 if unmounted).
     let entry = if let Some(raw_hdr) = headers.get("x-tomo-repo") {
@@ -1276,10 +1284,10 @@ async fn resolve_target_repo_with_body_hint(
                 )
             })?
         } else {
-            resolve_non_header_target(pool, uri, dm_bot_id.as_deref(), body_repo_path).await?
+            resolve_non_header_target(pool, uri).await?
         }
     } else {
-        resolve_non_header_target(pool, uri, dm_bot_id.as_deref(), body_repo_path).await?
+        resolve_non_header_target(pool, uri).await?
     };
 
     if entry.closing.load(Ordering::SeqCst) || pool.shutting_down.load(Ordering::SeqCst) {
@@ -1289,27 +1297,12 @@ async fn resolve_target_repo_with_body_hint(
         ));
     }
 
-    // F-02: Enforce BotProfile.allowed_repo_paths for bot DM message dispatches.
-    if let Some(ref bot_id) = dm_bot_id {
-        let bot_opt = {
-            let settings = pool.settings.read().await;
-            settings.bots.iter().find(|b| b.id == *bot_id).cloned()
-        };
-        if let Some(bot) = bot_opt {
-            if let Err(reason) = check_bot_repo_allowed(&bot, &entry.repo_path) {
-                return Err((StatusCode::FORBIDDEN, reason));
-            }
-        }
-    }
-
     Ok(entry)
 }
 
 async fn resolve_non_header_target(
     pool: &RepoPool,
     uri: &Uri,
-    dm_bot_id: Option<&str>,
-    body_repo_path: Option<&str>,
 ) -> Result<Arc<RepoEntry>, (StatusCode, String)> {
     // 2) Explicit ?repo= query param — reject non-mounted explicit query with 404 (F-01).
     if let Some(query_repo) = extract_repo_query_param(uri)? {
@@ -1321,41 +1314,7 @@ async fn resolve_non_header_target(
         });
     }
 
-    // 2b) F-01: Explicit JSON body `repo_path` on POST /api/v1/chat/channels/{ch}/messages —
-    // reject non-mounted explicit body target with 404 (NEVER silently fall back!).
-    if let Some(body_repo) = body_repo_path {
-        return pool.get_mounted(body_repo).await.ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("repository specified in request body repo_path is not mounted: {body_repo}"),
-            )
-        });
-    }
-
-    // 3) For POST /api/v1/chat/channels/bot:<id>/messages, check bot's default_repo_path.
-    // F-01: If configured and NOT mounted, return explicit 409 Conflict — NEVER silently fall back!
-    if let Some(bot_id) = dm_bot_id {
-        let default_repo = {
-            let settings = pool.settings.read().await;
-            settings
-                .bots
-                .iter()
-                .find(|b| b.id == bot_id)
-                .and_then(bot_default_repo_path)
-        };
-        if let Some(bot_repo) = default_repo {
-            return pool.get_mounted(&bot_repo).await.ok_or_else(|| {
-                (
-                    StatusCode::CONFLICT,
-                    format!(
-                        "bot '{bot_id}' default_repo_path is not mounted: {bot_repo}"
-                    ),
-                )
-            });
-        }
-    }
-
-    // 4) Fallback to pool.active_repo ONLY when target is genuinely unspecified.
+    // 3) Fallback to pool.active_repo ONLY when target is genuinely unspecified.
     let active_key = pool.active_repo.read().await.clone();
     if let Some(entry) = pool.repos.read().await.get(&active_key).cloned() {
         if !entry.closing.load(Ordering::SeqCst) {
@@ -1648,14 +1607,17 @@ async fn ws_readonly_pool(
     let (mut parts, _body) = req.into_parts();
     // F-07: Validate Host and Origin strictly BEFORE extracting WebSocketUpgrade!
     verify_pool_ws_request(&parts.headers, &pool)?;
-    let entry = resolve_target_repo(&pool, &Method::GET, &parts.uri, &parts.headers).await?;
+    let entry = resolve_target_repo(&pool, &parts.uri, &parts.headers).await?;
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &())
         .await
         .map_err(|rej| (rej.status(), rej.body_text()))?;
     let target_state = entry.state.clone();
     let pool_shutdown = pool.shutting_down.clone();
+    let main_events = pool.main_chats.events.subscribe();
     Ok(ws
-        .on_upgrade(move |socket| handle_ws_readonly_pool(socket, target_state, pool_shutdown))
+        .on_upgrade(move |socket| {
+            handle_ws_readonly_pool(socket, target_state, pool_shutdown, main_events)
+        })
         .into_response())
 }
 
@@ -1663,6 +1625,7 @@ async fn handle_ws_readonly_pool(
     mut socket: WebSocket,
     state: AppState,
     pool_shutdown: Arc<AtomicBool>,
+    mut main_events: broadcast::Receiver<String>,
 ) {
     let mut last_sent_cursor = 0u64;
     let mut last_sent_log_ver = 0u64;
@@ -1673,6 +1636,17 @@ async fn handle_ws_readonly_pool(
             break;
         }
         tokio::select! {
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) = main_events.recv() => {
+                // A running turn changes the chat many times a second; the last change is enough.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) =
+                    main_events.try_recv()
+                {}
+                let msg = serde_json::json!({ "type": "chat_updated", "settings": false });
+                if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                    break;
+                }
+            }
             chat_ev = chat_rx.recv() => {
                 if state.shutting_down.load(Ordering::SeqCst) || pool_shutdown.load(Ordering::SeqCst) {
                     break;
@@ -1729,49 +1703,7 @@ async fn handle_ws_readonly_pool(
 }
 
 async fn route_to_repo_fallback(State(pool): State<RepoPool>, req: Request) -> Response {
-    // F-01: For POST /api/v1/chat/channels/{ch}/messages with JSON body and no explicit
-    // X-TOMO-Repo header or ?repo= query param, inspect optional JSON `repo_path` (<= 256 KiB)
-    // and preserve body bytes cleanly for downstream handler.
-    let inspect_chat_body = is_chat_channel_message_post(req.method(), req.uri().path())
-        && !header_has_non_empty_repo(req.headers())
-        && matches!(extract_repo_query_param(req.uri()), Ok(None))
-        && is_json_content_type(req.headers());
-
-    let (req, body_repo_path) = if inspect_chat_body {
-        let (parts, body) = req.into_parts();
-        let bytes = match to_bytes(body, MAX_CHAT_ROUTE_INSPECT_BODY_BYTES).await {
-            Ok(b) => b,
-            Err(_) => {
-                return (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "chat message request body exceeds 256 KiB routing inspection limit",
-                )
-                    .into_response();
-            }
-        };
-        let hint = serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|v| {
-                v.get("repo_path")?
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-        (Request::from_parts(parts, Body::from(bytes)), hint)
-    } else {
-        (req, None)
-    };
-
-    let entry = match resolve_target_repo_with_body_hint(
-        &pool,
-        req.method(),
-        req.uri(),
-        req.headers(),
-        body_repo_path.as_deref(),
-    )
-    .await
-    {
+    let entry = match resolve_target_repo(&pool, req.uri(), req.headers()).await {
         Ok(entry) => entry,
         Err((status, msg)) => return (status, msg).into_response(),
     };
@@ -1880,6 +1812,42 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route(
             "/api/v1/schedules/{id}/run-now",
             post(scheduler::run_schedule_now),
+        )
+        // Main chats with the Bots
+        .route("/api/v1/chat/state", get(main_chat::get_state))
+        .route(
+            "/api/v1/chat/channels/{channel_id}/messages",
+            post(main_chat::post_message),
+        )
+        .route(
+            "/api/v1/chat/channels/{channel_id}/messages/cancel",
+            post(main_chat::stop_turn),
+        )
+        .route(
+            "/api/v1/chat/channels/{channel_id}/retry",
+            post(main_chat::retry_turn),
+        )
+        .route("/api/v1/bots/{bot_id}/memory/append", post(main_chat::remember))
+        .route("/api/v1/chat/compact", post(main_chat::compact))
+        .route("/api/v1/chat/reset", post(main_chat::reset_context))
+        .route("/api/v1/chat/restore-context", post(main_chat::restore_context))
+        .route(
+            "/api/v1/chat/attachments",
+            post(main_chat::upload_attachment).layer(axum::extract::DefaultBodyLimit::max(
+                crate::server::MAX_CHAT_ATTACHMENT_BYTES,
+            )),
+        )
+        .route(
+            "/api/v1/chat/attachments/{file}",
+            get(main_chat::serve_attachment),
+        )
+        .route(
+            "/api/v1/internal/main/{token}/mcp",
+            post(main_chat::main_chat_mcp_route),
+        )
+        .route(
+            "/api/v1/internal/main/{token}/tool/{tool}",
+            post(main_chat::main_chat_tool_route),
         )
         // WebSocket upgrade handled directly on the pool router
         .route("/ws/readonly", get(ws_readonly_pool))
@@ -2211,67 +2179,6 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        // F-01 & F-02: Unmounted bot default_repo_path -> 409; disallowed repo in allowed_repo_paths -> 403.
-        {
-            let mut s = pool.settings.write().await;
-            if !s.bots.iter().any(|b| b.id == "bot-mock") {
-                s.bots.push(crate::settings::BotProfile {
-                    id: "bot-mock".to_string(),
-                    name: "Mock".to_string(),
-                    role: "Test".to_string(),
-                    avatar: "avatar-mock".to_string(),
-                    driver: "mock".to_string(),
-                    sandbox_tier: "native".to_string(),
-                    persona_prompt: String::new(),
-                    enabled: true,
-                    builtin: false,
-                    default_repo_path: None,
-                    allowed_repo_paths: Vec::new(),
-                    skills: Vec::new(),
-                    model_override: String::new(),
-                    reasoning_effort: String::new(),
-                    soft_context_budget: None,
-                    disabled_builtin_skills: Vec::new(),
-                });
-            }
-            if let Some(bot) = s.bots.iter_mut().find(|b| b.id == "bot-mock") {
-                bot.default_repo_path = Some("/nonexistent/unmounted-default".to_string());
-                bot.allowed_repo_paths = vec![repo1.to_string_lossy().to_string()];
-            }
-        }
-        let unmounted_default = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/chat/channels/bot:bot-mock/messages")
-                    .header("host", "127.0.0.1:43210")
-                    .header("content-type", "application/json")
-                    .header("x-ade-arbiter-token", "test-token-123456")
-                    .body(Body::from(r#"{"content":"hi"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(unmounted_default.status(), StatusCode::CONFLICT);
-
-        let disallowed_repo = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/chat/channels/bot:bot-mock/messages")
-                    .header("host", "127.0.0.1:43210")
-                    .header("content-type", "application/json")
-                    .header("x-ade-arbiter-token", "test-token-123456")
-                    .header("x-tomo-repo", repo2.to_string_lossy().as_ref())
-                    .body(Body::from(r#"{"content":"hi"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(disallowed_repo.status(), StatusCode::FORBIDDEN);
-
         pool.shutdown_all(Duration::from_secs(2)).await;
     }
 
@@ -2558,7 +2465,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unicode_header_percent_decoding_and_body_repo_path_routing() {
+    async fn unicode_header_percent_decoding() {
         let tmp = TempDir::new().expect("tempdir");
         let repo_ascii = tmp.path().join("repo-ascii");
         let repo_unicode = tmp.path().join("repo-中文+项目");
@@ -2607,29 +2514,6 @@ mod tests {
         }
 
         let app = build_pool_router(pool.clone());
-        {
-            let mut s = pool.settings.write().await;
-            if !s.bots.iter().any(|b| b.id == "bot-mock") {
-                s.bots.push(crate::settings::BotProfile {
-                    id: "bot-mock".to_string(),
-                    name: "Mock".to_string(),
-                    role: "Test".to_string(),
-                    avatar: "avatar-mock".to_string(),
-                    driver: "mock".to_string(),
-                    sandbox_tier: "native".to_string(),
-                    persona_prompt: String::new(),
-                    enabled: true,
-                    builtin: false,
-                    default_repo_path: None,
-                    allowed_repo_paths: Vec::new(),
-                    skills: Vec::new(),
-                    model_override: String::new(),
-                    reasoning_effort: String::new(),
-                    soft_context_budget: None,
-                    disabled_builtin_skills: Vec::new(),
-                });
-            }
-        }
         let resp = app
             .clone()
             .oneshot(
@@ -2664,75 +2548,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_pct.status(), StatusCode::BAD_REQUEST);
-
-        // F-01: Body-only `repo_path` on POST /api/v1/chat/channels/{ch}/messages routes to that repo,
-        // and unmounted body `repo_path` returns 404 (never falls back to active repo!).
-        let body_unmounted = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/chat/channels/superagent/messages")
-                    .header("host", "127.0.0.1:43212")
-                    .header("content-type", "application/json")
-                    .header("x-ade-arbiter-token", "test-token-r3")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "content": "status",
-                            "repo_path": "/nonexistent/body-unmounted"
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(body_unmounted.status(), StatusCode::NOT_FOUND);
-
-        let e_unicode_pre = pool.get_mounted(&canon_unicode_str).await.unwrap();
-        let (u_inst, u_gen) = {
-            let k = e_unicode_pre.state.kernel.lock().await;
-            let (i, g) = k.repo_binding();
-            (i.as_str().to_string(), g.to_string())
-        };
-        let body_mounted = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/v1/chat/channels/bot:bot-mock/messages")
-                    .header("host", "127.0.0.1:43212")
-                    .header("content-type", "application/json")
-                    .header("x-ade-arbiter-token", "test-token-r3")
-                    .header("x-tomo-repo-instance", &u_inst)
-                    .header("x-tomo-mount-gen", &u_gen)
-                    .body(Body::from(
-                        serde_json::json!({
-                            "content": "status",
-                            "repo_path": canon_unicode_str,
-                            "force_mock": true
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(body_mounted.status(), StatusCode::OK);
-        // Verify message landed in repo_unicode's chat store, NOT repo_ascii's!
-        let e_ascii = pool
-            .get_mounted(&repo_ascii.to_string_lossy())
-            .await
-            .unwrap();
-        let e_unicode = pool.get_mounted(&canon_unicode_str).await.unwrap();
-        assert!(
-            e_ascii.state.chat_store.lock().await.messages().is_empty(),
-            "active repo must NOT receive message targeted at body repo_path"
-        );
-        assert!(
-            !e_unicode.state.chat_store.lock().await.messages().is_empty(),
-            "body repo_path target MUST receive the chat message"
-        );
 
         pool.shutdown_all(Duration::from_secs(2)).await;
     }

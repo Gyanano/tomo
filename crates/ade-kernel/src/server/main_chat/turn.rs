@@ -1,0 +1,684 @@
+//! Runs the turns of a main chat, one at a time per channel.
+
+use ade_harness::{ActorHandler, DriverRole, TurnStartSpec};
+
+use super::super::turn_watch::TurnWatch;
+use super::*;
+use crate::memory_provenance::MemoryAuthor;
+
+/// Earlier messages that a new session is given.
+const HISTORY_MESSAGES: usize = 24;
+const HISTORY_CHARS: usize = 12_000;
+const HISTORY_MESSAGE_CHARS: usize = 1_500;
+const MAX_ACTIVITY_CHARS: usize = 200;
+
+/// What the next turn of a channel answers.
+struct Work {
+    messages: Vec<ChatMessage>,
+    reports: Vec<u64>,
+}
+
+struct TurnResult {
+    text: String,
+    session: Option<SessionRef>,
+    tokens: Option<u64>,
+}
+
+struct TurnError {
+    /// `rate_limited`, `auth_expired`, `start_failed`, `stopped` or `failed`.
+    reason: &'static str,
+    detail: String,
+    /// The harness did something before it failed, so the same prompt must not run again unasked.
+    acted: bool,
+}
+
+/// Starts the loop of a channel unless it runs already.
+pub(super) fn wake(pool: &RepoPool, channel_id: &str) {
+    let main = &pool.main_chats;
+    let mut busy = main.busy.lock().unwrap_or_else(|e| e.into_inner());
+    if !busy.insert(channel_id.to_string()) {
+        return;
+    }
+    drop(busy);
+    let (pool, channel) = (pool.clone(), channel_id.to_string());
+    tokio::spawn(async move {
+        while let Some(work) = next_work(&pool, &channel).await {
+            answer(&pool, &channel, work).await;
+            pool.main_chats.changed();
+        }
+        pool.main_chats.changed();
+    });
+}
+
+/// Takes everything that waits. The channel counts as idle once this returns `None`.
+async fn next_work(pool: &RepoPool, channel_id: &str) -> Option<Work> {
+    let main = &pool.main_chats;
+    let mut data = main.data.lock().await;
+    let ids: BTreeSet<u64> = data
+        .index
+        .waiting
+        .get(channel_id)
+        .map(|ids| ids.iter().copied().collect())
+        .unwrap_or_default();
+    let reports = data.index.reports.get(channel_id).cloned().unwrap_or_default();
+    let messages: Vec<ChatMessage> = data
+        .chats
+        .get(channel_id)
+        .and_then(|s| s.messages().get(channel_id))
+        .into_iter()
+        .flatten()
+        .filter(|m| ids.contains(&m.id))
+        .cloned()
+        .collect();
+    let stop = pool.shutting_down.load(Ordering::SeqCst);
+    if stop || (messages.is_empty() && reports.is_empty()) {
+        if !stop && !ids.is_empty() {
+            data.index.waiting.remove(channel_id);
+            let _ = main.save_index(&mut data);
+        }
+        // Still under the data lock: a message stored after this finds the channel idle.
+        main.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(channel_id);
+        return None;
+    }
+    Some(Work { messages, reports })
+}
+
+async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
+    let settings = pool.settings.read().await.clone();
+    let installed = pool.installed_clis.read().await.clone();
+    let bots = channel_bots(&settings, channel_id).unwrap_or_default();
+    let speakers = if work.messages.is_empty() {
+        let data = pool.main_chats.data.lock().await;
+        let owner = work.reports.iter().find_map(|id| data.index.runs.get(id));
+        let owner = owner.and_then(|r| bots.iter().find(|b| b.id == r.bot_id));
+        owner.or(bots.first()).cloned().into_iter().collect()
+    } else {
+        let text: Vec<&str> = work.messages.iter().map(|m| m.content.as_str()).collect();
+        addressed_bots(&bots, &installed, &text.join("\n"))
+    };
+    let message_ids: Vec<u64> = work.messages.iter().map(|m| m.id).collect();
+    let reports = runs::take_reports(pool, channel_id, &work.reports).await;
+    if speakers.is_empty() || (message_ids.is_empty() && reports.is_empty()) {
+        finish(pool, channel_id, &message_ids).await;
+        return;
+    }
+    for (n, bot) in speakers.iter().enumerate() {
+        let reports = if n == 0 { reports.as_slice() } else { &[] };
+        let outcome = run_turn(pool, &settings, channel_id, bot, &work.messages, reports).await;
+        if pool.shutting_down.load(Ordering::SeqCst) {
+            // Everything stays waiting, so the next start answers it.
+            runs::put_back(pool, channel_id, reports).await;
+            return;
+        }
+        let (text, touched, failure) = match outcome {
+            Ok((text, touched)) => (text, touched, None),
+            Err((e, touched)) => (String::new(), touched, Some(e)),
+        };
+        store_answer(pool, channel_id, bot, &message_ids, reports, text, touched, failure).await;
+    }
+    finish(pool, channel_id, &message_ids).await;
+}
+
+/// Marks messages as answered.
+async fn finish(pool: &RepoPool, channel_id: &str, message_ids: &[u64]) {
+    let main = &pool.main_chats;
+    let mut data = main.data.lock().await;
+    if let Some(waiting) = data.index.waiting.get_mut(channel_id) {
+        waiting.retain(|id| !message_ids.contains(id));
+        if waiting.is_empty() {
+            data.index.waiting.remove(channel_id);
+        }
+    }
+    if let Err(e) = main.save_index(&mut data) {
+        tracing::error!(error = %e, "failed to save the main chat index");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn store_answer(
+    pool: &RepoPool,
+    channel_id: &str,
+    bot: &BotProfile,
+    message_ids: &[u64],
+    reports: &[runs::Report],
+    text: String,
+    mut touched: Vec<u64>,
+    failure: Option<TurnError>,
+) {
+    let main = &pool.main_chats;
+    let text = strip_turn_trailer(&text);
+    // The user hears about a task even when the Bot cannot answer.
+    let text = match &failure {
+        Some(_) if !reports.is_empty() => runs::plain_report(reports),
+        _ => text,
+    };
+    for report in reports {
+        if !touched.contains(&report.run_id) {
+            touched.push(report.run_id);
+        }
+    }
+    let mut data = main.data.lock().await;
+    let store = match main.chat(&mut data, channel_id) {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::error!(error = %e, "failed to store the answer of a Bot");
+            return;
+        }
+    };
+    if !text.trim().is_empty() || !touched.is_empty() {
+        let message = store.append_message(
+            channel_id.to_string(),
+            ChatRole::Bot,
+            Some(bot.id.clone()),
+            bot.name.clone(),
+            text.trim().to_string(),
+            now_ms(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+        );
+        if let Some(m) = store.get_message_mut(message.id) {
+            m.runs = touched;
+        }
+    } else if failure.is_none() {
+        // Silence would look like a lost message.
+        store.append_system_event(
+            channel_id.to_string(),
+            ChatSystemEvent::TurnFailed {
+                reason: "failed".to_string(),
+                detail: String::new(),
+                message_ids: message_ids.to_vec(),
+            },
+            String::new(),
+            now_ms(),
+        );
+    }
+    if let Some(e) = failure.filter(|_| !message_ids.is_empty()) {
+        store.append_system_event(
+            channel_id.to_string(),
+            ChatSystemEvent::TurnFailed {
+                reason: e.reason.to_string(),
+                detail: e.detail,
+                message_ids: message_ids.to_vec(),
+            },
+            String::new(),
+            now_ms(),
+        );
+    }
+    if let Err(e) = store.save() {
+        tracing::error!(error = %e, "failed to save a main chat");
+    }
+}
+
+/// Removes the outcome block that some harnesses still add from habit.
+fn strip_turn_trailer(text: &str) -> String {
+    match text.find("```tomo-turn-outcome") {
+        Some(at) => text[..at].trim_end().to_string(),
+        None => text.to_string(),
+    }
+}
+
+type Outcome = Result<(String, Vec<u64>), (TurnError, Vec<u64>)>;
+
+async fn run_turn(
+    pool: &RepoPool,
+    settings: &UserSettings,
+    channel_id: &str,
+    bot: &BotProfile,
+    messages: &[ChatMessage],
+    reports: &[runs::Report],
+) -> Outcome {
+    let main = pool.main_chats.clone();
+    let key = session_key(channel_id, bot);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let live = Live {
+        bot_id: bot.id.clone(),
+        started_at_ms: now_ms(),
+        activity: String::new(),
+        answering: messages.iter().map(|m| m.id).collect(),
+        cancel: cancel.clone(),
+    };
+    main.live
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(channel_id.to_string(), live);
+    main.changed();
+    let _live = OnDrop(Some({
+        let (main, channel) = (main.clone(), channel_id.to_string());
+        move || {
+            main.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&channel);
+        }
+    }));
+
+    let mut previous = main.data.lock().await.index.sessions.get(&key).cloned().unwrap_or_default();
+    previous.tainted |= reports.iter().any(|r| r.tainted);
+    let touched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let taken = || std::mem::take(&mut *touched.lock().unwrap_or_else(|e| e.into_inner()));
+
+    let mut result = Err(TurnError {
+        reason: "failed",
+        detail: String::new(),
+        acted: false,
+    });
+    let mut home = None;
+    let open_tasks = runs::open_tasks(pool, channel_id, reports).await;
+    // A session that the harness no longer knows is replaced by a new one, once.
+    for fresh in [previous.session.is_none(), true] {
+        let context = match BotContext::load(pool, bot) {
+            Ok(c) => c,
+            Err(e) => {
+                result = Err(TurnError { reason: "start_failed", detail: e, acted: false });
+                break;
+            }
+        };
+        let trust = if previous.tainted { TrustLevel::UntrustedExternal } else { context.trust };
+        let auth = TurnAuth {
+            channel_id: channel_id.to_string(),
+            bot_id: bot.id.clone(),
+            trust,
+            touched: touched.clone(),
+        };
+        let resume = if fresh { None } else { previous.session.clone() };
+        let show_context = fresh || previous.context != context.digest;
+        let prompt = {
+            let data = main.data.lock().await;
+            let store = data.chats.get(channel_id);
+            build_prompt(&main, store, channel_id, bot, &previous, fresh, messages, reports)
+        };
+        let prompt = format!("{open_tasks}{prompt}");
+        let block = if show_context { context.block.as_str() } else { "" };
+        previous.context = context.digest.clone();
+        let run = Run { pool, settings, bot, auth, cancel: &cancel, channel_id };
+        let resumed = resume.is_some();
+        result = run.go(&context, block, &prompt, resume).await;
+        home = Some((context, trust));
+        match &result {
+            Err(e) if resumed && !e.acted && e.reason == "failed" => {}
+            _ => break,
+        }
+    }
+    if let Some((context, trust)) = home {
+        context.record_writes(&bot.id, trust);
+    }
+
+    let newest = messages.iter().map(|m| m.id).max();
+    let mut data = main.data.lock().await;
+    let entry = data.index.sessions.entry(key).or_default();
+    entry.tainted = previous.tainted;
+    match result {
+        Ok(done) => {
+            entry.session = done.session;
+            entry.context = previous.context;
+            entry.seen = newest.unwrap_or(entry.seen).max(entry.seen);
+            if let Some(tokens) = done.tokens {
+                if let Ok(store) = main.chat(&mut data, channel_id) {
+                    store.add_channel_token_usage(channel_id, tokens, 0);
+                }
+            }
+            let _ = main.save_index(&mut data);
+            Ok((done.text, taken()))
+        }
+        Err(e) => {
+            // A stopped or failed turn may be half in the session, so the next one starts anew from
+            // the visible history.
+            entry.session = None;
+            entry.context.clear();
+            let _ = main.save_index(&mut data);
+            Err((e, taken()))
+        }
+    }
+}
+
+struct OnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// Persona and memory of a Bot, and the folder its main chat runs in.
+struct BotContext {
+    store: BotWorkspaceStore,
+    dir: PathBuf,
+    block: String,
+    digest: String,
+    trust: TrustLevel,
+    before: Option<MemorySnapshot>,
+}
+
+impl BotContext {
+    fn load(pool: &RepoPool, bot: &BotProfile) -> Result<Self, String> {
+        let store = BotWorkspaceStore::from_settings_path(&pool.settings_path)?;
+        let persona = Some(bot.persona_prompt.as_str());
+        let dir = store.ensure_workspace(&bot.id, persona)?;
+        let read = |file: &str, persona: Option<&str>| {
+            let found = store.read_file(&bot.id, file, persona).ok();
+            found.and_then(|f| f.content).unwrap_or_default()
+        };
+        let soul = read("SOUL.md", persona);
+        let memory = read("MEMORY.md", None);
+        let prefs = read("USER.md", None);
+        let trust = [("SOUL.md", &soul), ("MEMORY.md", &memory), ("USER.md", &prefs)]
+            .into_iter()
+            .filter_map(|(file, text)| store.memory_trust(&bot.id, file, text))
+            .fold(TrustLevel::InternalDerived, TrustLevel::min_trust);
+        let block = format_bot_context_prompt(&soul, &memory, &prefs, Some(&dir));
+        let digest = hex::encode(Sha256::digest(block.as_bytes()));
+        let before = store.snapshot_memory(&bot.id).ok();
+        Ok(Self { store, dir, block, digest, trust, before })
+    }
+
+    fn record_writes(&self, bot_id: &str, trust: TrustLevel) {
+        let Some(before) = &self.before else { return };
+        let author = MemoryAuthor::Attempt {
+            attempt_id: AttemptId(0),
+            repo_instance_id: "main-chat".to_string(),
+            execution_trust: trust,
+        };
+        if let Err(e) = self.store.record_attempt_writes(bot_id, before, &author) {
+            tracing::warn!(bot_id, error = %e, "bot files written in the main chat stay untrusted");
+        }
+    }
+}
+
+fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+/// Words of one message with its files.
+fn message_text(main: &MainChats, m: &ChatMessage) -> String {
+    let files = format_attachments_prompt_block(&main.files, &m.attachments);
+    format!("{}{files}", m.content)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_prompt(
+    main: &MainChats,
+    store: Option<&ChatStore>,
+    channel_id: &str,
+    bot: &BotProfile,
+    session: &ChatSession,
+    fresh: bool,
+    messages: &[ChatMessage],
+    reports: &[runs::Report],
+) -> String {
+    let group = channel_id.starts_with("group:");
+    let new: BTreeSet<u64> = messages.iter().map(|m| m.id).collect();
+    let first_new = new.first().copied().unwrap_or(u64::MAX);
+    let mut out = String::new();
+    if let Some(store) = store {
+        let floor = store.context_floor(channel_id);
+        let from = if fresh { floor } else { session.seen.max(floor) };
+        // A running session knows its own words; it only missed what others wrote in a group.
+        let earlier: Vec<&ChatMessage> = store
+            .messages()
+            .get(channel_id)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.id > from && m.id < first_new && m.system_event.is_none())
+            .filter(|m| fresh || (group && m.bot_id.as_deref() != Some(&bot.id)))
+            .collect();
+        if fresh {
+            if let Some(summary) = store.channel_summary(channel_id) {
+                out.push_str(&format!("<earlier_summary>\n{}\n</earlier_summary>\n\n", summary.summary));
+            }
+        }
+        let stopped = store.stopped_messages(channel_id);
+        let mut lines = Vec::new();
+        let mut used = 0;
+        for m in earlier.iter().rev().take(HISTORY_MESSAGES) {
+            let who = if m.role == ChatRole::User { "User" } else { m.author_name.as_str() };
+            let note = if stopped.contains(&m.id) {
+                " [The user stopped your answer to this. Do not take it up again unless asked.]"
+            } else {
+                ""
+            };
+            let line = format!("{who}: {}{note}\n", clip(&m.content, HISTORY_MESSAGE_CHARS));
+            used += line.chars().count();
+            if used > HISTORY_CHARS {
+                break;
+            }
+            lines.push(line);
+        }
+        lines.reverse();
+        if !lines.is_empty() {
+            out.push_str(&format!("<earlier_messages>\n{}</earlier_messages>\n\n", lines.concat()));
+        }
+    }
+    if !reports.is_empty() {
+        out.push_str(&runs::report_prompt(reports));
+        out.push('\n');
+    }
+    for m in messages {
+        let text = message_text(main, m);
+        if group {
+            out.push_str(&format!("User: {text}\n\n"));
+        } else {
+            out.push_str(&format!("{text}\n\n"));
+        }
+    }
+    out.trim_end().to_string()
+}
+
+struct Run<'a> {
+    pool: &'a RepoPool,
+    settings: &'a UserSettings,
+    bot: &'a BotProfile,
+    auth: TurnAuth,
+    cancel: &'a AtomicBool,
+    channel_id: &'a str,
+}
+
+impl Run<'_> {
+    async fn go(
+        &self,
+        context: &BotContext,
+        context_block: &str,
+        prompt: &str,
+        resume: Option<SessionRef>,
+    ) -> Result<TurnResult, TurnError> {
+        let fail = |detail: String| TurnError { reason: "start_failed", detail, acted: false };
+        let main = self.pool.main_chats.clone();
+        let driver = canonical_driver_id(&self.bot.driver).to_string();
+        let token = generate_session_token();
+        main.tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(token.clone(), self.auth.clone());
+        let _token = OnDrop(Some({
+            let (main, token) = (main.clone(), token.clone());
+            move || {
+                main.tokens.lock().unwrap_or_else(|e| e.into_inner()).remove(&token);
+            }
+        }));
+        if driver == "mock" {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            return Ok(TurnResult {
+                text: format!("[mock] {prompt}"),
+                session: None,
+                tokens: Some(0),
+            });
+        }
+
+        let is_api = ApiVendor::from_driver_id(&driver).is_some();
+        let port = crate::multi_repo::team_bridge_port().unwrap_or(self.pool.bound_port);
+        let base = format!("http://127.0.0.1:{port}/api/v1/internal/main/{token}");
+        let mut specs = self.settings.mcp_specs_for_bot(Some(&self.bot.id));
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert(
+            "TOMO_BOT_HOME".to_string(),
+            context.dir.to_string_lossy().into_owned(),
+        );
+        let uses_mcp = is_api || driver == "claude";
+        if uses_mcp {
+            specs.push(McpServerSpec {
+                id: ade_harness::TEAM_SERVER_ID.to_string(),
+                name: "TOMO".to_string(),
+                transport: McpTransport::Http,
+                command: String::new(),
+                args: Vec::new(),
+                url: format!("{base}/mcp"),
+                env: BTreeMap::new(),
+            });
+        } else {
+            let helper = team::materialize_helper()
+                .ok_or_else(|| fail("the TOMO tools are not available".to_string()))?;
+            extra_env.insert("TOMO_TEAM".to_string(), helper.to_string_lossy().into_owned());
+            extra_env.insert("TOMO_TEAM_URL".to_string(), format!("{base}/tool"));
+            extra_env.insert("TOMO_TEAM_REPO".to_string(), String::new());
+        }
+        let mut mcp_config_path = None;
+        let mut _mcp_guard = None;
+        if driver == "claude" {
+            let path = std::env::temp_dir().join(format!(
+                "tomo-mcp-{}-main-{}.json",
+                std::process::id(),
+                generate_csp_nonce()
+            ));
+            write_mcp_config_json(&path, &specs).map_err(fail)?;
+            _mcp_guard = Some(TempMcpConfigGuard { path: path.clone() });
+            mcp_config_path = Some(path);
+        }
+
+        ensure_settings_config_dir(&self.pool.settings_path).map_err(fail)?;
+        let mut denied_read_paths = canonical_settings_deny_paths(&self.pool.settings_path);
+        for entry in self.pool.open_entries().await {
+            denied_read_paths.push(entry.state_dir.clone());
+        }
+        let tier = parse_sandbox_tier(&default_chat_sandbox_tier(&self.bot.sandbox_tier, false))
+            .map_err(|(_, e)| fail(e))?;
+        let sandbox = select_admitted_sandbox(tier, self.auth.trust).map_err(|(_, e)| fail(e))?;
+        let (binary_override, keep_user_mcp, auto_system_proxy, proxy_env_overrides) =
+            driver_overrides_from_settings(self.settings, &driver);
+        let (model, reasoning_effort) =
+            bot_model_for_driver(self.settings, Some(&self.bot.id), &driver);
+        let guide = tools::guide(!uses_mcp, self.channel_id.starts_with("group:"));
+        let spec = TurnStartSpec {
+            attempt_id: AttemptId(0),
+            epoch: AttemptEpoch(0),
+            turn_id: TurnId(0),
+            work_dir: context.dir.clone(),
+            prompt: format!("{context_block}{guide}{prompt}"),
+            role: DriverRole::Coder,
+            resume,
+            sandbox_tier: sandbox.tier(),
+            kernel_port: Some(self.pool.bound_port),
+            denied_read_paths,
+            extra_writable_paths: vec![context.dir.clone()],
+            read_only_paths: Vec::new(),
+            binary_override,
+            keep_user_mcp,
+            auto_system_proxy,
+            proxy_env_overrides,
+            mcp_config_path,
+            extra_env,
+            model,
+            reasoning_effort,
+        };
+        let iso = sandbox.capabilities();
+        let started = if is_api {
+            build_api_turn_config(self.settings, &driver, Some(&self.bot.id), None, true, specs)
+                .map_err(ade_harness::HarnessError::Driver)
+                .and_then(|cfg| DirectApiDriver::new().start_api_turn(&spec, cfg))
+        } else {
+            match driver.as_str() {
+                "claude" => ClaudeCodeDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox),
+                "codex" => CodexDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox),
+                "agy" => AgyDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox),
+                "opencode" => {
+                    OpenCodeDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox)
+                }
+                "pi" => PiDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox),
+                other => Err(ade_harness::HarnessError::Driver(format!(
+                    "unsupported driver '{other}'"
+                ))),
+            }
+        };
+        let handler = started.map_err(|e| fail(e.to_string()))?;
+        self.follow(handler).await
+    }
+
+    async fn follow(&self, mut handler: Box<dyn ActorHandler>) -> Result<TurnResult, TurnError> {
+        let mut watch = TurnWatch::new(u64::MAX / 2, &self.settings.automation);
+        let mut reason = "failed";
+        let mut acted = false;
+        let mut ended: Option<(Option<i32>, String)> = None;
+        let mut stuck = None;
+        while ended.is_none() {
+            stuck = watch.stuck(handler.as_ref());
+            if stuck.is_some()
+                || self.cancel.load(Ordering::SeqCst)
+                || self.pool.shutting_down.load(Ordering::SeqCst)
+            {
+                break;
+            }
+            while let Some(event) = handler.poll_domain_event() {
+                watch.observe(&event.payload);
+                match event.payload {
+                    ActorEvent::ProgressUpdated { summary, .. } => {
+                        acted |= ["[tool", "[cmd", "[assistant"]
+                            .iter()
+                            .any(|p| summary.trim_start().starts_with(p));
+                        self.show(&summary);
+                    }
+                    ActorEvent::RateLimitedOrOffline { auth_expired, .. } => {
+                        reason = if auth_expired { "auth_expired" } else { "rate_limited" };
+                    }
+                    ActorEvent::TurnTerminated { exit_code, summary, .. } => {
+                        ended = Some((exit_code, summary));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if ended.is_none() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+            }
+        }
+        if ended.is_none() {
+            let _ = handler.cancel_turn();
+        }
+        for _ in 0..60 {
+            if handler.is_process_stopped() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let words = handler
+            .final_message()
+            .or_else(|| handler.verbatim_assistant_output())
+            .filter(|t| !t.trim().is_empty());
+        match ended {
+            Some((Some(0), summary)) => Ok(TurnResult {
+                text: words.unwrap_or(summary),
+                session: handler.session_ref(),
+                tokens: handler.reported_tokens(),
+            }),
+            Some((_, summary)) => Err(TurnError { reason, detail: clip(&summary, 600), acted }),
+            None => Err(TurnError {
+                reason: if stuck.is_some() { "failed" } else { "stopped" },
+                detail: stuck.map(|why| format!("the turn was stopped: it {why}")).unwrap_or_default(),
+                acted: true,
+            }),
+        }
+    }
+
+    fn show(&self, line: &str) {
+        let main = &self.pool.main_chats;
+        let line = clip(line.trim().lines().next().unwrap_or_default(), MAX_ACTIVITY_CHARS);
+        let mut live = main.live.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(turn) = live.get_mut(self.channel_id) else { return };
+        if turn.activity != line {
+            turn.activity = line;
+            drop(live);
+            main.changed();
+        }
+    }
+}

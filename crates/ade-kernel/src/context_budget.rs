@@ -1,12 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-use crate::chat::{now_ms_chat, ChatMessage};
+use crate::chat::ChatMessage;
 
 pub const DEFAULT_KEEP_RECENT_MESSAGES: usize = 10;
 pub const AUTO_COMPACT_MIN_UNCOMPACTED: usize = 40;
 pub const MAX_COMPACTED_SUMMARY_CHARS: usize = 4000;
-/// Soft input budget for the stateless SuperAgent router (independent of downstream workers).
-pub const SUPERAGENT_ROUTER_SOFT_BUDGET: u64 = 12_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelCompactionSummary {
@@ -35,9 +33,6 @@ pub struct ContextBudgetSnapshot {
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub auto_compact_threshold: u8,
-    /// `"router"` for the stateless SuperAgent channel, `"channel"` for Bot/Group conversations.
-    #[serde(default = "default_budget_kind")]
-    pub budget_kind: String,
     /// Resolved model name (when explicitly configured or mapped).
     #[serde(default)]
     pub model_name: String,
@@ -46,8 +41,10 @@ pub struct ContextBudgetSnapshot {
     pub soft_context_budget: Option<u64>,
 }
 
-fn default_budget_kind() -> String {
-    "channel".to_string()
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Fast CJK-aware token estimator:
@@ -221,12 +218,8 @@ pub fn compute_channel_budget(
             estimated_tokens = estimated_tokens.saturating_add(estimate_tokens(&msg.content) + 8);
         }
     }
-    let is_router = channel_id == "superagent";
-    let (context_window, effective_soft) = if is_router {
-        (SUPERAGENT_ROUTER_SOFT_BUDGET, None)
-    } else {
-        effective_context_window(driver, model, soft_budget_override)
-    };
+    let (context_window, effective_soft) =
+        effective_context_window(driver, model, soft_budget_override);
     let usage_ratio = (estimated_tokens as f64 / context_window as f64).min(1.0);
     let threshold = auto_compact_threshold.clamp(50, 95);
 
@@ -242,16 +235,7 @@ pub fn compute_channel_budget(
         total_input_tokens: usage.map(|u| u.total_input_tokens).unwrap_or(0),
         total_output_tokens: usage.map(|u| u.total_output_tokens).unwrap_or(0),
         auto_compact_threshold: threshold,
-        budget_kind: if is_router {
-            "router".to_string()
-        } else {
-            "channel".to_string()
-        },
-        model_name: if is_router {
-            String::new()
-        } else {
-            model.trim().to_string()
-        },
+        model_name: model.trim().to_string(),
         soft_context_budget: effective_soft,
     }
 }
@@ -261,7 +245,6 @@ pub fn compute_channel_budget(
 /// Messages at or below `context_floor_id` and system events are ignored.
 #[allow(clippy::too_many_arguments)]
 pub fn compact_channel_messages(
-    channel_id: &str,
     messages: &[ChatMessage],
     existing: Option<&ChannelCompactionSummary>,
     keep_recent: usize,
@@ -295,11 +278,7 @@ pub fn compact_channel_messages(
         for m in messages.iter().filter(|m| m.id > cutoff) {
             active_tokens = active_tokens.saturating_add(estimate_tokens(&m.content) + 8);
         }
-        let window = if channel_id == "superagent" {
-            SUPERAGENT_ROUTER_SOFT_BUDGET
-        } else {
-            effective_context_window(driver, model, soft_budget_override).0
-        };
+        let window = effective_context_window(driver, model, soft_budget_override).0;
         let pct = (active_tokens as f64 / window as f64) * 100.0;
         let total_uncompacted = messages.iter().filter(|m| m.id > cutoff).count();
         if pct < f64::from(threshold_pct.clamp(50, 95))
@@ -323,7 +302,7 @@ pub fn compact_channel_messages(
         summary: summary_text,
         compacted_up_to_message_id: last_id,
         compacted_message_count: prev_count + uncompacted_slice.len(),
-        updated_at_ms: now_ms_chat(),
+        updated_at_ms: now_ms(),
     })
 }
 
@@ -372,6 +351,8 @@ mod tests {
             comparison: None,
             source_message_id: None,
             system_event: None,
+            runs: Vec::new(),
+            project: None,
         }
     }
 
@@ -396,7 +377,7 @@ mod tests {
 
         let compact = |floor: u64| {
             compact_channel_messages(
-                "bot:arch", &msgs, None, 2, "claude", "", 75, true, None, floor,
+                &msgs, None, 2, "claude", "", 75, true, None, floor,
             )
         };
         let compacted = compact(20).expect("7 messages above the floor are eligible");
@@ -421,7 +402,7 @@ mod tests {
         let msgs: Vec<ChatMessage> = (1..=45)
             .map(|i| mk_msg(i, "user", &format!("Decision point number {i}")))
             .collect();
-        let compacted = compact_channel_messages("bot:arch", &msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false, None, 0)
+        let compacted = compact_channel_messages(&msgs, None, 10, "claude", "claude-sonnet-4-6", 75, false, None, 0)
             .expect("should compact when uncompacted >= 40");
         assert_eq!(compacted.compacted_up_to_message_id, 35);
         assert_eq!(compacted.compacted_message_count, 35);
@@ -443,27 +424,12 @@ mod tests {
         assert!(snap.has_summary);
         assert_eq!(snap.compacted_count, 35);
         assert_eq!(snap.message_count, 45);
-        assert_eq!(snap.budget_kind, "channel");
         assert_eq!(snap.model_name, "claude-sonnet-4-6");
     }
 
     #[test]
-    fn superagent_uses_router_budget_and_bot_clamps_soft_budget_downward() {
+    fn a_soft_budget_only_lowers_the_window() {
         let msgs = vec![mk_msg(1, "user", "dispatch this task")];
-        let router = compute_channel_budget(
-            "superagent",
-            &msgs,
-            None,
-            None,
-            "claude",
-            "claude-sonnet-4-6",
-            75,
-            None,
-            0,
-        );
-        assert_eq!(router.budget_kind, "router");
-        assert_eq!(router.context_window, SUPERAGENT_ROUTER_SOFT_BUDGET);
-
         // Soft cap cannot exceed the physical model window (1M for claude-sonnet-4-6).
         let clamped_up = compute_channel_budget(
             "bot:arch",
@@ -493,24 +459,6 @@ mod tests {
         );
         assert_eq!(clamped_down.context_window, 64_000);
         assert_eq!(clamped_down.soft_context_budget, Some(64_000));
-
-        // SuperAgent compacts against its 12k router budget rather than the driver's window.
-        let router_msgs: Vec<ChatMessage> = (1..=12)
-            .map(|i| mk_msg(i, "user", &"a".repeat(3800)))
-            .collect();
-        let router_compacted = compact_channel_messages(
-            "superagent",
-            &router_msgs,
-            None,
-            10,
-            "claude",
-            "claude-sonnet-4-6",
-            75,
-            false,
-            None,
-            0,
-        );
-        assert!(router_compacted.is_some());
     }
 
     #[test]

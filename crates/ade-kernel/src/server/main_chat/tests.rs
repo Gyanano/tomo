@@ -1,0 +1,343 @@
+use super::tools::Tools;
+use super::*;
+use crate::multi_repo::build_pool_router;
+use axum::body::{to_bytes, Body};
+use tower::ServiceExt;
+
+const PORT: u16 = 43_211;
+
+struct Fixture {
+    pool: RepoPool,
+    app: Router,
+    projects: Vec<PathBuf>,
+    _tmp: tempfile::TempDir,
+}
+
+fn git_repo(dir: &FsPath) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("README.md"), "# demo\n").unwrap();
+    let git = |args: &[&str]| {
+        ade_workspace::run_safe_git(dir, ade_proto::GitOpClass::WorktreeLocal, args).unwrap();
+    };
+    git(&["init", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-m", "init"]);
+}
+
+fn mock_bot(id: &str, name: &str) -> BotProfile {
+    let mut bot = crate::settings::default_bots().remove(0);
+    bot.id = id.to_string();
+    bot.name = name.to_string();
+    bot.driver = "mock".to_string();
+    bot.builtin = false;
+    bot.enabled = true;
+    bot
+}
+
+/// Two open projects that share their folder name, and two Bots without a real engine.
+async fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let settings = UserSettings {
+        bots: vec![mock_bot("bot-a", "Ann"), mock_bot("bot-b", "Ben")],
+        chat_groups: vec![crate::settings::ChatGroup {
+            id: "g".to_string(),
+            name: "Team".to_string(),
+            description: String::new(),
+            member_bot_ids: vec!["bot-a".to_string(), "bot-b".to_string()],
+            category_id: None,
+            pinned: false,
+            created_at_ms: 0,
+        }],
+        default_projects_root: tmp.path().join("projects").to_string_lossy().into_owned(),
+        ..UserSettings::default()
+    };
+    let pool = RepoPool::new(
+        "token-0123456789".to_string(),
+        PORT,
+        "code".to_string(),
+        "local-human".to_string(),
+        settings,
+        tmp.path().join("home/config/settings.json"),
+    );
+    let mut projects = Vec::new();
+    for (n, name) in ["shop", "blog"].into_iter().enumerate() {
+        let repo = tmp.path().join(name).join("app");
+        git_repo(&repo);
+        pool.open_or_mount_with_overrides(
+            repo.clone(),
+            false,
+            n == 0,
+            Some(tmp.path().join(format!("state-{name}"))),
+            Some(tmp.path().join(format!("ws-{name}"))),
+        )
+        .await
+        .unwrap();
+        projects.push(std::fs::canonicalize(repo).unwrap());
+    }
+    Fixture { app: build_pool_router(pool.clone()), pool, projects, _tmp: tmp }
+}
+
+impl Fixture {
+    async fn call(&self, method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", format!("127.0.0.1:{PORT}"))
+            .header("content-type", "application/json")
+            .header("x-ade-arbiter-token", "token-0123456789")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = self.app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let raw = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        (status, serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null))
+    }
+
+    async fn say(&self, channel: &str, text: &str) {
+        let uri = format!("/api/v1/chat/channels/{channel}/messages");
+        let (status, body) = self.call("POST", &uri, serde_json::json!({ "content": text })).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    async fn messages(&self, channel: &str) -> Vec<ChatMessage> {
+        let data = self.pool.main_chats.data.lock().await;
+        let store = data.chats.get(channel);
+        store.and_then(|s| s.messages().get(channel)).cloned().unwrap_or_default()
+    }
+
+    async fn idle(&self, channel: &str) {
+        for _ in 0..400 {
+            if !self.pool.main_chats.busy.lock().unwrap().contains(channel) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("'{channel}' did not become idle");
+    }
+
+    fn tools(&self, trust: TrustLevel) -> Tools {
+        Tools {
+            pool: self.pool.clone(),
+            auth: TurnAuth {
+                channel_id: "bot:bot-a".to_string(),
+                bot_id: "bot-a".to_string(),
+                trust,
+                touched: Arc::default(),
+            },
+        }
+    }
+
+    async fn run_view(&self, id: u64) -> serde_json::Value {
+        let (_, state) = self.call("GET", "/api/v1/chat/state", serde_json::Value::Null).await;
+        state["runs"][id.to_string()].clone()
+    }
+}
+
+#[tokio::test]
+async fn a_bot_has_one_chat_for_all_projects_and_it_survives_a_restart() {
+    let f = fixture().await;
+    f.say("bot:bot-a", "first").await;
+    f.idle("bot:bot-a").await;
+    // Another project in front changes nothing about the chat.
+    f.pool.select_active(&f.projects[1].to_string_lossy()).await.unwrap();
+    f.say("bot:bot-a", "second").await;
+    f.idle("bot:bot-a").await;
+
+    let (_, state) = f.call("GET", "/api/v1/chat/state", serde_json::Value::Null).await;
+    let texts: Vec<&str> = state["messages"]["bot:bot-a"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts.len(), 4);
+    assert_eq!((texts[0], texts[2]), ("first", "second"));
+    assert!(texts[3].contains("User: first"), "a new session gets the history: {}", texts[3]);
+    assert!(state["runs"].as_object().unwrap().is_empty(), "talking starts no task");
+
+    let again = MainChats::load(&f.pool.settings_path);
+    let data = again.data.lock().await;
+    assert_eq!(data.chats["bot:bot-a"].messages()["bot:bot-a"].len(), 4);
+}
+
+#[tokio::test]
+async fn messages_sent_during_a_turn_are_answered_next() {
+    let f = fixture().await;
+    f.say("bot:bot-a", "one").await;
+    f.say("bot:bot-a", "two").await;
+    f.say("bot:bot-a", "three").await;
+    f.idle("bot:bot-a").await;
+    let all = f.messages("bot:bot-a").await;
+    let answers: Vec<&ChatMessage> = all.iter().filter(|m| m.role == ChatRole::Bot).collect();
+    let words: String = answers.iter().map(|m| m.content.as_str()).collect();
+    for text in ["one", "two", "three"] {
+        assert!(words.contains(text));
+    }
+    assert!(f.pool.main_chats.data.lock().await.index.waiting.is_empty());
+}
+
+#[tokio::test]
+async fn a_group_is_answered_by_the_mentioned_bot_or_its_first_member() {
+    let f = fixture().await;
+    f.say("group:g", "hello").await;
+    f.idle("group:g").await;
+    f.say("group:g", "@Ben and you?").await;
+    f.idle("group:g").await;
+    let all = f.messages("group:g").await;
+    let who: Vec<Option<&str>> = all.iter().map(|m| m.bot_id.as_deref()).collect();
+    assert_eq!(who, [None, Some("bot-a"), None, Some("bot-b")]);
+    let (status, _) = f
+        .call("POST", "/api/v1/chat/channels/superagent/messages", serde_json::json!({ "content": "x" }))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "the former main Bot is gone");
+}
+
+#[tokio::test]
+async fn one_chat_runs_tasks_in_two_projects_and_hears_back() {
+    let f = fixture().await;
+    let tools = f.tools(TrustLevel::InternalDerived);
+    let listed = tools.call("list_projects", serde_json::json!({})).await.unwrap();
+    let names: Vec<&str> =
+        listed["projects"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["shop/app", "blog/app"], "projects with one folder name stay apart");
+    let unclear = serde_json::json!({ "title": "t", "prompt": "p", "project": "app" });
+    assert!(tools.call("start_task", unclear).await.unwrap_err().contains("shop/app"));
+
+    for (project, title) in [("shop/app", "Add a cart"), ("blog", "Fix the feed")] {
+        let args = serde_json::json!({ "title": title, "prompt": "Do it.", "project": project });
+        tools.call("start_task", args).await.unwrap();
+    }
+    assert_eq!(*tools.auth.touched.lock().unwrap(), [1, 2]);
+    assert_eq!(f.run_view(1).await["project"], "shop/app");
+    assert_eq!(f.run_view(2).await["repo_path"], f.projects[1].to_string_lossy().as_ref());
+
+    let watcher = tokio::spawn(runs::watch(f.pool.clone()));
+    for _ in 0..600 {
+        let told = f.messages("bot:bot-a").await.iter().flat_map(|m| m.runs.clone()).collect::<BTreeSet<_>>();
+        if told == BTreeSet::from([1, 2]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    watcher.abort();
+    let words: String = f.messages("bot:bot-a").await.iter().map(|m| m.content.clone()).collect();
+    assert!(words.contains("Add a cart") && words.contains("Fix the feed"), "{words}");
+    assert!(f.pool.main_chats.data.lock().await.index.reports.is_empty());
+    assert_ne!(f.run_view(1).await["status"], "working");
+
+    let sent = tools
+        .call("send_to_task", serde_json::json!({ "task": "t1", "message": "Also a coupon field." }))
+        .await
+        .unwrap();
+    assert_eq!(sent["task"], "t1", "the same task goes on");
+    assert_eq!(f.pool.main_chats.data.lock().await.index.runs.len(), 2);
+}
+
+#[tokio::test]
+async fn a_job_without_a_project_runs_in_a_folder_of_its_own() {
+    let f = fixture().await;
+    // Opened beforehand with folders of its own, so the test leaves the real home alone.
+    let tmp = f._tmp.path();
+    let jobs = tmp.join("projects/tomo-jobs");
+    git_repo(&jobs);
+    let (state, ws) = (tmp.join("state-jobs"), tmp.join("ws-jobs"));
+    f.pool
+        .open_or_mount_with_overrides(jobs, false, false, Some(state), Some(ws))
+        .await
+        .unwrap();
+    let tools = f.tools(TrustLevel::InternalDerived);
+    let args = serde_json::json!({ "title": "Compare tools", "prompt": "Research." });
+    tools.call("start_task", args).await.unwrap();
+    let path = f.run_view(1).await["repo_path"].as_str().unwrap().to_string();
+    assert!(path.ends_with("projects/tomo-jobs"), "{path}");
+    let active = f.pool.active_repo_path().await;
+    assert_eq!(active, f.projects[0].to_string_lossy(), "the user's project stays in front");
+}
+
+#[tokio::test]
+async fn limits_of_a_bot_hold_in_its_main_chat() {
+    let f = fixture().await;
+    f.pool.settings.write().await.bots[0].allowed_repo_paths =
+        vec![f.projects[0].to_string_lossy().into_owned()];
+    let tools = f.tools(TrustLevel::InternalDerived);
+    let listed = tools.call("list_projects", serde_json::json!({})).await.unwrap();
+    assert_eq!(listed["projects"].as_array().unwrap().len(), 1);
+    let args = serde_json::json!({ "title": "t", "prompt": "p", "project": "blog" });
+    assert!(tools.call("start_task", args).await.is_err());
+    assert!(tools.call("create_project", serde_json::json!({ "name": "new" })).await.is_err());
+
+    let tainted = f.tools(TrustLevel::UntrustedExternal);
+    let bot = serde_json::json!({ "name": "X", "role": "r", "instructions": "i" });
+    assert!(tainted.call("create_bot", bot).await.is_err(), "outside text creates no Bot");
+}
+
+#[tokio::test]
+async fn tools_need_the_token_of_a_running_turn() {
+    let f = fixture().await;
+    let list = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+    let (status, _) = f.call("POST", "/api/v1/internal/main/nope/mcp", list.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let auth = f.tools(TrustLevel::InternalDerived).auth;
+    f.pool.main_chats.tokens.lock().unwrap().insert("live".to_string(), auth);
+    let (status, body) = f.call("POST", "/api/v1/internal/main/live/mcp", list).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn new_forgets_and_restore_brings_back() {
+    let f = fixture().await;
+    f.say("bot:bot-a", "the code is 42").await;
+    f.idle("bot:bot-a").await;
+    let body = serde_json::json!({ "channel_id": "bot:bot-a", "command": "new" });
+    let (status, reset) = f.call("POST", "/api/v1/chat/reset", body).await;
+    assert_eq!(status, StatusCode::OK);
+    f.say("bot:bot-a", "what was it").await;
+    f.idle("bot:bot-a").await;
+    let last = f.messages("bot:bot-a").await.pop().unwrap();
+    assert!(!last.content.contains("42"));
+
+    let id = reset["reset_message"]["id"].clone();
+    let body = serde_json::json!({ "channel_id": "bot:bot-a", "message_id": id });
+    let (status, _) = f.call("POST", "/api/v1/chat/restore-context", body).await;
+    assert_eq!(status, StatusCode::OK);
+    f.say("bot:bot-a", "and now").await;
+    f.idle("bot:bot-a").await;
+    let last = f.messages("bot:bot-a").await.pop().unwrap();
+    assert!(last.content.contains("42"));
+}
+
+#[tokio::test]
+async fn old_chats_of_all_projects_move_into_the_main_chats_once() {
+    let f = fixture().await;
+    let home = f.pool.settings_path.parent().unwrap().parent().unwrap().to_path_buf();
+    let write = |project: &str, at: u64| {
+        let dir = home.join("state").join(format!("{project}-0a1b2c"));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The former main Bot is no channel anymore, so its chat is written as plain JSON.
+        let message = |id: u64, role: &str, bot: Option<&str>, text: &str| {
+            serde_json::json!({
+                "id": id, "channel_id": "superagent", "role": role, "bot_id": bot,
+                "author_name": "x", "content": text, "created_at_ms": at + id,
+            })
+        };
+        let chat = serde_json::json!({
+            "next_message_id": 3,
+            "messages": { "superagent": [
+                message(1, "user", None, &format!("ask {project}")),
+                message(2, "bot", Some("bot-b"), &format!("done {project}")),
+            ] }
+        });
+        std::fs::write(dir.join("chat.json"), chat.to_string()).unwrap();
+        dir
+    };
+    let late = write("shop", 200);
+    write("blog", 100);
+    import::import_old_chats(&f.pool).await;
+    import::import_old_chats(&f.pool).await;
+    let all = f.messages("bot:bot-b").await;
+    let texts: Vec<&str> = all.iter().map(|m| m.content.as_str()).collect();
+    assert_eq!(texts, ["ask blog", "done blog", "ask shop", "done shop"], "in order of time, once");
+    assert_eq!(all[0].project.as_deref(), Some("blog"));
+    assert!(late.join("chat.json").is_file() && late.join("chat.before-main-chat.json").is_file());
+}

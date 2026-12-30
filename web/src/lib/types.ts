@@ -704,8 +704,6 @@ export interface PreferencesPageData {
   switches?: PolicySwitches;
 }
 
-export type SuperAgentRouterMode = "auto" | "rule_only";
-
 export type ChatRole = "user" | "superagent" | "bot";
 
 export type DispatchMode =
@@ -833,6 +831,10 @@ export interface ChatMessage {
   source_message_id?: number;
   /** Set on slash command feedback cards. Such messages never enter a model prompt. */
   system_event?: ChatSystemEvent | null;
+  /** Tasks that this message started, continued or reports on. */
+  runs?: number[];
+  /** Project whose old chat the message comes from. */
+  project?: string;
 }
 
 export type ContextResetCommand = "new" | "clear";
@@ -855,7 +857,20 @@ export type ChatSystemEvent =
       restored: boolean;
     }
   | { kind: "context_restored"; restored_from_message_id: number }
-  | { kind: "remembered"; bot_id: string; note: string };
+  | { kind: "remembered"; bot_id: string; note: string }
+  | {
+      kind: "turn_failed";
+      reason:
+        | "rate_limited"
+        | "auth_expired"
+        | "start_failed"
+        | "stopped"
+        | "failed"
+        | string;
+      detail: string;
+      message_ids: number[];
+    }
+  | { kind: "schedule_started"; name: string };
 
 export type ActionProposalKind =
   | {
@@ -892,6 +907,8 @@ export interface ActionProposalRecord {
   /** Why the last confirmation failed. The proposal stays pending in that case. */
   error?: string | null;
   created_at_ms: number;
+  /** Project the proposal belongs to. */
+  repo_path?: string;
 }
 
 export interface SpecialistSpec {
@@ -914,11 +931,57 @@ export interface BotProposalRecord {
   created_bot_id?: string | null;
   creator_bot_id?: string | null;
   created_at_ms: number;
+  /** Project the proposal belongs to. */
+  repo_path?: string;
+}
+
+export type RunStatus = "working" | "needs_you" | "done" | "failed" | "stopped";
+
+/** A task in some project that a main chat started. */
+export interface ChatRun {
+  id: number;
+  channel_id: string;
+  /** Bot that reports about the task. */
+  bot_id: string;
+  /** Bot that leads the task. */
+  lead_bot_id: string;
+  repo_path: string;
+  project: string;
+  title: string;
+  work_item_id: number;
+  attempt_id: number;
+  created_at_ms: number;
+  status: RunStatus;
+  /** Set with `needs_you`. */
+  reason:
+    | "question"
+    | "checks"
+    | "conflict"
+    | "merge"
+    | "untrusted"
+    | "interrupted"
+    | "review"
+    | string
+    | null;
+  merged: boolean;
+  changed_files: number;
+  failed_check_by: string | null;
+  team: Array<{
+    attempt_id: number;
+    bot_id: string | null;
+    title: string;
+    state: string;
+  }>;
+}
+
+/** The turn a Bot runs in a chat right now. */
+export interface ChatLiveTurn {
+  bot_id: string;
+  started_at_ms: number;
+  activity: string;
 }
 
 export interface ChatStateResponse {
-  superagent_router_mode: SuperAgentRouterMode;
-  superagent_auto_dispatch: boolean;
   chat_categories: ChatCategory[];
   chat_groups: ChatGroup[];
   bot_category_map: Record<string, string>;
@@ -929,34 +992,15 @@ export interface ChatStateResponse {
   /** Last message ID excluded from each channel's context by `/new` or `/clear`. */
   channel_context_floor?: Record<string, number>;
   action_proposals?: ActionProposalRecord[];
+  live: Record<string, ChatLiveTurn>;
+  /** Messages that wait for the running turn to end. */
+  queued: Record<string, number[]>;
+  runs: Record<string, ChatRun>;
 }
 
 export interface SendChatMessageBody {
   content: string;
-  router_mode?: SuperAgentRouterMode;
-  auto_dispatch?: boolean;
-  force_mock?: boolean;
   attachments?: ChatAttachmentRef[];
-  repo_path?: string;
-  /** Lets `cancelChatMessage` stop this request while the reply is still running. */
-  client_request_id?: string;
-}
-
-export interface CancelChatMessageResponse {
-  ok: boolean;
-  cancelled?: boolean;
-}
-
-export interface SendChatMessageResponse {
-  ok: boolean;
-  user_message: ChatMessage;
-  reply_messages: ChatMessage[];
-}
-
-export interface ConfirmChatResponse {
-  ok: boolean;
-  message: ChatMessage;
-  reply_messages: ChatMessage[];
 }
 
 export interface UpdateChatOrganizationBody {
@@ -965,8 +1009,6 @@ export interface UpdateChatOrganizationBody {
   bot_category_map?: Record<string, string>;
   bot_order?: string[];
   pinned_channel_ids?: string[];
-  superagent_router_mode?: SuperAgentRouterMode;
-  superagent_auto_dispatch?: boolean;
 }
 export type WsStatus = "connected" | "reconnecting" | "offline";
 export type ThemeMode = "dark" | "light" | "system";
@@ -1345,7 +1387,6 @@ export interface ContextBudgetSnapshot {
   total_input_tokens: number;
   total_output_tokens: number;
   auto_compact_threshold: number;
-  budget_kind?: "router" | "channel" | string;
   model_name?: string;
   soft_context_budget?: number | null;
 }
@@ -1377,7 +1418,6 @@ export interface RestoreChatContextResponse {
 export interface ActionProposalResponse {
   ok: boolean;
   proposal: ActionProposalRecord | null;
-  chat_state: ChatStateResponse;
 }
 
 export interface GlobalSearchHit {
@@ -1434,8 +1474,6 @@ export interface UserSettings {
   default_verify_args: string[];
   workflows: WorkflowPreset[];
   bots?: BotProfile[];
-  superagent_router_mode?: SuperAgentRouterMode;
-  superagent_auto_dispatch?: boolean;
   chat_categories?: ChatCategory[];
   chat_groups?: ChatGroup[];
   bot_category_map?: Record<string, string>;
@@ -1447,7 +1485,6 @@ export interface UserSettings {
 export interface AutomationSettings {
   turn_idle_timeout_mins: number;
   turn_max_hours: number;
-  planner: boolean;
   preflight: boolean;
   auto_merge: boolean;
 }
@@ -1455,7 +1492,6 @@ export interface AutomationSettings {
 export const DEFAULT_AUTOMATION: AutomationSettings = {
   turn_idle_timeout_mins: 30,
   turn_max_hours: 8,
-  planner: false,
   preflight: false,
   auto_merge: true,
 };

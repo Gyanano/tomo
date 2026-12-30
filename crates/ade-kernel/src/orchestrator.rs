@@ -1,7 +1,7 @@
 mod autonomy_ops;
 mod budget_ops;
 mod delegation_ops;
-mod interruption_ops;
+pub(crate) mod interruption_ops;
 #[cfg(test)]
 mod interruption_ops_tests;
 mod merge_ops;

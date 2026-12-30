@@ -430,149 +430,6 @@ impl SearchIndex {
 
         Ok(hits)
     }
-
-    /// Natural-language recall helper for SuperAgent routing: runs direct search first and, when
-    /// fewer than `limit` hits are found, extracts salient ASCII/CJK terms from the sentence and
-    /// ranks deduplicated hits by multi-term overlap, BM25 score, and recency.
-    pub fn recall_relevant(&self, raw_query: &str, limit: usize) -> Result<Vec<SearchHit>, String> {
-        let max_hits = limit.clamp(1, 50);
-        let mut by_id: std::collections::HashMap<String, (usize, f64, SearchHit)> =
-            std::collections::HashMap::new();
-
-        for hit in self.search(raw_query, None, None, max_hits)? {
-            by_id
-                .entry(hit.doc_id.clone())
-                .and_modify(|entry| {
-                    entry.0 += 1;
-                    entry.1 = entry.1.max(hit.score);
-                })
-                .or_insert_with(|| (2, hit.score, hit));
-        }
-
-        if by_id.len() < max_hits {
-            for term in extract_recall_terms(raw_query) {
-                for hit in self.search(&term, None, None, max_hits)? {
-                    by_id
-                        .entry(hit.doc_id.clone())
-                        .and_modify(|entry| {
-                            entry.0 += 1;
-                            entry.1 += hit.score;
-                        })
-                        .or_insert_with(|| (1, hit.score, hit));
-                }
-            }
-        }
-
-        let mut ranked: Vec<(usize, f64, SearchHit)> = by_id.into_values().collect();
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-                .then_with(|| b.2.updated_at_ms.cmp(&a.2.updated_at_ms))
-        });
-        Ok(ranked.into_iter().take(max_hits).map(|(_, _, h)| h).collect())
-    }
-}
-
-fn is_cjk_char(ch: char) -> bool {
-    matches!(
-        ch as u32,
-        0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
-    )
-}
-
-fn is_recall_stopword(term: &str) -> bool {
-    matches!(
-        term.to_ascii_lowercase().as_str(),
-        "the"
-            | "and"
-            | "for"
-            | "with"
-            | "that"
-            | "this"
-            | "what"
-            | "which"
-            | "from"
-            | "have"
-            | "just"
-            | "last"
-            | "about"
-            | "刚才"
-            | "刚刚"
-            | "一下"
-            | "什么"
-            | "怎么"
-            | "那个"
-            | "这个"
-            | "可以"
-            | "帮我"
-            | "我们"
-            | "现在"
-            | "哪些"
-            | "最后"
-            | "还是"
-            | "有没有"
-            | "请帮"
-            | "一下吧"
-            | "改的"
-            | "动了"
-    )
-}
-
-fn push_recall_term(terms: &mut Vec<String>, seen: &mut HashSet<String>, candidate: &str) {
-    if terms.len() >= 6 {
-        return;
-    }
-    let cleaned = candidate.trim();
-    let len = cleaned.chars().count();
-    if len < 2 || is_recall_stopword(cleaned) {
-        return;
-    }
-    let key = cleaned.to_ascii_lowercase();
-    if seen.insert(key) {
-        terms.push(cleaned.to_string());
-    }
-}
-
-/// Extracts up to 6 salient ASCII/CJK terms from a natural-language sentence for FTS recall.
-pub fn extract_recall_terms(raw: &str) -> Vec<String> {
-    let mut terms: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    let chars: Vec<char> = raw.chars().collect();
-    let mut i = 0usize;
-    while i < chars.len() && terms.len() < 6 {
-        let ch = chars[i];
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            let start = i;
-            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-                i += 1;
-            }
-            let tok: String = chars[start..i].iter().collect();
-            push_recall_term(&mut terms, &mut seen, &tok);
-        } else if is_cjk_char(ch) {
-            let start = i;
-            while i < chars.len() && is_cjk_char(chars[i]) {
-                i += 1;
-            }
-            let run: Vec<char> = chars[start..i].to_vec();
-            // Split long CJK phrases into compact 2-char/3-char segments and skip trivial fillers.
-            if run.len() <= 3 {
-                let seg: String = run.iter().collect();
-                push_recall_term(&mut terms, &mut seen, &seg);
-            } else {
-                let mut pos = 0usize;
-                while pos + 2 <= run.len() && terms.len() < 6 {
-                    let take = if run.len() - pos == 3 { 3 } else { 2 };
-                    let seg: String = run[pos..pos + take].iter().collect();
-                    push_recall_term(&mut terms, &mut seen, &seg);
-                    pos += take;
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    terms
 }
 
 #[cfg(test)]
@@ -636,47 +493,11 @@ mod tests {
     }
 
     #[test]
-    fn recall_relevant_matches_cjk_and_ascii_terms_from_sentence() {
-        let mut idx = SearchIndex::open_in_memory().unwrap();
-        let docs = vec![
-            doc(
-                "wi:12",
-                "work_item",
-                "#12 Auth middleware refactor",
-                "阿克 Updated auth middleware and token refresh files: src/auth.rs",
-                "bot-arch",
-            ),
-            doc(
-                "chat:99",
-                "chat_message",
-                "superagent · user",
-                "我们之前定好接口返回 401 统一走重试逻辑",
-                "",
-            ),
-            doc(
-                "botfile:ui:notes.md",
-                "bot_file",
-                "小艺 · notes.md",
-                "Sidebar padding and color palette notes",
-                "bot-ui",
-            ),
-        ];
-        idx.sync_documents(&docs).unwrap();
-
-        let hits = idx
-            .recall_relevant("刚才阿克改的那个 auth 接口动了哪些文件", 5)
-            .unwrap();
-        assert!(!hits.is_empty());
-        assert_eq!(hits[0].doc_id, "wi:12");
-        assert!(hits.iter().any(|h| h.doc_id == "chat:99"));
-    }
-
-    #[test]
     fn make_snippet_and_recall_handle_unicode_lowercase_expansion() {
         let mut idx = SearchIndex::open_in_memory().unwrap();
         let body = format!("{} needle", "İ".repeat(40));
         idx.sync_documents(&[doc("u1", "chat_message", "Unicode", &body, "")]).unwrap();
-        let hits = idx.recall_relevant("needle", 5).unwrap();
+        let hits = idx.search("needle", None, None, 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("needle"));
     }
@@ -708,7 +529,7 @@ mod tests {
         let mut d = doc("chat:42", "chat_message", "superagent", "ExternalAlpha summary", "");
         d.trust = "untrusted_external".into();
         idx.sync_documents(&[d]).unwrap();
-        let hits = idx.recall_relevant("ExternalAlpha", 5).unwrap();
+        let hits = idx.search("ExternalAlpha", None, None, 5).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].trust.as_deref(), Some("untrusted_external"));
     }

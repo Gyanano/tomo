@@ -307,7 +307,7 @@ export function buildActivityFeed(
   const visible = new Set(getAllWorkItemsList(views).map((wi) => wi.id));
   const out: FeedEvent[] = [];
 
-  for (const intent of collectTaskIntents(chatState)) {
+  for (const intent of collectTaskIntents(chatState, views.repo_path)) {
     const workItemIds = intent.workItemIds.filter((id) => visible.has(id));
     if (workItemIds.length === 0) continue;
     if (intent.source) {
@@ -331,7 +331,7 @@ export function buildActivityFeed(
       seq: -1,
       workItemIds,
       attemptIds: [],
-      detail: intent.understanding,
+      detail: intent.reply.content,
       message: intent.reply,
     });
   }

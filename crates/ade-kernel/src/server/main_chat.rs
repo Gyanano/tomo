@@ -1,0 +1,596 @@
+//! The main chat of each Bot: one long conversation that belongs to no project.
+//!
+//! A Bot answers here from its own folder with a session that continues over messages and restarts.
+//! Work on a project runs as a task in that project's kernel. This module starts such tasks for the
+//! Bot, watches them, and wakes the Bot with a report when one finishes or needs the user.
+
+mod import;
+mod runs;
+mod tools;
+mod turn;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, Mutex, MutexGuard};
+
+use super::*;
+use crate::chat::{validate_channel_id, ChatStore};
+use crate::multi_repo::RepoPool;
+
+pub(crate) use runs::start_scheduled_task;
+use runs::{RunView, TaskRun};
+pub(crate) use tools::{main_chat_mcp_route, main_chat_tool_route};
+
+/// Tasks kept in the index. Older ones that ended are forgotten here; their project keeps them.
+const MAX_RUNS: usize = 400;
+
+/// Session of one Bot in one channel.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ChatSession {
+    #[serde(default)]
+    session: Option<SessionRef>,
+    /// Newest message the Bot has seen.
+    #[serde(default)]
+    seen: u64,
+    /// Digest of the persona and memory that the session was given.
+    #[serde(default)]
+    context: String,
+    /// The Bot read a report that contains text from an outside source.
+    #[serde(default)]
+    tainted: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Index {
+    #[serde(default)]
+    next_run: u64,
+    #[serde(default)]
+    runs: BTreeMap<u64, TaskRun>,
+    /// Keyed by channel, Bot and driver.
+    #[serde(default)]
+    sessions: BTreeMap<String, ChatSession>,
+    /// Messages of the user that no Bot has answered yet.
+    #[serde(default)]
+    waiting: BTreeMap<String, Vec<u64>>,
+    /// Tasks whose news the Bot has not told the user yet.
+    #[serde(default)]
+    reports: BTreeMap<String, Vec<u64>>,
+    #[serde(default)]
+    imported: bool,
+}
+
+struct Data {
+    chats: BTreeMap<String, ChatStore>,
+    index: Index,
+}
+
+/// A turn that runs now.
+#[derive(Clone)]
+struct Live {
+    bot_id: String,
+    started_at_ms: u64,
+    activity: String,
+    /// Messages of the user that this turn answers.
+    answering: Vec<u64>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Serialize)]
+struct LiveView {
+    bot_id: String,
+    started_at_ms: u64,
+    activity: String,
+}
+
+/// What the tools of a running turn may act for.
+#[derive(Clone)]
+struct TurnAuth {
+    channel_id: String,
+    bot_id: String,
+    trust: TrustLevel,
+    /// Tasks started or continued in this turn.
+    touched: Arc<std::sync::Mutex<Vec<u64>>>,
+}
+
+pub struct MainChats {
+    /// Inside the settings directory, which no sandboxed turn can read.
+    dir: PathBuf,
+    /// Attachments. Turns read them here, so they live outside `dir`.
+    files: PathBuf,
+    data: Mutex<Data>,
+    live: std::sync::Mutex<BTreeMap<String, Live>>,
+    busy: std::sync::Mutex<BTreeSet<String>>,
+    tokens: std::sync::Mutex<BTreeMap<String, TurnAuth>>,
+    views: std::sync::Mutex<BTreeMap<u64, RunView>>,
+    pub(crate) events: broadcast::Sender<String>,
+}
+
+type HttpError = (StatusCode, String);
+
+fn internal(e: String) -> HttpError {
+    (StatusCode::INTERNAL_SERVER_ERROR, e)
+}
+
+fn chat_file(channel_id: &str) -> String {
+    format!("{}.json", channel_id.replace(':', "-"))
+}
+
+fn session_key(channel_id: &str, bot: &BotProfile) -> String {
+    format!("{channel_id}|{}|{}", bot.id, bot.driver)
+}
+
+impl MainChats {
+    pub fn load(settings_path: &FsPath) -> Self {
+        let config = settings_path.parent().unwrap_or(FsPath::new("."));
+        let home = config.parent().unwrap_or(config);
+        let dir = config.join("chats");
+        let mut chats = BTreeMap::new();
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let channel = name
+                .strip_suffix(".json")
+                .and_then(|n| n.split_once('-'))
+                .map(|(kind, id)| format!("{kind}:{id}"));
+            if let Some(channel) = channel.filter(|c| validate_channel_id(c).is_ok()) {
+                chats.insert(channel, ChatStore::load(entry.path()));
+            }
+        }
+        let index = std::fs::read(dir.join("index.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            dir,
+            files: home.join("chat-files"),
+            data: Mutex::new(Data { chats, index }),
+            live: std::sync::Mutex::default(),
+            busy: std::sync::Mutex::default(),
+            tokens: std::sync::Mutex::default(),
+            views: std::sync::Mutex::default(),
+            events: broadcast::channel(256).0,
+        }
+    }
+
+    fn changed(&self) {
+        let _ = self.events.send("main_chat".to_string());
+    }
+
+    fn save_index(&self, data: &mut MutexGuard<'_, Data>) -> Result<(), String> {
+        while data.index.runs.len() > MAX_RUNS {
+            let oldest = data.index.runs.iter().find(|(_, r)| r.is_over()).map(|(id, _)| *id);
+            let Some(id) = oldest else { break };
+            data.index.runs.remove(&id);
+        }
+        let raw = serde_json::to_vec_pretty(&data.index).map_err(|e| e.to_string())?;
+        let dir = crate::memory::ensure_private_dir(&self.dir)?;
+        crate::memory::write_regular_atomic(&dir, "index.json", &raw)
+    }
+
+    fn chat<'a>(&self, data: &'a mut Data, channel_id: &str) -> Result<&'a mut ChatStore, String> {
+        if !data.chats.contains_key(channel_id) {
+            let dir = crate::memory::ensure_private_dir(&self.dir)?;
+            let store = ChatStore::load(dir.join(chat_file(channel_id)));
+            data.chats.insert(channel_id.to_string(), store);
+        }
+        data.chats
+            .get_mut(channel_id)
+            .ok_or_else(|| "the chat is not available".to_string())
+    }
+
+    /// Messages of all chats, for the search.
+    pub(crate) async fn all_messages(&self) -> Vec<ChatMessage> {
+        let data = self.data.lock().await;
+        let lists = data.chats.values().flat_map(|store| store.messages().values());
+        lists.flatten().filter(|m| m.system_event.is_none()).cloned().collect()
+    }
+
+    fn live_views(&self) -> BTreeMap<String, LiveView> {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter()
+            .map(|(channel, l)| {
+                let view = LiveView {
+                    bot_id: l.bot_id.clone(),
+                    started_at_ms: l.started_at_ms,
+                    activity: l.activity.clone(),
+                };
+                (channel.clone(), view)
+            })
+            .collect()
+    }
+
+    fn cancel_turn(&self, channel_id: &str) -> bool {
+        let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(turn) = live.get(channel_id) else {
+            return false;
+        };
+        turn.cancel.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// Waits until the turns noticed that the server stops. Their messages stay unanswered and are
+    /// picked up at the next start.
+    pub(crate) async fn settle(&self, limit: Duration) {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if self.live.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Bots of a channel that can answer: the Bot itself, or the enabled members of a group.
+fn channel_bots(settings: &UserSettings, channel_id: &str) -> Result<Vec<BotProfile>, HttpError> {
+    validate_channel_id(channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    crate::chat::resolve_channel_candidates(channel_id, &settings.bots, &settings.chat_groups)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))
+}
+
+/// Bots that answer `text`: the mentioned members of a group, or its first one that can run.
+fn addressed_bots(bots: &[BotProfile], installed: &[String], text: &str) -> Vec<BotProfile> {
+    let mentioned = crate::chat::mentioned_bots(text, bots);
+    if !mentioned.is_empty() {
+        return mentioned;
+    }
+    let runs = |b: &&BotProfile| installed.contains(&b.driver) || b.driver == "mock";
+    bots.iter().find(runs).or(bots.first()).cloned().into_iter().collect()
+}
+
+#[derive(Debug, Serialize)]
+struct MainChatState {
+    #[serde(flatten)]
+    chat: ChatStateResponse,
+    live: BTreeMap<String, LiveView>,
+    /// Messages that wait for the running turn to end.
+    queued: BTreeMap<String, Vec<u64>>,
+    runs: BTreeMap<u64, RunView>,
+}
+
+async fn state_of(pool: &RepoPool) -> MainChatState {
+    let main = &pool.main_chats;
+    let settings = pool.settings.read().await.clone();
+    let mut chat = ChatStateResponse {
+        chat_categories: settings.chat_categories.clone(),
+        chat_groups: settings.chat_groups.clone(),
+        bot_category_map: settings.bot_category_map.clone(),
+        pinned_channel_ids: settings.pinned_channel_ids.clone(),
+        messages: BTreeMap::new(),
+        channel_budgets: BTreeMap::new(),
+        bot_proposals: Vec::new(),
+        channel_context_floor: BTreeMap::new(),
+        action_proposals: Vec::new(),
+    };
+    // Proposals belong to a project, but the user decides on all of them in one place.
+    for entry in pool.open_entries().await {
+        let store = entry.state.chat_store.lock().await;
+        chat.bot_proposals.extend(store.bot_proposals().iter().cloned());
+        chat.action_proposals
+            .extend(store.action_proposals().iter().cloned().map(|mut p| {
+                p.repo_path = Some(entry.repo_path.clone());
+                p
+            }));
+    }
+    let data = main.data.lock().await;
+    for (channel, store) in &data.chats {
+        let messages = store.messages().get(channel).cloned().unwrap_or_default();
+        let (driver, model, soft) = resolve_channel_driver_and_model(&settings, channel);
+        let budget = compute_channel_budget(
+            channel,
+            &messages,
+            store.channel_summary(channel),
+            store.channel_token_usage(channel),
+            &driver,
+            &model,
+            settings.context_compaction_threshold,
+            soft,
+            store.context_floor(channel),
+        );
+        chat.channel_budgets.insert(channel.clone(), budget);
+        let floor = store.context_floor(channel);
+        if floor > 0 {
+            chat.channel_context_floor.insert(channel.clone(), floor);
+        }
+        chat.messages.insert(channel.clone(), messages);
+    }
+    let live = main.live_views();
+    let mut queued = BTreeMap::new();
+    for (channel, turn) in main.live.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let waiting = data.index.waiting.get(channel).into_iter().flatten();
+        let ids: Vec<u64> = waiting.copied().filter(|id| !turn.answering.contains(id)).collect();
+        if !ids.is_empty() {
+            queued.insert(channel.clone(), ids);
+        }
+    }
+    let views = main.views.lock().unwrap_or_else(|e| e.into_inner());
+    let runs = data
+        .index
+        .runs
+        .values()
+        .map(|run| {
+            let view = views.get(&run.id).cloned().unwrap_or_else(|| run.last_known_view());
+            (run.id, view)
+        })
+        .collect();
+    MainChatState { chat, live, queued, runs }
+}
+
+pub(crate) async fn get_state(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+) -> Result<Response, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    Ok(Json(state_of(&pool).await).into_response())
+}
+
+pub(crate) async fn post_message(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Path(channel_id): Path<String>,
+    Json(req): Json<PostChatMessageRequest>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    if pool.shutting_down.load(Ordering::SeqCst) {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "server is shutting down".to_string()));
+    }
+    let bots = channel_bots(&*pool.settings.read().await, &channel_id)?;
+    if bots.is_empty() {
+        return Err((StatusCode::CONFLICT, "no enabled Bot is in this chat".to_string()));
+    }
+    let content = req.content.trim();
+    if content.is_empty() && req.attachments.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "content must not be empty".to_string()));
+    }
+    if content.len() > MAX_CHAT_MESSAGE_BYTES || content.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("content must be <= {MAX_CHAT_MESSAGE_BYTES} bytes without NUL bytes"),
+        ));
+    }
+    if req.attachments.len() > MAX_CHAT_ATTACHMENTS_PER_MSG {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("too many attachments (max {MAX_CHAT_ATTACHMENTS_PER_MSG})"),
+        ));
+    }
+    let main = pool.main_chats.clone();
+    let attachments = req
+        .attachments
+        .iter()
+        .map(|a| verify_attachment_metadata(&main.files, a))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let message = {
+        let mut data = main.data.lock().await;
+        let store = main.chat(&mut data, &channel_id).map_err(internal)?;
+        let message = store.append_message_with_attachments(
+            channel_id.clone(),
+            ChatRole::User,
+            None,
+            pool.human_principal.clone(),
+            content.to_string(),
+            now_ms(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            false,
+            attachments,
+        );
+        store.save().map_err(internal)?;
+        let waiting = data.index.waiting.entry(channel_id.clone()).or_default();
+        waiting.push(message.id);
+        main.save_index(&mut data).map_err(internal)?;
+        message
+    };
+    main.changed();
+    turn::wake(&pool, &channel_id);
+    Ok(Json(serde_json::json!({ "ok": true, "user_message": message })))
+}
+
+/// Stops the running turn of a chat.
+pub(crate) async fn stop_turn(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Path(channel_id): Path<String>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    let cancelled = pool.main_chats.cancel_turn(&channel_id);
+    Ok(Json(serde_json::json!({ "ok": true, "cancelled": cancelled })))
+}
+
+/// Answers the messages again whose turn failed or was stopped.
+pub(crate) async fn retry_turn(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Path(channel_id): Path<String>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    channel_bots(&*pool.settings.read().await, &channel_id)?;
+    let main = &pool.main_chats;
+    {
+        let mut data = main.data.lock().await;
+        let store = main.chat(&mut data, &channel_id).map_err(internal)?;
+        let ids = store.take_failed_turn(&channel_id).ok_or_else(|| {
+            (StatusCode::CONFLICT, "there is nothing to try again".to_string())
+        })?;
+        store.save().map_err(internal)?;
+        let waiting = data.index.waiting.entry(channel_id.clone()).or_default();
+        let mut all: BTreeSet<u64> = waiting.drain(..).collect();
+        all.extend(ids);
+        waiting.extend(all);
+        main.save_index(&mut data).map_err(internal)?;
+    }
+    main.changed();
+    turn::wake(&pool, &channel_id);
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Changes what a chat remembers. The next turn starts a new session from what is left.
+async fn change_context(
+    pool: &RepoPool,
+    headers: &HeaderMap,
+    channel_id: &str,
+    change: impl FnOnce(&mut ChatStore) -> Result<ChatMessage, HttpError>,
+) -> Result<ChatMessage, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(headers, pool)?;
+    channel_bots(&*pool.settings.read().await, channel_id)?;
+    let main = &pool.main_chats;
+    let mut data = main.data.lock().await;
+    if main.busy.lock().unwrap_or_else(|e| e.into_inner()).contains(channel_id) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("channel '{channel_id}' is still generating a reply; wait for it or stop it first"),
+        ));
+    }
+    let store = main.chat(&mut data, channel_id).map_err(internal)?;
+    let backup = store.clone();
+    let message = change(store)?;
+    save_chat_store_or_restore(store, backup)?;
+    let prefix = format!("{channel_id}|");
+    data.index.sessions.retain(|key, _| !key.starts_with(&prefix));
+    main.save_index(&mut data).map_err(internal)?;
+    drop(data);
+    main.changed();
+    Ok(message)
+}
+
+pub(crate) async fn reset_context(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Json(req): Json<ResetContextRequest>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let command = req.command.trim().to_string();
+    if !matches!(command.as_str(), "new" | "clear") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("invalid command '{command}' (expected 'new' or 'clear')"),
+        ));
+    }
+    let channel = req.channel_id.trim().to_string();
+    let message = change_context(&pool, &headers, &channel, |store| {
+        Ok(store.reset_context(&channel, &command, now_ms()))
+    })
+    .await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "reset_message": message,
+        "chat_state": state_of(&pool).await,
+    })))
+}
+
+pub(crate) async fn restore_context(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Json(req): Json<RestoreContextRequest>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let channel = req.channel_id.trim().to_string();
+    let message = change_context(&pool, &headers, &channel, |store| {
+        let code = if store.get_message(req.message_id).is_some() {
+            StatusCode::CONFLICT
+        } else {
+            StatusCode::NOT_FOUND
+        };
+        store
+            .restore_context(&channel, req.message_id, now_ms())
+            .map_err(|e| (code, e))
+    })
+    .await?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "restored_message": message,
+        "chat_state": state_of(&pool).await,
+    })))
+}
+
+pub(crate) async fn compact(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Json(req): Json<CompactChannelRequest>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    let channel = req.channel_id.trim().to_string();
+    let settings = pool.settings.read().await.clone();
+    let mut done = None;
+    let changed = change_context(&pool, &headers, &channel, |store| {
+        let made = compact_store(store, &settings, &channel, req.force)
+            .ok_or_else(|| (StatusCode::NO_CONTENT, String::new()))?;
+        let message = made.message.clone();
+        done = Some(made);
+        Ok(message)
+    })
+    .await;
+    match changed {
+        // Nothing to fold is an answer, not a failure.
+        Ok(_) | Err((StatusCode::NO_CONTENT, _)) => {}
+        Err(e) => return Err(e),
+    }
+    let state = state_of(&pool).await;
+    let budget = state.chat.channel_budgets.get(&channel).cloned();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "compacted": done.is_some(),
+        "compacted_now": done.as_ref().map_or(0, |d| d.count),
+        "tokens_before": done.as_ref().map_or(0, |d| d.tokens_before),
+        "tokens_after": done.as_ref().map_or(0, |d| d.tokens_after),
+        "summary": done.as_ref().map(|d| d.summary.clone()),
+        "budget": budget,
+        "chat_state": state,
+    })))
+}
+
+pub(crate) async fn upload_attachment(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ChatAttachmentRef>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    store_attachment(&pool.main_chats.files, &headers, body).await
+}
+
+pub(crate) async fn serve_attachment(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Path(file): Path<String>,
+) -> Response {
+    if let Err(e) = crate::multi_repo::verify_pool_arbiter_request(&headers, &pool) {
+        return e.into_response();
+    }
+    read_attachment(&pool.main_chats.files, &file)
+}
+
+/// `/remember`: saves a note and shows a card for it in the chat.
+pub(crate) async fn remember(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Path(bot_id): Path<String>,
+    Json(req): Json<AppendBotMemoryRequest>,
+) -> Result<Json<BotMemoryRecord>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    let record = append_user_memory(&pool.settings_path, &bot_id, &req.note)?;
+    if let Some(channel) = req.channel_id.as_deref().and_then(non_empty_trimmed) {
+        validate_channel_id(&channel).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let main = &pool.main_chats;
+        let mut data = main.data.lock().await;
+        let store = main.chat(&mut data, &channel).map_err(internal)?;
+        let event = ChatSystemEvent::Remembered { bot_id, note: req.note.trim().to_string() };
+        store.append_system_event(channel, event, "Saved to memory.".to_string(), now_ms());
+        // The note itself is saved, so a missing card must not fail the request.
+        if let Err(e) = store.save() {
+            tracing::warn!(error = %e, "failed to store the card of a saved note");
+        }
+        drop(data);
+        main.changed();
+    }
+    Ok(Json(record))
+}
+
+/// Watches the tasks of all main chats until the server stops.
+pub(crate) async fn run(pool: RepoPool) {
+    import::import_old_chats(&pool).await;
+    runs::watch(pool).await;
+}
+
+#[cfg(test)]
+mod tests;

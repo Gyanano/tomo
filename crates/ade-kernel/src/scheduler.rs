@@ -8,14 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::body::Bytes;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Deserializer, Serialize};
 #[cfg(not(unix))]
 use tempfile::NamedTempFile;
-use tower::ServiceExt;
 use tracing::warn;
 
 use crate::multi_repo::{
@@ -137,41 +136,6 @@ pub struct UpdateScheduleRequest {
 struct RunNowRequest {
     #[serde(default)]
     force_mock: bool,
-}
-
-/// Typed deserialization of `POST /api/v1/chat/channels/{ch}/messages` response (F-13).
-#[derive(Debug, Deserialize)]
-struct ChatDispatchResponse {
-    ok: bool,
-    #[serde(default)]
-    user_message: Option<ChatDispatchMessage>,
-    #[serde(default)]
-    reply_messages: Vec<ChatDispatchMessage>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatDispatchMessage {
-    id: u64,
-    #[serde(default)]
-    content: String,
-    #[serde(default)]
-    linked_work_item_ids: Vec<u64>,
-    #[serde(default)]
-    dispatch: Option<ChatDispatchPlan>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatDispatchPlan {
-    #[serde(default)]
-    steps: Vec<ChatDispatchStep>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ChatDispatchStep {
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    error: Option<String>,
 }
 
 struct InFlightJobGuard {
@@ -495,18 +459,6 @@ fn is_valid_bot_id(bid: &str) -> bool {
         && bid
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-}
-
-fn percent_encode_path_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for &b in raw.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
 }
 
 pub fn validate_job(job: &ScheduledJob) -> Result<(), String> {
@@ -978,85 +930,6 @@ fn bound_run_summary(text: &str) -> String {
     }
 }
 
-fn evaluate_chat_dispatch_response(
-    status_code: StatusCode,
-    body_bytes: &[u8],
-) -> (String, String, Option<u64>, Option<u64>) {
-    if !status_code.is_success() {
-        let err_text = String::from_utf8_lossy(body_bytes);
-        let summary =
-            bound_run_summary(&format!("HTTP {}: {}", status_code.as_u16(), err_text.trim()));
-        return ("error".to_string(), summary, None, None);
-    }
-
-    // F-13: Strictly deserialize typed response; never report malformed/empty response as "ok".
-    let parsed: ChatDispatchResponse = match serde_json::from_slice(body_bytes) {
-        Ok(p) => p,
-        Err(err) => {
-            return (
-                "error".to_string(),
-                format!("malformed dispatch response JSON: {err}"),
-                None,
-                None,
-            );
-        }
-    };
-    if !parsed.ok {
-        return (
-            "error".to_string(),
-            "chat dispatch returned ok=false".to_string(),
-            None,
-            parsed.user_message.map(|m| m.id),
-        );
-    }
-    let Some(reply) = parsed.reply_messages.first() else {
-        return (
-            "error".to_string(),
-            "chat dispatch returned no reply message".to_string(),
-            None,
-            parsed.user_message.map(|m| m.id),
-        );
-    };
-
-    let msg_id = Some(reply.id);
-    let wid = reply.linked_work_item_ids.first().copied();
-    let summary = bound_run_summary(&reply.content);
-
-    if let Some(ref plan) = reply.dispatch {
-        let failed_steps: Vec<&ChatDispatchStep> = plan
-            .steps
-            .iter()
-            .filter(|s| s.status.eq_ignore_ascii_case("failed"))
-            .collect();
-        let dispatched_steps = plan
-            .steps
-            .iter()
-            .filter(|s| s.status.eq_ignore_ascii_case("dispatched"))
-            .count();
-
-        if !failed_steps.is_empty() {
-            let status = if dispatched_steps > 0 {
-                "partial".to_string()
-            } else {
-                "error".to_string()
-            };
-            let detail = failed_steps
-                .iter()
-                .filter_map(|s| s.error.as_deref())
-                .collect::<Vec<_>>()
-                .join("; ");
-            let final_summary = if !detail.is_empty() {
-                bound_run_summary(&format!("{summary} ({detail})"))
-            } else {
-                summary
-            };
-            return (status, final_summary, wid, msg_id);
-        }
-    }
-
-    ("ok".to_string(), summary, wid, msg_id)
-}
-
 /// Shared execution helper used by both `spawn_scheduler_loop` and `POST /api/v1/schedules/{id}/run-now`.
 pub async fn execute_scheduled_job(
     pool: &RepoPool,
@@ -1110,14 +983,6 @@ async fn execute_scheduled_job_claimed(
             format!("schedule '{job_id}' was disabled before execution"),
         ));
     }
-
-    // F-17: Percent-encode bot_id when constructing the channel route.
-    let channel_id = match job_snapshot.bot_id.as_deref() {
-        Some(bid) if !bid.trim().is_empty() => {
-            format!("bot:{}", percent_encode_path_segment(bid.trim()))
-        }
-        _ => "superagent".to_string(),
-    };
 
     // F-01: Strict target resolution (never silent fallback to active repo if explicit target unmounted).
     let entry = match resolve_job_target_repo(pool, &job_snapshot).await {
@@ -1195,45 +1060,21 @@ async fn execute_scheduled_job_claimed(
         }
     }
 
-    let (repo_inst, mount_gen) = {
-        let k = entry.state.kernel.lock().await;
-        let (i, g) = k.repo_binding();
-        (i.as_str().to_string(), g.to_string())
+    let started = crate::server::main_chat::start_scheduled_task(
+        pool,
+        &entry,
+        job_snapshot.bot_id.as_deref(),
+        &job_snapshot.name,
+        &job_snapshot.prompt,
+        force_mock,
+    )
+    .await;
+    let (run_status, run_summary, work_item_id, message_id) = match started {
+        Ok((work_item, message)) => {
+            ("ok".to_string(), job_snapshot.name.clone(), Some(work_item), Some(message))
+        }
+        Err(e) => ("error".to_string(), bound_run_summary(&e), None, None),
     };
-    let payload = serde_json::json!({
-        "content": job_snapshot.prompt,
-        "auto_dispatch": true,
-        "force_mock": force_mock,
-    });
-    let uri = format!("/api/v1/chat/channels/{channel_id}/messages");
-    let req = Request::builder()
-        .method("POST")
-        .uri(&uri)
-        .header(header::HOST, format!("127.0.0.1:{}", pool.bound_port))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("x-ade-arbiter-token", pool.session_token.as_str())
-        .header("x-tomo-repo-instance", &repo_inst)
-        .header("x-tomo-mount-gen", &mount_gen)
-        .extension(crate::server::ScheduledMessage)
-        .body(Body::from(payload.to_string()))
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to build schedule dispatch request: {e}"),
-            )
-        })?;
-
-    let resp = match entry.router.clone().oneshot(req).await {
-        Ok(r) => r,
-        Err(never) => match never {},
-    };
-    let status_code = resp.status();
-    let body_bytes = to_bytes(resp.into_body(), 2 * 1024 * 1024)
-        .await
-        .unwrap_or_default();
-
-    let (run_status, run_summary, work_item_id, message_id) =
-        evaluate_chat_dispatch_response(status_code, &body_bytes);
 
     let finished_at = now_ms();
     let updated = update_job_after_run(
@@ -1302,8 +1143,14 @@ async fn update_job_after_run(
 /// Spawns the resident 15-second cron loop. Persists occurrence claims before dispatch under
 /// `schedules_write_lock`, shares `pool.schedule_in_flight` with `run-now`, and tracks child
 /// execution handles in `pool.scheduler_child_tasks` so shutdown cancels/joins them cleanly (F-11).
+/// Runs what the server does by itself: schedules, and the tasks of the main chats.
 pub fn spawn_scheduler_loop(pool: RepoPool) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        tokio::join!(schedule_loop(pool.clone()), crate::server::main_chat::run(pool));
+    })
+}
+
+async fn schedule_loop(pool: RepoPool) {
         let mut interval = tokio::time::interval(Duration::from_secs(SCHEDULER_TICK_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume immediate initial tick so startup waits one full interval.
@@ -1403,7 +1250,6 @@ pub fn spawn_scheduler_loop(pool: RepoPool) -> tokio::task::JoinHandle<()> {
                 pool.scheduler_child_tasks.lock().await.push(handle);
             }
         }
-    })
 }
 
 pub async fn list_schedules(
@@ -1429,17 +1275,24 @@ pub async fn create_schedule(
         ));
     }
 
+    let job = add_job(&pool, req).await?;
+    Ok(Json(ScheduleJobResponse { job }))
+}
+
+pub(crate) async fn add_job(
+    pool: &RepoPool,
+    req: CreateScheduleRequest,
+) -> Result<ScheduledJob, (StatusCode, String)> {
     let job = build_job(generate_schedule_id(), req)?;
     let mounted = pool.mounted_repo_paths().await;
-    let job = insert_job(
+    insert_job(
         &pool.schedules,
         &pool.schedules_write_lock,
         &pool.schedules_path,
         mounted,
         job,
     )
-    .await?;
-    Ok(Json(ScheduleJobResponse { job }))
+    .await
 }
 
 /// Builds and validates a job from a create request.
@@ -1639,6 +1492,9 @@ pub async fn run_schedule_now(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::extract::Request;
+    use tower::ServiceExt;
     use crate::multi_repo::{build_pool_router, RepoPool};
     use crate::settings::UserSettings;
     use tempfile::TempDir;
@@ -1743,7 +1599,7 @@ mod tests {
     }
 
     #[test]
-    fn schedule_validation_and_atomic_persistence_and_dispatch_evaluation() {
+    fn schedule_validation_and_atomic_persistence() {
         assert!(validate_schedule_kind(&ScheduleKind::Daily { hour: 24, minute: 0 }).is_err());
         assert!(validate_schedule_kind(&ScheduleKind::Daily { hour: 9, minute: 60 }).is_err());
         assert!(
@@ -1764,40 +1620,6 @@ mod tests {
             .is_err()
         );
         assert!(validate_schedule_kind(&ScheduleKind::Daily { hour: 9, minute: 0 }).is_ok());
-
-        // F-13: Evaluate typed dispatch results accurately (failed / partial / malformed).
-        let (st_bad, _, _, _) = evaluate_chat_dispatch_response(StatusCode::OK, b"not json");
-        assert_eq!(st_bad, "error");
-        let failed_payload = serde_json::json!({
-            "ok": true,
-            "reply_messages": [{
-                "id": 10,
-                "content": "failed",
-                "linked_work_item_ids": [],
-                "dispatch": { "steps": [{ "status": "failed", "error": "repo denied" }] }
-            }]
-        })
-        .to_string();
-        let (st_fail, _, _, _) =
-            evaluate_chat_dispatch_response(StatusCode::OK, failed_payload.as_bytes());
-        assert_eq!(st_fail, "error");
-        let partial_payload = serde_json::json!({
-            "ok": true,
-            "reply_messages": [{
-                "id": 11,
-                "content": "partial",
-                "linked_work_item_ids": [1],
-                "dispatch": { "steps": [
-                    { "status": "dispatched" },
-                    { "status": "failed", "error": "step 2 failed" }
-                ] }
-            }]
-        })
-        .to_string();
-        let (st_partial, _, wid, _) =
-            evaluate_chat_dispatch_response(StatusCode::OK, partial_payload.as_bytes());
-        assert_eq!(st_partial, "partial");
-        assert_eq!(wid, Some(1));
 
         let tmp = TempDir::new().expect("tempdir");
         let sched_path = tmp.path().join("config").join("schedules.json");

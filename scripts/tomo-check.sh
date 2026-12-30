@@ -37,7 +37,6 @@ SKIPS=(
   run_preflight_gate_fetches_attempt_branch_and_reports_pass_and_heal
   seatbelt_keeps_git_metadata_and_bot_homes_read_only
   state_dir_denied_read_and_write_in_seatbelt
-  superagent_auto_binds_node_test_recipe_and_kanban_tracks_waiting_human
 )
 args=()
 for name in "${SKIPS[@]}"; do args+=(--skip "$name"); done

@@ -655,7 +655,6 @@ function makeFallbackSettings(
 
 const AUTOMATION_SWITCHES = [
   ["auto_merge", "settings.autoMerge", "settings.autoMergeDesc"],
-  ["planner", "settings.planner", "settings.plannerDesc"],
   ["preflight", "settings.preflight", "settings.preflightDesc"],
 ] as const;
 

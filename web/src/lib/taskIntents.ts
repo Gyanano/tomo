@@ -7,75 +7,52 @@ export interface TaskIntent {
   /** Null when the chat no longer holds the user message. */
   source: ChatMessage | null;
   reply: ChatMessage;
-  understanding: string;
   workItemIds: number[];
 }
 
-function createdWorkItemIds(reply: ChatMessage): number[] {
-  const steps = reply.dispatch?.steps ?? [];
-  const followedUp = new Set<number>();
-  const created = new Set<number>(reply.linked_work_item_ids ?? []);
-  for (const step of steps) {
-    if (typeof step.work_item_id !== "number") continue;
-    if (step.action === "followup_attempt") followedUp.add(step.work_item_id);
-    else created.add(step.work_item_id);
-  }
-  return Array.from(created).filter((id) => !followedUp.has(id));
-}
-
 /**
- * Links user messages to the tasks they created, oldest first. Each task belongs to the first
- * request that mentions it, so later follow-ups never claim it again.
+ * Links user messages to the tasks of one project that they led to, oldest first. Each task belongs
+ * to the first answer that mentions it, so later reports never claim it again.
  */
 export function collectTaskIntents(
   chatState: ChatStateResponse | null,
+  repoPath: string | null | undefined,
 ): TaskIntent[] {
-  if (!chatState) return [];
-  const byId = new Map<number, ChatMessage>();
-  const candidates: Array<{ reply: ChatMessage; prior: ChatMessage | null }> =
-    [];
+  if (!chatState || !repoPath) return [];
+  const answers: Array<{ reply: ChatMessage; prior: ChatMessage | null }> = [];
   for (const list of Object.values(chatState.messages)) {
     let prior: ChatMessage | null = null;
-    for (const msg of [...list].sort((a, b) => a.id - b.id)) {
-      byId.set(msg.id, msg);
-      if (msg.role === "user") {
-        prior = msg;
-      } else if (msg.dispatch || typeof msg.source_message_id === "number") {
-        // Kernel status notifications have neither field and are skipped.
-        candidates.push({ reply: msg, prior });
-      }
+    for (const msg of list) {
+      if (msg.role === "user") prior = msg;
+      else if (msg.runs?.length) answers.push({ reply: msg, prior });
     }
   }
+  answers.sort((a, b) => a.reply.created_at_ms - b.reply.created_at_ms);
 
   const claimed = new Set<number>();
   const intents = new Map<string, TaskIntent>();
-  candidates.sort((a, b) => a.reply.id - b.reply.id);
-  for (const { reply, prior } of candidates) {
-    const ids = createdWorkItemIds(reply).filter((id) => !claimed.has(id));
-    if (ids.length === 0) continue;
-    for (const id of ids) claimed.add(id);
-
-    const source =
-      typeof reply.source_message_id === "number"
-        ? (byId.get(reply.source_message_id) ?? prior)
-        : prior;
-    const key = source ? `msg-${source.id}` : `reply-${reply.id}`;
-    const existing = intents.get(key);
-    if (existing) {
-      existing.workItemIds.push(...ids);
-      continue;
+  for (const { reply, prior } of answers) {
+    const workItemIds: number[] = [];
+    for (const id of reply.runs ?? []) {
+      const run = chatState.runs[String(id)];
+      if (!run || run.repo_path !== repoPath || claimed.has(id)) continue;
+      claimed.add(id);
+      workItemIds.push(run.work_item_id);
     }
-    intents.set(key, {
-      key,
-      channelId: (source ?? reply).channel_id,
-      source,
-      reply,
-      understanding:
-        reply.dispatch?.denoised_summary?.trim() ||
-        reply.dispatch?.rationale?.trim() ||
-        "",
-      workItemIds: ids,
-    });
+    if (workItemIds.length === 0) continue;
+    const origin = prior ?? reply;
+    const key = `${origin.channel_id}-${origin.id}`;
+    const existing = intents.get(key);
+    if (existing) existing.workItemIds.push(...workItemIds);
+    else {
+      intents.set(key, {
+        key,
+        channelId: origin.channel_id,
+        source: prior,
+        reply,
+        workItemIds,
+      });
+    }
   }
   return Array.from(intents.values());
 }

@@ -1,0 +1,120 @@
+import { memo } from "react";
+import {
+  CheckCircle,
+  SpinnerGap,
+  StopCircle,
+  WarningCircle,
+  XCircle,
+} from "@phosphor-icons/react";
+import type { BotProfile, ChatRun } from "@/lib/types";
+import { useI18n, type TranslationKey } from "@/lib/i18n";
+import { BotAvatar } from "@/components/BotAvatar";
+import { FailedCheckHint } from "@/components/HandoffCard";
+import { QuestionCard } from "@/components/QuestionCard";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+
+const REASONS: Record<string, TranslationKey> = {
+  question: "run.question",
+  checks: "run.checks",
+  conflict: "run.conflict",
+  merge: "run.merge",
+  untrusted: "run.untrusted",
+  interrupted: "run.interrupted",
+  review: "run.review",
+};
+
+function statusKey(run: ChatRun): TranslationKey {
+  switch (run.status) {
+    case "working":
+      return "run.working";
+    case "needs_you":
+      return REASONS[run.reason ?? ""] ?? "run.review";
+    case "done":
+      return run.merged ? "run.doneMerged" : "run.done";
+    case "failed":
+      return "run.failed";
+    default:
+      return "run.stopped";
+  }
+}
+
+export function RunIcon({ run }: { run: ChatRun }) {
+  const size = "h-3.5 w-3.5 shrink-0";
+  switch (run.status) {
+    case "working":
+      return <SpinnerGap className={`${size} animate-spin text-fg-muted`} />;
+    case "needs_you":
+      return <WarningCircle className={`${size} text-status-warn`} weight="fill" />;
+    case "done":
+      return <CheckCircle className={`${size} text-status-ok`} weight="fill" />;
+    case "failed":
+      return <XCircle className={`${size} text-status-danger`} weight="fill" />;
+    default:
+      return <StopCircle className={`${size} text-fg-subtle`} weight="fill" />;
+  }
+}
+
+/** Live state of a task that a main chat started, in whatever project it runs. */
+export const RunCard = memo(function RunCard({
+  run,
+  botById,
+  token,
+  hasToken,
+  onOpen,
+  onAnswered,
+}: {
+  run: ChatRun;
+  botById: Map<string, BotProfile>;
+  token: string | null;
+  hasToken: boolean;
+  onOpen: (run: ChatRun) => void;
+  onAnswered: () => void;
+}) {
+  const { t } = useI18n();
+  const lead = botById.get(run.lead_bot_id) ?? null;
+  const asks = run.status === "needs_you" && run.reason === "question";
+  return (
+    <Card data-testid={`run-card-${run.id}`} className="flex w-full flex-col gap-2 p-3">
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {lead && <BotAvatar avatar={lead.avatar} size={20} label={lead.name} />}
+        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-fg">
+          {run.title}
+        </span>
+        <Badge variant="neutral" className="max-w-[45%] truncate text-[10px]">
+          {run.project}
+        </Badge>
+      </div>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <RunIcon run={run} />
+          <span>{t(statusKey(run))}</span>
+          {run.team.length > 0 && (
+            <span className="text-fg-subtle">
+              · {t("run.team", { count: run.team.length })}
+            </span>
+          )}
+          {run.status === "done" && run.changed_files > 0 && (
+            <span className="text-fg-subtle">
+              · {t("run.files", { count: run.changed_files })}
+            </span>
+          )}
+        </span>
+        <Button variant="outline" size="sm" type="button" onClick={() => onOpen(run)}>
+          {run.status === "needs_you" && !asks ? t("run.handle") : t("run.open")}
+        </Button>
+      </div>
+      {run.status !== "working" && <FailedCheckHint by={run.failed_check_by} />}
+      {asks && (
+        <QuestionCard
+          attemptId={run.attempt_id}
+          token={token}
+          repoPath={run.repo_path}
+          hasToken={hasToken}
+          onAnswered={onAnswered}
+        />
+      )}
+    </Card>
+  );
+});

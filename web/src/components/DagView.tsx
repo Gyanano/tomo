@@ -201,7 +201,7 @@ function buildLayout(
   const hasDependents = new Set(raw.flatMap((n) => depsOf(n.work_item_id)));
   const roots = raw.filter((n) => depsOf(n.work_item_id).length === 0);
 
-  const intents = collectTaskIntents(chatState)
+  const intents = collectTaskIntents(chatState, views?.repo_path)
     .map((intent) => {
       const ids = intent.workItemIds.filter((id) => rawById.has(id));
       return {
@@ -880,13 +880,6 @@ function IntentCardView({
                 ? stripMarkdown(stripAttachmentMarkers(intent.source.content))
                 : rootPrompt(firstRoot)}
             </span>
-            {intent.understanding && (
-              <span className="line-clamp-2 break-words border-l-2 border-border-strong pl-2 text-[11px] leading-snug text-fg-muted">
-                {t("dag.intentUnderstanding", {
-                  text: stripMarkdown(intent.understanding),
-                })}
-              </span>
-            )}
           </>
         ) : (
           card.rootIds.slice(0, 3).map((id) => (

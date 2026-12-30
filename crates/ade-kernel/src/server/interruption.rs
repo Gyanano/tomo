@@ -135,11 +135,6 @@ pub(super) fn reconcile_on_mount(k: &mut Kernel) -> BTreeMap<u64, AttemptRuntime
 /// Who asks for the resume, with the evidence the kernel needs.
 pub(super) enum ResumeOrigin {
     Human(Arc<ArbiterSession>),
-    /// The Bot of a chat channel, in the turn that answers an authenticated message.
-    BotMessage {
-        session: Arc<ArbiterSession>,
-        bot: BotId,
-    },
     Attempt {
         caller: ActorToolCaller,
         bot: Option<BotId>,
@@ -178,21 +173,6 @@ fn resume_error(e: KernelError) -> (StatusCode, String) {
         _ => StatusCode::BAD_REQUEST,
     };
     (code, e.to_string())
-}
-
-fn message_requester(
-    state: &AppState,
-    k: &mut Kernel,
-    session: &ArbiterSession,
-    bot: BotId,
-    text: &str,
-) -> Result<ResumeRequester<arbiter::ResumeInterrupted>, KernelError> {
-    let message = arbiter::MessageBot {
-        bot_id: bot,
-        message_digest: Sha256::digest(text.as_bytes()).into(),
-    };
-    let decision = session.decide(state, k, &message)?;
-    Ok(ResumeRequester::OwnerMessage { decision, message })
 }
 
 /// Facts for the Bot. The raw error text is untrusted and stays out.
@@ -364,9 +344,6 @@ async fn resume_attempt_inner(
                     },
                 )
                 .map(ResumeRequester::Human),
-            ResumeOrigin::BotMessage { session, bot } => {
-                message_requester(&state, &mut k, &session, bot, note.as_deref().unwrap_or(""))
-            }
             ResumeOrigin::Attempt { caller, bot } => {
                 Ok(ResumeRequester::OwnerAttempt { caller, bot })
             }

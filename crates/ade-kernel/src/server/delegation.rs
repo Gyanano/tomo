@@ -273,6 +273,7 @@ pub(super) async fn bridge_spawn_workers(
                         created_bot_id: None,
                         creator_bot_id: bridge.parent_bot_id.clone(),
                         created_at_ms: now_ms(),
+                        repo_path: None,
                     });
                 }
             }

@@ -10,6 +10,7 @@ import {
 import { toast } from "sonner";
 import type { AnswerChoice, QuestionCardData } from "@/lib/types";
 import { getQuestionCard, sendCommand } from "@/lib/api";
+import { SafeMarkdown } from "@/components/ai/message";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -251,9 +252,9 @@ export function QuestionCard({
       </CardHeader>
 
       <CardContent className="flex flex-col gap-3 p-4">
-        <p className="text-xs leading-relaxed text-fg [overflow-wrap:anywhere]">
-          {localizedQuestion}
-        </p>
+        <div className="text-xs leading-relaxed text-fg [overflow-wrap:anywhere]">
+          <SafeMarkdown text={localizedQuestion} />
+        </div>
 
         {card.host_command && (
           <div className="flex flex-col gap-1.5">

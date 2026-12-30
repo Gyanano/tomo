@@ -2,6 +2,7 @@ import { memo, useEffect, useState, type ReactNode } from "react";
 import {
   ArrowCounterClockwise,
   Brain,
+  CalendarBlank,
   CalendarDots,
   CaretDown,
   CheckCircle,
@@ -9,6 +10,7 @@ import {
   Info,
   MagnifyingGlass,
   SpinnerGap,
+  WarningCircle,
   X,
 } from "@phosphor-icons/react";
 import type {
@@ -19,7 +21,7 @@ import type {
   ReasoningEffort,
   UserSettings,
 } from "@/lib/types";
-import { translateDriver, useI18n } from "@/lib/i18n";
+import { translateDriver, useI18n, type TranslationKey } from "@/lib/i18n";
 import { formatScheduleKind } from "@/lib/humanize";
 import {
   EFFORT_LABELS,
@@ -51,6 +53,13 @@ import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
+
+const TURN_FAILED_LABELS: Record<string, TranslationKey> = {
+  rate_limited: "chat.turnRateLimited",
+  auth_expired: "chat.turnAuthExpired",
+  start_failed: "chat.turnStartFailed",
+  stopped: "chat.turnStopped",
+};
 
 function EventDivider({ children }: { children: ReactNode }) {
   return (
@@ -99,11 +108,14 @@ export const SystemEventCard = memo(function SystemEventCard({
   botById,
   hasToken,
   onRestoreContext,
+  onRetry,
 }: {
   message: ChatMessage;
   botById: Map<string, BotProfile>;
   hasToken: boolean;
   onRestoreContext?: (channelId: string, messageId: number) => Promise<void>;
+  /** Set on the newest failed turn. */
+  onRetry?: (channelId: string) => void;
 }) {
   const { t } = useI18n();
   const [restoring, setRestoring] = useState(false);
@@ -206,6 +218,44 @@ export const SystemEventCard = memo(function SystemEventCard({
           </div>
         </Card>
       );
+    case "turn_failed": {
+      const reason = TURN_FAILED_LABELS[event.reason] ?? "chat.turnFailed";
+      return (
+        <Card
+          data-testid={`system-event-${message.id}`}
+          className="flex w-full flex-col gap-1.5 rounded-xl px-3 py-2.5 text-xs"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <WarningCircle className="h-3.5 w-3.5 shrink-0 text-status-warn" weight="fill" />
+            <span className="min-w-0 flex-1 text-fg">{t(reason)}</span>
+            {onRetry && (
+              <Button
+                variant="outline"
+                size="sm"
+                type="button"
+                disabled={!hasToken}
+                onClick={() => onRetry(message.channel_id)}
+              >
+                <ArrowCounterClockwise className="h-3 w-3" />
+                {t("chat.turnRetry")}
+              </Button>
+            )}
+          </div>
+          {event.detail && (
+            <ExpandableText label={t("chat.turnDetail")} text={event.detail} />
+          )}
+        </Card>
+      );
+    }
+    case "schedule_started":
+      return (
+        <div data-testid={`system-event-${message.id}`}>
+          <EventDivider>
+            <CalendarBlank className="h-3 w-3 shrink-0" />
+            <span>{t("chat.scheduleStarted", { name: event.name })}</span>
+          </EventDivider>
+        </div>
+      );
     default:
       // An event kind from a newer kernel still carries readable fallback text.
       return <EventDivider>{message.content}</EventDivider>;
@@ -233,7 +283,6 @@ export function ChannelStatusCard({
   const effort = bot
     ? normalizeBotEffort(bot.driver, configuredModel, bot.reasoning_effort)
     : "";
-  const isRouter = budget?.budget_kind === "router";
   const pct = budget
     ? Math.min(100, Math.round(budget.usage_ratio * 100))
     : 0;
@@ -290,7 +339,6 @@ export function ChannelStatusCard({
       <Separator />
       {budget ? (
         <>
-          {!isRouter && (
             <div className="flex flex-col gap-1.5">
               <div className="flex justify-between gap-2 tabular-nums">
                 <span className="text-fg-muted">{t("chat.statusContext")}</span>
@@ -301,7 +349,6 @@ export function ChannelStatusCard({
               </div>
               <Progress value={pct} className="h-1.5" />
             </div>
-          )}
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] tabular-nums text-fg-muted">
             <span>
               {t("chat.contextMessages", { count: budget.message_count })}

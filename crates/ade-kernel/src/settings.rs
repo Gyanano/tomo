@@ -445,14 +445,6 @@ pub fn format_api_key_hint(key: &str) -> String {
     format!("{prefix}•••{suffix}")
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum SuperAgentRouterMode {
-    #[default]
-    Auto,
-    RuleOnly,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatCategory {
     pub id: String,
@@ -516,7 +508,7 @@ pub fn default_chat_groups() -> Vec<ChatGroup> {
 }
 
 pub fn default_pinned_channel_ids() -> Vec<String> {
-    vec!["superagent".to_string()]
+    Vec::new()
 }
 
 pub fn default_bot_category_map() -> BTreeMap<String, String> {
@@ -622,10 +614,6 @@ pub struct UserSettings {
     pub workflows: Vec<WorkflowPreset>,
     #[serde(default = "default_bots")]
     pub bots: Vec<BotProfile>,
-    #[serde(default)]
-    pub superagent_router_mode: SuperAgentRouterMode,
-    #[serde(default = "default_true")]
-    pub superagent_auto_dispatch: bool,
     #[serde(default = "default_chat_categories")]
     pub chat_categories: Vec<ChatCategory>,
     #[serde(default = "default_chat_groups")]
@@ -651,8 +639,6 @@ pub struct AutomationSettings {
     pub turn_idle_timeout_mins: u32,
     /// Overall limit of one turn, in hours.
     pub turn_max_hours: u32,
-    /// Let a model split each message into steps before any Bot starts.
-    pub planner: bool,
     /// Test every turn and send failures back to the Bot before the hand-off.
     pub preflight: bool,
     /// Merge a finished task into the default branch once its checks pass. Local only.
@@ -660,10 +646,9 @@ pub struct AutomationSettings {
 }
 
 impl AutomationSettings {
-    /// Every step waits for the user: planned dispatch, checks before the hand-off, no merging.
+    /// Every step waits for the user: checks before the hand-off, no merging.
     pub fn manual() -> Self {
         Self {
-            planner: true,
             preflight: true,
             auto_merge: false,
             ..Self::default()
@@ -676,7 +661,6 @@ impl Default for AutomationSettings {
         Self {
             turn_idle_timeout_mins: 30,
             turn_max_hours: 8,
-            planner: false,
             preflight: false,
             auto_merge: true,
         }
@@ -867,8 +851,6 @@ impl Default for UserSettings {
             verify_timeout_secs: DEFAULT_VERIFY_TIMEOUT.as_secs(),
             workflows: default_workflows(),
             bots: default_bots(),
-            superagent_router_mode: SuperAgentRouterMode::Auto,
-            superagent_auto_dispatch: true,
             chat_categories: default_chat_categories(),
             chat_groups: default_chat_groups(),
             bot_category_map: default_bot_category_map(),
@@ -1027,7 +1009,7 @@ impl UserSettings {
             let vt = v.trim();
             if !kt.is_empty()
                 && !vt.is_empty()
-                && (kt == "superagent" || valid_bot_ids.contains(kt))
+                && valid_bot_ids.contains(kt)
                 && valid_cat_ids.contains(vt)
             {
                 cleaned_map.insert(kt.to_string(), vt.to_string());
@@ -2210,7 +2192,7 @@ pub fn validate_settings(
         {
             return Err("bot_category_map contains invalid control characters".to_string());
         }
-        if bid.trim() != "superagent" && !seen_bot_ids.contains(bid.trim()) {
+        if !seen_bot_ids.contains(bid.trim()) {
             return Err(format!(
                 "bot_category_map references unknown bot id '{bid}'"
             ));

@@ -63,7 +63,6 @@ import {
   withBotSkill,
 } from "@/lib/bots";
 import { basename, driverLabel, shortRef } from "@/lib/utils";
-import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
 import { HandoffCard } from "./HandoffCard";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
@@ -150,7 +149,6 @@ export function RightSidebar({
     [allBots],
   );
 
-  const isSuperAgent = channelId === "superagent";
   const isGroup = channelId.startsWith("group:");
   const isBotDm = channelId.startsWith("bot:");
 
@@ -816,35 +814,6 @@ export function RightSidebar({
                       onSync={() => void handleSyncToMain()}
                     />
                   )}
-                  <Card className="flex flex-col gap-3 p-3">
-                    <div className="flex items-center gap-3">
-                      <TomoLogo size={32} />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold text-fg">
-                          {t("chat.superagentTitle")}
-                        </div>
-                        <div className="truncate text-[11px] text-fg-muted">
-                          {chatState?.superagent_auto_dispatch
-                            ? t("chat.superagentSubtitleAuto")
-                            : t("chat.superagentSubtitleManual")}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      <Badge variant="neutral">
-                        {isSuperAgent
-                          ? chatState?.superagent_router_mode === "rule_only"
-                            ? t("chat.routerRule")
-                            : t("chat.routerHybrid")
-                          : t("chat.navTab")}
-                      </Badge>
-                      <Badge variant="neutral">
-                        {t("rightSidebar.activeTasks")}:{" "}
-                        {threads.filter((th) => th.isRunning).length}
-                      </Badge>
-                    </div>
-                  </Card>
-
                   <div className="flex flex-col gap-1">
                     <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
                       {t("chat.botsSection")}

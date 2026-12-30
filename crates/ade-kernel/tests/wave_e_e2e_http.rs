@@ -474,28 +474,16 @@ async fn e3_bot_proposal_chat_state_and_confirm_enforces_live_creator_acl() {
             created_bot_id: None,
             creator_bot_id: Some(creator_id),
             created_at_ms: 1000,
+            repo_path: None,
         });
         let _ = store.save();
     }
 
-    // 1. GET /api/v1/chat/state exposes unconfirmed bot_proposals
-    let chat_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/chat/state")
-                .header(header::HOST, &host)
-                .header("x-ade-arbiter-token", &token)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(chat_resp.status(), StatusCode::OK);
-    let chat_json: Value =
-        serde_json::from_slice(&to_bytes(chat_resp.into_body(), 1024 * 64).await.unwrap()).unwrap();
-    let proposals = chat_json["bot_proposals"].as_array().unwrap();
-    assert!(proposals.iter().any(|p| p["id"] == "prop-e3-1" && p["confirmed"] == false));
+    // 1. The proposal waits until the user confirms it.
+    {
+        let store = state.chat_store.lock().await;
+        assert!(store.bot_proposals().iter().any(|p| p.id == "prop-e3-1" && !p.confirmed));
+    }
 
     // 2. Confirm proposal -> intersects live creator allowlist and persists valid sandbox_tier
     let conf_resp = app

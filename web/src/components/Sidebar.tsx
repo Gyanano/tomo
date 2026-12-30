@@ -53,7 +53,6 @@ import { getAvailableBots, resolveBotForAttempt } from "@/lib/bots";
 import { formatRelativeTime } from "@/lib/humanize";
 import { stripMarkdown } from "@/lib/markdown";
 import { basename, cn, shortRef } from "@/lib/utils";
-import { TomoLogo } from "./TomoLogo";
 import { BotAvatar } from "./BotAvatar";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import {
@@ -141,12 +140,9 @@ interface SidebarProps {
   onRemoveRecentRepo?: (path: string) => void;
   onCreateBot?: () => void;
   onEditBot?: (bot: BotProfile) => void;
-  onOpenSuperagentSettings?: () => void;
   onDeleteBot?: (botId: string) => void;
   onOpenChannelWorkspace?: (channelId: string) => void;
   onSelectChannel?: (channelId: string) => void;
-  activeSessionWorkItemId?: number | null;
-  onSelectChannelSession?: (channelId: string, workItemId: number | null) => void;
   onCreateGroup?: () => void;
   onEditGroup?: (group: ChatGroup) => void;
   onDeleteGroup?: (groupId: string) => void;
@@ -231,7 +227,7 @@ export function Sidebar({
   views,
   settings = null,
   chatState = null,
-  activeChannelId = "superagent",
+  activeChannelId = "",
   hasToken,
   activeView,
   selectedWorkItemId,
@@ -246,12 +242,9 @@ export function Sidebar({
   onRemoveRecentRepo,
   onCreateBot,
   onEditBot,
-  onOpenSuperagentSettings,
   onDeleteBot,
   onOpenChannelWorkspace,
   onSelectChannel,
-  activeSessionWorkItemId: _activeSessionWorkItemId = null,
-  onSelectChannelSession: _onSelectChannelSession,
   onCreateGroup,
   onEditGroup,
   onDeleteGroup,
@@ -316,57 +309,21 @@ export function Sidebar({
     [allBots],
   );
 
+  // What the tasks and turns of each chat need, over all projects.
   const channelCounts = useMemo(() => {
     const counts = new Map<string, ChannelCounts>();
-    // A group counts the tasks that were dispatched from its own channel.
-    const groupsByWorkItem = new Map<number, Set<string>>();
-    for (const g of chatState?.chat_groups ?? []) {
-      const cid = `group:${g.id}`;
-      for (const msg of chatState?.messages[cid] ?? []) {
-        for (const wid of msg.linked_work_item_ids ?? []) {
-          const cids = groupsByWorkItem.get(wid) ?? new Set<string>();
-          cids.add(cid);
-          groupsByWorkItem.set(wid, cids);
-        }
-      }
+    const add = (cid: string, kind: "attention" | "running") => {
+      const cur = counts.get(cid) ?? { ...NO_COUNTS };
+      cur[kind] += 1;
+      counts.set(cid, cur);
+    };
+    for (const run of Object.values(chatState?.runs ?? {})) {
+      if (run.status === "needs_you") add(run.channel_id, "attention");
+      if (run.status === "working") add(run.channel_id, "running");
     }
-    for (const th of threads) {
-      const isAttn = th.group === "attention" || th.needsAttention;
-      const isRun = th.isRunning || th.isReviewing;
-      if (!isAttn && !isRun) continue;
-      const cids = new Set<string>([
-        "superagent",
-        ...(groupsByWorkItem.get(th.workItemId) ?? []),
-        ...th.attemptIds.map(
-          (aid) => `bot:${resolveBotForAttempt(views, settings, aid).id}`,
-        ),
-      ]);
-      for (const cid of cids) {
-        const cur = counts.get(cid) ?? { ...NO_COUNTS };
-        if (isAttn) cur.attention += 1;
-        if (isRun) cur.running += 1;
-        counts.set(cid, cur);
-      }
-    }
-    const awaitingConfirm =
-      Object.values(chatState?.messages ?? {})
-        .flat()
-        .filter((msg) => msg.pending_confirmation).length +
-      (chatState?.bot_proposals ?? []).filter((p) => !p.confirmed).length;
-    if (awaitingConfirm > 0) {
-      const cur = counts.get("superagent") ?? { ...NO_COUNTS };
-      cur.attention += awaitingConfirm;
-      counts.set("superagent", cur);
-    }
+    for (const cid of Object.keys(chatState?.live ?? {})) add(cid, "running");
     return counts;
-  }, [
-    threads,
-    views,
-    settings,
-    chatState?.chat_groups,
-    chatState?.messages,
-    chatState?.bot_proposals,
-  ]);
+  }, [chatState?.runs, chatState?.live]);
 
   const grouped = {
     attention: threads.filter((th) => th.group === "attention"),
@@ -480,12 +437,8 @@ export function Sidebar({
         if (clientY >= rect.top && clientY <= rect.bottom) {
           const itemCatRaw = el.dataset.dndItemCat ?? "__uncat__";
           const catId = itemCatRaw === "__uncat__" ? null : itemCatRaw;
-          // Only show sibling reorder preview line if same entity kind or superagent with bots
-          const isBotLike = (id: string) =>
-            id === "superagent" || id.startsWith("bot:");
-          const sameKind =
-            itemId.split(":")[0] === dragKindPrefix ||
-            (isBotLike(itemId) && isBotLike(drag.id));
+          // Only show sibling reorder preview line if same entity kind
+          const sameKind = itemId.split(":")[0] === dragKindPrefix;
           if (sameKind) {
             const position =
               clientY < rect.top + rect.height / 2 ? "before" : "after";
@@ -684,26 +637,6 @@ export function Sidebar({
     if (raw && validCategoryIds.has(raw)) return raw;
     return defaultBotsCategoryId;
   };
-
-  const isSuperagentPinned = pinnedSet.has("superagent");
-  const superagentCategoryId = botCatMap.superagent ?? null;
-  const effectiveSuperagentCategoryId = !isSuperagentPinned
-    ? resolveBotCategoryId("superagent")
-    : superagentCategoryId;
-  const superagentInValidCategory =
-    !isSuperagentPinned && effectiveSuperagentCategoryId !== null;
-  const superagentVisible =
-    !q ||
-    `${t("chat.superagentTitle")} superagent tomobot 总控`
-      .toLowerCase()
-      .includes(q);
-  const showSuperagentPinned = isSuperagentPinned && superagentVisible;
-  const showSuperagentInCategory = (catId: string) =>
-    superagentVisible &&
-    superagentInValidCategory &&
-    effectiveSuperagentCategoryId === catId;
-  const showSuperagentUncat =
-    superagentVisible && !isSuperagentPinned && !superagentInValidCategory;
 
   const uncatGroups = unpinnedGroups.filter(
     (g) => resolveGroupCategoryId(g.category_id) === null,
@@ -1023,36 +956,9 @@ export function Sidebar({
     );
   };
 
-  const renderSuperagentRow = (
-    pinnedCard = false,
-    categoryId: string | null = null,
-  ) =>
-    renderChannelRow(
-      {
-        cid: "superagent",
-        testId: "superagent-row",
-        pinnedTestId: "pinned-superagent",
-        badgeTestId: "superagent-badge",
-        pinTestId: "quick-pin-superagent",
-        name: t("chat.superagentTitle"),
-        subtitle: chatState?.superagent_auto_dispatch
-          ? t("chat.superagentSubtitleAuto")
-          : t("chat.superagentSubtitleManual"),
-        renderAvatar: (size) => <TomoLogo size={size} />,
-        counts: channelCounts.get("superagent") ?? NO_COUNTS,
-        isPinned: isSuperagentPinned,
-        assignedCategoryId: superagentCategoryId,
-        editLabel: t("rightSidebar.editBot"),
-        onEdit: () => onOpenSuperagentSettings?.(),
-      },
-      pinnedCard,
-      categoryId,
-    );
-
   const renderCategoryHeader = (cat: ChatCategory, index: number) => {
     const catGroups = unpinnedGroups.filter((g) => g.category_id === cat.id);
     const catBots = unpinnedBots.filter((b) => botCatMap[b.id] === cat.id);
-    const extraSuperagent = showSuperagentInCategory(cat.id) ? 1 : 0;
     const collapsed = Boolean(cat.collapsed);
     const canMoveUp = index > 0;
     const canMoveDown = index < sortedCategories.length - 1;
@@ -1088,7 +994,7 @@ export function Sidebar({
               />
               <span className="truncate">{cat.name}</span>
               <span className="ml-1 font-mono font-normal">
-                {catGroups.length + catBots.length + extraSuperagent}
+                {catGroups.length + catBots.length}
               </span>
             </Button>
           </div>
@@ -1479,8 +1385,7 @@ export function Sidebar({
           >
             <div className="flex flex-col gap-2.5 pb-3">
               {/* Unified Pinned Zone above all folders/groups */}
-              {(showSuperagentPinned ||
-                pinnedGroups.length > 0 ||
+              {(pinnedGroups.length > 0 ||
                 pinnedBots.length > 0 ||
                 activeDrag?.kind === "channel") && (
                 <>
@@ -1489,16 +1394,13 @@ export function Sidebar({
                     data-dnd-pinned="true"
                     className={cn(
                       "flex flex-col gap-1 rounded-lg transition-colors",
-                      !showSuperagentPinned &&
-                        pinnedGroups.length === 0 &&
+                      pinnedGroups.length === 0 &&
                         pinnedBots.length === 0 &&
                         "min-h-[36px] border border-dashed border-border-strong/70",
                       dropTarget?.kind === "pinned" &&
                         "bg-sidebar-accent/35 ring-1 ring-primary/50",
                     )}
                   >
-                    {showSuperagentPinned &&
-                      renderSuperagentRow(true, superagentCategoryId)}
                     {pinnedGroups.map((g) =>
                       renderGroupRow(g, true, g.category_id),
                     )}
@@ -1548,8 +1450,6 @@ export function Sidebar({
                       {renderCategoryHeader(cat, idx)}
                       {!cat.collapsed && (
                         <>
-                          {showSuperagentInCategory(cat.id) &&
-                            renderSuperagentRow(false, cat.id)}
                           {catGroups.map((g) => renderGroupRow(g, false, cat.id))}
                           {catBots.map((b) => renderBotRow(b, false, cat.id))}
                         </>
@@ -1583,7 +1483,7 @@ export function Sidebar({
               )}
 
               {/* Uncategorized Bot DMs (only shown if default category was deleted) */}
-              {(uncatBots.length > 0 || showSuperagentUncat) && (
+              {uncatBots.length > 0 && (
                 <div
                   data-dnd-uncat="true"
                   className={cn(
@@ -1595,13 +1495,12 @@ export function Sidebar({
                 >
                   {renderSectionHeader(
                     t("chat.uncategorizedSection"),
-                    uncatBots.length + (showSuperagentUncat ? 1 : 0),
+                    uncatBots.length,
                     botsCollapsed,
                     () => setBotsCollapsed((prev) => !prev),
                   )}
                   {!botsCollapsed && (
                     <>
-                      {showSuperagentUncat && renderSuperagentRow(false, null)}
                       {uncatBots.map((b) => renderBotRow(b, false, null))}
                     </>
                   )}

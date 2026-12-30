@@ -37,7 +37,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 
 ## Key Features
 
-- **Bot-first workspace (not session sprawl)**: Pin bots, organize teams into drag-and-drop folders and groups, `@mention` bots inline, drop files/images as capsules, or let the optional **SuperAgent** dispatcher route and split requests for you.
+- **Bot-first workspace (not session sprawl)**: Pin bots, organize teams into drag-and-drop folders and groups, `@mention` bots inline, drop files/images as capsules. Every Bot has one main chat for all projects: it answers there, starts tasks in any project, and reports back.
 - **Bring your own CLIs or APIs**: Use local coding CLIs first (`Claude Code`, `OpenAI Codex`, `Gemini CLI`, `OpenCode`, `Pi`, `Cursor Agent`) or connect direct APIs (`OpenAI`, `Anthropic`, `Gemini`, `DeepSeek`) from one clean settings UI. No mocks, no lock-in.
 - **Autonomous multi-agent execution**: Bots can spawn isolated parallel or relay workers, run cross-model reviews, compare candidate outputs, and produce structured handoffs before asking for approval.
 - **Connectors (MCP) & Issue Trackers**: Configure external **Connectors** (MCP servers), invoke slash skills directly from chat, and connect **Linear** or **GitHub Issues** with one-click API key and token links.

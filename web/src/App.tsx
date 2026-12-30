@@ -21,6 +21,7 @@ import type {
   ChatAttachmentRef,
   ChatCategory,
   ChatGroup,
+  ChatRun,
   ChatStateResponse,
   ContextResetCommand,
   CreateTaskBody,
@@ -50,10 +51,8 @@ import {
   ApiError,
   adoptWorkItemOption,
   appendBotMemory,
-  cancelChatMessage,
   compactChatChannel,
   confirmActionProposal,
-  confirmChatDispatch,
   createTask,
   dismissActionProposal,
   fetchLiveDiff,
@@ -73,7 +72,9 @@ import {
   restoreChatContext,
   saveSettings,
   selectProject,
+  retryChatTurn,
   sendChatMessage,
+  stopChatTurn,
   sendCommand,
   sendFollowUp,
   setApiRuntimeConfig,
@@ -113,7 +114,6 @@ import {
   classifyAttention,
   getAttemptDiff,
   getAttemptDriverState,
-  getAttemptEvents,
   getAllAttemptIds,
   getAttemptMeta,
   getAttemptWorkspaceId,
@@ -169,6 +169,7 @@ import {
 import { ScheduleView, useSchedule } from "@/components/ScheduleView";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { usePreferences } from "@/lib/preferences";
+import { collectTaskIntents } from "@/lib/taskIntents";
 import { type PluginStorage } from "@/plugins/registry";
 import { createPluginStorage, usePluginHost } from "@/plugins/host";
 import { PluginHubView } from "@/components/PluginHubView";
@@ -214,32 +215,6 @@ function getIsDesktop(): boolean {
   return window.matchMedia(DESKTOP_MEDIA).matches;
 }
 
-interface InFlightChatSend {
-  controller: AbortController;
-  clientRequestId: string;
-  repoPath: string | null;
-  /** Set once the user stops the send. Resolves to `null` when the cancel request failed. */
-  cancellation: Promise<boolean | null> | null;
-}
-
-function createClientRequestId(): string {
-  // `randomUUID` only exists in secure contexts.
-  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) =>
-    b.toString(16).padStart(2, "0"),
-  ).join("");
-}
-
-function lastChannelMessageId(
-  state: ChatStateResponse | null,
-  channelId: string,
-): number {
-  return (state?.messages[channelId] ?? []).reduce(
-    (max, m) => Math.max(max, m.id),
-    0,
-  );
-}
-
 const VERIFY_OUTCOME_KEYS: Record<string, TranslationKey> = {
   Failed: "thread.verifyFailedTitle",
   Flaky: "thread.verifyFlakyTitle",
@@ -250,60 +225,31 @@ const MAX_TOAST_DETAIL_CHARS = 600;
 
 interface ThreadAttachments {
   promptAttachments?: ChatAttachmentRef[];
-  followUpAttachments?: Record<number, ChatAttachmentRef[]>;
 }
 
-/**
- * Finds the files the user attached in chat to the messages that created or continued a task.
- * The kernel links each reply to its user message through `source_message_id`.
- */
+/** Files of the user message that led to a task of the open project. */
 function collectThreadAttachments(
   chatState: ChatStateResponse | null,
-  views: ViewsSnapshot | null,
+  repoPath: string | null,
   workItemId: number | null,
-  preferredAttemptId: number | null,
 ): ThreadAttachments {
   if (!chatState || workItemId === null) return {};
-  const messages = Object.values(chatState.messages).flat();
-  const byId = new Map(messages.map((m) => [m.id, m]));
-  const attemptId = getPrimaryAttemptId(views, workItemId, preferredAttemptId);
-  const userEvents =
-    attemptId !== null
-      ? getAttemptEvents(views, attemptId).filter((ev) =>
-          ev.kind.toLowerCase().includes("user"),
-        )
-      : [];
+  const intent = collectTaskIntents(chatState, repoPath).find((i) =>
+    i.workItemIds.includes(workItemId),
+  );
+  const files = intent?.source?.attachments;
+  return files?.length ? { promptAttachments: files } : {};
+}
 
-  const out: ThreadAttachments = {};
-  const replies = messages
-    .filter((m) => m.linked_work_item_ids?.includes(workItemId))
-    .sort((a, b) => a.id - b.id);
-  for (const reply of replies) {
-    if (reply.source_message_id === undefined) continue;
-    const source = byId.get(reply.source_message_id);
-    if (!source?.attachments?.length) continue;
-
-    const followUpSteps = (reply.dispatch?.steps ?? []).filter(
-      (step) =>
-        step.work_item_id === workItemId && step.action === "followup_attempt",
-    );
-    if (followUpSteps.length === 0) {
-      out.promptAttachments ??= source.attachments;
-      continue;
-    }
-    if (!followUpSteps.some((step) => step.attempt_id === attemptId)) continue;
-    // The kernel logs the follow-up after it stores the user message and before it replies.
-    for (const ev of userEvents) {
-      if (ev.ts_ms < source.created_at_ms || ev.ts_ms > reply.created_at_ms) {
-        continue;
-      }
-      out.followUpAttachments = {
-        ...out.followUpAttachments,
-        [ev.seq]: source.attachments,
-      };
-    }
-  }
-  return out;
+/** Chat to open first: the pinned Bot, else the first one. */
+function homeChannel(
+  settings: UserSettings | null,
+  pinned: string[],
+): string {
+  const enabled = getAvailableBots(settings).filter((b) => b.enabled);
+  const first =
+    enabled.find((b) => pinned.includes(`bot:${b.id}`)) ?? enabled[0];
+  return first ? `bot:${first.id}` : "";
 }
 
 export function App() {
@@ -407,16 +353,9 @@ export function App() {
 
   const [activeView, setActiveView] = useState<WorkspaceView>("chat");
   const [chatState, setChatState] = useState<ChatStateResponse | null>(null);
-  const [activeChannelId, setActiveChannelId] = useState<string>("superagent");
-  const [activeBotSessionId, setActiveBotSessionId] = useState<number | null>(
-    null,
-  );
-  const [sendingChannels, setSendingChannels] = useState<
-    Record<string, boolean>
-  >({});
-  const [confirmingIds, setConfirmingIds] = useState<Record<number, boolean>>(
-    {},
-  );
+  const [pickedChannelId, setActiveChannelId] = useState<string>("");
+  /** Task shown inside the chat instead of its messages. */
+  const [activeRunId, setActiveRunId] = useState<number | null>(null);
   const [chatOrgBusy, setChatOrgBusy] = useState(false);
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
   const [editingGroup, setEditingGroup] = useState<ChatGroup | null>(null);
@@ -509,7 +448,16 @@ export function App() {
   });
   const chatStateRef = useRef<ChatStateResponse | null>(null);
   chatStateRef.current = chatState;
-  const inFlightChatRef = useRef<Map<string, InFlightChatSend>>(new Map());
+  const activeChannelId =
+    pickedChannelId ||
+    homeChannel(
+      settings,
+      chatState?.pinned_channel_ids ?? settings?.pinned_channel_ids ?? [],
+    );
+  const activeRun =
+    activeRunId !== null
+      ? (chatState?.runs?.[String(activeRunId)] ?? null)
+      : null;
   const settingsRef = useRef<UserSettings | null>(null);
   settingsRef.current = settings;
   const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -695,11 +643,8 @@ export function App() {
       setPanoramaError(null);
       setPanoramaVisited(false);
       setDagFocusWorkItemId(null);
-      chatStateRef.current = null;
-      setChatState(null);
-      setDrafts({});
-      setActiveChannelId("superagent");
-      setActiveBotSessionId(null);
+      // The chats belong to no project, so they stay as they are.
+      setActiveRunId(null);
       setLoadError(null);
       setSelectedWorkItemId(null);
       setSelectedAttemptId(null);
@@ -1371,8 +1316,6 @@ export function App() {
           const baseSettings: UserSettings = latestChat
             ? {
                 ...next,
-                superagent_router_mode: latestChat.superagent_router_mode,
-                superagent_auto_dispatch: latestChat.superagent_auto_dispatch,
                 chat_categories: latestChat.chat_categories,
                 chat_groups: latestChat.chat_groups,
                 bot_category_map: latestChat.bot_category_map,
@@ -1441,8 +1384,6 @@ export function App() {
           ? {
               ...latestSettings,
               bots: updatedBots,
-              superagent_router_mode: latestChat.superagent_router_mode,
-              superagent_auto_dispatch: latestChat.superagent_auto_dispatch,
               chat_categories: latestChat.chat_categories,
               chat_groups: latestChat.chat_groups,
               bot_category_map: latestChat.bot_category_map,
@@ -1666,10 +1607,7 @@ export function App() {
           toast.success(t("toast.reopenedTask", { id: res.work_item_id }));
           setSelectedWorkItemId(res.work_item_id);
           setSelectedAttemptId(res.attempt_id);
-          if (activeView === "chat") {
-            setActiveBotSessionId(res.work_item_id);
-            void refreshChatState();
-          }
+          void refreshChatState();
         }
       } catch (err) {
         toast.error(t("toast.followUpFailed", { id: attemptId }), {
@@ -2117,17 +2055,9 @@ export function App() {
             return;
           }
           setChatOrgBusy(true);
-          // F-12: Reserve monotonic request epoch before PUT so slower responses cannot overwrite newer GET snapshots.
-          const reqEpoch = ++chatReqEpochRef.current;
           try {
-            const next = await updateChatOrganization(token, patch);
-            if (
-              repoEpoch === backendEpochRef.current &&
-              reqEpoch >= chatReqEpochRef.current
-            ) {
-              chatStateRef.current = next;
-              setChatState(next);
-            }
+            await updateChatOrganization(token, patch);
+            await refreshChatState();
             resolve(true);
           } catch (err) {
             toast.error(t("chat.orgSaveFailed"), {
@@ -2140,29 +2070,7 @@ export function App() {
         });
       });
     },
-    [hasToken, token, t],
-  );
-
-  const resolveChatTargetRepo = useCallback(
-    (channelId: string): string | null => {
-      if (channelId.startsWith("bot:")) {
-        const liveSettings = settingsRef.current ?? settings;
-        // F-01: When settings are not loaded yet, omit explicit repo headers so the
-        // server remains the single source of truth for bot.default_repo_path.
-        if (!liveSettings) return null;
-        const botId = channelId.slice(4);
-        const bot = getAvailableBots(liveSettings).find((b) => b.id === botId);
-        const defaultRepo = bot?.default_repo_path?.trim();
-        return defaultRepo || null;
-      }
-      return activeRepoPath;
-    },
-    [settings, activeRepoPath],
-  );
-
-  const activeChatTargetRepo = useMemo(
-    () => resolveChatTargetRepo(activeChannelId),
-    [resolveChatTargetRepo, activeChannelId],
+    [hasToken, token, refreshChatState, t],
   );
 
   const handleSendChatMessage = useCallback(
@@ -2172,138 +2080,42 @@ export function App() {
       attachments?: ChatAttachmentRef[],
     ) => {
       if (!hasToken) return false;
-      const targetRepo = resolveChatTargetRepo(channelId);
-      const lastMessageId = lastChannelMessageId(
-        chatStateRef.current,
-        channelId,
-      );
-      const inFlight: InFlightChatSend = {
-        controller: new AbortController(),
-        clientRequestId: createClientRequestId(),
-        repoPath: targetRepo,
-        cancellation: null,
-      };
-
-      /** Reports a stopped send. Resolves to `true` when the kernel had already accepted it. */
-      const settleStopped = async (
-        cancellation: Promise<boolean | null>,
-      ): Promise<boolean> => {
-        const cancelled = await cancellation;
-        let delivered = false;
-        // Restoring the draft of an accepted message would invite sending it twice.
-        if (targetRepo && targetRepo !== activeRepoPath) {
-          // Each repository has its own chat store, so the message is not visible from here.
-          delivered = cancelled === false;
-        } else if (cancelled !== true) {
-          try {
-            const latest = await getChatState(token);
-            delivered =
-              lastChannelMessageId(latest, channelId) > lastMessageId;
-          } catch {
-            // Unknown. Keep the draft rather than lose it.
-          }
-        }
-        if (delivered) {
-          if (cancelled === false) toast.warning(t("chat.stopFailed"));
-        } else if (cancelled !== null) {
-          toast.info(t("chat.stopped"));
-        }
-        await Promise.all([refreshChatState(), refreshViews()]);
-        return delivered;
-      };
-
-      const sendScopeKey = `${targetRepo ?? ""}::${channelId}`;
-      inFlightChatRef.current.set(sendScopeKey, inFlight);
-      setSendingChannels((prev) => ({ ...prev, [sendScopeKey]: true }));
       try {
-        const res = await sendChatMessage(
-          token,
-          channelId,
-          {
-            content,
-            router_mode: chatState?.superagent_router_mode ?? "auto",
-            auto_dispatch: chatState?.superagent_auto_dispatch ?? false,
-            attachments,
-            repo_path: targetRepo ?? undefined,
-            client_request_id: inFlight.clientRequestId,
-          },
-          targetRepo,
-          inFlight.controller.signal,
-        );
-        // The kernel answers a cancelled request normally and flags it.
-        if ((res as { cancelled?: boolean }).cancelled) {
-          return await settleStopped(Promise.resolve(true));
-        }
-        await Promise.all([refreshChatState(), refreshViews()]);
+        await sendChatMessage(token, channelId, { content, attachments });
+        await refreshChatState();
         return true;
       } catch (err) {
-        if (inFlight.cancellation) {
-          return await settleStopped(inFlight.cancellation);
-        }
         toast.error(t("chat.sendFailed"), {
           description: err instanceof Error ? err.message : String(err),
         });
         return false;
-      } finally {
-        if (inFlightChatRef.current.get(sendScopeKey) === inFlight) {
-          inFlightChatRef.current.delete(sendScopeKey);
-        }
-        setSendingChannels((prev) => ({ ...prev, [sendScopeKey]: false }));
       }
     },
-    [
-      hasToken,
-      token,
-      chatState,
-      activeRepoPath,
-      resolveChatTargetRepo,
-      refreshChatState,
-      refreshViews,
-      t,
-    ],
+    [hasToken, token, refreshChatState, t],
   );
 
   const handleStopMessage = useCallback(
     (channelId: string) => {
-      const targetRepo = resolveChatTargetRepo(channelId);
-      const sendScopeKey = `${targetRepo ?? ""}::${channelId}`;
-      const inFlight = inFlightChatRef.current.get(sendScopeKey);
-      if (!inFlight || inFlight.cancellation) return;
-      inFlight.cancellation = cancelChatMessage(
-        token,
-        channelId,
-        inFlight.clientRequestId,
-        inFlight.repoPath,
-      ).then(
-        (res) => res.cancelled === true,
-        (err) => {
-          toast.error(t("chat.stopFailed"), {
-            description: err instanceof Error ? err.message : String(err),
-          });
-          return null;
-        },
-      );
-      inFlight.controller.abort();
-    },
-    [token, resolveChatTargetRepo, t],
-  );
-
-  const handleConfirmChatDispatch = useCallback(
-    async (messageId: number) => {
-      if (!hasToken) return;
-      setConfirmingIds((prev) => ({ ...prev, [messageId]: true }));
-      try {
-        await confirmChatDispatch(token, messageId);
-        await Promise.all([refreshChatState(), refreshViews()]);
-      } catch (err) {
-        toast.error(t("chat.confirmFailed"), {
+      stopChatTurn(token, channelId).catch((err) => {
+        toast.error(t("chat.stopFailed"), {
           description: err instanceof Error ? err.message : String(err),
         });
-      } finally {
-        setConfirmingIds((prev) => ({ ...prev, [messageId]: false }));
-      }
+      });
     },
-    [hasToken, token, refreshChatState, refreshViews, t],
+    [token, t],
+  );
+
+  const handleRetryTurn = useCallback(
+    (channelId: string) => {
+      retryChatTurn(token, channelId)
+        .then(refreshChatState)
+        .catch((err) => {
+          toast.error(t("chat.sendFailed"), {
+            description: err instanceof Error ? err.message : String(err),
+          });
+        });
+    },
+    [token, refreshChatState, t],
   );
 
   /** Runs a request that returns the new chat state, and applies that state. */
@@ -2453,9 +2265,10 @@ export function App() {
   );
 
   const handleConfirmActionProposal = useCallback(
-    async (proposalId: string) => {
+    async (proposalId: string, repoPath?: string) => {
       try {
-        await runChatMutation(() => confirmActionProposal(token, proposalId));
+        await confirmActionProposal(token, proposalId, repoPath);
+        void refreshChatState();
         toast.success(t("chat.proposalConfirmed"));
         void refreshViews();
       } catch (err) {
@@ -2464,47 +2277,64 @@ export function App() {
         });
       }
     },
-    [token, runChatMutation, refreshViews, t],
+    [token, refreshChatState, refreshViews, t],
   );
 
   const handleDismissActionProposal = useCallback(
-    async (proposalId: string) => {
+    async (proposalId: string, repoPath?: string) => {
       try {
-        await runChatMutation(() => dismissActionProposal(token, proposalId));
+        await dismissActionProposal(token, proposalId, repoPath);
+        void refreshChatState();
         toast.info(t("chat.proposalDismissed"));
       } catch (err) {
         toast.error(t("chat.proposalDismissFailed"), {
           description: err instanceof Error ? err.message : String(err),
         });
+        void refreshChatState();
       }
     },
-    [token, runChatMutation, t],
+    [token, refreshChatState, t],
   );
 
   const handleSelectChannel = useCallback(
     (channelId: string) => {
       setActiveChannelId(channelId);
-      setActiveBotSessionId(null);
+      setActiveRunId(null);
       setActiveView("chat");
       if (!getIsDesktop() || rail.autoHide) setSidebarOpen(false);
     },
     [rail.autoHide],
   );
 
-  const handleSelectChannelSession = useCallback(
-    (channelId: string, workItemId: number | null) => {
-      setActiveChannelId(channelId);
-      setActiveBotSessionId(workItemId);
-      setActiveView("chat");
-      if (workItemId !== null) {
-        setSelectedWorkItemId(workItemId);
-        setSelectedAttemptId(getPrimaryAttemptId(views, workItemId));
+  /** Shows a task inside its chat, and brings the project of the task to the front. */
+  const handleSelectRun = useCallback(
+    async (run: ChatRun | null) => {
+      if (run && run.repo_path !== activeRepoPath) {
+        if (!(await handleSwitchRepo(run.repo_path))) return;
+        // The task decides what is selected, not the first one of the project.
+        hasAutoSelectedRef.current = true;
+      }
+      if (run) {
+        setActiveChannelId(run.channel_id);
+        setSelectedWorkItemId(run.work_item_id);
+        setSelectedAttemptId(run.attempt_id);
         setComposing(false);
       }
+      setActiveRunId(run?.id ?? null);
+      setActiveView("chat");
       if (!getIsDesktop() || rail.autoHide) setSidebarOpen(false);
     },
-    [rail.autoHide, views],
+    [activeRepoPath, handleSwitchRepo, rail.autoHide],
   );
+
+  // A follow-up on a finished task goes on under a new number.
+  const activeRunWorkItem = activeRun?.work_item_id ?? null;
+  const activeRunAttempt = activeRun?.attempt_id ?? null;
+  useEffect(() => {
+    if (activeRunWorkItem === null) return;
+    setSelectedWorkItemId(activeRunWorkItem);
+    setSelectedAttemptId(activeRunAttempt);
+  }, [activeRunWorkItem, activeRunAttempt]);
 
   const handleOpenWorkItemFromChat = useCallback(
     (workItemId: number, attemptId?: number) => {
@@ -2564,7 +2394,7 @@ export function App() {
         };
       });
       if (ok && activeChannelId === cid) {
-        setActiveChannelId("superagent");
+        setActiveChannelId("");
       }
     },
     [activeChannelId, handleUpdateChatOrg],
@@ -2579,8 +2409,8 @@ export function App() {
         bots: getAvailableBots(latest).filter((b) => b.id !== botId),
       });
       if (ok && activeChannelId === `bot:${botId}`) {
-        setActiveChannelId("superagent");
-        setActiveBotSessionId(null);
+        setActiveChannelId("");
+        setActiveRunId(null);
       }
     },
     [activeChannelId, handleSaveSettings],
@@ -2730,18 +2560,6 @@ export function App() {
             ...(unpin ? { pinned_channel_ids: nextPins } : {}),
           };
         }
-        if (channelId === "superagent") {
-          const nextBotMap = { ...(latest?.bot_category_map ?? {}) };
-          if (categoryId) {
-            nextBotMap.superagent = categoryId;
-          } else {
-            delete nextBotMap.superagent;
-          }
-          return {
-            bot_category_map: nextBotMap,
-            ...(unpin ? { pinned_channel_ids: nextPins } : {}),
-          };
-        }
         if (channelId.startsWith("bot:")) {
           const bid = channelId.slice(4);
           const nextBotMap = { ...(latest?.bot_category_map ?? {}) };
@@ -2805,7 +2623,7 @@ export function App() {
         (bot) => bot.id === "bot-ui" && bot.enabled,
       )
         ? "bot:bot-ui"
-        : "superagent";
+        : activeChannelId;
     setDrafts((prev) => ({
       ...prev,
       [channel]: [prev[channel], brief].filter(Boolean).join("\n\n"),
@@ -2820,21 +2638,10 @@ export function App() {
     () =>
       collectThreadAttachments(
         attachmentChatState,
-        views,
+        activeRepoPath,
         selectedWorkItemId,
-        effectiveAttemptId,
       ),
-    [attachmentChatState, views, selectedWorkItemId, effectiveAttemptId],
-  );
-  const sessionAttachments = useMemo(
-    () =>
-      collectThreadAttachments(
-        attachmentChatState,
-        views,
-        activeBotSessionId,
-        effectiveAttemptId,
-      ),
-    [attachmentChatState, views, activeBotSessionId, effectiveAttemptId],
+    [attachmentChatState, activeRepoPath, selectedWorkItemId],
   );
 
   const sharedThreadProps = {
@@ -2849,17 +2656,6 @@ export function App() {
     onAbandonInterrupted: handleAbandonInterrupted,
     onDecided: () => void refreshViews(),
   };
-
-  const activeSendingChannels = useMemo(() => {
-    const prefix = `${activeChatTargetRepo ?? ""}::`;
-    const out: Record<string, boolean> = {};
-    for (const [key, val] of Object.entries(sendingChannels)) {
-      if (val && key.startsWith(prefix)) {
-        out[key.slice(prefix.length)] = true;
-      }
-    }
-    return out;
-  }, [sendingChannels, activeChatTargetRepo]);
 
   const verifyMergeMeta =
     verifyMergeTarget !== null
@@ -2908,7 +2704,6 @@ export function App() {
       onRemoveRecentRepo={(p) => void handleRemoveRecentRepo(p)}
       onCreateBot={() => openCreateBotModal(null)}
       onEditBot={() => openSettings("team")}
-      onOpenSuperagentSettings={() => openSettings("team")}
       onDeleteBot={(botId) => void handleDeleteBot(botId)}
       onOpenChannelWorkspace={(channelId) => {
         handleSelectChannel(channelId);
@@ -2916,8 +2711,6 @@ export function App() {
         setInspectorOpen(true);
       }}
       onSelectChannel={handleSelectChannel}
-      activeSessionWorkItemId={activeBotSessionId}
-      onSelectChannelSession={handleSelectChannelSession}
       onCreateGroup={() => {
         setEditingGroup(null);
         setGroupDialogOpen(true);
@@ -3251,25 +3044,18 @@ export function App() {
               drafts={drafts}
               setDrafts={setDrafts}
               chatState={chatState}
-              views={views}
               settings={settings}
               installedClis={installedClis}
               readyApiProviders={effectiveReadyApiProviders}
               onOpenProviderSettings={() => openSettings("models")}
               onOpenPalette={() => setPaletteOpen(true)}
               token={token}
-              repoPath={activeChatTargetRepo}
+              repoPath={activeRepoPath}
               hasToken={hasToken}
-              sendingChannels={activeSendingChannels}
-              confirmingIds={confirmingIds}
-              busyKeys={busyKeys}
               chatOrgBusy={chatOrgBusy}
               onSendMessage={handleSendChatMessage}
               onStopMessage={handleStopMessage}
-              onConfirmDispatch={handleConfirmChatDispatch}
-              onToggleAutoDispatch={(next) =>
-                void handleUpdateChatOrg({ superagent_auto_dispatch: next })
-              }
+              onRetryTurn={handleRetryTurn}
               onCompactChannel={handleCompactChannel}
               onResetChannel={handleResetChannel}
               onRestoreContext={handleRestoreContext}
@@ -3277,9 +3063,6 @@ export function App() {
               onUpdateBotModel={handleUpdateBotModel}
               onConfirmActionProposal={handleConfirmActionProposal}
               onDismissActionProposal={handleDismissActionProposal}
-              onChangeRouterMode={(mode) =>
-                void handleUpdateChatOrg({ superagent_router_mode: mode })
-              }
               onProposalConfirmed={() => {
                 void refreshChatState();
                 void refreshSettings();
@@ -3288,28 +3071,19 @@ export function App() {
                 setEditingGroup(group);
                 setGroupDialogOpen(true);
               }}
-              onOpenWorkItem={handleOpenWorkItemFromChat}
-              onApprove={handleApprove}
-              onVerifyMerge={openVerifyMerge}
-              onOpenVerifyMerge={openVerifyMerge}
-              onAdoptDecision={handleAdoptDecision}
-              onResumeInterrupted={handleResumeInterrupted}
-              onAbandonInterrupted={handleAbandonInterrupted}
-              onRefreshViews={() => void refreshViews()}
-              threads={threads}
-              activeSessionWorkItemId={activeBotSessionId}
-              onSelectSession={(wid) =>
-                handleSelectChannelSession(activeChannelId, wid)
-              }
+              onOpenRun={(run) => void handleSelectRun(run)}
+              onAnswered={() => void refreshChatState()}
+              activeRun={activeRun}
+              onSelectRun={(run) => void handleSelectRun(run)}
               activeSessionNode={
-                activeBotSessionId !== null ? (
+                activeRun === null ? null : views ? (
                   <ThreadView
                     embedded
                     {...sharedThreadProps}
-                    {...sessionAttachments}
+                    {...threadAttachments}
                     views={views}
                     settings={settings}
-                    workItemId={activeBotSessionId}
+                    workItemId={activeRun.work_item_id}
                     selectedAttemptId={effectiveAttemptId}
                     hasToken={hasToken}
                     inspectorOpen={inspectorOpen}
@@ -3328,7 +3102,11 @@ export function App() {
                     onApprove={handleApprove}
                     onOpenReject={setRejectTarget}
                   />
-                ) : null
+                ) : (
+                  <div className="flex flex-1 items-center justify-center">
+                    <SpinnerGap className="h-4 w-4 animate-spin text-accent" />
+                  </div>
+                )
               }
               rightSidebarOpen={inspectorOpen}
               onToggleRightSidebar={() => setInspectorOpen((prev) => !prev)}

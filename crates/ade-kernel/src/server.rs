@@ -8,6 +8,7 @@ mod handoff_gate;
 mod integration_sync;
 mod interruption;
 #[doc(hidden)]
+pub(crate) mod main_chat;
 pub mod merge_api;
 mod outcome;
 mod panorama;
@@ -35,8 +36,7 @@ use ade_harness::{
     TrackerProvider, TurnOutcome, TurnStartSpec,
 };
 use crate::context_budget::{
-    compact_channel_messages, compute_channel_budget, estimate_tokens, is_context_message,
-    model_context_window, parse_usage_tokens_from_summary, ContextBudgetSnapshot,
+    compact_channel_messages, compute_channel_budget, parse_usage_tokens_from_summary,
     DEFAULT_KEEP_RECENT_MESSAGES,
 };
 use crate::search_index::{SearchDocument, SearchIndex};
@@ -51,7 +51,6 @@ use ade_projector::{
 };
 use ade_proto::{
     ActorEvent, ActorToolCaller, ArtifactId, ArtifactRef, AttemptEpoch, AttemptId, AttemptState,
-    AttentionKind,
     BotId, DeferredLaunchPhase, DispatchOrigin, EventEnvelope, InterruptionFact,
     InterruptionReason, KernelCommand, KernelDomainEvent, Principal, SandboxTier,
     SessionRef, SpawnWorkerOutcome, SpawnWorkerRequest, SpecialistSpec, TrustLevel, TurnId,
@@ -73,11 +72,8 @@ use crate::builtin_skills::{build_tomo_skills_prompt_block, builtin_skills_are_r
 use crate::budget::{AdmittedTurn, TurnUsage};
 use crate::presence::{platform_verifier, PresenceVerifier};
 use crate::chat::{
-    attempt_allowed_in_channel, plan_dispatch, resolve_channel_candidates, validate_channel_id,
-    ActionProposalKind, ActionProposalRecord, ActionProposalStatus, ActiveAttemptSummary,
+    ActionProposalKind, ActionProposalRecord, ActionProposalStatus,
     ChatAttachmentRef, ChatMessage, ChatRole, ChatStateResponse, ChatStore, ChatSystemEvent,
-    ComparisonOptionItem, DispatchAction, DispatchMode, DispatchPlanRecord, DispatchStepStatus,
-    LlmPlannerConfig, OptionComparisonRecord, PlanRequest, RepoStatusSummary,
     MAX_CHAT_MESSAGE_BYTES,
 };
 use crate::contracts::{
@@ -104,7 +100,7 @@ use crate::settings::{
     load_settings, save_settings_atomic_detailed, settings_path_overlaps_repo, validate_settings,
     validate_verify_program, verify_program_is_resolvable, ApiProviderStatus, BotProfile,
     ChatCategory, ChatGroup,
-    SaveSettingsOutcome, SuperAgentRouterMode, TrackerStatus, UserSettings,
+    SaveSettingsOutcome, TrackerStatus, UserSettings,
     API_KEY_CLEAR_SENTINEL,
 };
 use crate::verify::VerificationRecipe;
@@ -543,187 +539,6 @@ pub(crate) fn detect_cli_ids(settings: &UserSettings) -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChatRequestPhase {
-    /// Nothing was dispatched yet; the request can still be cancelled.
-    Planning,
-    /// Dispatch started or a reply is being written; cancellation is no longer possible.
-    Committed,
-    Cancelled,
-}
-
-struct ChatRequestEntry {
-    phase: ChatRequestPhase,
-    user_message_id: Option<u64>,
-    cancel: Arc<tokio::sync::Notify>,
-}
-
-/// Tracks chat requests by `(channel_id, client_request_id)` so a client can cancel one that has
-/// not been answered. Bounded; the oldest finished requests are forgotten first.
-#[derive(Default)]
-pub struct ChatRequestRegistry {
-    entries: BTreeMap<(String, String), ChatRequestEntry>,
-    order: std::collections::VecDeque<(String, String)>,
-    /// Requests still being processed per channel, including those without a `client_request_id`.
-    in_flight: BTreeMap<String, usize>,
-}
-
-impl ChatRequestRegistry {
-    const MAX_ENTRIES: usize = 256;
-
-    fn insert(&mut self, key: (String, String)) -> Option<Arc<tokio::sync::Notify>> {
-        if self.entries.contains_key(&key) {
-            return None;
-        }
-        while self.order.len() >= Self::MAX_ENTRIES {
-            let oldest_finished = self.order.iter().position(|k| {
-                self.entries
-                    .get(k)
-                    .is_none_or(|e| e.phase != ChatRequestPhase::Planning)
-            });
-            let Some(pos) = oldest_finished else { break };
-            if let Some(old) = self.order.remove(pos) {
-                self.entries.remove(&old);
-            }
-        }
-        let cancel = Arc::new(tokio::sync::Notify::new());
-        self.order.push_back(key.clone());
-        self.entries.insert(
-            key,
-            ChatRequestEntry {
-                phase: ChatRequestPhase::Planning,
-                user_message_id: None,
-                cancel: cancel.clone(),
-            },
-        );
-        Some(cancel)
-    }
-
-    fn remove(&mut self, key: &(String, String)) {
-        self.entries.remove(key);
-        self.order.retain(|k| k != key);
-    }
-
-    fn is_channel_busy(&self, channel_id: &str) -> bool {
-        self.in_flight.contains_key(channel_id)
-    }
-}
-
-/// Owns the registry entry of one in-flight chat request. A request without a
-/// `client_request_id` has no entry and can never be cancelled.
-struct ChatRequestGuard {
-    registry: Arc<std::sync::Mutex<ChatRequestRegistry>>,
-    channel_id: String,
-    entry: Option<((String, String), Arc<tokio::sync::Notify>)>,
-}
-
-impl ChatRequestGuard {
-    fn register(
-        registry: Arc<std::sync::Mutex<ChatRequestRegistry>>,
-        channel_id: &str,
-        client_request_id: Option<&str>,
-    ) -> Result<Self, (StatusCode, String)> {
-        let entry = match client_request_id {
-            None => None,
-            Some(id) => {
-                let id = validate_client_request_id(id)?;
-                let key = (channel_id.to_string(), id.to_string());
-                let cancel = lock_registry(&registry).insert(key.clone()).ok_or_else(|| {
-                    (
-                        StatusCode::CONFLICT,
-                        format!("client_request_id '{id}' was already used in this channel"),
-                    )
-                })?;
-                Some((key, cancel))
-            }
-        };
-        *lock_registry(&registry)
-            .in_flight
-            .entry(channel_id.to_string())
-            .or_insert(0) += 1;
-        Ok(Self {
-            registry,
-            channel_id: channel_id.to_string(),
-            entry,
-        })
-    }
-
-    fn with_entry<T>(&self, f: impl FnOnce(&mut ChatRequestEntry) -> T) -> Option<T> {
-        let (key, _) = self.entry.as_ref()?;
-        lock_registry(&self.registry).entries.get_mut(key).map(f)
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.with_entry(|e| e.phase == ChatRequestPhase::Cancelled)
-            .unwrap_or(false)
-    }
-
-    fn set_user_message(&self, message_id: u64) {
-        self.with_entry(|e| e.user_message_id = Some(message_id));
-    }
-
-    /// Passes the point of no return. Returns `false` when the request was cancelled first.
-    fn commit(&self) -> bool {
-        self.with_entry(|e| {
-            if e.phase == ChatRequestPhase::Planning {
-                e.phase = ChatRequestPhase::Committed;
-            }
-            e.phase == ChatRequestPhase::Committed
-        })
-        .unwrap_or(true)
-    }
-
-    async fn cancelled(&self) {
-        match &self.entry {
-            Some((_, cancel)) => cancel.notified().await,
-            None => std::future::pending().await,
-        }
-    }
-}
-
-impl Drop for ChatRequestGuard {
-    fn drop(&mut self) {
-        let mut reg = lock_registry(&self.registry);
-        let remaining = reg
-            .in_flight
-            .get(&self.channel_id)
-            .map_or(0, |count| count.saturating_sub(1));
-        if remaining == 0 {
-            reg.in_flight.remove(&self.channel_id);
-        } else {
-            reg.in_flight.insert(self.channel_id.clone(), remaining);
-        }
-        // A request that failed before dispatch may be retried with the same ID.
-        if let Some((key, _)) = &self.entry {
-            if reg
-                .entries
-                .get(key)
-                .is_some_and(|e| e.phase == ChatRequestPhase::Planning)
-            {
-                reg.remove(key);
-            }
-        }
-    }
-}
-
-fn lock_registry(
-    registry: &std::sync::Mutex<ChatRequestRegistry>,
-) -> std::sync::MutexGuard<'_, ChatRequestRegistry> {
-    registry.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn validate_client_request_id(raw: &str) -> Result<&str, (StatusCode, String)> {
-    let id = raw.trim();
-    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "client_request_id must be 1..=128 printable ASCII characters without spaces"
-                .to_string(),
-        ));
-    }
-    Ok(id)
-}
-
 #[derive(Clone)]
 pub struct AppState {
     pub kernel: Arc<Mutex<Kernel>>,
@@ -745,12 +560,13 @@ pub struct AppState {
     pub adopting_work_items: Arc<std::sync::Mutex<BTreeSet<WorkItemId>>>,
     pub publishing_handoffs: Arc<std::sync::Mutex<BTreeSet<WorkItemId>>>,
     pub worker_bridge_sessions: Arc<std::sync::Mutex<BTreeMap<String, WorkerBridgeSession>>>,
+    /// Chats with the Bots, shared by all projects. `None` outside a server.
+    pub(crate) main_chats: Option<Arc<main_chat::MainChats>>,
     pub contracts_lock: Arc<Mutex<()>>,
     pub pending_dag_launches: Arc<Mutex<Vec<PendingDagLaunch>>>,
     pub active_reviews: Arc<Mutex<BTreeSet<u64>>>,
     pub live_diff_sem: Arc<tokio::sync::Semaphore>,
     pub verify_presets_cache: Arc<Mutex<Option<CachedVerifyPresets>>>,
-    pub chat_requests: Arc<std::sync::Mutex<ChatRequestRegistry>>,
     pub installed_clis: Arc<RwLock<Vec<String>>>,
     pub detected_editors: Arc<RwLock<Vec<DetectedEditor>>>,
     pub settings: Arc<RwLock<UserSettings>>,
@@ -892,12 +708,12 @@ impl AppState {
             adopting_work_items: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             publishing_handoffs: Arc::new(std::sync::Mutex::new(BTreeSet::new())),
             worker_bridge_sessions: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            main_chats: None,
             contracts_lock: Arc::new(Mutex::new(())),
             pending_dag_launches: Arc::new(Mutex::new(Vec::new())),
             active_reviews: Arc::new(Mutex::new(BTreeSet::new())),
             live_diff_sem: Arc::new(tokio::sync::Semaphore::new(8)),
             verify_presets_cache: Arc::new(Mutex::new(None)),
-            chat_requests: Arc::new(std::sync::Mutex::new(ChatRequestRegistry::default())),
             installed_clis: Arc::new(RwLock::new(detect_cli_ids(&settings))),
             detected_editors: Arc::new(RwLock::new(detect_installed_editors())),
             settings: Arc::new(RwLock::new(settings)),
@@ -1975,20 +1791,6 @@ impl ArbiterSession {
     }
 }
 
-/// Who asked for a follow-up turn.
-#[derive(Clone)]
-enum FollowUpOrigin {
-    Human(Arc<ArbiterSession>),
-    /// Planned by a model for an authenticated chat message and dispatched without per-plan
-    /// confirmation.
-    BotMessage {
-        session: Arc<ArbiterSession>,
-        bot: BotId,
-    },
-    /// Same, but started by a schedule. No human sent anything.
-    AutoDispatch,
-}
-
 fn verify_loopback_host(
     headers: &HeaderMap,
     bound_port: u16,
@@ -2021,160 +1823,6 @@ async fn apply_event_or_resync(state: &AppState, ev: &EventEnvelope) {
     }
 }
 
-async fn notify_chat_channel_for_event(state: &AppState, ev: &EventEnvelope) {
-    let (wid, aid_opt, summary) = match &ev.payload {
-        KernelDomainEvent::AttentionRaised { attention } => {
-            let Some(wid) = attention.work_item_id.or(ev.work_item_id) else {
-                return;
-            };
-            // Routine confirmations (questions, approvals, review-ready, proposals, interruptions)
-            // already render as structured cards on the task item and in Inbox; never dump raw
-            // English status prose into the chat timeline.
-            if matches!(
-                attention.key.kind,
-                AttentionKind::ReviewReady
-                    | AttentionKind::Clarification
-                    | AttentionKind::Approval
-                    | AttentionKind::RuleProposal
-                    | AttentionKind::AutonomyProposal
-                    | AttentionKind::MergeReconcile
-                    | AttentionKind::Interrupted
-            ) || matches!(
-                attention.reason,
-                WaitReason::Approval | WaitReason::Clarification | WaitReason::Interrupted(_)
-            ) {
-                return;
-            }
-            let detail = attention.summary.trim();
-            if detail.is_empty() {
-                return;
-            }
-            let is_error = matches!(
-                attention.key.kind,
-                AttentionKind::BudgetExhausted
-                    | AttentionKind::FlakyOrInfra
-                    | AttentionKind::AntiTamper
-                    | AttentionKind::ReverifyTamper
-                    | AttentionKind::ReverifyExhausted
-                    | AttentionKind::DriverEscalation
-                    | AttentionKind::DependencyUnsatisfiable
-                    | AttentionKind::DispatchBlocked
-                    | AttentionKind::EffectUnknown
-                    | AttentionKind::Quarantined
-                    | AttentionKind::RecoveryBlocked
-                    | AttentionKind::AuthExpired
-                    | AttentionKind::RateLimitExhausted
-                    | AttentionKind::MergeConflict
-            ) || matches!(
-                attention.reason,
-                WaitReason::FlakyOrInfra
-                    | WaitReason::DependencyFailure
-                    | WaitReason::ReverifyExhausted
-                    | WaitReason::RecoveryUnknown
-                    | WaitReason::AuthExpired
-                    | WaitReason::BudgetExhausted
-                    | WaitReason::MergeConflict
-                    | WaitReason::ExternalSpecDrift
-                    | WaitReason::RateLimitExhausted
-            ) || detail.starts_with("Verification ended with")
-                || detail.contains("InfraError")
-                || detail.contains("failed:")
-                || detail.contains("error:");
-            if !is_error {
-                return;
-            }
-            (
-                wid.0,
-                attention.attempt_id.or(ev.attempt_id).map(|a| a.0),
-                format!("```tomo-error-trace\n{detail}\n```"),
-            )
-        }
-        // The Bot's own closing words tell the result better than a status line.
-        KernelDomainEvent::MergeCasCommitted { .. }
-        | KernelDomainEvent::NonCodeDecisionAdopted { .. } => {
-            let Some(wid) = ev.work_item_id else {
-                return;
-            };
-            let aid = ev.attempt_id.map(|a| a.0);
-            let outputs = state.attempt_outputs.read().await;
-            let words = aid
-                .and_then(|a| outputs.get(&a))
-                .and_then(|o| o.last_output_excerpt.clone())
-                .filter(|t| !is_lifecycle_noise(t));
-            (
-                wid.0,
-                aid,
-                words.unwrap_or_else(|| format!("任务 #{} 已完成。", wid.0)),
-            )
-        }
-        KernelDomainEvent::WorkStateChanged {
-            to: WorkState::Failed,
-            ..
-        }
-        | KernelDomainEvent::AttemptStateChanged {
-            // A failed verification already raises an attention item with the test output.
-            from: AttemptState::Executing | AttemptState::WaitingHuman,
-            to: AttemptState::Failed,
-            ..
-        } => {
-            let Some(wid) = ev.work_item_id else {
-                return;
-            };
-            (
-                wid.0,
-                ev.attempt_id.map(|a| a.0),
-                format!("任务 #{} 执行失败，请查看运行日志或直接回复跟进修复。", wid.0),
-            )
-        }
-        _ => return,
-    };
-
-    let (role, bot_id, author_name) = if let Some(aid) = aid_opt {
-        let meta_map = state.attempt_meta.read().await;
-        if let Some(m) = meta_map.get(&aid) {
-            if let (Some(bid), Some(bname)) = (&m.bot_id, &m.bot_name) {
-                (ChatRole::Bot, Some(bid.clone()), bname.clone())
-            } else {
-                (ChatRole::Superagent, None, "SuperAgent".to_string())
-            }
-        } else {
-            (ChatRole::Superagent, None, "SuperAgent".to_string())
-        }
-    } else {
-        (ChatRole::Superagent, None, "SuperAgent".to_string())
-    };
-
-    let notified_channel = {
-        let mut store = state.chat_store.lock().await;
-        let Some(channel_id) = store.work_item_channel(wid).map(str::to_string) else {
-            return;
-        };
-        // F-11: Dedup by monotonic kernel event_id so later follow-up rounds still notify while
-        // projector replays / lagged resyncs never emit duplicate messages.
-        if !store.mark_event_notified(ev.event_id) {
-            return;
-        }
-        let linked_attempts = aid_opt.into_iter().collect();
-        store.append_message(
-            channel_id.clone(),
-            role,
-            bot_id,
-            author_name,
-            summary,
-            now_ms(),
-            None,
-            vec![wid],
-            linked_attempts,
-            false,
-        );
-        if let Err(err) = store.save() {
-            tracing::warn!(error = %err, "failed to persist chat notification");
-        }
-        channel_id
-    };
-    let _ = state.chat_events.send(notified_channel);
-}
-
 pub fn spawn_projector_pump(state: AppState) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let (mut rx, initial) = {
@@ -2195,17 +1843,10 @@ pub fn spawn_projector_pump(state: AppState) -> tokio::task::JoinHandle<()> {
             match received {
                 Ok(ev) => {
                     apply_event_or_resync(&state, &ev).await;
-                    notify_chat_channel_for_event(&state, &ev).await;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     let full = state.kernel.lock().await.event_log().to_vec();
                     *state.views.write().await = ProjectedViews::rebuild_from(&full);
-                    // F-11: Replay missed notifications matching the 1024-entry broadcast window
-                    // (event_id dedup guarantees zero duplicates).
-                    let tail_start = full.len().saturating_sub(1024);
-                    for ev in &full[tail_start..] {
-                        notify_chat_channel_for_event(&state, ev).await;
-                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -2754,8 +2395,6 @@ async fn update_settings(
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     check_optional_repo_binding_headers(&headers, &state).await?;
 
-    let has_router_mode = raw_val.get("superagent_router_mode").is_some();
-    let has_auto_dispatch = raw_val.get("superagent_auto_dispatch").is_some();
     let has_verify_timeout = raw_val.get("verify_timeout_secs").is_some();
     let has_automation = raw_val.get("automation").is_some();
     let has_default_preset = raw_val.get("default_permission_preset").is_some();
@@ -2768,8 +2407,7 @@ async fn update_settings(
 
         // F-07: Preserve newer Chat organization state (`chat_categories`, `chat_groups`,
         // `bot_category_map`, `pinned_channel_ids`) managed via `/api/v1/chat/organization` —
-        // and preserve `superagent_router_mode` / `superagent_auto_dispatch` when omitted from
-        // the incoming payload — so full Settings PUT never clobbers newer chat edits!
+        // so full Settings PUT never clobbers newer chat edits!
         let existing = state.settings.read().await.clone();
         let mut merged = req;
         // Merge write-only API keys (empty preserves, sentinel clears) before moving fields out of `existing`.
@@ -2778,12 +2416,6 @@ async fn update_settings(
         merged.chat_groups = existing.chat_groups;
         merged.bot_category_map = existing.bot_category_map;
         merged.pinned_channel_ids = existing.pinned_channel_ids;
-        if !has_router_mode {
-            merged.superagent_router_mode = existing.superagent_router_mode;
-        }
-        if !has_auto_dispatch {
-            merged.superagent_auto_dispatch = existing.superagent_auto_dispatch;
-        }
         if !has_verify_timeout {
             merged.verify_timeout_secs = existing.verify_timeout_secs;
         }
@@ -4455,6 +4087,7 @@ async fn execute_spawn_worker_async(
                     created_bot_id: None,
                     creator_bot_id: bridge.parent_bot_id.clone(),
                     created_at_ms: now_ms(),
+                    repo_path: None,
                 });
                 let _ = store.save();
             }
@@ -4514,8 +4147,8 @@ const MAX_BRIDGE_CHANGED_FILES: usize = 100;
 const MAX_PROPOSAL_TITLE_CHARS: usize = 160;
 const MAX_PROPOSAL_REASON_CHARS: usize = 1_000;
 
-fn worker_bridge_tool_specs() -> serde_json::Value {
-    let schedule_kind_schema = serde_json::json!({
+fn schedule_kind_schema() -> serde_json::Value {
+    serde_json::json!({
         "type": "object",
         "description": "{\"kind\":\"daily\",\"hour\":9,\"minute\":0}, {\"kind\":\"weekly\",\"weekday\":1,\"hour\":9,\"minute\":0} (0 = Sunday), or {\"kind\":\"interval_minutes\",\"every_minutes\":120}. Times are local.",
         "properties": {
@@ -4526,7 +4159,10 @@ fn worker_bridge_tool_specs() -> serde_json::Value {
             "every_minutes": { "type": "integer" }
         },
         "required": ["kind"]
-    });
+    })
+}
+
+fn worker_bridge_tool_specs() -> serde_json::Value {
     // One `json!` per tool: a single literal this large would exceed the macro recursion limit.
     let mut tools = vec![
         serde_json::json!({
@@ -4603,8 +4239,8 @@ fn worker_bridge_tool_specs() -> serde_json::Value {
                 "properties": {
                     "name": { "type": "string", "description": "Short label" },
                     "prompt": { "type": "string", "description": "Self-contained instructions for each run" },
-                    "schedule_kind": schedule_kind_schema,
-                    "bot_id": { "type": "string", "description": "Optional Bot ID from list_team. Omit it to let the SuperAgent route each run." }
+                    "schedule_kind": schedule_kind_schema(),
+                    "bot_id": { "type": "string", "description": "Optional Bot ID from list_team. Default: you." }
                 },
                 "required": ["name", "prompt", "schedule_kind"]
             }
@@ -4726,22 +4362,7 @@ async fn execute_worker_bridge_aux_tool(
 
 async fn bridge_list_team(bridge: &ServerKernelToolBridge) -> serde_json::Value {
     let settings = bridge.state.settings.read().await;
-    let bots: Vec<serde_json::Value> = settings
-        .bots
-        .iter()
-        .filter(|b| b.enabled)
-        .map(|b| {
-            serde_json::json!({
-                "id": b.id,
-                "name": b.name,
-                "role": b.role,
-                "driver": b.driver,
-                "model_override": b.model_override,
-                "skills": b.skills,
-            })
-        })
-        .collect();
-    serde_json::json!({ "bots": bots })
+    team::roster(&settings, bridge.parent_bot_id.as_deref())
 }
 
 async fn bridge_read_contract(
@@ -4993,24 +4614,20 @@ async fn submit_action_proposal(
         .attempts
         .get(&bridge.parent_attempt_id)
         .map(|a| a.work_item_id.0);
-    let creator = match bridge.parent_bot_id.as_deref() {
-        Some(bid) => state
-            .settings
-            .read()
-            .await
-            .bots
-            .iter()
-            .find(|b| b.id == bid)
-            .map(|b| (b.id.clone(), b.name.clone())),
-        None => None,
+    // The proposal shows up in the chat of the Bot, or of the first one for a task without a Bot.
+    let shown_by = {
+        let settings = state.settings.read().await;
+        let mut enabled = settings.bots.iter().filter(|b| b.enabled);
+        let own = enabled.clone().find(|b| Some(&b.id) == bridge.parent_bot_id.as_ref());
+        own.or_else(|| enabled.next()).map(|b| b.id.clone())
     };
     let proposal_id = format!("act-{}", generate_csp_nonce());
     let channel_id = {
         let mut store = state.chat_store.lock().await;
         let channel_id = work_item_id
             .and_then(|wid| store.work_item_channel(wid).map(str::to_string))
-            .or_else(|| creator.as_ref().map(|(bid, _)| format!("bot:{bid}")))
-            .unwrap_or_else(|| "superagent".to_string());
+            .or_else(|| shown_by.map(|bid| format!("bot:{bid}")))
+            .ok_or_else(|| "no Bot is enabled".to_string())?;
         let backup = store.clone();
         store.add_action_proposal(ActionProposalRecord {
             id: proposal_id.clone(),
@@ -5023,23 +4640,8 @@ async fn submit_action_proposal(
             status: ActionProposalStatus::Pending,
             error: None,
             created_at_ms: now_ms(),
+            repo_path: None,
         })?;
-        let (role, bot_id, author) = match creator {
-            Some((bid, name)) => (ChatRole::Bot, Some(bid), name),
-            None => (ChatRole::Superagent, None, "SuperAgent".to_string()),
-        };
-        store.append_message(
-            channel_id.clone(),
-            role,
-            bot_id,
-            author,
-            format!("我提交了一项提议，你确认后才会执行：{summary}"),
-            now_ms(),
-            None,
-            work_item_id.into_iter().collect(),
-            vec![attempt_id],
-            false,
-        );
         if let Err(e) = store.save() {
             *store = backup;
             return Err(format!("failed to save the proposal: {e}"));
@@ -6370,7 +5972,6 @@ fn spawn_attempt_driver_task(
                 } else {
                     merge_api::on_candidate_ready(&state, attempt_id).await;
                 }
-                maybe_post_multi_option_comparison(&state, attempt_id).await;
             }
             return;
         }
@@ -7687,7 +7288,6 @@ fn spawn_attempt_driver_task(
             if (clean_snapshot_recorded || multiple_candidates_recorded)
                 && !state.shutting_down.load(Ordering::SeqCst)
             {
-                maybe_post_multi_option_comparison(&state, attempt_id).await;
             }
         } else {
             op_guard.finish_quarantined();
@@ -8134,20 +7734,16 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
                 .map(|w| w.dependencies.iter().map(|d| d.0).collect())
                 .unwrap_or_default()
         };
-        let (upstream_blocks, origin_channel_opt) = {
+        let upstream_blocks: Vec<String> = {
             let store = state.chat_store.lock().await;
-            let blocks: Vec<String> = dep_ids
+            dep_ids
                 .iter()
                 .filter_map(|dep_id| {
                     store
                         .work_item_handoff(*dep_id)
                         .map(|h| format!("### Upstream WorkItem #{dep_id}\n{h}"))
                 })
-                .collect();
-            let ch = store
-                .work_item_channel(launch.work_item_id.0)
-                .map(str::to_string);
-            (blocks, ch)
+                .collect()
         };
         let upstream_handoff_str = if upstream_blocks.is_empty() {
             None
@@ -8182,58 +7778,6 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
                     "[TOMO] DAG unblocked WorkItem #{} ({:?}) -> attempts {:?}",
                     launch.work_item_id.0, launch.title, ids
                 );
-                if let Some(ch) = origin_channel_opt {
-                    let should_notify = {
-                        let mut store = state.chat_store.lock().await;
-                        if store.mark_handoff_notified(launch.work_item_id.0) {
-                            let upstream_label = if dep_ids.is_empty() {
-                                "upstream".to_string()
-                            } else {
-                                dep_ids
-                                    .iter()
-                                    .map(|d| format!("#{d}"))
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            };
-                            let bot_names: Vec<String> = live_bots
-                                .iter()
-                                .filter_map(|b| b.as_ref().map(|p| p.name.clone()))
-                                .collect();
-                            let owner_label = if bot_names.is_empty() {
-                                "SuperAgent".to_string()
-                            } else {
-                                bot_names.join(" / ")
-                            };
-                            let handoff_note = if upstream_blocks.is_empty() {
-                                ""
-                            } else {
-                                "（已注入上游交接摘要）"
-                            };
-                            store.append_message(
-                                ch.clone(),
-                                ChatRole::Superagent,
-                                None,
-                                "SuperAgent".to_string(),
-                                format!(
-                                    "上游任务 {upstream_label} 已完成交接，已自动启动下游任务 #{}「{}」（{owner_label}）{handoff_note}。",
-                                    launch.work_item_id.0, launch.title
-                                ),
-                                now_ms(),
-                                None,
-                                vec![launch.work_item_id.0],
-                                ids.clone(),
-                                false,
-                            );
-                            let _ = store.save();
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if should_notify {
-                        let _ = state.chat_events.send(ch);
-                    }
-                }
             }
             Err((_, err)) => {
                 let msg = format!(
@@ -8756,7 +8300,7 @@ async fn followup_attempt_internal(
     prompt: String,
     requested_driver: Option<String>,
     derived_trust: Option<TrustLevel>,
-    origin: FollowUpOrigin,
+    session: Arc<ArbiterSession>,
 ) -> Result<FollowUpOutcome, (StatusCode, String)> {
     reject_if_shutting_down(&state)?;
 
@@ -8771,19 +8315,9 @@ async fn followup_attempt_internal(
         interruption::current_target(&k, AttemptId(attempt_id))
     };
     if let Some(target) = interrupted {
-        let origin = match origin {
-            FollowUpOrigin::Human(session) => ResumeOrigin::Human(session),
-            FollowUpOrigin::BotMessage { session, bot } => ResumeOrigin::BotMessage { session, bot },
-            FollowUpOrigin::AutoDispatch => {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!("attempt {attempt_id} is interrupted; a schedule cannot resume it"),
-                ));
-            }
-        };
         let req = ResumeRequest {
             target,
-            origin,
+            origin: ResumeOrigin::Human(session),
             note: Some(prompt),
             note_trust: derived_trust,
             driver: requested_driver,
@@ -8792,7 +8326,7 @@ async fn followup_attempt_internal(
     }
 
     let already_shown =
-        matches!(&origin, FollowUpOrigin::Human(s) if s.recorded_as == Some(QUEUED_MESSAGE));
+        session.recorded_as == Some(QUEUED_MESSAGE);
     // F-03(D): Run state transition + driver spawn inside a detached task so HTTP client
     // disconnect/Future cancellation can never drop `OpReserveGuard` mid-transition!
     tokio::spawn(async move {
@@ -8912,14 +8446,6 @@ async fn followup_attempt_internal(
         if let Some((prev_wid, prev_title, prev_recipe, prev_diff_summary, prev_state_label)) =
             reopen_info
         {
-            if matches!(origin, FollowUpOrigin::AutoDispatch) {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "attempt {attempt_id} is {prev_state_label}; a schedule cannot reopen it"
-                    ),
-                ));
-            }
             // Drop reservation on the terminal attempt cleanly (no side effects started on it).
             drop(op_guard);
             let origin_channel = state
@@ -9027,23 +8553,18 @@ async fn followup_attempt_internal(
             let mut k = state.kernel.lock().await;
             // F-03: Re-check shutting_down inside kernel lock right before resuming follow-up.
             reject_if_shutting_down(&state)?;
-            let authority = match &origin {
-                FollowUpOrigin::Human(session) => DecisionAuthority::Human(
-                    session
-                        .decide(
-                            &state,
-                            &mut k,
-                            &arbiter::FollowUpAttempt {
-                                attempt_id: aid,
-                                instruction: prompt.clone(),
-                            },
-                        )
-                        .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?,
-                ),
-                FollowUpOrigin::BotMessage { .. } | FollowUpOrigin::AutoDispatch => {
-                    DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch)
-                }
-            };
+            let authority = DecisionAuthority::Human(
+                session
+                    .decide(
+                        &state,
+                        &mut k,
+                        &arbiter::FollowUpAttempt {
+                            attempt_id: aid,
+                            instruction: prompt.clone(),
+                        },
+                    )
+                    .map_err(|e| (StatusCode::UNAUTHORIZED, e.to_string()))?,
+            );
             // F-01: Prepend any saved human answers that could not resume earlier (e.g. budget
             // exhausted or blocked by another card) before moving to Executing clears them.
             let undelivered = k.pending_undelivered_answers(aid);
@@ -9277,9 +8798,9 @@ async fn queue_note_if_busy(
 /// Starts one more turn for messages that arrived while the last turn was ending.
 async fn deliver_queued_notes(state: AppState, attempt_id: AttemptId, notes: String) {
     let session = ArbiterSession::by_setting(&state, QUEUED_MESSAGE).await;
-    let origin = FollowUpOrigin::Human(Arc::new(session));
+    let session = Arc::new(session);
     let sent =
-        followup_attempt_internal(state.clone(), attempt_id.0, notes.clone(), None, None, origin).await;
+        followup_attempt_internal(state.clone(), attempt_id.0, notes.clone(), None, None, session).await;
     if let Err((_, e)) = sent {
         tracing::warn!(attempt_id = attempt_id.0, error = %e, "cannot deliver a queued message");
         if let Ok(mut queue) = state.queued_notes.lock() {
@@ -9349,7 +8870,7 @@ async fn followup_attempt(
         req.prompt,
         req.driver,
         None,
-        FollowUpOrigin::Human(Arc::new(session)),
+        Arc::new(session),
     )
     .await?;
     Ok(Json(serde_json::json!({
@@ -10978,33 +10499,17 @@ async fn open_editor(
 }
 
 // ============================================================================
-// Wave 2: Authenticated IM Chat / SuperAgent Denoising & Dispatch Routes
+// Chat messages and attachments
 // ============================================================================
 
 #[derive(Debug, Deserialize)]
 pub struct PostChatMessageRequest {
     pub content: String,
     #[serde(default)]
-    pub router_mode: Option<SuperAgentRouterMode>,
-    #[serde(default)]
-    pub auto_dispatch: Option<bool>,
-    #[serde(default)]
-    pub force_mock: bool,
-    #[serde(default)]
     pub attachments: Vec<ChatAttachmentRef>,
-    #[serde(default)]
-    pub repo_path: Option<String>,
-    /// Client-generated ID that lets `/messages/cancel` stop this request before it is answered.
-    #[serde(default)]
-    pub client_request_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CancelChatMessageRequest {
-    pub client_request_id: String,
-}
-
-const MAX_CHAT_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+pub(crate) const MAX_CHAT_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
 const MAX_CHAT_ATTACHMENTS_PER_MSG: usize = 8;
 const MAX_ATTACHMENT_TEXT_EXCERPT_BYTES: usize = 8 * 1024;
 
@@ -11239,21 +10744,6 @@ fn cut_block(text: &str, start: usize, end: usize) -> String {
         (true, false) => tail.to_string(),
         (false, false) => format!("{head}\n\n{tail}"),
     }
-}
-
-fn redact_known_attachment_names(text: &str, filenames: &[String]) -> String {
-    let mut out = text.to_string();
-    for name in filenames {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let needle = format!("[{trimmed}]");
-        if out.contains(&needle) {
-            out = out.replace(&needle, "[attachment]");
-        }
-    }
-    out
 }
 
 /// Strips attachment excerpts, host file paths, and file names from text that unauthenticated read
@@ -11625,15 +11115,12 @@ fn format_attachments_prompt_block(
     out
 }
 
-async fn upload_chat_attachment(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+/// Checks an uploaded file and keeps it under `root`.
+async fn store_attachment(
+    root: &FsPath,
+    headers: &HeaderMap,
     body: Bytes,
 ) -> Result<Json<ChatAttachmentRef>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    reject_if_shutting_down(&state)?;
-
     let raw_filename = headers
         .get("x-tomo-filename")
         .and_then(|v| v.to_str().ok())
@@ -11660,9 +11147,7 @@ async fn upload_chat_attachment(
     let id = hash[..32].to_string();
     let file_name = format!("{id}.{ext}");
 
-    let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
-    let dir = chat_attachments_dir(&state_dir)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let dir = chat_attachments_dir(root).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     #[cfg(unix)]
     {
@@ -11730,22 +11215,14 @@ async fn upload_chat_attachment(
     }))
 }
 
-async fn serve_chat_attachment(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(file): Path<String>,
-) -> Response {
-    if let Err((code, msg)) = verify_arbiter_request(&headers, &state) {
-        return (code, msg.to_string()).into_response();
-    }
-    if !is_valid_attachment_file(&file) {
+fn read_attachment(root: &FsPath, file: &str) -> Response {
+    if !is_valid_attachment_file(file) {
         return (StatusCode::BAD_REQUEST, "invalid attachment filename").into_response();
     }
-    let Some((content_type, _is_image)) = attachment_mime_for_file(&file) else {
+    let Some((content_type, _is_image)) = attachment_mime_for_file(file) else {
         return (StatusCode::BAD_REQUEST, "unsupported attachment extension").into_response();
     };
-    let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
-    let dir = match chat_attachments_dir(&state_dir) {
+    let dir = match chat_attachments_dir(root) {
         Ok(d) => d,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     };
@@ -11759,7 +11236,7 @@ async fn serve_chat_attachment(
         };
         let Ok(raw_fd) = openat(
             &dir_fd,
-            file.as_str(),
+            file,
             OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
             Mode::empty(),
         ) else {
@@ -11786,7 +11263,7 @@ async fn serve_chat_attachment(
         buf
     };
     #[cfg(not(unix))]
-    let bytes = match std::fs::read(dir.join(&file)) {
+    let bytes = match std::fs::read(dir.join(file)) {
         Ok(b) if b.len() <= MAX_CHAT_ATTACHMENT_BYTES => b,
         _ => return (StatusCode::NOT_FOUND, "attachment not found").into_response(),
     };
@@ -11949,61 +11426,29 @@ async fn bot_put_memory(
     }))
 }
 
-async fn bot_append_memory(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(bot_id): Path<String>,
-    Json(req): Json<AppendBotMemoryRequest>,
-) -> Result<Json<BotMemoryRecord>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    reject_if_shutting_down(&state)?;
-    validate_bot_id(&bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let trimmed = req.note.trim();
-    if trimmed.is_empty() {
+/// Adds a note of the user to the memory of a Bot.
+fn append_user_memory(
+    settings_path: &FsPath,
+    bot_id: &str,
+    note: &str,
+) -> Result<BotMemoryRecord, (StatusCode, String)> {
+    validate_bot_id(bot_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let note = note.trim();
+    if note.is_empty() {
         return Err((StatusCode::BAD_REQUEST, "memory note must not be empty".to_string()));
     }
-    let event_channel = req.channel_id.as_deref().and_then(non_empty_trimmed);
-    if let Some(ref ch) = event_channel {
-        validate_channel_id(ch).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        check_optional_repo_binding_headers(&headers, &state).await?;
-    }
-    let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
-    let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    store
-        .ensure_safe_for_repo(&auth_repo)
+    let store = BotWorkspaceStore::from_settings_path(settings_path)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let fc = store
-        .append_memory(&bot_id, &[trimmed.to_string()], &MemoryAuthor::Human)
+        .append_memory(bot_id, &[note.to_string()], &MemoryAuthor::Human)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    if let Some(ch) = event_channel {
-        {
-            let mut chat = state.chat_store.lock().await;
-            chat.append_system_event(
-                ch.clone(),
-                ChatSystemEvent::Remembered {
-                    bot_id: bot_id.clone(),
-                    note: trimmed.to_string(),
-                },
-                "Saved to memory.".to_string(),
-                now_ms(),
-            );
-            // The note itself is saved, so a missing card must not fail the request.
-            if let Err(e) = chat.save() {
-                tracing::warn!(error = %e, "failed to persist remembered event");
-            }
-        }
-        let _ = state.chat_events.send(ch);
-    }
     let content = fc.content.unwrap_or_default();
-    let bytes = content.len();
-    Ok(Json(BotMemoryRecord {
-        bot_id,
+    Ok(BotMemoryRecord {
+        bot_id: bot_id.to_string(),
+        bytes: content.len(),
         content,
         updated_at_ms: fc.updated_at_ms,
-        bytes,
-    }))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -12202,12 +11647,6 @@ async fn bot_open_workspace(
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub struct ConfirmChatMessageRequest {
-    #[serde(default)]
-    pub force_mock: bool,
-}
-
-#[derive(Debug, Default, Deserialize)]
 pub struct UpdateChatOrganizationRequest {
     #[serde(default)]
     pub chat_categories: Option<Vec<ChatCategory>>,
@@ -12219,10 +11658,6 @@ pub struct UpdateChatOrganizationRequest {
     pub bot_order: Option<Vec<String>>,
     #[serde(default)]
     pub pinned_channel_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub superagent_router_mode: Option<SuperAgentRouterMode>,
-    #[serde(default)]
-    pub superagent_auto_dispatch: Option<bool>,
 }
 
 fn resolve_channel_driver_and_model(
@@ -12284,417 +11719,6 @@ fn trust_label(trust: TrustLevel) -> &'static str {
     }
 }
 
-fn parse_derived_trust(raw: Option<&str>) -> Option<TrustLevel> {
-    match raw?.trim() {
-        "untrusted_external" => Some(TrustLevel::UntrustedExternal),
-        "internal_derived" => Some(TrustLevel::InternalDerived),
-        "human_authored" => Some(TrustLevel::HumanAuthored),
-        _ => None,
-    }
-}
-
-fn apply_dispatch_budget_preflight(
-    settings: &UserSettings,
-    plan: &mut DispatchPlanRecord,
-    attachment_prompt_block: &str,
-    attachment_pointer_block: &str,
-) -> Option<String> {
-    let mut notes: Vec<String> = Vec::new();
-    let mut failed_indices: Vec<usize> = Vec::new();
-    let mut executable_count = 0usize;
-
-    for (idx, step) in plan.steps.iter_mut().enumerate() {
-        if step.action == DispatchAction::DirectReply {
-            continue;
-        }
-        executable_count += 1;
-        let target_bot = settings.bots.iter().find(|b| b.id == step.bot_id);
-        let target_drv = if !step.driver.trim().is_empty() {
-            step.driver.as_str()
-        } else {
-            target_bot
-                .map(|b| b.driver.as_str())
-                .unwrap_or(settings.default_driver.as_str())
-        };
-        let (_, target_mdl, _) =
-            resolve_channel_driver_and_model(settings, &format!("bot:{}", step.bot_id));
-        let effective_mdl = if target_bot.is_some_and(|b| b.driver == target_drv) {
-            target_mdl
-        } else if let Some(vendor) = ApiVendor::from_driver_id(target_drv) {
-            let pcfg = settings.api_providers.get(vendor);
-            if pcfg.model.trim().is_empty() {
-                vendor.default_model().to_string()
-            } else {
-                pcfg.model.trim().to_string()
-            }
-        } else {
-            String::new()
-        };
-        let target_window = model_context_window(target_drv, &effective_mdl).max(1);
-        let base_prompt = step.prompt.clone();
-        if !attachment_prompt_block.is_empty() {
-            step.prompt.push_str(attachment_prompt_block);
-            if estimate_tokens(&step.prompt) > target_window / 2 {
-                step.prompt = format!("{base_prompt}{attachment_pointer_block}");
-                notes.push(format!(
-                    "Attachments were switched to file path references for @{} ({}k window).",
-                    target_bot.map(|b| b.name.as_str()).unwrap_or(&step.bot_id),
-                    target_window / 1000
-                ));
-            }
-        }
-        let est = estimate_tokens(&step.prompt);
-        if est > (target_window * 80) / 100 {
-            let msg = format!(
-                "ContextBudgetExceeded: dispatch brief (~{est} tokens) exceeds 80% of target model window ({target_window} tokens). Please split the task or switch to a larger-context model."
-            );
-            step.status = DispatchStepStatus::Failed;
-            step.error = Some(msg.clone());
-            notes.push(msg);
-            failed_indices.push(idx);
-        }
-    }
-
-    if executable_count > 0 && failed_indices.len() == executable_count {
-        let combined = notes.join(" ");
-        plan.mode = DispatchMode::DirectReply;
-        plan.steps.clear();
-        plan.rationale = if plan.rationale.trim().is_empty() {
-            combined.clone()
-        } else {
-            format!("{} {combined}", plan.rationale.trim())
-        };
-        return Some(combined);
-    }
-    if !notes.is_empty() {
-        let note = notes.join(" ");
-        plan.rationale = if plan.rationale.trim().is_empty() {
-            note
-        } else {
-            format!("{} {note}", plan.rationale.trim())
-        };
-    }
-    None
-}
-
-fn format_attachment_pointer_block(
-    state_dir: &FsPath,
-    attachments: &[ChatAttachmentRef],
-) -> String {
-    if attachments.is_empty() {
-        return String::new();
-    }
-    let dir = match chat_attachments_dir(state_dir) {
-        Ok(d) => d,
-        Err(_) => return String::new(),
-    };
-    let mut out = String::from("\n\n[Attached File References - read on demand]\n");
-    for att in attachments {
-        if !is_valid_attachment_file(&att.file) {
-            continue;
-        }
-        let path = dir.join(&att.file);
-        let canon = std::fs::canonicalize(&path).unwrap_or(path);
-        out.push_str(&format!(
-            "- {} ({}, {} bytes): `{}`\n",
-            att.filename,
-            att.mime_type,
-            att.bytes,
-            canon.display()
-        ));
-    }
-    out
-}
-
-async fn build_chat_state_response(state: &AppState) -> ChatStateResponse {
-    let settings = state.settings.read().await.clone();
-    let (messages, channel_budgets, bot_proposals, channel_context_floor, action_proposals) = {
-        let store = state.chat_store.lock().await;
-        let msgs = store.messages().clone();
-        let mut budgets = BTreeMap::new();
-        for (ch_id, ch_msgs) in &msgs {
-            let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings, ch_id);
-            budgets.insert(
-                ch_id.clone(),
-                compute_channel_budget(
-                    ch_id,
-                    ch_msgs,
-                    store.channel_summary(ch_id),
-                    store.channel_token_usage(ch_id),
-                    &drv,
-                    &mdl,
-                    settings.context_compaction_threshold,
-                    soft,
-                    store.context_floor(ch_id),
-                ),
-            );
-        }
-        if !budgets.contains_key("superagent") {
-            let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings, "superagent");
-            budgets.insert(
-                "superagent".to_string(),
-                compute_channel_budget(
-                    "superagent",
-                    &[],
-                    store.channel_summary("superagent"),
-                    store.channel_token_usage("superagent"),
-                    &drv,
-                    &mdl,
-                    settings.context_compaction_threshold,
-                    soft,
-                    store.context_floor("superagent"),
-                ),
-            );
-        }
-        (
-            msgs,
-            budgets,
-            store.bot_proposals().to_vec(),
-            store.channel_context_floor().clone(),
-            store.action_proposals().to_vec(),
-        )
-    };
-    ChatStateResponse {
-        superagent_router_mode: settings.superagent_router_mode,
-        superagent_auto_dispatch: settings.superagent_auto_dispatch,
-        chat_categories: settings.chat_categories,
-        chat_groups: settings.chat_groups,
-        bot_category_map: settings.bot_category_map,
-        pinned_channel_ids: settings.pinned_channel_ids,
-        messages,
-        channel_budgets,
-        bot_proposals,
-        channel_context_floor,
-        action_proposals,
-    }
-}
-
-async fn build_repo_status_summary(state: &AppState) -> RepoStatusSummary {
-    let (work_item_channels, hidden_work_items) = {
-        let store = state.chat_store.lock().await;
-        (
-            store.work_item_channels().clone(),
-            store.hidden_work_items().clone(),
-        )
-    };
-    let attempt_meta = state.attempt_meta.read().await.clone();
-    let attempt_outputs = state.attempt_outputs.read().await.clone();
-    let bot_names: BTreeMap<String, String> = state
-        .settings
-        .read()
-        .await
-        .bots
-        .iter()
-        .map(|b| (b.id.clone(), b.name.clone()))
-        .collect();
-    let k = state.kernel.lock().await;
-
-    let repo_name = k
-        .authoritative_repo
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("workspace")
-        .to_string();
-
-    let mut active_count = 0usize;
-    let mut waiting_count = 0usize;
-    let mut succeeded_count = 0usize;
-    let mut failed_count = 0usize;
-    let mut recent_outcomes: Vec<crate::chat::TaskOutcomeCard> = Vec::new();
-    for w in k.work_items.values() {
-        match w.state {
-            WorkState::Succeeded => succeeded_count += 1,
-            WorkState::Failed | WorkState::Cancelled => failed_count += 1,
-            WorkState::Blocked
-            | WorkState::Runnable
-            | WorkState::Running
-            | WorkState::WaitingHuman
-            | WorkState::IntegrationPending => active_count += 1,
-        }
-        if matches!(
-            w.state,
-            WorkState::Succeeded | WorkState::Failed | WorkState::Cancelled
-        ) {
-            let chosen_aid = w.winner_attempt_id.or_else(|| {
-                k.attempts
-                    .values()
-                    .filter(|a| a.work_item_id == w.id)
-                    .map(|a| a.id)
-                    .max_by_key(|id| id.0)
-            });
-            let (mut changed_files, mut summary, bot_id, updated_at_ms) =
-                if let Some(aid) = chosen_aid {
-                    let out = attempt_outputs.get(&aid.0);
-                    let meta = attempt_meta.get(&aid.0);
-                    let files = out
-                        .map(|o| o.changed_files.iter().take(6).cloned().collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    let sum = out
-                        .and_then(|o| {
-                            o.last_output_excerpt
-                                .as_deref()
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| {
-                                    (!o.diff_summary.trim().is_empty())
-                                        .then_some(o.diff_summary.as_str())
-                                })
-                        })
-                        .map(|s| s.chars().take(180).collect::<String>())
-                        .unwrap_or_default();
-                    (
-                        files,
-                        sum,
-                        meta.and_then(|m| m.bot_id.clone()),
-                        meta.map(|m| m.updated_at_ms).unwrap_or(0),
-                    )
-                } else {
-                    (Vec::new(), String::new(), None, 0)
-                };
-            if changed_files.is_empty() {
-                if let Some(aid) = chosen_aid {
-                    for ev in k.event_log().iter().rev() {
-                        if ev.attempt_id != Some(aid) {
-                            continue;
-                        }
-                        if let ade_proto::KernelDomainEvent::DiffUpdated {
-                            changed_paths,
-                            diff_summary,
-                            ..
-                        } = &ev.payload
-                        {
-                            changed_files = changed_paths.iter().take(6).cloned().collect();
-                            if summary.is_empty() && !diff_summary.trim().is_empty() {
-                                summary = diff_summary.chars().take(180).collect();
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-            let bot_name = bot_id
-                .as_ref()
-                .and_then(|id| bot_names.get(id).cloned());
-            recent_outcomes.push(crate::chat::TaskOutcomeCard {
-                work_item_id: w.id.0,
-                title: w.title.clone(),
-                state: format!("{:?}", w.state),
-                bot_id,
-                bot_name,
-                changed_files,
-                summary,
-                origin_channel_id: work_item_channels.get(&w.id.0).cloned(),
-                updated_at_ms,
-                trust: trust_label(w.trust).to_string(),
-            });
-        }
-    }
-    recent_outcomes.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| b.work_item_id.cmp(&a.work_item_id))
-    });
-    // Keep a broader pool so channel-scoped filtering (R1-11) does not starve older channels.
-    recent_outcomes.truncate(40);
-
-    let mut recent_active = Vec::new();
-    let mut reopenable_by_wi: BTreeMap<u64, ActiveAttemptSummary> = BTreeMap::new();
-    for (aid, a) in &k.attempts {
-        if a.state == AttemptState::WaitingHuman {
-            waiting_count += 1;
-        }
-        let Some(w) = k.work_items.get(&a.work_item_id) else {
-            continue;
-        };
-        if hidden_work_items.contains(&w.id.0) {
-            continue;
-        }
-        let meta = attempt_meta.get(&aid.0);
-        let updated_at_ms = meta.map(|m| m.updated_at_ms).unwrap_or(0);
-        let make_summary = |state_label: &str| ActiveAttemptSummary {
-            attempt_id: aid.0,
-            work_item_id: a.work_item_id.0,
-            title: w.title.clone(),
-            state: state_label.to_string(),
-            bot_id: meta.and_then(|m| m.bot_id.clone()),
-            driver: meta
-                .map(|m| m.driver.clone())
-                .unwrap_or_else(|| "mock".to_string()),
-            origin_channel_id: work_item_channels.get(&a.work_item_id.0).cloned(),
-            updated_at_ms,
-        };
-
-        // Live resumable attempts (WaitingHuman | Cooldown | Failed within budgets on active WorkItems).
-        if matches!(
-            a.state,
-            AttemptState::WaitingHuman | AttemptState::Cooldown | AttemptState::Failed
-        ) && a.turns_used < a.max_turns
-            && a.active_wall_ms < a.active_wall_timeout_ms
-            && matches!(
-                w.state,
-                WorkState::Runnable | WorkState::Running | WorkState::WaitingHuman
-            )
-        {
-            let state_label = match a.state {
-                AttemptState::WaitingHuman => "WaitingHuman",
-                AttemptState::Cooldown => "Cooldown",
-                AttemptState::Failed => "Failed",
-                _ => continue,
-            };
-            recent_active.push(make_summary(state_label));
-            continue;
-        }
-
-        // Also expose the latest attempt of terminal (Cancelled / Failed / Completed) WorkItems so
-        // Bots and SuperAgent can autonomously reopen them via `followup_attempt` (never Executing).
-        if w.state.is_terminal()
-            && matches!(
-                a.state,
-                AttemptState::Cancelled | AttemptState::Failed | AttemptState::Integrated
-            )
-        {
-            let state_label = match w.state {
-                WorkState::Cancelled => "Cancelled",
-                WorkState::Failed => "Failed",
-                WorkState::Succeeded => "Completed",
-                _ => continue,
-            };
-            let replace = reopenable_by_wi
-                .get(&w.id.0)
-                .map(|prev| {
-                    updated_at_ms > prev.updated_at_ms
-                        || (updated_at_ms == prev.updated_at_ms && aid.0 > prev.attempt_id)
-                })
-                .unwrap_or(true);
-            if replace {
-                reopenable_by_wi.insert(w.id.0, make_summary(state_label));
-            }
-        }
-    }
-    recent_active.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| b.attempt_id.cmp(&a.attempt_id))
-    });
-    let mut reopenable: Vec<ActiveAttemptSummary> = reopenable_by_wi.into_values().collect();
-    reopenable.sort_by(|a, b| {
-        b.updated_at_ms
-            .cmp(&a.updated_at_ms)
-            .then_with(|| b.attempt_id.cmp(&a.attempt_id))
-    });
-    reopenable.truncate(12);
-    recent_active.extend(reopenable);
-
-    RepoStatusSummary {
-        repo_name,
-        active_count,
-        waiting_count,
-        succeeded_count,
-        failed_count,
-        recent_active,
-        recent_outcomes,
-    }
-}
-
 fn default_chat_sandbox_tier(bot_tier: &str, force_mock: bool) -> String {
     if force_mock && !cfg!(target_os = "macos") {
         "local".to_string()
@@ -12705,541 +11729,30 @@ fn default_chat_sandbox_tier(bot_tier: &str, force_mock: bool) -> String {
     }
 }
 
-/// Digest of what a dispatch plan does, independent of its execution status.
-fn dispatch_plan_digest(plan: &DispatchPlanRecord) -> [u8; 32] {
-    let steps: Vec<_> = plan
-        .steps
-        .iter()
-        .map(|s| {
-            serde_json::json!([
-                s.step_index,
-                s.bot_id,
-                s.driver,
-                s.action,
-                s.title,
-                s.prompt,
-                s.depends_on_steps,
-                s.best_of_n,
-                s.target_attempt_id,
-                s.project_name,
-            ])
-        })
-        .collect();
-    let body = serde_json::json!([plan.mode, plan.derived_trust, steps]).to_string();
-    let mut h = Sha256::new();
-    h.update(b"ADE-DISPATCH-PLAN-V1\0");
-    h.update(body.as_bytes());
-    h.finalize().into()
-}
-
-/// Bot that speaks in a channel: the Bot of a direct chat, the SuperAgent everywhere else.
-fn dispatcher_bot(channel_id: &str) -> BotId {
-    channel_id
-        .strip_prefix("bot:")
-        .map_or_else(BotId::superagent, |id| BotId(id.to_string()))
-}
-
-async fn execute_dispatch_plan(
+/// Check of a new task: the one from Settings, else the one the project itself defines.
+async fn default_verify_recipe(
     state: &AppState,
-    channel_id: &str,
-    plan: &mut DispatchPlanRecord,
-    force_mock: bool,
-    origin: FollowUpOrigin,
-) -> (Vec<u64>, Vec<u64>) {
-    let settings_snap = state.settings.read().await.clone();
-    // F-03: Re-resolve current channel candidates live (guards both initial dispatch AND /confirm
-    // against group membership changes or newly disabled bots!).
-    let live_candidates = match resolve_channel_candidates(
-        channel_id,
-        &settings_snap.bots,
-        &settings_snap.chat_groups,
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            for step in &mut plan.steps {
-                if step.action != DispatchAction::DirectReply {
-                    step.status = DispatchStepStatus::Failed;
-                    step.error = Some(err.clone());
-                }
-            }
-            return (Vec::new(), Vec::new());
-        }
+    settings: &UserSettings,
+) -> Option<VerifyRecipeInput> {
+    let recipe = |program: String, args: Vec<String>| VerifyRecipeInput {
+        program,
+        args,
+        min_test_count: None,
+        baseline_rerun_on_failure: false,
     };
-
-    let default_verify = if !settings_snap.default_verify_program.trim().is_empty() {
-        Some(VerifyRecipeInput {
-            program: settings_snap.default_verify_program.trim().to_string(),
-            args: settings_snap.default_verify_args.clone(),
-            min_test_count: None,
-            baseline_rerun_on_failure: false,
-        })
-    } else {
-        let (repo_root, target_ref) = {
-            let k = state.kernel.lock().await;
-            (k.authoritative_repo.clone(), k.default_target_ref().0.clone())
-        };
-        tokio::task::spawn_blocking(move || detect_default_verify_preset(&repo_root, &target_ref))
-            .await
-            .ok()
-            .flatten()
-            .map(|p| VerifyRecipeInput {
-                program: p.program,
-                args: p.args,
-                min_test_count: None,
-                baseline_rerun_on_failure: false,
-            })
-    };
-
-    let mut step_work_items: BTreeMap<usize, u64> = BTreeMap::new();
-    let mut linked_wids: Vec<u64> = Vec::new();
-    let mut linked_aids: Vec<u64> = Vec::new();
-
-    let auth_repo_for_acl = state.kernel.lock().await.authoritative_repo.clone();
-
-    // Wave D: Pre-initialize a shared contract blackboard BEFORE Step 0 runs whenever a plan
-    // coordinates multiple WorkItems (DAG) or multiple competing options (`best_of_n > 1`),
-    // so Step 0 AND every best_of_n candidate receive `[Shared Task Contract]` on Turn 1.
-    let create_step_count = plan
-        .steps
-        .iter()
-        .filter(|s| s.action == DispatchAction::CreateWorkItem)
-        .count();
-    let needs_contract = create_step_count >= 2
-        || plan
-            .steps
-            .iter()
-            .any(|s| s.action == DispatchAction::CreateWorkItem && s.best_of_n > 1);
-    let pre_contract_id: Option<String> = if needs_contract {
-        let state_dir = state.kernel.lock().await.state_dir().to_path_buf();
-        let step_lines: Vec<String> = plan
-            .steps
-            .iter()
-            .filter(|s| s.action == DispatchAction::CreateWorkItem)
-            .map(|s| {
-                let mode_label = if s.best_of_n > 1 {
-                    format!(" ({} options)", s.best_of_n)
-                } else {
-                    String::new()
-                };
-                format!("- Step {} [{}] {}{mode_label}", s.step_index + 1, s.bot_name, s.title)
-            })
-            .collect();
-        let initial_md = format!(
-            "# {}\n\n## Goal\n{}\n\n## Plan Steps\n{}\n\n## Handoffs & Decisions\n",
-            plan.denoised_summary,
-            plan.rationale,
-            step_lines.join("\n")
-        );
-        let _lock = state.contracts_lock.lock().await;
-        ContractStore::new(&state_dir)
-            .create_unique_plan_contract(&initial_md)
-            .ok()
-    } else {
-        None
-    };
-    // B13: all work items of this plan share one total, fixed before the first one exists.
-    let pays = |s: &crate::chat::DispatchStepRecord| {
-        s.action == DispatchAction::CreateWorkItem && s.status != DispatchStepStatus::Failed
-    };
-    let mut items_left = plan.steps.iter().filter(|s| pays(s)).count() as u64;
-    let accepted_plan: Option<Result<(u64, Option<DispatchOrigin>), String>> = if items_left == 0 {
-        None
-    } else {
-        let plan_digest = dispatch_plan_digest(plan);
-        let mut k = state.kernel.lock().await;
-        let owner_bot_id = dispatcher_bot(channel_id);
-        let accepted = (|| {
-            let (authority, origin_command_id) = match &origin {
-                FollowUpOrigin::Human(session) => {
-                    let command = arbiter::AcceptDispatchPlan { plan_digest };
-                    let decision = session.decide(state, &mut k, &command)?;
-                    let id = decision.command_id();
-                    (DecisionAuthority::Human(decision), Some(id))
-                }
-                FollowUpOrigin::BotMessage { session, bot } => {
-                    let message = arbiter::MessageBot {
-                        bot_id: bot.clone(),
-                        message_digest: plan_digest,
-                    };
-                    let id = session.decide(state, &mut k, &message)?.command_id();
-                    let authority = DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch);
-                    (authority, Some(id))
-                }
-                FollowUpOrigin::AutoDispatch => (
-                    DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch),
-                    None,
-                ),
-            };
-            let plan_id = k.accept_dispatch_plan(authority, plan_digest, now_ms())?;
-            let dispatch_origin = origin_command_id.map(|origin_command_id| DispatchOrigin {
-                plan_id,
-                owner_bot_id,
-                owner_work_item_id: None,
-                origin_command_id,
-                plan_digest,
-            });
-            Ok::<_, KernelError>((plan_id, dispatch_origin))
-        })();
-        Some(accepted.map_err(|e| e.to_string()))
-    };
-    for step in &mut plan.steps {
-        // R2-02: Never dispatch or reset steps that already failed budget preflight.
-        if step.status == DispatchStepStatus::Failed {
-            continue;
-        }
-        let plan_slot = if step.action == DispatchAction::CreateWorkItem {
-            let slot_items = items_left;
-            items_left = items_left.saturating_sub(1);
-            match &accepted_plan {
-                Some(Ok((plan_id, dispatch_origin))) => Some(PlanSlot {
-                    plan_id: *plan_id,
-                    dispatch_origin: dispatch_origin.clone(),
-                    items_left: slot_items,
-                }),
-                Some(Err(err)) => {
-                    step.status = DispatchStepStatus::Failed;
-                    step.error = Some(err.clone());
-                    continue;
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
-        if step.action != DispatchAction::DirectReply {
-            let Some(bot_cfg) = live_candidates.iter().find(|b| b.id == step.bot_id) else {
-                step.status = DispatchStepStatus::Failed;
-                step.error = Some(format!(
-                    "bot '{}' is no longer an enabled member of channel '{channel_id}'",
-                    step.bot_id
-                ));
-                continue;
-            };
-            if let Err(acl_err) = check_bot_repo_allowed(bot_cfg, &auth_repo_for_acl) {
-                step.status = DispatchStepStatus::Failed;
-                step.error = Some(acl_err);
-                continue;
-            }
-        }
-
-        match step.action {
-            DispatchAction::DirectReply => {
-                step.status = DispatchStepStatus::Dispatched;
-            }
-            DispatchAction::CreateBot => {
-                // F07/F08: Never let a repo-restricted creator produce an unrestricted empty allowlist.
-                let creator_allowlist: Vec<String> = settings_snap
-                    .bots
-                    .iter()
-                    .find(|b| b.id == step.bot_id)
-                    .map(|b| b.allowed_repo_paths.clone())
-                    .unwrap_or_default();
-                let proposal_id = format!("prop-{}-{}", now_ms(), step.step_index);
-                let spec = ade_proto::SpecialistSpec {
-                    name: if step.bot_name.trim().is_empty() {
-                        step.title.clone()
-                    } else {
-                        step.bot_name.clone()
-                    },
-                    role: step.title.clone(),
-                    instructions: step.prompt.clone(),
-                    skills: Vec::new(),
-                    materials: Vec::new(),
-                    requested_cap_bits: ade_policy::CapSet::DEFAULT_LOCAL_SAFE.0,
-                    requested_tier: SandboxTier::NativeLightweight,
-                    allowed_repo_paths: creator_allowlist,
-                    driver_override: if step.driver.trim().is_empty() {
-                        None
-                    } else {
-                        Some(step.driver.clone())
-                    },
-                };
-                let mut store = state.chat_store.lock().await;
-                store.add_bot_proposal(crate::chat::BotProposalRecord {
-                    id: proposal_id,
-                    specialist: spec,
-                    summary: step.title.clone(),
-                    confirmed: false,
-                    created_bot_id: None,
-                    creator_bot_id: Some(step.bot_id.clone()),
-                    created_at_ms: now_ms(),
-                });
-                let _ = store.save();
-                step.status = DispatchStepStatus::Dispatched;
-                step.error = None;
-            }
-            DispatchAction::CreateProject => {
-                // Enforce bot repo allowlist before creating directories outside authorized repos.
-                if let Some(bot_cfg) = settings_snap.bots.iter().find(|b| b.id == step.bot_id) {
-                    if !bot_cfg.allowed_repo_paths.is_empty() {
-                        step.status = DispatchStepStatus::Failed;
-                        step.error = Some(format!(
-                            "bot '{}' has repository allowlist restrictions; cannot create a new project outside allowlist",
-                            bot_cfg.name
-                        ));
-                        continue;
-                    }
-                }
-                let proj_name = step
-                    .project_name
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("new-project");
-                match crate::multi_repo::create_project_directory_safe(
-                    &settings_snap.default_projects_root,
-                    proj_name,
-                ) {
-                    Ok((dir_name, target_dir)) => {
-                        match ade_workspace::run_safe_git(
-                            &target_dir,
-                            ade_proto::GitOpClass::WorktreeLocal,
-                            &["init", "-b", "main"],
-                        ) {
-                            Ok(_) => {
-                                step.status = DispatchStepStatus::Dispatched;
-                                step.project_name = Some(dir_name);
-                                step.created_project_path =
-                                    Some(target_dir.to_string_lossy().to_string());
-                                step.error = None;
-                            }
-                            Err(git_err) => {
-                                step.status = DispatchStepStatus::Failed;
-                                step.error = Some(format!("git init failed: {git_err}"));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        step.status = DispatchStepStatus::Failed;
-                        step.error = Some(err);
-                    }
-                }
-            }
-            DispatchAction::FollowupAttempt => {
-                let Some(target_aid) = step.target_attempt_id else {
-                    step.status = DispatchStepStatus::Failed;
-                    step.error = Some("missing target_attempt_id".to_string());
-                    continue;
-                };
-                // F-03 & F-10: Re-verify live attempt ownership, channel scope, and follow-up
-                // eligibility right before executing (blocks cross-bot hijack & stale /confirm!).
-                let live_summary = build_repo_status_summary(state)
-                    .await
-                    .recent_active
-                    .into_iter()
-                    .find(|a| a.attempt_id == target_aid);
-                let Some(live_attempt) = live_summary else {
-                    step.status = DispatchStepStatus::Failed;
-                    step.error = Some(format!(
-                        "attempt #{target_aid} is not currently eligible for follow-up"
-                    ));
-                    continue;
-                };
-                if !attempt_allowed_in_channel(
-                    channel_id,
-                    &live_attempt,
-                    &live_candidates,
-                    &step.bot_id,
-                ) {
-                    step.status = DispatchStepStatus::Failed;
-                    step.error = Some(format!(
-                        "attempt #{target_aid} is not owned by bot '{}' within channel '{channel_id}'",
-                        step.bot_id
-                    ));
-                    continue;
-                }
-                step.work_item_id = Some(live_attempt.work_item_id);
-
-                // F-03 & F-11: Only bind origin channel if unmapped; NEVER overwrite an existing
-                // group's channel ownership when SuperAgent follows up an attempt!
-                {
-                    let mut store = state.chat_store.lock().await;
-                    if store.work_item_channel(live_attempt.work_item_id).is_none() {
-                        store.register_work_item_channel(
-                            live_attempt.work_item_id,
-                            channel_id.to_string(),
-                        );
-                    }
-                }
-
-                let drv_opt = if force_mock {
-                    Some("mock".to_string())
-                } else {
-                    Some(step.driver.clone())
-                };
-                handoff_gate::reset_heal_round(state, target_aid).await;
-                match followup_attempt_internal(
-                    state.clone(),
-                    target_aid,
-                    step.prompt.clone(),
-                    drv_opt,
-                    parse_derived_trust(plan.derived_trust.as_deref()),
-                    origin.clone(),
-                )
-                .await
-                {
-                    Ok(out) => {
-                        step.status = DispatchStepStatus::Dispatched;
-                        step.work_item_id = Some(out.work_item_id);
-                        step.attempt_id = Some(out.attempt_id);
-                        step.error = None;
-                        if !linked_aids.contains(&out.attempt_id) {
-                            linked_aids.push(out.attempt_id);
-                        }
-                        if !linked_wids.contains(&out.work_item_id) {
-                            linked_wids.push(out.work_item_id);
-                        }
-                    }
-                    Err((_, err)) => {
-                        step.status = DispatchStepStatus::Failed;
-                        step.error = Some(err);
-                    }
-                }
-            }
-            DispatchAction::CreateWorkItem => {
-                let mut deps = Vec::with_capacity(step.depends_on_steps.len());
-                let mut missing_dep = None;
-                for &dep_idx in &step.depends_on_steps {
-                    if let Some(&dep_wid) = step_work_items.get(&dep_idx) {
-                        deps.push(dep_wid);
-                    } else {
-                        missing_dep = Some(dep_idx);
-                        break;
-                    }
-                }
-                if let Some(dep_idx) = missing_dep {
-                    step.status = DispatchStepStatus::Failed;
-                    step.error = Some(format!(
-                        "upstream step {dep_idx} did not produce a work item"
-                    ));
-                    continue;
-                }
-
-                let best_of_n = usize::from(step.best_of_n.clamp(1, 3));
-                let selected_bot_ids = if best_of_n > 1 {
-                    let mut chosen = vec![step.bot_id.clone()];
-                    let mut seen_drivers = BTreeSet::new();
-                    if let Some(primary) = live_candidates.iter().find(|b| b.id == step.bot_id) {
-                        seen_drivers.insert(primary.driver.clone());
-                    }
-                    for cand in &live_candidates {
-                        if chosen.len() >= best_of_n {
-                            break;
-                        }
-                        if cand.id == step.bot_id {
-                            continue;
-                        }
-                        if check_bot_repo_allowed(cand, &auth_repo_for_acl).is_err() {
-                            continue;
-                        }
-                        if seen_drivers.insert(cand.driver.clone()) {
-                            chosen.push(cand.id.clone());
-                        }
-                    }
-                    while chosen.len() < best_of_n {
-                        chosen.push(step.bot_id.clone());
-                    }
-                    chosen
-                } else {
-                    vec![step.bot_id.clone()]
-                };
-                let strongest_tier = {
-                    let tier_rank = |t: &str| match t {
-                        "container" => 2u8,
-                        "native" => 1u8,
-                        _ => 0u8,
-                    };
-                    let mut best = settings_snap.default_sandbox_tier.as_str();
-                    for bid in &selected_bot_ids {
-                        if let Some(t) = settings_snap
-                            .bots
-                            .iter()
-                            .find(|b| b.id == *bid)
-                            .map(|b| b.sandbox_tier.as_str())
-                        {
-                            if tier_rank(t) > tier_rank(best) {
-                                best = t;
-                            }
-                        }
-                    }
-                    best
-                };
-                // m2: Record the actual resolved ACL-approved drivers matching selected_bot_ids.
-                if best_of_n > 1 {
-                    step.candidate_drivers = selected_bot_ids
-                        .iter()
-                        .map(|bid| {
-                            if force_mock {
-                                "mock".to_string()
-                            } else {
-                                live_candidates
-                                    .iter()
-                                    .find(|b| b.id == *bid)
-                                    .map(|b| b.driver.clone())
-                                    .unwrap_or_else(|| step.driver.clone())
-                            }
-                        })
-                        .collect();
-                }
-                let req = CreateTaskRequest {
-                    title: step.title.clone(),
-                    prompt: step.prompt.clone(),
-                    driver: None,
-                    drivers: None,
-                    bot_ids: Some(selected_bot_ids),
-                    best_of_n,
-                    sandbox_tier: default_chat_sandbox_tier(strongest_tier, force_mock),
-                    depends_on: deps,
-                    verify_recipe: default_verify.clone(),
-                    trust: parse_derived_trust(plan.derived_trust.as_deref()),
-                    external_source: None,
-                };
-                match create_task_internal(
-                    state,
-                    req,
-                    force_mock,
-                    Some(channel_id),
-                    pre_contract_id.as_deref(),
-                    plan_slot,
-                )
-                .await
-                {
-                    Ok(out) => {
-                        step.status = DispatchStepStatus::Dispatched;
-                        step.work_item_id = Some(out.work_item_id);
-                        step.attempt_id = out.attempt_ids.first().copied();
-                        step.candidate_attempt_ids = out.attempt_ids.clone();
-                        step.error = None;
-                        step_work_items.insert(step.step_index, out.work_item_id);
-                        if !linked_wids.contains(&out.work_item_id) {
-                            linked_wids.push(out.work_item_id);
-                        }
-                        for aid in out.attempt_ids {
-                            if !linked_aids.contains(&aid) {
-                                linked_aids.push(aid);
-                            }
-                        }
-                    }
-                    Err((_, err)) => {
-                        step.status = DispatchStepStatus::Failed;
-                        step.error = Some(err);
-                    }
-                }
-            }
-        }
+    let program = settings.default_verify_program.trim();
+    if !program.is_empty() {
+        return Some(recipe(program.to_string(), settings.default_verify_args.clone()));
     }
-
-    (linked_wids, linked_aids)
-}
-
-fn fnv1a_u64(a: u64, b: u64, c: u64) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for val in [a, b, c] {
-        for byte in val.to_le_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-    }
-    hash
+    let (repo_root, target_ref) = {
+        let k = state.kernel.lock().await;
+        (k.authoritative_repo.clone(), k.default_target_ref().0.clone())
+    };
+    tokio::task::spawn_blocking(move || detect_default_verify_preset(&repo_root, &target_ref))
+        .await
+        .ok()
+        .flatten()
+        .map(|p| recipe(p.program, p.args))
 }
 
 fn build_attempt_reveal_map(
@@ -13557,172 +12070,6 @@ async fn record_merge_handoff_and_reveal(
     if revealed_any {
         let _ = state.chat_events.send("updated".to_string());
     }
-}
-
-async fn maybe_post_multi_option_comparison(state: &AppState, finished_aid: AttemptId) {
-    let (wid, wi_title, auth_repo, ready_attempts) = {
-        let k = state.kernel.lock().await;
-        let Some(att) = k.attempts.get(&finished_aid) else {
-            return;
-        };
-        let wid = att.work_item_id;
-        let all_for_wi: Vec<(u64, AttemptState, u64, u64)> = k
-            .attempts
-            .values()
-            .filter(|a| a.work_item_id == wid)
-            .map(|a| (a.id.0, a.state, a.active_wall_ms, a.state_revision))
-            .collect();
-        if all_for_wi.len() < 2 {
-            return;
-        }
-        let still_running = all_for_wi.iter().any(|(_, st, _, _)| {
-            matches!(
-                st,
-                AttemptState::Executing
-                    | AttemptState::Verifying
-                    | AttemptState::Queued
-                    | AttemptState::Cooldown
-            )
-        });
-        if still_running {
-            return;
-        }
-        let waiting: Vec<(u64, u64, u64)> = all_for_wi
-            .into_iter()
-            .filter(|(_, st, _, _)| *st == AttemptState::WaitingHuman)
-            .map(|(id, _, ms, rev)| (id, ms, rev))
-            .collect();
-        if waiting.len() < 2 {
-            return;
-        }
-        let title = k
-            .work_items
-            .get(&wid)
-            .map(|w| w.title.clone())
-            .unwrap_or_else(|| format!("WorkItem #{}", wid.0));
-        let repo = k.authoritative_repo.to_string_lossy().to_string();
-        (wid.0, title, repo, waiting)
-    };
-
-    // Snapshot authoritative candidate outputs & metadata OUTSIDE kernel lock.
-    let mut enriched = Vec::with_capacity(ready_attempts.len());
-    {
-        let meta_map = state.attempt_meta.read().await;
-        let outputs_map = state.attempt_outputs.read().await;
-        for (aid, active_ms, state_rev) in ready_attempts {
-            // M11: Only include attempts whose current state_revision matches a clean completed turn!
-            let Some(priv_out) = outputs_map.get(&aid) else {
-                continue;
-            };
-            if priv_out.clean_snapshot_revision != state_rev {
-                continue;
-            }
-            let meta_opt = meta_map.get(&aid);
-            let changed_files: Vec<String> = priv_out
-                .changed_files
-                .iter()
-                .take(20)
-                .cloned()
-                .collect();
-            let has_diff = priv_out.has_code_diff.unwrap_or(true);
-            let summary_src = priv_out
-                .last_output_excerpt
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| {
-                    (!priv_out.diff_summary.trim().is_empty())
-                        .then_some(priv_out.diff_summary.as_str())
-                })
-                .unwrap_or("Completed with no summary text.");
-            let (summary, truncated) =
-                excerpt_chars(summary_src.trim(), MAX_SUMMARY_EXCERPT_CHARS);
-            let elapsed_ms = meta_opt.map(|m| m.elapsed_ms.max(active_ms)).unwrap_or(active_ms);
-            let started_at_ms = meta_opt.map(|m| m.started_at_ms).unwrap_or(0);
-            let sort_key = fnv1a_u64(wid, aid, started_at_ms);
-            enriched.push((
-                sort_key,
-                aid,
-                (summary, truncated),
-                changed_files,
-                has_diff,
-                elapsed_ms,
-                state_rev,
-            ));
-        }
-    }
-    if enriched.len() < 2 {
-        return;
-    }
-    // Unbiased deterministic shuffle so options are anonymized (Option A/B/C) with zero driver bias.
-    enriched.sort_by_key(|item| item.0);
-    let options: Vec<ComparisonOptionItem> = enriched
-        .into_iter()
-        .take(3)
-        .enumerate()
-        .map(
-            |(idx, (_, aid, (summary, truncated), changed_files, has_diff, elapsed_ms, rev))| {
-                let letter = match idx {
-                    0 => "A",
-                    1 => "B",
-                    _ => "C",
-                };
-                ComparisonOptionItem {
-                    label: format!("Option {letter}"),
-                    attempt_id: aid,
-                    summary,
-                    truncated,
-                    changed_files,
-                    has_diff,
-                    elapsed_ms,
-                    revealed_driver: None,
-                    revealed_bot_name: None,
-                    candidate_revision: rev,
-                }
-            },
-        )
-        .collect();
-    let linked_aids: Vec<u64> = options.iter().map(|o| o.attempt_id).collect();
-    let comparison = OptionComparisonRecord {
-        work_item_id: wid,
-        title: wi_title.clone(),
-        adopted_attempt_id: None,
-        merged_attempt_id: None,
-        repo_path: Some(auth_repo),
-        superseded: false,
-        options,
-    };
-
-    let posted_channel = {
-        let mut store = state.chat_store.lock().await;
-        let Some(ch) = store.work_item_channel(wid).map(str::to_string) else {
-            return;
-        };
-        if !store.mark_work_item_compared(wid) {
-            return;
-        }
-        let mut msg = store.append_message(
-            ch.clone(),
-            ChatRole::Superagent,
-            None,
-            "SuperAgent".to_string(),
-            format!(
-                "任务 #{wid}「{wi_title}」已完成 {} 个候选方案（已匿名乱序），请对比后一键采纳或查看差异合并。",
-                comparison.options.len()
-            ),
-            now_ms(),
-            None,
-            vec![wid],
-            linked_aids,
-            false,
-        );
-        msg.comparison = Some(comparison.clone());
-        if let Some(stored) = store.get_message_mut(msg.id) {
-            stored.comparison = Some(comparison);
-        }
-        let _ = store.save();
-        ch
-    };
-    let _ = state.chat_events.send(posted_channel);
 }
 
 #[derive(Debug, Deserialize)]
@@ -14286,32 +12633,6 @@ async fn run_adopt(
             staged.mark_comparison_adopted(work_item_id, win_aid.0, &reveal_map);
             let cid = staged.work_item_contract(work_item_id).map(str::to_string);
             let ch = staged.work_item_channel(work_item_id).map(str::to_string);
-            if let Some(ref c) = ch {
-                let attr = match revealed_bot_name.as_deref() {
-                    Some(bn) => format!("{bn} ({revealed_driver})"),
-                    None => revealed_driver.clone(),
-                };
-                let tail = if retained_for_merge {
-                    "已保留胜出工作树供差异核验与合并。"
-                } else {
-                    "非代码决策已完成并归档工作树。"
-                };
-                staged.append_message(
-                    c.clone(),
-                    ChatRole::Superagent,
-                    None,
-                    "SuperAgent".to_string(),
-                    format!(
-                        "已采纳任务 #{work_item_id}「{wi_title}」的候选方案 #{}（来源：{attr}），回收 {reclaimed_siblings} 个未采纳工作树。{tail}",
-                        win_aid.0
-                    ),
-                    now_ms(),
-                    None,
-                    vec![work_item_id],
-                    vec![win_aid.0],
-                    false,
-                );
-            }
             if let Err(err) = staged.save() {
                 drop(store);
                 win_op_guard.complete_idle();
@@ -14438,775 +12759,11 @@ async fn put_shared_contract(
     Ok(Json(detail))
 }
 
-fn summarize_dispatch_reply(
-    plan: &DispatchPlanRecord,
-    pending_confirmation: bool,
-    direct_reply: Option<String>,
-) -> String {
-    if let Some(reply) = direct_reply {
-        return reply;
-    }
-    if pending_confirmation {
-        let lines: Vec<String> = plan
-            .steps
-            .iter()
-            .map(|s| {
-                let dep_note = if s.depends_on_steps.is_empty() {
-                    String::new()
-                } else {
-                    format!("（依赖步骤 {:?}）", s.depends_on_steps)
-                };
-                format!("{}. [{}] {}{}", s.step_index + 1, s.bot_name, s.title, dep_note)
-            })
-            .collect();
-        return format!(
-            "已去噪整理为执行计划（待你确认后派发）：\n{}\n\n路由说明：{}",
-            lines.join("\n"),
-            plan.rationale
-        );
-    }
-
-    if let [only] = plan.steps.as_slice() {
-        if plan.router_engine == crate::chat::RouterEngine::Rule && only.status == DispatchStepStatus::Dispatched
-        {
-            return format!("{}接手了，进展和结果会显示在下面的任务卡里。", only.bot_name);
-        }
-    }
-    let ok_count = plan
-        .steps
-        .iter()
-        .filter(|s| s.status == DispatchStepStatus::Dispatched)
-        .count();
-    let fail_count = plan
-        .steps
-        .iter()
-        .filter(|s| s.status == DispatchStepStatus::Failed)
-        .count();
-    let lines: Vec<String> = plan
-        .steps
-        .iter()
-        .map(|s| match s.status {
-            DispatchStepStatus::Dispatched => {
-                if let Some(ref p) = s.created_project_path {
-                    return format!("• [{}] {} -> {}", s.bot_name, s.title, p);
-                }
-                let ref_tag = match (s.work_item_id, s.attempt_id) {
-                    (Some(wid), Some(aid)) => format!("任务 #{wid} / Attempt #{aid}"),
-                    (Some(wid), None) => format!("任务 #{wid}（等待前置合并后自动启动）"),
-                    (None, Some(aid)) => format!("Attempt #{aid}"),
-                    (None, None) => "已处理".to_string(),
-                };
-                format!("• [{}] {} -> {}", s.bot_name, s.title, ref_tag)
-            }
-            DispatchStepStatus::Failed => format!(
-                "• [{}] {} -> 派发失败：{}",
-                s.bot_name,
-                s.title,
-                s.error.as_deref().unwrap_or("unknown error")
-            ),
-            DispatchStepStatus::Pending => format!("• [{}] {} -> 待派发", s.bot_name, s.title),
-        })
-        .collect();
-    if fail_count == 0 {
-        format!(
-            "已自动去噪并派发 {} 项任务：\n{}",
-            ok_count,
-            lines.join("\n")
-        )
-    } else {
-        format!(
-            "派发完成（成功 {}，失败 {}）：\n{}",
-            ok_count,
-            fail_count,
-            lines.join("\n")
-        )
-    }
-}
-
-async fn chat_get_state(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Json<ChatStateResponse>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    // F-17: Reject with 503 during graceful shutdown so clients don't read stale repo state.
-    reject_if_shutting_down(&state)?;
-    Ok(Json(build_chat_state_response(&state).await))
-}
-
-/// Request extension set by the scheduler, which shares this route. HTTP clients cannot set it, so
-/// a scheduled message never counts as sent by a human.
-#[derive(Clone, Copy)]
-pub(crate) struct ScheduledMessage;
-
-async fn chat_post_message(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(channel_id): Path<String>,
-    scheduled: Option<axum::Extension<ScheduledMessage>>,
-    Json(req): Json<PostChatMessageRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let session = ArbiterSession::authenticate(&headers, &state).await?;
-    let origin = match scheduled {
-        Some(_) => FollowUpOrigin::AutoDispatch,
-        None => FollowUpOrigin::BotMessage {
-            session: Arc::new(session),
-            bot: dispatcher_bot(&channel_id),
-        },
-    };
-    reject_if_shutting_down(&state)?;
-
-    validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let guard = ChatRequestGuard::register(
-        state.chat_requests.clone(),
-        &channel_id,
-        req.client_request_id.as_deref(),
-    )?;
-    // Detached so a dropped connection cannot stop dispatch halfway and leave WorkItems without a
-    // reply. Clients stop a pending request through `/messages/cancel` instead.
-    tokio::spawn(process_chat_message(state, channel_id, req, guard, origin))
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("chat message task failed: {e}"),
-            )
-        })?
-}
-
-/// Cancels an unanswered chat request and deletes its user message. Reports `cancelled: false` when
-/// the request is unknown, already answered, or already dispatched.
-async fn chat_cancel_message(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(channel_id): Path<String>,
-    Json(req): Json<CancelChatMessageRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
-    validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let id = validate_client_request_id(&req.client_request_id)?;
-
-    // Lock order `chat_store` -> registry matches `process_chat_message`, so a message is either
-    // seen here with its ID or never appended.
-    let mut store = state.chat_store.lock().await;
-    let (cancelled, user_message_id) = {
-        let mut reg = lock_registry(&state.chat_requests);
-        match reg.entries.get_mut(&(channel_id.clone(), id.to_string())) {
-            Some(entry) if entry.phase == ChatRequestPhase::Planning => {
-                entry.phase = ChatRequestPhase::Cancelled;
-                entry.cancel.notify_one();
-                (true, entry.user_message_id.take())
-            }
-            Some(entry) => (entry.phase == ChatRequestPhase::Cancelled, None),
-            None => (false, None),
-        }
-    };
-    if let Some(message_id) = user_message_id {
-        store.remove_message(&channel_id, message_id);
-        store
-            .save()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        drop(store);
-        // Rebuild the recall index on next use so the deleted text cannot resurface.
-        state.last_search_sync_ms.store(0, Ordering::Relaxed);
-        let _ = state.chat_events.send(channel_id);
-    }
-    Ok(Json(serde_json::json!({ "ok": true, "cancelled": cancelled })))
-}
-
-/// True when `doc_id` is a chat message that `/new` or `/clear` removed from its channel's context.
-fn is_below_context_floor(
-    doc_id: &str,
-    channel_id: Option<&str>,
-    floors: &BTreeMap<String, u64>,
-) -> bool {
-    let message_id = doc_id
-        .strip_prefix("chat:")
-        .and_then(|id| id.parse::<u64>().ok());
-    let floor = channel_id.and_then(|ch| floors.get(ch)).copied();
-    matches!((message_id, floor), (Some(id), Some(floor)) if id <= floor)
-}
-
-fn cancelled_chat_response(user_message: Option<&ChatMessage>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
-        "ok": true,
-        "cancelled": true,
-        "user_message": user_message,
-        "reply_messages": [],
-    }))
-}
-
-async fn process_chat_message(
-    state: AppState,
-    channel_id: String,
-    req: PostChatMessageRequest,
-    guard: ChatRequestGuard,
-    origin: FollowUpOrigin,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let content = req.content.trim().to_string();
-    if content.is_empty() && req.attachments.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "content must not be empty when no attachments are provided".to_string(),
-        ));
-    }
-    if content.len() > MAX_CHAT_MESSAGE_BYTES || content.contains('\0') {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("content must be <= {MAX_CHAT_MESSAGE_BYTES} bytes without NUL bytes"),
-        ));
-    }
-
-    if req.attachments.len() > MAX_CHAT_ATTACHMENTS_PER_MSG {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("too many attachments (max {MAX_CHAT_ATTACHMENTS_PER_MSG})"),
-        ));
-    }
-    let (state_dir, auth_repo) = {
-        let k = state.kernel.lock().await;
-        reject_if_shutting_down(&state)?;
-        (k.state_dir().to_path_buf(), k.authoritative_repo.clone())
-    };
-    // F-01: When `repo_path` is explicitly provided in the JSON body, enforce canonical match
-    // against this router's authoritative repository (fail closed with 409 on mismatch).
-    if let Some(ref raw_rp) = req.repo_path {
-        let trimmed = raw_rp.trim();
-        if !trimmed.is_empty() {
-            let req_canon = std::fs::canonicalize(trimmed)
-                .unwrap_or_else(|_| PathBuf::from(trimmed));
-            let auth_canon = std::fs::canonicalize(&auth_repo)
-                .unwrap_or_else(|_| auth_repo.clone());
-            if req_canon != auth_canon {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!(
-                        "request repo_path '{}' does not match target repository '{}'",
-                        req_canon.display(),
-                        auth_canon.display()
-                    ),
-                ));
-            }
-        }
-    }
-    let mut validated_attachments = Vec::with_capacity(req.attachments.len());
-    for att in &req.attachments {
-        let verified = verify_attachment_metadata(&state_dir, att)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        validated_attachments.push(verified);
-    }
-
-    let settings_snap = state.settings.read().await.clone();
-    let candidates =
-        resolve_channel_candidates(&channel_id, &settings_snap.bots, &settings_snap.chat_groups)
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-
-    let effective_router_mode = req
-        .router_mode
-        .unwrap_or(settings_snap.superagent_router_mode);
-    let effective_auto_dispatch = req
-        .auto_dispatch
-        .unwrap_or(settings_snap.superagent_auto_dispatch);
-
-    let raw_att_names: Vec<String> = validated_attachments
-        .iter()
-        .map(|a| a.filename.clone())
-        .collect();
-    let stored_content = if content.is_empty() {
-        validated_attachments
-            .iter()
-            .enumerate()
-            .map(|(idx, a)| {
-                if a.is_image {
-                    format!("[Image #{}]", idx + 1)
-                } else {
-                    format!("[File #{}]", idx + 1)
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        redact_known_attachment_names(&content, &raw_att_names)
-    };
-
-    let user_message = {
-        let mut store = state.chat_store.lock().await;
-        if guard.is_cancelled() {
-            return Ok(cancelled_chat_response(None));
-        }
-        let msg = store.append_message_with_attachments(
-            channel_id.clone(),
-            ChatRole::User,
-            None,
-            state.human_principal.clone(),
-            stored_content.clone(),
-            now_ms(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            false,
-            validated_attachments.clone(),
-        );
-        guard.set_user_message(msg.id);
-        store
-            .save()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        msg
-    };
-
-    let installed_clis = state.installed_clis.read().await.clone();
-    let repo_status = build_repo_status_summary(&state).await;
-    let attachment_prompt_block =
-        format_attachments_prompt_block(&state_dir, &validated_attachments);
-    let attachment_pointer_block =
-        format_attachment_pointer_block(&state_dir, &validated_attachments);
-    let mut rolling_summary: Option<String> = None;
-    let (recent_turns, recent_doc_ids, context_floors) = {
-        let mut store = state.chat_store.lock().await;
-        let ch_msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
-        let context_floor = store.context_floor(&channel_id);
-        if settings_snap.auto_compact_enabled {
-            let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings_snap, &channel_id);
-            let existing_sum = store.channel_summary(&channel_id).cloned();
-            if let Some(new_sum) = compact_channel_messages(
-                &channel_id,
-                &ch_msgs,
-                existing_sum.as_ref(),
-                DEFAULT_KEEP_RECENT_MESSAGES,
-                &drv,
-                &mdl,
-                settings_snap.context_compaction_threshold,
-                false,
-                soft,
-                context_floor,
-            ) {
-                rolling_summary = Some(new_sum.summary.chars().take(1_200).collect());
-                store.set_channel_summary(channel_id.clone(), new_sum);
-                let _ = store.save();
-            } else if let Some(prev) = existing_sum {
-                rolling_summary = Some(prev.summary.chars().take(1_200).collect());
-            }
-        } else if let Some(prev) = store.channel_summary(&channel_id) {
-            rolling_summary = Some(prev.summary.chars().take(1_200).collect());
-        }
-        let prior: Vec<&ChatMessage> = ch_msgs
-            .iter()
-            .filter(|m| m.id != user_message.id && is_context_message(m, context_floor))
-            .collect();
-        let start = prior.len().saturating_sub(8);
-        let mut selected: Vec<crate::chat::RecentTurnEntry> = Vec::new();
-        let mut ids = std::collections::HashSet::new();
-        let mut len_chars = "[Recent conversation]\n".chars().count();
-        for m in prior[start..].iter().rev() {
-            let role = match m.role {
-                ChatRole::User => "user",
-                ChatRole::Bot => "bot",
-                ChatRole::Superagent => "superagent",
-            };
-            let single = m.content.split_whitespace().collect::<Vec<_>>().join(" ");
-            // R1-11: Bound collapsed single-line text to 361 chars so pre-filter measurement and
-            // chat.rs `format_recent_turn_line` produce the exact same string (and ellipsis).
-            let bounded: String = single.chars().take(361).collect();
-            let author = if m.author_name.trim().is_empty() {
-                role
-            } else {
-                m.author_name.trim()
-            };
-            let Some(formatted_line) = crate::chat::format_recent_turn_line(author, &bounded) else {
-                continue;
-            };
-            if len_chars + formatted_line.chars().count() > 2_800 {
-                break;
-            }
-            len_chars += formatted_line.chars().count();
-            ids.insert(format!("chat:{}", m.id));
-            selected.push(crate::chat::RecentTurnEntry {
-                message_id: m.id,
-                role: role.to_string(),
-                author_name: m.author_name.clone(),
-                content: bounded,
-                created_at_ms: m.created_at_ms,
-                trust: m.dispatch.as_ref().and_then(|d| d.derived_trust.clone()),
-            });
-        }
-        selected.reverse();
-        (selected, ids, store.channel_context_floor().clone())
-    };
-
-    // On-demand recall from this repo's isolated SQLite FTS5 SearchIndex, strictly scoped by channel (R1-01).
-    sync_search_index_if_stale(&state).await;
-    let current_doc_id = format!("chat:{}", user_message.id);
-    let recalled_memories: Vec<crate::chat::RecalledMemoryItem> = {
-        let wi_trusts: BTreeMap<u64, String> = {
-            let k = state.kernel.lock().await;
-            k.work_items
-                .iter()
-                .map(|(wid, wi)| (wid.0, trust_label(wi.trust).to_string()))
-                .collect()
-        };
-        let idx = state.search_index.lock().await;
-        idx.recall_relevant(&stored_content, 12)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|hit| hit.doc_id != current_doc_id && !recent_doc_ids.contains(&hit.doc_id))
-            // Cleared messages stay searchable for the user but must not return to a prompt.
-            .filter(|hit| {
-                !is_below_context_floor(&hit.doc_id, hit.channel_id.as_deref(), &context_floors)
-            })
-            .filter(|hit| {
-                if channel_id == "superagent" {
-                    true
-                } else if let Some(dm_bid) = channel_id.strip_prefix("bot:") {
-                    (hit.kind == "chat_message"
-                        && hit.channel_id.as_deref() == Some(channel_id.as_str()))
-                        || (hit.kind == "bot_file" && hit.bot_id.as_deref() == Some(dm_bid))
-                        || (hit.kind == "work_item"
-                            && hit.bot_id.as_deref() == Some(dm_bid)
-                            && hit.channel_id.as_deref() == Some(channel_id.as_str()))
-                } else {
-                    // group:<id>: strictly same group channel only (no cross-group/DM leak via shared bot).
-                    hit.channel_id.as_deref() == Some(channel_id.as_str())
-                }
-            })
-            .take(5)
-            .map(|hit| {
-                let doc_untrusted = hit.trust.as_deref() == Some("untrusted_external");
-                let wi_untrusted = hit
-                    .work_item_id
-                    .and_then(|wid| wi_trusts.get(&wid))
-                    .map(String::as_str)
-                    == Some("untrusted_external");
-                let trust = if doc_untrusted || wi_untrusted {
-                    "untrusted_external".to_string()
-                } else {
-                    "internal_derived".to_string()
-                };
-                crate::chat::RecalledMemoryItem {
-                    doc_id: hit.doc_id,
-                    kind: hit.kind,
-                    title: hit.title,
-                    snippet: hit.snippet,
-                    channel_id: hit.channel_id,
-                    work_item_id: hit.work_item_id,
-                    trust,
-                }
-            })
-            .collect()
-    };
-    let memory_context = crate::chat::RouterMemoryContext {
-        rolling_summary,
-        recent_turns,
-        recalled_memories,
-    };
-
-    // R1-06: Never pass raw uploaded filenames into planner_content so rule routing can never
-    // split a malicious filename into a public WorkItem title.
-    let planner_content = if attachment_prompt_block.is_empty() {
-        stored_content.clone()
-    } else {
-        format!(
-            "{stored_content}\n[Attachments: {} file(s)]",
-            validated_attachments.len()
-        )
-    };
-    let planner_config = LlmPlannerConfig {
-        state_dir: Some(state_dir),
-        auth_repo: Some(auth_repo),
-        settings_path: Some(state.settings_path.clone()),
-        kernel_port: Some(state.bound_port),
-        claude_bin: settings_snap.claude_bin.clone(),
-        codex_bin: settings_snap.codex_bin.clone(),
-        auto_system_proxy: settings_snap.auto_system_proxy,
-        proxy_env_overrides: settings_snap.proxy_env_overrides(),
-    };
-    let plan_req = PlanRequest {
-        channel_id: channel_id.clone(),
-        content: planner_content,
-        router_mode: effective_router_mode,
-        force_mock: req.force_mock,
-        bots: settings_snap.bots.clone(),
-        groups: settings_snap.chat_groups.clone(),
-        installed_clis,
-        repo_status,
-        planner_config,
-        memory_context,
-    };
-    let mut plan_out = tokio::select! {
-        biased;
-        () = guard.cancelled() => return Ok(cancelled_chat_response(Some(&user_message))),
-        planned = async {
-            if settings_snap.automation.planner {
-                plan_dispatch(&plan_req).await
-            } else {
-                crate::chat::assign_to_lead(&plan_req)
-            }
-        } => planned.map_err(|e| (StatusCode::BAD_REQUEST, e))?,
-    };
-    if let Some(budget_err_reply) = apply_dispatch_budget_preflight(
-        &settings_snap,
-        &mut plan_out.plan,
-        &attachment_prompt_block,
-        &attachment_pointer_block,
-    ) {
-        plan_out.direct_reply_text = Some(budget_err_reply);
-    }
-
-    let (reply_role, reply_bot_id, reply_author) = if let Some(dm_bid) =
-        channel_id.strip_prefix("bot:")
-    {
-        let bot = candidates
-            .iter()
-            .find(|b| b.id == dm_bid)
-            .unwrap_or(&candidates[0]);
-        (ChatRole::Bot, Some(bot.id.clone()), bot.name.clone())
-    } else {
-        (ChatRole::Superagent, None, "SuperAgent".to_string())
-    };
-
-    if !guard.commit() {
-        return Ok(cancelled_chat_response(Some(&user_message)));
-    }
-    let (pending_confirmation, linked_wids, linked_aids) =
-        if plan_out.plan.mode == DispatchMode::DirectReply {
-            (false, Vec::new(), Vec::new())
-        } else if !effective_auto_dispatch {
-            (true, Vec::new(), Vec::new())
-        } else {
-            let (wids, aids) =
-                execute_dispatch_plan(
-                    &state,
-                    &channel_id,
-                    &mut plan_out.plan,
-                    req.force_mock,
-                    origin,
-                )
-                .await;
-            (false, wids, aids)
-        };
-
-    let reply_text = summarize_dispatch_reply(
-        &plan_out.plan,
-        pending_confirmation,
-        plan_out.direct_reply_text,
-    );
-
-    let reply_msg: ChatMessage = {
-        let mut store = state.chat_store.lock().await;
-        let msg = store.append_message(
-            channel_id.clone(),
-            reply_role,
-            reply_bot_id,
-            reply_author,
-            reply_text,
-            now_ms(),
-            Some(plan_out.plan),
-            linked_wids,
-            linked_aids,
-            pending_confirmation,
-        );
-        let msg = if user_message.attachments.is_empty() {
-            msg
-        } else {
-            store.set_source_message(msg.id, user_message.id).unwrap_or(msg)
-        };
-        store
-            .save()
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        msg
-    };
-
-    let _ = state.chat_events.send(channel_id);
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "user_message": user_message,
-        "reply_messages": vec![reply_msg],
-    })))
-}
-
-async fn chat_confirm_message(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(message_id): Path<u64>,
-    body: Bytes,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let session = ArbiterSession::authenticate(&headers, &state).await?;
-    reject_if_shutting_down(&state)?;
-
-    let req: ConfirmChatMessageRequest = if body.is_empty() {
-        ConfirmChatMessageRequest::default()
-    } else {
-        serde_json::from_slice(&body)
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {e}")))?
-    };
-
-    // F-06: Crash-safe & race-safe confirmation claim.
-    // Acquire an in-memory in-flight slot so concurrent `/confirm` calls get 409 immediately,
-    // while keeping `pending_confirmation = true` on disk until dispatch completes so a crash or
-    // I/O failure mid-dispatch never permanently bricks confirmation!
-    {
-        let mut inflight = state.in_flight_confirms.lock().map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "in_flight_confirms lock poisoned".to_string(),
-            )
-        })?;
-        if !inflight.insert(message_id) {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("chat message {message_id} confirmation is already in progress"),
-            ));
-        }
-    }
-    struct InFlightConfirmGuard {
-        set: Arc<std::sync::Mutex<BTreeSet<u64>>>,
-        id: u64,
-    }
-    impl Drop for InFlightConfirmGuard {
-        fn drop(&mut self) {
-            if let Ok(mut guard) = self.set.lock() {
-                guard.remove(&self.id);
-            }
-        }
-    }
-    let _confirm_guard = InFlightConfirmGuard {
-        set: state.in_flight_confirms.clone(),
-        id: message_id,
-    };
-
-    // F-06: Two-phase crash-safe & concurrency-safe confirmation:
-    // Phase 1: Check preconditions and persist `pending_confirmation = false` BEFORE launching
-    // any WorkItem so a crash mid/post-dispatch can NEVER duplicate WorkItems on restart; if
-    // Phase 1 save fails, restore ONLY this message's fields (never overwrite concurrent changes
-    // to other messages!).
-    let settings_confirm = state.settings.read().await.clone();
-    let (channel_id, mut plan, reply_role, reply_bot_id, reply_author) = {
-        let mut store = state.chat_store.lock().await;
-        let (ch, plan, role, bid, author) = {
-            let Some(msg) = store.get_message_mut(message_id) else {
-                return Err((
-                    StatusCode::NOT_FOUND,
-                    format!("chat message {message_id} not found"),
-                ));
-            };
-            if !msg.pending_confirmation {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!("chat message {message_id} is not pending confirmation"),
-                ));
-            }
-            let Some(mut plan) = msg.dispatch.clone() else {
-                return Err((
-                    StatusCode::CONFLICT,
-                    format!("chat message {message_id} has no dispatch plan"),
-                ));
-            };
-            if let Some(budget_err) =
-                apply_dispatch_budget_preflight(&settings_confirm, &mut plan, "", "")
-            {
-                return Err((StatusCode::BAD_REQUEST, budget_err));
-            }
-            msg.pending_confirmation = false;
-            (
-                msg.channel_id.clone(),
-                plan,
-                msg.role,
-                msg.bot_id.clone(),
-                msg.author_name.clone(),
-            )
-        };
-        if let Err(err) = store.save() {
-            if let Some(msg) = store.get_message_mut(message_id) {
-                msg.pending_confirmation = true;
-            }
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, err));
-        }
-        (ch, plan, role, bid, author)
-    };
-
-    let effective_force_mock = req.force_mock
-        || plan
-            .steps
-            .iter()
-            .all(|s| s.driver == "mock" && !plan.steps.is_empty());
-    // The human confirmed these exact steps, so each follow-up is that human's command.
-    let (linked_wids, linked_aids) = execute_dispatch_plan(
-        &state,
-        &channel_id,
-        &mut plan,
-        effective_force_mock,
-        FollowUpOrigin::Human(Arc::new(session)),
-    )
-    .await;
-    let summary_text = summarize_dispatch_reply(&plan, false, None);
-
-    // Phase 2: Persist final dispatch results; on save error, roll back ONLY message `message_id`
-    // and remove the newly appended reply message so concurrent confirmations on other messages
-    // are NEVER clobbered!
-    let (updated_msg, reply_msg) = {
-        let mut store = state.chat_store.lock().await;
-        let prev_msg = store
-            .get_message(message_id)
-            .cloned()
-            .ok_or_else(|| {
-                (
-                    StatusCode::NOT_FOUND,
-                    format!("chat message {message_id} not found"),
-                )
-            })?;
-        let updated = {
-            let msg = store.get_message_mut(message_id).ok_or_else(|| {
-                (
-                    StatusCode::NOT_FOUND,
-                    format!("chat message {message_id} not found"),
-                )
-            })?;
-            msg.dispatch = Some(plan.clone());
-            msg.linked_work_item_ids = linked_wids.clone();
-            msg.linked_attempt_ids = linked_aids.clone();
-            msg.pending_confirmation = false;
-            msg.clone()
-        };
-        let reply = store.append_message(
-            channel_id.clone(),
-            reply_role,
-            reply_bot_id,
-            reply_author,
-            summary_text,
-            now_ms(),
-            Some(plan),
-            linked_wids,
-            linked_aids,
-            false,
-        );
-        let reply = match updated.source_message_id {
-            Some(src) => store.set_source_message(reply.id, src).unwrap_or(reply),
-            None => reply,
-        };
-        if let Err(err) = store.save() {
-            let _ = store.remove_message(&channel_id, reply.id);
-            if let Some(msg) = store.get_message_mut(message_id) {
-                *msg = prev_msg;
-            }
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, err));
-        }
-        (updated, reply)
-    };
-
-    let _ = state.chat_events.send(channel_id);
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "message": updated_msg,
-        "reply_messages": vec![reply_msg],
-    })))
-}
-
 async fn chat_update_organization(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<UpdateChatOrganizationRequest>,
-) -> Result<Json<ChatStateResponse>, (StatusCode, String)> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     verify_arbiter_request(&headers, &state)
         .map_err(|(code, msg)| (code, msg.to_string()))?;
     reject_if_shutting_down(&state)?;
@@ -15239,12 +12796,6 @@ async fn chat_update_organization(
         if let Some(pins) = req.pinned_channel_ids {
             next.pinned_channel_ids = pins;
         }
-        if let Some(mode) = req.superagent_router_mode {
-            next.superagent_router_mode = mode;
-        }
-        if let Some(auto_disp) = req.superagent_auto_dispatch {
-            next.superagent_auto_dispatch = auto_disp;
-        }
 
         let next = next.normalized();
         validate_settings(&next, validate_verify_program)
@@ -15276,8 +12827,8 @@ async fn chat_update_organization(
             tracing::warn!(error = %sync_err, "chat organization persisted on disk but parent dir sync failed");
         }
         *state.settings.write().await = next;
-        let _ = state.chat_events.send("superagent".to_string());
-        Ok(Json(build_chat_state_response(&state).await))
+        let _ = state.chat_events.send("updated".to_string());
+        Ok(Json(serde_json::json!({ "ok": true })))
     })
     .await
     .map_err(|e| {
@@ -15563,24 +13114,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/internal/worker-bridge/{bridge_token}/spawn",
             post(rest_worker_bridge_spawn_route),
         )
-        // Wave 2: Authenticated IM Chat / SuperAgent Routes
-        .route("/api/v1/chat/state", get(chat_get_state))
-        .route(
-            "/api/v1/chat/channels/{channel_id}/messages",
-            post(chat_post_message),
-        )
-        .route(
-            "/api/v1/chat/channels/{channel_id}/messages/cancel",
-            post(chat_cancel_message),
-        )
-        .route(
-            "/api/v1/chat/messages/{message_id}/confirm",
-            post(chat_confirm_message),
-        )
         .route("/api/v1/chat/organization", put(chat_update_organization))
-        .route("/api/v1/chat/compact", post(chat_compact_channel))
-        .route("/api/v1/chat/reset", post(chat_reset_context))
-        .route("/api/v1/chat/restore-context", post(chat_restore_context))
         .route(
             "/api/v1/chat/action-proposals/{proposal_id}/confirm",
             post(confirm_action_proposal_route),
@@ -15589,25 +13123,12 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/chat/action-proposals/{proposal_id}/dismiss",
             post(dismiss_action_proposal_route),
         )
-        .route(
-            "/api/v1/chat/attachments",
-            post(upload_chat_attachment)
-                .layer(axum::extract::DefaultBodyLimit::max(MAX_CHAT_ATTACHMENT_BYTES)),
-        )
-        .route(
-            "/api/v1/chat/attachments/{file}",
-            get(serve_chat_attachment),
-        )
         // Universal Agent Skills Discovery
         .route("/api/v1/skills", get(list_skills))
         // Bot Persistent Memory & Dedicated Workspace Routes
         .route(
             "/api/v1/bots/{bot_id}/memory",
             get(bot_get_memory).put(bot_put_memory),
-        )
-        .route(
-            "/api/v1/bots/{bot_id}/memory/append",
-            post(bot_append_memory),
         )
         .route("/api/v1/bots/{bot_id}/workspace", get(bot_list_workspace))
         .route(
@@ -15712,111 +13233,74 @@ async fn test_mcp_server(
 }
 
 #[derive(Debug, Deserialize)]
-struct CompactChannelRequest {
+pub(crate) struct CompactChannelRequest {
     channel_id: String,
     #[serde(default)]
     force: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct CompactChannelResponse {
-    ok: bool,
-    compacted: bool,
-    /// Messages folded into the summary by this call.
-    compacted_now: usize,
+struct Compaction {
+    count: usize,
     tokens_before: u64,
     tokens_after: u64,
-    summary: Option<String>,
-    budget: ContextBudgetSnapshot,
-    chat_state: ChatStateResponse,
+    summary: String,
+    message: ChatMessage,
 }
 
-async fn chat_compact_channel(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<CompactChannelRequest>,
-) -> Result<Json<CompactChannelResponse>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
-    reject_if_shutting_down(&state)?;
-    let channel_id = req.channel_id.trim().to_string();
-    crate::chat::validate_channel_id(&channel_id)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let settings = state.settings.read().await.clone();
-    let (drv, mdl, soft) = resolve_channel_driver_and_model(&settings, &channel_id);
-    let (compacted_now, tokens_before, summary, budget) = {
-        let mut store = state.chat_store.lock().await;
-        let msgs = store.messages().get(&channel_id).cloned().unwrap_or_default();
-        let existing = store.channel_summary(&channel_id).cloned();
-        let floor = store.context_floor(&channel_id);
-        let budget_with = |store: &ChatStore| {
-            compute_channel_budget(
-                &channel_id,
-                &msgs,
-                store.channel_summary(&channel_id),
-                store.channel_token_usage(&channel_id),
-                &drv,
-                &mdl,
-                settings.context_compaction_threshold,
-                soft,
-                floor,
-            )
-        };
-        let tokens_before = budget_with(&store).estimated_tokens;
-        let new_summary = compact_channel_messages(
-            &channel_id,
-            &msgs,
-            existing.as_ref(),
-            DEFAULT_KEEP_RECENT_MESSAGES,
-            &drv,
-            &mdl,
+/// Folds older messages into a summary. `None` when there is nothing to fold.
+fn compact_store(
+    store: &mut ChatStore,
+    settings: &UserSettings,
+    channel_id: &str,
+    force: bool,
+) -> Option<Compaction> {
+    let (driver, model, soft) = resolve_channel_driver_and_model(settings, channel_id);
+    let messages = store.messages().get(channel_id).cloned().unwrap_or_default();
+    let existing = store.channel_summary(channel_id).cloned();
+    let floor = store.context_floor(channel_id);
+    let tokens = |store: &ChatStore| {
+        compute_channel_budget(
+            channel_id,
+            &messages,
+            store.channel_summary(channel_id),
+            store.channel_token_usage(channel_id),
+            &driver,
+            &model,
             settings.context_compaction_threshold,
-            req.force,
             soft,
             floor,
-        );
-        let mut compacted_now = 0;
-        if let Some(new_summary) = new_summary {
-            compacted_now = new_summary.compacted_message_count.saturating_sub(
-                existing.as_ref().map_or(0, |s| s.compacted_message_count),
-            );
-            let backup = store.clone();
-            let summary_text = new_summary.summary.clone();
-            store.set_channel_summary(channel_id.clone(), new_summary);
-            let tokens_after = budget_with(&store).estimated_tokens;
-            store.append_system_event(
-                channel_id.clone(),
-                ChatSystemEvent::Compact {
-                    compacted_count: compacted_now,
-                    tokens_before,
-                    tokens_after,
-                    summary: summary_text,
-                },
-                format!("Compacted {compacted_now} earlier messages."),
-                now_ms(),
-            );
-            save_chat_store_or_restore(&mut store, backup)?;
-        }
-        (
-            compacted_now,
-            tokens_before,
-            store.channel_summary(&channel_id).map(|s| s.summary.clone()),
-            budget_with(&store),
         )
+        .estimated_tokens
     };
-    let _ = state.chat_events.send("updated".to_string());
-    let chat_state = build_chat_state_response(&state).await;
-    Ok(Json(CompactChannelResponse {
-        ok: true,
-        compacted: compacted_now > 0,
-        compacted_now,
-        tokens_before,
-        tokens_after: budget.estimated_tokens,
-        summary,
-        budget,
-        chat_state,
-    }))
+    let tokens_before = tokens(store);
+    let new = compact_channel_messages(
+        &messages,
+        existing.as_ref(),
+        DEFAULT_KEEP_RECENT_MESSAGES,
+        &driver,
+        &model,
+        settings.context_compaction_threshold,
+        force,
+        soft,
+        floor,
+    )?;
+    let before = existing.as_ref().map_or(0, |s| s.compacted_message_count);
+    let count = new.compacted_message_count.saturating_sub(before);
+    let summary = new.summary.clone();
+    store.set_channel_summary(channel_id.to_string(), new);
+    let tokens_after = tokens(store);
+    let message = store.append_system_event(
+        channel_id.to_string(),
+        ChatSystemEvent::Compact {
+            compacted_count: count,
+            tokens_before,
+            tokens_after,
+            summary: summary.clone(),
+        },
+        format!("Compacted {count} earlier messages."),
+        now_ms(),
+    );
+    Some(Compaction { count, tokens_before, tokens_after, summary, message })
 }
 
 /// Saves the store. When that fails, puts `backup` back so memory matches the file on disk.
@@ -15830,111 +13314,21 @@ fn save_chat_store_or_restore(
     })
 }
 
-/// Refuses to change a channel's context while a reply that uses that context is being prepared.
-/// Call this with the `chat_store` lock held: a request that registers later has to wait for that
-/// lock before it can append its message, so the message lands after the change.
-fn reject_if_channel_busy(state: &AppState, channel_id: &str) -> Result<(), (StatusCode, String)> {
-    if lock_registry(&state.chat_requests).is_channel_busy(channel_id) {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("channel '{channel_id}' is still generating a reply; wait for it or stop it first"),
-        ));
-    }
-    Ok(())
-}
-
 fn default_reset_command() -> String {
     "clear".to_string()
 }
 
 #[derive(Debug, Deserialize)]
-struct ResetContextRequest {
+pub(crate) struct ResetContextRequest {
     channel_id: String,
     #[serde(default = "default_reset_command")]
     command: String,
 }
 
-/// `/new` and `/clear`: starts the channel from an empty context and keeps all messages.
-async fn chat_reset_context(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<ResetContextRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
-    reject_if_shutting_down(&state)?;
-    let channel_id = req.channel_id.trim().to_string();
-    validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let command = req.command.trim();
-    if !matches!(command, "new" | "clear") {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            format!("invalid command '{command}' (expected 'new' or 'clear')"),
-        ));
-    }
-    let reset_message = {
-        let mut store = state.chat_store.lock().await;
-        reject_if_channel_busy(&state, &channel_id)?;
-        let backup = store.clone();
-        let msg = store.reset_context(&channel_id, command, now_ms());
-        save_chat_store_or_restore(&mut store, backup)?;
-        msg
-    };
-    let _ = state.chat_events.send(channel_id);
-    let chat_state = build_chat_state_response(&state).await;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "reset_message": reset_message,
-        "chat_state": chat_state,
-    })))
-}
-
 #[derive(Debug, Deserialize)]
-struct RestoreContextRequest {
+pub(crate) struct RestoreContextRequest {
     channel_id: String,
     message_id: u64,
-}
-
-/// Undoes the `/new` or `/clear` recorded in `message_id`.
-async fn chat_restore_context(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<RestoreContextRequest>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    require_repo_binding_headers(&headers, &state).await?;
-    reject_if_shutting_down(&state)?;
-    let channel_id = req.channel_id.trim().to_string();
-    validate_channel_id(&channel_id).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    let restored_message = {
-        let mut store = state.chat_store.lock().await;
-        reject_if_channel_busy(&state, &channel_id)?;
-        let exists = store
-            .get_message(req.message_id)
-            .is_some_and(|m| m.channel_id == channel_id);
-        let backup = store.clone();
-        let msg = store
-            .restore_context(&channel_id, req.message_id, now_ms())
-            .map_err(|e| {
-                let code = if exists {
-                    StatusCode::CONFLICT
-                } else {
-                    StatusCode::NOT_FOUND
-                };
-                (code, e)
-            })?;
-        save_chat_store_or_restore(&mut store, backup)?;
-        msg
-    };
-    let _ = state.chat_events.send(channel_id);
-    let chat_state = build_chat_state_response(&state).await;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "restored_message": restored_message,
-        "chat_state": chat_state,
-    })))
 }
 
 /// Exclusive claim on one action proposal, so two requests cannot resolve it at the same time.
@@ -16108,11 +13502,9 @@ async fn confirm_action_proposal_route(
         };
         let _ = state.chat_events.send(proposal.channel_id.clone());
         outcome?;
-        let chat_state = build_chat_state_response(&state).await;
         Ok(Json(serde_json::json!({
             "ok": true,
             "proposal": updated,
-            "chat_state": chat_state,
         })))
     })
     .await
@@ -16145,11 +13537,9 @@ async fn dismiss_action_proposal_route(
         updated
     };
     let _ = state.chat_events.send(proposal.channel_id);
-    let chat_state = build_chat_state_response(&state).await;
     Ok(Json(serde_json::json!({
         "ok": true,
         "proposal": updated,
-        "chat_state": chat_state,
     })))
 }
 
@@ -16162,33 +13552,21 @@ async fn sync_search_index_if_stale(state: &AppState) {
     state.last_search_sync_ms.store(now, Ordering::Relaxed);
 
     let mut docs = Vec::new();
-    // 1. Chat messages across all channels.
-    {
-        let store = state.chat_store.lock().await;
-        for (ch_id, msgs) in store.messages() {
-            for m in msgs.iter().filter(|m| m.system_event.is_none()) {
-                let title = if let Some(bid) = ch_id.strip_prefix("bot:") {
-                    format!("{bid} · {}", m.author_name)
-                } else {
-                    format!("{ch_id} · {}", m.author_name)
-                };
-                docs.push(SearchDocument {
-                    doc_id: format!("chat:{}", m.id),
-                    kind: "chat_message".into(),
-                    bot_id: m.bot_id.clone().unwrap_or_default(),
-                    channel_id: ch_id.clone(),
-                    work_item_id: m.linked_work_item_ids.first().copied(),
-                    title,
-                    body: m.content.clone(),
-                    source_path: String::new(),
-                    updated_at_ms: m.created_at_ms,
-                    trust: m
-                        .dispatch
-                        .as_ref()
-                        .and_then(|d| d.derived_trust.clone())
-                        .unwrap_or_default(),
-                });
-            }
+    // 1. Messages of the main chats.
+    if let Some(main) = &state.main_chats {
+        for m in main.all_messages().await {
+            docs.push(SearchDocument {
+                doc_id: format!("chat:{}:{}", m.channel_id, m.id),
+                kind: "chat_message".into(),
+                bot_id: m.bot_id.unwrap_or_default(),
+                title: m.author_name,
+                channel_id: m.channel_id,
+                work_item_id: None,
+                body: m.content,
+                source_path: String::new(),
+                updated_at_ms: m.created_at_ms,
+                trust: String::new(),
+            });
         }
     }
     // 2. Work items from kernel snapshot enriched with bot, real origin channel, changed files, and outcome summary.
@@ -16627,105 +14005,6 @@ mod tests {
         read_json(resp).await
     }
 
-    #[test]
-    fn context_floor_hides_only_cleared_chat_messages_from_recall() {
-        let floors = BTreeMap::from([("bot:a".to_string(), 10u64)]);
-        assert!(is_below_context_floor("chat:10", Some("bot:a"), &floors));
-        assert!(!is_below_context_floor("chat:11", Some("bot:a"), &floors));
-        assert!(!is_below_context_floor("chat:5", Some("bot:b"), &floors));
-        assert!(!is_below_context_floor("wi:5", Some("bot:a"), &floors));
-        assert!(!is_below_context_floor("chat:5", None, &floors));
-    }
-
-    #[tokio::test]
-    async fn chat_reset_restore_and_compact_endpoints() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state = test_state(&tmp);
-        let ch = "superagent";
-        let mut last_id = 0;
-        {
-            let mut store = state.chat_store.lock().await;
-            for i in 0..14 {
-                last_id = store
-                    .append_message(
-                        ch.into(),
-                        ChatRole::User,
-                        None,
-                        "alice".into(),
-                        format!("decision {i} {}", "detail ".repeat(60)),
-                        1,
-                        None,
-                        vec![],
-                        vec![],
-                        false,
-                    )
-                    .id;
-            }
-        }
-
-        let (status, compact) = post_arbiter(
-            &state,
-            "/api/v1/chat/compact",
-            serde_json::json!({ "channel_id": ch, "force": true }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{compact}");
-        assert_eq!(compact["compacted_now"], 4);
-        assert!(compact["tokens_after"].as_u64() < compact["tokens_before"].as_u64());
-        let messages = compact["chat_state"]["messages"][ch].as_array().unwrap();
-        assert_eq!(messages.len(), 15);
-        assert_eq!(messages[14]["system_event"]["kind"], "compact");
-        // The event card is not a context message, so a second run has nothing to compact.
-        let (_, again) = post_arbiter(
-            &state,
-            "/api/v1/chat/compact",
-            serde_json::json!({ "channel_id": ch, "force": true }),
-        )
-        .await;
-        assert_eq!(again["compacted_now"], 0);
-        assert_eq!(again["tokens_before"], again["tokens_after"]);
-
-        // A request in progress blocks a reset, with or without a client_request_id.
-        let guard = ChatRequestGuard::register(state.chat_requests.clone(), ch, None).unwrap();
-        let reset_body = serde_json::json!({ "channel_id": ch, "command": "new" });
-        let (status, _) = post_arbiter(&state, "/api/v1/chat/reset", reset_body.clone()).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        drop(guard);
-
-        let (status, reset) = post_arbiter(&state, "/api/v1/chat/reset", reset_body).await;
-        assert_eq!(status, StatusCode::OK, "{reset}");
-        assert_eq!(reset["reset_message"]["system_event"]["kind"], "context_reset");
-        assert_eq!(reset["reset_message"]["system_event"]["command"], "new");
-        assert_eq!(reset["chat_state"]["channel_context_floor"][ch], last_id);
-        assert_eq!(
-            reset["chat_state"]["channel_budgets"][ch]["estimated_tokens"],
-            0
-        );
-
-        let restore_body = serde_json::json!({
-            "channel_id": ch,
-            "message_id": reset["reset_message"]["id"],
-        });
-        let (status, restored) =
-            post_arbiter(&state, "/api/v1/chat/restore-context", restore_body.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{restored}");
-        assert_eq!(
-            restored["chat_state"]["channel_budgets"][ch]["estimated_tokens"],
-            compact["tokens_after"]
-        );
-        let (status, _) =
-            post_arbiter(&state, "/api/v1/chat/restore-context", restore_body).await;
-        assert_eq!(status, StatusCode::CONFLICT);
-
-        let (status, _) = post_arbiter(
-            &state,
-            "/api/v1/chat/reset",
-            serde_json::json!({ "channel_id": ch, "command": "wipe" }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
     /// Root attempt in `Executing` with saved launch settings but no driver.
     async fn executing(state: &AppState, driver: &str) -> AttemptId {
         let (_, ids) = seed_work_item(state, 1).await;
@@ -16942,68 +14221,9 @@ mod tests {
         assert_eq!(k.resume_parent_from_children(parent, now_ms()).unwrap().children.len(), 1);
     }
 
-    #[tokio::test]
-    async fn only_the_bot_that_dispatched_resumes_from_a_chat_message() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let state = test_state(&tmp);
-        let digest = [3; 32];
-        let session = {
-            let k = state.kernel.lock().await;
-            let (repo_instance, mount_generation) = k.repo_binding();
-            Arc::new(ArbiterSession {
-                presented_token: state.session_token.to_string(),
-                repo_instance: repo_instance.as_str().to_string(),
-                mount_generation,
-                recorded_as: None,
-            })
-        };
-        let aid = {
-            let mut k = state.kernel.lock().await;
-            let command_id = k.allocate_command_id();
-            let authority = DecisionAuthority::Kernel(KernelCleanupReason::ChatAutoDispatch);
-            let plan_id = k.accept_dispatch_plan(authority, digest, 5).unwrap();
-            let item = NewWorkItem {
-                title: "t".into(),
-                target_ref: k.default_target_ref().clone(),
-                declared_trust: TrustLevel::HumanAuthored,
-                dependencies: vec![],
-                budget: k.plan_share(plan_id, 1, 3).unwrap(),
-                plan_id: Some(plan_id),
-                dispatch_origin: Some(DispatchOrigin {
-                    plan_id,
-                    owner_bot_id: dispatcher_bot("group:g"),
-                    owner_work_item_id: None,
-                    origin_command_id: command_id,
-                    plan_digest: digest,
-                }),
-                deferred_launch: None,
-            };
-            let wid = k.create_root_work_item(item, 6).unwrap();
-            let aid = k.spawn_attempt(wid, None, CapSet::DEFAULT_LOCAL_SAFE, 7).unwrap();
-            let (ws_id, path) = k.start_attempt(aid, 8).unwrap();
-            save_launch(&state, &mut k, aid, "mock", ws_id, &path).await;
-            interrupt_long_ago(&mut k, aid);
-            aid
-        };
-        let send = |origin| {
-            followup_attempt_internal(state.clone(), aid.0, "continue".into(), None, None, origin)
-        };
-        let from = |channel: &str| FollowUpOrigin::BotMessage {
-            session: session.clone(),
-            bot: dispatcher_bot(channel),
-        };
-        let refused = send(FollowUpOrigin::AutoDispatch).await.err().unwrap();
-        assert_eq!(refused.0, StatusCode::CONFLICT);
-        let refused = send(from("bot:bot-ui")).await.err().unwrap();
-        assert_eq!(refused.0, StatusCode::FORBIDDEN);
-        assert!(send(from("superagent")).await.is_ok());
-        wait_for(&state, aid, AttemptState::WaitingHuman).await;
-        let k = state.kernel.lock().await;
-        assert!(k.current_interruption(aid).is_none(), "the mock turn finished");
-    }
 
     #[tokio::test]
-    async fn followup_reopens_cancelled_task_preserving_trust_and_blocking_schedule() {
+    async fn followup_reopens_cancelled_task_preserving_trust() {
         let tmp = tempfile::TempDir::new().unwrap();
         let state = test_state(&tmp);
         let session = {
@@ -17056,20 +14276,6 @@ mod tests {
             (wid, aid)
         };
 
-        // Schedules MUST NOT resurrect cancelled tasks.
-        let sched_err = followup_attempt_internal(
-            state.clone(),
-            orig_aid.0,
-            "try again".into(),
-            Some("mock".into()),
-            None,
-            FollowUpOrigin::AutoDispatch,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(sched_err.0, StatusCode::CONFLICT);
-
         // Human follow-up seamlessly reopens into a new WorkItem + Attempt keeping UntrustedExternal.
         let reopened = followup_attempt_internal(
             state.clone(),
@@ -17077,7 +14283,7 @@ mod tests {
             "continue safely".into(),
             Some("mock".into()),
             Some(TrustLevel::HumanAuthored),
-            FollowUpOrigin::Human(session),
+            session,
         )
         .await
         .unwrap();
@@ -17267,7 +14473,6 @@ mod tests {
             let proposal = store.action_proposal(first_id).unwrap();
             assert_eq!(proposal.channel_id, "bot:bot-ui");
             assert_eq!(proposal.work_item_id, Some(wid));
-            assert_eq!(store.messages()["bot:bot-ui"].len(), 2);
         }
 
         let uri = |p: &serde_json::Value, action: &str| {
@@ -17480,20 +14685,7 @@ mod tests {
         let spoofed_end = "Fix\n\n[Attached Files]\n- a.md: `/p/a.md`\n[/Attached Files]\nsecret\n[/Attached Files]\n\nThen test";
         assert_eq!(redact_attachment_excerpts_for_meta(spoofed_end), "Fix\n\nThen test");
         // Pointer blocks and file-name lists leak host paths and names as well.
-        let pointers = format_attachment_pointer_block(
-            tmp.path(),
-            &[ChatAttachmentRef {
-                id: "0123456789abcdef0123456789abcdef".to_string(),
-                file: fname.to_string(),
-                filename: "salary].txt".to_string(),
-                mime_type: "text/plain; charset=utf-8".to_string(),
-                bytes: 3,
-                is_image: false,
-                url: String::new(),
-            }],
-        );
-        assert!(pointers.contains("salary].txt"));
-        let prompt = format!("Fix bug\n[Attachments: salary].txt, b.png]{pointers}");
+        let prompt = "Fix bug\n[Attachments: salary].txt, b.png]".to_string();
         assert_eq!(redact_attachment_excerpts_for_meta(&prompt), "Fix bug");
         assert_eq!(
             redact_attachment_excerpts_for_meta("Fix bug [Attachments: salary].txt, very-lo..."),

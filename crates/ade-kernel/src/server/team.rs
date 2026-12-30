@@ -146,16 +146,51 @@ struct CreateBotArgs {
     model: Option<String>,
 }
 
-/// Adds a permanent teammate. It gets the same sandbox and repositories as its creator, never more.
+/// The enabled Bots, for a Bot that looks for a teammate.
+pub(super) fn roster(settings: &UserSettings, you: Option<&str>) -> serde_json::Value {
+    let bots: Vec<serde_json::Value> = settings
+        .bots
+        .iter()
+        .filter(|b| b.enabled)
+        .map(|b| {
+            serde_json::json!({
+                "id": b.id,
+                "name": b.name,
+                "role": b.role,
+                "driver": b.driver,
+                "model_override": b.model_override,
+                "skills": b.skills,
+                "you": you == Some(b.id.as_str()),
+            })
+        })
+        .collect();
+    serde_json::json!({ "bots": bots })
+}
+
 pub(super) async fn create_bot(
     bridge: &ServerKernelToolBridge,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let creator = bridge.parent_bot_id.as_deref();
+    let made = create_bot_as(&bridge.state, creator, &bridge.parent_driver_kind, args.clone()).await?;
+    if made["status"] == "created" {
+        let line = format!("[team] Added teammate {} ({})", args["name"], args["role"]);
+        append_attempt_log(&bridge.state, bridge.parent_attempt_id.0, line.replace('"', "")).await;
+    }
+    Ok(made)
+}
+
+/// Adds a permanent teammate. It gets the same sandbox and repositories as its creator, never more.
+pub(super) async fn create_bot_as(
+    state: &AppState,
+    creator_id: Option<&str>,
+    default_driver: &str,
     args: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let args: CreateBotArgs = parse_tool_args(args)?;
     let name = bounded_tool_text("name", &args.name, 48)?;
     let role = bounded_tool_text("role", &args.role, 64)?;
     let instructions = bounded_tool_text("instructions", &args.instructions, 8_000)?;
-    let state = &bridge.state;
     let driver = match args.driver.as_deref().and_then(non_empty_trimmed) {
         Some(raw) => {
             let driver = canonical_driver_id(&raw).to_string();
@@ -169,7 +204,7 @@ pub(super) async fn create_bot(
             }
             driver
         }
-        None => bridge.parent_driver_kind.clone(),
+        None => default_driver.to_string(),
     };
     let _write_guard = state.settings_write_lock.lock().await;
     let mut next = state.settings.read().await.clone();
@@ -185,7 +220,7 @@ pub(super) async fn create_bot(
     let creator = next
         .bots
         .iter()
-        .find(|b| Some(b.id.as_str()) == bridge.parent_bot_id.as_deref())
+        .find(|b| Some(b.id.as_str()) == creator_id)
         .cloned();
     const AVATARS: [&str; 4] = ["avatar-arch", "avatar-codex", "avatar-ui", "avatar-ops"];
     let bot = BotProfile {
@@ -208,18 +243,12 @@ pub(super) async fn create_bot(
         soft_context_budget: None,
         disabled_builtin_skills: Vec::new(),
     };
-    let (id, name, role) = (bot.id.clone(), bot.name.clone(), bot.role.clone());
+    let id = bot.id.clone();
     next.bot_category_map.insert(id.clone(), "cat-bots".to_string());
     next.bots.push(bot);
     validate_settings(&next, validate_verify_program)?;
     save_settings_atomic_detailed(&state.settings_path, &next).map_err(|e| e.to_string())?;
     *state.settings.write().await = next;
-    append_attempt_log(
-        state,
-        bridge.parent_attempt_id.0,
-        format!("[team] Added teammate {name} ({role})"),
-    )
-    .await;
     let _ = state.chat_events.send(SETTINGS_EVENT.to_string());
     Ok(serde_json::json!({ "bot_id": id, "status": "created" }))
 }
@@ -400,9 +429,10 @@ pub(super) fn materialize_helper() -> Option<PathBuf> {
     Some(path)
 }
 
-fn help_text() -> String {
+/// Describes tools as plain text for the shell helper.
+pub(super) fn help_for(specs: &serde_json::Value) -> String {
     let mut out = String::new();
-    for tool in worker_bridge_tool_specs().as_array().into_iter().flatten() {
+    for tool in specs.as_array().into_iter().flatten() {
         out.push_str(&format!(
             "{}\n  {}\n  arguments: {}\n\n",
             tool["name"].as_str().unwrap_or_default(),
@@ -428,7 +458,7 @@ pub(super) async fn team_tool_route(
         }
     };
     if tool == "help" {
-        return help_text().into_response();
+        return help_for(&worker_bridge_tool_specs()).into_response();
     }
     let rpc = serde_json::json!({
         "jsonrpc": "2.0",

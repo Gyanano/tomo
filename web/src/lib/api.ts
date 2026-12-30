@@ -12,11 +12,9 @@ import type {
   BotWorkspaceFileContent,
   BotWorkspaceListing,
   BotWorkspaceSearchResult,
-  CancelChatMessageResponse,
   ChatAttachmentRef,
   ChatStateResponse,
   CloseProjectBody,
-  ConfirmChatResponse,
   CreateScheduleBody,
   CreateTaskBody,
   CreateTaskResponse,
@@ -36,7 +34,6 @@ import type {
   SchedulesResponse,
   SelectProjectBody,
   SendChatMessageBody,
-  SendChatMessageResponse,
   SettingsResponse,
   SkillsResponse,
   UnifiedInboxResponse,
@@ -83,11 +80,13 @@ export function setApiRuntimeConfig(config: {
 }
 
 function isRepoScopedMutation(url: string): boolean {
-  if (url.startsWith("/api/v1/contracts/") || url.startsWith("/api/v1/chat/")) {
+  // The main chats belong to no project; only what a Bot proposed for one does.
+  if (
+    url.startsWith("/api/v1/contracts/") ||
+    url.startsWith("/api/v1/chat/action-proposals/")
+  ) {
     return true;
   }
-  // The append route can also post a card to the repo's chat store.
-  if (/^\/api\/v1\/bots\/[^/]+\/memory\/append$/.test(url)) return true;
   if (!url.startsWith("/api/v1/arbiter/")) return false;
   return !(
     url.startsWith("/api/v1/arbiter/settings") ||
@@ -592,45 +591,43 @@ export function getChatState(
   return getJson<ChatStateResponse>("/api/v1/chat/state", signal, token);
 }
 
+/** Hands a message to the chat. The Bot answers later; its turn shows up in the chat state. */
 export function sendChatMessage(
   token: string | null,
   channelId: string,
   body: SendChatMessageBody,
-  repoPath?: string | null,
-  signal?: AbortSignal,
-): Promise<SendChatMessageResponse> {
-  return postJson<SendChatMessageResponse>(
+): Promise<{ ok: boolean }> {
+  return postJson(
     `/api/v1/chat/channels/${encodeURIComponent(channelId)}/messages`,
     token,
     body,
-    repoPath !== undefined ? repoPath : body.repo_path,
-    signal,
+    null,
   );
 }
 
-/** Stops the in-flight reply that was sent with the same `client_request_id`. */
-export function cancelChatMessage(
+/** Stops the turn that runs in a chat. */
+export function stopChatTurn(
   token: string | null,
   channelId: string,
-  clientRequestId: string,
-  repoPath?: string | null,
-): Promise<CancelChatMessageResponse> {
-  return postJson<CancelChatMessageResponse>(
+): Promise<{ ok: boolean; cancelled: boolean }> {
+  return postJson(
     `/api/v1/chat/channels/${encodeURIComponent(channelId)}/messages/cancel`,
     token,
-    { client_request_id: clientRequestId },
-    repoPath,
+    {},
+    null,
   );
 }
 
-export function confirmChatDispatch(
+/** Lets the Bot answer the messages again whose turn failed or was stopped. */
+export function retryChatTurn(
   token: string | null,
-  messageId: number,
-): Promise<ConfirmChatResponse> {
-  return postJson<ConfirmChatResponse>(
-    `/api/v1/chat/messages/${encodeURIComponent(String(messageId))}/confirm`,
+  channelId: string,
+): Promise<{ ok: boolean }> {
+  return postJson(
+    `/api/v1/chat/channels/${encodeURIComponent(channelId)}/retry`,
     token,
     {},
+    null,
   );
 }
 
@@ -657,8 +654,8 @@ export async function uploadCustomAvatar(
 export function updateChatOrganization(
   token: string | null,
   body: UpdateChatOrganizationBody,
-): Promise<ChatStateResponse> {
-  return putJson<ChatStateResponse>("/api/v1/chat/organization", token, body);
+): Promise<{ ok: boolean }> {
+  return putJson<{ ok: boolean }>("/api/v1/chat/organization", token, body);
 }
 
 export function fetchProjects(
@@ -1030,24 +1027,26 @@ export function restoreChatContext(
 export function confirmActionProposal(
   token: string | null,
   proposalId: string,
+  repoPath?: string | null,
 ): Promise<import("./types").ActionProposalResponse> {
   return postJson<import("./types").ActionProposalResponse>(
     `/api/v1/chat/action-proposals/${encodeURIComponent(proposalId)}/confirm`,
     token,
     undefined,
-    null,
+    repoPath,
   );
 }
 
 export function dismissActionProposal(
   token: string | null,
   proposalId: string,
+  repoPath?: string | null,
 ): Promise<import("./types").ActionProposalResponse> {
   return postJson<import("./types").ActionProposalResponse>(
     `/api/v1/chat/action-proposals/${encodeURIComponent(proposalId)}/dismiss`,
     token,
     undefined,
-    null,
+    repoPath,
   );
 }
 

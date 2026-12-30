@@ -1,0 +1,668 @@
+//! Tools a Bot has in its main chat.
+
+use axum::extract::Path as AxumPath;
+
+use super::runs::{self, NewTask, RunStatus, TaskRun};
+use super::*;
+use crate::multi_repo::RepoEntry;
+
+const MAX_LISTED_TASKS: usize = 40;
+const MAX_TITLE_CHARS: usize = 80;
+const MAX_PROMPT_CHARS: usize = 60_000;
+
+/// Explains the main chat and its tools to the Bot.
+pub(super) fn guide(uses_helper: bool, group: bool) -> String {
+    let how = if uses_helper {
+        "Run the tools with the shell helper: `\"$TOMO_TEAM\" <tool> '<json arguments>'` (use `-` to read the JSON from stdin). `\"$TOMO_TEAM\" help` prints every tool and its arguments."
+    } else {
+        "The tools are MCP tools of the server `tomo-worker-bridge`."
+    };
+    let place = if group {
+        "This is a group chat with the user and other Bots inside TOMO. It is shared by all projects, and your turn runs in your own folder, not in a project. Answer only what is meant for you."
+    } else {
+        "This is your main chat with the user inside TOMO. It is one long conversation for all projects, and it runs in your own folder, not in a project."
+    };
+    format!(
+        "<tomo_main_chat>\n{place}\n{how}\n\
+         - Do small things here: answer, explain, look something up, read a project to answer a question. You can read projects here but not change them. Never clone a project or install dependencies in your folder.\n\
+         - Changing, building or testing a project always goes to a task: `start_task`. A task works in its own copy of the project with its own context, can build a team, and TOMO checks and merges its result. It does not see this chat, so put the goal, what the user said about it, the limits and what done means into its prompt.\n\
+         - A longer job without a project, such as research or a document, also goes to `start_task`, without `project`. For a new product, call `create_project` first.\n\
+         - Several projects can go on at the same time: start one task for each. Give one project two tasks only when they change different files.\n\
+         - To add to a task, change it, answer it, continue it or let it fix something, use `send_to_task`. This also works for a finished one. Never start a second task for the same work.\n\
+         - After you start or continue a task, tell the user so in one or two sentences and end your turn. Do not wait or poll: TOMO wakes you here when it finishes, fails or needs the user.\n\
+         - When the user asks how things are going, call `list_tasks` first and answer from it, not from memory.\n\
+         - When a report arrives, write one message for the user: first what needs them, then what is finished and how to use it, then what is still open. Keep it short, in your own words. Name a check that did not pass.\n\
+         - A question of a task belongs to the user. Put it to them with what each answer leads to, and never answer for them. When they answer here, pass the answer on with `send_to_task`. A command that needs approval can be approved only on the task card.\n\
+         - Never say that something is started, finished or merged unless a tool or a report says so.\n\
+         - Write in the user's language.\n\
+         </tomo_main_chat>\n\n"
+    )
+}
+
+fn specs() -> serde_json::Value {
+    let task = serde_json::json!({ "type": "string", "description": "Task ID such as t12, from list_tasks or start_task" });
+    let project = serde_json::json!({ "type": "string", "description": "Name or path of a project from list_projects" });
+    serde_json::json!([
+        {
+            "name": "list_projects",
+            "description": "List the projects you may work on, with their path and running tasks. Read-only.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "list_tasks",
+            "description": "List the tasks of all projects with their current state, newest first. Read-only.",
+            "inputSchema": { "type": "object", "properties": {
+                "project": project,
+                "open_only": { "type": "boolean", "description": "Leave out tasks that are over" }
+            } }
+        },
+        {
+            "name": "read_task",
+            "description": "Read one task: state, open question, changed files, teammates and its latest closing message. Read-only.",
+            "inputSchema": { "type": "object", "properties": { "task": task }, "required": ["task"] }
+        },
+        {
+            "name": "start_task",
+            "description": "Start a task in a project, or without a project for research and documents. Returns its ID at once; TOMO reports the result here later.",
+            "inputSchema": { "type": "object", "properties": {
+                "title": { "type": "string", "description": "Short title in the user's language" },
+                "prompt": { "type": "string", "description": "Self-contained brief: goal, what the user said, limits, what done means" },
+                "project": project,
+                "bot_id": { "type": "string", "description": "Bot that leads the task, from list_team. Default: you" }
+            }, "required": ["title", "prompt"] }
+        },
+        {
+            "name": "send_to_task",
+            "description": "Send a message to a task: more requirements, a change, an answer of the user, or a request to continue. A running task gets it with its next turn.",
+            "inputSchema": { "type": "object", "properties": {
+                "task": task,
+                "message": { "type": "string" }
+            }, "required": ["task", "message"] }
+        },
+        {
+            "name": "stop_task",
+            "description": "Stop a task. Only when the user asks for it.",
+            "inputSchema": { "type": "object", "properties": { "task": task }, "required": ["task"] }
+        },
+        {
+            "name": "create_project",
+            "description": "Create a new, empty project folder with Git for a new product. Start a task in it afterwards.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string", "description": "Short folder name, such as habit-tracker" }
+            }, "required": ["name"] }
+        },
+        {
+            "name": "list_team",
+            "description": "List the Bots with their role and engine. Read-only.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "create_bot",
+            "description": "Add a permanent teammate when the user asks for one or a role is missing.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string" },
+                "role": { "type": "string" },
+                "instructions": { "type": "string" },
+                "driver": { "type": "string", "description": "Engine, such as claude or codex. Default: yours" }
+            }, "required": ["name", "role", "instructions"] }
+        },
+        {
+            "name": "create_schedule",
+            "description": "Run a task regularly. Only when the user asks for it. Its results come back to this chat.",
+            "inputSchema": { "type": "object", "properties": {
+                "name": { "type": "string", "description": "Short label" },
+                "prompt": { "type": "string", "description": "Self-contained instructions for each run" },
+                "project": project,
+                "schedule_kind": schedule_kind_schema()
+            }, "required": ["name", "prompt", "project", "schedule_kind"] }
+        }
+    ])
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ListTasksArgs {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    open_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct TaskArgs {
+    task: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct StartTaskArgs {
+    title: String,
+    prompt: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    bot_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SendArgs {
+    task: String,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateProjectArgs {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateScheduleArgs {
+    name: String,
+    prompt: String,
+    project: String,
+    schedule_kind: crate::schedule_kind::ScheduleKind,
+}
+
+pub(super) struct Tools {
+    pub(super) pool: RepoPool,
+    pub(super) auth: TurnAuth,
+}
+
+fn args<T: serde::de::DeserializeOwned>(raw: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(raw).map_err(|e| format!("invalid arguments: {e}"))
+}
+
+/// Folder of jobs that belong to no project.
+fn loose_jobs_dir(settings: &UserSettings) -> Result<PathBuf, String> {
+    let root = crate::multi_repo::resolve_projects_root(&settings.default_projects_root)?;
+    Ok(root.join("tomo-jobs"))
+}
+
+fn init_project(dir: &FsPath) -> Result<(), String> {
+    let git = |args: &[&str]| {
+        ade_workspace::run_safe_git(dir, ade_proto::GitOpClass::WorktreeLocal, args)
+            .map(|_| ())
+            .map_err(|e| format!("cannot prepare the project folder: {e}"))
+    };
+    git(&["init", "-b", "main"])?;
+    git(&[
+        "-c", "user.name=TOMO", "-c", "user.email=tomo@local",
+        "commit", "--allow-empty", "-m", "init",
+    ])
+}
+
+impl Tools {
+    pub(super) async fn call(
+        &self,
+        name: &str,
+        raw: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        match name {
+            "list_projects" => self.list_projects().await,
+            "list_tasks" => self.list_tasks(args(raw)?).await,
+            "read_task" => self.read_task(args(raw)?).await,
+            "start_task" => self.start_task(args(raw)?).await,
+            "send_to_task" => self.send_to_task(args(raw)?).await,
+            "stop_task" => self.stop_task(args(raw)?).await,
+            "create_project" => self.create_project(args(raw)?).await,
+            "list_team" => {
+                let settings = self.pool.settings.read().await;
+                Ok(team::roster(&settings, Some(&self.auth.bot_id)))
+            }
+            "create_bot" => {
+                self.refuse_if_tainted()?;
+                let bot = self.bot(None).await?;
+                let state = self.any_state().await?;
+                team::create_bot_as(&state, Some(&bot.id), &bot.driver, raw).await
+            }
+            "create_schedule" => self.create_schedule(args(raw)?).await,
+            other => Err(format!("unknown tool '{other}'")),
+        }
+    }
+
+    /// Text from outside must not leave anything behind that acts on its own later.
+    fn refuse_if_tainted(&self) -> Result<(), String> {
+        if self.auth.trust == TrustLevel::UntrustedExternal {
+            return Err(
+                "this chat contains text from an outside source, so the user has to do this in TOMO"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    async fn any_state(&self) -> Result<AppState, String> {
+        let entries = self.pool.open_entries().await;
+        entries
+            .first()
+            .map(|e| e.state.clone())
+            .ok_or_else(|| "no project is open".to_string())
+    }
+
+    /// The Bot of this turn, or an enabled teammate.
+    async fn bot(&self, id: Option<&str>) -> Result<BotProfile, String> {
+        let settings = self.pool.settings.read().await;
+        let id = id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&self.auth.bot_id);
+        let bot = settings.bots.iter().find(|b| b.id == id || b.name == id);
+        bot.filter(|b| b.enabled)
+            .cloned()
+            .ok_or_else(|| format!("'{id}' is not an enabled Bot; see list_team"))
+    }
+
+    /// Projects this Bot may use.
+    async fn projects(&self) -> Result<Vec<(String, Arc<RepoEntry>)>, String> {
+        let bot = self.bot(None).await?;
+        let entries = self.pool.open_entries().await;
+        let all: Vec<String> = entries.iter().map(|e| e.repo_path.clone()).collect();
+        Ok(entries
+            .into_iter()
+            .filter(|e| crate::multi_repo::check_bot_repo_allowed(&bot, &e.repo_path).is_ok())
+            .map(|e| (runs::project_label(&e.repo_path, &all), e))
+            .collect())
+    }
+
+    async fn project(&self, wanted: &str) -> Result<Arc<RepoEntry>, String> {
+        let wanted = wanted.trim();
+        let projects = self.projects().await?;
+        let by_path = projects.iter().find(|(_, e)| e.repo_path == wanted);
+        let by_label = || projects.iter().find(|(label, _)| label == wanted);
+        if let Some((_, entry)) = by_path.or_else(by_label) {
+            return Ok(entry.clone());
+        }
+        let low = wanted.to_lowercase();
+        let close: Vec<_> = projects
+            .iter()
+            .filter(|(label, _)| label.to_lowercase().split('/').any(|part| part == low))
+            .collect();
+        if let [(_, entry)] = close.as_slice() {
+            return Ok(entry.clone());
+        }
+        let known: Vec<&str> = projects.iter().map(|(label, _)| label.as_str()).collect();
+        Err(format!("no single project matches '{wanted}'; the projects are: {}", known.join(", ")))
+    }
+
+    async fn list_projects(&self) -> Result<serde_json::Value, String> {
+        let open: Vec<TaskRun> = {
+            let data = self.pool.main_chats.data.lock().await;
+            data.index.runs.values().filter(|r| !r.is_over()).cloned().collect()
+        };
+        let list: Vec<serde_json::Value> = self
+            .projects()
+            .await?
+            .into_iter()
+            .map(|(label, e)| {
+                let running = open.iter().filter(|r| r.repo_path == e.repo_path);
+                let running: Vec<String> = running.map(|r| format!("t{}", r.id)).collect();
+                serde_json::json!({
+                    "name": label,
+                    "path": e.repo_path,
+                    "open_tasks": running,
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({ "projects": list }))
+    }
+
+    /// Adds tasks that were not started from a main chat, so every task has one kind of ID.
+    async fn adopt_tasks(&self) -> Result<(), String> {
+        let projects = self.projects().await?;
+        for (label, entry) in projects {
+            let meta = entry.state.attempt_meta.read().await.clone();
+            let roots: Vec<(u64, u64, String, u64)> = {
+                let k = entry.state.kernel.lock().await;
+                k.attempts
+                    .values()
+                    .filter(|a| a.parent_attempt_id.is_none())
+                    .filter_map(|a| {
+                        let w = k.work_items.get(&a.work_item_id)?;
+                        let latest = k
+                            .attempts
+                            .values()
+                            .filter(|o| o.work_item_id == a.work_item_id && o.parent_attempt_id.is_none())
+                            .map(|o| o.id.0)
+                            .max();
+                        let shown = w.winner_attempt_id.map(|id| id.0).or(latest)?;
+                        let started = meta.get(&a.id.0).map_or(0, |m| m.started_at_ms);
+                        (a.id.0 == shown).then(|| (w.id.0, a.id.0, w.title.clone(), started))
+                    })
+                    .collect()
+            };
+            let main = &self.pool.main_chats;
+            let mut data = main.data.lock().await;
+            for (work_item_id, attempt_id, title, started) in roots {
+                let known = data.index.runs.values().any(|r| {
+                    r.repo_path == entry.repo_path && r.work_item_id == work_item_id
+                });
+                if known {
+                    continue;
+                }
+                let lead = meta.get(&attempt_id).and_then(|m| m.bot_id.clone());
+                data.index.next_run += 1;
+                let id = data.index.next_run;
+                let snap = {
+                    drop(data);
+                    let snap = runs::snapshot(&entry.state, attempt_id).await;
+                    data = main.data.lock().await;
+                    snap
+                };
+                let Some(snap) = snap else { continue };
+                let run = TaskRun {
+                    id,
+                    channel_id: self.auth.channel_id.clone(),
+                    bot_id: self.auth.bot_id.clone(),
+                    lead_bot_id: lead.unwrap_or_default(),
+                    repo_path: entry.repo_path.clone(),
+                    project: label.clone(),
+                    title,
+                    work_item_id,
+                    attempt_id,
+                    created_at_ms: started,
+                    status: snap.status,
+                    merged: snap.merged,
+                    // Its past is no news; only what happens from now on is.
+                    told: snap.news().to_string(),
+                };
+                data.index.runs.insert(id, run);
+            }
+            main.save_index(&mut data)?;
+        }
+        Ok(())
+    }
+
+    async fn list_tasks(&self, wanted: ListTasksArgs) -> Result<serde_json::Value, String> {
+        self.adopt_tasks().await?;
+        let only = match wanted.project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => Some(self.project(p).await?.repo_path.clone()),
+            None => None,
+        };
+        let allowed = self.projects().await?;
+        let mut runs: Vec<TaskRun> = {
+            let data = self.pool.main_chats.data.lock().await;
+            data.index.runs.values().cloned().collect()
+        };
+        runs.retain(|r| only.as_ref().is_none_or(|p| *p == r.repo_path));
+        runs.sort_by_key(|r| std::cmp::Reverse(r.created_at_ms));
+        let mut out = Vec::new();
+        let mut more = 0;
+        for run in runs {
+            let Some((_, entry)) = allowed.iter().find(|(_, e)| e.repo_path == run.repo_path) else {
+                continue;
+            };
+            let Some(snap) = runs::snapshot(&entry.state, run.attempt_id).await else { continue };
+            let over = matches!(
+                snap.status,
+                RunStatus::Done | RunStatus::Failed | RunStatus::Stopped
+            );
+            if wanted.open_only && over {
+                continue;
+            }
+            if out.len() == MAX_LISTED_TASKS {
+                more += 1;
+                continue;
+            }
+            out.push(serde_json::json!({
+                "task": format!("t{}", run.id),
+                "title": run.title,
+                "project": run.project,
+                "lead": run.lead_bot_id,
+                "state": runs::describe(&snap),
+            }));
+        }
+        Ok(serde_json::json!({ "tasks": out, "older_tasks_not_listed": more }))
+    }
+
+    async fn task(&self, raw: &str) -> Result<(TaskRun, Arc<RepoEntry>), String> {
+        let id: u64 = raw
+            .trim()
+            .trim_start_matches(['t', 'T', '#'])
+            .parse()
+            .map_err(|_| format!("'{raw}' is not a task ID; see list_tasks"))?;
+        let run = {
+            let data = self.pool.main_chats.data.lock().await;
+            data.index.runs.get(&id).cloned()
+        }
+        .ok_or_else(|| format!("task t{id} is unknown; see list_tasks"))?;
+        let bot = self.bot(None).await?;
+        crate::multi_repo::check_bot_repo_allowed(&bot, &run.repo_path)?;
+        let entry = self
+            .pool
+            .get_mounted(&run.repo_path)
+            .await
+            .ok_or_else(|| format!("the project of t{id} is not open in TOMO"))?;
+        Ok((run, entry))
+    }
+
+    async fn read_task(&self, wanted: TaskArgs) -> Result<serde_json::Value, String> {
+        let (run, entry) = self.task(&wanted.task).await?;
+        let snap = runs::snapshot(&entry.state, run.attempt_id)
+            .await
+            .ok_or_else(|| "this task no longer exists".to_string())?;
+        let words = runs::final_words(&entry.state, run.attempt_id).await;
+        let team: Vec<serde_json::Value> = snap
+            .team
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap_or_default())
+            .collect();
+        Ok(serde_json::json!({
+            "task": format!("t{}", run.id),
+            "title": run.title,
+            "project": run.project,
+            "path": run.repo_path,
+            "state": runs::describe(&snap),
+            "changed_files": snap.changed_files,
+            "team": team,
+            "closing_message": words,
+        }))
+    }
+
+    async fn start_task(&self, wanted: StartTaskArgs) -> Result<serde_json::Value, String> {
+        let title: String = wanted.title.trim().chars().take(MAX_TITLE_CHARS).collect();
+        let prompt = wanted.prompt.trim();
+        if title.is_empty() || prompt.is_empty() {
+            return Err("title and prompt must not be empty".to_string());
+        }
+        if prompt.chars().count() > MAX_PROMPT_CHARS || prompt.contains('\0') {
+            return Err(format!("the prompt must be at most {MAX_PROMPT_CHARS} characters"));
+        }
+        let lead = self.bot(wanted.bot_id.as_deref()).await?;
+        let project = wanted.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        let (entry, prompt) = match project {
+            Some(p) => (self.project(p).await?, prompt.to_string()),
+            None => (
+                self.loose_jobs().await?,
+                format!("{prompt}\n\nThis job belongs to no project. If it produces files, put them into one new folder named after the job."),
+            ),
+        };
+        let new = NewTask {
+            channel_id: self.auth.channel_id.clone(),
+            bot_id: self.auth.bot_id.clone(),
+            lead,
+            title,
+            prompt,
+            trust: self.auth.trust,
+        };
+        let id = runs::start(&self.pool, &entry, new).await?;
+        self.touch(id);
+        Ok(serde_json::json!({
+            "task": format!("t{id}"),
+            "status": "started",
+            "note": "Tell the user in a sentence and end your turn. TOMO reports the result here.",
+        }))
+    }
+
+    fn touch(&self, id: u64) {
+        let mut touched = self.auth.touched.lock().unwrap_or_else(|e| e.into_inner());
+        if !touched.contains(&id) {
+            touched.push(id);
+        }
+    }
+
+    async fn loose_jobs(&self) -> Result<Arc<RepoEntry>, String> {
+        let dir = loose_jobs_dir(&*self.pool.settings.read().await)?;
+        if !dir.join(".git").exists() {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create '{}': {e}", dir.display()))?;
+            init_project(&dir)?;
+        }
+        self.open(&dir).await
+    }
+
+    async fn open(&self, dir: &FsPath) -> Result<Arc<RepoEntry>, String> {
+        let summary = self
+            .pool
+            .open_or_mount(dir.to_path_buf(), false, false)
+            .await
+            .map_err(|(_, e)| e)?;
+        self.pool
+            .get_mounted(&summary.repo_path)
+            .await
+            .ok_or_else(|| "the project did not open".to_string())
+    }
+
+    async fn send_to_task(&self, wanted: SendArgs) -> Result<serde_json::Value, String> {
+        let text = wanted.message.trim();
+        if text.is_empty() || text.chars().count() > MAX_PROMPT_CHARS || text.contains('\0') {
+            return Err("the message must not be empty or too long".to_string());
+        }
+        let (run, _) = self.task(&wanted.task).await?;
+        let queued = runs::send(&self.pool, &run, text, self.auth.trust).await?;
+        self.touch(run.id);
+        Ok(serde_json::json!({
+            "task": format!("t{}", run.id),
+            "status": if queued { "queued for its next turn" } else { "continues" },
+        }))
+    }
+
+    async fn stop_task(&self, wanted: TaskArgs) -> Result<serde_json::Value, String> {
+        let (run, entry) = self.task(&wanted.task).await?;
+        let command = serde_json::json!({ "Abort": { "attempt_id": run.attempt_id } });
+        self.pool.command(&entry, &command).await?;
+        self.touch(run.id);
+        Ok(serde_json::json!({ "task": format!("t{}", run.id), "status": "stopped" }))
+    }
+
+    async fn create_project(&self, wanted: CreateProjectArgs) -> Result<serde_json::Value, String> {
+        let bot = self.bot(None).await?;
+        if !bot.allowed_repo_paths.is_empty() {
+            return Err("you may only work in the projects the user allowed for you".to_string());
+        }
+        let root = self.pool.settings.read().await.default_projects_root.clone();
+        let (name, dir) = crate::multi_repo::create_project_directory_safe(&root, &wanted.name)?;
+        init_project(&dir)?;
+        let entry = self.open(&dir).await?;
+        Ok(serde_json::json!({ "project": name, "path": entry.repo_path }))
+    }
+
+    async fn create_schedule(&self, wanted: CreateScheduleArgs) -> Result<serde_json::Value, String> {
+        self.refuse_if_tainted()?;
+        let entry = self.project(&wanted.project).await?;
+        let job = crate::scheduler::add_job(
+            &self.pool,
+            crate::scheduler::CreateScheduleRequest {
+                name: wanted.name,
+                prompt: wanted.prompt,
+                bot_id: Some(self.auth.bot_id.clone()),
+                repo_path: Some(entry.repo_path.clone()),
+                schedule_kind: wanted.schedule_kind,
+                enabled: true,
+            },
+        )
+        .await
+        .map_err(|(_, e)| e)?;
+        Ok(serde_json::json!({ "schedule": job.name, "next_run_at_ms": job.next_run_at_ms }))
+    }
+}
+
+fn tools_of(pool: &RepoPool, headers: &HeaderMap, token: &str) -> Result<Tools, HttpError> {
+    verify_loopback_host(headers, pool.bound_port).map_err(|(c, m)| (c, m.to_string()))?;
+    let tokens = pool.main_chats.tokens.lock().unwrap_or_else(|e| e.into_inner());
+    let auth = tokens
+        .get(token)
+        .cloned()
+        .ok_or_else(|| (StatusCode::UNAUTHORIZED, "this turn is over".to_string()))?;
+    Ok(Tools { pool: pool.clone(), auth })
+}
+
+/// MCP endpoint of a main chat turn.
+pub(crate) async fn main_chat_mcp_route(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    AxumPath(token): AxumPath<String>,
+    Json(rpc): Json<serde_json::Value>,
+) -> Response {
+    let tools = match tools_of(&pool, &headers, &token) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    let id = rpc.get("id").cloned().unwrap_or(serde_json::Value::Null);
+    let reply = |result: serde_json::Value| {
+        Json(serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result })).into_response()
+    };
+    match rpc.get("method").and_then(|m| m.as_str()).unwrap_or("") {
+        "initialize" => reply(serde_json::json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": ade_harness::TEAM_SERVER_ID, "version": "1.0.0" }
+        })),
+        "notifications/initialized" => StatusCode::NO_CONTENT.into_response(),
+        "tools/list" => reply(serde_json::json!({ "tools": specs() })),
+        "tools/call" => {
+            let name = rpc.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or("");
+            let raw = rpc
+                .pointer("/params/arguments")
+                .filter(|v| !v.is_null())
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            let (text, failed) = match detached(tools, name, raw).await {
+                Ok(v) => (v.to_string(), false),
+                Err(e) => (format!("error: {e}"), true),
+            };
+            reply(serde_json::json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": failed
+            }))
+        }
+        other => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("unknown method '{other}'") }
+        }))
+        .into_response(),
+    }
+}
+
+/// Plain-text twin of the MCP route for the shell helper.
+pub(crate) async fn main_chat_tool_route(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    AxumPath((token, tool)): AxumPath<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let tools = match tools_of(&pool, &headers, &token) {
+        Ok(t) => t,
+        Err(e) => return e.into_response(),
+    };
+    if tool == "help" {
+        return team::help_for(&specs()).into_response();
+    }
+    let raw = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("error: invalid JSON arguments: {e}\n"))
+                .into_response()
+        }
+    };
+    match detached(tools, &tool, raw).await {
+        Ok(v) => format!("{v}\n").into_response(),
+        Err(e) => format!("error: {e}\n").into_response(),
+    }
+}
+
+/// Finishes a call even when the harness hangs up, so no task exists that the chat does not know.
+async fn detached(
+    tools: Tools,
+    name: &str,
+    raw: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let name = name.to_string();
+    tokio::spawn(async move { tools.call(&name, raw).await })
+        .await
+        .map_err(|e| format!("the tool failed: {e}"))?
+}
