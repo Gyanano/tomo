@@ -225,6 +225,17 @@ async fn one_chat_runs_tasks_in_two_projects_and_hears_back() {
     assert!(f.pool.main_chats.data.lock().await.index.reports.is_empty());
     assert_ne!(f.run_view(1).await["status"], "working");
 
+    // The project loses its file lists on a restart; the task keeps the number.
+    let files = f.run_view(1).await["changed_files"].clone();
+    assert!(files.is_u64(), "{files}");
+    for entry in f.pool.open_entries().await {
+        entry.state.attempt_outputs.write().await.clear();
+    }
+    let watcher = tokio::spawn(runs::watch(f.pool.clone()));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    watcher.abort();
+    assert_eq!(f.run_view(1).await["changed_files"], files);
+
     let sent = tools
         .call("send_to_task", serde_json::json!({ "task": "t1", "message": "Also a coupon field." }))
         .await

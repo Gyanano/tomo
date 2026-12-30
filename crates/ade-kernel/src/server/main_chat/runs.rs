@@ -40,6 +40,9 @@ pub(super) struct TaskRun {
     pub(super) status: RunStatus,
     #[serde(default)]
     pub(super) merged: bool,
+    /// Kept here because the project forgets it on a restart. `None` when it was never known.
+    #[serde(default)]
+    pub(super) changed_files: Option<usize>,
     /// News the user knows about.
     #[serde(default)]
     pub(super) told: String,
@@ -63,7 +66,7 @@ pub(super) struct RunView {
     /// `interrupted` or `review`.
     pub(super) reason: Option<String>,
     pub(super) merged: bool,
-    pub(super) changed_files: usize,
+    pub(super) changed_files: Option<usize>,
     pub(super) failed_check_by: Option<String>,
     pub(super) team: Vec<TeamMember>,
 }
@@ -102,7 +105,7 @@ impl TaskRun {
             status: self.status,
             reason: None,
             merged: self.merged,
-            changed_files: 0,
+            changed_files: self.changed_files,
             failed_check_by: None,
             team: Vec::new(),
         }
@@ -144,7 +147,7 @@ pub(super) struct Snapshot {
     pub(super) merged: bool,
     pub(super) question: Option<String>,
     pub(super) tainted: bool,
-    pub(super) changed_files: Vec<String>,
+    pub(super) changed_files: Option<Vec<String>>,
     pub(super) failed_check_by: Option<String>,
     pub(super) team: Vec<TeamMember>,
     /// Changes when there is something new to tell.
@@ -235,7 +238,7 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
             format!("{}\n{}", q.question, options.join("\n"))
         }),
         tainted: trust == TrustLevel::UntrustedExternal,
-        changed_files: outputs.map(|o| o.changed_files).unwrap_or_default(),
+        changed_files: outputs.map(|o| o.changed_files),
         failed_check_by: handoff.failed_check_by,
         team,
         news,
@@ -323,7 +326,8 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
         view.status = snap.status;
         view.reason.clone_from(&snap.reason);
         view.merged = snap.merged;
-        view.changed_files = snap.changed_files.len();
+        let files = snap.changed_files.as_ref().map(Vec::len).or(run.changed_files);
+        view.changed_files = files;
         view.failed_check_by.clone_from(&snap.failed_check_by);
         view.team.clone_from(&snap.team);
         {
@@ -334,7 +338,10 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
             }
         }
         let untold = !snap.news.is_empty() && snap.news != run.told;
-        if snap.status != run.status || snap.merged != run.merged || untold {
+        let differs = snap.status != run.status
+            || snap.merged != run.merged
+            || files != run.changed_files;
+        if differs || untold {
             news.push((run, snap));
         }
     }
@@ -348,6 +355,9 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
             }
             kept.status = snap.status;
             kept.merged = snap.merged;
+            if let Some(files) = &snap.changed_files {
+                kept.changed_files = Some(files.len());
+            }
             if snap.news.is_empty() || snap.news == run.told {
                 continue;
             }
@@ -575,6 +585,7 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
             created_at_ms: now_ms(),
             status: RunStatus::Working,
             merged: false,
+            changed_files: None,
             told: String::new(),
         },
     );
@@ -617,6 +628,7 @@ pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, trust: Trus
         if !queued {
             kept.status = RunStatus::Working;
             kept.merged = false;
+            kept.changed_files = None;
             kept.told.clear();
         }
     }

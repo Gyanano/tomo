@@ -357,6 +357,7 @@ impl Tools {
                     created_at_ms: started,
                     status: snap.status,
                     merged: snap.merged,
+                    changed_files: snap.changed_files.as_ref().map(Vec::len),
                     // Its past is no news; only what happens from now on is.
                     told: snap.news().to_string(),
                 };

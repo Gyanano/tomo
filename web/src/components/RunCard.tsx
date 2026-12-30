@@ -33,7 +33,7 @@ function statusKey(run: ChatRun): TranslationKey {
       return REASONS[run.reason ?? ""] ?? "run.review";
     case "done":
       // A check-only task counts as merged too, but it changed nothing.
-      return run.merged && run.changed_files > 0 ? "run.doneMerged" : "run.done";
+      return run.merged && run.changed_files !== 0 ? "run.doneMerged" : "run.done";
     case "failed":
       return "run.failed";
     default:
@@ -96,7 +96,7 @@ export const RunCard = memo(function RunCard({
               · {t("run.team", { count: run.team.length })}
             </span>
           )}
-          {run.status === "done" && run.changed_files > 0 && (
+          {run.status === "done" && !!run.changed_files && (
             <span className="text-fg-subtle">
               · {t("run.files", { count: run.changed_files })}
             </span>

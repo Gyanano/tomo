@@ -964,7 +964,8 @@ export interface ChatRun {
     | string
     | null;
   merged: boolean;
-  changed_files: number;
+  /** `null` when it is not known any more. */
+  changed_files: number | null;
   failed_check_by: string | null;
   team: Array<{
     attempt_id: number;
