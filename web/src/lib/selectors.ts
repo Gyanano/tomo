@@ -646,7 +646,11 @@ export function getPrimaryAttemptId(
 ): number | null {
   const ids = getAttemptIdsForWorkItem(views, workItemId);
   if (ids.length === 0) return null;
-  if (preferredAttemptId && ids.includes(preferredAttemptId)) {
+  // The user can also open the log of a teammate, which is not a candidate of its own.
+  if (
+    preferredAttemptId &&
+    getAllAttemptIds(views, workItemId).includes(preferredAttemptId)
+  ) {
     return preferredAttemptId;
   }
   const wi = views?.diffs.work_items[String(workItemId)];
