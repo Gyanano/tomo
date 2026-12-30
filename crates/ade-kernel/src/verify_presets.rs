@@ -323,8 +323,17 @@ fn plain_node_tests(ws: &Path) -> bool {
     })
 }
 
-/// Picks the test command, or a build when the project has no tests.
+/// Script a repository can provide to define its own check.
+const PROJECT_CHECK: &str = "scripts/tomo-check.sh";
+
+/// Picks the project's own check script, its test command, or a build when it has no tests.
 pub fn detect_workspace_check(ws: &Path) -> Option<WorkspaceCheck> {
+    if ws.join(PROJECT_CHECK).is_file() {
+        return Some(WorkspaceCheck {
+            install: None,
+            command: format!("bash {PROJECT_CHECK}"),
+        });
+    }
     let source = ManifestSource::WorkingTree(ws);
     let all = presets_from(&source);
     let preset = default_from(&source).or_else(|| {
@@ -515,6 +524,30 @@ pub struct CachedVerifyPresets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_check_prefers_the_project_script_then_tests_then_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        let write = |rel: &str, text: &str| {
+            let path = ws.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        assert!(detect_workspace_check(ws).is_none());
+        write("tests/a.test.js", "");
+        assert_eq!(detect_workspace_check(ws).unwrap().command, "node --test");
+        write(
+            "package.json",
+            r#"{"scripts":{"build":"vite build"},"devDependencies":{"vite":"1"}}"#,
+        );
+        let build = detect_workspace_check(ws).unwrap();
+        assert_eq!(build.command, "npm run build");
+        assert_eq!(build.install.as_deref(), Some("npm install"));
+        write(PROJECT_CHECK, "true");
+        let own = detect_workspace_check(ws).unwrap();
+        assert_eq!((own.command.as_str(), own.install), ("bash scripts/tomo-check.sh", None));
+    }
 
     fn commands(presets: &[VerifyRecipePreset]) -> Vec<&str> {
         presets.iter().map(|p| p.label.as_str()).collect()

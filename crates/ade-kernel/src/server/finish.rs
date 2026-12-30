@@ -12,6 +12,8 @@ use super::*;
 use crate::verify_presets::detect_workspace_check;
 
 const MAX_CHECK_OUTPUT_BYTES: usize = 8 * 1024;
+/// A first build in a new workspace takes minutes before any test runs.
+const MIN_CHECK_LIMIT: Duration = Duration::from_secs(1_800);
 
 /// Whether the attempt changed anything compared with the commit it started from.
 pub(super) async fn has_changes(state: &AppState, attempt_id: AttemptId, ws: &Path) -> bool {
@@ -139,7 +141,8 @@ async fn run_checks(state: &AppState, c: &Candidate) -> Result<Option<String>, S
     let Some(check) = detect_workspace_check(&c.ws) else {
         return Ok(None);
     };
-    let limit = Duration::from_secs(state.settings.read().await.verify_timeout_secs);
+    let limit = Duration::from_secs(state.settings.read().await.verify_timeout_secs)
+        .max(MIN_CHECK_LIMIT);
     let mut denied = vec![c.state_dir.clone(), c.repo.clone()];
     denied.extend(canonical_settings_deny_paths(&state.settings_path));
     let run = |cmd: String| {
