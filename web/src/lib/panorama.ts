@@ -132,6 +132,9 @@ export function formatModelMeta(
   return head || effort;
 }
 
+/** Id the kernel records for tasks started from the main chat (`BotId::superagent`). */
+const SUPERAGENT_BOT_ID = "<superagent>";
+
 export function producerKey(producer: PanoramaProducer): string {
   if (producer.kind === "human") return "human";
   if (producer.kind === "bot") return `bot:${producer.bot_id}`;
@@ -145,6 +148,7 @@ export function producerLabel(
 ): string {
   if (producer.kind === "human") return t("panorama.producerHuman");
   if (producer.kind === "bot") {
+    if (producer.bot_id === SUPERAGENT_BOT_ID) return t("chat.superagentTitle");
     const name = botMap.get(producer.bot_id)?.name ?? producer.bot_id;
     return t("panorama.producerBot", { name });
   }
@@ -155,7 +159,7 @@ export function dispatchedByName(
   producer: PanoramaProducer,
   botMap: Map<string, BotProfile>,
 ): string | null {
-  if (producer.kind !== "bot") return null;
+  if (producer.kind !== "bot" || producer.bot_id === SUPERAGENT_BOT_ID) return null;
   return botMap.get(producer.bot_id)?.name ?? producer.bot_id;
 }
 
