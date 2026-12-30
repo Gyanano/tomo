@@ -32,7 +32,7 @@ hex = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
-nix = { version = "0.31", features = ["process", "signal", "fs"] }
+nix = { version = "0.31", features = ["process", "signal", "fs", "user"] }
 tracing = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"

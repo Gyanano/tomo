@@ -834,8 +834,13 @@ impl MacOsSeatbeltSandbox {
         }
 
         // B08 & J1: only the kernel writes Git metadata anywhere (including inside extra writable dirs).
-        push_read_only_rules(&mut lines, &cwd_real.join(".git"));
         lines.push("(deny file-write* (regex #\"/\\.git($|/)\"))".to_string());
+        // Tests and package managers create repositories of their own in the temp folder.
+        lines.push(format!(
+            "(allow file-write* (subpath \"{}\"))",
+            escape_sbpl_str(&scratch_dir(&cwd_real).to_string_lossy())
+        ));
+        push_read_only_rules(&mut lines, &cwd_real.join(".git"));
         for path in &spec.read_only_paths {
             // A symlinked directory is protected both as a link and as its target.
             push_read_only_rules(&mut lines, path);
@@ -881,44 +886,23 @@ impl MacOsSeatbeltSandbox {
     }
 }
 
+/// Temp folder of one workspace. The path is short because Unix socket paths are limited, and
+/// stable because processes started in an earlier turn may still use it.
 #[cfg(target_os = "macos")]
-fn tmpdir_is_writable_in_seatbelt(tmpdir: &str, spec: &CommandSpec) -> bool {
-    let trimmed = tmpdir.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let Ok(tmpdir_real) = canonicalize_existing_or_parent(Path::new(trimmed)) else {
-        return false;
-    };
-    let Ok(cwd_real) = canonicalize_existing_or_parent(&spec.cwd) else {
-        return false;
-    };
-    if spec.read_only_cwd && tmpdir_real.starts_with(&cwd_real) {
-        return false;
-    }
-    for dp in &spec.denied_read_paths {
-        if let Ok(dp_real) = canonicalize_existing_or_parent(dp) {
-            if tmpdir_real.starts_with(&dp_real) {
-                return false;
-            }
-        }
-    }
-    if tmpdir_real.starts_with(Path::new("/private/tmp")) {
-        return true;
-    }
-    if !spec.read_only_cwd && tmpdir_real.starts_with(&cwd_real) {
-        return true;
-    }
-    for wp in &spec.writable_paths {
-        if let Ok(wp_real) = canonicalize_existing_or_parent(wp) {
-            let is_file_like =
-                wp_real.is_file() || wp_real.to_string_lossy().ends_with(".json");
-            if !is_file_like && tmpdir_real.starts_with(&wp_real) {
-                return true;
-            }
-        }
-    }
-    false
+fn scratch_dir(cwd_real: &Path) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    cwd_real.hash(&mut hash);
+    PathBuf::from(format!("/private/tmp/tomo-ws-{:016x}", hash.finish()))
+}
+
+/// Returns false when the folder cannot be used, for example because a link is in its place.
+#[cfg(target_os = "macos")]
+fn create_scratch_dir(path: &Path) -> bool {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    let _ = std::fs::DirBuilder::new().mode(0o700).create(path);
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_dir() && m.uid() == nix::unistd::getuid().as_raw())
 }
 
 #[cfg(target_os = "macos")]
@@ -974,12 +958,13 @@ impl SandboxProvider for MacOsSeatbeltSandbox {
             spec.auto_system_proxy,
             &spec.proxy_env_overrides,
         );
-        let tmpdir_ok = env
-            .get("TMPDIR")
-            .is_some_and(|td| tmpdir_is_writable_in_seatbelt(td, spec));
-        if !tmpdir_ok {
-            env.insert("TMPDIR".to_string(), "/private/tmp".to_string());
-        }
+        let scratch = scratch_dir(&canonicalize_existing_or_parent(&spec.cwd)?);
+        let tmpdir = if create_scratch_dir(&scratch) {
+            scratch.to_string_lossy().into_owned()
+        } else {
+            "/private/tmp".to_string()
+        };
+        env.insert("TMPDIR".to_string(), tmpdir);
 
         let mut args = vec![
             "-f".to_string(),

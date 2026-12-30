@@ -126,6 +126,12 @@ pub fn validate_mcp_server_spec(spec: &McpServerSpec) -> Result<(), String> {
     Ok(())
 }
 
+/// Id of the MCP server TOMO offers to a lead.
+pub const TEAM_SERVER_ID: &str = "tomo-worker-bridge";
+/// A question to a teammate or an approval by the user can take hours. Claude Code would give up
+/// after 60 seconds.
+const TEAM_CALL_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// Builds the standard `{"mcpServers": {...}}` JSON structure consumed by Claude Code CLI.
 pub fn build_mcp_config_json(servers: &[McpServerSpec]) -> Value {
     let mut map = serde_json::Map::new();
@@ -156,6 +162,9 @@ pub fn build_mcp_config_json(servers: &[McpServerSpec]) -> Value {
                 let mut obj = serde_json::Map::new();
                 obj.insert("type".into(), Value::String("http".into()));
                 obj.insert("url".into(), Value::String(s.url.trim().to_string()));
+                if s.id == TEAM_SERVER_ID {
+                    obj.insert("timeout".into(), TEAM_CALL_TIMEOUT_MS.into());
+                }
                 Value::Object(obj)
             }
         };
@@ -621,6 +630,15 @@ mod tests {
                 env: BTreeMap::new(),
             },
             McpServerSpec {
+                id: TEAM_SERVER_ID.into(),
+                name: "Team".into(),
+                transport: McpTransport::Http,
+                command: String::new(),
+                args: vec![],
+                url: "http://127.0.0.1:1/mcp".into(),
+                env: BTreeMap::new(),
+            },
+            McpServerSpec {
                 id: "bad id".into(),
                 name: "Bad".into(),
                 transport: McpTransport::Stdio,
@@ -637,6 +655,8 @@ mod tests {
         assert!(!obj.contains_key("bad id"));
         assert_eq!(obj["fs"]["command"], "npx");
         assert_eq!(obj["remote"]["url"], "https://example.com/mcp");
+        assert!(obj["remote"].get("timeout").is_none());
+        assert_eq!(obj[TEAM_SERVER_ID]["timeout"], TEAM_CALL_TIMEOUT_MS);
     }
 
     #[test]

@@ -6720,7 +6720,7 @@ fn spawn_attempt_driver_task(
                     let port = bridge_port(&state);
                     if launch.driver_kind == "claude" {
                         bot_mcp_specs.push(McpServerSpec {
-                            id: "tomo-worker-bridge".to_string(),
+                            id: ade_harness::TEAM_SERVER_ID.to_string(),
                             name: "TOMO Worker Bridge".to_string(),
                             transport: McpTransport::Http,
                             command: String::new(),

@@ -138,7 +138,7 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
     assert_ne!(p_net.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap().code(), Some(0));
 
     // 4b: Host macOS TMPDIR (/var/folders/.../T/) is not in writable_paths for offline verify;
-    // MacOsSeatbeltSandbox::prepare must pin TMPDIR to /private/tmp so mktemp / os.tmpdir() succeeds.
+    // MacOsSeatbeltSandbox::prepare must pin TMPDIR below /private/tmp so mktemp / os.tmpdir() succeeds.
     {
         let mut allowlist_host_tmp = BTreeMap::new();
         allowlist_host_tmp.insert(
@@ -155,10 +155,9 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
             ..spec_no_net.clone()
         };
         let prepared_tmp = sb.prepare(&spec_tmpdir).unwrap();
-        assert_eq!(
-            prepared_tmp.env.get("TMPDIR").map(String::as_str),
-            Some("/private/tmp"),
-            "Seatbelt must override unwritable host TMPDIR to /private/tmp"
+        assert!(
+            prepared_tmp.env["TMPDIR"].starts_with("/private/tmp/tomo-ws-"),
+            "each workspace gets a temp folder of its own"
         );
         let mut p_tmp = SupervisedProcess::spawn(&prepared_tmp).unwrap();
         assert_eq!(
@@ -1329,6 +1328,9 @@ async fn seatbelt_keeps_git_metadata_and_bot_homes_read_only() {
     };
     let dir = tmp.path().display();
     assert_eq!(run("echo ok > file.txt && mkdir -p d && mv d e".into()).await, Some(0));
+    // A repository of its own is fine in the temp folder, but not next to the project's files.
+    assert_eq!(run("cd \"$(mktemp -d \"$TMPDIR/r.XXXX\")\" && git init -q .".into()).await, Some(0));
+    assert_ne!(run("mkdir -p sub && git init -q sub".into()).await, Some(0));
     for script in [
         "echo x >> .git/config".to_string(),
         "echo x >> .GIT/config".into(),
@@ -1337,6 +1339,8 @@ async fn seatbelt_keeps_git_metadata_and_bot_homes_read_only() {
         "rm -rf .git".into(),
         "ln .git/config hard && echo x >> hard".into(),
         "ln -s .git/config soft && echo x >> soft".into(),
+        "mkdir -p \"$TMPDIR/h/.git\" && ln .git/config \"$TMPDIR/h/.git/c\" && echo x >> \"$TMPDIR/h/.git/c\"".into(),
+        "mv .git \"$TMPDIR/g\"".into(),
         format!("mv '{dir}/ws' '{dir}/moved' && echo x >> '{dir}/moved/.git/config'"),
         format!("echo x >> '{}/MEMORY.md'", home.display()),
         format!("mkdir '{}/skills'", home.display()),
