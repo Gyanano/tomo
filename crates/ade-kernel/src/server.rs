@@ -1,3 +1,4 @@
+mod attempt_log;
 mod authorization;
 mod autonomy;
 #[doc(hidden)]
@@ -768,6 +769,7 @@ pub struct AppState {
     pub schedules_path: PathBuf,
     pub cli_overrides: CliOverrides,
     pub next_log_seq: Arc<AtomicU64>,
+    log_state_dir: PathBuf,
     pub log_version: Arc<AtomicU64>,
     pub session_token: Arc<String>,
     pub bound_port: u16,
@@ -828,6 +830,8 @@ impl AppState {
                 "failed to eagerly create settings config directory"
             );
         }
+        let log_state_dir = kernel.state_dir().to_path_buf();
+        let restored_logs = attempt_log::restore(&log_state_dir);
         let chat_path = kernel.state_dir().join("chat.json");
         let chat_store = ChatStore::load(chat_path);
         // R1-02: Isolate SQLite FTS5 search index per repository state_dir so multi-repo
@@ -873,8 +877,9 @@ impl AppState {
             attempt_ops: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             attempt_op_gen: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             active_turn_started_at: Arc::new(RwLock::new(BTreeMap::new())),
-            attempt_logs: Arc::new(RwLock::new(BTreeMap::new())),
-            attempt_events: Arc::new(RwLock::new(BTreeMap::new())),
+            attempt_logs: Arc::new(RwLock::new(restored_logs.lines)),
+            attempt_events: Arc::new(RwLock::new(restored_logs.events)),
+            log_state_dir,
             attempt_meta: Arc::new(RwLock::new(restored_meta)),
             attempt_handoffs: Arc::new(RwLock::new(BTreeMap::new())),
             session_presets: Arc::new(RwLock::new(BTreeMap::new())),
@@ -904,7 +909,7 @@ impl AppState {
             schedules_write_lock: Arc::new(Mutex::new(())),
             schedules_path,
             cli_overrides: CliOverrides::default(),
-            next_log_seq: Arc::new(AtomicU64::new(1)),
+            next_log_seq: Arc::new(AtomicU64::new(restored_logs.next_seq)),
             log_version: Arc::new(AtomicU64::new(0)),
             session_token: Arc::new(session_token),
             bound_port,
@@ -1274,6 +1279,7 @@ async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
     let (kind, title, detail) = classify_log_line(&line);
     let seq = state.next_log_seq.fetch_add(1, Ordering::SeqCst);
     let ts_ms = now_ms();
+    attempt_log::append(&state.log_state_dir, attempt_id, seq, ts_ms, &line);
     {
         let mut logs = state.attempt_logs.write().await;
         let entry = logs.entry(attempt_id).or_default();
@@ -1290,7 +1296,7 @@ async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
             title,
             detail,
         });
-        trim_oldest(entry, 300, MAX_ATTEMPT_EVENT_BYTES, |e| {
+        trim_oldest(entry, 600, MAX_ATTEMPT_EVENT_BYTES, |e| {
             e.detail.len() + e.title.len()
         });
     }
