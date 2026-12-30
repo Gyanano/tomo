@@ -998,7 +998,8 @@ fn build_claude_args_inner(
     if let Some(ref mcp_path) = spec.mcp_config_path {
         args.push("--mcp-config".to_string());
         args.push(mcp_path.to_string_lossy().to_string());
-    } else if !keep_user_mcp {
+    }
+    if !keep_user_mcp {
         args.push("--strict-mcp-config".to_string());
     }
     if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
@@ -1015,9 +1016,8 @@ fn build_claude_args_inner(
             args.push(s.session_id.clone());
         }
     }
-    if spec.prompt.starts_with('-') {
-        args.push("--".to_string());
-    }
+    // `--mcp-config` takes any number of values and would swallow a bare prompt.
+    args.push("--".to_string());
     args.push(spec.prompt.clone());
     args
 }

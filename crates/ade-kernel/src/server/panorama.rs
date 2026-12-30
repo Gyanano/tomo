@@ -276,6 +276,7 @@ mod tests {
                 reviewer_bot_id: None,
                 updated_at_ms: 10,
                 state_revision: None,
+                parent_attempt_id: None,
             },
         );
         append_attempt_log(&state, aid.0, "SUPER_SECRET_LOG_LINE_999".to_string()).await;
@@ -340,6 +341,7 @@ mod tests {
                 reviewer_bot_id: None,
                 updated_at_ms: 10,
                 state_revision: None,
+                parent_attempt_id: None,
             },
         );
         let mut evs = state.kernel.lock().await.event_log().to_vec();

@@ -71,13 +71,6 @@ export function InterruptionCard({
 
   const summary: [string, string][] = [
     [
-      t("interruption.budgetLeft"),
-      t("interruption.budgetValue", {
-        turns: number.format(fact.budget_left.turns),
-        tokens: number.format(fact.budget_left.tokens),
-      }),
-    ],
-    [
       t("interruption.automaticResume"),
       resumesItself
         ? t("interruption.resumesAt", {
@@ -87,6 +80,8 @@ export function InterruptionCard({
           })
         : t("interruption.waitsForYou"),
     ],
+  ];
+  const details: [string, string][] = [
     [
       t("interruption.resumeCount"),
       t("interruption.resumeCountValue", {
@@ -94,8 +89,13 @@ export function InterruptionCard({
         max: MAX_AUTOMATIC_RESUMES,
       }),
     ],
-  ];
-  const details: [string, string][] = [
+    [
+      t("interruption.budgetLeft"),
+      t("interruption.budgetValue", {
+        turns: number.format(fact.budget_left.turns),
+        tokens: number.format(fact.budget_left.tokens),
+      }),
+    ],
     [t("interruption.id"), `#${fact.interruption_id}`],
     [
       t("interruption.exitStatus"),

@@ -4586,6 +4586,7 @@ async fn wave_d_adopt_reclaims_sibling_reveals_attribution_and_contracts_roundtr
                     reviewer_bot_id: None,
                     updated_at_ms: 200,
                     state_revision: None,
+                    parent_attempt_id: None,
                 },
             );
             outputs.insert(
@@ -5206,6 +5207,7 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
                 reviewer_bot_id: None,
                 updated_at_ms: 999_999,
                 state_revision: None,
+                parent_attempt_id: None,
             },
         );
     }
@@ -5349,6 +5351,7 @@ async fn r1_01_and_r1_02_isolate_search_db_per_repo_and_block_cross_bot_work_ite
                 reviewer_bot_id: None,
                 updated_at_ms: 1_000_000,
                 state_revision: None,
+                parent_attempt_id: None,
             },
         );
     }

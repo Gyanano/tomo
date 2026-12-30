@@ -720,6 +720,7 @@ mod tests {
                 reviewer_bot_id: None,
                 updated_at_ms: 100,
                 state_revision: None,
+                parent_attempt_id: None,
             };
             interruption::note_launch(&mut k, aid, &interruption::LaunchNote { meta });
             (wid, k.attempts[&aid].turns_used)

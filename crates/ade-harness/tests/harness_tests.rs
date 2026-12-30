@@ -681,6 +681,7 @@ fi
                 "--settings",
                 r#"{"sandbox":{"enabled":false}}"#,
                 "--strict-mcp-config",
+                "--",
                 "write hello.txt",
             ]
         );
@@ -697,6 +698,7 @@ fi
                 "--permission-mode",
                 "acceptEdits",
                 "--strict-mcp-config",
+                "--",
                 "write hello.txt",
             ]
         );
@@ -757,6 +759,7 @@ fi
                 "--strict-mcp-config",
                 "--resume",
                 "claude-sess-42",
+                "--",
                 "review changes",
             ]
         );

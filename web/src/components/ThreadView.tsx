@@ -56,7 +56,9 @@ import {
   getAttemptDriver,
   getAttemptDriverState,
   getAttemptEvents,
+  getAllAttemptIds,
   getAttemptIdsForWorkItem,
+  getTeammateIds,
   getAttemptInterruption,
   getAttemptMeta,
   getAttemptPendingAttention,
@@ -69,6 +71,7 @@ import {
 } from "@/lib/selectors";
 import { LIVE_EVENT_TRANSITION, SPRING_SMOOTH } from "@/lib/motion";
 import { cn, formatClock, formatElapsed, stateTone } from "@/lib/utils";
+import { TeamStrip } from "@/components/TeamStrip";
 import { BotAvatar } from "./BotAvatar";
 import { RichUserMessage, stripAttachmentMarkers } from "./RichUserMessage";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -283,12 +286,21 @@ export function ThreadView({
 
   const attemptIds = getAttemptIdsForWorkItem(views, workItemId);
   const activeAttemptId =
-    selectedAttemptId && attemptIds.includes(selectedAttemptId)
+    selectedAttemptId &&
+    getAllAttemptIds(views, workItemId).includes(selectedAttemptId)
       ? selectedAttemptId
       : wiDiff?.winner_attempt_id &&
           attemptIds.includes(wiDiff.winner_attempt_id)
         ? wiDiff.winner_attempt_id
         : (attemptIds[attemptIds.length - 1] ?? null);
+
+  const leadId =
+    activeAttemptId !== null
+      ? (getAttemptMeta(views, activeAttemptId)?.parent_attempt_id ??
+        activeAttemptId)
+      : null;
+  const teammateIds = leadId !== null ? getTeammateIds(views, leadId) : [];
+  const isTeammate = leadId !== activeAttemptId;
 
   const activeBranchIdx =
     activeAttemptId !== null ? attemptIds.indexOf(activeAttemptId) : -1;
@@ -973,6 +985,19 @@ export function ThreadView({
       </header>
       )}
 
+      {leadId !== null && teammateIds.length > 0 && (
+        <div className="border-b border-border px-4 py-2">
+          <TeamStrip
+            views={views}
+            settings={settings}
+            attemptIds={[leadId, ...teammateIds]}
+            selectedId={activeAttemptId}
+            onSelect={onSelectAttempt}
+            className="mx-auto max-h-32 w-full max-w-3xl overflow-y-auto thin-scroll"
+          />
+        </div>
+      )}
+
       {/* Conversation stream with smart stick-to-bottom + floating jump button */}
       <Conversation resetKey={activeAttemptId}>
         <ConversationContent>
@@ -1426,7 +1451,7 @@ export function ThreadView({
       </Conversation>
 
       {/* Follow-up PromptInput + contextual Suggestions */}
-      {activeAttemptId !== null && (
+      {activeAttemptId !== null && !isTeammate && (
         <div className="px-4 pb-5 pt-2">
           <div className="mx-auto flex w-full max-w-3xl flex-col gap-2">
             {hasToken && !isBusy && !isSending && !followUp.trim() && (

@@ -65,6 +65,8 @@ export interface AttemptMeta {
   bot_role?: string | null;
   bot_avatar?: BotAvatarId | null;
   reviewer_bot_id?: string | null;
+  /** Lead that assigned this attempt. Absent for the lead itself. */
+  parent_attempt_id?: number | null;
 }
 
 /** Wire form of the kernel's `WaitReason`: a name, or a name with the interruption it refers to. */

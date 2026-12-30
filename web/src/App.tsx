@@ -114,7 +114,7 @@ import {
   getAttemptDiff,
   getAttemptDriverState,
   getAttemptEvents,
-  getAttemptIdsForWorkItem,
+  getAllAttemptIds,
   getAttemptMeta,
   getAttemptWorkspaceId,
   getVisiblePendingAttentionItems,
@@ -1926,7 +1926,7 @@ export function App() {
       addBusyKey(busyKey);
       try {
         let stoppedAny = false;
-        for (const attemptId of getAttemptIdsForWorkItem(views, workItemId)) {
+        for (const attemptId of getAllAttemptIds(views, workItemId)) {
           const res = await sendCommand(
             token,
             {

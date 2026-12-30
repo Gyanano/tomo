@@ -707,8 +707,8 @@ async fn round3_blocker_regressions_f20_f02_toctou_f05_f06_f08() {
         Kernel::new_with_layout(RepoId(1), &layout, CloneStrategy::CowLocalNoHardlinks, 2).unwrap();
     assert_eq!(
         restarted.cap_tree.effective_cap(a2).unwrap(),
-        CapSet::BOTTOM,
-        "replayed attempts MUST default to CapSet::BOTTOM fail-closed"
+        CapSet::DEFAULT_LOCAL_SAFE,
+        "a restart gives an attempt back the default it was launched with"
     );
     assert_eq!(
         restarted.workspaces.state(ws2_id),

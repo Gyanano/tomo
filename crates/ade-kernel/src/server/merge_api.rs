@@ -1002,6 +1002,7 @@ mod tests {
                     reviewer_bot_id: None,
                     updated_at_ms: 200,
                     state_revision: None,
+                    parent_attempt_id: None,
                 },
             );
         }

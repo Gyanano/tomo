@@ -1591,6 +1591,7 @@ export const en = {
   "autonomy.summary": "Update autonomy switches",
   "autonomy.autoMergePatternsPlaceholder": "feat/*, fix/*",
   "approval.details": "Action details",
+  "team.lead": "Lead",
   "handoff.checkingPreflight": "{bot} is running automatic checks...",
   "handoff.checkingReview": "{bot}'s work is being cross-reviewed...",
   "handoff.deliveredWithReview": "{bot} finished. Automatic checks and {reviewer}'s review passed, delivered.",

@@ -446,6 +446,9 @@ pub struct AttemptRuntimeMeta {
     pub updated_at_ms: u64,
     #[serde(default)]
     pub state_revision: Option<u64>,
+    /// Lead that assigned this attempt.
+    #[serde(default)]
+    pub parent_attempt_id: Option<u64>,
 }
 
 /// Private authenticated attempt output & authoritative diff state (M5/M11/M13).
@@ -4313,6 +4316,11 @@ pub fn register_worker_bridge_session(
     (token, guard)
 }
 
+/// Attempts one task may start, counting every teammate assignment of its lead.
+const TASK_SPAWNS: u64 = 200;
+
+const MAX_WORKER_REPORT_CHARS: usize = 12_000;
+
 /// Port of the listener that serves only the team tools (see `multi_repo::serve_team_bridge`).
 fn bridge_port(state: &AppState) -> u16 {
     crate::multi_repo::team_bridge_port().unwrap_or(state.bound_port)
@@ -5472,6 +5480,7 @@ async fn run_child_worker(
             reviewer_bot_id: None,
             updated_at_ms: ts,
             state_revision: None,
+            parent_attempt_id: Some(bridge.parent_attempt_id.0),
         };
         let note = LaunchNote { meta: meta.clone() };
         interruption::note_launch(&mut k, child_id, &note);
@@ -5845,7 +5854,9 @@ async fn resume_parent_after_children(bridge: ServerKernelToolBridge) {
                     .attempts
                     .get(&bridge.parent_attempt_id)
                     .map_or(1, |a| a.turns_used);
-                (digest, block, turn_num)
+                let reports: Vec<Option<String>> =
+                    digest.children.iter().map(|c| k.worker_report(c)).collect();
+                (digest, block, turn_num, reports)
             })
     };
     let resume_session = {
@@ -5856,7 +5867,7 @@ async fn resume_parent_after_children(bridge: ServerKernelToolBridge) {
             .filter(|s| session_matches_driver(s, &bridge.parent_driver_kind))
     };
     match resumed {
-        Ok((digest, interrupted_block, turn_num)) => {
+        Ok((digest, interrupted_block, turn_num, reports)) => {
             // #1: Wait for the yielded parent's old driver task to settle back to Idle, then
             // atomically transition Idle -> Starting before launching the resumed driver.
             let mut acquired_starting = false;
@@ -5911,16 +5922,25 @@ async fn resume_parent_after_children(bridge: ServerKernelToolBridge) {
                 }
                 return;
             }
-            let summary_lines: Vec<String> = digest
-                .children
-                .iter()
-                .map(|c| {
-                    format!(
-                        "- Child #{} ({:?}, trust={:?}): {}",
-                        c.child_attempt_id.0, c.terminal_state, c.trust, c.summary
-                    )
-                })
-                .collect();
+            let summary_lines: Vec<String> = {
+                let meta = state.attempt_meta.read().await;
+                digest
+                    .children
+                    .iter()
+                    .zip(reports)
+                    .map(|(c, report)| {
+                        let id = c.child_attempt_id.0;
+                        let m = meta.get(&id);
+                        let who = m
+                            .and_then(|m| m.bot_name.as_deref())
+                            .unwrap_or("Teammate");
+                        let task = m.map_or("", |m| m.title.as_str());
+                        let body = report.unwrap_or_else(|| c.summary.clone());
+                        let body: String = body.chars().take(MAX_WORKER_REPORT_CHARS).collect();
+                        format!("## {who}: {task} (attempt {id}, {:?})\n{body}\n", c.terminal_state)
+                    })
+                    .collect()
+            };
             let resumed_prompt = format!(
                 "The teammates you assigned (round {}) have stopped:\n{}{}\n\nCheck their results and continue until the whole task is done. The task was:\n{}",
                 digest.delegation_gen.0,
@@ -7891,6 +7911,7 @@ async fn launch_work_item_attempts(
                     reviewer_bot_id: None,
                     updated_at_ms: ts,
                     state_revision: None,
+                    parent_attempt_id: None,
                 },
             );
         }
@@ -8500,14 +8521,14 @@ async fn create_task_internal(
         let candidates = driver_list.len() as u32;
         let budget = match &plan_slot {
             Some(slot) => k
-                .plan_share(slot.plan_id, slot.items_left, u64::from(candidates.max(3)))
+                .plan_share(slot.plan_id, slot.items_left, TASK_SPAWNS)
                 .ok_or_else(|| {
                     (
                         StatusCode::CONFLICT,
                         format!("dispatch plan {} is unknown", slot.plan_id),
                     )
                 })?,
-            None => k.direct_budget(candidates.max(3)),
+            None => k.direct_budget(TASK_SPAWNS as u32),
         };
         if budget.spawns < u64::from(candidates) {
             return Err((
@@ -9087,6 +9108,7 @@ async fn followup_attempt_internal(
                     reviewer_bot_id: None,
                     updated_at_ms: ts,
                     state_revision: None,
+                    parent_attempt_id: None,
                 });
         }
 
@@ -14276,6 +14298,12 @@ fn summarize_dispatch_reply(
         );
     }
 
+    if let [only] = plan.steps.as_slice() {
+        if plan.router_engine == crate::chat::RouterEngine::Rule && only.status == DispatchStepStatus::Dispatched
+        {
+            return format!("{}接手了，进展和结果会显示在下面的任务卡里。", only.bot_name);
+        }
+    }
     let ok_count = plan
         .steps
         .iter()

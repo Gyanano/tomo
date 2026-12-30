@@ -773,17 +773,21 @@ impl Kernel {
                         let depth = parent_attempt_id
                             .and_then(|p| self.attempts.get(&p).map(|r| r.depth + 1))
                             .unwrap_or(0);
-                        // F-06 fail-closed conservative default: NEVER re-seed DEFAULT_LOCAL_SAFE on replay!
+                        // The log does not record capabilities. Every attempt is launched with the
+                        // local default, so a restart gives back exactly that. Anything lower would
+                        // silently turn resumed work and new teammates read-only.
                         match parent_attempt_id {
                             Some(pid) => {
                                 let _ = self.cap_tree.insert_child(
                                     aid,
                                     *pid,
-                                    CapSet::BOTTOM,
-                                    CapSet::BOTTOM,
+                                    CapSet::DEFAULT_LOCAL_SAFE,
+                                    CapSet::DEFAULT_LOCAL_SAFE,
                                 );
                             }
-                            None => self.cap_tree.insert_root(aid, CapSet::BOTTOM),
+                            None => self
+                                .cap_tree
+                                .insert_root(aid, CapSet::DEFAULT_LOCAL_SAFE),
                         }
                         self.attempts.insert(
                             aid,
@@ -5982,9 +5986,6 @@ impl Kernel {
                 )));
             }
             let w = self.work_items.get(&p.work_item_id).unwrap();
-            if self.budget.available(w.id).spawns == 0 {
-                return Err(KernelError::SpawnBudgetExhausted(w.id.0));
-            }
             if w.winner_attempt_id.is_some() {
                 return Err(KernelError::WinnerAlreadySelected(w.id.0));
             }
@@ -6094,6 +6095,15 @@ impl Kernel {
             delegation_gen: deleg_gen,
             children,
         })
+    }
+
+    /// Final report a teammate handed in, for its lead.
+    pub fn worker_report(&self, child: &ChildReturnSummary) -> Option<String> {
+        let (text, quarantined, tombstoned) = self
+            .wal
+            .load_artifact_content(child.artifact_ref.as_ref()?)
+            .ok()??;
+        (!quarantined && !tombstoned).then_some(text)
     }
 
     /// Adopts a non-code decision atomically inside the kernel WAL (E4/F09/F10/F11 + E5/F12).

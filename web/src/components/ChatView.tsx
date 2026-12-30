@@ -84,6 +84,7 @@ import {
   getAttemptDiff,
   getAttemptDriverState,
   getAttemptIdsForWorkItem,
+  getTeammateIds,
   getAttemptInterruption,
   getAttemptMeta,
   getAttemptPendingAttention,
@@ -94,6 +95,7 @@ import {
 import { LIVE_EVENT_TRANSITION } from "@/lib/motion";
 import { cn, formatClock } from "@/lib/utils";
 import { TomoLogo } from "./TomoLogo";
+import { TeamStrip } from "@/components/TeamStrip";
 import { BotAvatar } from "./BotAvatar";
 import { PermissionPresetMenu } from "./PermissionPresetMenu";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
@@ -3387,6 +3389,7 @@ function LinkedWorkItemCard({
   const isRunning =
     driverState === "Running" ||
     attStateNorm === "executing" ||
+    attStateNorm === "waitingchildren" ||
     attStateNorm === "running" ||
     attStateNorm === "verifying" ||
     attStateNorm === "integrating";
@@ -3512,6 +3515,15 @@ function LinkedWorkItemCard({
           </span>
         )}
       </div>
+
+      {activeAid !== undefined && getTeammateIds(views, activeAid).length > 0 && (
+        <TeamStrip
+          views={views}
+          settings={settings}
+          attemptIds={[activeAid, ...getTeammateIds(views, activeAid)]}
+          onSelect={onOpen}
+        />
+      )}
 
       {interruption && (
         <div onClick={(e) => e.stopPropagation()}>

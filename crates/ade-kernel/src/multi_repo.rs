@@ -2327,6 +2327,7 @@ mod tests {
                         reviewer_bot_id: None,
                         updated_at_ms: ts,
                         state_revision: None,
+                        parent_attempt_id: None,
                     },
                 );
             }

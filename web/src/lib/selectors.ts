@@ -213,6 +213,7 @@ export function resolveEffectiveWorkItemState(
     "cancelling",
     "running",
     "ready",
+    "waitingchildren",
   ]);
   let anyRunning = false;
   let anyWaitingHuman = false;
@@ -273,7 +274,42 @@ export function resolveEffectiveWorkItemState(
   return wiState;
 }
 
+/** Attempts that own the task. Teammates they assigned are left out. */
 export function getAttemptIdsForWorkItem(
+  views: ViewsSnapshot | null,
+  workItemId: number,
+): number[] {
+  return getAllAttemptIds(views, workItemId).filter(
+    (id) => !getAttemptMeta(views, id)?.parent_attempt_id,
+  );
+}
+
+/** Teammates that worked for one lead, in the order they were assigned. */
+export function getTeammateIds(
+  views: ViewsSnapshot | null,
+  leadId: number,
+): number[] {
+  return Object.values(views?.attempt_meta ?? {})
+    .filter((m) => m.parent_attempt_id === leadId)
+    .map((m) => m.attempt_id)
+    .sort((a, b) => a - b);
+}
+
+export function getAttemptState(
+  views: ViewsSnapshot | null,
+  attemptId: number,
+): string {
+  const workItemId = getAttemptMeta(views, attemptId)?.work_item_id;
+  return (
+    views?.diffs.attempts[String(attemptId)]?.state ??
+    views?.dag.nodes[String(workItemId)]?.attempts.find(
+      (a) => a.attempt_id === attemptId,
+    )?.state ??
+    ""
+  );
+}
+
+export function getAllAttemptIds(
   views: ViewsSnapshot | null,
   workItemId: number,
 ): number[] {
