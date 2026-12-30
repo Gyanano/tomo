@@ -374,6 +374,8 @@ fn classify_rate_limit_or_auth(msg: &str) -> Option<ActorEvent> {
         || has_word_boundary_match(&lower, "rate-limit")
         || has_word_boundary_match(&lower, "rate_limit")
         || has_word_boundary_match(&lower, "too many requests")
+        || lower.contains("usage limit reached")
+        || lower.contains("hit your usage limit")
         || has_word_boundary_match(&lower, "http 429")
         || has_word_boundary_match(&lower, "status 429")
         || lower.contains("status: 429")
@@ -1640,9 +1642,11 @@ fn spawn_live_turn(
     rt.spawn(async move {
         let _prepared_guard = prepared;
         let activity_err = Arc::clone(&activity_bg);
+        let (quota_tx, mut quota_rx) = tokio::sync::mpsc::channel::<String>(1);
         let stderr_task = stderr.map(|mut err| {
             tokio::spawn(async move {
                 let mut buf = Vec::new();
+                let mut line = Vec::new();
                 let mut chunk = [0u8; 1024];
                 while let Ok(n) = err.read(&mut chunk).await {
                     if n == 0 {
@@ -1652,6 +1656,19 @@ fn spawn_live_turn(
                     if buf.len() < 4096 {
                         let take = (4096 - buf.len()).min(n);
                         buf.extend_from_slice(&chunk[..take]);
+                    }
+                    for &b in &chunk[..n] {
+                        if b != b'\n' {
+                            if line.len() < MAX_ERROR_TEXT_BYTES {
+                                line.push(b);
+                            }
+                            continue;
+                        }
+                        let text = String::from_utf8_lossy(&line);
+                        if let Some(error) = exhausted_quota(harness_name, &text) {
+                            let _ = quota_tx.try_send(error);
+                        }
+                        line.clear();
                     }
                 }
                 String::from_utf8_lossy(&buf).trim().to_string()
@@ -1663,9 +1680,15 @@ fn spawn_live_turn(
         let mut deferred_terminated: Option<ActorEvent> = None;
         let mut cancelled = false;
         let mut unparsed_tail = String::new();
+        let mut quota_error: Option<String> = None;
 
         loop {
             tokio::select! {
+                Some(error) = quota_rx.recv() => {
+                    quota_error = Some(error);
+                    proc.terminate_and_confirm(Duration::from_millis(500)).await;
+                    break;
+                }
                 _ = &mut cancel_rx, if !cancelled => {
                     cancelled = true;
                     let st = proc.terminate_and_confirm(Duration::from_millis(500)).await;
@@ -1823,6 +1846,7 @@ fn spawn_live_turn(
         }
 
         let stderr_note = match stderr_task {
+            _ if quota_error.is_some() => quota_error.unwrap_or_default(),
             Some(handle) => tokio::time::timeout(Duration::from_millis(200), handle)
                 .await
                 .ok()
@@ -2682,11 +2706,25 @@ pub fn build_agy_args(spec: &TurnStartSpec) -> Vec<String> {
     args
 }
 
+/// opencode retries without a word when the quota of the account is used up. Its log line is the
+/// only sign, so the turn can end at once instead of waiting for the idle limit.
+fn exhausted_quota(harness: &str, log_line: &str) -> Option<String> {
+    let relevant = harness == "opencode"
+        && log_line.contains("small=false")
+        && log_line.contains("usage limit reached");
+    let (_, error) = log_line.split_once("error.error=").filter(|_| relevant)?;
+    Some(error.trim().trim_matches('"').to_string())
+}
+
 pub fn build_opencode_args(spec: &TurnStartSpec) -> Vec<String> {
     let mut args = vec![
         "run".to_string(),
         "--format".to_string(),
         "json".to_string(),
+        // Errors only reach the log: see `exhausted_quota`.
+        "--print-logs".to_string(),
+        "--log-level".to_string(),
+        "ERROR".to_string(),
     ];
     if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {
         args.push("--model".to_string());
@@ -3449,6 +3487,20 @@ mod tests {
             classify_rate_limit_or_auth("Error: 401 Unauthorized"),
             Some(ActorEvent::RateLimitedOrOffline { auth_expired: true, .. })
         ));
+    }
+
+    #[test]
+    fn opencode_quota_errors_are_found_in_its_log() {
+        let line = r#"timestamp=2026-12-30T11:28:20.174Z level=ERROR message="stream error" providerID=opencode-go small=false agent=build error.error="AI_APICallError: OpenCode Go usage limit reached (monthly, resets in 7d 8h).""#;
+        let error = exhausted_quota("opencode", line).unwrap();
+        assert!(error.starts_with("AI_APICallError") && error.ends_with("8h)."), "{error}");
+        assert!(matches!(
+            classify_rate_limit_or_auth(&error),
+            Some(ActorEvent::RateLimitedOrOffline { auth_expired: false, .. })
+        ));
+        // The title model may be another one, and other harnesses report the limit themselves.
+        assert!(exhausted_quota("opencode", &line.replace("small=false", "small=true")).is_none());
+        assert!(exhausted_quota("codex", line).is_none());
     }
 
     #[test]

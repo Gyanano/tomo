@@ -25,7 +25,7 @@ import type {
   ViewsSnapshot,
 } from "@/lib/types";
 import { isAttemptBusy, isBusyKey } from "@/lib/busy";
-import { translateDriver, translateState, useI18n } from "@/lib/i18n";
+import { translateDriver, translateState, useI18n, type TranslationKey } from "@/lib/i18n";
 import {
   getAvailableBots,
   isBotProviderAvailable,
@@ -1547,6 +1547,12 @@ function needsApproval(item: InboxItem): boolean {
   return Boolean(att.manifest_digest_hex) || typeof att.request_id === "number";
 }
 
+/** Labels the kernel records when the user answers a command request (`team.rs`). */
+const COMMAND_REPLIES: Record<string, TranslationKey | undefined> = {
+  "Run it": "question.commandApprove",
+  "Do not run it": "question.commandDeny",
+};
+
 type EventRole =
   | "assistant"
   | "user"
@@ -2326,10 +2332,11 @@ function EventCard({
   }
 
   if (role === "user") {
+    const commandReply = COMMAND_REPLIES[text.trim()];
     return (
       <Message from="user">
         <div className="flex max-w-[85%] flex-col items-end">
-          {renderUser(text, event.seq)}
+          {renderUser(commandReply ? t(commandReply) : text, event.seq)}
           <MessageActions>
             <span className="text-[11px] text-muted-foreground">{clock}</span>
             <MessageCopyAction text={stripAttachmentMarkers(text)} />
