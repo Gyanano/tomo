@@ -592,7 +592,7 @@ export function ThreadView({
             <Badge variant={stateTone(headerState)}>
               {humanizeTimelineState(t, headerState)}
             </Badge>
-            {showRunning && (
+            {showRunning && normalizeState(headerState) !== "running" && (
               <Badge variant="info">
                 <SpinnerGap className="h-3 w-3 animate-spin" />
                 <Shimmer active>{t("thread.running")}</Shimmer>

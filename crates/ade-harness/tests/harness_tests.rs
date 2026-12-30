@@ -936,6 +936,8 @@ echo '{"type":"turn.completed","summary":"codex done"}'
             "resume",
             "--json",
             "--ignore-user-config",
+            "--web-search",
+            "live",
             "--ignore-rules",
             "--skip-git-repo-check",
             "codex-thread-99",

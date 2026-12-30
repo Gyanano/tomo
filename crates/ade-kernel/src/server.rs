@@ -7252,6 +7252,8 @@ fn spawn_attempt_driver_task(
                     "[worker] Parent attempt yielded turn while awaiting child worker(s)".to_string(),
                 )
                 .await;
+                // Shows the files so far; the lead's workspace was committed for its teammates.
+                let _ = state.kernel.lock().await.refresh_candidate_diff(attempt_id, now_ms());
             } else if was_cancelled {
                 append_attempt_log(
                     &state,

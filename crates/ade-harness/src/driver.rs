@@ -1049,6 +1049,9 @@ fn build_codex_args_inner(
     if !keep_user_config {
         common_flags.push("--ignore-user-config".to_string());
     }
+    // Research needs current pages, not only the search cache.
+    common_flags.push("--web-search".to_string());
+    common_flags.push("live".to_string());
     common_flags.push("--ignore-rules".to_string());
     common_flags.push("--skip-git-repo-check".to_string());
     if let Some(m) = sanitize_model_arg(spec.model.as_deref()) {

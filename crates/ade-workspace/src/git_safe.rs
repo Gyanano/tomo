@@ -98,6 +98,9 @@ pub fn run_safe_git(
             "transfer.fsckObjects=true",
             "-c",
             "gc.auto=0",
+            // File names in Chinese and other scripts stay readable and match path rules.
+            "-c",
+            "core.quotepath=false",
         ]);
         cmd.args(args);
 
