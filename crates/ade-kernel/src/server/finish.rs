@@ -75,6 +75,11 @@ async fn candidate(state: &AppState, attempt_id: AttemptId) -> Option<Candidate>
 /// Outcome the user has to look at, shown on the hand-off card.
 async fn hand_to_user(state: &AppState, attempt_id: AttemptId, why: &str, detail: &str) {
     append_attempt_log(state, attempt_id.0, format!("[verify] {detail}")).await;
+    // The Bot does not see this log, so its next turn starts with the reason.
+    if let Ok(mut notes) = state.queued_notes.lock() {
+        let note = format!("TOMO did not merge your last result. Reason:\n{detail}");
+        notes.insert(attempt_id, vec![note]);
+    }
     update_handoff(state, attempt_id.0, |h| {
         h.preflight = Some("failed_needs_human".to_string());
         h.blocked_by = Some(why.to_string());
@@ -260,7 +265,10 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
         Err((_, e)) => Some(e),
     };
     match problem {
-        None => update_handoff(state, aid, |h| h.merged = true).await,
+        None => {
+            let _ = take_queued_notes(state, attempt_id);
+            update_handoff(state, aid, |h| h.merged = true).await;
+        }
         Some(detail) => hand_to_user(state, attempt_id, "merge", &detail).await,
     }
 }

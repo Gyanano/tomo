@@ -326,6 +326,42 @@ fn plain_node_tests(ws: &Path) -> bool {
 /// Script a repository can provide to define its own check.
 const PROJECT_CHECK: &str = "scripts/tomo-check.sh";
 
+/// Command for Python tests of a project without a manifest. A test script that lists its own
+/// dependencies (PEP 723) runs through `uv`, the others through the standard library.
+fn plain_python_tests(ws: &Path) -> Option<String> {
+    let mut scripts = Vec::new();
+    let mut stdlib = Vec::new();
+    for dir in ["tests", "test", "."] {
+        let Ok(entries) = std::fs::read_dir(ws.join(dir)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let plain = name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+            if !(plain && name.starts_with("test_") && name.ends_with(".py")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            if text.lines().any(|l| l.trim_end() == "# /// script") {
+                scripts.push(format!("uv run {dir}/{name}"));
+            } else if text.contains("import unittest") {
+                stdlib.push((dir, name));
+            }
+        }
+    }
+    scripts.sort();
+    stdlib.sort();
+    if scripts.is_empty() {
+        let (dir, _) = stdlib.first()?;
+        return Some(format!("python3 -m unittest discover -s {dir}"));
+    }
+    // Discovery would also import the scripts, whose dependencies are missing here.
+    scripts.extend(stdlib.iter().map(|(dir, name)| format!("python3 -m unittest {dir}/{name}")));
+    Some(scripts.join(" && "))
+}
+
 /// Picks the project's own check script, its test command, or a build when it has no tests.
 pub fn detect_workspace_check(ws: &Path) -> Option<WorkspaceCheck> {
     if ws.join(PROJECT_CHECK).is_file() {
@@ -342,9 +378,12 @@ pub fn detect_workspace_check(ws: &Path) -> Option<WorkspaceCheck> {
             .find_map(|id| all.iter().find(|p| p.id == *id).cloned())
     });
     let Some(preset) = preset else {
-        return plain_node_tests(ws).then(|| WorkspaceCheck {
+        let command = plain_node_tests(ws)
+            .then(|| "node --test".to_string())
+            .or_else(|| plain_python_tests(ws))?;
+        return Some(WorkspaceCheck {
             install: None,
-            command: "node --test".to_string(),
+            command,
         });
     };
     let in_web = preset.id.starts_with("web-");
@@ -537,6 +576,13 @@ mod tests {
         assert!(detect_workspace_check(ws).is_none());
         write("tests/a.test.js", "");
         assert_eq!(detect_workspace_check(ws).unwrap().command, "node --test");
+        std::fs::remove_dir_all(ws.join("tests")).unwrap();
+        write("tests/test_a.py", "import unittest\n");
+        let python = "python3 -m unittest discover -s tests";
+        assert_eq!(detect_workspace_check(ws).unwrap().command, python);
+        write("tests/test_b.py", "# /// script\n# dependencies = []\n# ///\nimport unittest\n");
+        let both = "uv run tests/test_b.py && python3 -m unittest tests/test_a.py";
+        assert_eq!(detect_workspace_check(ws).unwrap().command, both);
         write(
             "package.json",
             r#"{"scripts":{"build":"vite build"},"devDependencies":{"vite":"1"}}"#,

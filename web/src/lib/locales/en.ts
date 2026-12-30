@@ -1610,7 +1610,7 @@ export const en = {
   "handoff.stuckTitle": "{bot} tried {rounds} times, and checks still failed.",
   "handoff.stuckChecks": "{bot} finished, but the project checks failed.",
   "handoff.stuckConflict": "{bot} finished, but the changes conflict with the main branch.",
-  "handoff.stuckMerge": "{bot} finished, but the changes could not be merged.",
+  "handoff.stuckMerge": "{bot} is done, but TOMO did not merge the result. The changes may turn off a test or edit the check settings. Ask {bot} to fix it; it receives the exact reason.",
   "handoff.stuckUntrusted": "{bot} is done, but read text from an outside source. Check the changes, then approve them.",
   "handoff.viewChanges": "View changes",
   "handoff.approveDeliver": "Deliver",

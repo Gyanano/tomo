@@ -1272,6 +1272,13 @@ export function ThreadView({
               {/* Inline pending human decision cards */}
               {pendingAttention.map((item) => {
                 const attentionClass = classifyAttention(views, item);
+                // The hand-off card above already covers a merge that was refused.
+                if (
+                  activeHandoff?.blocked_by === "merge" &&
+                  item.attention.dedupe_key.startsWith("anti-tamper:")
+                ) {
+                  return null;
+                }
                 if (attentionClass === "question" && activeAttemptId !== null) {
                   return (
                     <QuestionCard

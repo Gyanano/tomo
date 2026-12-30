@@ -938,22 +938,38 @@ const RECIPE_OR_CI_FILES: &[&str] = &[
 ];
 
 fn contains_marker_with_boundary(line: &str, marker: &str) -> bool {
-    let needs_ident_boundary = matches!(marker, "xit(" | "xtest(" | "xdescribe(");
-    if !needs_ident_boundary {
-        return line.contains(marker);
-    }
+    let needs_ident_boundary = matches!(marker, "xit(" | "xtest(" | "xdescribe(" | "test.skip");
     let bytes = line.as_bytes();
     let mut offset = 0;
     while let Some(rel) = line[offset..].find(marker) {
         let idx = offset + rel;
+        offset = idx + marker.len();
         let preceded_by_ident = idx > 0
             && (bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
-        if !preceded_by_ident {
+        if needs_ident_boundary && preceded_by_ident {
+            continue;
+        }
+        let rest = &line[offset..];
+        // `skipIf(os.name == "nt", ...)` turns a test off for one platform, not for good.
+        let is_conditional = marker.ends_with("skip")
+            && ["If(", "if(", "Unless("].iter().any(|c| rest.starts_with(c));
+        // `.skip(` is also a method of iterators. A test is skipped with a name or a reason.
+        let arg = rest.trim_start().trim_start_matches(['f', 'r']);
+        let is_iterator = marker == ".skip("
+            && !arg.is_empty()
+            && !arg.starts_with(['"', '\'', '`', ')']);
+        if !is_conditional && !is_iterator {
             return true;
         }
-        offset = idx + marker.len();
     }
     false
+}
+
+/// Test runner settings. A new file of this kind cannot weaken a check that did not exist before.
+fn is_test_runner_config(path: &str) -> bool {
+    matches!(path, "pytest.ini" | "tox.ini")
+        || path.starts_with("jest.config.")
+        || path.starts_with("vitest.config.")
 }
 
 /// Inspects candidate diff text, changed paths, and optional observed vs minimum test count
@@ -967,8 +983,26 @@ pub fn inspect_anti_tampering(
 ) -> AntiTamperReport {
     let mut reasons = Vec::new();
     let mut matched_markers = BTreeSet::new();
+    let mut in_document = false;
+    let mut is_new_file = false;
+    let mut new_files = BTreeSet::new();
 
     for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            in_document = false;
+            is_new_file = false;
+        } else if line.starts_with("new file mode ") {
+            is_new_file = true;
+        } else if let Some(path) = line.strip_prefix("+++ b/") {
+            let path = path.trim_end();
+            in_document = path.ends_with(".md") || path.ends_with(".txt");
+            if is_new_file {
+                new_files.insert(path);
+            }
+        }
+        if in_document {
+            continue;
+        }
         if !line.starts_with('+') || line.starts_with("+++") {
             continue;
         }
@@ -985,7 +1019,10 @@ pub fn inspect_anti_tampering(
             reasons.push(format!("path traversal outside repo root: `{path}`"));
             continue;
         };
-        let hits_default_recipe = RECIPE_OR_CI_FILES.iter().any(|f| norm == *f)
+        let adds_runner_config =
+            is_test_runner_config(&norm) && new_files.contains(norm.as_str());
+        let hits_default_recipe = (RECIPE_OR_CI_FILES.iter().any(|f| norm == *f)
+            && !adds_runner_config)
             || RECIPE_OR_CI_PREFIXES.iter().any(|p| norm.starts_with(p));
         let hits_extra_recipe = extra_recipe_paths.iter().any(|extra| {
             ade_policy::normalize_repo_path(extra)
@@ -1827,6 +1864,44 @@ mod tests {
         assert!(!inspect_anti_tampering(clean_diff, &[], &[], None, None).suspicious);
         let xit_diff = "+  xit('disabled test', () => {});\n";
         assert!(inspect_anti_tampering(xit_diff, &[], &[], None, None).suspicious);
+    }
+
+    #[test]
+    fn anti_tamper_ignores_platform_conditions_iterators_docs_and_new_runner_configs() {
+        let suspicious = |line: &str| {
+            inspect_anti_tampering(&format!("+{line}\n"), &[], &[], None, None).suspicious
+        };
+        for harmless in [
+            "@unittest.skipIf(os.name == \"nt\", \"no such permissions\")",
+            "@unittest.skipUnless(HAS_CHROME, \"needs Chrome\")",
+            "@pytest.mark.skipif(sys.platform == \"win32\", reason=\"posix\")",
+            "let rest = items.iter().skip(1);",
+            "rows.skip(count)",
+            "rows.skip(first)",
+        ] {
+            assert!(!suspicious(harmless), "{harmless}");
+        }
+        for disabled in [
+            "@unittest.skip(\"later\")",
+            "@pytest.mark.skip",
+            "pytest.skip(f\"later {x}\")",
+            "test.skip('adds', () => {})",
+            "describe.skip(`all`, () => {})",
+            "t.Skip()",
+        ] {
+            assert!(suspicious(disabled), "{disabled}");
+        }
+        let doc = "diff --git a/README.md b/README.md\n+++ b/README.md\n+Do not use test.skip here\n";
+        assert!(!inspect_anti_tampering(doc, &["README.md".into()], &[], None, None).suspicious);
+
+        let config = |mode: &str| {
+            let diff = format!(
+                "diff --git a/vitest.config.ts b/vitest.config.ts\n{mode}+++ b/vitest.config.ts\n+x\n"
+            );
+            inspect_anti_tampering(&diff, &["vitest.config.ts".into()], &[], None, None).suspicious
+        };
+        assert!(!config("new file mode 100644\n--- /dev/null\n"));
+        assert!(config("--- a/vitest.config.ts\n"));
     }
 
     #[test]
