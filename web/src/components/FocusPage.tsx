@@ -1,3 +1,4 @@
+import { isImeKey } from "@/lib/utils";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, PencilSimple, SpinnerGap, X } from "@phosphor-icons/react";
 import { useI18n } from "@/lib/i18n";
@@ -42,7 +43,7 @@ export function FocusPage({
       aria-label={title}
       className="tomo-push-in flex min-h-0 flex-1 flex-col"
       onKeyDown={(e) => {
-        if (e.key === "Escape" && !e.nativeEvent.isComposing && !leaving) {
+        if (e.key === "Escape" && !isImeKey(e) && !leaving) {
           e.stopPropagation();
           leave(onBack);
         }

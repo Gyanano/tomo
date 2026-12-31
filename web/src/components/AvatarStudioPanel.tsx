@@ -19,12 +19,15 @@ import {
   type AvatarKitSelection,
   type AvatarSlotKey,
 } from "@/lib/avatar-kit";
+import { AvatarError, uploadAvatar } from "@/lib/avatar-upload";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import type { BotAvatarId } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { BotAvatar } from "./BotAvatar";
+import { AvatarVeil } from "./AvatarVeil";
+import { BotAvatar, resolveBotAvatarUrl } from "./BotAvatar";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
+import { toast } from "@/components/ui/sonner";
 import { Tip } from "@/components/ui/tooltip";
 
 interface AvatarStudioPanelProps {
@@ -32,10 +35,10 @@ interface AvatarStudioPanelProps {
   initialAvatar: BotAvatarId | string;
   compact?: boolean;
   saving?: boolean;
-  uploading?: boolean;
+  /** Needed to upload a picture. */
+  token: string | null;
   canUpload?: boolean;
   saveLabel?: string;
-  onUploadCustom?: (file: File) => Promise<BotAvatarId | null>;
   onSave: (nextAvatar: BotAvatarId) => void | Promise<void>;
   onCancel: () => void;
   /** Whether the picture differs from the saved one now. */
@@ -57,10 +60,9 @@ export function AvatarStudioPanel({
   initialAvatar,
   compact = false,
   saving = false,
-  uploading = false,
+  token,
   canUpload = false,
   saveLabel,
-  onUploadCustom,
   onSave,
   onCancel,
   onChanged,
@@ -96,11 +98,41 @@ export function AvatarStudioPanel({
     applySelection(randomizeAvatarKit(selection));
   };
 
+  const [upload, setUpload] = useState<{ done: number; open: boolean } | null>(null);
+  const here = useRef(true);
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+    };
+  }, []);
+  const uploading = upload !== null && !upload.open;
+
   const handleFileChange = async (file: File) => {
-    if (!onUploadCustom) return;
-    const uploaded = await onUploadCustom(file);
-    if (uploaded) {
-      setCustomId(uploaded);
+    if (!token || uploading) return;
+    const show = (done: number) => here.current && setUpload({ done, open: false });
+    show(0);
+    try {
+      const id = await uploadAvatar(token, file, show);
+      // The new picture is ready before the glass opens.
+      const picture = new Image();
+      picture.src = resolveBotAvatarUrl(id);
+      await picture.decode().catch(() => {});
+      show(1);
+      await new Promise((done) => setTimeout(done, 320));
+      if (!here.current) return;
+      setCustomId(id);
+      setUpload({ done: 1, open: true });
+    } catch (err) {
+      if (!here.current) return;
+      setUpload(null);
+      const known = err instanceof AvatarError ? err.problem : null;
+      toast.error(t("bot.uploadError"), {
+        description:
+          known === "tooLarge" ? t("bot.uploadTooLarge")
+          : known === "unreadable" ? t("bot.uploadUnreadable")
+          : err instanceof Error ? err.message : String(err),
+      });
     }
   };
 
@@ -174,7 +206,7 @@ export function AvatarStudioPanel({
       <div className="flex flex-row items-center gap-3 rounded-xl border border-border bg-bg-base/60 p-3">
         <div
           className={cn(
-            "flex shrink-0 items-center justify-center rounded-xl border border-border/70 bg-bg-surface",
+            "relative flex shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border/70 bg-bg-surface",
             compact ? "h-[82px] w-[82px] p-2" : "h-[92px] w-[92px] p-2.5",
           )}
           style={{
@@ -197,6 +229,14 @@ export function AvatarStudioPanel({
                 "select-none object-contain drop-shadow-md",
                 compact ? "h-16 w-16" : "h-[72px] w-[72px]",
               )}
+            />
+          )}
+          {upload && (
+            <AvatarVeil
+              done={upload.done}
+              open={upload.open}
+              label={t("bot.uploading")}
+              onOpened={() => setUpload(null)}
             />
           )}
         </div>
@@ -235,13 +275,13 @@ export function AvatarStudioPanel({
             })}
           </div>
 
-          {onUploadCustom && (
+          {token && (
             <>
               {/* shadcn-file-input */}
               <input
                 ref={fileRef}
                 type="file"
-                accept="image/png,image/jpeg,image/webp"
+                accept="image/*"
                 className="hidden"
                 onChange={(e) => {
                   const file = e.target.files?.[0];

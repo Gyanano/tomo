@@ -142,10 +142,13 @@ pub fn build_mcp_config_json(servers: &[McpServerSpec]) -> Value {
         let entry = match s.transport {
             McpTransport::Stdio => {
                 let mut obj = serde_json::Map::new();
-                obj.insert("command".into(), Value::String(s.command.trim().to_string()));
+                // An engine on Windows starts no batch files such as `npx`.
+                let path = cfg!(windows).then(crate::sandbox::effective_tool_path);
+                let (command, first) = ade_proto::os::launch(s.command.trim(), path.as_deref());
+                obj.insert("command".into(), Value::String(command));
                 obj.insert(
                     "args".into(),
-                    Value::Array(s.args.iter().map(|a| Value::String(a.clone())).collect()),
+                    Value::Array(first.iter().chain(&s.args).map(|a| Value::String(a.clone())).collect()),
                 );
                 if !s.env.is_empty() {
                     let mut env_obj = serde_json::Map::new();

@@ -11,7 +11,7 @@ import {
 import type { BotProfile, UserSettings } from "@/lib/types";
 import { fetchBotMemory } from "@/lib/api";
 import { translateDriver, useI18n } from "@/lib/i18n";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { FocusPage } from "./FocusPage";
 import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
@@ -268,7 +268,7 @@ export function BotProfilePage({
     if (saved) onBack();
   };
   const onEnter = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && !e.nativeEvent.isComposing) void save();
+    if (e.key === "Enter" && !isImeKey(e)) void save();
   };
   return (
     <FocusPage

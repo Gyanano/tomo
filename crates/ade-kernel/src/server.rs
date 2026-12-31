@@ -1375,11 +1375,7 @@ fn reject_info_only_recipe(program: &str, args: &[String]) -> Result<(), (Status
         "node", "deno", "bun", "python", "python3", "ruby", "java", "rustc", "cargo", "git",
         "npm", "pnpm", "yarn",
     ];
-    let prog_base = std::path::Path::new(program.trim())
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let prog_base = ade_proto::os::program_name(program);
     let has_info_flag = args.iter().any(|a| INFO_ONLY_FLAGS.contains(&a.trim()));
     // Catch flag-prefixed info subcommands such as `cargo --offline version` or `git -C . help`.
     let first_subcmd = args
@@ -6432,7 +6428,7 @@ fn spawn_attempt_driver_task(
                 } else {
                     prompt_preamble.push_str(
                         "\n[Turn Outcome Protocol]\n\
-                         TOMO bridge tools are not mounted in this sandboxed CLI session. \
+                         TOMO bridge tools are not available in this CLI session. \
                          End your final reply with a single fenced `tomo-turn-outcome` JSON block containing exactly one outcome:\n\
                          - Code changes ready for verification/merge:\n\
                          ```tomo-turn-outcome\n\

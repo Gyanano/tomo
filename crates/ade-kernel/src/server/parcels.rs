@@ -29,8 +29,13 @@ fn is_sha(s: &str) -> bool {
 pub(super) fn plain_name(name: &str) -> String {
     let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let kept: String = last.chars().map(|c| if c.is_control() || r#"<>:"|?*"#.contains(c) { '_' } else { c }).take(120).collect();
-    let kept = kept.trim().trim_start_matches('.').to_string();
-    if kept.is_empty() { "file".to_string() } else { kept }
+    let kept = kept.trim().trim_start_matches('.').trim_end_matches(['.', ' ']).to_string();
+    match kept.as_str() {
+        "" => "file".to_string(),
+        // Such as `aux.txt`, which stands for a device on Windows.
+        name if !ade_proto::os::names_windows_refuses(std::iter::once(name)).is_empty() => format!("_{name}"),
+        _ => kept,
+    }
 }
 
 pub(super) fn describe(path: &Path) -> Result<Item, String> {
@@ -185,15 +190,27 @@ impl Parcels {
     }
 
     /// Takes a file as a result. An older one of the same name is replaced.
-    pub(super) fn keep(&self, key: &str, from: &Path, item: Item) -> Result<Item, String> {
+    pub(super) fn keep(&self, key: &str, from: &Path, mut item: Item) -> Result<Item, String> {
         let dir = self.dir(&format!("results/{}", plain_name(key)))?;
         let mut all = self.list(key);
         all.retain(|i| i.name != item.name);
         if all.len() >= MAX_FILES {
             return Err(format!("a task can hand over at most {MAX_FILES} files"));
         }
-        let to = dir.join(plain_name(&item.name));
+        let mut to = dir.join(plain_name(&item.name));
         let _ = std::fs::remove_file(&to);
+        // Windows keeps a file that is open in another program, so the new one gets its own name.
+        let (stem, ending) = match item.name.rsplit_once('.') {
+            Some((stem, ending)) if !stem.is_empty() => (stem.to_string(), format!(".{ending}")),
+            _ => (item.name.clone(), String::new()),
+        };
+        for n in 2..100 {
+            if !to.exists() {
+                break;
+            }
+            item.name = format!("{stem}-{n}{ending}");
+            to = dir.join(plain_name(&item.name));
+        }
         // A rename needs no space. Between disks only a copy works.
         if std::fs::rename(from, &to).is_err() {
             std::fs::copy(from, &to).map_err(|e| format!("cannot keep '{}': {e}", item.name))?;

@@ -9,7 +9,7 @@ import {
 } from "@phosphor-icons/react";
 import { fetchTrackerIssues } from "@/lib/api";
 import { getEnabledBots } from "@/lib/bots";
-import { openTicketPage } from "@/lib/desktop";
+import { openTicketPage, isWindows } from "@/lib/desktop";
 import { useI18n } from "@/lib/i18n";
 import type {
   BotProfile,
@@ -253,8 +253,9 @@ export function ExternalTicketsView({
                         variant="outline"
                         className="h-7 gap-1 text-[11px]"
                         disabled={
-                          enabledBots.length === 0 || dispatchingId === issue.id
+                          isWindows || enabledBots.length === 0 || dispatchingId === issue.id
                         }
+                        title={isWindows ? t("trackers.noSandbox") : undefined}
                       >
                         <PaperPlaneTilt className="h-3 w-3" />
                         {t("trackers.dispatchToBot")}

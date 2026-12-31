@@ -159,9 +159,14 @@ const FORBIDDEN_VERIFY_PROGRAMS: &[&str] = &[
     "csh",
     "tcsh",
     "cmd",
-    "cmd.exe",
     "powershell",
     "pwsh",
+    "wsl",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "py",
     "env",
     "true",
     "false",
@@ -1694,8 +1699,8 @@ fn is_forbidden_verify_basename(path: &Path) -> bool {
     let Some(base) = path.file_name().and_then(|n| n.to_str()) else {
         return true;
     };
-    let lower = base.to_ascii_lowercase();
-    FORBIDDEN_VERIFY_PROGRAMS.contains(&lower.as_str())
+    let name = ade_proto::os::program_name(base);
+    FORBIDDEN_VERIFY_PROGRAMS.contains(&name.as_str())
 }
 
 /// Shared strict validator for verification executables (F-01 / F-05):

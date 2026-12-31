@@ -6,7 +6,6 @@ import {
   Plus,
   SquaresFour,
 } from "@phosphor-icons/react";
-import { uploadCustomAvatar } from "@/lib/api";
 import {
   BOT_ROLE_PRESETS,
   ORIGINAL_AVATAR_KIT,
@@ -177,14 +176,10 @@ export function CreateBotDialog({
   const [repoChoice, setRepoChoice] = useState<string>(FOLLOW_ACTIVE_PROJECT);
   const [editingAvatar, setEditingAvatar] = useState(false);
   const [creating, setCreating] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const uploadEpochRef = useRef(0);
 
   const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    uploadEpochRef.current += 1;
-    setUploading(false);
     setCreating(false);
     setEditingAvatar(false);
     if (!open) {
@@ -222,35 +217,6 @@ export function CreateBotDialog({
   const providerReady =
     installedReal.length > 0 &&
     isBotProviderAvailable(driver, installedClis, readyApiProviders);
-
-  const handleUploadCustom = async (
-    file: File,
-  ): Promise<BotAvatarId | null> => {
-    if (!token || uploading) return null;
-    const epoch = uploadEpochRef.current;
-    setUploading(true);
-    const notice = toast.loading(t("bot.uploading"));
-    try {
-      const res = await uploadCustomAvatar(token, file);
-      if (epoch !== uploadEpochRef.current) return null;
-      if (
-        !res.ok ||
-        !/^custom:[a-f0-9]{16,32}\.(png|jpg|webp)$/.test(res.avatar_id)
-      ) {
-        throw new Error(t("bot.uploadError"));
-      }
-      toast.success(t("bot.uploaded"));
-      return res.avatar_id as BotAvatarId;
-    } catch (err) {
-      toast.error(t("bot.uploadError"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-      return null;
-    } finally {
-      toast.dismiss(notice);
-      if (epoch === uploadEpochRef.current) setUploading(false);
-    }
-  };
 
   const effectiveModel = resolveBotModel(driver, modelOverride, settings);
   const modelInvalid =
@@ -304,10 +270,9 @@ export function CreateBotDialog({
             <AvatarStudioPanel
               botName={name.trim() || t("createBot.title")}
               initialAvatar={avatar}
-              uploading={uploading}
+              token={token}
               canUpload={hasToken}
               saveLabel={t("avatarStudio.useAvatar")}
-              onUploadCustom={handleUploadCustom}
               onSave={(nextAvatar) => {
                 setAvatar(nextAvatar);
                 setEditingAvatar(false);

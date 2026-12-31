@@ -71,6 +71,10 @@ block2.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-future.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 

@@ -232,7 +232,11 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
         ),
         (
             BRIDGE_TOOLS[11],
-            "Ask the user to approve one shell command that must run outside the sandbox on their computer, for example `brew install ffmpeg` on a Mac or `winget install ffmpeg` on Windows. The user sees the exact command and your reason. End your turn afterwards; you continue with its output.",
+            if cfg!(windows) {
+                "Ask the user to approve one command that installs software or changes their computer, for example `winget install ffmpeg`. Windows PowerShell 5.1 runs it, so join commands with `;`, not `&&`. The user sees the exact command and your reason. End your turn afterwards; you continue with its output."
+            } else {
+                "Ask the user to approve one shell command that must run outside the sandbox on their computer, for example `brew install ffmpeg`. The user sees the exact command and your reason. End your turn afterwards; you continue with its output."
+            },
             json!({
                 "type": "object",
                 "properties": {
@@ -466,7 +470,7 @@ pub fn builtin_tool_definitions(role: DriverRole) -> Vec<ToolDefinition> {
         });
         tools.push(ToolDefinition {
             name: "run_shell".into(),
-            description: "Run a shell command inside the workspace sandbox (30s timeout).".into(),
+            description: "Run a command in the workspace with `sh` (30s timeout).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1006,6 +1010,46 @@ fn shell_env() -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Everything a command started. It ends when the command is given up.
+struct Tree {
+    #[cfg(unix)]
+    group: Option<nix::unistd::Pid>,
+    #[cfg(windows)]
+    _job: Option<crate::supervisor::job::Job>,
+}
+
+impl Tree {
+    #[cfg(unix)]
+    fn of(child: &tokio::process::Child) -> std::io::Result<Self> {
+        let pid = child.id().and_then(|pid| i32::try_from(pid).ok());
+        Ok(Self { group: pid.map(nix::unistd::Pid::from_raw) })
+    }
+
+    #[cfg(windows)]
+    fn of(child: &tokio::process::Child) -> std::io::Result<Self> {
+        let job = child.raw_handle().map(crate::supervisor::job::Job::holding).transpose()?;
+        Ok(Self { _job: job })
+    }
+
+    /// The command ended by itself. What it left in the background on purpose may go on, except on
+    /// Windows, where it would keep the files of the workspace busy.
+    fn finished(&mut self) {
+        #[cfg(unix)]
+        {
+            self.group = None;
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Tree {
+    fn drop(&mut self) {
+        if let Some(group) = self.group {
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        }
+    }
+}
+
 async fn run_in_sandbox(
     tier: SandboxTier,
     spec: CommandSpec,
@@ -1027,8 +1071,16 @@ async fn run_in_sandbox(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    match tokio::time::timeout(limit, cmd.output()).await {
-        Ok(out) => out.map_err(|e| format!("the command could not start: {e}")),
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let failed = |e: std::io::Error| format!("the command could not start: {e}");
+    let child = cmd.spawn().map_err(failed)?;
+    let mut tree = Tree::of(&child).map_err(failed)?;
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(out) => {
+            tree.finished();
+            out.map_err(failed)
+        }
         Err(_) => Err(format!("command timed out after {}s", limit.as_secs())),
     }
 }

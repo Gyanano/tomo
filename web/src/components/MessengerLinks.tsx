@@ -43,7 +43,7 @@ import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 
 const KINDS: MessengerKind[] = ["feishu", "weixin"];
 const LINKS_EVERY_MS = 3000;
@@ -466,7 +466,7 @@ function LoginPane({
               inputMode="numeric"
               value={code}
               onChange={(e) => setCode(e.target.value.replace(/\D/g, ""))}
-              onKeyDown={(e) => e.key === "Enter" && submit()}
+              onKeyDown={(e) => e.key === "Enter" && !isImeKey(e) && submit()}
             />
             <Button type="button" disabled={!code} onClick={submit}>
               {t("messenger.sendCode")}

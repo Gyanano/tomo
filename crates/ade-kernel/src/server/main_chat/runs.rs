@@ -902,6 +902,18 @@ pub(crate) async fn use_file(
     Ok(Json(serde_json::json!({ "path": path })))
 }
 
+/// Explorer reads its arguments in its own way: only the path may be in quotes.
+#[cfg(windows)]
+fn select_in_explorer<'a>(cmd: &'a mut std::process::Command, path: &FsPath) -> &'a mut std::process::Command {
+    use std::os::windows::process::CommandExt;
+    cmd.raw_arg(format!("/select,\"{}\"", path.display()))
+}
+
+#[cfg(not(windows))]
+fn select_in_explorer<'a>(cmd: &'a mut std::process::Command, path: &FsPath) -> &'a mut std::process::Command {
+    cmd.arg(path)
+}
+
 /// Shows a file in the file manager, or opens it with the program for its type. A program is never
 /// started: a result may come from anywhere.
 fn show_file(path: &FsPath, reveal: bool) -> Result<(), String> {
@@ -921,7 +933,7 @@ fn show_file(path: &FsPath, reveal: bool) -> Result<(), String> {
     } else if cfg!(windows) {
         let mut cmd = std::process::Command::new("explorer.exe");
         match reveal {
-            true => cmd.arg(format!("/select,{}", path.display())),
+            true => select_in_explorer(&mut cmd, path),
             false => cmd.arg(path),
         };
         cmd

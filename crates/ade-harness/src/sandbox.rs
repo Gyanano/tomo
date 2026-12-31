@@ -473,7 +473,9 @@ fn augment_path_with_user_bins(
         .collect();
 
     let mut candidates = if cfg!(windows) {
-        windows_tool_dirs(|key| std::env::var_os(key).map(PathBuf::from))
+        let mut dirs = windows_tool_dirs(|key| std::env::var_os(key).map(PathBuf::from));
+        dirs.extend(ade_proto::os::registry_path());
+        dirs
     } else {
         vec![PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]
     };
@@ -1210,8 +1212,10 @@ impl SandboxProvider for WindowsLightweightProvider {
     fn prepare(&self, spec: &CommandSpec) -> Result<PreparedCommand, HarnessError> {
         let mut prepared = LocalTrustedSandbox.prepare(spec)?;
         // Claude Code runs its commands in Git Bash and does not find every installation of it.
-        let bash = "CLAUDE_CODE_GIT_BASH_PATH".to_string();
-        prepared.env.entry(bash).or_insert_with(ade_proto::os::shell);
+        let bash = ade_proto::os::shell();
+        if Path::new(&bash).is_absolute() {
+            prepared.env.entry("CLAUDE_CODE_GIT_BASH_PATH".to_string()).or_insert(bash);
+        }
         Ok(prepared)
     }
 }

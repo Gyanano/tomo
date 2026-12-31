@@ -43,6 +43,16 @@ export function isTauriRuntime(): boolean {
   );
 }
 
+/** On macOS a bar of the page takes the place of the title bar. Windows has its own. */
+export const drawsTitlebar = isTauriRuntime() && !isWindows;
+
+/** Gives the title bar of the system the colors of the page. */
+export async function setTitlebarTheme(theme: "dark" | "light" | "system"): Promise<void> {
+  if (!isTauriRuntime() || !isWindows) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("set_titlebar_theme", { dark: theme === "system" ? null : theme === "dark" }).catch(() => {});
+}
+
 export function isNeedsGitInitError(err: unknown): string | null {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.startsWith("NEEDS_GIT_INIT:")) {

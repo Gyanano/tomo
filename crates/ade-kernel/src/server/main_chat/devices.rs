@@ -113,6 +113,8 @@ struct Condition {
     state: LinkState,
     since_ms: u64,
     route: Option<link::Route>,
+    /// How that device gets here. A firewall may close one way and leave the other open.
+    their_route: Option<&'static str>,
 }
 
 struct Code {
@@ -357,6 +359,11 @@ impl Devices {
         changed
     }
 
+    fn reached_by(&self, id: &str, route: Option<&str>) {
+        let route = ["lan", "tailscale", "other"].into_iter().find(|r| Some(*r) == route);
+        lock(&self.conditions).entry(id.to_string()).or_default().their_route = route;
+    }
+
     /// The way there does not answer any more. Whether the device is gone shows the next look.
     fn drop_route(&self, id: &str) {
         if let Some(known) = lock(&self.conditions).get_mut(id) {
@@ -424,7 +431,7 @@ impl Devices {
         let book = lock(&self.book);
         let seen = lock(&self.seen);
         let devices: Vec<Value> = book.devices.iter().map(|(id, device)| {
-            let Condition { state, since_ms, route } = self.condition(id);
+            let Condition { state, since_ms, route, their_route } = self.condition(id);
             let mut bots = seen.get(id).map(|s| s.bots.clone()).unwrap_or_default();
             for bot in &mut bots {
                 far(&mut bot["id"], id);
@@ -432,7 +439,7 @@ impl Devices {
             json!({
                 "id": id, "name": device.card.name, "os": device.card.os, "bots": bots,
                 "state": state, "since_ms": since_ms, "paired_at_ms": device.paired_at_ms,
-                "route": route.map(|r| r.kind()),
+                "route": route.map(|r| r.kind()), "their_route": their_route,
             })
         }).collect();
         json!({

@@ -18,7 +18,7 @@ import {
   Stop,
   WarningCircle,
 } from "@phosphor-icons/react";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { useCaretFollow } from "@/components/ai/use-caret-follow";
 
@@ -900,7 +900,7 @@ export const PromptInputRichEditor = forwardRef<
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     onKeyDown?.(e);
-    if (e.defaultPrevented || isComposingRef.current || e.nativeEvent.isComposing) {
+    if (e.defaultPrevented || isComposingRef.current || isImeKey(e)) {
       return;
     }
     if (e.key === "Backspace" && tryRemoveAdjacentToken("back")) {
@@ -932,7 +932,9 @@ export const PromptInputRichEditor = forwardRef<
     if (files.length === 0 && e.clipboardData?.files?.length) {
       files.push(...Array.from(e.clipboardData.files));
     }
-    if (files.length > 0 && onPasteFiles) {
+    // Office programs add a picture of the copied cells or words to the text.
+    const copiedText = files.every((f) => f.type.startsWith("image/")) && !!e.clipboardData?.getData("text/plain").trim();
+    if (files.length > 0 && onPasteFiles && !copiedText) {
       e.preventDefault();
       saveSelection();
       onPasteFiles(files);
@@ -1094,7 +1096,7 @@ export const PromptInputTextarea = forwardRef<
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     onKeyDown?.(e);
-    if (e.defaultPrevented || e.nativeEvent.isComposing) return;
+    if (e.defaultPrevented || isImeKey(e)) return;
     if (e.key === "Enter" && (!e.shiftKey || e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       onSubmitShortcut?.();

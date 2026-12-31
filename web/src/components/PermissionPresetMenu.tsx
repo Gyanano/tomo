@@ -1,3 +1,4 @@
+import { isWindows } from "@/lib/desktop";
 import { useEffect, useState } from "react";
 import {
   Check,
@@ -250,13 +251,15 @@ export function PermissionPresetMenu({
               <span>{t("preset.setGlobalDefault")}</span>
             </DropdownMenuItem>
           </Tip>
-          <DropdownMenuItem
-            disabled={!hasToken || busy}
-            onSelect={() => setDirDialogOpen(true)}
-          >
-            <FolderPlus size={14} />
-            <span>{t("preset.addWritableDir")}</span>
-          </DropdownMenuItem>
+          {!isWindows && (
+            <DropdownMenuItem
+              disabled={!hasToken || busy}
+              onSelect={() => setDirDialogOpen(true)}
+            >
+              <FolderPlus size={14} />
+              <span>{t("preset.addWritableDir")}</span>
+            </DropdownMenuItem>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
 

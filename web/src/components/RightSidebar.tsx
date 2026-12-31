@@ -31,7 +31,6 @@ import {
   saveSharedContract,
   searchBotWorkspace,
   syncIntegrationToMain,
-  uploadCustomAvatar,
 } from "@/lib/api";
 import type {
   BotAvatarId,
@@ -62,7 +61,7 @@ import {
   resolveBotForAttempt,
   withBotSkill,
 } from "@/lib/bots";
-import { basename, shortRef } from "@/lib/utils";
+import { basename, shortRef, isImeKey } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { HandoffCard } from "./HandoffCard";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
@@ -284,7 +283,6 @@ export function RightSidebar({
   const [page, setPage] = useState<BotPage | { file: string } | null>(null);
   const [avatarChanged, setAvatarChanged] = useState(false);
   const [savingAvatar, setSavingAvatar] = useState(false);
-  const [uploadingAvatar, setUploadingAvatar] = useState(false);
 
   useEffect(() => {
     setPage(null);
@@ -295,33 +293,6 @@ export function RightSidebar({
     setPage(
       relPath === "SOUL.md" ? "persona" : relPath === "MEMORY.md" ? "memory" : { file: relPath },
     );
-
-  const handleUploadBotAvatar = async (
-    file: File,
-  ): Promise<BotAvatarId | null> => {
-    if (!token || uploadingAvatar) return null;
-    setUploadingAvatar(true);
-    const notice = toast.loading(t("bot.uploading"));
-    try {
-      const res = await uploadCustomAvatar(token, file);
-      if (
-        !res.ok ||
-        !/^custom:[a-f0-9]{16,32}\.(png|jpg|webp)$/.test(res.avatar_id)
-      ) {
-        throw new Error(t("bot.uploadError"));
-      }
-      toast.success(t("bot.uploaded"));
-      return res.avatar_id as BotAvatarId;
-    } catch (err) {
-      toast.error(t("bot.uploadError"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-      return null;
-    } finally {
-      toast.dismiss(notice);
-      setUploadingAvatar(false);
-    }
-  };
 
   const handleSaveBotAvatar = async (nextAvatar: BotAvatarId) => {
     if (!activeBot || !settings || !onSaveSettings) return;
@@ -516,9 +487,8 @@ export function RightSidebar({
               botName={bot.name}
               initialAvatar={bot.avatar}
               saving={savingAvatar}
-              uploading={uploadingAvatar}
+              token={token}
               canUpload={hasToken}
-              onUploadCustom={handleUploadBotAvatar}
               onSave={handleSaveBotAvatar}
               onCancel={() => setPage("profile")}
               onChanged={setAvatarChanged}
@@ -1198,7 +1168,7 @@ function BotWorkspacePanel({
                   placeholder={t("rightSidebar.newNotePlaceholder")}
                   className="h-7 text-[11px]"
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                    if (e.key === "Enter" && !isImeKey(e)) {
                       e.preventDefault();
                       void handleCreateNote();
                     }

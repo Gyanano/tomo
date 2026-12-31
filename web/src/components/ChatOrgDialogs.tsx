@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Check, SpinnerGap } from "@phosphor-icons/react";
 import type { BotProfile, ChatCategory, ChatGroup } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 import { Avatar, AvatarFallback } from "./ui/avatar";
 import { BotAvatar } from "./BotAvatar";
 import { Button } from "@/components/ui/button";
@@ -184,7 +184,7 @@ export function GroupDialog({
               onChange={(e) => setName(e.target.value)}
               placeholder={t("chat.groupNamePlaceholder")}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && canSave) void handleSubmit();
+                if (e.key === "Enter" && !isImeKey(e) && canSave) void handleSubmit();
               }}
             />
           </div>
@@ -385,7 +385,7 @@ export function CategoryDialog({
             placeholder={t("chat.catNamePlaceholder")}
             className={isDuplicate ? "border-status-danger" : undefined}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && canSave) void handleSubmit();
+              if (e.key === "Enter" && !isImeKey(e) && canSave) void handleSubmit();
             }}
           />
           {isDuplicate && (

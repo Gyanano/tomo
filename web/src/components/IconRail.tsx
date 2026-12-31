@@ -2,7 +2,6 @@ import {
   Bell,
   CalendarDots,
   ChatCircleDots,
-  Command,
   DotsThree,
   GearSix,
   ListChecks,
@@ -27,7 +26,6 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
-  DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
@@ -59,7 +57,6 @@ export function IconRail({
   theme,
   onTheme,
   onSettings,
-  onOpenPalette,
 }: {
   view: WorkspaceView;
   prefs: RailPreferences;
@@ -72,7 +69,6 @@ export function IconRail({
   theme: ResolvedTheme;
   onTheme: () => void;
   onSettings: () => void;
-  onOpenPalette: () => void;
 }) {
   const { t } = useI18n();
   const items = [
@@ -189,10 +185,6 @@ export function IconRail({
                       </DropdownMenuCheckboxItem>
                     ),
                 )}
-                <DropdownMenuItem onSelect={onOpenPalette} className="gap-2">
-                  <Command size={16} />
-                  {t("chat.searchCommands")}
-                </DropdownMenuItem>
                 <DropdownMenuSeparator />
                 <DropdownMenuCheckboxItem
                   checked={prefs.autoHide}

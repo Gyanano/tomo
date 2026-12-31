@@ -34,11 +34,84 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
 pub fn git() -> Command {
     let mut cmd = command("git");
     if cfg!(windows) {
-        cmd.env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "core.longpaths")
-            .env("GIT_CONFIG_VALUE_0", "true");
+        let mut set = vec![("core.longpaths", "true".to_string())];
+        set.extend(safe_folders().into_iter().map(|dir| ("safe.directory", dir)));
+        cmd.env("GIT_CONFIG_COUNT", set.len().to_string());
+        for (n, (key, value)) in set.iter().enumerate() {
+            cmd.env(format!("GIT_CONFIG_KEY_{n}"), key).env(format!("GIT_CONFIG_VALUE_{n}"), value);
+        }
     }
     cmd
+}
+
+/// A value that is asked for again after half a minute, because the user may change it meanwhile.
+type Recent<T> = std::sync::Mutex<Option<(std::time::Instant, T)>>;
+
+fn recent<T: Clone>(kept: &Recent<T>, ask: impl FnOnce() -> T) -> T {
+    let mut kept = kept.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, value)) = kept.as_ref().filter(|(at, _)| at.elapsed().as_secs() < 30) {
+        return value.clone();
+    }
+    let value = ask();
+    *kept = Some((std::time::Instant::now(), value.clone()));
+    value
+}
+
+/// Folders of another owner that the user told Git to trust, as on disks from an older Windows.
+/// TOMO runs Git without the other settings of the user.
+fn safe_folders() -> Vec<String> {
+    static KEPT: Recent<Vec<String>> = Recent::new(None);
+    recent(&KEPT, || {
+        let mut cmd = command("git");
+        cmd.args(["config", "--global", "--get-all", "safe.directory"]);
+        let out = cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        out.lines().map(str::trim).filter(|l| !l.is_empty()).take(200).map(str::to_string).collect()
+    })
+}
+
+/// Folders of the `PATH` as Windows has it now. A program that runs keeps the one from its start,
+/// so what was installed since would not be found.
+pub fn registry_path() -> Vec<PathBuf> {
+    static KEPT: Recent<Vec<PathBuf>> = Recent::new(None);
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    recent(&KEPT, || {
+        let keys = [r"HKCU\Environment", r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment"];
+        let read = |key: &str| {
+            let out = command("reg").args(["query", key, "/v", "Path"]).output().ok()?;
+            path_in_registry(&String::from_utf8_lossy(&out.stdout), |name| std::env::var(name).ok())
+        };
+        let all = keys.into_iter().filter_map(read).collect::<Vec<_>>().join(";");
+        std::env::split_paths(&all).filter(|d| d.is_absolute()).collect()
+    })
+}
+
+/// Reads the value from the output of `reg query` and fills in names such as `%USERPROFILE%`.
+fn path_in_registry(output: &str, var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let line = output.lines().map(str::trim).find(|l| l.to_ascii_lowercase().starts_with("path "))?;
+    let raw = line.split("    ").nth(2)?.trim();
+    let mut parts = raw.split('%');
+    let mut out = parts.next()?.to_string();
+    let mut inside = true;
+    for part in parts {
+        match (inside, var(part)) {
+            (true, Some(value)) => {
+                out.push_str(&value);
+                inside = false;
+            }
+            // No name after all, so the sign stays.
+            (true, None) => {
+                out.push('%');
+                out.push_str(part);
+            }
+            (false, _) => {
+                out.push_str(part);
+                inside = true;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The line-ending setting for Git, which TOMO otherwise runs without the settings of the user. Git
@@ -60,9 +133,10 @@ pub fn git_autocrlf() -> &'static str {
     })
 }
 
-/// Windows names the home folder `USERPROFILE`. Call this first thing in `main`, before any thread.
+/// Windows names the home folder `USERPROFILE`, and the engines keep their files there whatever
+/// `HOME` says. Call this first thing in `main`, before any thread.
 pub fn set_home() {
-    if cfg!(windows) && std::env::var_os("HOME").is_none_or(|h| !Path::new(&h).is_absolute()) {
+    if cfg!(windows) {
         if let Some(home) = std::env::var_os("USERPROFILE") {
             std::env::set_var("HOME", home);
         }
@@ -113,6 +187,50 @@ const PROGRAM_ENDINGS: [&str; 4] = ["exe", "com", "cmd", "bat"];
 pub fn has_program_ending(path: &Path) -> bool {
     let ending = path.extension().and_then(OsStr::to_str).unwrap_or_default();
     PROGRAM_ENDINGS.iter().any(|e| ending.eq_ignore_ascii_case(e))
+}
+
+/// Name of a program without its folder and the ending that Windows adds, in lower case.
+pub fn program_name(program: &str) -> String {
+    let base = program.trim().rsplit(['/', '\\']).next().unwrap_or_default().to_lowercase();
+    match base.rsplit_once('.') {
+        Some((name, ending)) if PROGRAM_ENDINGS.contains(&ending) => name.to_string(),
+        _ => base,
+    }
+}
+
+/// Names that Windows refuses for a file or folder, out of paths with `/`.
+pub fn names_windows_refuses<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let refused = |part: &str| {
+        let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_lowercase();
+        let device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+            || (stem.len() == 4
+                && (stem.starts_with("com") || stem.starts_with("lpt"))
+                && stem.ends_with(|c: char| ('1'..='9').contains(&c)));
+        device
+            || part.ends_with(['.', ' '])
+            || part.chars().any(|c| c.is_control() || r#"<>:"|?*\"#.contains(c))
+    };
+    paths.filter(|path| path.split('/').any(refused)).map(str::to_string).collect()
+}
+
+/// How a command line starts Python 3. On Windows `python3` is often a stub that opens the store.
+pub fn python() -> &'static str {
+    static PYTHON: OnceLock<&'static str> = OnceLock::new();
+    if !cfg!(windows) {
+        return "python3";
+    }
+    PYTHON.get_or_init(|| {
+        let mut dirs: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+        dirs.extend(registry_path());
+        dirs.retain(|d| !d.to_string_lossy().to_lowercase().contains("windowsapps"));
+        let there = |name: &str| dirs.iter().any(|d| d.join(name).is_file());
+        match () {
+            () if there("python3.exe") => "python3",
+            () if there("python.exe") => "python",
+            () if there("py.exe") => "py -3",
+            () => "python",
+        }
+    })
 }
 
 /// Files that `name` may stand for in `dir`. npm puts a script without an ending next to the one
@@ -191,11 +309,15 @@ pub fn shell() -> String {
         return "/bin/sh".to_string();
     }
     let found = SHELL.get_or_init(|| {
+        // Some package managers put a stand-in for Git on the `PATH`; Git itself knows where it is.
+        let own = command("git").arg("--exec-path").output().ok();
+        let own = own.map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()));
         let on_path = std::env::var_os("PATH").unwrap_or_default();
         let mut roots: Vec<PathBuf> = std::env::split_paths(&on_path)
             .filter(|d| d.join("git.exe").is_file())
             .flat_map(|d| d.ancestors().skip(1).take(2).map(Path::to_path_buf).collect::<Vec<_>>())
             .collect();
+        roots.extend(own.iter().flat_map(|p| p.ancestors().skip(1).take(3)).map(Path::to_path_buf));
         for base in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
             let base = std::env::var_os(base).map(PathBuf::from).unwrap_or_default();
             roots.extend([base.join("Git"), base.join("Programs/Git")]);
@@ -250,6 +372,33 @@ mod tests {
         assert_eq!(program_files_on(true, dir, "claude")[0], dir.join("claude.exe"));
         assert!(!program_files_on(true, dir, "claude").contains(&dir.join("claude")));
         assert_eq!(program_files_on(true, dir, "tool.CMD"), [dir.join("tool.CMD")]);
+    }
+
+    #[test]
+    fn reads_the_path_that_windows_keeps() {
+        let output = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    %USERPROFILE%\\bin;C:\\50% off;D:\\a b\r\n\r\n";
+        let var = |name: &str| (name == "USERPROFILE").then(|| r"C:\Users\u".to_string());
+        assert_eq!(path_in_registry(output, var).as_deref(), Some(r"C:\Users\u\bin;C:\50% off;D:\a b"));
+        assert_eq!(path_in_registry("ERROR: none", |_| None), None);
+    }
+
+    #[test]
+    fn programs_are_known_by_their_plain_name() {
+        for (program, name) in [
+            (r"C:\Program Files\nodejs\npm.CMD", "npm"),
+            ("/usr/bin/python3.12", "python3.12"),
+            ("PowerShell.exe", "powershell"),
+            ("bash", "bash"),
+        ] {
+            assert_eq!(program_name(program), name);
+        }
+    }
+
+    #[test]
+    fn finds_names_that_windows_refuses() {
+        let paths = ["src/a.rs", "docs/12:30.md", "aux.txt", "lib/Com1/x", "end./x", "why?.md", "console.log", "中文 名.txt"];
+        let refused = names_windows_refuses(paths.into_iter());
+        assert_eq!(refused, ["docs/12:30.md", "aux.txt", "lib/Com1/x", "end./x", "why?.md"]);
     }
 
     #[test]

@@ -295,7 +295,7 @@ fn resolve_binary_candidate(source_label: &str, candidate: &str) -> Result<Strin
             return canonical_executable_path(source_label, &found);
         }
         return Err(HarnessError::Driver(format!(
-            "{source_label} binary '{trimmed}' not found in absolute PATH dirs or ~/.local/bin"
+            "{source_label} binary '{trimmed}' was not found on this computer. Install it, or set its full path in the settings"
         )));
     }
     Err(HarnessError::Driver(format!(
@@ -330,7 +330,7 @@ fn resolve_driver_binary_with_override(
     }
     let found = find_binary_in_search_paths(default_name).ok_or_else(|| {
         HarnessError::Driver(format!(
-            "{default_name} CLI not found in absolute PATH dirs or ~/.local/bin"
+            "{default_name} CLI was not found on this computer. Install it, or set its full path in the settings"
         ))
     })?;
     canonical_executable_path(default_name, &found)

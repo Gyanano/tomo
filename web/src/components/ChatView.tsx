@@ -1,3 +1,4 @@
+import { isWindows } from "@/lib/desktop";
 import {
   Fragment,
   memo,
@@ -66,7 +67,7 @@ import {
 } from "@/lib/humanize";
 import { deviceOfChannel, useDevices, useFarBots } from "@/lib/devices";
 import { LIVE_EVENT_TRANSITION } from "@/lib/motion";
-import { cn, formatClock } from "@/lib/utils";
+import { cn, formatClock, isImeKey } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { PermissionPresetMenu } from "./PermissionPresetMenu";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
@@ -1615,9 +1616,11 @@ export function ChatView({
                         />
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-fg-subtle">
-                        <Badge variant="neutral" className="text-[10px]">
-                          {t("chat.botProposalTier")}: {tierLabel}
-                        </Badge>
+                        {!isWindows && (
+                          <Badge variant="neutral" className="text-[10px]">
+                            {t("chat.botProposalTier")}: {tierLabel}
+                          </Badge>
+                        )}
                         <Badge variant="neutral" className="text-[10px]">
                           {t("chat.botProposalRepos")}:{" "}
                           {repos.length > 0
@@ -1920,7 +1923,7 @@ export function ChatView({
                 if (trig) setSlashIndex(0);
               }}
               onKeyDown={(e) => {
-                if (slashQuery !== null && !e.nativeEvent.isComposing) {
+                if (slashQuery !== null && !isImeKey(e)) {
                   if (e.key === "Escape") {
                     e.preventDefault();
                     e.stopPropagation();
@@ -1955,7 +1958,7 @@ export function ChatView({
                     }
                   }
                 }
-                if (mentionQuery !== null && !e.nativeEvent.isComposing) {
+                if (mentionQuery !== null && !isImeKey(e)) {
                   if (e.key === "Escape") {
                     e.preventDefault();
                     e.stopPropagation();

@@ -854,6 +854,8 @@ export interface PairedDevice {
   since_ms: number;
   paired_at_ms: number;
   route: "lan" | "tailscale" | "other" | null;
+  /** How that device reaches this one, if it says so. */
+  their_route?: "lan" | "tailscale" | "other" | null;
 }
 
 export interface DevicesView {

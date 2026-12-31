@@ -1,3 +1,4 @@
+import { drawsTitlebar, shortcut } from "@/lib/desktop";
 import {
   useEffect,
   useMemo,
@@ -1138,7 +1139,7 @@ export function Sidebar({
           <span className="truncate text-xs font-semibold tracking-tight text-fg">
             {t("rail.tasks")}
           </span>
-          {!isTauri && (
+          {!drawsTitlebar && (
             <Tip label={t("sidebar.collapse")} side="bottom">
               <Button
                 variant="ghost"
@@ -1268,7 +1269,7 @@ export function Sidebar({
         </Button>
 
         <div className="flex shrink-0 items-center gap-0.5">
-          <Tip label={t("sidebar.searchToggle")} side="bottom">
+          <Tip label={t("sidebar.searchTip", { key: shortcut("K") })} side="bottom">
             <Button
               variant={searchOpen ? "secondary" : "ghost"}
               size="icon-sm"
@@ -1319,7 +1320,7 @@ export function Sidebar({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {!isTauri && (
+          {!drawsTitlebar && (
             <Tip label={t("sidebar.collapse")} side="bottom">
               <Button
                 variant="ghost"

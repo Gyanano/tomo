@@ -1,3 +1,4 @@
+import { isWindows } from "@/lib/desktop";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import {
@@ -970,7 +971,7 @@ export function ThreadView({
               <div className="hidden shrink-0 items-center gap-3 font-mono text-[11px] text-fg-subtle md:flex">
                 <span>{t("thread.turns", { count: meta.turns_used })}</span>
                 <span>{formatElapsed(meta.elapsed_ms)}</span>
-                <span>{meta.sandbox_tier}</span>
+                {!isWindows && <span>{meta.sandbox_tier}</span>}
               </div>
             )}
           </div>
@@ -1015,8 +1016,8 @@ export function ThreadView({
                     />
                     <MessageActions>
                       <span className="text-[11px] text-muted-foreground">
-                        {t("thread.prompt")} · {translateDriver(t, driver)} /{" "}
-                        {meta.sandbox_tier}
+                        {t("thread.prompt")} · {translateDriver(t, driver)}
+                        {!isWindows && ` / ${meta.sandbox_tier}`}
                       </span>
                       <MessageCopyAction
                         text={stripAttachmentMarkers(meta.prompt)}

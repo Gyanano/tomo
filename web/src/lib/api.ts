@@ -641,24 +641,12 @@ export function retryChatTurn(
   );
 }
 
-export async function uploadCustomAvatar(
-  token: string | null,
-  file: File,
-): Promise<{ ok: boolean; avatar_id: string; url: string }> {
-  const headers: Record<string, string> = {
-    "Content-Type": file.type || "application/octet-stream",
+/** Where and how a picture for an avatar is sent. */
+export function avatarUploadTarget(token: string, type: string): { url: string; headers: Record<string, string> } {
+  return {
+    url: resolveApiUrl("/api/v1/arbiter/avatars"),
+    headers: { "Content-Type": type || "application/octet-stream", "x-ade-arbiter-token": token },
   };
-  if (token) headers["x-ade-arbiter-token"] = token;
-  const res = await fetch(resolveApiUrl("/api/v1/arbiter/avatars"), {
-    method: "POST",
-    headers,
-    body: await file.arrayBuffer(),
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new Error(text || `Avatar upload failed (${res.status})`);
-  }
-  return res.json();
 }
 
 export function updateChatOrganization(

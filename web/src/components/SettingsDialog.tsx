@@ -6,7 +6,6 @@ import {
   testApiProvider,
   testMcpServer,
   testTrackerProvider,
-  uploadCustomAvatar,
 } from "@/lib/api";
 import { projectLabel } from "@/lib/humanize";
 import {
@@ -47,7 +46,6 @@ import {
   type ApiProviderStatus,
   type ApiProvidersSettings,
   type ApiVendorId,
-  type BotAvatarId,
   type BotProfile,
   type DetectedEditor,
   type DiscoveredSkill,
@@ -775,8 +773,6 @@ export function SettingsDialog({
   onReplayOnboarding,
 }: SettingsDialogProps) {
   const { t } = useI18n();
-  const [uploading, setUploading] = useState(false);
-  const uploadEpoch = useRef(0);
   const wasOpenRef = useRef(false);
   const pendingSyncAfterSaveRef = useRef(false);
   const [tab, setTab] = useState<SettingsPane>(() =>
@@ -1135,8 +1131,6 @@ export function SettingsDialog({
 
   // Sync draft ONLY when modal transitions from closed -> open (D4: never wipe dirty edits!).
   useEffect(() => {
-    uploadEpoch.current++;
-    setUploading(false);
     if (!open) {
       wasOpenRef.current = false;
       pendingSyncAfterSaveRef.current = false;
@@ -1415,7 +1409,7 @@ export function SettingsDialog({
 
   /** Resolves to true only when the draft was persisted. */
   const handleSave = async (): Promise<boolean> => {
-    if (!hasToken || uploading) return false;
+    if (!hasToken) return false;
     if (anyTrackerKeyBlocked) {
       toast.error(t("settings.trackerVerifyRequired"));
       return false;
@@ -1531,28 +1525,6 @@ export function SettingsDialog({
         b.id === id ? { ...b, ...patch } : b,
       ),
     }));
-  };
-
-  const uploadAvatarFile = async (file: File): Promise<BotAvatarId | null> => {
-    if (!token || uploading) return null;
-    const epoch = uploadEpoch.current;
-    const notice = toast.loading(t("bot.uploading"));
-    setUploading(true);
-    try {
-      const res = await uploadCustomAvatar(token, file);
-      if (epoch !== uploadEpoch.current) return null;
-      if (!res.ok || !/^custom:[a-f0-9]{16,32}\.(png|jpg|webp)$/.test(res.avatar_id)) {
-        throw new Error(t("bot.uploadError"));
-      }
-      toast.success(t("bot.uploaded"));
-      return res.avatar_id as BotAvatarId;
-    } catch (error) {
-      toast.error(t("bot.uploadError"), { description: String(error) });
-      return null;
-    } finally {
-      toast.dismiss(notice);
-      if (epoch === uploadEpoch.current) setUploading(false);
-    }
   };
 
   const deleteBot = (id: string) => {
@@ -1861,7 +1833,7 @@ export function SettingsDialog({
                         value={draft.editor}
                         disabled={!canEditServerFields}
                         onChange={(e) => updateDraft("editor", e.target.value)}
-                        placeholder={t("settings.editorCustomPlaceholder")}
+                        placeholder={t(isWindows ? "settings.editorCustomPlaceholderWindows" : "settings.editorCustomPlaceholder")}
                         className="font-mono"
                       />
                       <div className="font-mono text-[10px] text-fg-subtle break-all">
@@ -2963,7 +2935,7 @@ export function SettingsDialog({
                   </div>
                   <div className="mt-1 flex flex-col gap-1.5">
                     <LockLine
-                      label={t("settings.lockUntrusted")}
+                      label={t(isWindows ? "settings.lockUntrustedWindows" : "settings.lockUntrusted")}
                       active={
                         locks.untrusted_min_sandbox.toLowerCase() === "native"
                       }
@@ -3315,10 +3287,9 @@ export function SettingsDialog({
                     botName={avatarTarget.name}
                     initialAvatar={avatarTarget.avatar}
                     saving={saving}
-                    uploading={uploading}
+              token={token}
                     canUpload={hasToken && canEditServerFields}
                     saveLabel={t("avatarStudio.useAvatar")}
-                    onUploadCustom={uploadAvatarFile}
                     onSave={(nextAvatar) => {
                       updateBot(avatarTarget.id, { avatar: nextAvatar });
                       setAvatarEditingBotId(null);
@@ -3561,42 +3532,44 @@ export function SettingsDialog({
                                         </SelectContent>
                                       </Select>
                                     </div>
-                                    <div className="flex flex-col gap-1">
-                                      <label className="text-[11px] font-medium text-fg-muted">
-                                        {t("settings.botSandbox")}
-                                      </label>
-                                      <Select
-                                        value={bot.sandbox_tier}
-                                        onValueChange={(v) => {
-                                          const nextTier = v as SandboxChoice;
-                                          if (
-                                            nextTier === "local" &&
-                                            bot.sandbox_tier !== "local"
-                                          ) {
-                                            setPendingSandboxDowngrade({
-                                              target: "bot",
-                                              botId: bot.id,
+                                    {!isWindows && (
+                                      <div className="flex flex-col gap-1">
+                                        <label className="text-[11px] font-medium text-fg-muted">
+                                          {t("settings.botSandbox")}
+                                        </label>
+                                        <Select
+                                          value={bot.sandbox_tier}
+                                          onValueChange={(v) => {
+                                            const nextTier = v as SandboxChoice;
+                                            if (
+                                              nextTier === "local" &&
+                                              bot.sandbox_tier !== "local"
+                                            ) {
+                                              setPendingSandboxDowngrade({
+                                                target: "bot",
+                                                botId: bot.id,
+                                              });
+                                              return;
+                                            }
+                                            updateBot(bot.id, {
+                                              sandbox_tier: nextTier,
                                             });
-                                            return;
-                                          }
-                                          updateBot(bot.id, {
-                                            sandbox_tier: nextTier,
-                                          });
-                                        }}
-                                      >
-                                        <SelectTrigger>
-                                          <SelectValue />
-                                        </SelectTrigger>
-                                        <SelectContent>
-                                          <SelectItem value="native">
-                                            {t("settings.sandboxNativeShort")}
-                                          </SelectItem>
-                                          <SelectItem value="local">
-                                            {t("settings.sandboxLocalShort")}
-                                          </SelectItem>
-                                        </SelectContent>
-                                      </Select>
-                                    </div>
+                                          }}
+                                        >
+                                          <SelectTrigger>
+                                            <SelectValue />
+                                          </SelectTrigger>
+                                          <SelectContent>
+                                            <SelectItem value="native">
+                                              {t("settings.sandboxNativeShort")}
+                                            </SelectItem>
+                                            <SelectItem value="local">
+                                              {t("settings.sandboxLocalShort")}
+                                            </SelectItem>
+                                          </SelectContent>
+                                        </Select>
+                                      </div>
+                                    )}
                                   </div>
 
                                   {bot.driver !== "mock" && (() => {
@@ -3888,7 +3861,7 @@ export function SettingsDialog({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  disabled={saving || uploading}
+                  disabled={saving}
                   onClick={handleReset}
                 >
                   {t("settings.reset")}
@@ -3900,7 +3873,6 @@ export function SettingsDialog({
                   disabled={
                     !hasToken ||
                     saving ||
-                    uploading ||
                     anyTrackerKeyBlocked ||
                     anyBotModelInvalid
                   }

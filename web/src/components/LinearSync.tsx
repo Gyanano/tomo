@@ -1,3 +1,4 @@
+import { isImeKey } from "@/lib/utils";
 import { useCallback, useEffect, useState } from "react";
 import type { LinearSyncProject, LinearSyncView } from "@/lib/types";
 import { fetchLinearSync, setLinearSync } from "@/lib/api";
@@ -157,7 +158,7 @@ function NameField({
       onChange={(e) => setName(e.target.value.replace(/[[\]]/g, ""))}
       onBlur={() => name.trim() !== project.name && onSave(name.trim())}
       onKeyDown={(e) => {
-        if (e.key === "Enter" && !e.nativeEvent.isComposing) e.currentTarget.blur();
+        if (e.key === "Enter" && !isImeKey(e)) e.currentTarget.blur();
       }}
       className="h-7 w-32 text-[11px]"
     />

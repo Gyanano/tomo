@@ -1,4 +1,4 @@
-import { isWindows } from "@/lib/desktop";
+import { isWindows, shortcut } from "@/lib/desktop";
 import { ConversationEmptyState } from "./ai/conversation";
 import { TomoLogo } from "./TomoLogo";
 import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
@@ -752,7 +752,7 @@ export function Composer({
                         ? onStop
                           ? t("chat.stop")
                           : t("composer.launching")
-                        : t("composer.runShortcut")
+                        : t("composer.runShortcut", { key: shortcut("Enter") })
                   }
                 >
                   <span>

@@ -166,7 +166,11 @@ line = b"\r\n" if WINDOWS else b"\n"
 (REPO / "package.json").write_text(json.dumps({"name": "demo", "version": "1.0.0", "scripts": {"test": "node test.js"}}))
 (REPO / "test.js").write_text("require('fs').accessSync('package.json'); console.log('checked');\n")
 git("add", "-A")
+# A link that Git knows of. Windows may not be allowed to make one on disk.
+link = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=REPO, input="说明.md".encode(), capture_output=True)
+git("update-index", "--add", "--cacheinfo", f"120000,{link.stdout.decode().strip()},link.md")
 git("commit", "-m", "start")
+git("checkout", "--", ".")
 
 package = ROOT / "engine"
 package.mkdir()

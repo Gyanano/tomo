@@ -23,6 +23,16 @@ import { CodeBlock } from "./code-block";
 
 export { stripMarkdown } from "@/lib/markdown";
 
+/** The path in a `file:` address. Before the letter of a Windows drive stands a slash. */
+function pathOf(url: string): string {
+  const path = url.replace(/^file:\/\//, "").replace(/^\/(?=[A-Za-z]:)/, "");
+  try {
+    return decodeURIComponent(path);
+  } catch {
+    return path;
+  }
+}
+
 export function MessageDivider({ children }: { children: ReactNode }) {
   return (
     <div className="flex w-full items-center gap-3 py-1">
@@ -249,7 +259,7 @@ function renderInline(text: string): ReactNode[] {
           return (
             <code
               key={idx}
-              title={tok.url.replace(/^file:\/\//, "")}
+              title={pathOf(tok.url)}
               className="rounded border border-border bg-bg-elevated px-1 py-0.5 font-mono text-[0.85em] text-fg"
             >
               {tok.text.replace(/^`|`$/g, "")}

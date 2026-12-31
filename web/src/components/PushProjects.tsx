@@ -1,3 +1,4 @@
+import { basename } from "@/lib/utils";
 import { useEffect, useState } from "react";
 import { fetchRemotes } from "@/lib/api";
 import { projectLabel } from "@/lib/humanize";
@@ -18,7 +19,7 @@ export function PushProjects({ token, chosen, disabled, onChange }: {
     fetchRemotes(token).then(setRemotes, () => setRemotes({}));
   }, [token]);
   const paths = Object.keys(remotes ?? {});
-  const projects = paths.map((repo_path) => ({ repo_path, name: repo_path.slice(repo_path.lastIndexOf("/") + 1) }));
+  const projects = paths.map((repo_path) => ({ repo_path, name: basename(repo_path) }));
   return (
     <section
       data-testid="push-projects"

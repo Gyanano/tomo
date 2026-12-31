@@ -773,6 +773,35 @@ pub fn materialize_frozen_tree(
         }
     }
 
+    // Without special rights Windows makes no symbolic links, and its `tar` reads names in the old
+    // code page of the system. Git writes the files itself there, and links as small text files.
+    if cfg!(windows) {
+        let tmp = tempfile::TempDir::new()?;
+        let index = tmp.path().join("index");
+        let prefix = format!("--prefix={}/", ade_proto::os::with_slashes(dest_dir));
+        for args in [vec!["read-tree", frozen_tree_oid], vec!["checkout-index", "-a", "-f", &prefix]] {
+            let out = ade_proto::os::git()
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_INDEX_FILE", &index)
+                .current_dir(repo_dir)
+                .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false"])
+                .args(["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"])
+                .args(["-c", ade_proto::os::git_autocrlf()])
+                .args(&args)
+                .output()?;
+            if !out.status.success() {
+                return Err(WorkspaceError::GitFailed {
+                    cmd: format!("git {}", args[0]),
+                    stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                });
+            }
+        }
+        return Ok(());
+    }
+
     // Stream `git archive --format=tar` into `tar -x -C dest_dir` (no shell interpolation).
     let archive_out = run_safe_git(
         repo_dir,

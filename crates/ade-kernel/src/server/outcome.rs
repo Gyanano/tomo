@@ -136,7 +136,7 @@ pub(super) async fn run(
                             let output =
                                 super::team::run_host_command(&state, attempt_id, &cmd.command).await;
                             format!(
-                                "The user approved your command and TOMO ran it outside the sandbox.\nCommand: {}\nResult: {output}\nContinue the task.",
+                                "The user approved your command and TOMO ran it on the computer of the user.\nCommand: {}\nResult: {output}\nContinue the task.",
                                 cmd.command
                             )
                         } else {

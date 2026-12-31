@@ -22,7 +22,7 @@ import {
   resolveModelContextWindow,
 } from "@/lib/models";
 import type { ReasoningEffort } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, isImeKey } from "@/lib/utils";
 
 interface BotModelPickerProps {
   driver: string;
@@ -154,7 +154,7 @@ export function BotModelPicker({
             if (commitMode === "blur") commitDraft();
           }}
           onKeyDown={(e) => {
-            if (commitMode === "blur" && e.key === "Enter") {
+            if (commitMode === "blur" && e.key === "Enter" && !isImeKey(e)) {
               e.preventDefault();
               (e.target as HTMLInputElement).blur();
             }

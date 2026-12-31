@@ -227,6 +227,9 @@ pub(super) struct WatchRequest {
     pub(super) has: BTreeMap<String, String>,
     /// Without news, the answer may take a while.
     pub(super) wait: bool,
+    /// How the caller gets here.
+    #[serde(default)]
+    pub(super) route: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -310,6 +313,7 @@ async fn watch(
     let (id, _) = known(&serving, &caller)?;
     let devices = &pool.main_chats.devices;
     devices.learn(&id, &clean(req.card));
+    devices.reached_by(&id, req.route.as_deref());
     if devices.condition(&id).state == LinkState::Offline {
         // It is back, so the way there is worth another look.
         devices.changed.notify_waiters();

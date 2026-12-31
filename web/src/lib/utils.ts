@@ -5,6 +5,15 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/**
+ * True while an input method is choosing words. Enter then confirms the choice and does nothing
+ * else. WebKit ends the choice before it reports that Enter, with only the key code 229 left as a
+ * sign; Chromium still says `isComposing`.
+ */
+export function isImeKey(e: { nativeEvent: KeyboardEvent }): boolean {
+  return e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229;
+}
+
 export function basename(p: string): string {
   if (!p) return "repository";
   const clean = p.replace(/[/\\]+$/, "");
@@ -56,17 +65,12 @@ function scanArgs(raw: string): { args: string[]; unclosed: boolean } {
   // Tracks quoted empties so that `""` survives as an argument.
   let started = false;
   let quote: "'" | '"' | null = null;
-  let escaping = false;
 
   for (let i = 0; i < raw.length; i++) {
     const ch = raw[i];
-    if (escaping) {
-      cur += ch;
-      escaping = false;
-      continue;
-    }
-    if (ch === "\\" && quote !== "'") {
-      escaping = true;
+    // Only before a quote or a space, so that Windows paths and patterns keep their backslashes.
+    if (ch === "\\" && quote !== "'" && /["'\s]/.test(raw[i + 1] ?? "")) {
+      cur += raw[++i];
       started = true;
       continue;
     }
@@ -97,15 +101,15 @@ function scanArgs(raw: string): { args: string[]; unclosed: boolean } {
   if (started) {
     args.push(cur);
   }
-  return { args, unclosed: quote !== null || escaping };
+  return { args, unclosed: quote !== null };
 }
 
-/** Splits a command line on whitespace, honoring quotes and backslash escapes. No shell expansion. */
+/** Splits a command line on whitespace, honoring quotes and `\\` before a quote or a space. No shell expansion. */
 export function parseArgs(raw: string): string[] {
   return scanArgs(raw).args;
 }
 
-/** True when `raw` ends inside a quote or right after a backslash. */
+/** True when `raw` ends inside a quote. */
 export function hasUnclosedQuote(raw: string): boolean {
   return scanArgs(raw).unclosed;
 }
@@ -114,10 +118,8 @@ export function formatArgs(args: string[]): string {
   return args
     .map((arg) => {
       if (!arg) return '""';
-      if (/[\s"'\\]/.test(arg)) {
-        return `"${arg.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
-      }
-      return arg;
+      if (!/[\s"']/.test(arg)) return arg;
+      return arg.includes("'") ? `"${arg.replace(/"/g, '\\"')}"` : `'${arg}'`;
     })
     .join(" ");
 }

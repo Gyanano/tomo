@@ -28,7 +28,7 @@ import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import type { PluginProps, PluginStorage } from "../registry";
 import { ImportDialog, type Pair } from "./ImportDialog";
-import { examples, Preview, type Suggestion } from "./Preview";
+import { Preview, type Suggestion } from "./Preview";
 
 const statuses = ["pending", "accepted", "dismissed"] as const;
 type Status = (typeof statuses)[number];
@@ -192,25 +192,17 @@ export function UiReviewWorkbench({ host }: PluginProps) {
   const onDispatch = host.dispatch;
   const { t } = useI18n();
   const [filter, setFilter] = useState<(typeof filters)[number]>("all");
-  const [selected, setSelected] = useState<string>(examples[0][0]);
+  const [selected, setSelected] = useState("");
   const [curtain, setCurtain] = useState(false);
   const [state, setState] = useState(() => readStatuses(host.storage));
   const [imports, setImports] = useState<{ id: string; pair: Pair }[]>([]);
-  const items: Suggestion[] = [
-    ...imports.map(({ id, pair }) => ({
-      id,
-      pair,
-      title: pair.after.name,
-      path: pair.before.name + " → " + pair.after.name,
-      reason: t("review.custom"),
-    })),
-    ...examples.map(([id, file, title, why]) => ({
-      id,
-      title: t(title),
-      path: "web/src/components/" + file + ".tsx",
-      reason: t(why),
-    })),
-  ];
+  const items: Suggestion[] = imports.map(({ id, pair }) => ({
+    id,
+    pair,
+    title: pair.after.name,
+    path: pair.before.name + " → " + pair.after.name,
+    reason: t("review.custom"),
+  }));
   const statusOf = (id: string) => state[id] ?? "pending";
   const visible = items.filter(
     (item) => filter === "all" || statusOf(item.id) === filter,
@@ -311,7 +303,7 @@ export function UiReviewWorkbench({ host }: PluginProps) {
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           {!panelOpen && toggle}
           <h2 className="break-words [overflow-wrap:anywhere] text-lg font-semibold tracking-tight">
-            {item?.title ?? t("review.empty")}
+            {item?.title ?? t("review.name")}
           </h2>
           {item && <StatusBadge status={statusOf(item.id)} />}
         </div>
@@ -402,7 +394,6 @@ export function UiReviewWorkbench({ host }: PluginProps) {
                       t("review.name") + " · " + item.title,
                       item.path,
                       item.reason,
-                      t("review.criteria"),
                     ].join("\n"),
                   );
                 }}
@@ -414,9 +405,9 @@ export function UiReviewWorkbench({ host }: PluginProps) {
           </div>
         </>
       ) : (
-        <Button className="m-auto" onClick={() => setFilter("all")}>
-          {t("review.all")}
-        </Button>
+        <p className="m-auto max-w-xs px-6 text-center text-xs leading-relaxed text-fg-muted">
+          {t(items.length ? "review.empty" : "review.nothing")}
+        </p>
       )}
     </main>
   );

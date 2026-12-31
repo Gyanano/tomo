@@ -55,8 +55,9 @@ export const plugins: readonly PluginDescriptor[] = [
     source: "builtin",
     capabilities: ["dispatch", "storage", "fileImport"],
     icon: Columns,
-    defaultEnabled: true,
-    defaultPinned: true,
+    // It only compares two pictures so far, and no task comes out of it by itself.
+    defaultEnabled: false,
+    defaultPinned: false,
     component: UiReviewWorkbench,
   },
 ];

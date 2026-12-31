@@ -392,7 +392,7 @@ pub(super) async fn request_host_command(
     let ask = serde_json::json!({
         "question": request.reason,
         "options": [
-            { "id": APPROVE_OPTION, "label": "Run it", "effect": format!("TOMO runs the command on this {}.", ade_proto::os::COMPUTER) },
+            { "id": APPROVE_OPTION, "label": "Run it", "effect": format!("TOMO runs the command on this {}{}.", ade_proto::os::COMPUTER, if cfg!(windows) { ", in PowerShell" } else { "" }) },
             { "id": "deny", "label": "Do not run it", "effect": "The Bot looks for another way." }
         ],
     });
@@ -462,7 +462,11 @@ pub(super) fn lead_guide(uses_helper: bool) -> String {
     } else {
         "They are MCP tools of the server `tomo-worker-bridge`.".to_string()
     };
-    let installer = if cfg!(windows) { "winget" } else { "Homebrew" };
+    let (installer, where_it_runs) = if cfg!(windows) {
+        ("winget", "that installs software or changes the computer; Windows PowerShell 5.1 runs it, so join commands with `;`, not `&&`")
+    } else {
+        ("Homebrew", "that must run outside the sandbox")
+    };
     format!(
         "<tomo_team>\n\
          You lead this task inside TOMO. Decide yourself how to work: do small work directly, and \
@@ -475,8 +479,8 @@ pub(super) fn lead_guide(uses_helper: bool) -> String {
          are done; their files are already merged into your workspace then. Give each task its own \
          files to avoid conflicts.\n\
          - ask_teammate: a quick read-only question to one Bot.\n\
-         - request_host_command: ask the user to approve one command that must run outside the \
-         sandbox, such as an install with {installer}. First try an install that needs no approval (npm, \
+         - request_host_command: ask the user to approve one command {where_it_runs}, such as an \
+         install with {installer}. First try an install that needs no approval (npm, \
          pnpm, uv, pip in a virtual environment, cargo).\n\
          - ask_human: only for a decision that is really the user's.\n\
          - hand_over_files: give back results that are no code of the project, such as a video or \

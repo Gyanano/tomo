@@ -1112,11 +1112,12 @@ async fn open_repository(
 }
 
 #[tauri::command]
-async fn pick_repository_folder(app: AppHandle) -> Result<Option<String>, String> {
+async fn pick_repository_folder(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
     let (tx, rx) = oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("Open Repository")
+    let dialog = window.dialog().file().set_title("Open Repository");
+    #[cfg(windows)]
+    let dialog = dialog.set_parent(&window);
+    dialog
         .pick_folder(move |folder| {
             let selected = folder
                 .and_then(|fp| fp.into_path().ok())
@@ -1260,12 +1261,37 @@ fn set_webview_zoom(window: tauri::WebviewWindow, factor: f64) -> Result<(), Str
         .map_err(|e| format!("set_zoom failed: {e}"))
 }
 
+const DOT: u32 = 16;
+
+/// Pixels of a red dot.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn red_dot() -> Vec<u8> {
+    let half = f64::from(DOT) / 2.0;
+    let at = |n: u32| f64::from(n) + 0.5 - half;
+    let cover = |x, y| (half - at(x).hypot(at(y))).clamp(0.0, 1.0);
+    (0..DOT)
+        .flat_map(|y| (0..DOT).map(move |x| (x, y)))
+        .flat_map(|(x, y)| [229, 72, 77, (cover(x, y) * 255.0) as u8])
+        .collect()
+}
+
+/// The title bar of Windows follows the theme of the page.
+#[tauri::command]
+fn set_titlebar_theme(window: tauri::WebviewWindow, dark: Option<bool>) -> Result<(), String> {
+    let theme = dark.map(|dark| if dark { tauri::Theme::Dark } else { tauri::Theme::Light });
+    window.set_theme(theme).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn set_dock_badge(window: tauri::WebviewWindow, count: u32) -> Result<(), String> {
     let badge = if count == 0 { None } else { Some(count as i64) };
-    if cfg!(windows) {
-        return Ok(());
+    #[cfg(windows)]
+    {
+        // The taskbar takes a small picture instead of a number.
+        let dot = badge.map(|_| tauri::image::Image::new_owned(red_dot(), DOT, DOT));
+        return window.set_overlay_icon(dot).map_err(|e| format!("set_overlay_icon failed: {e}"));
     }
+    #[cfg(not(windows))]
     window
         .set_badge_count(badge)
         .map_err(|e| format!("set_badge_count failed: {e}"))
@@ -1448,6 +1474,7 @@ fn main() {
             pick_repository_folder,
             remove_recent_repo,
             set_dock_badge,
+            set_titlebar_theme,
             set_webview_zoom,
             open_external_link,
             send_desktop_notification

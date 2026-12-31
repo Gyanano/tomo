@@ -113,8 +113,8 @@ pub fn validate_extra_writable_dir_with_repo(
         return Err("path must be an existing directory".to_string());
     }
     let canon_norm = strip_macos_data_prefix(&canon);
-    if canon_norm == Path::new("/") {
-        return Err("root directory '/' is forbidden".to_string());
+    if canon_norm.parent().is_none() {
+        return Err("a whole disk is forbidden".to_string());
     }
     if canon
         .components()

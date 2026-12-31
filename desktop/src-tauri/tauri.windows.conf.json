@@ -12,6 +12,7 @@
         "minHeight": 560,
         "decorations": true,
         "transparent": false,
+        "browserAcceleratorKeys": false,
         "dragDropEnabled": false
       }
     ]

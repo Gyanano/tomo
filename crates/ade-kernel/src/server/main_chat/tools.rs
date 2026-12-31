@@ -279,7 +279,10 @@ fn may_send(pool: &RepoPool, raw: &str) -> Result<PathBuf, String> {
     }
     let mut closed = canonical_settings_deny_paths(&pool.settings_path);
     if let Some(home) = std::env::var_os("HOME").and_then(|h| ade_proto::os::canonicalize(h).ok()) {
-        for private in [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", "Library/Keychains", "Library/Cookies"] {
+        for private in [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", "Library/Keychains", "Library/Cookies",
+            "_netrc", "AppData/Roaming/GitHub CLI", "AppData/Roaming/gcloud", "AppData/Roaming/Microsoft/Credentials",
+            "AppData/Roaming/Microsoft/Protect", "AppData/Local/Microsoft/Credentials", "AppData/Local/Google/Chrome/User Data",
+            "AppData/Local/Microsoft/Edge/User Data", "AppData/Roaming/Mozilla/Firefox/Profiles"] {
             closed.push(home.join(private));
         }
     }
@@ -697,6 +700,9 @@ impl Tools {
         };
         if !wanted.files.is_empty() {
             return Err("`files` is only for a Bot on another device; name the paths in the prompt instead".to_string());
+        }
+        if cfg!(windows) && plan.is_some_and(|p| p.outside) {
+            return Err("someone else wrote this ticket, and a task from outside needs a system sandbox, which Windows does not have. The user can put the work into their own words, or a Bot on a Mac can take it".to_string());
         }
         let project = wanted.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
         let (entry, prompt) = match project {

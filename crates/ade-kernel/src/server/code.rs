@@ -88,6 +88,16 @@ pub(super) fn is_pushed(repo: &Path) -> bool {
     matches!((oid(repo, &target), oid(repo, &there)), (Some(here), Some(there)) if contains(repo, &there, &here))
 }
 
+/// The `ssh` that the user chose for Git, for example the one of a password manager. It must not ask
+/// anything. A choice in the project itself does not count, because others may have written it.
+fn ssh_command() -> String {
+    let mut cmd = ade_proto::os::git();
+    cmd.args(["config", "--global", "--get", "core.sshCommand"]);
+    let own = cmd.output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let known = own.contains("ssh") && !own.contains("plink");
+    format!("{} -oBatchMode=yes", if known { &own } else { "ssh" })
+}
+
 /// Runs Git with the user's own setup, for a remote.
 pub(super) async fn net(settings: &UserSettings, dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut env: BTreeMap<String, String> = if settings.auto_system_proxy {
@@ -103,7 +113,7 @@ pub(super) async fn net(settings: &UserSettings, dir: &Path, args: &[&str]) -> R
     cmd.envs(env)
         .env("PATH", ade_harness::effective_tool_path())
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes")
+        .env("GIT_SSH_COMMAND", ssh_command())
         .env("GIT_ALLOW_PROTOCOL", if file_remotes() { "https:ssh:file" } else { "https:ssh" })
         .env("LC_ALL", "C")
         .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0"])
@@ -152,6 +162,15 @@ pub(super) fn unpack(repo: &Path, file: &Path, prefix: &str) -> Result<(), Strin
     local(repo, &["fetch", "-q", "--no-tags", "--force", file.as_ref(), &format!("refs/*:{prefix}/*")])
 }
 
+/// Files of a commit that cannot exist on this computer.
+pub(super) fn impossible_files(repo: &Path, commit: &str) -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let all = read(repo, &["ls-tree", "-r", "-z", "--name-only", commit]).unwrap_or_default();
+    ade_proto::os::names_windows_refuses(all.split('\0').filter(|p| !p.is_empty()))
+}
+
 /// Newest commits of all branches, to tell another device what need not be sent.
 pub(super) fn tips(repo: &Path) -> Vec<String> {
     let list = read(repo, &["for-each-ref", "--count=60", "--sort=-committerdate", "--format=%(objectname)", "refs/heads", "refs/remotes", "refs/tomo"]);
@@ -169,7 +188,13 @@ pub(super) fn move_branch(repo: &Path, target: &str, old: Option<&str>, new: &st
         Some(old) => {
             sync_checked_out_branch_after_cas(repo, target, old, new).map_err(|e| e.to_string())?;
         }
-        None => local(repo, &["reset", "-q", "--hard"])?,
+        None => {
+            if let Err(e) = local(repo, &["reset", "-q", "--hard"]) {
+                // Without its files the branch would look finished to the next try.
+                let _ = local(repo, &["update-ref", "-d", target, new]);
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }

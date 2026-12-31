@@ -68,7 +68,7 @@ export interface PluginHostState {
 
 export function usePluginHost(): PluginHostState {
   const [prefs, setPrefs] = usePreferences<Record<string, boolean>>(
-    "tomo.plugins.v1",
+    "tomo.plugins.v2",
     DEFAULT_PLUGIN_PREFS,
   );
   const [activePluginId, setActivePluginId] = useState<string | null>(null);

@@ -50,8 +50,85 @@ impl PresenceVerifier for NoPresence {
 pub fn platform_verifier() -> Arc<dyn PresenceVerifier> {
     #[cfg(all(target_os = "macos", not(test)))]
     return Arc::new(macos::LocalAuthentication);
-    #[cfg(not(all(target_os = "macos", not(test))))]
+    #[cfg(all(windows, not(test)))]
+    return Arc::new(hello::WindowsHello);
+    #[cfg(not(all(any(target_os = "macos", windows), not(test))))]
     Arc::new(NoPresence)
+}
+
+/// Windows Hello: face, fingerprint or the PIN of the account.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+mod hello {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use ade_policy::{PresenceAttestation, PresenceProvider};
+    use windows::core::{factory, HSTRING};
+    use windows::Security::Credentials::UI::{
+        UserConsentVerificationResult as Answer, UserConsentVerifier, UserConsentVerifierAvailability,
+    };
+    use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows_future::IAsyncOperation;
+
+    use super::{PresenceFailure, PresenceVerifier};
+
+    pub struct WindowsHello;
+
+    /// Asks on top of the window of TOMO, which the human has just clicked in.
+    fn ask(reason: &HSTRING) -> windows::core::Result<IAsyncOperation<Answer>> {
+        let mut owner = 0;
+        // SAFETY: plain calls without pointers that outlive them; the window handle is only passed on.
+        unsafe {
+            let window = GetForegroundWindow();
+            GetWindowThreadProcessId(window, Some(&mut owner));
+            if owner == std::process::id() {
+                let verifier = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
+                return verifier.RequestVerificationForWindowAsync(window, reason);
+            }
+        }
+        UserConsentVerifier::RequestVerificationAsync(reason)
+    }
+
+    impl PresenceVerifier for WindowsHello {
+        fn is_available(&self) -> bool {
+            let state = UserConsentVerifier::CheckAvailabilityAsync().and_then(|asked| asked.join());
+            state.is_ok_and(|s| s == UserConsentVerifierAvailability::Available)
+        }
+
+        fn confirm(
+            &self,
+            nonce: u128,
+            reason: &str,
+            timeout: Duration,
+        ) -> Result<PresenceAttestation, PresenceFailure> {
+            if !self.is_available() {
+                return Err(PresenceFailure::Unavailable);
+            }
+            let asked = ask(&HSTRING::from(reason)).map_err(|_| PresenceFailure::Unavailable)?;
+            let (answer, answered) = mpsc::channel();
+            let waiting = asked.clone();
+            std::thread::spawn(move || {
+                let _ = answer.send(waiting.join());
+            });
+            let outcome = answered.recv_timeout(timeout);
+            if outcome.is_err() {
+                let _ = asked.Cancel();
+            }
+            match outcome {
+                Ok(Ok(Answer::Verified)) => Ok(PresenceAttestation {
+                    provider: PresenceProvider::LocalOs,
+                    nonce,
+                    cached: false,
+                }),
+                Ok(Ok(Answer::DeviceNotPresent | Answer::NotConfiguredForUser | Answer::DisabledByPolicy)) => {
+                    Err(PresenceFailure::Unavailable)
+                }
+                _ => Err(PresenceFailure::Denied),
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

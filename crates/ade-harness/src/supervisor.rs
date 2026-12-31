@@ -112,7 +112,7 @@ fn process_start_stamp(pid: u32) -> Result<String, HarnessError> {
 /// Process trees on Windows: a job holds a process with everything it starts, and ends them all
 /// when it is closed.
 #[cfg(windows)]
-mod job {
+pub(crate) mod job {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
     use windows_sys::Win32::Foundation::{FILETIME, STILL_ACTIVE};
@@ -394,15 +394,45 @@ const MACOS_APP_EDITORS: &[(&str, &str)] = &[
     ("orca", "Orca"),
 ];
 
-const CLI_EDITORS: &[(&str, &str, &str)] = &[
-    ("cli-code", "VS Code (CLI)", "code"),
-    ("cli-cursor", "Cursor (CLI)", "cursor"),
-    ("cli-zed", "Zed (CLI)", "zed"),
-    ("cli-windsurf", "Windsurf (CLI)", "windsurf"),
-    ("cli-subl", "Sublime Text (CLI)", "subl"),
-    ("cli-nvim", "Neovim (CLI)", "nvim"),
-    ("cli-vim", "Vim (CLI)", "vim"),
-];
+/// Editors that a command starts. A terminal editor shows nothing without a terminal, which TOMO
+/// does not open on Windows.
+const CLI_EDITORS: &[(&str, &str, &str)] = if cfg!(windows) {
+    &[
+        ("cli-code", "VS Code", "code"),
+        ("cli-cursor", "Cursor", "cursor"),
+        ("cli-zed", "Zed", "zed"),
+        ("cli-windsurf", "Windsurf", "windsurf"),
+        ("cli-webstorm", "WebStorm", "webstorm"),
+        ("cli-rustrover", "RustRover", "rustrover"),
+        ("cli-subl", "Sublime Text", "subl"),
+    ]
+} else {
+    &[
+        ("cli-code", "VS Code (CLI)", "code"),
+        ("cli-cursor", "Cursor (CLI)", "cursor"),
+        ("cli-zed", "Zed (CLI)", "zed"),
+        ("cli-windsurf", "Windsurf (CLI)", "windsurf"),
+        ("cli-subl", "Sublime Text (CLI)", "subl"),
+        ("cli-nvim", "Neovim (CLI)", "nvim"),
+        ("cli-vim", "Vim (CLI)", "vim"),
+    ]
+};
+
+/// Where installers on Windows put the commands of editors, whether or not they are on the `PATH`.
+fn windows_editor_dirs() -> Vec<PathBuf> {
+    [
+        ("LOCALAPPDATA", "Programs/Microsoft VS Code/bin"),
+        ("ProgramFiles", "Microsoft VS Code/bin"),
+        ("LOCALAPPDATA", "Programs/cursor/resources/app/bin"),
+        ("LOCALAPPDATA", "Programs/Windsurf/bin"),
+        ("LOCALAPPDATA", "Programs/Zed/bin"),
+        ("LOCALAPPDATA", "JetBrains/Toolbox/scripts"),
+        ("ProgramFiles", "Sublime Text"),
+    ]
+    .into_iter()
+    .filter_map(|(base, rel)| Some(PathBuf::from(std::env::var_os(base)?).join(rel)))
+    .collect()
+}
 
 fn canonical_editor_binary(path: &Path) -> Option<String> {
     if !is_executable_file(path) {
@@ -447,11 +477,12 @@ fn find_cli_editor_command_in(
 }
 
 fn find_cli_editor_command(bin: &str) -> Option<String> {
-    find_cli_editor_command_in(
-        bin,
-        Some(std::ffi::OsStr::new(&crate::sandbox::effective_tool_path())),
-        std::env::var_os("HOME").as_deref(),
-    )
+    let mut path = std::ffi::OsString::from(crate::sandbox::effective_tool_path());
+    if cfg!(windows) {
+        let dirs = std::env::split_paths(&path).chain(windows_editor_dirs()).collect::<Vec<_>>();
+        path = std::env::join_paths(dirs).unwrap_or(path);
+    }
+    find_cli_editor_command_in(bin, Some(&path), std::env::var_os("HOME").as_deref())
 }
 
 fn resolve_editor_executable(bin: &str) -> Result<PathBuf, HarnessError> {
@@ -487,7 +518,7 @@ fn resolve_editor_executable(bin: &str) -> Result<PathBuf, HarnessError> {
             return Ok(PathBuf::from(resolved));
         }
         return Err(HarnessError::Process(format!(
-            "editor binary '{bin}' not found in absolute PATH dirs or ~/.local/bin"
+            "editor binary '{bin}' was not found on this computer. Install it, or set its full path in the settings"
         )));
     }
     Err(HarnessError::Process(format!(

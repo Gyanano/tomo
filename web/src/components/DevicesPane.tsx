@@ -40,7 +40,7 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
 import { isWindows } from "@/lib/desktop";
-import { copyText } from "@/lib/utils";
+import { copyText, isImeKey } from "@/lib/utils";
 
 const LOOK_MS = 2_000;
 
@@ -68,6 +68,7 @@ export function DeviceIcon({ os, className }: { os: string; className?: string }
 export function deviceState(t: TranslateFn, device: PairedDevice): string {
   switch (device.state) {
     case "online":
+      if (device.their_route && device.route && device.their_route !== device.route) return t("devices.online");
       return t(
         device.route === "lan"
           ? "devices.onlineLan"
@@ -140,7 +141,7 @@ export function DevicesPane({ token, disabled }: { token: string | null; disable
               onChange={(e) => setName(e.target.value)}
               onBlur={rename}
               onKeyDown={(e) => {
-                if (e.key === "Enter") e.currentTarget.blur();
+                if (e.key === "Enter" && !isImeKey(e)) e.currentTarget.blur();
               }}
               className="h-8 w-56 text-xs"
             />
@@ -174,6 +175,12 @@ export function DevicesPane({ token, disabled }: { token: string | null; disable
                   <div className="truncate text-[11px] text-fg-muted">
                     {t("devices.bots", { count: device.bots.length })}
                   </div>
+                  {device.state === "online" && device.route !== device.their_route && (
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-fg-muted">
+                      {device.route === "tailscale" && device.their_route === "lan" && t("devices.theirWall")}
+                      {device.route === "lan" && device.their_route === "tailscale" && t("devices.ownWall")}
+                    </div>
+                  )}
                 </div>
                 <Badge variant={device.state === "online" ? "ok" : device.state === "connecting" ? "neutral" : "warn"}>
                   {deviceState(t, device)}

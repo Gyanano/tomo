@@ -96,6 +96,9 @@ import {
   setDockBadge,
   setWebviewZoom,
   isWindows,
+  drawsTitlebar,
+  setTitlebarTheme,
+  shortcut,
 } from "@/lib/desktop";
 import {
   LANG_STORAGE_KEY,
@@ -131,7 +134,7 @@ import {
   getPrimaryAttemptId,
   isTerminalState,
 } from "@/lib/selectors";
-import { basename, cn } from "@/lib/utils";
+import { basename } from "@/lib/utils";
 import { TooltipProvider, Tip } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -533,6 +536,7 @@ export function App() {
     const root = document.documentElement;
     root.classList.remove("dark", "light");
     root.classList.add(resolvedTheme);
+    void setTitlebarTheme(themeMode === "system" ? "system" : resolvedTheme);
     try {
       window.localStorage.setItem(THEME_STORAGE_KEY, themeMode);
     } catch {
@@ -788,8 +792,14 @@ export function App() {
   // Global keyboard shortcuts: Cmd+K, Cmd+N, Cmd+B, Cmd+,, Cmd+O (desktop)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
       const key = e.key.toLowerCase();
+      // The menu has this one on macOS.
+      if (e.shiftKey && key === "d" && isWindows) {
+        e.preventDefault();
+        setInspectorOpen((prev) => !prev);
+      }
+      if (e.shiftKey) return;
       if (key === "k") {
         e.preventDefault();
         setSettingsOpen(false);
@@ -1212,8 +1222,8 @@ export function App() {
 
   // Drawers start below the title bar, because the window buttons of macOS lie on top of it.
   useEffect(() => {
-    document.documentElement.style.setProperty("--titlebar-height", isTauri ? "38px" : "0px");
-  }, [isTauri]);
+    document.documentElement.style.setProperty("--titlebar-height", drawsTitlebar ? "38px" : "0px");
+  }, []);
 
   // Prevent dropping files outside the composer from navigating the webview away.
   useEffect(() => {
@@ -2871,8 +2881,8 @@ export function App() {
       }}
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-bg-base"
     >
-      {/* Compact top utility bar when sidebar is collapsed (browser/mobile only; macOS owns titlebar) */}
-      {!sidebarOpen && !isTauri && (
+      {/* Compact top utility bar when sidebar is collapsed (on macOS the title bar has these buttons) */}
+      {!sidebarOpen && !drawsTitlebar && (
         <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border bg-bg-surface px-3">
           <div className="flex items-center gap-1.5" data-no-drag>
             <Tip label={t("sidebar.expand")} side="bottom">
@@ -2895,7 +2905,7 @@ export function App() {
             </Button>
           </div>
           <div className="flex items-center gap-1" data-no-drag>
-            <Tip label={t("sidebar.paletteShortcut")} side="bottom">
+            <Tip label={t("sidebar.paletteShortcut", { key: shortcut("K") })} side="bottom">
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -3389,15 +3399,11 @@ export function App() {
           </div>
         ) : (
           <div className="flex h-full w-full flex-col overflow-hidden bg-bg-base text-fg">
-            {isTauri && (
+            {drawsTitlebar && (
               <header
                 data-tauri-drag-region
                 data-testid="macos-titlebar"
-                className={cn(
-                  "flex h-[var(--titlebar-height)] w-full shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-bg-surface/95 pr-3",
-                  // The window buttons of macOS lie on top of this bar.
-                  isWindows ? "pl-3" : "pl-[78px]",
-                )}
+                className="flex h-[var(--titlebar-height)] w-full shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-bg-surface/95 pl-[78px] pr-3"
               >
                 <div className="flex items-center gap-2" data-no-drag>
                   <Tip
@@ -3435,7 +3441,6 @@ export function App() {
             <IconRail
               view={activeView}
               prefs={rail}
-              onOpenPalette={() => setPaletteOpen(true)}
               onPrefs={(next) => {
                 if (next.autoHide !== rail.autoHide)
                   setSidebarOpen(isDesktop && !next.autoHide);

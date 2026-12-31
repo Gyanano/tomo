@@ -1562,7 +1562,7 @@ fn package_json_dir_for_recipe(
     let base = Path::new(&recipe.program)
         .file_name()
         .and_then(|n| n.to_str())
-        .map(|s| s.to_ascii_lowercase());
+        .map(ade_proto::os::program_name);
     let Some(base) = base else {
         return Ok(None);
     };

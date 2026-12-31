@@ -4,7 +4,7 @@ description: Save durable facts, topic notes, and deliverables in your own bot w
 ---
 # Memory
 
-Your workspace is `$TOMO_BOT_HOME`. It persists across tasks and stays outside the repository.
+Your workspace is the folder that the environment variable `TOMO_BOT_HOME` names (`$env:TOMO_BOT_HOME` in PowerShell). It persists across tasks and stays outside the repository.
 
 - `MEMORY.md`: durable facts loaded into every turn (about the first 4000 characters). Keep it short.
 - `memory/<topic>.md`: detailed notes on one topic. Read them when needed.

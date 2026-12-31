@@ -919,6 +919,12 @@ async fn receive(
         return Ok(Err(code::tips(&dir)));
     }
 
+    let impossible = code::impossible_files(&dir, start);
+    if !impossible.is_empty() {
+        let some = impossible.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        return Err(format!("Windows allows no files with these names: {some}"));
+    }
+
     // 3. The branch that the task starts from.
     let now = code::oid(&dir, &order.branch);
     let fits = match &now {

@@ -355,10 +355,10 @@ fn plain_python_tests(ws: &Path) -> Option<String> {
     stdlib.sort();
     if scripts.is_empty() {
         let (dir, _) = stdlib.first()?;
-        return Some(format!("python3 -m unittest discover -s {dir}"));
+        return Some(format!("{} -m unittest discover -s {dir}", ade_proto::os::python()));
     }
     // Discovery would also import the scripts, whose dependencies are missing here.
-    scripts.extend(stdlib.iter().map(|(dir, name)| format!("python3 -m unittest {dir}/{name}")));
+    scripts.extend(stdlib.iter().map(|(dir, name)| format!("{} -m unittest {dir}/{name}", ade_proto::os::python())));
     Some(scripts.join(" && "))
 }
 
@@ -367,7 +367,12 @@ pub fn detect_workspace_check(ws: &Path) -> Option<WorkspaceCheck> {
     if ws.join(PROJECT_CHECK).is_file() {
         return Some(WorkspaceCheck {
             install: None,
-            command: format!("bash {PROJECT_CHECK}"),
+            // Git for Windows writes scripts with line ends that `bash` does not take.
+            command: if cfg!(windows) {
+                format!("sed -i 's/\\r$//' {PROJECT_CHECK} && bash {PROJECT_CHECK}")
+            } else {
+                format!("bash {PROJECT_CHECK}")
+            },
         });
     }
     let source = ManifestSource::WorkingTree(ws);
@@ -578,10 +583,10 @@ mod tests {
         assert_eq!(detect_workspace_check(ws).unwrap().command, "node --test");
         std::fs::remove_dir_all(ws.join("tests")).unwrap();
         write("tests/test_a.py", "import unittest\n");
-        let python = "python3 -m unittest discover -s tests";
+        let python = format!("{} -m unittest discover -s tests", ade_proto::os::python());
         assert_eq!(detect_workspace_check(ws).unwrap().command, python);
         write("tests/test_b.py", "# /// script\n# dependencies = []\n# ///\nimport unittest\n");
-        let both = "uv run tests/test_b.py && python3 -m unittest tests/test_a.py";
+        let both = format!("uv run tests/test_b.py && {} -m unittest tests/test_a.py", ade_proto::os::python());
         assert_eq!(detect_workspace_check(ws).unwrap().command, both);
         write(
             "package.json",
@@ -592,7 +597,7 @@ mod tests {
         assert_eq!(build.install.as_deref(), Some("npm install"));
         write(PROJECT_CHECK, "true");
         let own = detect_workspace_check(ws).unwrap();
-        assert_eq!((own.command.as_str(), own.install), ("bash scripts/tomo-check.sh", None));
+        assert!(own.command.ends_with("bash scripts/tomo-check.sh") && own.install.is_none());
     }
 
     fn commands(presets: &[VerifyRecipePreset]) -> Vec<&str> {

@@ -834,7 +834,7 @@ pub fn format_bot_context_prompt(
     }
     if let Some(home) = bot_home_path {
         out.push_str(&format!(
-            "[Bot Workspace]\nYour dedicated workspace directory is `{}` ($TOMO_BOT_HOME).\nStore topical notes in `memory/<topic>.md`, deliverables/reports/images in `artifacts/`, and keep `MEMORY.md` concise.\n[/Bot Workspace]\n\n",
+            "[Bot Workspace]\nYour dedicated workspace directory is `{}` (environment variable TOMO_BOT_HOME).\nStore topical notes in `memory/<topic>.md`, deliverables/reports/images in `artifacts/`, and keep `MEMORY.md` concise.\n[/Bot Workspace]\n\n",
             home.display()
         ));
     }

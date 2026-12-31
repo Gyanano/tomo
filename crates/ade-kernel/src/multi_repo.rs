@@ -1351,7 +1351,8 @@ pub fn resolve_projects_root(raw: &str) -> Result<PathBuf, String> {
     } else {
         trimmed
     };
-    if let Some(rest) = effective.strip_prefix("~/") {
+    let below_home = effective.strip_prefix("~/").or_else(|| effective.strip_prefix("~\\").filter(|_| cfg!(windows)));
+    if let Some(rest) = below_home {
         let home = std::env::var_os("HOME")
             .ok_or_else(|| "HOME environment variable is not set".to_string())?;
         return Ok(PathBuf::from(home).join(rest));
