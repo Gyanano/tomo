@@ -69,6 +69,43 @@ pub fn set_home() {
     }
 }
 
+/// The disk of a file or folder and its number there. It stays the same when the entry is moved, and
+/// a new entry at the same path gets another one. Links are not followed.
+#[cfg(unix)]
+pub fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+pub fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    let file = std::fs::OpenOptions::new().access_mode(0).custom_flags(flags).open(path)?;
+    // SAFETY: the handle stays open during the call, and `facts` has the type the call fills.
+    let facts = unsafe {
+        let mut facts: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(file.as_raw_handle(), &mut facts) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        facts
+    };
+    let number = (u64::from(facts.nFileIndexHigh) << 32) | u64::from(facts.nFileIndexLow);
+    Ok((u64::from(facts.dwVolumeSerialNumber), number))
+}
+
+/// A path below a folder as Git and people write it, with `/`.
+pub fn with_slashes(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
+}
+
 /// Endings of files that Windows can start, best first.
 const PROGRAM_ENDINGS: [&str; 4] = ["exe", "com", "cmd", "bat"];
 

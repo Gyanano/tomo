@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Runs whole tasks through a real server, with a script in place of a paid engine.
+
+    python scripts/smoke-test.py path/to/ade-server
+
+The script is installed with npm like the real engines, so the way TOMO finds and starts programs
+is part of the test. Written for the Windows build; it runs on any system.
+"""
+import json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+
+WINDOWS = os.name == "nt"
+SERVER = os.path.abspath(sys.argv[1])
+ROOT = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="tomo smoke ")))
+HOME = ROOT / "home"
+REPO = ROOT / "演示 项目"
+STRAY = ROOT / "stray.txt"
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+ENGINE = r"""#!/usr/bin/env node
+const fs = require("fs"), { spawn, execFileSync } = require("child_process"), path = require("path");
+const args = process.argv.slice(2), at = args.indexOf("--");
+if (args.includes("--version")) { console.log("9.9.9 (Smoke)"); process.exit(0); }
+const prompt = at >= 0 ? args.slice(at + 1).join(" ") : fs.readFileSync(0, "utf8");
+const out = (o) => console.log(JSON.stringify({ session_id: "11111111-2222-3333-4444-555555555555", ...o }));
+const say = (text) => out({ type: "assistant", message: { role: "assistant", content: [{ type: "text", text }] } });
+const end = (text) => { say(text); out({ type: "result", subtype: "success", is_error: false, result: text }); };
+async function tool(name, args_) {
+  const servers = JSON.parse(fs.readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")).mcpServers;
+  const { url, headers } = servers["tomo-worker-bridge"];
+  const body = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args_ } };
+  const answer = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...headers },
+    body: JSON.stringify(body),
+  });
+  return await answer.text();
+}
+(async () => {
+  out({ type: "system", subtype: "init" });
+  const order = [...prompt.matchAll(/派任务〔(.*?)〕/g)].pop();
+  if (order && prompt.includes("<tomo_main_chat>")) {
+    let [title, job] = order[1].split("|");
+    // More than Windows takes on a command line.
+    if (job.includes("长背景")) job += "背景说明。".repeat(9000);
+    const answer = await tool("start_task", { title, prompt: job, project: PROJECT });
+    return end("派出：" + answer);
+  }
+  const stop = [...prompt.matchAll(/停任务〔(\d+)〕/g)].pop();
+  if (stop && prompt.includes("<tomo_main_chat>")) return end("停了：" + (await tool("stop_task", { task: "t" + stop[1] })));
+  if (prompt.includes("写文件")) {
+    fs.writeFileSync("index.js", "module.exports = 1;\n");
+    fs.writeFileSync("中文 文件.txt", "第一行\n第二行\n");
+    const text = fs.readFileSync("说明.md", "utf8");
+    fs.writeFileSync("说明.md", text + "Bot 加的一行" + (text.includes("\r\n") ? "\r\n" : "\n"));
+    return end("写好了，提示词 " + prompt.length + " 字，Git：" + execFileSync("git", ["status", "--short"]).toString().trim());
+  }
+  if (prompt.includes("一直等")) {
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    fs.writeFileSync(STRAY, process.pid + " " + child.pid);
+    say("等待中");
+    return setInterval(() => {}, 1000);
+  }
+  end("好的：" + prompt.slice(-40));
+})().catch((e) => { console.error(e); process.exit(3); });
+"""
+
+failures = []
+
+
+def check(what, ok, detail=""):
+    print(("ok    " if ok else "FAIL  ") + what + (f"  {detail}" if detail or not ok else ""), flush=True)
+    if not ok:
+        failures.append(what)
+
+
+def git(*args):
+    out = subprocess.run(["git", "-c", "core.quotepath=false", *args], cwd=REPO, capture_output=True)
+    return out.stdout.decode("utf-8", "replace").strip()
+
+
+def alive(pid):
+    if WINDOWS:
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True).stdout
+        return str(pid).encode() in out
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True).stdout.strip()
+    return bool(state) and not state.startswith(b"Z")
+
+
+def until(test, limit=60):
+    end = time.time() + limit
+    while time.time() < end:
+        value = test()
+        if value:
+            return value
+        time.sleep(0.3)
+    return None
+
+
+class Server:
+    def __init__(self):
+        env = dict(os.environ, TOMO_HOME=str(HOME), ADE_DISABLE_SYSTEM_PROXY="1")
+        env["PATH"] = str(BIN) + os.pathsep + env["PATH"]
+        self.log = ROOT / f"server-{time.time():.0f}.log"
+        self.process = subprocess.Popen(
+            [SERVER, "--repo", str(REPO)], env=env, cwd=ROOT, stdout=open(self.log, "wb"), stderr=subprocess.STDOUT
+        )
+        found = until(lambda: re.search(r"(http://127\.0\.0\.1:\d+)/#token=(\w+)", self.text()), 40)
+        if not found:
+            sys.exit("the server did not start:\n" + self.text())
+        self.base, self.token = found.groups()
+
+    def text(self):
+        return self.log.read_text("utf-8", "replace")
+
+    def __call__(self, method, path, body=None):
+        headers = {"x-ade-arbiter-token": self.token, "content-type": "application/json"}
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(self.base + path, method=method, data=data, headers=headers)
+        try:
+            return json.load(OPENER.open(request, timeout=90))
+        except urllib.error.HTTPError as error:
+            return {"error": error.code, "body": error.read().decode("utf-8", "replace")[:500]}
+
+    def state(self):
+        return self("GET", "/api/v1/chat/state")
+
+    def say(self, text):
+        before = max([m["id"] for m in self.state()["messages"].get(CHANNEL, [])], default=0)
+        sent = self("POST", f"/api/v1/chat/channels/{urllib.parse.quote(CHANNEL)}/messages", {"content": text})
+        if "error" in sent:
+            return str(sent)
+
+        def answer():
+            state = self.state()
+            new = [m for m in state["messages"].get(CHANNEL, []) if m["id"] > before]
+            return len(new) > 1 and not state["live"].get(CHANNEL) and new[-1]["content"]
+
+        return until(answer) or "no answer"
+
+    def last_run(self):
+        runs = self.state()["runs"]
+        return max(runs.values(), key=lambda r: r["id"]) if runs else None
+
+    def order(self, title, job):
+        old = (self.last_run() or {"id": 0})["id"]
+        answer = self.say(f"派任务〔{title}|{job}〕")
+        run = until(lambda: (r := self.last_run()) and r["id"] > old and r, 20)
+        if not run:
+            print("the Bot answered:", answer[:600])
+        return run
+
+
+# A project of a Windows user: spaces and Chinese in the path, CRLF in the files.
+REPO.mkdir(parents=True)
+git("init", "-b", "main")
+git("config", "user.name", "smoke")
+git("config", "user.email", "smoke@local")
+if WINDOWS:
+    subprocess.run(["git", "config", "--global", "core.autocrlf", "true"], check=True)
+line = b"\r\n" if WINDOWS else b"\n"
+(REPO / "说明.md").write_bytes("第一行".encode() + line)
+(REPO / "package.json").write_text(json.dumps({"name": "demo", "version": "1.0.0", "scripts": {"test": "node test.js"}}))
+(REPO / "test.js").write_text("require('fs').accessSync('package.json'); console.log('checked');\n")
+git("add", "-A")
+git("commit", "-m", "start")
+
+package = ROOT / "engine"
+package.mkdir()
+(package / "package.json").write_text(json.dumps({"name": "smoke-engine", "version": "1.0.0", "bin": {"claude": "cli.js"}}))
+code = ENGINE.replace("PROJECT", json.dumps(str(REPO))).replace("STRAY", json.dumps(str(STRAY)))
+(package / "cli.js").write_text(code, "utf-8", newline="\n")
+prefix = ROOT / "npm"
+prefix.mkdir()
+subprocess.run([shutil.which("npm"), "install", "-g", "--offline", "--prefix", str(prefix), str(package)], check=True, stdout=subprocess.DEVNULL)
+BIN = prefix if WINDOWS else prefix / "bin"
+
+server = Server()
+settings = server("GET", "/api/v1/query/settings")
+settings = settings.get("settings", settings)
+bot = next(b for b in settings["bots"] if b["driver"] == "claude")
+CHANNEL = f"bot:{bot['id']}"
+
+try:
+    answer = server.say("你好，世界")
+    check("a Bot answers in its chat", "你好，世界" in answer, answer[-60:])
+
+    run = server.order("写一个文件", "写文件，长背景。")
+    check("a Bot starts a task", bool(run))
+    if run:
+        done = until(lambda: (r := server.last_run())["status"] != "working" and r, 120) or server.last_run()
+        check("the task is done and merged", done["status"] == "done", json.dumps({k: done.get(k) for k in ("status", "reason", "note")}, ensure_ascii=False))
+        check("the new file is in the project", (REPO / "中文 文件.txt").exists(), git("log", "--oneline", "-3"))
+        text = (REPO / "说明.md").read_bytes()
+        check("line endings stay as they were", text.count(b"\n") == 2 and text.count(b"\r\n") == (2 if WINDOWS else 0), repr(text[:60]))
+        logs = "".join(p.read_text("utf-8") for p in HOME.glob("state/*/attempt-logs/*.jsonl"))
+        check("npm test ran before the merge", "npm" in logs and "No checks apply" not in logs, "\n".join(l for l in logs.splitlines() if "[verify]" in l)[:600])
+        check("Git sees no open changes", git("status", "--short") == "", git("status", "--short"))
+
+    for what in ("stopping a task", "killing TOMO"):
+        STRAY.unlink(missing_ok=True)
+        run = server.order("等着", "一直等")
+        pids = until(lambda: STRAY.exists() and len(STRAY.read_text().split()) == 2 and STRAY.read_text().split(), 60)
+        check(f"the long task runs ({what})", bool(pids))
+        if not pids:
+            continue
+        if what == "stopping a task":
+            print("      ", server.say(f"停任务〔{run['id']}〕")[-200:])
+        else:
+            server.process.kill()
+            server.process.wait()
+        gone = until(lambda: not any(alive(p) for p in pids), 20)
+        if WINDOWS or what == "stopping a task":
+            check(f"{what} ends all its programs", bool(gone), str(pids))
+        elif not gone:
+            subprocess.run(["kill", "-9", *pids])
+
+    server = Server()
+    answer = server.say("你还在吗")
+    check("TOMO starts again after a hard end", "你还在吗" in answer, answer[-60:])
+finally:
+    server.process.kill()
+    if failures:
+        print("---- server log\n" + server.text()[-6000:])
+        for log in HOME.glob("logs/*.log"):
+            print(f"---- {log.name}\n" + log.read_text("utf-8", "replace")[-6000:])
+        for log in HOME.glob("state/*/attempt-logs/*.jsonl"):
+            print(f"---- {log}\n" + log.read_text("utf-8", "replace")[-4000:])
+
+print("FAILED: " + ", ".join(failures) if failures else "all good")
+sys.exit(1 if failures else 0)

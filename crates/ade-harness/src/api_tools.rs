@@ -628,11 +628,7 @@ fn walk_list_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>)
         if ft.is_symlink() {
             continue;
         }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .to_string();
+        let rel = ade_proto::os::with_slashes(path.strip_prefix(root).unwrap_or(&path));
         if ft.is_dir() {
             if should_skip_dir(&name) {
                 continue;
@@ -687,11 +683,7 @@ fn walk_search_text(root: &Path, dir: &Path, depth: usize, needle_lower: &str, o
             let Ok(text) = std::str::from_utf8(&bytes) else {
                 continue;
             };
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .to_string();
+            let rel = ade_proto::os::with_slashes(path.strip_prefix(root).unwrap_or(&path));
             for (idx, line) in text.lines().enumerate() {
                 if out.len() >= MAX_SEARCH_HITS {
                     break;

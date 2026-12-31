@@ -309,6 +309,7 @@ fn editing_an_entry_file_ends_the_match_and_the_open_intent() {
     ask(&mut k, stale);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_link_in_place_of_an_entry_file_never_matches() {
     let fx = Fixture::new();

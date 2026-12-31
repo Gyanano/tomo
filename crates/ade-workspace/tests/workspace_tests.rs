@@ -125,7 +125,7 @@ fn a5_materialized_tree_oid_neutralizes_toctou() {
 
     let mat_dir = tmp.path().join("materialized");
     materialize_frozen_tree(&main_repo, &frozen_tree_oid, &mat_dir).unwrap();
-    let out = Command::new(mat_dir.join("scripts/deploy.sh")).output().unwrap();
+    let out = Command::new(ade_proto::os::shell()).arg(mat_dir.join("scripts/deploy.sh")).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "APPROVED_VERSION_V1");
 }
 
@@ -295,7 +295,7 @@ fn layout_never_pollutes_target_repo() {
     let repo = tmp.path().join("Target Repo");
     fs::create_dir_all(&repo).unwrap();
     init_main_repo(&repo);
-    let canon_repo = fs::canonicalize(&repo).unwrap();
+    let canon_repo = ade_proto::os::canonicalize(&repo).unwrap();
 
     // Default resolution (no overrides, read-only path check) uses ~/.tomo when TOMO_HOME/ADE_HOME unset.
     let default_layout = WorkspaceLayout::resolve(&repo, None, None, None).unwrap();
@@ -546,7 +546,7 @@ fn cas_advance_syncs_checked_out_working_tree_and_preserves_dirty_edits() {
 
     // Merged files MUST exist on disk inside authoritative_repo and git status MUST be clean.
     assert_eq!(
-        fs::read_to_string(main_repo.join("app.txt")).unwrap(),
+        fs::read_to_string(main_repo.join("app.txt")).unwrap().replace('\r', ""),
         "hello-merged-v1\n"
     );
     assert_eq!(
@@ -772,7 +772,7 @@ fn verify_workspace_identity_detects_dir_swap_and_symlink_replacement() {
 
     // Clean workspace returns canonical path.
     let verified = mgr.verify_workspace_identity(ws_id).unwrap();
-    assert_eq!(verified, fs::canonicalize(&ws_path).unwrap());
+    assert_eq!(verified, ade_proto::os::canonicalize(&ws_path).unwrap());
 
     // Move original workspace aside and replace with a brand new directory (different inode).
     let moved_path = tmp.path().join("ws-moved-aside");
@@ -803,7 +803,7 @@ fn verify_workspace_identity_detects_dir_swap_and_symlink_replacement() {
     fs::rename(&moved_path, &ws_path).unwrap();
     assert_eq!(
         mgr.verify_workspace_identity(ws_id).unwrap(),
-        fs::canonicalize(&ws_path).unwrap()
+        ade_proto::os::canonicalize(&ws_path).unwrap()
     );
 
     // F-02: expected_physical_dev_ino + collect_safe_live_diff_checked fd pinning.
@@ -849,6 +849,9 @@ fn verify_workspace_identity_detects_dir_swap_and_symlink_replacement() {
     }
 }
 
+/// Windows allows no `>` in a file name.
+const ARROW: &str = if cfg!(windows) { "old - file.txt" } else { "old -> file.txt" };
+
 #[test]
 fn collect_safe_live_diff_handles_renames_spaces_untracked_and_bounds() {
     let tmp = TempDir::new().unwrap();
@@ -857,10 +860,10 @@ fn collect_safe_live_diff_handles_renames_spaces_untracked_and_bounds() {
     init_main_repo(&repo);
 
     // Add a filename literally containing spaces and " -> " to test porcelain v1 -z parsing.
-    fs::write(repo.join("old -> file.txt"), "original arrow content\n").unwrap();
+    fs::write(repo.join(ARROW), "original arrow content\n").unwrap();
     assert!(Command::new("git")
         .current_dir(&repo)
-        .args(["add", "old -> file.txt"])
+        .args(["add", ARROW])
         .status()
         .unwrap()
         .success());
@@ -890,7 +893,7 @@ fn collect_safe_live_diff_handles_renames_spaces_untracked_and_bounds() {
     fs::write(repo.join("app.txt"), "hello modified\n").unwrap();
     assert!(Command::new("git")
         .current_dir(&repo)
-        .args(["mv", "old -> file.txt", "new name.txt"])
+        .args(["mv", ARROW, "new name.txt"])
         .status()
         .unwrap()
         .success());
@@ -931,7 +934,7 @@ fn collect_safe_live_diff_handles_renames_spaces_untracked_and_bounds() {
     assert!(live.files.contains(&"app.txt".to_string()));
     assert!(live.files.contains(&"new name.txt".to_string()));
     assert!(
-        !live.files.iter().any(|f| f.contains("old -> file.txt")),
+        !live.files.iter().any(|f| f.contains(ARROW)),
         "rename source path must not leak as separate entry: {:?}",
         live.files
     );

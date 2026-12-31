@@ -247,6 +247,8 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    // The paths of this test are absolute on Unix only.
+    #[cfg(unix)]
     #[test]
     fn slug_sanitization_and_env_precedence() {
         let tmp = TempDir::new().unwrap();

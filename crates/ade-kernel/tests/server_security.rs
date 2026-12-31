@@ -50,11 +50,11 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 fn test_sandbox_tier() -> &'static str {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
         "native"
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         "local"
     }
@@ -4501,7 +4501,7 @@ async fn views_expose_presets_and_settings_expose_cli_paths_and_verify_warnings(
     let (_, current) = api.call("GET", uri, serde_json::Value::Null).await;
     assert!(current["installed_cli_paths"].is_object());
     let mut settings = current["settings"].clone();
-    settings["agy_bin"] = "/bin/ls".into();
+    settings["agy_bin"] = if cfg!(windows) { r"C:\Windows\System32\where.exe" } else { "/bin/ls" }.into();
     settings["default_driver"] = "gemini".into();
     settings["default_verify_program"] = "tomo-missing-tool".into();
     let (status, saved) = api.call("PUT", uri, settings).await;

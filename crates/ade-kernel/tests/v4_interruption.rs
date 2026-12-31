@@ -585,7 +585,7 @@ fn a_repeated_command_does_not_start_a_second_turn() {
     let first = interrupt(&mut k, aid, 100);
     let who = by_human(&mut k, first);
     let turn = k.resume_interrupted(who, first, None, 101).unwrap();
-    assert_eq!(turn.workspace_path, path.canonicalize().unwrap());
+    assert_eq!(turn.workspace_path, ade_proto::os::canonicalize(&path).unwrap());
     let used = k.attempts[&aid].turns_used;
 
     let who = by_human(&mut k, first);

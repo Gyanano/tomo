@@ -1559,6 +1559,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn build_sanitized_env_filters_proxy_overrides_and_mirrors_case() {
         let mut overrides = BTreeMap::new();
@@ -1619,6 +1620,7 @@ mod tests {
         assert!(!env.contains_key("ALL_PROXY"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn augment_path_and_network_cli_env_keys_include_xdg_pi_opencode_ego() {
         let no_nvm = |_: &Path| Vec::new();

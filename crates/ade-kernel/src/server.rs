@@ -10068,7 +10068,7 @@ async fn bridge_hand_over(bridge: &ServerKernelToolBridge, args: HandOverArgs) -
             if !path.is_file() || rel.starts_with(".git") {
                 return Err(format!("'{name}' is not a file; pack a folder into one first"));
             }
-            let rel = rel.to_string_lossy().into_owned();
+            let rel = ade_proto::os::with_slashes(rel);
             let item = parcels::describe(&path)?;
             // A file of the project stays in the project.
             let tracked = ade_workspace::git_stdout(&ws, ade_proto::GitOpClass::ReadOnly, &["ls-files", "--error-unmatch", "--", &rel]).is_ok();

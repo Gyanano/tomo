@@ -7,8 +7,6 @@ use ade_proto::{
     WorkspaceState,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(not(unix))]
-use sha2::{Digest, Sha256};
 
 use crate::git_safe::{
     changed_paths_between, compute_working_tree_oid, diff_between_trees, ensure_dir_exists,
@@ -20,12 +18,8 @@ use crate::provisioner::CloneStrategy;
 /// Physical directory identity protecting against path reuse / TOCTOU during GC (A06).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PhysicalIdentity {
-    #[cfg(unix)]
     pub dev: u64,
-    #[cfg(unix)]
     pub ino: u64,
-    #[cfg(not(unix))]
-    pub path_digest: [u8; 32],
 }
 
 impl PhysicalIdentity {
@@ -37,29 +31,8 @@ impl PhysicalIdentity {
                 format!("workspace path is not a real directory: {}", path.display()),
             )));
         }
-        Self::from_metadata(path, &meta)
-    }
-
-    fn from_metadata(path: &Path, meta: &fs::Metadata) -> Result<Self, WorkspaceError> {
-        #[cfg(unix)]
-        {
-            let _ = path;
-            use std::os::unix::fs::MetadataExt;
-            Ok(Self {
-                dev: meta.dev(),
-                ino: meta.ino(),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = meta;
-            let canon = ade_proto::os::canonicalize(path)?;
-            let mut h = Sha256::new();
-            h.update(canon.to_string_lossy().as_bytes());
-            Ok(Self {
-                path_digest: h.finalize().into(),
-            })
-        }
+        let (dev, ino) = ade_proto::os::file_identity(path)?;
+        Ok(Self { dev, ino })
     }
 }
 
@@ -223,7 +196,7 @@ impl WorkspaceManager {
             return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
         }
 
-        let live_identity = PhysicalIdentity::from_metadata(&rec.path, &sym_meta)?;
+        let live_identity = PhysicalIdentity::capture(&rec.path)?;
         if live_identity != rec.physical_identity {
             return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
         }

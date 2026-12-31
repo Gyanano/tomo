@@ -602,11 +602,9 @@ impl Kernel {
             } else {
                 &authoritative_repo
             };
-            #[cfg(unix)]
-            if let Ok(meta) = std::fs::metadata(id_path) {
-                use std::os::unix::fs::MetadataExt;
-                h.update(meta.dev().to_be_bytes());
-                h.update(meta.ino().to_be_bytes());
+            if let Ok((disk, number)) = ade_proto::os::file_identity(id_path) {
+                h.update(disk.to_be_bytes());
+                h.update(number.to_be_bytes());
             }
             hex::encode(h.finalize())
         };
