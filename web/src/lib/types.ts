@@ -1006,6 +1006,17 @@ export interface BotProposalRecord {
   repo_path?: string;
 }
 
+/** What a new installation finds on this computer. */
+export interface FirstRun {
+  /** Nobody has talked to the first Bot yet. */
+  fresh: boolean;
+  engines: Array<{
+    id: string;
+    /** `null` when the engine cannot tell. */
+    signed_in: boolean | null;
+  }>;
+}
+
 /** What a card says about the result of a task. */
 export interface ResultMark {
   /** `null` without a check. */

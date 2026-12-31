@@ -77,7 +77,7 @@
   --accent: hsl(var(--accent-hsl));
   --accent-hover: hsl(var(--accent-hover-hsl));
   --accent-fg: hsl(var(--accent-fg-hsl));
-  --accent-soft: hsl(0 0% 98% / 0.09);
+  --accent-soft: hsl(var(--accent-hsl) / 0.09);
   --ring: hsl(var(--ring-hsl));
 
   --status-ok: hsl(var(--status-ok-hsl));
@@ -146,7 +146,7 @@
   --accent: hsl(var(--accent-hsl));
   --accent-hover: hsl(var(--accent-hover-hsl));
   --accent-fg: hsl(var(--accent-fg-hsl));
-  --accent-soft: hsl(0 0% 9% / 0.07);
+  --accent-soft: hsl(var(--accent-hsl) / 0.07);
   --ring: hsl(var(--ring-hsl));
 
   --status-ok: hsl(var(--status-ok-hsl));
@@ -165,6 +165,101 @@
   --diff-hunk-bg: hsl(0 0% 9% / 0.05);
   --diff-hunk-fg: #525252;
   --surface-translucent: rgba(255, 255, 255, 0.86);
+}
+
+/* The color that the user chose. Without one it is black or white. */
+.accent-swatch {
+  background-color: hsl(var(--fg-hsl));
+}
+html[data-accent="blue"].dark {
+  --accent-hsl: 213 94% 68%;
+  --accent-hover-hsl: 213 94% 76%;
+  --accent-fg-hsl: 216 60% 10%;
+  --ring-hsl: 213 94% 68%;
+}
+html[data-accent="blue"].light {
+  --accent-hsl: 221 83% 48%;
+  --accent-hover-hsl: 221 83% 40%;
+  --accent-fg-hsl: 0 0% 100%;
+  --ring-hsl: 221 83% 48%;
+}
+.dark .accent-swatch[data-accent="blue"] {
+  background-color: hsl(213 94% 68%);
+}
+.light .accent-swatch[data-accent="blue"] {
+  background-color: hsl(221 83% 48%);
+}
+html[data-accent="teal"].dark {
+  --accent-hsl: 172 66% 50%;
+  --accent-hover-hsl: 172 66% 60%;
+  --accent-fg-hsl: 176 60% 8%;
+  --ring-hsl: 172 66% 50%;
+}
+html[data-accent="teal"].light {
+  --accent-hsl: 175 84% 27%;
+  --accent-hover-hsl: 175 84% 22%;
+  --accent-fg-hsl: 0 0% 100%;
+  --ring-hsl: 175 84% 27%;
+}
+.dark .accent-swatch[data-accent="teal"] {
+  background-color: hsl(172 66% 50%);
+}
+.light .accent-swatch[data-accent="teal"] {
+  background-color: hsl(175 84% 27%);
+}
+html[data-accent="orange"].dark {
+  --accent-hsl: 27 96% 61%;
+  --accent-hover-hsl: 27 96% 69%;
+  --accent-fg-hsl: 24 70% 9%;
+  --ring-hsl: 27 96% 61%;
+}
+html[data-accent="orange"].light {
+  --accent-hsl: 21 90% 42%;
+  --accent-hover-hsl: 21 90% 35%;
+  --accent-fg-hsl: 0 0% 100%;
+  --ring-hsl: 21 90% 42%;
+}
+.dark .accent-swatch[data-accent="orange"] {
+  background-color: hsl(27 96% 61%);
+}
+.light .accent-swatch[data-accent="orange"] {
+  background-color: hsl(21 90% 42%);
+}
+html[data-accent="rose"].dark {
+  --accent-hsl: 351 95% 72%;
+  --accent-hover-hsl: 351 95% 79%;
+  --accent-fg-hsl: 345 60% 11%;
+  --ring-hsl: 351 95% 72%;
+}
+html[data-accent="rose"].light {
+  --accent-hsl: 346 77% 45%;
+  --accent-hover-hsl: 346 77% 38%;
+  --accent-fg-hsl: 0 0% 100%;
+  --ring-hsl: 346 77% 45%;
+}
+.dark .accent-swatch[data-accent="rose"] {
+  background-color: hsl(351 95% 72%);
+}
+.light .accent-swatch[data-accent="rose"] {
+  background-color: hsl(346 77% 45%);
+}
+html[data-accent="violet"].dark {
+  --accent-hsl: 258 90% 76%;
+  --accent-hover-hsl: 258 90% 82%;
+  --accent-fg-hsl: 260 50% 12%;
+  --ring-hsl: 258 90% 76%;
+}
+html[data-accent="violet"].light {
+  --accent-hsl: 262 72% 52%;
+  --accent-hover-hsl: 262 72% 44%;
+  --accent-fg-hsl: 0 0% 100%;
+  --ring-hsl: 262 72% 52%;
+}
+.dark .accent-swatch[data-accent="violet"] {
+  background-color: hsl(258 90% 76%);
+}
+.light .accent-swatch[data-accent="violet"] {
+  background-color: hsl(262 72% 52%);
 }
 
 @layer base {

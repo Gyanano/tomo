@@ -108,7 +108,26 @@ export function isBotProviderAvailable(
   );
 }
 
-export const DEFAULT_BOTS: BotProfile[] = [
+/** The only Bot of a new installation. */
+export const FIRST_BOT_ID = "bot-tomo";
+
+/** Shown until the settings have arrived. */
+export const FIRST_BOTS: BotProfile[] = [
+  {
+    id: FIRST_BOT_ID,
+    name: "TOMO",
+    role: "",
+    avatar: "kit:chalk:none:none:none:none",
+    driver: "claude",
+    sandbox_tier: "native",
+    persona_prompt: "",
+    enabled: true,
+    builtin: true,
+  },
+];
+
+/** Bots that older versions brought along. Old tasks still name them. */
+const OLD_BOTS: BotProfile[] = [
   {
     id: "bot-arch",
     name: "阿克",
@@ -148,7 +167,7 @@ export const DEFAULT_BOTS: BotProfile[] = [
 ];
 
 const DEFAULT_BOT_MAP = new Map<string, BotProfile>(
-  DEFAULT_BOTS.map((b) => [b.id, b]),
+  [...FIRST_BOTS, ...OLD_BOTS].map((b) => [b.id, b]),
 );
 
 const VALID_AVATARS = new Set<string>([
@@ -196,7 +215,7 @@ export function getAvailableBots(settings: UserSettings | null): BotProfile[] {
   if (settings && Array.isArray(settings.bots)) {
     return settings.bots;
   }
-  return DEFAULT_BOTS;
+  return FIRST_BOTS;
 }
 
 /** `DiscoveredSkill.source` of the skills that ship with TOMO. */
@@ -263,7 +282,8 @@ export function fallbackBotForDriver(
     const pick =
       list.find((b) => b.id === "bot-codex") ??
       list.find((b) => b.driver === "codex") ??
-      DEFAULT_BOTS[1];
+      list[0] ??
+      OLD_BOTS[1];
     return toResolved(pick);
   }
   if (d === "mock") {
@@ -281,7 +301,8 @@ export function fallbackBotForDriver(
   const pick =
     list.find((b) => b.id === "bot-arch") ??
     list.find((b) => b.driver === "claude") ??
-    DEFAULT_BOTS[0];
+    list[0] ??
+    FIRST_BOTS[0];
   return toResolved(pick);
 }
 

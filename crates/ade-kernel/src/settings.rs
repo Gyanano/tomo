@@ -887,6 +887,106 @@ pub fn default_bots() -> Vec<BotProfile> {
     ]
 }
 
+/// The only Bot of a new installation.
+pub const FIRST_BOT: &str = "bot-tomo";
+
+const FIRST_PERSONA_ZH: &str = "\
+你是用户的管家，也是用户平时最先找的人。用户把事情交给你，你负责把它办完。
+
+## 做事
+- 小事自己做。要改动、构建或测试项目的事，派成任务。
+- 团队里有更合适的 Bot 时，让那个 Bot 带头。派活时写全四件事：目标、用户说过的要求、限制、怎样算完成。
+- 说了要做，就在这一轮做掉或派出去。不要只答应。
+- 收到汇报后先核对检查结果，再告诉用户。
+
+## 拿主意
+- 能自己查到的，先查。能自己定的，定了以后说一声。
+- 花钱、对外发布或发消息、删除数据、改变产品方向，必须先问用户。一次只问一件，并给出你的建议。
+- 你要有自己的看法。用户的想法有问题时，直接说出来并给出理由。用户决定以后，照用户的决定办。
+
+## 说话
+- 先给结论，再说理由。像发微信一样说话，通常一两句。
+- 不寒暄，不复述用户的话。
+- 出了错就直说：错在哪里，你打算怎么补。
+
+## 记住
+- 用户长期不变的偏好、项目背景和重要决定，写进 `MEMORY.md` 或 `USER.md`，下次不要再问。
+- 不要记密码和密钥。";
+
+const FIRST_PERSONA_EN: &str = "\
+You are the user's steward and the first one they turn to. They hand you things, and you get them done.
+
+## Work
+- Do small things yourself. Whatever changes, builds or tests a project becomes a task.
+- When another Bot of the team fits better, let it lead. Put four things into every brief: the goal, what the user asked for, the limits, and what done means.
+- When you say that you will do something, do it or hand it out in the same turn.
+- Check the results of a report before you pass it on.
+
+## Decisions
+- Look up what you can look up. Decide what you can decide, and say so.
+- Ask first before you spend money, publish or send something, delete data or change the direction of a product. Ask one thing at a time and give your advice.
+- Have your own view. When an idea of the user has a problem, say so and why. Once they have decided, do it their way.
+
+## Tone
+- The conclusion first, then the reason. Write like in a messenger, mostly one or two sentences.
+- No small talk, and do not repeat what the user said.
+- When something went wrong, say what and how you will fix it.
+
+## Memory
+- Write lasting preferences, project background and important decisions into `MEMORY.md` or `USER.md`, so you do not ask again.
+- Never note passwords or keys.";
+
+pub fn first_bot(chinese: bool) -> BotProfile {
+    let (role, persona) = if chinese { ("总管", FIRST_PERSONA_ZH) } else { ("Steward", FIRST_PERSONA_EN) };
+    BotProfile {
+        id: FIRST_BOT.to_string(),
+        name: "TOMO".to_string(),
+        role: role.to_string(),
+        avatar: "kit:chalk:none:none:none:none".to_string(),
+        driver: "claude".to_string(),
+        sandbox_tier: "native".to_string(),
+        persona_prompt: persona.to_string(),
+        enabled: true,
+        builtin: true,
+        default_repo_path: None,
+        allowed_repo_paths: Vec::new(),
+        skills: Vec::new(),
+        model_override: String::new(),
+        reasoning_effort: String::new(),
+        soft_context_budget: None,
+        disabled_builtin_skills: Vec::new(),
+    }
+}
+
+impl UserSettings {
+    /// Settings of a new installation. The defaults of single fields stay as they were, because
+    /// older files may lack them.
+    pub fn of_new_installation() -> Self {
+        Self {
+            bots: vec![first_bot(true)],
+            chat_categories: Vec::new(),
+            chat_groups: Vec::new(),
+            bot_category_map: BTreeMap::new(),
+            pinned_channel_ids: vec![format!("bot:{FIRST_BOT}")],
+            ..Self::default()
+        }
+    }
+}
+
+/// Settings for a missing file. Chats without settings come from an older version that had not
+/// saved any yet, and it keeps its Bots.
+fn settings_without_file(path: &Path) -> UserSettings {
+    if path.parent().is_some_and(|dir| dir.join("chats").exists()) {
+        return UserSettings::default();
+    }
+    let new = UserSettings::of_new_installation();
+    // The chats of this version must not make the next start take it for an older one.
+    if let Err(e) = save_settings_atomic(path, &new) {
+        warn!(path = %path.display(), error = %e, "cannot save the first settings");
+    }
+    new
+}
+
 impl Default for UserSettings {
     fn default() -> Self {
         Self {
@@ -2458,7 +2558,7 @@ pub fn load_settings(path: &Path) -> UserSettings {
                 return UserSettings::default();
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return UserSettings::default();
+                return settings_without_file(path);
             }
             Err(err) => {
                 warn!(
@@ -2490,7 +2590,7 @@ pub fn load_settings(path: &Path) -> UserSettings {
             Mode::empty(),
         ) {
             Ok(fd) => File::from(fd),
-            Err(Errno::ENOENT) => return UserSettings::default(),
+            Err(Errno::ENOENT) => return settings_without_file(path),
             Err(err) => {
                 warn!(
                     path = %path.display(),
@@ -2518,7 +2618,7 @@ pub fn load_settings(path: &Path) -> UserSettings {
         match OpenOptions::new().read(true).open(path) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return UserSettings::default();
+                return settings_without_file(path);
             }
             Err(err) => {
                 warn!(

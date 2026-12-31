@@ -1853,6 +1853,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route("/api/v1/results", get(results::show).post(results::open))
         .route("/api/v1/results/content", get(results::content))
         .route("/api/v1/results/undo", post(results::undo))
+        .route("/api/v1/first-run", get(main_chat::first_run::look).post(main_chat::first_run::begin))
         .route("/api/v1/chat/plans", post(main_chat::plans::create_plan))
         .route(
             "/api/v1/chat/plans/{id}",

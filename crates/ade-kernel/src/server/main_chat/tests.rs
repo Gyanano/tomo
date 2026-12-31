@@ -501,3 +501,24 @@ async fn a_bot_can_stop_a_task() {
     let read = tools.call("read_task", serde_json::json!({ "task": "t1" })).await.unwrap();
     assert_eq!(read["state"], "It was stopped.");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_keeps_its_result_when_its_project_is_not_open() {
+    let f = fixture().await;
+    let run = serde_json::json!({
+        "id": 7, "channel_id": "bot:bot-a", "bot_id": "bot-a", "lead_bot_id": "bot-a", "repo_path": "/gone",
+        "project": "gone", "title": "Old", "work_item_id": 3, "attempt_id": 4, "created_at_ms": 1,
+        "status": "done", "merged": true, "updated_at_ms": now_ms(),
+    });
+    let run: TaskRun = serde_json::from_value(run).unwrap();
+    f.pool.main_chats.data.lock().await.index.runs.insert(run.id, run);
+    let kept = parcels_of(&f.pool.settings_path);
+    let key = result_key("/gone", 3);
+    results::note(&kept, &key, |o| o.check = Some(results::Check::new("npm test", true, "ok")));
+    let file = kept.draft("a.txt").unwrap();
+    std::fs::write(&file, "x").unwrap();
+    kept.keep(&key, &file, super::super::parcels::describe(&file).unwrap()).unwrap();
+    let (_, state) = f.call("GET", "/api/v1/chat/state", serde_json::json!({})).await;
+    let card = &state["runs"]["7"];
+    assert_eq!((&card["checked"], &card["files"][0]["name"]), (&serde_json::json!(true), &serde_json::json!("a.txt")), "{card}");
+}

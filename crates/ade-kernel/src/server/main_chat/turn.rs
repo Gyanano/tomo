@@ -736,7 +736,8 @@ impl Run<'_> {
             driver_overrides_from_settings(self.settings, &driver);
         let (model, reasoning_effort) =
             bot_model_for_driver(self.settings, Some(&self.bot.id), &driver);
-        let guide = tools::guide(!uses_mcp, self.channel_id.starts_with("group:"));
+        let mut guide = tools::guide(!uses_mcp, self.channel_id.starts_with("group:"));
+        guide.extend(first_run::guide(&context.dir));
         let spec = TurnStartSpec {
             attempt_id: AttemptId(0),
             epoch: AttemptEpoch(0),

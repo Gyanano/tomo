@@ -286,7 +286,12 @@ async fn files_go_along_and_come_back_and_a_dead_device_is_waited_for() {
     ask(&b, "PUT", "/api/v1/devices", json!({ "on": true })).await;
     at_home(&a, &b_id, port(&b));
 
-    until("the order", || async { !b.pool.main_chats.data.lock().await.index.runs.is_empty() }).await;
+    until("the order", || async {
+        // Other tests may take the port that it had.
+        at_home(&a, &b_id, port(&b));
+        !b.pool.main_chats.data.lock().await.index.runs.is_empty()
+    })
+    .await;
     let there = b.pool.main_chats.data.lock().await.index.runs.values().next().cloned().unwrap();
     let kept = crate::server::parcels_of(&b.pool.settings_path);
     let given = walk(&b.pool.settings_path.parent().unwrap().parent().unwrap().join("parcels/given"));

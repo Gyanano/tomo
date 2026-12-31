@@ -2664,10 +2664,12 @@ async fn bot_teammate_profiles_bind_attempt_metadata_and_reviewer_bot() {
     let port = 49305u16;
     let token = generate_session_token();
     let state = AppState::new(kernel, token.clone(), port, "echo".into(), "alice".into());
+    // A new installation has one Bot. This is about the team of an older one.
+    state.settings.write().await.bots = ade_kernel::UserSettings::default().bots;
     let _pump = spawn_projector_pump(state.clone());
     let app = bound_router_for_legacy_test(state.clone());
 
-    // 1. Default settings expose the 4 built-in Bots
+    // 1. The settings expose its Bots
     let settings_resp = app
         .clone()
         .oneshot(

@@ -1288,7 +1288,7 @@ export function ChatView({
                 </div>
                 {activeBot?.persona_prompt && (
                   <div className="max-w-md truncate text-[11px] text-fg-muted">
-                    {activeBot.persona_prompt}
+                    {activeBot.persona_prompt.trim().split("\n")[0]}
                   </div>
                 )}
               </div>

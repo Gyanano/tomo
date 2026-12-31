@@ -217,6 +217,12 @@ bot = next(b for b in settings["bots"] if b["driver"] == "claude")
 CHANNEL = f"bot:{bot['id']}"
 
 try:
+    seen = server("GET", "/api/v1/first-run")
+    check("a new computer has one Bot and no group", [b["name"] for b in settings["bots"]] == ["TOMO"] and not settings["chat_groups"] and seen["fresh"], str(seen))
+    check("it knows who is signed in", {"id": "claude", "signed_in": True} in seen["engines"])
+    begun = [server("POST", "/api/v1/first-run", {"driver": "claude", "language": "zh-CN"}).get("begun") for _ in range(2)]
+    greeting = server.state()["messages"].get(CHANNEL, [])
+    check("TOMO greets the user once", begun == [True, False] and len(greeting) == 1 and "怎么称呼你" in greeting[0]["content"], str(begun))
     answer = server.say("你好，世界")
     check("a Bot answers in its chat", "你好，世界" in answer, answer[-60:])
 
@@ -287,6 +293,8 @@ try:
     server = Server()
     pids = until(lambda: STRAY.exists() and len(STRAY.read_text().split()) == 2 and STRAY.read_text().split(), 60)
     check("the task that was cut off goes on after a restart", bool(pids) and all(alive(p) for p in pids), str(pids))
+    card = server.state()["runs"].get(str(RESULT.split("=")[1]), {})
+    check("so is its card", card.get("checked") is True and len(card.get("files", [])) == 2, str(card)[:300])
     check("the result is still there after a restart", look(server("GET", RESULT)) == wanted)
     answer = server.say("你还在吗")
     check("TOMO starts again after a hard end", "你还在吗" in answer, answer[-60:])

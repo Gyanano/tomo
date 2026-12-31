@@ -49,6 +49,7 @@ import type {
   UnifiedInboxResponse,
   UpdateChatOrganizationBody,
   UpdateScheduleBody,
+  FirstRun,
   TaskResult,
   UserSettings,
   VerifyMergeResponse,
@@ -1596,4 +1597,17 @@ export function undoResult(
   const { run, repo, item } = of;
   const target = run !== undefined ? { run } : { repo, item };
   return postJson("/api/v1/results/undo", token, { ...target, ...options }, null);
+}
+
+export function fetchFirstRun(token: string | null): Promise<FirstRun> {
+  return getJson("/api/v1/first-run", undefined, token, null);
+}
+
+/** Lets the first Bot greet the user. Nothing happens when they know each other already. */
+export function beginFirstRun(
+  token: string | null,
+  driver: string,
+  language: string,
+): Promise<{ begun: boolean }> {
+  return postJson("/api/v1/first-run", token, { driver, language }, null);
 }

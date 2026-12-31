@@ -1474,13 +1474,14 @@ export function Sidebar({
                       "bg-sidebar-accent/35 ring-1 ring-primary/60",
                   )}
                 >
-                  {renderSectionHeader(
+                  {/* Without any category there is nothing to tell apart. */}
+                  {sortedCategories.length > 0 && renderSectionHeader(
                     t("chat.uncategorizedSection"),
                     uncatGroups.length,
                     groupsCollapsed,
                     () => setGroupsCollapsed((prev) => !prev),
                   )}
-                  <Collapsible open={!groupsCollapsed}>
+                  <Collapsible open={!groupsCollapsed || sortedCategories.length === 0}>
                     <CollapsibleContent className="flex flex-col gap-0.5">
                       {uncatGroups.map((g) => renderGroupRow(g, false, null))}
                     </CollapsibleContent>
@@ -1499,13 +1500,14 @@ export function Sidebar({
                       "bg-sidebar-accent/35 ring-1 ring-primary/60",
                   )}
                 >
-                  {renderSectionHeader(
+                  {/* Without any category there is nothing to tell apart. */}
+                  {sortedCategories.length > 0 && renderSectionHeader(
                     t("chat.uncategorizedSection"),
                     uncatBots.length,
                     botsCollapsed,
                     () => setBotsCollapsed((prev) => !prev),
                   )}
-                  <Collapsible open={!botsCollapsed}>
+                  <Collapsible open={!botsCollapsed || sortedCategories.length === 0}>
                     <CollapsibleContent className="flex flex-col gap-0.5">
                       {uncatBots.map((b) => renderBotRow(b, false, null))}
                     </CollapsibleContent>

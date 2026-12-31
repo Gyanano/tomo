@@ -14026,13 +14026,16 @@ mod tests {
             2,
         )
         .unwrap();
-        AppState::new(
+        let state = AppState::new(
             kernel,
             generate_session_token(),
             TEST_PORT,
             "echo".into(),
             "alice".into(),
-        )
+        );
+        // Several Bots are needed, and a new installation has one.
+        state.settings.try_write().unwrap().bots = UserSettings::default().bots;
+        state
     }
 
     /// Creates a work item and returns its ID with `attempts` spawned attempts.

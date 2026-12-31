@@ -6,6 +6,7 @@
 
 pub(crate) mod context;
 pub(crate) mod devices;
+pub(crate) mod first_run;
 pub(crate) mod history;
 pub(crate) mod im;
 mod import;
@@ -378,6 +379,7 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
         .flat_map(|store| store.messages().values().flatten())
         .flat_map(|m| m.runs.iter().copied())
         .collect();
+    let kept = parcels_of(&pool.settings_path);
     let views = main.views.lock().unwrap_or_else(|e| e.into_inner());
     let runs = data
         .index
@@ -387,7 +389,8 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
         // another device gave it.
         .filter(|run| !run.is_over() || shown.contains(&run.id) || run.updated_at_ms + JUST_ENDED_MS > now)
         .map(|run| {
-            let view = views.get(&run.id).cloned().unwrap_or_else(|| run.last_known_view());
+            // Nobody looks after a task whose project is not open, for example after a restart.
+            let view = views.get(&run.id).cloned().unwrap_or_else(|| run.archived_view(&kept));
             (run.id, view)
         })
         .collect();

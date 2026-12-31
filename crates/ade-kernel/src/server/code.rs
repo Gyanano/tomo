@@ -427,7 +427,8 @@ mod tests {
     async fn what_a_task_changed_is_taken_out_and_brought_back() {
         let tmp = tempfile::tempdir().unwrap();
         let home = repo(tmp.path(), "home");
-        let text = |name: &str| std::fs::read_to_string(home.join(name)).ok();
+        // Git for Windows writes CRLF.
+        let text = |name: &str| std::fs::read_to_string(home.join(name)).ok().map(|t| t.replace('\r', ""));
         let start = commit(&home, "a.txt", "1\n2\n3\n4\n5\n6\n7\n");
         std::fs::write(home.join("新.txt"), "new\n").unwrap();
         let first = commit(&home, "a.txt", "ONE\n2\n3\n4\n5\n6\n7\n");

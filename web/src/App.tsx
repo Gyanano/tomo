@@ -107,7 +107,7 @@ import {
   useI18n,
   type TranslationKey,
 } from "@/lib/i18n";
-import { botDisplayName, getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider, withBotSkill } from "@/lib/bots";
+import { FIRST_BOT_ID, botDisplayName, getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider, withBotSkill } from "@/lib/bots";
 import { startCatalog } from "@/lib/catalog";
 import {
   deviceOfChannel,
@@ -166,7 +166,8 @@ import {
 import { Toaster, toast } from "@/components/ui/sonner";
 import { stripMarkdown } from "@/components/ai/message";
 import { Sidebar } from "@/components/Sidebar";
-import { OnboardingView, WelcomeView } from "@/components/WelcomeView";
+import { FirstRunView } from "@/components/FirstRunView";
+import { WelcomeView } from "@/components/WelcomeView";
 import { ExternalTicketsView } from "@/components/ExternalTicketsView";
 import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
@@ -406,6 +407,8 @@ export function App() {
   const [onboardingPrefs, setOnboardingPrefs] = usePreferences<{
     completed: boolean;
   }>("tomo.onboarding.v1", { completed: false });
+  // The first screen comes back once the settings with the keys are closed.
+  const [addingKey, setAddingKey] = useState(false);
   const seenBlockingKeysRef = useRef<Set<string>>(new Set());
   const hasSeededBlockingRef = useRef(false);
   const [sidebarOpen, setSidebarOpen] = useState(
@@ -1295,6 +1298,10 @@ export function App() {
   }, []);
 
   const hasToken = Boolean(token);
+
+  useEffect(() => {
+    if (!settingsOpen) setAddingKey(false);
+  }, [settingsOpen]);
 
   const blockingAttentionItems = useMemo(
     () =>
@@ -3443,14 +3450,20 @@ export function App() {
             {gitInitDialog}
             <Toaster theme={resolvedTheme} />
           </div>
-        ) : !onboardingPrefs.completed ? (
+        ) : !onboardingPrefs.completed && !addingKey ? (
           <div className="h-full w-full overflow-hidden bg-bg-base text-fg">
-            <OnboardingView
-              installedClis={installedClis}
-              readyApiProviders={effectiveReadyApiProviders}
-              onComplete={() => setOnboardingPrefs({ completed: true })}
-              onOpenModelsSettings={() => {
+            <FirstRunView
+              token={token}
+              apiEngines={effectiveReadyApiProviders}
+              onDone={(begun) => {
                 setOnboardingPrefs({ completed: true });
+                if (!begun) return;
+                void refreshSettings();
+                void refreshChatState();
+                handleSelectChannel(`bot:${FIRST_BOT_ID}`);
+              }}
+              onAddKey={() => {
+                setAddingKey(true);
                 openSettings("models");
               }}
             />
@@ -3723,10 +3736,6 @@ export function App() {
               onSave={handleSaveSettings}
               onRedetect={handleRedetect}
               onRequestCreateBot={() => openCreateBotModal(null)}
-              onReplayOnboarding={() => {
-                setSettingsOpen(false);
-                setOnboardingPrefs({ completed: false });
-              }}
             />
 
             <CreateBotDialog

@@ -244,7 +244,10 @@ pub(super) async fn create_bot_as(
         disabled_builtin_skills: Vec::new(),
     };
     let id = bot.id.clone();
-    next.bot_category_map.insert(id.clone(), "cat-bots".to_string());
+    // A new installation has no categories.
+    if next.chat_categories.iter().any(|c| c.id == "cat-bots") {
+        next.bot_category_map.insert(id.clone(), "cat-bots".to_string());
+    }
     next.bots.push(bot);
     validate_settings(&next, validate_verify_program)?;
     save_settings_atomic_detailed(&state.settings_path, &next).map_err(|e| e.to_string())?;

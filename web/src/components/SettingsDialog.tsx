@@ -78,7 +78,7 @@ import {
 import {
   botDisplayName,
   BUILTIN_SKILL_SOURCE,
-  DEFAULT_BOTS,
+  FIRST_BOTS,
   getInstalledRealProviders,
   isBotProviderAvailable,
   isBotSkillEnabled,
@@ -120,6 +120,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Switch } from "@/components/ui/switch";
+import { AccentPicker } from "@/components/AccentPicker";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
@@ -664,7 +665,7 @@ function makeFallbackSettings(
     default_verify_program: "",
     default_verify_args: [],
     workflows: [],
-    bots: DEFAULT_BOTS.map((b) => ({ ...b })),
+    bots: FIRST_BOTS.map((b) => ({ ...b })),
   };
 }
 
@@ -698,7 +699,7 @@ function cloneSettings(s: UserSettings): UserSettings {
       ...w,
       verify_args: [...w.verify_args],
     })),
-    bots: (Array.isArray(s.bots) ? s.bots : DEFAULT_BOTS).map((b) => ({
+    bots: (Array.isArray(s.bots) ? s.bots : FIRST_BOTS).map((b) => ({
       ...b,
     })),
     mcp_servers: (Array.isArray(s.mcp_servers) ? s.mcp_servers : []).map(
@@ -740,7 +741,6 @@ interface SettingsDialogProps {
   onSave: (next: UserSettings) => Promise<boolean | void>;
   onRedetect: () => Promise<void>;
   onRequestCreateBot?: () => void;
-  onReplayOnboarding?: () => void;
 }
 
 export function SettingsDialog({
@@ -770,7 +770,6 @@ export function SettingsDialog({
   onSave,
   onRedetect,
   onRequestCreateBot,
-  onReplayOnboarding,
 }: SettingsDialogProps) {
   const { t } = useI18n();
   const wasOpenRef = useRef(false);
@@ -1516,12 +1515,12 @@ export function SettingsDialog({
     }
   };
 
-  const draftBots = draft.bots ?? DEFAULT_BOTS;
+  const draftBots = draft.bots ?? FIRST_BOTS;
 
   const updateBot = (id: string, patch: Partial<BotProfile>) => {
     setDraft((prev) => ({
       ...prev,
-      bots: (prev.bots ?? DEFAULT_BOTS).map((b) =>
+      bots: (prev.bots ?? FIRST_BOTS).map((b) =>
         b.id === id ? { ...b, ...patch } : b,
       ),
     }));
@@ -1530,7 +1529,7 @@ export function SettingsDialog({
   const deleteBot = (id: string) => {
     setDraft((prev) => ({
       ...prev,
-      bots: (prev.bots ?? DEFAULT_BOTS).filter((b) => b.id !== id),
+      bots: (prev.bots ?? FIRST_BOTS).filter((b) => b.id !== id),
     }));
     if (editingBotId === id) {
       setEditingBotId(null);
@@ -1751,6 +1750,10 @@ export function SettingsDialog({
                   </ToggleGroup>
                 </SettingRow>
 
+                <SettingRow label={t("accent.label")} description={t("accent.hint")}>
+                  <AccentPicker />
+                </SettingRow>
+
                 <SettingRow
                   label={t("settings.uiScaleLabel")}
                   description={t("settings.uiScaleDesc")}
@@ -1904,23 +1907,6 @@ export function SettingsDialog({
                       {t("settings.revealInFinder")}
                     </Button>
                   </div>
-                  {onReplayOnboarding && (
-                    <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-3">
-                      <span className="text-xs text-fg-muted">
-                        {t("settings.replayOnboardingLabel")}
-                      </span>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => {
-                          onOpenChange(false);
-                          onReplayOnboarding();
-                        }}
-                      >
-                        {t("settings.replayOnboardingBtn")}
-                      </Button>
-                    </div>
-                  )}
                 </div>
               </div>
             )}
