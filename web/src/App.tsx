@@ -104,6 +104,7 @@ import {
   type TranslationKey,
 } from "@/lib/i18n";
 import { botDisplayName, getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider, withBotSkill } from "@/lib/bots";
+import { startCatalog } from "@/lib/catalog";
 import { formatTokenCount } from "@/lib/models";
 import type { BotRolePreset } from "@/lib/avatar-kit";
 import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
@@ -310,9 +311,6 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTab>("general");
-  const [settingsModelsSubTab, setSettingsModelsSubTab] = useState<
-    "cli" | "api"
-  >("cli");
   const pluginHost = usePluginHost();
   const pluginStoragesRef = useRef<Map<string, PluginStorage>>(new Map());
   const getPluginStorage = useCallback((id: string): PluginStorage => {
@@ -331,10 +329,9 @@ export function App() {
   const [rightSidebarTab, setRightSidebarTab] =
     useState<RightSidebarTab>("overview");
   const openSettings = useCallback(
-    (tab: SettingsTab = "general", modelsSubTab: "cli" | "api" = "cli") => {
+    (tab: SettingsTab = "general") => {
       setActiveBotModal(null);
       setSettingsInitialTab(tab);
-      setSettingsModelsSubTab(modelsSubTab);
       setSettingsOpen(true);
     },
     [],
@@ -970,7 +967,8 @@ export function App() {
   useEffect(() => {
     if (!hasBackendConnection) return;
     void refreshSettings();
-  }, [hasBackendConnection, backendEpoch, refreshSettings]);
+    void startCatalog(token);
+  }, [hasBackendConnection, backendEpoch, refreshSettings, token]);
 
   useEffect(() => {
     if (!hasBackendConnection) return;
@@ -3583,7 +3581,6 @@ export function App() {
               token={token}
               open={settingsOpen}
               initialTab={settingsInitialTab}
-              initialModelsSubTab={settingsModelsSubTab}
               onOpenChange={setSettingsOpen}
               hasToken={hasToken}
               settings={settings}
@@ -3616,7 +3613,7 @@ export function App() {
             <CreateBotDialog
               open={activeBotModal === "create"}
               initialDraft={createBotSeed}
-              apiProviders={settings?.api_providers}
+              settings={settings}
               token={token}
               hasToken={hasToken}
               defaultDriver={

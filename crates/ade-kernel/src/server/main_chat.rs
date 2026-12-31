@@ -9,6 +9,7 @@ pub(crate) mod history;
 pub(crate) mod im;
 mod import;
 pub(crate) mod linear;
+pub(crate) mod models;
 pub(crate) mod plans;
 pub(crate) mod quota;
 mod runs;

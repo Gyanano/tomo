@@ -8,6 +8,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { loadModels, useCatalog } from "@/lib/catalog";
 import { useI18n } from "@/lib/i18n";
 import {
   CUSTOM_MODEL_VALUE,
@@ -30,6 +31,8 @@ interface BotModelPickerProps {
   disabled?: boolean;
   className?: string;
   compact?: boolean;
+  /** Words for no choice. */
+  unset?: string;
   /** `"blur"` keeps a local draft and commits on blur/Enter to avoid dropped keystrokes on auto-save panels. */
   commitMode?: "change" | "blur";
 }
@@ -41,9 +44,12 @@ export function BotModelPicker({
   disabled = false,
   className,
   compact = false,
+  unset,
   commitMode = "change",
 }: BotModelPickerProps) {
   const { t } = useI18n();
+  useCatalog();
+  useEffect(() => void loadModels(driver), [driver]);
   const presets = getDriverModelPresets(driver);
   const trimmed = value.trim();
   const inPresets = presets.some((p) => p.value === trimmed);
@@ -112,7 +118,7 @@ export function BotModelPicker({
         </SelectTrigger>
         <SelectContent>
           <SelectItem value={DEFAULT_MODEL_VALUE}>
-            {t("settings.botModelOverridePlaceholder")}
+            {unset ?? t("settings.botModelOverridePlaceholder")}
           </SelectItem>
           {presets.map((p) => (
             <SelectItem key={p.value} value={p.value}>
@@ -169,14 +175,17 @@ export function BotReasoningSelect({
   driver,
   model,
   value,
+  disabled = false,
   onChange,
 }: {
   driver: string;
   model: string;
   value?: "" | ReasoningEffort;
+  disabled?: boolean;
   onChange: (effort: "" | ReasoningEffort) => void;
 }) {
   const { t } = useI18n();
+  useCatalog();
   const levels = getSupportedReasoningEfforts(driver, model);
   return (
     <div className="flex flex-col gap-1">
@@ -190,6 +199,7 @@ export function BotReasoningSelect({
       ) : (
         <Select
           value={normalizeBotEffort(driver, model, value) || "__inherit__"}
+          disabled={disabled}
           onValueChange={(v) => onChange(levels.find((level) => level === v) ?? "")}
         >
           <SelectTrigger className="h-8 text-xs" aria-label={t("settings.botThinkingOverride")}>

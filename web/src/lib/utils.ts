@@ -172,13 +172,14 @@ export function driverLabel(driver: string): string {
   if (d === "agy") return "Antigravity (agy)";
   if (d === "opencode") return "OpenCode";
   if (d === "pi") return "Pi";
+  if (d === "dsh") return "DeepSeek Harness";
   if (d === "mock") return "Mock";
   return driver || "Unknown";
 }
 
 export function extractAttemptDriverFromLogs(logs: string[]): string | null {
   for (const line of logs) {
-    const m = line.match(/driver[=:\s]+(claude|codex|agy|mock)/i);
+    const m = line.match(/driver[=:\s]+(claude|codex|agy|opencode|pi|dsh|mock)/i);
     if (m) return m[1].toLowerCase();
   }
   return null;

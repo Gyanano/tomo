@@ -1850,6 +1850,8 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         )
         .route("/api/v1/chat/plans/{id}/start", post(main_chat::plans::start_plan))
         .route("/api/v1/limits", get(main_chat::quota::get_limits))
+        .route("/api/v1/models", get(main_chat::models::known_models))
+        .route("/api/v1/models/{driver}", get(main_chat::models::engine_models))
         .route("/api/v1/limits/{driver}", delete(main_chat::quota::clear_limit))
         .route("/api/v1/linear", get(main_chat::linear::get_sync).put(main_chat::linear::set_sync))
         // Messengers that a main chat is linked to

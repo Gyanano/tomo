@@ -44,6 +44,7 @@ export const CLI_PROVIDER_IDS: ReadonlyArray<DriverChoice> = [
   "agy",
   "opencode",
   "pi",
+  "dsh",
 ];
 
 export const API_PROVIDER_IDS: ReadonlyArray<DirectApiDriverId> = [

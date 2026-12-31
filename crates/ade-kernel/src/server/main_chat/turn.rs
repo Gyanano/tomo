@@ -205,6 +205,7 @@ pub(super) fn engine_name(driver: &str) -> &str {
         "agy" => "Antigravity",
         "opencode" => "OpenCode",
         "pi" => "Pi",
+        "dsh" => "DeepSeek Harness",
         "openai_api" => "OpenAI API",
         "anthropic_api" => "Anthropic API",
         "gemini_api" => "Gemini API",
@@ -767,18 +768,7 @@ impl Run<'_> {
                 .map_err(ade_harness::HarnessError::Driver)
                 .and_then(|cfg| DirectApiDriver::new().start_api_turn(&spec, cfg))
         } else {
-            match driver.as_str() {
-                "claude" => ClaudeCodeDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox),
-                "codex" => CodexDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox),
-                "agy" => AgyDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox),
-                "opencode" => {
-                    OpenCodeDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox)
-                }
-                "pi" => PiDriver::new(iso).start_live_turn_with_sandbox(&spec, sandbox),
-                other => Err(ade_harness::HarnessError::Driver(format!(
-                    "unsupported driver '{other}'"
-                ))),
-            }
+            start_cli_turn(&driver, iso, &spec, sandbox)
         };
         let handler = started.map_err(|e| fail(e.to_string()))?;
         self.follow(handler).await

@@ -19,25 +19,23 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowsClockwise,
   ArrowSquareOut,
+  Brain,
   CaretDown,
-  Check,
-  Cpu,
-  Eye,
-  EyeSlash,
   FileText,
-  FlowArrow,
   FolderOpen,
+  GearSix,
   Lock,
+  LockKey,
   MagnifyingGlass,
   PencilSimple,
-  PlugCharging,
   Plus,
-  ListChecks,
+  PuzzlePiece,
+  Robot,
+  Scales,
   ShieldCheck,
-  SlidersHorizontal,
   SpinnerGap,
   Trash,
-  Users,
+  TreeStructure,
   WarningCircle,
 } from "@phosphor-icons/react";
 import {
@@ -86,12 +84,11 @@ import {
   isBotSkillEnabled,
   withBotSkill,
 } from "@/lib/bots";
+import { loadModels } from "@/lib/catalog";
 import { RulesPane } from "@/components/RulesPane";
 import {
   SOFT_CONTEXT_BUDGET_OPTIONS,
-  EFFORT_LABELS,
   formatContextK,
-  getDriverModelPresets,
   getSupportedReasoningEfforts,
   isValidModelIdInput,
   normalizeBotEffort,
@@ -100,6 +97,7 @@ import {
 } from "@/lib/models";
 import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
+import { ApiEngineRow, CliEngineRow, EngineRows } from "./EngineRows";
 import { FallbackChain } from "./FallbackChain";
 import { LinearSync } from "./LinearSync";
 import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
@@ -420,7 +418,6 @@ function TrackerScopeMultiSelect({
   );
 }
 
-const CUSTOM_MODEL_VALUE = "__custom_model__";
 
 const API_VENDORS: ReadonlyArray<{
   id: ApiVendorId;
@@ -551,6 +548,15 @@ const PROVIDER_CARDS = [
     mcpKey: "pi_keep_user_mcp",
     supportsKeepMcp: false,
   },
+  {
+    id: "dsh",
+    name: "DeepSeek Harness",
+    vendor: "DeepSeek",
+    defaultBin: "dsh",
+    binKey: "dsh_bin",
+    mcpKey: null,
+    supportsKeepMcp: false,
+  },
 ] as const;
 
 type SettingsPane =
@@ -637,6 +643,8 @@ function makeFallbackSettings(
     agy_bin: "",
     opencode_bin: "",
     pi_bin: "",
+    dsh_bin: "",
+    engine_defaults: {},
     claude_keep_user_mcp: false,
     codex_keep_user_mcp: false,
     agy_keep_user_mcp: false,
@@ -705,7 +713,6 @@ interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   initialTab?: SettingsTab;
-  initialModelsSubTab?: "cli" | "api";
   token: string | null;
   hasToken: boolean;
   settings: UserSettings | null;
@@ -737,7 +744,6 @@ export function SettingsDialog({
   open,
   onOpenChange,
   initialTab = "general",
-  initialModelsSubTab = "cli",
   token,
   hasToken,
   settings,
@@ -774,7 +780,6 @@ export function SettingsDialog({
   const [integrationsTab, setIntegrationsTab] = useState<IntegrationsTab>(() =>
     resolveIntegrationsTab(initialTab),
   );
-  const [modelsSubTab, setModelsSubTab] = useState<"cli" | "api">(initialModelsSubTab);
   const [pendingSandboxDowngrade, setPendingSandboxDowngrade] = useState<
     { target: "default" } | { target: "bot"; botId: string } | null
   >(null);
@@ -812,11 +817,6 @@ export function SettingsDialog({
   // would drop trailing spaces, open quotes and env lines without `=`.
   const [mcpArgsDraft, setMcpArgsDraft] = useState<Record<string, string>>({});
   const [mcpEnvDraft, setMcpEnvDraft] = useState<Record<string, string>>({});
-  const [selectedVendor, setSelectedVendor] = useState<ApiVendorId>("openai");
-  const [showKeyMap, setShowKeyMap] = useState<Record<string, boolean>>({});
-  const [customModelMode, setCustomModelMode] = useState<
-    Record<string, boolean>
-  >({});
   const [testingVendor, setTestingVendor] = useState<ApiVendorId | null>(null);
   const [testResults, setTestResults] = useState<
     Partial<Record<ApiVendorId, ApiConnectionTestResult>>
@@ -1141,7 +1141,6 @@ export function SettingsDialog({
     wasOpenRef.current = true;
     setTab(resolveSettingsPane(initialTab));
     setIntegrationsTab(resolveIntegrationsTab(initialTab));
-    setModelsSubTab(initialModelsSubTab);
     setOpenMcpIds([]);
     setPendingDeleteBot(null);
     setPendingSandboxDowngrade(null);
@@ -1161,7 +1160,6 @@ export function SettingsDialog({
     setEditingWorkflowId(null);
     setEditingBotId(null);
     setAvatarEditingBotId(null);
-    setShowKeyMap({});
     setTestResults({});
     setTrackerTestRes({});
     setWfCommandDraft(workflowCommandTexts(base.workflows));
@@ -1301,16 +1299,6 @@ export function SettingsDialog({
     [draft.api_providers],
   );
 
-  const readyApiCount = useMemo(
-    () =>
-      API_VENDORS.filter((v) => {
-        const st = apiProviderStatus[v.id];
-        if (st?.ready) return true;
-        return readyApiProviders.includes(v.driverId);
-      }).length,
-    [apiProviderStatus, readyApiProviders],
-  );
-
   const updateApiVendor = (
     vendor: ApiVendorId,
     patch: Partial<ApiProviderConfig>,
@@ -1340,6 +1328,7 @@ export function SettingsDialog({
         reasoning_effort: cfg.reasoning_effort,
       });
       setTestResults((prev) => ({ ...prev, [vendorMeta.id]: res }));
+      if (res.ok) void loadModels(vendorMeta.driverId, true);
     } catch (err) {
       setTestResults((prev) => ({
         ...prev,
@@ -1577,7 +1566,7 @@ export function SettingsDialog({
     items: Array<{
       id: SettingsPane;
       label: string;
-      icon: typeof SlidersHorizontal;
+      icon: typeof GearSix;
     }>;
   }> = [
     {
@@ -1587,7 +1576,7 @@ export function SettingsDialog({
         {
           id: "general",
           label: t("settings.tabGeneral"),
-          icon: SlidersHorizontal,
+          icon: GearSix,
         },
       ],
     },
@@ -1595,10 +1584,10 @@ export function SettingsDialog({
       id: "ai",
       label: t("settings.groupAi"),
       items: [
-        { id: "team", label: t("settings.tabTeam"), icon: Users },
-        { id: "models", label: t("settings.tabModels"), icon: Cpu },
-        { id: "workflows", label: t("settings.tabWorkflows"), icon: FlowArrow },
-        { id: "rules", label: t("settings.tabRules"), icon: ListChecks },
+        { id: "team", label: t("settings.tabTeam"), icon: Robot },
+        { id: "models", label: t("settings.tabModels"), icon: Brain },
+        { id: "workflows", label: t("settings.tabWorkflows"), icon: TreeStructure },
+        { id: "rules", label: t("settings.tabRules"), icon: Scales },
       ],
     },
     {
@@ -1608,9 +1597,9 @@ export function SettingsDialog({
         {
           id: "integrations",
           label: t("settings.tabIntegrations"),
-          icon: PlugCharging,
+          icon: PuzzlePiece,
         },
-        { id: "runtime", label: t("settings.tabRuntime"), icon: ShieldCheck },
+        { id: "runtime", label: t("settings.tabRuntime"), icon: LockKey },
       ],
     },
   ];
@@ -1700,7 +1689,10 @@ export function SettingsDialog({
                           className="absolute inset-0 rounded-md border border-border-strong bg-bg-elevated"
                         />
                       )}
-                      <Icon className="relative z-10 h-3.5 w-3.5 shrink-0" />
+                      <Icon
+                        weight={active ? "fill" : "regular"}
+                        className="relative z-10 h-4 w-4 shrink-0"
+                      />
                       <span className="relative z-10 truncate">
                         {item.label}
                       </span>
@@ -2601,6 +2593,72 @@ export function SettingsDialog({
 
             {tab === "models" && (
               <div className="flex flex-col gap-4">
+                <EngineRows
+                  label={t("settings.tabCliHarnesses")}
+                  action={
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-7 text-[11px] text-fg-muted"
+                      disabled={!hasToken || redetecting}
+                      onClick={() => void onRedetect()}
+                    >
+                      <ArrowsClockwise
+                        className={cn("h-3.5 w-3.5", redetecting && "animate-spin")}
+                      />
+                      {t(redetecting ? "settings.redetecting" : "settings.redetect")}
+                    </Button>
+                  }
+                >
+                  {[...PROVIDER_CARDS]
+                    .sort((a, b) => Number(cliSet.has(b.id)) - Number(cliSet.has(a.id)))
+                    .map((p) => (
+                      <CliEngineRow
+                        key={p.id}
+                        engine={{
+                          id: p.id,
+                          name: "nameKey" in p ? t(p.nameKey) : p.name,
+                          installed: cliSet.has(p.id),
+                          path: installedCliPaths[p.id] ?? "",
+                          bin: draft[p.binKey] ?? "",
+                          defaultBin: p.defaultBin,
+                          own: draft.engine_defaults?.[p.id] ?? { model: "", reasoning_effort: "" },
+                          keepMcp: p.supportsKeepMcp ? Boolean(draft[p.mcpKey]) : undefined,
+                        }}
+                        disabled={!canEditServerFields}
+                        onOwn={(own) =>
+                          void patchInstant("engine_defaults", {
+                            ...draft.engine_defaults,
+                            [p.id]: own,
+                          })
+                        }
+                        onBin={(bin) => updateDraft(p.binKey, bin)}
+                        onKeepMcp={(keep) => p.mcpKey && void patchInstant(p.mcpKey, keep)}
+                      />
+                    ))}
+                </EngineRows>
+
+                <EngineRows label={t("settings.tabDirectApi")}>
+                  {API_VENDORS.map((vendor) => (
+                    <ApiEngineRow
+                      key={vendor.id}
+                      engine={{
+                        id: vendor.id,
+                        driver: vendor.driverId,
+                        name: `${vendor.name} API`,
+                        envVar: vendor.envVar,
+                        config: apiProviders[vendor.id],
+                        status: apiProviderStatus[vendor.id],
+                        testing: testingVendor === vendor.id,
+                        result: testResults[vendor.id],
+                      }}
+                      disabled={!canEditServerFields}
+                      onChange={(patch) => updateApiVendor(vendor.id, patch)}
+                      onTest={() => void handleTestApiVendor(vendor)}
+                    />
+                  ))}
+                </EngineRows>
+
                 <FallbackChain
                   fallback={draft.fallback ?? { enabled: false, chain: [] }}
                   settings={draft}
@@ -2723,523 +2781,6 @@ export function SettingsDialog({
                   </SettingRow>
                 </div>
 
-                {/* Split CLI Harnesses (default first) vs Direct API */}
-                <Tabs
-                  value={modelsSubTab}
-                  onValueChange={(v) => setModelsSubTab(v as "cli" | "api")}
-                  className="flex flex-col gap-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <TabsList>
-                      <TabsTrigger value="cli" data-testid="tab-cli-harnesses">
-                        <span>{t("settings.tabCliHarnesses")}</span>
-                        <Badge variant="neutral" className="font-mono text-[9px] px-1 py-0">
-                          {t("settings.apiReadyCount", {
-                            ready: PROVIDER_CARDS.filter((p) =>
-                              cliSet.has(p.id),
-                            ).length,
-                            total: PROVIDER_CARDS.length,
-                          })}
-                        </Badge>
-                      </TabsTrigger>
-                      <TabsTrigger value="api" data-testid="tab-direct-api">
-                        <span>{t("settings.tabDirectApi")}</span>
-                        <Badge variant="neutral" className="font-mono text-[9px] px-1 py-0">
-                          {t("settings.apiReadyCount", {
-                            ready: readyApiCount,
-                            total: API_VENDORS.length,
-                          })}
-                        </Badge>
-                      </TabsTrigger>
-                    </TabsList>
-                  </div>
-
-                  <TabsContent value="api" className="mt-0 flex flex-col gap-3">
-                    {/* 4-Vendor Selector Strip */}
-                    <div
-                      data-testid="api-vendor-strip"
-                      className="grid grid-cols-2 gap-2 min-[520px]:grid-cols-4"
-                    >
-                      {API_VENDORS.map((vendor) => {
-                        const cfg = apiProviders[vendor.id];
-                        const st = apiProviderStatus[vendor.id];
-                        const isSelected = selectedVendor === vendor.id;
-                        const isClearing = cfg.api_key === API_KEY_CLEAR_SENTINEL;
-                        const hasKey =
-                          !isClearing &&
-                          (cfg.api_key.trim().length > 0 ||
-                            Boolean(st?.configured));
-                        const isReady = cfg.enabled && hasKey;
-                        const badgeText = isReady
-                          ? t("settings.apiStatusReady")
-                          : st?.source.startsWith("env:") && !isClearing
-                            ? t("settings.apiStatusEnv")
-                            : !cfg.enabled
-                              ? t("settings.apiStatusDisabled")
-                              : t("settings.apiStatusMissing");
-                        return (
-                          <Button
-                            key={vendor.id}
-                            type="button"
-                            variant="outline"
-                            data-testid={`api-vendor-tab-${vendor.id}`}
-                            onClick={() => setSelectedVendor(vendor.id)}
-                            className={cn(
-                              "flex h-auto flex-col items-start gap-1.5 rounded-lg p-2.5 text-left transition-colors",
-                              isSelected
-                                ? "border-border-strong bg-bg-elevated ring-1 ring-ring/40"
-                                : "border-border bg-bg-base/40 hover:bg-bg-elevated/60",
-                            )}
-                          >
-                            <div className="flex w-full items-center justify-between gap-1">
-                              <span className="truncate text-xs font-semibold text-fg">
-                                {vendor.name}
-                              </span>
-                              <span
-                                className={cn(
-                                  "h-2 w-2 shrink-0 rounded-full",
-                                  isReady
-                                    ? "bg-status-ok"
-                                    : hasKey
-                                      ? "bg-status-warn"
-                                      : "bg-border-strong",
-                                )}
-                              />
-                            </div>
-                            <span className="text-[10px] font-normal text-fg-muted">
-                              {badgeText}
-                            </span>
-                          </Button>
-                        );
-                      })}
-                    </div>
-
-                    {/* Focused Single-Vendor Configuration Card */}
-                    {(() => {
-                      const vendor =
-                        API_VENDORS.find((v) => v.id === selectedVendor) ??
-                        API_VENDORS[0];
-                      const cfg = apiProviders[vendor.id];
-                      const st = apiProviderStatus[vendor.id];
-                      const models = getDriverModelPresets(vendor.driverId);
-                      const levels = getSupportedReasoningEfforts(vendor.driverId, cfg.model);
-                      const isClearing = cfg.api_key === API_KEY_CLEAR_SENTINEL;
-                      const isCustomModel =
-                        customModelMode[vendor.id] ||
-                        (cfg.model.trim().length > 0 &&
-                          !models.some((p) => p.value === cfg.model));
-                      const showKey = Boolean(showKeyMap[vendor.id]);
-                      const hasSavedKey =
-                        !isClearing &&
-                        st?.source === "saved" &&
-                        Boolean(st?.key_hint);
-                      const hasEnvKey =
-                        !isClearing &&
-                        Boolean(st?.source.startsWith("env:"));
-                      const testRes = testResults[vendor.id];
-                      const keyPlaceholder = isClearing
-                        ? t("settings.apiKeyCleared")
-                        : hasSavedKey
-                          ? t("settings.apiKeySavedHint", {
-                              hint: st?.key_hint ?? "",
-                            })
-                          : hasEnvKey
-                            ? t("settings.apiKeyEnvHint", {
-                                env: st?.source.slice(4) ?? vendor.envVar,
-                              })
-                            : t("settings.apiKeyPlaceholder");
-
-                      return (
-                        <Card
-                          data-testid={`api-vendor-card-${vendor.id}`}
-                          className="flex flex-col gap-4 border-border bg-card p-4"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <span className="text-sm font-semibold text-fg">
-                                {vendor.name} API
-                              </span>
-                              <Badge
-                                variant="neutral"
-                                className="font-mono text-[10px]"
-                              >
-                                {vendor.envVar}
-                              </Badge>
-                            </div>
-                            <div className="flex items-center gap-2">
-                              <span className="text-[11px] text-fg-muted">
-                                {t("settings.apiEnableLabel")}
-                              </span>
-                              <Switch
-                                checked={cfg.enabled}
-                                disabled={!canEditServerFields}
-                                data-testid={`api-vendor-enable-${vendor.id}`}
-                                onCheckedChange={(checked) =>
-                                  updateApiVendor(vendor.id, {
-                                    enabled: checked,
-                                  })
-                                }
-                                aria-label={`${vendor.name} ${t("settings.apiEnableLabel")}`}
-                              />
-                            </div>
-                          </div>
-
-                          <div className="grid grid-cols-1 gap-3 min-[560px]:grid-cols-2">
-                            <div className="flex flex-col gap-1.5">
-                              <label className="text-[11px] font-medium text-fg-muted">
-                                {t("settings.apiModelLabel")}
-                              </label>
-                              <Select
-                                value={
-                                  isCustomModel
-                                    ? CUSTOM_MODEL_VALUE
-                                    : cfg.model || vendor.defaultModel
-                                }
-                                disabled={!canEditServerFields}
-                                onValueChange={(v) => {
-                                  if (v === CUSTOM_MODEL_VALUE) {
-                                    setCustomModelMode((prev) => ({
-                                      ...prev,
-                                      [vendor.id]: true,
-                                    }));
-                                  } else {
-                                    setCustomModelMode((prev) => ({
-                                      ...prev,
-                                      [vendor.id]: false,
-                                    }));
-                                    updateApiVendor(vendor.id, { model: v });
-                                  }
-                                }}
-                              >
-                                <SelectTrigger className="h-8 text-xs font-mono">
-                                  <SelectValue />
-                                </SelectTrigger>
-                                <SelectContent>
-                                  {models.map(({ value, label }) => (
-                                    <SelectItem
-                                      key={value}
-                                      value={value}
-                                      className="font-mono text-xs"
-                                    >
-                                      {label}
-                                    </SelectItem>
-                                  ))}
-                                  <SelectItem value={CUSTOM_MODEL_VALUE}>
-                                    {t("settings.apiModelCustom")}
-                                  </SelectItem>
-                                </SelectContent>
-                              </Select>
-                              {isCustomModel && (
-                                <Input
-                                  value={cfg.model}
-                                  disabled={!canEditServerFields}
-                                  onChange={(e) =>
-                                    updateApiVendor(vendor.id, {
-                                      model: e.target.value,
-                                    })
-                                  }
-                                  placeholder={t(
-                                    "settings.apiModelCustomPlaceholder",
-                                  )}
-                                  className="h-8 font-mono text-[11px]"
-                                />
-                              )}
-                            </div>
-
-                            {levels.length > 0 && (
-                              <div className="flex flex-col gap-1.5">
-                                <label className="text-[11px] font-medium text-fg-muted">
-                                  {t("settings.apiThinkingLabel")}
-                                </label>
-                                <ToggleGroup
-                                  type="single"
-                                  aria-label={t("settings.apiThinkingLabel")}
-                                  value={cfg.reasoning_effort || "medium"}
-                                  onValueChange={(v) => {
-                                    const level = levels.find((item) => item === v);
-                                    if (level) {
-                                      updateApiVendor(vendor.id, { reasoning_effort: level });
-                                    }
-                                  }}
-                                  disabled={!canEditServerFields}
-                                  className="min-h-8 w-full flex-wrap justify-between"
-                                >
-                                  {levels.map((level) => (
-                                    <ToggleGroupItem
-                                      key={level}
-                                      value={level}
-                                      className="flex-1 px-1.5 text-[11px] data-[state=on]:border-border-strong data-[state=on]:bg-bg-elevated data-[state=on]:text-fg"
-                                    >
-                                      {t(EFFORT_LABELS[level])}
-                                    </ToggleGroupItem>
-                                  ))}
-                                </ToggleGroup>
-                              </div>
-                            )}
-                          </div>
-
-                          <div className="flex flex-col gap-1.5">
-                            <label className="text-[11px] font-medium text-fg-muted">
-                              {t("settings.apiKeyLabel")}
-                            </label>
-                            <div className="flex items-center gap-1.5">
-                              <Input
-                                type={showKey ? "text" : "password"}
-                                autoComplete="off"
-                                disabled={!canEditServerFields}
-                                data-testid={`api-vendor-key-${vendor.id}`}
-                                value={isClearing ? "" : cfg.api_key}
-                                onChange={(e) =>
-                                  updateApiVendor(vendor.id, {
-                                    api_key: e.target.value,
-                                  })
-                                }
-                                placeholder={keyPlaceholder}
-                                className="h-8 flex-1 font-mono text-[11px]"
-                              />
-                              <Tip
-                                label={t(
-                                  showKey
-                                    ? "settings.apiKeyHide"
-                                    : "settings.apiKeyShow",
-                                )}
-                                side="top"
-                              >
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="icon-sm"
-                                  className="h-8 w-8 shrink-0"
-                                  onClick={() =>
-                                    setShowKeyMap((prev) => ({
-                                      ...prev,
-                                      [vendor.id]: !showKey,
-                                    }))
-                                  }
-                                  aria-label={t(
-                                    showKey
-                                      ? "settings.apiKeyHide"
-                                      : "settings.apiKeyShow",
-                                  )}
-                                >
-                                  {showKey ? (
-                                    <EyeSlash className="h-3.5 w-3.5" />
-                                  ) : (
-                                    <Eye className="h-3.5 w-3.5" />
-                                  )}
-                                </Button>
-                              </Tip>
-                              {(hasSavedKey ||
-                                (!isClearing && cfg.api_key.length > 0)) && (
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  size="sm"
-                                  disabled={!canEditServerFields}
-                                  className="h-8 shrink-0 px-2 text-[11px]"
-                                  onClick={() =>
-                                    updateApiVendor(vendor.id, {
-                                      api_key: hasSavedKey
-                                        ? API_KEY_CLEAR_SENTINEL
-                                        : "",
-                                    })
-                                  }
-                                >
-                                  {t("settings.apiKeyClear")}
-                                </Button>
-                              )}
-                            </div>
-                          </div>
-
-                          <CollapsibleSection
-                            key={vendor.id}
-                            label={t("settings.advanced")}
-                            defaultOpen={cfg.base_url.trim().length > 0}
-                          >
-                            <div className="flex flex-col gap-1.5">
-                              <label className="text-[11px] font-medium text-fg-muted">
-                                {t("settings.apiBaseUrlLabel")}
-                              </label>
-                              <Input
-                                disabled={!canEditServerFields}
-                                value={cfg.base_url}
-                                onChange={(e) =>
-                                  updateApiVendor(vendor.id, {
-                                    base_url: e.target.value,
-                                  })
-                                }
-                                placeholder={
-                                  st?.default_base_url ||
-                                  t("settings.apiBaseUrlLabel")
-                                }
-                                className="h-8 font-mono text-[11px]"
-                              />
-                            </div>
-                          </CollapsibleSection>
-
-                          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-3">
-                            <div className="flex min-w-0 items-center gap-2">
-                              <Button
-                                type="button"
-                                variant="outline"
-                                size="sm"
-                                disabled={!hasToken || testingVendor === vendor.id}
-                                data-testid={`api-vendor-test-${vendor.id}`}
-                                onClick={() => void handleTestApiVendor(vendor)}
-                              >
-                                {testingVendor === vendor.id ? (
-                                  <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <PlugCharging className="h-3.5 w-3.5" />
-                                )}
-                                {testingVendor === vendor.id
-                                  ? t("settings.apiTesting")
-                                  : t("settings.apiTestConnection")}
-                              </Button>
-                              {testRes && (
-                                <Badge
-                                  variant={testRes.ok ? "ok" : "warn"}
-                                  className="max-w-[260px] truncate text-[10px]"
-                                >
-                                  {testRes.ok
-                                    ? t("settings.apiTestOk", {
-                                        ms: testRes.latency_ms,
-                                      })
-                                    : testRes.message ||
-                                      t("settings.apiTestFailed")}
-                                </Badge>
-                              )}
-                            </div>
-                            <span className="text-[10px] text-fg-subtle">
-                              {t("settings.apiSecurityNote")}
-                            </span>
-                          </div>
-                        </Card>
-                      );
-                    })()}
-                  </TabsContent>
-
-                  <TabsContent value="cli" className="mt-0 flex flex-col gap-3">
-                    <div className="flex justify-end">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        disabled={!hasToken || redetecting}
-                        onClick={() => void onRedetect()}
-                      >
-                        <ArrowsClockwise
-                          className={cn(
-                            "h-3.5 w-3.5",
-                            redetecting && "animate-spin",
-                          )}
-                        />
-                        {redetecting
-                          ? t("settings.redetecting")
-                          : t("settings.redetect")}
-                      </Button>
-                    </div>
-
-                    <div
-                      data-testid="provider-grid"
-                      className="grid grid-cols-1 gap-3 min-[560px]:grid-cols-2"
-                    >
-                      {PROVIDER_CARDS.map((provider) => {
-                        const available = cliSet.has(provider.id);
-                        const binVal = (draft[provider.binKey] ?? "") as string;
-                        const mcpVal = Boolean(draft[provider.mcpKey]);
-                        const providerName =
-                          "nameKey" in provider
-                            ? t(provider.nameKey)
-                            : provider.name;
-                        const detectedPath = installedCliPaths[provider.id];
-                        const pathLabel = detectedPath
-                          ? t("settings.cliDetectedPath", { path: detectedPath })
-                          : available
-                            ? null
-                            : t("settings.cliNotFound");
-                        return (
-                          <Card
-                            key={provider.id}
-                            data-testid={`provider-card-${provider.id}`}
-                            className={cn(
-                              "flex flex-col gap-2.5 p-3 transition-colors",
-                              available
-                                ? "border-border-strong/70 bg-card"
-                                : "border-border bg-bg-base/40",
-                            )}
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="truncate text-xs font-semibold text-fg">
-                                  {providerName}
-                                </div>
-                                <div className="truncate text-[10px] text-fg-subtle">
-                                  {provider.vendor}
-                                </div>
-                              </div>
-                              <Badge
-                                variant={available ? "ok" : "neutral"}
-                                className="shrink-0 gap-1 px-1.5 py-0.5 text-[10px]"
-                              >
-                                {available ? (
-                                  <Check className="h-3 w-3" weight="bold" />
-                                ) : (
-                                  <WarningCircle className="h-3 w-3" />
-                                )}
-                                {available
-                                  ? t("settings.providerInstalled")
-                                  : t("settings.providerMissing")}
-                              </Badge>
-                            </div>
-
-                            {pathLabel && (
-                              <Tip label={pathLabel}>
-                                <div className="truncate text-[10px] text-fg-subtle">
-                                  {pathLabel}
-                                </div>
-                              </Tip>
-                            )}
-                            <CollapsibleSection
-                              label={t("settings.customPath")}
-                              defaultOpen={binVal.trim().length > 0}
-                            >
-                              <Input
-                                id={`settings-${provider.id}-bin`}
-                                value={binVal}
-                                disabled={!canEditServerFields}
-                                onChange={(e) =>
-                                  updateDraft(provider.binKey, e.target.value)
-                                }
-                                placeholder={t(
-                                  "settings.providerPathPlaceholder",
-                                  { bin: provider.defaultBin },
-                                )}
-                                aria-label={`${providerName} ${t("settings.customPath")}`}
-                                className="h-8 font-mono text-[11px]"
-                              />
-                            </CollapsibleSection>
-
-                            {provider.supportsKeepMcp && (
-                              <div className="flex items-center justify-between gap-2 pt-0.5">
-                                <span className="text-[11px] leading-snug text-fg-muted">
-                                  {t("settings.providerKeepMcp")}
-                                </span>
-                                <Switch
-                                  checked={mcpVal}
-                                  disabled={!canEditServerFields}
-                                  onCheckedChange={(checked) =>
-                                    patchInstant(provider.mcpKey, checked)
-                                  }
-                                  aria-label={`${providerName} ${t("settings.providerKeepMcp")}`}
-                                />
-                              </div>
-                            )}
-                          </Card>
-                        );
-                      })}
-                    </div>
-                  </TabsContent>
-                </Tabs>
               </div>
             )}
 
@@ -4043,7 +3584,7 @@ export function SettingsDialog({
                                     const effectiveModel = resolveBotModel(
                                       bot.driver,
                                       bot.model_override,
-                                      apiProviders,
+                                      draft,
                                     );
                                     const physicalWindow =
                                       resolveModelContextWindow(
@@ -4085,7 +3626,7 @@ export function SettingsDialog({
                                                   model_override: model,
                                                   reasoning_effort: normalizeBotEffort(
                                                     bot.driver,
-                                                    resolveBotModel(bot.driver, model, apiProviders),
+                                                    resolveBotModel(bot.driver, model, draft),
                                                     bot.reasoning_effort,
                                                   ),
                                                 })

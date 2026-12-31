@@ -2,10 +2,10 @@ import { useCallback, useEffect, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, X } from "@phosphor-icons/react";
 import type { BotProfile, DriverChoice, EngineLimit, FallbackSettings, UserSettings } from "@/lib/types";
 import { clearEngineLimit, fetchEngineLimits } from "@/lib/api";
-import { isBotProviderAvailable } from "@/lib/bots";
+import { isBotProviderAvailable, REAL_PROVIDER_PRIORITY } from "@/lib/bots";
 import { formatMoment } from "@/lib/humanize";
-import { DRIVER_MODEL_PRESETS } from "@/lib/models";
 import { translateDriver, useI18n } from "@/lib/i18n";
+import { EngineLogo } from "./EngineLogo";
 import { ModelPicker } from "./ModelPicker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -51,7 +51,7 @@ export function FallbackChain({
 
   const { chain } = fallback;
   const change = (next: FallbackSettings["chain"]) => onChange({ ...fallback, chain: next });
-  const free = Object.keys(DRIVER_MODEL_PRESETS).filter(
+  const free = REAL_PROVIDER_PRIORITY.filter(
     (driver) =>
       isBotProviderAvailable(driver, installedClis, readyApiProviders) &&
       !chain.some((e) => e.driver === driver),
@@ -97,6 +97,7 @@ export function FallbackChain({
                   <span className="w-4 shrink-0 text-center text-[11px] tabular-nums text-fg-subtle">
                     {n + 1}
                   </span>
+                  <EngineLogo driver={engine.driver} className="h-4 w-4" />
                   <span className="shrink-0 text-xs font-medium text-fg">
                     {translateDriver(t, engine.driver)}
                   </span>
@@ -172,7 +173,7 @@ export function FallbackChain({
             <li key={limit.driver} className="flex items-center gap-2 text-[11px] text-fg-muted">
               <Tip label={limit.words}>
                 <span className="min-w-0 flex-1 truncate">
-                  {t("fallback.used", { engine: translateDriver(t, limit.driver) })} {back(limit)}
+                  {t("fallback.used", { engine: translateDriver(t, limit.driver), back: back(limit) })}
                 </span>
               </Tip>
               <Button

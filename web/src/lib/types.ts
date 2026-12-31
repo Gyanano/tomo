@@ -1151,12 +1151,27 @@ export interface ApiConnectionTestResult {
   model: string;
 }
 
+/** A model as its engine names it. */
+export interface EngineModel {
+  id: string;
+  name: string;
+  /** Levels of thinking it takes. Empty when the engine does not say. */
+  efforts: ReasoningEffort[];
+  is_default: boolean;
+}
+
+export interface EngineDefault {
+  model: string;
+  reasoning_effort: "" | ReasoningEffort;
+}
+
 export type DriverChoice =
   | "claude"
   | "codex"
   | "agy"
   | "opencode"
   | "pi"
+  | "dsh"
   | DirectApiDriverId
   | "compare"
   | "mock";
@@ -1167,6 +1182,7 @@ export type ReviewDriverChoice =
   | "agy"
   | "opencode"
   | "pi"
+  | "dsh"
   | DirectApiDriverId
   | "mock";
 export type SandboxChoice = "native" | "local";
@@ -1583,6 +1599,9 @@ export interface UserSettings {
   agy_bin?: string;
   opencode_bin?: string;
   pi_bin?: string;
+  dsh_bin?: string;
+  /** Model and thinking of an engine for Bots that choose none. */
+  engine_defaults?: Record<string, EngineDefault>;
   claude_keep_user_mcp: boolean;
   codex_keep_user_mcp: boolean;
   agy_keep_user_mcp?: boolean;

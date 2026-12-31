@@ -1,13 +1,15 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { CaretDown, Check, PencilSimple } from "@phosphor-icons/react";
 import type { BotProfile, DriverChoice, ReasoningEffort, UserSettings } from "@/lib/types";
-import { isBotProviderAvailable } from "@/lib/bots";
+import { isBotProviderAvailable, REAL_PROVIDER_PRIORITY } from "@/lib/bots";
+import { loadModels, useCatalog } from "@/lib/catalog";
 import {
-  DRIVER_MODEL_PRESETS,
+  engineOwnModel,
+  formatModelDisplayLabel,
+  getDriverModelPresets,
   EFFORT_LABELS,
   formatContextK,
   getSupportedReasoningEfforts,
-  modelName,
   normalizeBotEffort,
   resolveBotModel,
   resolveModelContextWindow,
@@ -60,14 +62,15 @@ export function ModelPicker({
   className?: string;
 }) {
   const { t } = useI18n();
+  const catalog = useCatalog();
   const [open, setOpen] = useState(false);
   const chosen = bot.model_override?.trim() ?? "";
-  const running = resolveBotModel(bot.driver, chosen, settings?.api_providers);
+  const running = resolveBotModel(bot.driver, chosen, settings);
   const effort = normalizeBotEffort(bot.driver, running, bot.reasoning_effort);
   const efforts = getSupportedReasoningEfforts(bot.driver, running);
 
   const engines = useMemo(() => {
-    const ready = Object.keys(DRIVER_MODEL_PRESETS).filter(
+    const ready = REAL_PROVIDER_PRIORITY.filter(
       (driver) =>
         driver === bot.driver ||
         (!without.includes(driver) &&
@@ -78,10 +81,14 @@ export function ModelPicker({
     );
   }, [bot.driver, installedClis, readyApiProviders, without]);
 
+  useEffect(() => {
+    if (open) engines.forEach((driver) => void loadModels(driver));
+  }, [open, engines]);
+
   const pick = (driver: string, model: string) => {
     setOpen(false);
     if (driver === bot.driver && model === chosen) return;
-    const next = resolveBotModel(driver, model, settings?.api_providers);
+    const next = resolveBotModel(driver, model, settings);
     void onUpdate(
       bot.id,
       model,
@@ -91,9 +98,9 @@ export function ModelPicker({
   };
 
   const label = running
-    ? modelName(running)
+    ? formatModelDisplayLabel(bot.driver, running)
     : t("model.engineDefault", { engine: translateDriver(t, bot.driver) });
-  const known = (DRIVER_MODEL_PRESETS[bot.driver] ?? []).some((p) => p.value === chosen);
+  const known = getDriverModelPresets(bot.driver).some((p) => p.value === chosen);
 
   return (
     <Popover open={open} onOpenChange={setOpen}>
@@ -122,12 +129,15 @@ export function ModelPicker({
             <CommandEmpty>{t("model.none")}</CommandEmpty>
             {engines.map((driver) => {
               const name = translateDriver(t, driver);
+              const usual = resolveBotModel(driver, "", settings) || engineOwnModel(driver);
               const rows = [
-                { value: "", text: t("model.default") },
-                ...(DRIVER_MODEL_PRESETS[driver] ?? []).map((p) => ({
-                  value: p.value,
-                  text: p.label === p.value ? modelName(p.value) : p.label,
-                })),
+                {
+                  value: "",
+                  text: usual
+                    ? t("model.defaultIs", { model: formatModelDisplayLabel(driver, usual) })
+                    : t("model.default"),
+                },
+                ...getDriverModelPresets(driver).map((p) => ({ value: p.value, text: p.label })),
               ];
               if (driver === bot.driver && chosen && !known) {
                 rows.push({ value: chosen, text: chosen });
@@ -161,6 +171,9 @@ export function ModelPicker({
                       </CommandItem>
                     );
                   })}
+                  {catalog[driver]?.loading && rows.length === 1 && (
+                    <p className="px-2.5 py-1.5 text-[11px] text-fg-subtle">{t("engines.asking")}</p>
+                  )}
                 </CommandGroup>
               );
             })}

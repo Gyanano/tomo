@@ -303,7 +303,7 @@ export function ChannelStatusCard({
   const { t } = useI18n();
   const driver = bot?.driver ?? settings?.default_driver ?? "";
   const configuredModel = bot
-    ? resolveBotModel(bot.driver, bot.model_override, settings?.api_providers)
+    ? resolveBotModel(bot.driver, bot.model_override, settings)
     : "";
   const model = configuredModel || budget?.model_name || "";
   const effort = bot
@@ -583,7 +583,7 @@ export function BotModelDialog({
   const effectiveModel = resolveBotModel(
     bot.driver,
     model,
-    settings?.api_providers,
+    settings,
   );
 
   const handleSave = async () => {

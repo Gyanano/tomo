@@ -1,5 +1,6 @@
 import type {
   EngineLimit,
+  EngineModel,
   LinearSyncView,
   ChatPlan,
   ContextReport,
@@ -1463,6 +1464,23 @@ export function setLinearSync(
   body: { repo_path: string; team: string | null; name: string },
 ): Promise<LinearSyncView> {
   return putJson("/api/v1/linear", token, body, null);
+}
+
+/** Lists of models that the kernel has already. */
+export function fetchKnownModels(
+  token: string | null,
+): Promise<{ engines: Record<string, EngineModel[]> }> {
+  return getJson("/api/v1/models", undefined, token, null);
+}
+
+/** Asks an engine for its models. After a failure the older list comes with the error. */
+export function fetchEngineModels(
+  token: string | null,
+  driver: string,
+  refresh: boolean,
+): Promise<{ models: EngineModel[]; at_ms: number | null; error?: string }> {
+  const path = `/api/v1/models/${encodeURIComponent(driver)}`;
+  return getJson(refresh ? `${path}?refresh=true` : path, undefined, token, null);
 }
 
 export function fetchEngineLimits(token: string | null): Promise<{ limits: EngineLimit[] }> {

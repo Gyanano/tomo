@@ -46,7 +46,7 @@
 - **每个 Bot 是一位长期同事**：每个 Bot 有自己的角色、记忆和一个主聊天，主聊天不分项目。你说要做什么，它回答、派任务、汇报结果。在聊天里（包括手机上）让它改名字、角色或做事方式，它就会改。
 - **同时推进多个项目**：每个任务在自己的 Git Worktree 里运行。项目检查通过后，结果自动合入本地默认分支，不会推送。冲突或检查失败时才找你。
 - **一处看全任务**：聊天右侧按「需要你、进行中、计划中、定时、已结束」列出这个 Bot 的任务。已结束的任务按时间分组，可以搜索，也可以按项目筛选。
-- **用你已有的订阅**：支持 `Claude Code`、`OpenAI Codex`、`Antigravity`（`agy`）、`OpenCode` 和 `Pi`，也支持 OpenAI、Anthropic、Gemini、DeepSeek 的 API。在输入框里就能换模型或换引擎，聊天接着继续。额度用完时，可以按你设定的顺序自动换用其他引擎，恢复后再换回来（默认关闭）。
+- **用你已有的订阅**：支持 `Claude Code`、`OpenAI Codex`、`Antigravity`（`agy`）、`OpenCode`、`Pi` 和 `DeepSeek Harness`（`dsh`），也支持 OpenAI、Anthropic、Gemini、DeepSeek 的 API。在输入框里就能换模型或换引擎，聊天接着继续。额度用完时，可以按你设定的顺序自动换用其他引擎，恢复后再换回来（默认关闭）。
 - **看得见的上下文**：输入框旁的圆圈显示上下文占用。使用 Claude Code 时，还能看到系统提示、技能、MCP 和对话各占多少。
 - **在手机上继续聊**：扫码把 Bot 连接到飞书或微信，用的是同一个主聊天。TOMO 从你的 Mac 主动连出，不需要公网地址，只听扫码人的消息。目前只支持私聊。
 - **和 Linear 同步**：按项目打开。新任务和计划会成为 Linear 工单，状态和结果随后更新，并署上 Bot 的名字。每个 Bot 有自己的标签，例如 `bot:阿克`。带这个标签的未开始工单会进入该 Bot 的「计划中」，TOMO 每分钟查一次。Bot 能搜索、阅读和评论工单，所以换一台电脑或加入新成员时，看 Linear 就能了解项目进展。
@@ -87,7 +87,7 @@
 - **macOS** 13.0+（推荐 Apple Silicon）
 - **Rust**（通过 `rustup` 安装 stable 工具链）
 - **Node.js** 20+ 与 **pnpm**
-- 至少一个本地编程 CLI（`claude`、`codex`、`agy`、`opencode`、`pi`），或 OpenAI / Anthropic / Gemini / DeepSeek 的 API Key
+- 至少一个本地编程 CLI（`claude`、`codex`、`agy`、`opencode`、`pi`、`dsh`），或 OpenAI / Anthropic / Gemini / DeepSeek 的 API Key
 
 ### 构建原生 macOS 应用
 

@@ -170,7 +170,7 @@ pub(super) fn model_family_for_driver(driver: &str) -> &'static str {
         "claude" | "anthropic_api" => "anthropic",
         "codex" | "openai_api" => "openai",
         "agy" | "gemini_api" => "google",
-        "deepseek_api" => "deepseek",
+        "dsh" | "deepseek_api" => "deepseek",
         "mock" => "mock",
         _ => "",
     }

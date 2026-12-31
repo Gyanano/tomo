@@ -25,7 +25,7 @@ import {
 import { WarningCircle } from "@phosphor-icons/react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import type {
-  ApiProvidersSettings,
+  UserSettings,
   BotAvatarId,
   BotProfile,
   DriverChoice,
@@ -130,7 +130,7 @@ export function DriverOptions({
 interface CreateBotDialogProps {
   open: boolean;
   initialDraft?: Partial<BotProfile> | null;
-  apiProviders?: ApiProvidersSettings;
+  settings?: UserSettings | null;
   token: string | null;
   hasToken: boolean;
   defaultDriver: DriverChoice;
@@ -147,7 +147,7 @@ interface CreateBotDialogProps {
 export function CreateBotDialog({
   open,
   initialDraft = null,
-  apiProviders,
+  settings,
   token,
   hasToken,
   defaultDriver,
@@ -252,7 +252,7 @@ export function CreateBotDialog({
     }
   };
 
-  const effectiveModel = resolveBotModel(driver, modelOverride, apiProviders);
+  const effectiveModel = resolveBotModel(driver, modelOverride, settings);
   const modelInvalid =
     driver !== "" && driver !== "mock" && !isValidModelIdInput(modelOverride);
 
@@ -440,7 +440,7 @@ export function CreateBotDialog({
                     onChange={(model) => {
                       setModelOverride(model);
                       setReasoningEffort((effort) =>
-                        normalizeBotEffort(driver, resolveBotModel(driver, model, apiProviders), effort),
+                        normalizeBotEffort(driver, resolveBotModel(driver, model, settings), effort),
                       );
                     }}
                   />

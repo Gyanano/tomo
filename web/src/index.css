@@ -443,7 +443,8 @@
   overflow: hidden;
 }
 .tomo-accordion-content[data-state="open"] {
-  animation: tomo-accordion-down 200ms var(--ease-out) both;
+  /* Without a fill mode, so that content which grows later is not cut off. */
+  animation: tomo-accordion-down 200ms var(--ease-out);
 }
 .tomo-accordion-content[data-state="closed"] {
   animation: tomo-accordion-up 160ms var(--ease-out) both;

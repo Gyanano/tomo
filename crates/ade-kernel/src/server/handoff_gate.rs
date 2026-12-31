@@ -15,8 +15,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use ade_harness::{
-    AgyDriver, ApiVendor, ClaudeCodeDriver, CodexDriver, DirectApiDriver, DriverRole,
-    OpenCodeDriver, PiDriver, TurnStartSpec,
+    ApiVendor, DirectApiDriver, DriverRole, TurnStartSpec, start_cli_turn,
 };
 use ade_policy::envelope::DepObject;
 use ade_proto::{
@@ -868,21 +867,7 @@ pub(super) async fn run_preflight_gate(
             Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
         }
     } else {
-        match reviewer_driver.as_str() {
-            "claude" => ClaudeCodeDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "codex" => CodexDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "agy" => AgyDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "opencode" => OpenCodeDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            "pi" => PiDriver::new(admitted_iso)
-                .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-            _ => Err(ade_harness::HarnessError::Driver(format!(
-                "unsupported reviewer driver '{reviewer_driver}'"
-            ))),
-        }
+        start_cli_turn(&reviewer_driver, admitted_iso, &spec, admitted_sandbox)
     };
 
     let mut handler = match handler_res {

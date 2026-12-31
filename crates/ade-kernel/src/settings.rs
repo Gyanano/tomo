@@ -30,6 +30,7 @@ pub const ALLOWED_DRIVERS: &[&str] = &[
     "agy",
     "opencode",
     "pi",
+    "dsh",
     "openai_api",
     "anthropic_api",
     "gemini_api",
@@ -44,6 +45,7 @@ pub const ALLOWED_REVIEW_DRIVERS: &[&str] = &[
     "agy",
     "opencode",
     "pi",
+    "dsh",
     "openai_api",
     "anthropic_api",
     "gemini_api",
@@ -128,6 +130,7 @@ pub const ALLOWED_BOT_DRIVERS: &[&str] = &[
     "agy",
     "opencode",
     "pi",
+    "dsh",
     "openai_api",
     "anthropic_api",
     "gemini_api",
@@ -583,6 +586,11 @@ pub struct UserSettings {
     pub agy_bin: String,
     pub opencode_bin: String,
     pub pi_bin: String,
+    #[serde(default)]
+    pub dsh_bin: String,
+    /// Model and effort of an engine for Bots that choose none. Empty leaves it to the engine.
+    #[serde(default)]
+    pub engine_defaults: BTreeMap<String, EngineDefault>,
     pub claude_keep_user_mcp: bool,
     pub codex_keep_user_mcp: bool,
     pub agy_keep_user_mcp: bool,
@@ -630,6 +638,13 @@ pub struct UserSettings {
     pub automation: AutomationSettings,
     #[serde(default)]
     pub fallback: FallbackSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineDefault {
+    pub model: String,
+    pub reasoning_effort: String,
 }
 
 const MAX_FALLBACK_ENGINES: usize = 8;
@@ -875,6 +890,8 @@ impl Default for UserSettings {
             agy_bin: String::new(),
             opencode_bin: String::new(),
             pi_bin: String::new(),
+            dsh_bin: String::new(),
+            engine_defaults: BTreeMap::new(),
             claude_keep_user_mcp: false,
             codex_keep_user_mcp: false,
             agy_keep_user_mcp: false,
@@ -1100,6 +1117,7 @@ impl UserSettings {
             ("agy", &self.agy_bin),
             ("opencode", &self.opencode_bin),
             ("pi", &self.pi_bin),
+            ("dsh", &self.dsh_bin),
         ]
         .into_iter()
         .filter(|(_, bin)| !bin.trim().is_empty())
@@ -1874,6 +1892,19 @@ pub fn validate_settings(
     validate_driver_bin_field("agy_bin", &settings.agy_bin)?;
     validate_driver_bin_field("opencode_bin", &settings.opencode_bin)?;
     validate_driver_bin_field("pi_bin", &settings.pi_bin)?;
+    validate_driver_bin_field("dsh_bin", &settings.dsh_bin)?;
+    for (driver, default) in &settings.engine_defaults {
+        if !ALLOWED_BOT_DRIVERS.contains(&driver.as_str()) {
+            return Err(format!("engine_defaults has the unknown engine '{driver}'"));
+        }
+        if default.model.len() > 200 || default.model.chars().any(char::is_control) {
+            return Err(format!("engine_defaults has an invalid model for '{driver}'"));
+        }
+        let effort = default.reasoning_effort.as_str();
+        if !effort.is_empty() && !ALLOWED_REASONING_EFFORTS.contains(&effort) {
+            return Err(format!("engine_defaults has an invalid effort for '{driver}'"));
+        }
+    }
 
     for vendor in ApiVendor::ALL {
         let cfg = settings.api_providers.get(*vendor);

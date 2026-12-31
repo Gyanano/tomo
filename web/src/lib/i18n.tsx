@@ -168,6 +168,7 @@ export function translateDriver(t: TranslateFn, rawDriver: string): string {
   if (d === "agy") return t("composer.driverAgy");
   if (d === "opencode") return t("composer.driverOpenCode");
   if (d === "pi") return t("composer.driverPi");
+  if (d === "dsh") return "DeepSeek Harness";
   if (d === "openai_api") return "OpenAI API";
   if (d === "anthropic_api") return "Anthropic API";
   if (d === "gemini_api") return "Gemini API";

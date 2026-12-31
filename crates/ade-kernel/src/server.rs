@@ -30,10 +30,9 @@ use ade_harness::{
     allocate_driver_instance_id, describe_effective_proxy, detect_installed_cli_paths,
     detect_installed_editors, detect_system_proxy_env, fetch_github_issues, fetch_linear_issues,
     is_secret_env_key, parse_editor_spec, probe_mcp_server, test_api_provider_connection,
-    write_mcp_config_json, ApiTurnConfig, ApiVendor, ClaudeCodeDriver,
-    AgyDriver, CodexDriver, DetectedEditor, DirectApiDriver, DriverRole,
-    KernelToolBridge, McpServerSpec, McpTransport, OpenCodeDriver, PiDriver, SandboxProvider,
-    TrackerProvider, TurnOutcome, TurnStartSpec,
+    write_mcp_config_json, ApiTurnConfig, ApiVendor, DetectedEditor, DirectApiDriver, DriverRole,
+    KernelToolBridge, McpServerSpec, McpTransport, SandboxProvider, TrackerProvider, TurnOutcome,
+    TurnStartSpec, start_cli_turn,
 };
 use crate::context_budget::{
     compact_channel_messages, compute_channel_budget, parse_usage_tokens_from_summary,
@@ -923,6 +922,7 @@ fn session_matches_driver(sref: &SessionRef, driver_kind: &str) -> bool {
         "agy" => sref.harness == "agy",
         "opencode" => sref.harness == "opencode",
         "pi" => sref.harness == "pi",
+        "dsh" => sref.harness == "dsh",
         _ => false,
     }
 }
@@ -1349,6 +1349,7 @@ fn validate_driver_name(driver: &str) -> Result<(), (StatusCode, String)> {
             | "agy"
             | "opencode"
             | "pi"
+            | "dsh"
             | "openai_api"
             | "anthropic_api"
             | "gemini_api"
@@ -1470,6 +1471,7 @@ fn driver_overrides_from_settings(
         "agy" => non_empty_trimmed(&settings.agy_bin),
         "opencode" => non_empty_trimmed(&settings.opencode_bin),
         "pi" => non_empty_trimmed(&settings.pi_bin),
+        "dsh" => non_empty_trimmed(&settings.dsh_bin),
         _ => None,
     };
     let keep_user_mcp = match driver_kind {
@@ -1596,6 +1598,7 @@ fn resolve_default_reviewer_driver(coder_driver: &str, settings: &UserSettings) 
         | "agy"
         | "opencode"
         | "pi"
+        | "dsh"
         | "openai_api"
         | "anthropic_api"
         | "gemini_api"
@@ -5284,16 +5287,7 @@ async fn run_child_turn(child: ChildTurn) {
     } else {
         let (iso, sb) = (child_sandbox.capabilities(), child_sandbox);
         Some(
-            match child_driver.as_str() {
-                "claude" => ClaudeCodeDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
-                "codex" => CodexDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
-                "agy" => AgyDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
-                "opencode" => OpenCodeDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
-                "pi" => PiDriver::new(iso).start_live_turn_with_sandbox(&spec, sb),
-                other => Err(ade_harness::HarnessError::Driver(format!(
-                    "unsupported child worker driver '{other}'"
-                ))),
-            }
+            start_cli_turn(&child_driver, iso, &spec, sb)
             .map_err(|e| e.to_string()),
         )
     };
@@ -6526,38 +6520,7 @@ fn spawn_attempt_driver_task(
                     None => select_sandbox_strict(turn_tier),
                 };
                 match pass_sandbox {
-                    Ok(sb) => match launch.driver_kind.as_str() {
-                        "claude" => ClaudeCodeDriver::new(launch.sandbox_iso.clone())
-                            .start_live_turn_with_sandbox(&spec, sb),
-                        "codex" => CodexDriver::new(launch.sandbox_iso.clone())
-                            .start_live_turn_with_sandbox(&spec, sb),
-                        "agy" => AgyDriver::new(launch.sandbox_iso.clone())
-                            .start_live_turn_with_sandbox(&spec, sb),
-                        "opencode" => OpenCodeDriver::new(launch.sandbox_iso.clone())
-                            .start_live_turn_with_sandbox(&spec, sb),
-                        "pi" => PiDriver::new(launch.sandbox_iso.clone())
-                            .start_live_turn_with_sandbox(&spec, sb),
-                        _ => {
-                            append_attempt_log(
-                                &state,
-                                attempt_id.0,
-                                format!("[error] Unsupported driver '{}'", launch.driver_kind),
-                            )
-                            .await;
-                            state.active_turn_started_at.write().await.remove(&attempt_id.0);
-                            settle_driver_turn(
-                                &mut *state.kernel.lock().await,
-                                attempt_id,
-                                turn,
-                                TurnUsage {
-                                    tokens: Some(0),
-                                    ..TurnUsage::default()
-                                },
-                            );
-                            op_guard.finish_confirmed_stopped();
-                            return;
-                        }
-                    },
+                    Ok(sb) => start_cli_turn(&launch.driver_kind, launch.sandbox_iso.clone(), &spec, sb),
                     Err(e) => Err(e),
                 }
             };
@@ -9331,29 +9294,7 @@ async fn start_readonly_review_for_attempt_inner(
                 Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
             }
         } else {
-            match reviewer_clone.as_str() {
-                "claude" => ClaudeCodeDriver::new(admitted_iso)
-                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                "codex" => CodexDriver::new(admitted_iso)
-                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                "agy" => AgyDriver::new(admitted_iso)
-                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                "opencode" => OpenCodeDriver::new(admitted_iso)
-                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                "pi" => PiDriver::new(admitted_iso)
-                    .start_live_turn_with_sandbox(&spec, admitted_sandbox),
-                _ => {
-                    append_attempt_log(
-                        &state_clone,
-                        attempt_id,
-                        format!("[review] Unsupported reviewer driver '{reviewer_clone}'"),
-                    )
-                    .await;
-                    state_clone.active_reviews.lock().await.remove(&attempt_id);
-                    review_op_guard.finish_confirmed_stopped();
-                    return Some(0);
-                }
-            }
+            start_cli_turn(&reviewer_clone, admitted_iso, &spec, admitted_sandbox)
         };
 
         let mut handler = match handler_res {
@@ -11729,21 +11670,51 @@ fn bot_model_for_driver(
     bot_id: Option<&str>,
     actual_driver: &str,
 ) -> (Option<String>, Option<String>) {
-    let Some(bot) = bot_id.and_then(|bid| settings.bots.iter().find(|b| b.id == bid)) else {
-        return (None, None);
+    let driver = actual_driver.trim();
+    let bot = bot_id.and_then(|bid| settings.bots.iter().find(|b| b.id == bid));
+    // Another engine may stand in for the one of the Bot, with a model of its own.
+    let stand_in = || settings.fallback.chain.iter().find(|f| settings.fallback.enabled && f.driver == driver);
+    let (m, e) = match bot {
+        Some(bot) if bot.driver.trim() == driver => (bot.model_override.trim(), bot.reasoning_effort.trim()),
+        Some(_) => stand_in().map_or(("", ""), |f| (f.model.trim(), f.reasoning_effort.trim())),
+        None => ("", ""),
     };
-    let (m, e) = if bot.driver.trim() == actual_driver.trim() {
-        (bot.model_override.trim(), bot.reasoning_effort.trim())
-    } else {
-        // Another engine may stand in for the one of the Bot, with a model of its own.
-        let stand_in = settings.fallback.chain.iter().find(|f| f.driver == actual_driver.trim());
-        let Some(engine) = stand_in.filter(|_| settings.fallback.enabled) else { return (None, None) };
-        (engine.model.trim(), engine.reasoning_effort.trim())
+    // The default of the engine fills what is left open.
+    let default = settings.engine_defaults.get(driver);
+    let or_default = |own: &str, of: fn(&crate::settings::EngineDefault) -> &str| {
+        let chosen = if own.is_empty() { default.map_or("", of).trim() } else { own };
+        (!chosen.is_empty()).then(|| chosen.to_string())
     };
-    (
-        (!m.is_empty()).then(|| m.to_string()),
-        (!e.is_empty()).then(|| e.to_string()),
-    )
+    (or_default(m, |d| &d.model), or_default(e, |d| &d.reasoning_effort))
+}
+
+#[cfg(test)]
+#[test]
+fn the_default_of_an_engine_fills_what_a_bot_leaves_open() {
+    let mut settings = UserSettings::default();
+    let bot = settings.bots[0].clone();
+    let of = |settings: &UserSettings, id: Option<&str>, driver: &str| {
+        let (model, effort) = bot_model_for_driver(settings, id, driver);
+        (model.unwrap_or_default(), effort.unwrap_or_default())
+    };
+    let default = |model: &str, effort: &str| crate::settings::EngineDefault {
+        model: model.to_string(),
+        reasoning_effort: effort.to_string(),
+    };
+    settings.engine_defaults.insert(bot.driver.clone(), default("usual", "low"));
+    settings.engine_defaults.insert("dsh".to_string(), default("flash", ""));
+    settings.bots[0].model_override = "own".to_string();
+    settings.bots[0].reasoning_effort.clear();
+    assert_eq!(of(&settings, Some(&bot.id), &bot.driver), ("own".into(), "low".into()));
+    assert_eq!(of(&settings, None, &bot.driver), ("usual".into(), "low".into()));
+    assert_eq!(of(&settings, Some(&bot.id), "dsh"), ("flash".into(), String::new()));
+    settings.fallback.enabled = true;
+    settings.fallback.chain = vec![crate::settings::FallbackEngine {
+        driver: "dsh".to_string(),
+        model: "pro".to_string(),
+        reasoning_effort: "high".to_string(),
+    }];
+    assert_eq!(of(&settings, Some(&bot.id), "dsh"), ("pro".into(), "high".into()));
 }
 
 fn trust_label(trust: TrustLevel) -> &'static str {

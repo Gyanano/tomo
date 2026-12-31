@@ -8,7 +8,7 @@ use ade_proto::{
     ActorEvent, ActorEventEnvelope, AttemptEpoch, AttemptId, HarnessCapabilities,
     IsolationCapabilities, ProcessState, RequestId, SandboxTier, SessionRef, TurnId,
 };
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 
 const MAX_LIVE_EVENT_QUEUE: usize = 1024;
@@ -343,7 +343,16 @@ const CLI_PROVIDERS: &[(&str, &str, &str)] = &[
     ("agy", "ADE_AGY_BIN", "agy"),
     ("opencode", "ADE_OPENCODE_BIN", "opencode"),
     ("pi", "ADE_PI_BIN", "pi"),
+    ("dsh", "ADE_DSH_BIN", "dsh"),
 ];
+
+/// Path of the CLI of an engine, as a live turn would use it.
+pub(crate) fn resolve_cli_binary(driver: &str, own: Option<&str>) -> Result<String, HarnessError> {
+    let provider = CLI_PROVIDERS.iter().find(|(id, _, _)| *id == driver);
+    let (_, env_var, bin) =
+        provider.ok_or_else(|| HarnessError::Driver(format!("unknown engine '{driver}'")))?;
+    resolve_driver_binary_with_override(own, env_var, bin)
+}
 
 /// Resolves every supported CLI exactly as a live turn would, returning `(driver id, absolute
 /// path)` in canonical order. `overrides` maps driver IDs to user-configured binaries.
@@ -432,7 +441,7 @@ fn classify_rate_limit_or_auth(msg: &str) -> Option<ActorEvent> {
     None
 }
 
-fn classify_error_event(msg: &str) -> ActorEvent {
+pub(crate) fn classify_error_event(msg: &str) -> ActorEvent {
     classify_rate_limit_or_auth(msg).unwrap_or_else(|| ActorEvent::ClarificationNeeded {
         request_id: RequestId(0),
         question: bounded_block(msg, MAX_ERROR_TEXT_BYTES),
@@ -1309,7 +1318,8 @@ fn terminal_usage_tokens(line: &str) -> Option<u64> {
 /// sums up all calls, so [`codex_context_size`] reads its session file instead.
 fn context_size_in(line: &str) -> Option<ContextSize> {
     let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    let kind = val.get("type").or_else(|| val.get("event"))?.as_str()?;
+    let kind = val.get("type").or_else(|| val.get("event"));
+    let kind = kind.or_else(|| val.pointer("/params/update/sessionUpdate"))?.as_str()?;
     let number = |v: &serde_json::Value, key: &str| v.get(key).and_then(serde_json::Value::as_u64);
     let used = match kind {
         // A subagent has a context of its own.
@@ -1325,6 +1335,11 @@ fn context_size_in(line: &str) -> Option<ContextSize> {
         }
         "step_finish" => val.pointer("/part/tokens/total")?.as_u64()?,
         "message_end" => val.pointer("/message/usage/totalTokens")?.as_u64()?,
+        "usage_update" => {
+            let update = val.pointer("/params/update")?;
+            let window = number(update, "size").filter(|w| *w > 0);
+            return Some(ContextSize { used: number(update, "used").filter(|u| *u > 0)?, window });
+        }
         _ => return None,
     };
     (used > 0).then_some(ContextSize { used, window: None })
@@ -1709,8 +1724,21 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 type StatelessLineParser = fn(&str) -> (Option<String>, Vec<ActorEvent>);
 
 /// Maps one CLI's NDJSON stdout stream into domain events across a whole turn.
-trait TurnStreamParser: Send {
+pub(crate) trait TurnStreamParser: Send {
     fn push_line(&mut self, line: &str) -> (Option<String>, Vec<ActorEvent>);
+    /// Lines to write to the engine now.
+    fn take_input(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Whether the engine still waits for lines. Its stdin is closed otherwise.
+    fn keeps_stdin(&self) -> bool {
+        false
+    }
+    /// Complete messages of the assistant that `extract_verbatim_assistant_text` cannot see,
+    /// because they arrived in pieces.
+    fn take_messages(&mut self) -> Vec<String> {
+        Vec::new()
+    }
     /// Flushes text buffered from streaming deltas once stdout closes.
     fn finish(&mut self) -> Vec<ActorEvent> {
         Vec::new()
@@ -1765,8 +1793,8 @@ fn spawn_live_turn(
     let prepared = sandbox.prepare(&cmd_spec)?;
     let mut proc = SupervisedProcess::spawn(&prepared)?;
     let process_identity = proc.identity().cloned();
-    // Close stdin immediately so headless CLIs do not wait for EOF.
-    drop(proc.take_stdin());
+    // Headless CLIs would wait for the end of an open stdin.
+    let mut stdin = proc.take_stdin().filter(|_| parser.keeps_stdin());
 
     let stdout = proc
         .take_stdout()
@@ -1840,6 +1868,23 @@ fn spawn_live_turn(
         let mut quota_error: Option<String> = None;
 
         loop {
+            for text in parser.take_messages() {
+                if let (Ok(mut all), Ok(mut last)) = (verbatim_bg.lock(), final_bg.lock()) {
+                    append_bounded_verbatim(&mut all, &text);
+                    last.clear();
+                    append_bounded_verbatim(&mut last, &text);
+                }
+            }
+            if let Some(pipe) = stdin.as_mut() {
+                for line in parser.take_input() {
+                    // A process that is gone is noticed when its output ends.
+                    let _ = pipe.write_all(format!("{line}\n").as_bytes()).await;
+                }
+                let _ = pipe.flush().await;
+            }
+            if !parser.keeps_stdin() {
+                stdin = None;
+            }
             tokio::select! {
                 Some(error) = quota_rx.recv() => {
                     quota_error = Some(error);
@@ -1879,7 +1924,7 @@ fn spawn_live_turn(
                             if let Ok(mut slot) = context_bg.lock() {
                                 if let Some(size) = context_size_in(&line) {
                                     let window = slot.and_then(|s| s.window);
-                                    *slot = Some(ContextSize { window, ..size });
+                                    *slot = Some(ContextSize { window: size.window.or(window), ..size });
                                 }
                                 if let (Some(size), Some(window)) =
                                     (slot.as_mut(), context_window_in(&line))
@@ -3044,6 +3089,50 @@ macro_rules! define_generic_cli_driver {
             }
         }
     };
+}
+
+/// Starts a turn of a CLI engine by its driver ID.
+pub fn start_cli_turn(
+    driver: &str,
+    isolation: IsolationCapabilities,
+    spec: &TurnStartSpec,
+    sandbox: Box<dyn SandboxProvider>,
+) -> Result<Box<dyn ActorHandler>, HarnessError> {
+    match driver {
+        "claude" => ClaudeCodeDriver::new(isolation).start_live_turn_with_sandbox(spec, sandbox),
+        "codex" => CodexDriver::new(isolation).start_live_turn_with_sandbox(spec, sandbox),
+        "agy" => AgyDriver::new(isolation).start_live_turn_with_sandbox(spec, sandbox),
+        "opencode" => OpenCodeDriver::new(isolation).start_live_turn_with_sandbox(spec, sandbox),
+        "pi" => PiDriver::new(isolation).start_live_turn_with_sandbox(spec, sandbox),
+        "dsh" => start_dsh_turn(spec, sandbox),
+        other => Err(HarnessError::Driver(format!("unsupported driver '{other}'"))),
+    }
+}
+
+pub(crate) const DSH_ARGS: [&str; 2] = ["--profile", "acp"];
+
+/// DeepSeek Harness speaks the Agent Client Protocol.
+fn start_dsh_turn(
+    spec: &TurnStartSpec,
+    sandbox: Box<dyn SandboxProvider>,
+) -> Result<Box<dyn ActorHandler>, HarnessError> {
+    if sandbox.tier() < spec.sandbox_tier {
+        return Err(HarnessError::SandboxUnavailable(spec.sandbox_tier));
+    }
+    let bin = resolve_driver_binary_with_override(spec.binary_override.as_deref(), "ADE_DSH_BIN", "dsh")?;
+    let mut spec = spec.clone();
+    // Its own sandbox cannot start inside the one of TOMO, which sets the limits here.
+    spec.extra_env.insert("DSH_PERMISSION_MODE".to_string(), "danger-full-access".to_string());
+    let resume = spec.resume.as_ref().filter(|s| s.harness == "dsh" && !s.session_id.trim().is_empty());
+    let turn = crate::acp::AcpTurn::new(
+        spec.work_dir.to_string_lossy().into_owned(),
+        spec.prompt.clone(),
+        resume.map(|s| s.session_id.clone()),
+        spec.model.clone().filter(|m| !m.trim().is_empty()),
+        spec.reasoning_effort.clone().filter(|e| !e.trim().is_empty()),
+    );
+    let args = DSH_ARGS.map(str::to_string).to_vec();
+    spawn_live_turn("dsh", ".dsh", bin, args, &spec, sandbox, Box::new(turn))
 }
 
 define_generic_cli_driver!(

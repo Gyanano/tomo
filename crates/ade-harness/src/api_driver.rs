@@ -865,6 +865,37 @@ fn extract_error_detail(body: &str, api_key: &str) -> String {
     truncate_chars(&redacted, MAX_ERROR_BODY_CHARS)
 }
 
+/// Asks a direct API for its models. Only vendor, key, address and proxy of `cfg` matter.
+pub async fn list_api_models(cfg: &ApiTurnConfig) -> Result<Vec<crate::models::ModelInfo>, String> {
+    let key = cfg.api_key.trim();
+    let clean = |e: &str| truncate_chars(&redact_secret(e, key), MAX_ERROR_BODY_CHARS);
+    let time_limit = Duration::from_secs(TEST_CONNECTION_TIMEOUT_SECS);
+    let client = build_http_client(time_limit, cfg.auto_system_proxy, &cfg.proxy_env_overrides);
+    let client = client.map_err(|e| clean(&e))?;
+    let headers = build_auth_headers(cfg.vendor, key).map_err(|e| clean(&e))?;
+    let url = match cfg.vendor {
+        ApiVendor::Gemini => format!("{}/models", normalize_base_url(cfg.vendor, &cfg.base_url)),
+        _ => build_test_endpoint(cfg.vendor, &cfg.base_url, ""),
+    };
+    let query = match cfg.vendor {
+        ApiVendor::Gemini => vec![("pageSize", "1000")],
+        ApiVendor::Anthropic => vec![("limit", "1000")],
+        _ => Vec::new(),
+    };
+    let answer = client.get(&url).query(&query).headers(headers).send().await;
+    let answer = answer.map_err(|e| clean(&e.to_string()))?;
+    let status = answer.status();
+    let body = answer.text().await.map_err(|e| clean(&e.to_string()))?;
+    if !status.is_success() {
+        return Err(format!("HTTP {}: {}", status.as_u16(), extract_error_detail(&body, key)));
+    }
+    let models = serde_json::from_str(&body).map(|b| crate::models::api_models(&b)).unwrap_or_default();
+    if models.is_empty() {
+        return Err("the service named no models".to_string());
+    }
+    Ok(models)
+}
+
 pub async fn test_api_provider_connection(cfg: &ApiTurnConfig) -> ApiConnectionTestResult {
     let model = normalize_model(cfg.vendor, &cfg.model);
     let api_key = cfg.api_key.trim();

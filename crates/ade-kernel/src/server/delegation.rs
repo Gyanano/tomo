@@ -1,8 +1,8 @@
 //! Bridge handlers for `spawn_workers` and `ask_teammate` (`docs/ade-spec.md` v2.2 B02/B19).
 
 use ade_harness::{
-    ActorHandler, ApiVendor, ClaudeCodeDriver, AgyDriver, CodexDriver, DirectApiDriver,
-    DriverRole, OpenCodeDriver, PiDriver, SandboxProvider, TurnStartSpec,
+    ActorHandler, ApiVendor, DirectApiDriver, DriverRole, SandboxProvider, TurnStartSpec,
+    start_cli_turn,
 };
 use ade_policy::CapSet;
 use ade_proto::{
@@ -566,21 +566,7 @@ pub(super) async fn bridge_ask_teammate(
                     Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
                 }
             } else {
-                match answerer_driver.as_str() {
-                    "claude" => ClaudeCodeDriver::new(sandbox_iso)
-                        .start_live_turn_with_sandbox(&spec, sandbox),
-                    "codex" => CodexDriver::new(sandbox_iso)
-                        .start_live_turn_with_sandbox(&spec, sandbox),
-                    "agy" => AgyDriver::new(sandbox_iso)
-                        .start_live_turn_with_sandbox(&spec, sandbox),
-                    "opencode" => OpenCodeDriver::new(sandbox_iso)
-                        .start_live_turn_with_sandbox(&spec, sandbox),
-                    "pi" => PiDriver::new(sandbox_iso)
-                        .start_live_turn_with_sandbox(&spec, sandbox),
-                    other => Err(ade_harness::HarnessError::Driver(format!(
-                        "unsupported teammate driver '{other}'"
-                    ))),
-                }
+                start_cli_turn(&answerer_driver, sandbox_iso, &spec, sandbox)
             };
 
         match handler_res {

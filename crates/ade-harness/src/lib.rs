@@ -1,16 +1,19 @@
+mod acp;
 pub mod api_driver;
 pub mod api_tools;
 pub mod driver;
 pub mod filter;
 mod limit;
 pub mod mcp_hub;
+mod models;
 pub mod sandbox;
 pub mod supervisor;
 pub mod trackers;
 
 pub use api_tools::{bridge_tool_specs, run_workspace_command, KernelToolBridge, TurnOutcome, BRIDGE_TOOLS};
+pub use models::{list_cli_models, ModelInfo, ModelQuery};
 pub use api_driver::{
-    test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
+    list_api_models, test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
     DirectApiDriver,
 };
 pub use mcp_hub::{
@@ -30,7 +33,7 @@ pub use driver::{
     parse_claude_stream_json_line_with_session, parse_codex_json_line,
     parse_generic_harness_json_line, ActorHandler, AgyDriver, ClaudeCodeDriver, CodexDriver,
     DriverRole, GenericStreamParser, HarnessDriver, MockScriptedDriver, OpenCodeDriver, PiDriver,
-    SteerOutcome, TurnStartSpec,
+    start_cli_turn, SteerOutcome, TurnStartSpec,
 };
 pub use limit::{is_quota_error, is_quota_notice, reset_after_ms};
 pub use filter::{EnvelopeFilter, EnvelopeRejectReason};
