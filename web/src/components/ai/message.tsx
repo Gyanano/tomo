@@ -244,6 +244,18 @@ function renderInline(text: string): ReactNode[] {
       case "em":
         return <em key={idx}>{renderInline(tok.text)}</em>;
       case "link":
+        // Some engines link every file they name. The name is enough; its path shows on hover.
+        if (tok.url.startsWith("file:") && tok.text !== tok.url) {
+          return (
+            <code
+              key={idx}
+              title={tok.url.replace(/^file:\/\//, "")}
+              className="rounded border border-border bg-bg-elevated px-1 py-0.5 font-mono text-[0.85em] text-fg"
+            >
+              {tok.text.replace(/^`|`$/g, "")}
+            </code>
+          );
+        }
         // Shown as text plus URL: a real anchor would navigate the desktop webview away.
         return (
           <Fragment key={idx}>

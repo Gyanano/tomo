@@ -44,12 +44,12 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 ## What works today
 
 - **Every Bot is a lasting colleague**: Each Bot has a role, a memory and one main chat for all projects. You say what you want; it answers, starts tasks and reports back. Ask it in the chat, also from your phone, to take another name or role or to work differently, and it does.
-- **Several projects at once**: Every task runs in its own Git worktree. When the project's checks pass, the result is merged into your local default branch and never pushed. You are asked only about conflicts and failed checks.
+- **Several projects at once**: Every task runs in its own Git worktree. When the project's checks pass, the result is merged into your local default branch and pushed only if you allow it for that project. You are asked only about conflicts and failed checks.
 - **All tasks in one place**: Next to the chat, tasks are listed as needing you, in progress, planned, scheduled and ended. Ended tasks are grouped by time, and you can search them or filter by project.
 - **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode`, `Pi` and `DeepSeek Harness` (`dsh`), or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. Change the model or the whole engine from the message box, and the chat goes on. When a quota is used up, the engines you listed can stand in until it is back (off by default).
 - **A context you can see**: A ring next to the message box shows how full the context is. With Claude Code it also shows how much the system prompt, skills, MCP and the conversation take.
 - **On your phone**: Link a Bot to Feishu or WeChat by scanning a QR code. It is the same main chat. TOMO connects out from your Mac, needs no public address and listens only to the person who scanned. Private chats only for now.
-- **Bots on another computer**: Pair two Macs with a code under Settings, Devices. They are equals. The Bots of the other one appear in your list, while chats and tasks stay on their own computer. The connection prefers the local network and falls back to Tailscale. Off by default.
+- **Bots on another computer**: Pair two Macs with a code under Settings, Devices. They are equals. The Bots of the other one appear in your list. Chat with them, or let your Bots give them tasks: the code comes from the remote or is sent directly and is merged back here, and other work such as a video returns only the finished file. When a quota is used up, the other computer can go on. The connection prefers the local network and falls back to Tailscale. Off by default.
 - **In step with Linear**: Turn it on per project. New tasks and plans become Linear issues, and their state and results follow, signed by the Bot. Every Bot has a label of its own, such as `bot:Ann`, and an open issue with it becomes a planned task of that Bot; TOMO looks once a minute. Bots can search, read and comment on issues, so another computer or a new member can see where a project stands.
 - **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
 - **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
@@ -151,7 +151,7 @@ bash scripts/lint-all.sh --strict  # Full pre-push verification including dist f
 
 The goal: TOMO feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order. There are no promised dates.
 
-1. **Several devices**: Pairing and chatting across devices work. Next, Bots give each other tasks across devices, with code over GitHub or sent directly, and only the finished files for other work. When the usage limit of one device is reached, another takes over.
+1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two Macs. Next come Windows, and a phone that connects to each device by itself.
 2. **Windows**: A worker without a window first, then the desktop app.
 3. **More channels**: Email, Feishu groups, task cards with buttons in Feishu, and files sent to the phone.
 4. **Voice**: Voice input and calls with a Bot.

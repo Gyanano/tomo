@@ -588,6 +588,9 @@ pub struct UserSettings {
     pub pi_bin: String,
     #[serde(default)]
     pub dsh_bin: String,
+    /// Folders of the projects whose default branch TOMO pushes to `origin` after a merge.
+    #[serde(default)]
+    pub push_projects: Vec<String>,
     /// Model and effort of an engine for Bots that choose none. Empty leaves it to the engine.
     #[serde(default)]
     pub engine_defaults: BTreeMap<String, EngineDefault>,
@@ -656,6 +659,8 @@ pub struct FallbackSettings {
     pub enabled: bool,
     /// The first one that can work is taken.
     pub chain: Vec<FallbackEngine>,
+    /// Bot on another device, as `bot@device`, that gets tasks when no engine here can go on.
+    pub far: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,6 +673,9 @@ pub struct FallbackEngine {
 }
 
 fn validate_fallback(fallback: &FallbackSettings) -> Result<(), String> {
+    if fallback.far.len() > 100 || fallback.far.chars().any(char::is_control) {
+        return Err("fallback.far is not the ID of a Bot".to_string());
+    }
     if fallback.chain.len() > MAX_FALLBACK_ENGINES {
         return Err(format!("fallback.chain takes at most {MAX_FALLBACK_ENGINES} engines"));
     }
@@ -892,6 +900,7 @@ impl Default for UserSettings {
             pi_bin: String::new(),
             dsh_bin: String::new(),
             engine_defaults: BTreeMap::new(),
+            push_projects: Vec::new(),
             claude_keep_user_mcp: false,
             codex_keep_user_mcp: false,
             agy_keep_user_mcp: false,
@@ -1893,6 +1902,9 @@ pub fn validate_settings(
     validate_driver_bin_field("opencode_bin", &settings.opencode_bin)?;
     validate_driver_bin_field("pi_bin", &settings.pi_bin)?;
     validate_driver_bin_field("dsh_bin", &settings.dsh_bin)?;
+    if settings.push_projects.len() > 500 || settings.push_projects.iter().any(|p| !Path::new(p).is_absolute() || p.contains('\0')) {
+        return Err("push_projects must hold absolute paths".to_string());
+    }
     for (driver, default) in &settings.engine_defaults {
         if !ALLOWED_BOT_DRIVERS.contains(&driver.as_str()) {
             return Err(format!("engine_defaults has the unknown engine '{driver}'"));

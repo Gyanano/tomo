@@ -1524,3 +1524,18 @@ export function joinDevice(
 export function forgetDevice(token: string | null, id: string): Promise<DevicesView> {
   return deleteJson(`/api/v1/devices/${encodeURIComponent(id)}`, token, null);
 }
+
+/** Addresses of the open projects that have a remote, by folder. */
+export function fetchRemotes(token: string | null): Promise<Record<string, string>> {
+  return getJson("/api/v1/projects/remotes", undefined, token, null);
+}
+
+/** Opens a file that a task handed over, or fetches it from the device where it is. */
+export function runFileAction(
+  token: string | null,
+  runId: number,
+  index: number,
+  action: "open" | "reveal" | "fetch",
+): Promise<{ path: string }> {
+  return postJson(`/api/v1/chat/runs/${runId}/files/${index}`, token, { action }, null);
+}

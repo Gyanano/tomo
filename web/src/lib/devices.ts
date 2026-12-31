@@ -76,6 +76,6 @@ export function withoutFarChats(state: ChatStateResponse): ChatStateResponse {
     messages: near(state.messages),
     live: near(state.live),
     queued: near(state.queued),
-    runs: Object.fromEntries(Object.entries(state.runs).filter(([, run]) => !run.device)),
+    runs: Object.fromEntries(Object.entries(state.runs).filter(([, run]) => !deviceOfChannel(run.channel_id))),
   };
 }

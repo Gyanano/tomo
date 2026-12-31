@@ -380,7 +380,7 @@ export const en = {
   "settings.maxConcurrency": "Max Concurrency",
   "settings.automationSection": "Automation",
   "settings.autoMerge": "Merge and continue automatically",
-  "settings.autoMergeDesc": "Merges into the local main branch once checks pass and resumes interrupted tasks. You are asked only about conflicts or failed checks. Never pushes.",
+  "settings.autoMergeDesc": "Merges into the local main branch once checks pass and resumes interrupted tasks. You are asked only about conflicts or failed checks. The switches below decide about pushing.",
   "settings.preflight": "Self-check before each hand-off",
   "settings.preflightDesc": "Runs tests after every turn and retries up to 3 times. Noticeably slower.",
   "settings.idleTimeout": "Stuck after no output for",
@@ -1819,6 +1819,19 @@ export const en = {
   "devices.chatOff": "{name}: {state}. Messages cannot be sent now.",
   "devices.runsOn": "Runs on {name}",
   "devices.answerHere": "Just reply here. The Bot passes your answer on to the task.",
+  "devices.orderedBy": "From {who}, who gets the result",
+  "files.reveal": "Show in the file manager",
+  "files.fetch": "Bring it to this computer",
+  "files.openFailed": "Could not open the file",
+  "files.fetchFailed": "Could not get the file",
+  "push.title": "Push after a merge",
+  "push.hint": "When a task is merged into the local main branch, TOMO pushes it to the remote without asking again. Newer commits of the remote are merged and checked first, and nothing is ever overwritten. Git hooks of the project do not run.",
+  "push.none": "No open project has a remote.",
+  "push.done": "Pushed to the remote",
+  "push.failed": "Not pushed: {reason}",
+  "fallback.far": "When none works here, give tasks to",
+  "fallback.farNobody": "No other device",
+  "fallback.farGone": "A device that was unpaired",
 } as const;
 
 export type TranslationKey = keyof typeof en;

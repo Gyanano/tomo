@@ -14,7 +14,7 @@
 - 交付前自检、自愈循环、无进展硬锁和回合结论 JSON 都是可选项，默认关闭或不强制。
 
 ### 2. 人只处理需要人的事
-- 检查通过的任务自动合入仓库默认分支，只在本地合并，不自动推送。冲突或检查失败时才通知人。
+- 检查通过的任务自动合入仓库默认分支。默认只在本地合并；用户按项目打开「合入后自动推送」后，才推送到远程，并且从不强制覆盖。冲突或检查失败时才通知人。
 - 任何中断都要先保留工作区改动，再改变任务状态。
 - 不得把内核的英文报错放进「来自 Bot 的提问」。提问卡只承载 Bot 真正提出的问题。
 
@@ -62,7 +62,7 @@
 1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
 2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`、`web/src/plugins/**/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
    - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
-3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 22 处组合实现：
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 24 处组合实现：
    - **UI 迭代审阅工作台「拖动分界线前后对比」**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `Separator` + `ScrollArea` 组合实现；
    - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
    - **多 Bot 群聊 2×2 拼图头像**：由 4 个官方 `Avatar` (`AvatarImage` + `AvatarFallback`) 组合实现；
@@ -84,7 +84,9 @@
    - **Linear 任务同步 `LinearSync`（按项目开关、标题前缀、团队、同步状态）**：由官方 `Switch` + `Input` + `Select` + `Badge` + `Skeleton` 组合实现；
    - **额度退避链 `FallbackChain`（开关、引擎顺序、恢复时间）**：由官方 `Switch` + `Popover` + `Command` + `Badge` + `Button` + `Tooltip` 组合实现；
    - **引擎设置列表 `EngineRows`（CLI 和直连 API 各占一行，点开设置密钥、默认模型、思考深度、高级选项）**：由官方 `Accordion` + `Select` + `Input` + `Switch` + `Collapsible` + `Badge` + `Button` + `Label` + `Tooltip` 组合实现，标志为内置的内联 SVG 或 `data:` 小图；
-   - **设备配对 `DevicesPane` 和侧栏的远程 Bot `FarBots`（开关、配对码、连接状态、按设备分组）**：由官方 `Switch` + `Input` + `Dialog` + `Textarea` + `AlertDialog` + `Alert` + `Badge` + `Collapsible` + `Button` + `Label` + `Tooltip` 组合实现，头像复用已报备实现。
+   - **设备配对 `DevicesPane` 和侧栏的远程 Bot `FarBots`（开关、配对码、连接状态、按设备分组）**：由官方 `Switch` + `Input` + `Dialog` + `Textarea` + `AlertDialog` + `Alert` + `Badge` + `Collapsible` + `Button` + `Label` + `Tooltip` 组合实现，头像复用已报备实现；
+   - **任务交回的文件 `RunFiles`（文件名、大小、打开、在访达中显示、从另一台设备取回）**：由官方 `Button` + `Tooltip` 组合实现；
+   - **按项目的推送开关 `PushProjects`**：由官方 `Switch` + `Label` 组合实现。
 4. **本地严格安全策略**：保持零 `innerHTML` / `dangerouslySetInnerHTML`、零外部 CDN/图片源（CSP `img-src 'self' data:`，仅允许内置头像与经魔数校验的本地上传头像）。
 
 ## 五、全局 Lint 与形式化回归门禁

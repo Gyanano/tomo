@@ -2370,6 +2370,12 @@ export function App() {
 
   const handleSelectRun = useCallback(
     async (run: ChatRun | null) => {
+      if (run?.device) {
+        // Its details are over there. Its card in the chat shows what is known here.
+        toast.info(t("devices.runsOn", { name: run.device }));
+        handleSelectChannel(run.channel_id);
+        return;
+      }
       if (run && run.repo_path !== activeRepoPath) {
         if (!(await handleSwitchRepo(run.repo_path))) return;
         // The task decides what is selected, not the first one of the project.
@@ -2386,7 +2392,7 @@ export function App() {
       setActiveView("chat");
       if (!getIsDesktop() || rail.autoHide) setSidebarOpen(false);
     },
-    [activeRepoPath, handleSwitchRepo, rail.autoHide],
+    [activeRepoPath, handleSelectChannel, handleSwitchRepo, rail.autoHide, t],
   );
 
   // A follow-up on a finished task goes on under a new number.

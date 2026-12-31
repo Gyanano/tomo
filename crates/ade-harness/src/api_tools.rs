@@ -71,7 +71,7 @@ pub trait KernelToolBridge: Send + Sync + std::fmt::Debug {
 }
 
 /// Bridge tools offered to API turns next to `spawn_worker`.
-pub const BRIDGE_TOOLS: [&str; 12] = [
+pub const BRIDGE_TOOLS: [&str; 13] = [
     "read_interruptions",
     "resume_interrupted",
     "abandon_interrupted",
@@ -84,6 +84,7 @@ pub const BRIDGE_TOOLS: [&str; 12] = [
     "spawn_workers",
     "create_bot",
     "request_host_command",
+    "hand_over_files",
 ];
 
 /// Specifications shared by the in-process bridge and the MCP bridge.
@@ -239,6 +240,17 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
                     "reason": { "type": "string", "description": "Why it is needed and what it changes, in the user's language" }
                 },
                 "required": ["command", "reason"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[12],
+            "Hand over files as the result of this task, such as a video, a picture or a document. They leave your workspace and are not merged into the project, so use it for results that are no code. Whoever gave the task gets them, also on another device. An older file of the same name is replaced.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "Paths in your workspace" }
+                },
+                "required": ["files"]
             }),
         ),
     ]

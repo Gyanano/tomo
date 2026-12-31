@@ -9,7 +9,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
+use super::super::runs;
 use super::*;
+use crate::server::parcels;
 
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(8);
 const MAX_HANDSHAKES: usize = 32;
@@ -83,6 +85,12 @@ pub(super) async fn start(pool: &RepoPool) -> Result<tokio::task::JoinHandle<()>
         .route("/v1/pair", post(pair))
         .route("/v1/unpair", post(unpair))
         .route("/v1/watch", post(watch))
+        .route("/v1/orders", post(take_order))
+        .route("/v1/orders/{run}/say", post(take_words))
+        .route("/v1/orders/{run}/stop", post(stop_order))
+        .route("/v1/orders/{run}/code", post(give_code))
+        .route("/v1/parcels/{sha}", get(give_piece).put(take_piece))
+        .route("/v1/parcels/{sha}/have", get(have_parcel))
         .fallback(ask_app)
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(serving)
@@ -204,6 +212,11 @@ pub(super) struct News {
     pub(super) card: Card,
     /// Set when they changed.
     pub(super) bots: Option<(String, Vec<Value>)>,
+    /// The tasks that the caller ordered here. Set when they changed.
+    #[serde(default)]
+    pub(super) orders: Option<(String, BTreeMap<u64, orders::OrderNews>)>,
+    #[serde(default)]
+    pub(super) projects: Vec<String>,
     pub(super) chats: BTreeMap<String, (String, Value)>,
     /// All chats that there are.
     pub(super) all: Vec<String>,
@@ -213,7 +226,7 @@ fn digest(value: &Value) -> String {
     hex::encode(&Sha256::digest(value.to_string().as_bytes())[..8])
 }
 
-async fn news(pool: &RepoPool, has: &BTreeMap<String, String>) -> News {
+async fn news(pool: &RepoPool, device: &str, has: &BTreeMap<String, String>) -> News {
     let bots: Vec<BotProfile> =
         pool.settings.read().await.bots.iter().filter(|b| b.enabled).cloned().collect();
     let mut state = serde_json::to_value(state_of(pool).await).unwrap_or_default();
@@ -257,7 +270,12 @@ async fn news(pool: &RepoPool, has: &BTreeMap<String, String>) -> News {
         .collect();
     let mark = digest(&json!(cards));
     let bots = (has.get("bots") != Some(&mark)).then_some((mark, cards));
-    News { card: pool.main_chats.devices.card(), bots, chats, all }
+    let orders = orders::for_device(pool, device).await;
+    let mark = digest(&serde_json::to_value(&orders).unwrap_or_default());
+    let orders = (has.get("orders") != Some(&mark)).then_some((mark, orders));
+    let paths = pool.repo_paths().await;
+    let projects = paths.iter().map(|p| runs::project_label(p, &paths)).collect();
+    News { card: pool.main_chats.devices.card(), bots, orders, projects, chats, all }
 }
 
 /// Answers as soon as something differs from what the caller has, or after [`IDLE`].
@@ -277,10 +295,12 @@ async fn watch(
     let mut events = pool.main_chats.events.subscribe();
     let end = Instant::now() + if req.wait { IDLE } else { Duration::ZERO };
     loop {
-        let news = news(pool, &req.has).await;
+        let news = news(pool, &id, &req.has).await;
+        let gone = |c: &String| c.starts_with("bot:") && !news.all.contains(c);
         let same = news.bots.is_none()
+            && news.orders.is_none()
             && news.chats.is_empty()
-            && news.all.len() + 1 == req.has.len();
+            && !req.has.keys().any(gone);
         if !same || Instant::now() >= end || pool.shutting_down.load(Ordering::SeqCst) {
             // The user may have unpaired it meanwhile.
             known(&serving, &caller)?;
@@ -297,6 +317,106 @@ async fn watch(
             while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = events.try_recv() {}
         }
     }
+}
+
+/// Words that the other side shows to its Bot.
+fn refused(words: String) -> HttpError {
+    (StatusCode::UNPROCESSABLE_ENTITY, words)
+}
+
+async fn take_order(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Json(order): Json<orders::Order>,
+) -> Result<Json<orders::Placed>, HttpError> {
+    let (id, device) = known(&serving, &caller)?;
+    // It goes on when the connection breaks, and the repeated order finds the task.
+    let pool = serving.pool.clone();
+    let taken = tokio::spawn(async move { orders::accept(&pool, (&id, &device.card.name), order).await });
+    let taken = taken.await.map_err(|e| internal(e.to_string()))?;
+    serving.pool.main_chats.changed();
+    taken.map(Json).map_err(refused)
+}
+
+async fn take_words(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Path(run): Path<u64>,
+    Json(say): Json<orders::Say>,
+) -> Result<Json<bool>, HttpError> {
+    let (id, _) = known(&serving, &caller)?;
+    let pool = serving.pool.clone();
+    let heard = tokio::spawn(async move { orders::hear(&pool, &id, run, say).await });
+    heard.await.map_err(|e| internal(e.to_string()))?.map(Json).map_err(refused)
+}
+
+async fn stop_order(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Path(run): Path<u64>,
+) -> Result<Json<bool>, HttpError> {
+    let (id, _) = known(&serving, &caller)?;
+    orders::halt(&serving.pool, &id, run).await.map(Json).map_err(refused)
+}
+
+#[derive(Deserialize)]
+struct Has {
+    has: Vec<String>,
+}
+
+async fn give_code(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Path(run): Path<u64>,
+    Json(req): Json<Has>,
+) -> Result<Json<orders::CodeBack>, HttpError> {
+    let (id, _) = known(&serving, &caller)?;
+    orders::code_back(&serving.pool, &id, run, &req.has).await.map(Json).map_err(refused)
+}
+
+#[derive(Deserialize)]
+struct Piece {
+    at: u64,
+    #[serde(default)]
+    size: u64,
+}
+
+async fn have_parcel(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Path(sha): Path<String>,
+) -> Result<Json<u64>, HttpError> {
+    known(&serving, &caller)?;
+    Ok(Json(crate::server::parcels_of(&serving.pool.settings_path).have(&sha)))
+}
+
+async fn take_piece(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Path(sha): Path<String>,
+    Query(piece): Query<Piece>,
+    body: Bytes,
+) -> Result<Json<u64>, HttpError> {
+    known(&serving, &caller)?;
+    let kept = crate::server::parcels_of(&serving.pool.settings_path);
+    let added = tokio::task::spawn_blocking(move || kept.add(&sha, piece.size, piece.at, &body)).await;
+    added.map_err(|e| internal(e.to_string()))?.map(Json).map_err(refused)
+}
+
+/// Gives a piece of a file that was offered to this device.
+async fn give_piece(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Path(sha): Path<String>,
+    Query(wanted): Query<Piece>,
+) -> Result<Response, HttpError> {
+    let (id, _) = known(&serving, &caller)?;
+    let offered = lock(&serving.pool.main_chats.devices.offers).get(&sha).cloned();
+    let Some((_, path)) = offered.filter(|(device, _)| *device == id) else {
+        return Err(refused("this file is not there any more".to_string()));
+    };
+    let bytes = tokio::task::spawn_blocking(move || parcels::piece(&path, wanted.at)).await;
+    Ok(bytes.map_err(|e| internal(e.to_string()))?.map_err(refused)?.into_response())
 }
 
 /// Whether a device may send this request on to the app, and whether its body names a chat.

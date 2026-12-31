@@ -48,7 +48,7 @@ pub(super) async fn fixture() -> Fixture {
             pinned: false,
             created_at_ms: 0,
         }],
-        default_projects_root: tmp.path().join("projects").to_string_lossy().into_owned(),
+        default_projects_root: tmp.path().canonicalize().unwrap().join("projects").to_string_lossy().into_owned(),
         ..UserSettings::default()
     };
     let pool = RepoPool::new(

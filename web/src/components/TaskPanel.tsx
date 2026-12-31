@@ -198,7 +198,7 @@ export function TaskPanel({
       key={run.id}
       icon={<RunIcon run={run} />}
       title={run.title}
-      detail={run.project}
+      detail={run.device && run.device !== run.project ? `${run.project} · ${run.device}` : run.project}
       hint={run.status === "needs_you" ? t(runStatusKey(run)) : undefined}
       active={run.id === activeRunId}
       onClick={() => onOpenRun(run)}

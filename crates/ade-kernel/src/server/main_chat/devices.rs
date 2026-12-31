@@ -6,6 +6,7 @@
 //! over Tailscale, and know each other by their certificates (see `tls`).
 
 mod link;
+pub(super) mod orders;
 mod serve;
 mod tls;
 
@@ -58,6 +59,8 @@ struct Book {
     key: String,
     port: u16,
     slots: u64,
+    /// Folder of the copy of a project of another device, by device and path there.
+    copies: BTreeMap<String, String>,
     /// Keyed by the first characters of the fingerprint.
     devices: BTreeMap<String, Device>,
 }
@@ -69,6 +72,11 @@ struct Seen {
     bots: Vec<Value>,
     /// Digest of `bots`.
     mark: String,
+    /// Digest of the news about the tasks that were ordered there. A restart asks for all again.
+    #[serde(skip)]
+    orders_mark: String,
+    /// Names of the projects there.
+    projects: Vec<String>,
     /// Digest and content by channel.
     chats: BTreeMap<String, (String, Value)>,
 }
@@ -82,6 +90,22 @@ enum LinkState {
     Offline,
     /// The other device no longer knows this one.
     Unpaired,
+}
+
+/// A Bot of a paired device, for the Bots here.
+#[derive(Clone, Debug)]
+pub(super) struct FarBot {
+    /// `bot@device`
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) role: String,
+    pub(super) driver: String,
+    /// ID over there.
+    pub(super) bot: String,
+    pub(super) device: String,
+    pub(super) device_name: String,
+    pub(super) online: bool,
+    pub(super) projects: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -128,6 +152,12 @@ pub(super) struct Devices {
     seen: std::sync::Mutex<BTreeMap<String, Seen>>,
     conditions: std::sync::Mutex<BTreeMap<String, Condition>>,
     clients: std::sync::Mutex<BTreeMap<String, reqwest::Client>>,
+    /// Tasks for other devices that something is being done for right now.
+    tending: std::sync::Mutex<BTreeSet<u64>>,
+    /// Files that a device may fetch, by digest.
+    offers: std::sync::Mutex<BTreeMap<String, (String, PathBuf)>>,
+    /// Held while a task of another device is taken in.
+    placing: Mutex<()>,
     /// Something in the book or the network changed.
     changed: Notify,
     /// News of another device arrived.
@@ -208,6 +238,9 @@ impl Devices {
             code: std::sync::Mutex::default(),
             conditions: std::sync::Mutex::default(),
             clients: std::sync::Mutex::default(),
+            tending: std::sync::Mutex::default(),
+            offers: std::sync::Mutex::default(),
+            placing: Mutex::default(),
             changed: Notify::new(),
             news: Notify::new(),
         }
@@ -339,6 +372,39 @@ impl Devices {
         }
     }
 
+    /// Finds a Bot of another device by its ID there with `@device`, or by a name that only one has.
+    pub(super) fn far_bot(&self, wanted: &str) -> Option<FarBot> {
+        let all = self.far_bots();
+        let by_id = all.iter().find(|b| b.id == wanted);
+        let mut named = all.iter().filter(|b| b.name == wanted);
+        by_id.or_else(|| named.next().filter(|_| named.next().is_none())).cloned()
+    }
+
+    pub(super) fn far_bots(&self) -> Vec<FarBot> {
+        let book = lock(&self.book);
+        let seen = lock(&self.seen);
+        let mut out = Vec::new();
+        for (id, device) in book.devices.iter().filter(|_| book.on) {
+            let online = self.condition(id).state == LinkState::Online;
+            let Some(seen) = seen.get(id) else { continue };
+            for bot in &seen.bots {
+                let text = |key: &str| bot[key].as_str().unwrap_or_default().to_string();
+                out.push(FarBot {
+                    id: format!("{}@{id}", text("id")),
+                    name: text("name"),
+                    role: text("role"),
+                    driver: text("driver"),
+                    bot: text("id"),
+                    device: id.clone(),
+                    device_name: device.card.name.clone(),
+                    online,
+                    projects: seen.projects.clone(),
+                });
+            }
+        }
+        out
+    }
+
     /// Adds the chats of the other devices to the state of the app.
     pub(super) fn add_chats(&self, state: &mut Value) {
         let devices = lock(&self.book).devices.clone();
@@ -420,6 +486,8 @@ fn add_chat(state: &mut Value, id: &str, device: &Device, online: bool, channel:
 
 pub(super) async fn run(pool: RepoPool) {
     let devices = &pool.main_chats.devices;
+    let kept = crate::server::parcels_of(&pool.settings_path);
+    tokio::task::spawn_blocking(move || kept.tidy());
     let mut server: Option<tokio::task::JoinHandle<()>> = None;
     let mut links: BTreeMap<String, (u64, tokio::task::JoinHandle<()>)> = BTreeMap::new();
     while !pool.shutting_down.load(Ordering::SeqCst) {

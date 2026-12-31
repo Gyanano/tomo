@@ -2,6 +2,8 @@
 
 use axum::extract::Path as AxumPath;
 
+use super::devices::orders::{Far, HomeCode, Way};
+use super::devices::FarBot;
 use super::runs::{self, NewTask, RunStatus, TaskRun};
 use super::*;
 use crate::multi_repo::RepoEntry;
@@ -27,6 +29,7 @@ pub(super) fn guide(uses_helper: bool, group: bool) -> String {
          - Do small things here: answer, explain, look something up, read a project to answer a question. You can read projects here but not change them. Never clone a project or install dependencies in your folder.\n\
          - Changing, building or testing a project always goes to a task: `start_task`. A task works in its own copy of the project with its own context, can build a team, and TOMO checks and merges its result. It does not see this chat, so put the goal, what the user said about it, the limits and what done means into its prompt.\n\
          - A longer job without a project, such as research or a document, also goes to `start_task`, without `project`. For a new product, call `create_project` first.\n\
+         - `list_team` also shows Bots on the user's other devices. Give one of them a task with `start_task` and its `bot_id` when the user names it or its device, or when the work needs something that only that device has. TOMO takes the code there and merges the result back here; the report comes to you as usual. Pass `files` for material it needs, and `project` only when the work is about that project. Everything it has to know goes into the prompt, because it knows neither this chat nor your memory.\n\
          - Several projects can go on at the same time: start one task for each. Give one project two tasks only when they change different files.\n\
          - To add to a task, change it, answer it, continue it or let it fix something, use `send_to_task`. This also works for a finished one. Never start a second task for the same work.\n\
          - After you start or continue a task, tell the user so in one or two sentences and end your turn. Do not wait or poll: TOMO wakes you here when it finishes, fails or needs the user.\n\
@@ -48,7 +51,7 @@ fn specs() -> serde_json::Value {
     serde_json::json!([
         {
             "name": "list_projects",
-            "description": "List the projects you may work on, with their path and running tasks. Read-only.",
+            "description": "List the projects you may work on, with their path and running tasks, and the names of those on the user's other devices. Read-only.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -72,7 +75,9 @@ fn specs() -> serde_json::Value {
                 "title": { "type": "string", "description": "Short title in the user's language" },
                 "prompt": { "type": "string", "description": "Self-contained brief: goal, what the user said, limits, what done means" },
                 "project": project,
-                "bot_id": { "type": "string", "description": "Bot that leads the task, from list_team. Default: you" }
+                "bot_id": { "type": "string", "description": "Bot that leads the task, from list_team. Default: you" },
+                "files": { "type": "array", "items": { "type": "string" }, "description": "Only for a Bot on another device: absolute paths of files on this one that it needs, such as footage" },
+                "code": { "type": "string", "enum": ["auto", "github", "send"], "description": "Only for a Bot on another device: whether it takes the code from the remote or gets it from here. Default auto: from the remote if everything is pushed" }
             } }
         },
         {
@@ -130,7 +135,7 @@ fn specs() -> serde_json::Value {
         },
         {
             "name": "list_team",
-            "description": "List the Bots with their role and engine. Read-only.",
+            "description": "List the Bots with their role and engine, also those on the user's other devices. Read-only.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -192,6 +197,10 @@ struct StartTaskArgs {
     project: Option<String>,
     #[serde(default)]
     bot_id: Option<String>,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    code: Way,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,6 +266,29 @@ fn loose_jobs_dir(settings: &UserSettings) -> Result<PathBuf, String> {
     Ok(root.join("tomo-jobs"))
 }
 
+/// Checks a file that a Bot wants to send along. The kernel reads it, so the places that are
+/// closed to the Bots are checked here.
+fn may_send(pool: &RepoPool, raw: &str) -> Result<PathBuf, String> {
+    let path = FsPath::new(raw.trim());
+    if !path.is_absolute() {
+        return Err(format!("'{raw}' is not an absolute path"));
+    }
+    let path = path.canonicalize().map_err(|e| format!("'{raw}': {e}"))?;
+    if !path.is_file() {
+        return Err(format!("'{raw}' is not a file; pack a folder into an archive first"));
+    }
+    let mut closed = canonical_settings_deny_paths(&pool.settings_path);
+    if let Some(home) = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok()) {
+        for private in [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", "Library/Keychains", "Library/Cookies"] {
+            closed.push(home.join(private));
+        }
+    }
+    if closed.iter().any(|c| path.starts_with(c)) {
+        return Err(format!("'{raw}' may not leave this device"));
+    }
+    Ok(path)
+}
+
 fn init_project(dir: &FsPath) -> Result<(), String> {
     let git = |args: &[&str]| {
         ade_workspace::run_safe_git(dir, ade_proto::GitOpClass::WorktreeLocal, args)
@@ -295,8 +327,16 @@ impl Tools {
             "stop_task" => self.stop_task(args(raw)?).await,
             "create_project" => self.create_project(args(raw)?).await,
             "list_team" => {
-                let settings = self.pool.settings.read().await;
-                Ok(team::roster(&settings, Some(&self.auth.bot_id)))
+                let mut roster = team::roster(&*self.pool.settings.read().await, Some(&self.auth.bot_id));
+                let far = self.pool.main_chats.devices.far_bots();
+                if !far.is_empty() {
+                    let far = far.iter().map(|b| serde_json::json!({
+                        "id": b.id, "name": b.name, "role": b.role, "driver": b.driver,
+                        "device": b.device_name, "reachable": b.online,
+                    }));
+                    roster["on_other_devices"] = far.collect();
+                }
+                Ok(roster)
             }
             "create_bot" => {
                 self.refuse_if_tainted()?;
@@ -334,7 +374,7 @@ impl Tools {
     }
 
     /// The Bot of this turn, or an enabled teammate.
-    async fn bot(&self, id: Option<&str>) -> Result<BotProfile, String> {
+    pub(super) async fn bot(&self, id: Option<&str>) -> Result<BotProfile, String> {
         let settings = self.pool.settings.read().await;
         let id = id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&self.auth.bot_id);
         let bot = settings.bots.iter().find(|b| b.id == id || b.name == id);
@@ -355,7 +395,7 @@ impl Tools {
             .collect())
     }
 
-    async fn project(&self, wanted: &str) -> Result<Arc<RepoEntry>, String> {
+    pub(super) async fn project(&self, wanted: &str) -> Result<Arc<RepoEntry>, String> {
         let wanted = wanted.trim();
         let projects = self.projects().await?;
         let by_path = projects.iter().find(|(_, e)| e.repo_path == wanted);
@@ -394,7 +434,14 @@ impl Tools {
                 })
             })
             .collect();
-        Ok(serde_json::json!({ "projects": list }))
+        let mut elsewhere = BTreeMap::new();
+        for bot in self.pool.main_chats.devices.far_bots() {
+            elsewhere.insert(bot.device_name, bot.projects);
+        }
+        Ok(match elsewhere.is_empty() {
+            true => serde_json::json!({ "projects": list }),
+            false => serde_json::json!({ "projects": list, "on_other_devices": elsewhere }),
+        })
     }
 
     /// Adds tasks that were not started from a main chat, so every task has one kind of ID.
@@ -464,6 +511,8 @@ impl Tools {
                     updated_at_ms: started,
                     ticket: None,
                     synced: String::new(),
+                    far: None,
+                    ordered: None,
                 };
                 data.index.runs.insert(id, run);
             }
@@ -488,10 +537,13 @@ impl Tools {
         let mut out = Vec::new();
         let mut more = 0;
         for run in runs {
-            let Some((_, entry)) = allowed.iter().find(|(_, e)| e.repo_path == run.repo_path) else {
+            // A task on another device may have no project here.
+            let may = allowed.iter().any(|(_, e)| e.repo_path == run.repo_path)
+                || (run.far.is_some() && run.repo_path.is_empty());
+            if !may {
                 continue;
-            };
-            let Some(snap) = runs::snapshot(&entry.state, run.attempt_id).await else { continue };
+            }
+            let Some(snap) = runs::current(&self.pool, &run).await else { continue };
             let over = matches!(
                 snap.status,
                 RunStatus::Done | RunStatus::Failed | RunStatus::Stopped
@@ -526,21 +578,22 @@ impl Tools {
         Ok(serde_json::json!({ "tasks": out, "older_tasks_not_listed": more, "planned": plans }))
     }
 
-    async fn task(&self, raw: &str) -> Result<(TaskRun, Arc<RepoEntry>), String> {
+    async fn task(&self, raw: &str) -> Result<TaskRun, String> {
         let id = task_number(raw)?;
         let run = {
             let data = self.pool.main_chats.data.lock().await;
             data.index.runs.get(&id).cloned()
         }
         .ok_or_else(|| format!("task t{id} is unknown; see list_tasks"))?;
+        if run.far.is_some() && run.repo_path.is_empty() {
+            return Ok(run);
+        }
         let bot = self.bot(None).await?;
         crate::multi_repo::check_bot_repo_allowed(&bot, &run.repo_path)?;
-        let entry = self
-            .pool
-            .get_mounted(&run.repo_path)
-            .await
-            .ok_or_else(|| format!("the project of t{id} is not open in TOMO"))?;
-        Ok((run, entry))
+        if run.far.is_none() && self.pool.get_mounted(&run.repo_path).await.is_none() {
+            return Err(format!("the project of t{id} is not open in TOMO"));
+        }
+        Ok(run)
     }
 
     async fn plan(&self, raw: &str) -> Result<plans::Plan, String> {
@@ -551,11 +604,11 @@ impl Tools {
     }
 
     async fn read_task(&self, wanted: TaskArgs) -> Result<serde_json::Value, String> {
-        let (run, entry) = self.task(&wanted.task).await?;
-        let snap = runs::snapshot(&entry.state, run.attempt_id)
+        let run = self.task(&wanted.task).await?;
+        let snap = runs::current(&self.pool, &run)
             .await
             .ok_or_else(|| "this task no longer exists".to_string())?;
-        let words = runs::final_words(&entry.state, run.attempt_id).await;
+        let words = runs::words_of(&self.pool, &run).await;
         let team: Vec<serde_json::Value> = snap
             .team
             .iter()
@@ -634,7 +687,17 @@ impl Tools {
         if prompt.chars().count() > MAX_PROMPT_CHARS || prompt.contains('\0') {
             return Err(format!("the prompt must be at most {MAX_PROMPT_CHARS} characters"));
         }
-        let lead = self.bot(wanted.bot_id.as_deref()).await?;
+        let lead = match self.bot(wanted.bot_id.as_deref()).await {
+            Ok(lead) => lead,
+            Err(e) => {
+                let wanted_bot = wanted.bot_id.as_deref().unwrap_or_default().trim();
+                let far = self.pool.main_chats.devices.far_bot(wanted_bot).ok_or(e)?;
+                return self.start_far(far, title, prompt, &wanted, plan).await;
+            }
+        };
+        if !wanted.files.is_empty() {
+            return Err("`files` is only for a Bot on another device; name the paths in the prompt instead".to_string());
+        }
         let project = wanted.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
         let (entry, prompt) = match project {
             Some(p) => (self.project(p).await?, prompt.to_string()),
@@ -655,12 +718,61 @@ impl Tools {
                 false => self.auth.trust(),
             },
             via: self.auth.via,
+            ordered: None,
         };
         let id = runs::start(&self.pool, &entry, new).await?;
         self.touch(id);
         Ok(serde_json::json!({
             "task": format!("t{id}"),
             "status": "started",
+            "note": "Tell the user in a sentence and end your turn. TOMO reports the result here.",
+        }))
+    }
+
+    /// Gives a task to a Bot on another device.
+    async fn start_far(
+        &self,
+        bot: FarBot,
+        title: String,
+        prompt: &str,
+        wanted: &StartTaskArgs,
+        plan: Option<&plans::Plan>,
+    ) -> Result<serde_json::Value, String> {
+        let project = wanted.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        let (code, there) = match project {
+            None => (None, None),
+            Some(p) => match self.project(p).await {
+                Ok(entry) => {
+                    let all = self.pool.repo_paths().await;
+                    let name = runs::project_label(&entry.repo_path, &all).replace('/', "-");
+                    (Some(HomeCode { repo: entry.repo_path.clone(), name, way: wanted.code, start: None }), None)
+                }
+                // Only the other device has it.
+                Err(_) if bot.projects.iter().any(|there| there.eq_ignore_ascii_case(p)) => (None, Some(p.to_string())),
+                Err(e) => return Err(format!("{e}. “{}” has: {}", bot.device_name, bot.projects.join(", "))),
+            },
+        };
+        let mut materials = Vec::new();
+        for file in &wanted.files {
+            materials.push(may_send(&self.pool, file)?);
+        }
+        if materials.len() > 50 {
+            return Err("at most 50 files can go along; pack them into an archive".to_string());
+        }
+        let me = self.bot(None).await?;
+        let trust = match plan.is_some_and(|p| p.outside) {
+            true => TrustLevel::UntrustedExternal,
+            false => self.auth.trust(),
+        };
+        let device = (bot.device.clone(), bot.device_name.clone());
+        let far = Far::new(device, bot.bot, me.name, prompt.to_string(), trust, code, there, materials)?;
+        let id = runs::start_far(&self.pool, &self.auth, title, plan, far).await?;
+        self.touch(id);
+        let status = if bot.online { "started" } else { "waits for the device" };
+        Ok(serde_json::json!({
+            "task": format!("t{id}"),
+            "status": status,
+            "device": bot.device_name,
             "note": "Tell the user in a sentence and end your turn. TOMO reports the result here.",
         }))
     }
@@ -672,7 +784,7 @@ impl Tools {
         }
     }
 
-    async fn loose_jobs(&self) -> Result<Arc<RepoEntry>, String> {
+    pub(super) async fn loose_jobs(&self) -> Result<Arc<RepoEntry>, String> {
         let dir = loose_jobs_dir(&*self.pool.settings.read().await)?;
         if !dir.join(".git").exists() {
             std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create '{}': {e}", dir.display()))?;
@@ -681,7 +793,7 @@ impl Tools {
         self.open(&dir).await
     }
 
-    async fn open(&self, dir: &FsPath) -> Result<Arc<RepoEntry>, String> {
+    pub(super) async fn open(&self, dir: &FsPath) -> Result<Arc<RepoEntry>, String> {
         let summary = self
             .pool
             .open_or_mount(dir.to_path_buf(), false, false)
@@ -698,7 +810,7 @@ impl Tools {
         if text.is_empty() || text.chars().count() > MAX_PROMPT_CHARS || text.contains('\0') {
             return Err("the message must not be empty or too long".to_string());
         }
-        let (run, _) = self.task(&wanted.task).await?;
+        let run = self.task(&wanted.task).await?;
         let queued = runs::send(&self.pool, &run, text, &self.auth).await?;
         self.touch(run.id);
         Ok(serde_json::json!({
@@ -712,13 +824,8 @@ impl Tools {
             plans::remove(&self.pool, plan.id).await?;
             return Ok(serde_json::json!({ "task": wanted.task, "status": "removed from the plan" }));
         }
-        let (run, entry) = self.task(&wanted.task).await?;
-        let command = KernelCommand::Abort {
-            attempt_id: AttemptId(run.attempt_id),
-            reason: "stopped in the main chat".to_string(),
-        };
-        let command = serde_json::to_value(&command).map_err(|e| e.to_string())?;
-        self.pool.command(&entry, &command).await?;
+        let run = self.task(&wanted.task).await?;
+        runs::abort(&self.pool, &run, "stopped in the main chat").await?;
         self.touch(run.id);
         Ok(serde_json::json!({ "task": format!("t{}", run.id), "status": "stopped" }))
     }

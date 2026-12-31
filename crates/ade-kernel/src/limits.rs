@@ -191,7 +191,7 @@ mod tests {
         let mut settings = UserSettings::default();
         let bot = BotProfile { driver: "claude".into(), ..settings.bots[0].clone() };
         let chain = vec![engine("claude", ""), engine("codex", "gpt"), engine("pi", ""), engine("agy", "neon")];
-        settings.fallback = FallbackSettings { enabled: true, chain };
+        settings.fallback = FallbackSettings { enabled: true, chain, far: String::new() };
         let installed = ["claude", "codex", "agy"].map(String::from);
         let pick = |s: &UserSettings, now| stand_in(s, &installed, &l, &bot, now).map(|b| (b.driver, b.model_override));
 

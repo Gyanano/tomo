@@ -4,17 +4,26 @@ import type { BotProfile, DriverChoice, EngineLimit, FallbackSettings, UserSetti
 import { clearEngineLimit, fetchEngineLimits } from "@/lib/api";
 import { isBotProviderAvailable, REAL_PROVIDER_PRIORITY } from "@/lib/bots";
 import { formatMoment } from "@/lib/humanize";
+import { useDevices } from "@/lib/devices";
 import { translateDriver, useI18n } from "@/lib/i18n";
 import { EngineLogo } from "./EngineLogo";
 import { ModelPicker } from "./ModelPicker";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tip } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/sonner";
 
 const REFRESH_MS = 10_000;
+const NOBODY = "__nobody__";
 
 /** Engines that stand in, one after the other, while the engine of a Bot has no quota left. */
 export function FallbackChain({
@@ -49,6 +58,8 @@ export function FallbackChain({
     return () => window.clearInterval(timer);
   }, [refresh]);
 
+  const { devices } = useDevices();
+  const farBots = devices.flatMap((d) => d.bots.map((b) => ({ id: b.id, name: b.name, device: d.name })));
   const { chain } = fallback;
   const change = (next: FallbackSettings["chain"]) => onChange({ ...fallback, chain: next });
   const free = REAL_PROVIDER_PRIORITY.filter(
@@ -165,6 +176,33 @@ export function FallbackChain({
             <Plus className="h-3 w-3" />
             {t("fallback.add")}
           </Button>
+          {(farBots.length > 0 || fallback.far) && (
+            <div className="flex items-center justify-between gap-3 border-t border-border/60 px-1 pt-2.5">
+              <Label htmlFor="fallback-far" className="text-[11px] font-normal text-fg-muted">
+                {t("fallback.far")}
+              </Label>
+              <Select
+                value={fallback.far || NOBODY}
+                disabled={disabled}
+                onValueChange={(v) => onChange({ ...fallback, far: v === NOBODY ? "" : v })}
+              >
+                <SelectTrigger id="fallback-far" className="h-8 w-56 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={NOBODY}>{t("fallback.farNobody")}</SelectItem>
+                  {farBots.map((bot) => (
+                    <SelectItem key={bot.id} value={bot.id}>
+                      {`${bot.name} · ${bot.device}`}
+                    </SelectItem>
+                  ))}
+                  {fallback.far && !farBots.some((b) => b.id === fallback.far) && (
+                    <SelectItem value={fallback.far}>{t("fallback.farGone")}</SelectItem>
+                  )}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
         </div>
       )}
       {limits.length > 0 && (

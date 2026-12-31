@@ -7,10 +7,12 @@ import {
   XCircle,
 } from "@phosphor-icons/react";
 import type { BotProfile, ChatRun } from "@/lib/types";
+import { deviceOfChannel } from "@/lib/devices";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { BotAvatar } from "@/components/BotAvatar";
 import { FailedCheckHint } from "@/components/HandoffCard";
 import { QuestionCard } from "@/components/QuestionCard";
+import { RunFiles } from "@/components/RunFiles";
 import { TicketLink } from "@/components/TicketLink";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -112,6 +114,15 @@ export const RunCard = memo(function RunCard({
           </Button>
         )}
       </div>
+      {run.ordered_by && (
+        <p className="text-[11px] text-fg-muted">{t("devices.orderedBy", { who: run.ordered_by })}</p>
+      )}
+      {typeof run.push === "string" && (
+        <p className={run.push ? "text-[11px] text-status-warn [overflow-wrap:anywhere]" : "text-[11px] text-fg-muted"}>
+          {run.push ? t("push.failed", { reason: run.push }) : t("push.done")}
+        </p>
+      )}
+      {!deviceOfChannel(run.channel_id) && <RunFiles run={run} token={token} disabled={!hasToken} />}
       {run.status !== "working" && <FailedCheckHint by={run.failed_check_by} />}
       {asks && run.device && (
         <p className="text-[11px] text-fg-muted">{t("devices.answerHere")}</p>

@@ -1,6 +1,7 @@
 mod attempt_log;
 mod authorization;
 mod autonomy;
+mod code;
 #[doc(hidden)]
 pub mod delegation;
 mod finish;
@@ -12,6 +13,7 @@ pub(crate) mod main_chat;
 pub mod merge_api;
 mod outcome;
 mod panorama;
+mod parcels;
 mod presets;
 pub mod scratch_workspace;
 mod team;
@@ -4374,6 +4376,7 @@ async fn execute_worker_bridge_aux_tool(
         "propose_autonomy_grant" => autonomy::bridge_propose(bridge, args).await,
         "create_bot" => team::create_bot(bridge, args).await,
         "request_host_command" => team::request_host_command(bridge, args).await,
+        "hand_over_files" => bridge_hand_over(bridge, parse_tool_args(args)?).await,
         "ask_teammate" => {
             let call_id = format!(
                 "a{}:t{}:d{}:consult-{}",
@@ -5029,6 +5032,7 @@ impl KernelToolBridge for ServerKernelToolBridge {
                     "propose_autonomy_grant" => autonomy::bridge_propose(self, arguments).await,
                     "create_bot" => team::create_bot(self, arguments).await,
                     "request_host_command" => team::request_host_command(self, arguments).await,
+                    "hand_over_files" => bridge_hand_over(self, parse_tool_args(arguments)?).await,
                     "propose_rule_from_action" => {
                         authorization::bridge_propose_rule(self, arguments).await
                     }
@@ -9945,6 +9949,7 @@ async fn run_verify_merge(
 
             // Auto-dispatch any DAG-blocked WorkItems that became Runnable after this merge
             dispatch_unblocked_dag_launches(&state).await;
+            push_if_wanted(&state, aid).await;
         }
 
         let detail = if outcome == VerifyOutcome::Passed {
@@ -9996,6 +10001,85 @@ async fn run_verify_merge(
             format!("verify-merge task failed: {e}"),
         )
     })?
+}
+
+/// Pushes the default branch after a merge, when the user allowed it for this project.
+async fn push_if_wanted(state: &AppState, aid: AttemptId) {
+    let repo = state.kernel.lock().await.authoritative_repo.clone();
+    let settings = state.settings.read().await.clone();
+    if !settings.push_projects.iter().any(|p| FsPath::new(p) == repo) {
+        return;
+    }
+    handoff_gate::update_handoff(state, aid.0, |h| h.push = Some("running".to_string())).await;
+    let state = state.clone();
+    tokio::spawn(async move {
+        let denied = canonical_settings_deny_paths(&state.settings_path);
+        let pushed = code::push(&settings, &repo, &denied).await;
+        let line = match &pushed {
+            Ok(()) => "[auto-merge] Pushed the default branch to origin".to_string(),
+            Err(e) => format!("[error] Not pushed to origin: {e}"),
+        };
+        append_attempt_log(&state, aid.0, line).await;
+        let push = pushed.err().unwrap_or_default();
+        handoff_gate::update_handoff(&state, aid.0, |h| h.push = Some(push)).await;
+    });
+}
+
+fn parcels_of(settings_path: &FsPath) -> parcels::Parcels {
+    let config = settings_path.parent().unwrap_or(FsPath::new("."));
+    parcels::Parcels::new(config.parent().unwrap_or(config))
+}
+
+/// Key of the files that a task of this device hands over. All its attempts share it.
+fn result_key(repo_path: &str, work_item_id: u64) -> String {
+    let repo = hex::encode(&Sha256::digest(repo_path.as_bytes())[..6]);
+    format!("{repo}-w{work_item_id}")
+}
+
+#[derive(Debug, Deserialize)]
+struct HandOverArgs {
+    files: Vec<String>,
+}
+
+/// Takes files out of the workspace of a task, as its result. They are not merged.
+async fn bridge_hand_over(bridge: &ServerKernelToolBridge, args: HandOverArgs) -> Result<serde_json::Value, String> {
+    let (repo, work_item) = {
+        let k = bridge.state.kernel.lock().await;
+        let a = k.attempts.get(&bridge.parent_attempt_id).ok_or("this task is over")?;
+        (k.authoritative_repo.to_string_lossy().into_owned(), a.work_item_id.0)
+    };
+    let ws = bridge.parent_ws_path.canonicalize().map_err(|e| e.to_string())?;
+    let kept = parcels_of(&bridge.state.settings_path);
+    let key = result_key(&repo, work_item);
+    if args.files.is_empty() {
+        return Err("name at least one file".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        let mut taken = Vec::new();
+        for name in &args.files {
+            let path = ws.join(name).canonicalize().map_err(|e| format!("'{name}': {e}"))?;
+            let rel = path.strip_prefix(&ws).map_err(|_| format!("'{name}' is not in your workspace"))?;
+            if !path.is_file() || rel.starts_with(".git") {
+                return Err(format!("'{name}' is not a file; pack a folder into one first"));
+            }
+            let rel = rel.to_string_lossy().into_owned();
+            let item = parcels::describe(&path)?;
+            // A file of the project stays in the project.
+            let tracked = ade_workspace::git_stdout(&ws, ade_proto::GitOpClass::ReadOnly, &["ls-files", "--error-unmatch", "--", &rel]).is_ok();
+            let from = if tracked {
+                let copy = kept.draft(&item.name)?;
+                std::fs::copy(&path, &copy).map_err(|e| e.to_string())?;
+                copy
+            } else {
+                path
+            };
+            taken.push(kept.keep(&key, &from, item)?);
+        }
+        let names: Vec<_> = taken.iter().map(|i| serde_json::json!({ "name": i.name, "bytes": i.size })).collect();
+        Ok(serde_json::json!({ "handed_over": names, "note": "They are out of your workspace now and go to whoever gave the task. Name them in your closing message." }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// A `Failed` attempt still holds its workspace lease and accepts follow-ups while its WorkItem is

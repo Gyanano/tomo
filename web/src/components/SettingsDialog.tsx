@@ -103,6 +103,7 @@ import { DevicesPane } from "./DevicesPane";
 import { FallbackChain } from "./FallbackChain";
 import { LinearSync } from "./LinearSync";
 import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
+import { PushProjects } from "./PushProjects";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import {
   COLLAPSE_TRANSITION,
@@ -2887,6 +2888,13 @@ export function SettingsDialog({
                     </SettingRow>
                   ))}
                 </div>
+
+                <PushProjects
+                  token={token}
+                  chosen={draft.push_projects ?? []}
+                  disabled={!canEditServerFields}
+                  onChange={(next) => void patchInstant("push_projects", next)}
+                />
 
                 <SettingRow
                   label={t("settings.maxConcurrency")}

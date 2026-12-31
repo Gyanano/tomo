@@ -470,6 +470,8 @@ pub(super) fn lead_guide(uses_helper: bool) -> String {
          sandbox, such as a Homebrew install. First try an install that needs no approval (npm, \
          pnpm, uv, pip in a virtual environment, cargo).\n\
          - ask_human: only for a decision that is really the user's.\n\
+         - hand_over_files: give back results that are no code of the project, such as a video or \
+         a document. They are not merged. Keep intermediate files out of the project.\n\
          TOMO commits, checks and merges your workspace after your last turn. Do not run git \
          commit, push or merge. Finish everything the user asked for before you end your turn, \
          check the result yourself, and close with a short summary in the user's language.\n\

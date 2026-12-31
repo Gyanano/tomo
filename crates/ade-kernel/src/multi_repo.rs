@@ -1792,6 +1792,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         // Multi-Repo Project Management & Unified Inbox
         .route("/api/v1/projects", get(list_projects))
         .route("/api/v1/projects/create", post(create_project))
+        .route("/api/v1/projects/remotes", get(main_chat::list_remotes))
         .route(
             "/api/v1/arbiter/scratch-workspace",
             post(create_scratch_workspace_pool),
@@ -1843,6 +1844,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         )
         .route("/api/v1/chat/channels/{channel_id}/context", get(main_chat::context::get_context))
         .route("/api/v1/chat/runs", get(main_chat::history::find_runs))
+        .route("/api/v1/chat/runs/{id}/files/{n}", post(main_chat::use_file))
         .route("/api/v1/chat/plans", post(main_chat::plans::create_plan))
         .route(
             "/api/v1/chat/plans/{id}",

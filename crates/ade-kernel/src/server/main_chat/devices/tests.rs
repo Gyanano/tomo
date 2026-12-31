@@ -1,3 +1,4 @@
+use super::super::runs;
 use super::super::tests::{fixture, Fixture};
 use super::*;
 use axum::body::Body;
@@ -168,4 +169,131 @@ fn codes_and_channels_are_read() {
     assert_eq!(split_remote("group:a@b"), None);
     let ranks = ["192.168.1.2:1", "100.90.1.2:1", "8.8.8.8:1", "10.0.0.1"].map(link::rank);
     assert_eq!(ranks, [0, 1, 2, 0]);
+}
+
+/// Two devices that know each other, with tasks being watched.
+async fn paired() -> (Fixture, Fixture, String) {
+    let (a, b) = two().await;
+    let (status, words) = ask(&a, "POST", "/api/v1/devices/join", json!({ "code": code(&b) })).await;
+    assert_eq!(status, StatusCode::OK, "{words}");
+    let b_id = id_of(&b.pool.main_chats.devices.identity().unwrap().print());
+    at_home(&a, &b_id, port(&b));
+    until("the link", || async { !a.pool.main_chats.devices.far_bots().is_empty() }).await;
+    for fx in [&a, &b] {
+        tokio::spawn(runs::watch(fx.pool.clone()));
+    }
+    (a, b, b_id)
+}
+
+async fn run_of(fx: &Fixture, id: u64) -> Value {
+    let (_, state) = ask(fx, "GET", "/api/v1/chat/state", json!({})).await;
+    let known = state["runs"][id.to_string()].clone();
+    if !known.is_null() {
+        return known;
+    }
+    let data = fx.pool.main_chats.data.lock().await;
+    data.index.runs.get(&id).map(|r| serde_json::to_value(r.last_known_view()).unwrap()).unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_goes_to_another_device_and_its_code_comes_home() {
+    let (a, b, b_id) = paired().await;
+    let tools = a.tools(TrustLevel::InternalDerived);
+    let team = tools.call("list_team", json!({})).await.unwrap();
+    assert_eq!(team["on_other_devices"][0]["device"], "Windows");
+    let far = format!("bot-b@{b_id}");
+    let wanted = json!({ "title": "Add a cart", "prompt": "Do it.", "project": "shop/app", "bot_id": far });
+    let started = tools.call("start_task", wanted).await.unwrap();
+    assert_eq!(started["device"], "Windows", "{started}");
+    let head = |fx: &Fixture| crate::server::code::oid(&fx.projects[0], "HEAD").unwrap();
+    let (before, theirs) = (head(&a), head(&b));
+    until("the merged result", || async { run_of(&a, 1).await["status"] == "done" }).await;
+    let run = run_of(&a, 1).await;
+    assert_eq!((&run["merged"], &run["device"]), (&json!(true), &json!("Windows")), "{run}");
+    assert_ne!(head(&a), before);
+    assert!(crate::server::code::contains(&a.projects[0], &head(&a), &before));
+    // A project of the same name there is another project and stays as it was.
+    assert_eq!(head(&b), theirs);
+
+    // The one who gave the task hears of the result, and the Bot there says nothing.
+    until("the report", || async { a.messages("bot:bot-a").await.iter().any(|m| m.runs == [1]) }).await;
+    assert!(b.messages("bot:bot-b").await.is_empty());
+    let there = b.pool.main_chats.data.lock().await.index.runs.values().next().cloned().unwrap();
+    assert_eq!(there.last_known_view().ordered_by.unwrap(), "Mac · Ann");
+
+    // More words go to the same task, and its new result comes home too.
+    let second = head(&a);
+    let more = json!({ "task": "t1", "message": "And a button." });
+    tools.call("send_to_task", more).await.unwrap();
+    until("the second result", || async { head(&a) != second }).await;
+    until("being done again", || async { run_of(&a, 1).await["status"] == "done" }).await;
+    assert_eq!(b.pool.main_chats.data.lock().await.index.runs.len(), 1);
+
+    // The next task uses the same copy.
+    let wanted = json!({ "title": "Second", "prompt": "Do it.", "project": "shop/app", "bot_id": far });
+    tools.call("start_task", wanted).await.unwrap();
+    until("the next one", || async { run_of(&a, 2).await["status"] == "done" }).await;
+    let paths: BTreeSet<String> = b.pool.main_chats.data.lock().await.index.runs.values().map(|r| r.repo_path.clone()).collect();
+    assert_eq!(paths.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_go_along_and_come_back_and_a_dead_device_is_waited_for() {
+    let (a, b, b_id) = paired().await;
+    let tools = a.tools(TrustLevel::InternalDerived);
+    let far = format!("bot-b@{b_id}");
+    let secret = a.pool.settings_path.parent().unwrap().join("chats/devices.json");
+    for bad in [secret.to_string_lossy().into_owned(), "relative.txt".to_string(), "/".to_string()] {
+        let wanted = json!({ "title": "x", "prompt": "x", "bot_id": far, "files": [bad] });
+        assert!(tools.call("start_task", wanted).await.is_err(), "{bad}");
+    }
+    let footage = a.projects[0].join("footage.mov");
+    let content: Vec<u8> = (0..9_000_000u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&footage, &content).unwrap();
+
+    ask(&b, "PUT", "/api/v1/devices", json!({ "on": false })).await;
+    until("being off", || async { state_of_link(&a, &b_id) == LinkState::Offline }).await;
+    let wanted = json!({ "title": "Cut it", "prompt": "Cut the footage.", "bot_id": far, "files": [footage] });
+    let started = tools.call("start_task", wanted).await.unwrap();
+    assert_eq!(started["status"], "waits for the device");
+    let known = tools.call("read_task", json!({ "task": "t1" })).await.unwrap();
+    assert!(known["state"].as_str().unwrap().contains("cannot be reached"), "{known}");
+    ask(&b, "PUT", "/api/v1/devices", json!({ "on": true })).await;
+    at_home(&a, &b_id, port(&b));
+
+    until("the order", || async { !b.pool.main_chats.data.lock().await.index.runs.is_empty() }).await;
+    let there = b.pool.main_chats.data.lock().await.index.runs.values().next().cloned().unwrap();
+    let kept = crate::server::parcels_of(&b.pool.settings_path);
+    let given = walk(&b.pool.settings_path.parent().unwrap().parent().unwrap().join("parcels/given"));
+    assert_eq!(std::fs::read(&given[0]).unwrap(), content);
+
+    // The Bot there hands a film over before it ends.
+    let film = there_file(&b, "成片.mp4", b"the film");
+    let item = crate::server::parcels::describe(&film).unwrap();
+    kept.keep(&crate::server::result_key(&there.repo_path, there.work_item_id), &film, item).unwrap();
+    until("the result", || async { run_of(&a, 1).await["status"] == "done" }).await;
+    until("the film", || async {
+        let run = run_of(&a, 1).await;
+        run["files"][0]["path"].as_str().is_some_and(|p| std::fs::read(p).is_ok_and(|b| b == b"the film"))
+    })
+    .await;
+    let known = tools.call("read_task", json!({ "task": "t1" })).await.unwrap();
+    assert!(known["state"].as_str().unwrap().contains("成片.mp4"), "{known}");
+}
+
+fn there_file(fx: &Fixture, name: &str, content: &[u8]) -> PathBuf {
+    let path = fx.projects[1].join(name);
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+fn walk(dir: &FsPath) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match entry.path().is_dir() {
+            true => out.extend(walk(&entry.path())),
+            false => out.push(entry.path()),
+        }
+    }
+    out
 }

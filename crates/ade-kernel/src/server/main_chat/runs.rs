@@ -4,6 +4,7 @@ use super::super::handoff_gate::AttemptHandoffMeta;
 use super::*;
 use crate::multi_repo::RepoEntry;
 use crate::orchestrator::interruption_ops::resumes_on_its_own;
+use crate::server::parcels::{Item, Parcels};
 
 const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// Part of the final words of a task that its Bot is told.
@@ -57,6 +58,12 @@ pub(super) struct TaskRun {
     /// What Linear was told last.
     #[serde(default)]
     pub(super) synced: String,
+    /// Set when it runs on another device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) far: Option<devices::orders::Far>,
+    /// Set when another device gave the task to this one. It gets the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) ordered: Option<devices::orders::Ordered>,
 }
 
 /// State of a task for the chat card.
@@ -82,6 +89,32 @@ pub(super) struct RunView {
     pub(super) failed_check_by: Option<String>,
     pub(super) team: Vec<TeamMember>,
     pub(super) ticket: Option<linear::Ticket>,
+    /// Name of the other device on which it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) device: Option<String>,
+    /// Who on which device gave this task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) ordered_by: Option<String>,
+    /// Files that it handed over.
+    pub(super) files: Vec<FileView>,
+    /// `None` when nothing was to be pushed, else the reason why it failed, or an empty text.
+    pub(super) push: Option<String>,
+}
+
+/// A file that a task handed over.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct FileView {
+    name: String,
+    size: u64,
+    /// Empty while it is still on another device.
+    path: String,
+}
+
+impl FileView {
+    pub(super) fn new(kept: &Parcels, key: &str, item: &Item) -> Self {
+        let path = kept.result(key, item).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        Self { name: item.name.clone(), size: item.size, path }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -95,6 +128,30 @@ pub(super) struct TeamMember {
 impl Snapshot {
     pub(super) fn news(&self) -> &str {
         &self.news
+    }
+
+    pub(super) fn set_news(&mut self, news: String) {
+        self.news = news;
+    }
+
+    /// A task of which only is known that it goes on.
+    pub(super) fn working() -> Self {
+        Self {
+            status: RunStatus::Working,
+            reason: None,
+            merged: false,
+            question: None,
+            tainted: false,
+            changed_files: None,
+            changed: None,
+            failed_check_by: None,
+            team: Vec::new(),
+            files: Vec::new(),
+            pushed: None,
+            note: String::new(),
+            only_note: false,
+            news: String::new(),
+        }
     }
 }
 
@@ -123,6 +180,10 @@ impl TaskRun {
             failed_check_by: None,
             team: Vec::new(),
             ticket: self.ticket.clone().filter(|t| !t.key.is_empty()),
+            device: self.far.as_ref().map(|f| f.device_name.clone()),
+            ordered_by: self.ordered.as_ref().map(|o| format!("{} · {}", o.device_name, o.from)),
+            files: Vec::new(),
+            push: None,
         }
     }
 }
@@ -164,10 +225,52 @@ pub(super) struct Snapshot {
     pub(super) question: Option<String>,
     pub(super) tainted: bool,
     pub(super) changed_files: Option<Vec<String>>,
+    pub(super) changed: Option<usize>,
     pub(super) failed_check_by: Option<String>,
     pub(super) team: Vec<TeamMember>,
+    pub(super) files: Vec<FileView>,
+    /// `None` when nothing was to be pushed.
+    pub(super) pushed: Option<Result<(), String>>,
+    /// What else there is to say about where it stands.
+    pub(super) note: String,
+    /// `note` says it all, and what usually helps does not.
+    pub(super) only_note: bool,
     /// Changes when there is something new to tell.
     news: String,
+}
+
+/// Where a task stands, wherever it runs.
+pub(super) async fn current(pool: &RepoPool, run: &TaskRun) -> Option<Snapshot> {
+    if let Some(far) = &run.far {
+        return Some(devices::orders::snapshot(pool, run, far));
+    }
+    let entry = pool.get_mounted(&run.repo_path).await?;
+    let mut snap = snapshot(&entry.state, run.attempt_id).await?;
+    let kept = crate::server::parcels_of(&pool.settings_path);
+    let key = crate::server::result_key(&run.repo_path, run.work_item_id);
+    snap.files = kept.list(&key).iter().map(|i| FileView::new(&kept, &key, i)).collect();
+    Some(snap)
+}
+
+/// Closing words of a task, wherever it ran.
+pub(super) async fn words_of(pool: &RepoPool, run: &TaskRun) -> String {
+    if let Some(far) = &run.far {
+        return far.words();
+    }
+    match pool.get_mounted(&run.repo_path).await {
+        Some(entry) => final_words(&entry.state, run.attempt_id).await,
+        None => String::new(),
+    }
+}
+
+pub(super) async fn abort(pool: &RepoPool, run: &TaskRun, reason: &str) -> Result<(), String> {
+    if run.far.is_some() {
+        return devices::orders::stop(pool, run).await;
+    }
+    let entry = pool.get_mounted(&run.repo_path).await.ok_or("its project is not open")?;
+    let command = KernelCommand::Abort { attempt_id: AttemptId(run.attempt_id), reason: reason.to_string() };
+    let command = serde_json::to_value(&command).map_err(|e| e.to_string())?;
+    pool.command(&entry, &command).await.map(|_| ())
 }
 
 pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapshot> {
@@ -195,7 +298,9 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
     let mut reason = None;
     let mut news = String::new();
     let merged = a.state == AttemptState::Integrated;
-    let status = if merged || a.state == AttemptState::Returned || w.state == WorkState::Succeeded {
+    let status = if merged && handoff.push.as_deref() == Some("running") {
+        RunStatus::Working
+    } else if merged || a.state == AttemptState::Returned || w.state == WorkState::Succeeded {
         RunStatus::Done
     } else if a.state == AttemptState::Cancelled || w.state == WorkState::Cancelled {
         RunStatus::Stopped
@@ -254,9 +359,18 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
             format!("{}\n{}", q.question, options.join("\n"))
         }),
         tainted: trust == TrustLevel::UntrustedExternal,
+        changed: outputs.as_ref().map(|o| o.changed_files.len()),
         changed_files: outputs.map(|o| o.changed_files),
         failed_check_by: handoff.failed_check_by,
         team,
+        files: Vec::new(),
+        pushed: match handoff.push.as_deref() {
+            None | Some("running") => None,
+            Some("") => Some(Ok(())),
+            Some(why) => Some(Err(why.to_string())),
+        },
+        note: String::new(),
+        only_note: false,
         news,
     })
 }
@@ -294,6 +408,8 @@ pub(super) async fn watch(pool: RepoPool) {
             return;
         }
         look(&pool, &mut seen_once).await;
+        devices::orders::hand_over_limited(&pool).await;
+        devices::orders::tend(&pool).await;
     }
 }
 
@@ -301,7 +417,7 @@ pub(super) async fn watch(pool: RepoPool) {
 async fn mount_projects(pool: &RepoPool) {
     let paths: BTreeSet<String> = {
         let data = pool.main_chats.data.lock().await;
-        let open = data.index.runs.values().filter(|r| !r.is_over());
+        let open = data.index.runs.values().filter(|r| !r.is_over() && r.far.is_none());
         open.map(|r| r.repo_path.clone()).collect()
     };
     for path in paths {
@@ -336,20 +452,19 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
     let mut changed = false;
     let mut news: Vec<(TaskRun, Snapshot)> = Vec::new();
     for run in runs {
-        let Some(entry) = pool.get_mounted(&run.repo_path).await else {
-            continue;
-        };
-        let Some(snap) = snapshot(&entry.state, run.attempt_id).await else {
+        let Some(snap) = current(pool, &run).await else {
             continue;
         };
         let mut view = run.last_known_view();
         view.status = snap.status;
         view.reason.clone_from(&snap.reason);
         view.merged = snap.merged;
-        let files = snap.changed_files.as_ref().map(Vec::len).or(run.changed_files);
+        let files = snap.changed.or(run.changed_files);
         view.changed_files = files;
         view.failed_check_by.clone_from(&snap.failed_check_by);
         view.team.clone_from(&snap.team);
+        view.files.clone_from(&snap.files);
+        view.push = snap.pushed.as_ref().map(|p| p.clone().err().unwrap_or_default());
         {
             let mut views = main.views.lock().unwrap_or_else(|e| e.into_inner());
             if views.get(&run.id) != Some(&view) {
@@ -378,8 +493,8 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
             }
             kept.status = snap.status;
             kept.merged = snap.merged;
-            if let Some(files) = &snap.changed_files {
-                kept.changed_files = Some(files.len());
+            if snap.changed.is_some() {
+                kept.changed_files = snap.changed;
             }
             if snap.news.is_empty() || snap.news == run.told {
                 continue;
@@ -392,8 +507,9 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
             }
             seen_once.remove(&run.id);
             kept.told = snap.news;
-            // The user stopped it, so there is nothing to tell.
-            if snap.status != RunStatus::Stopped {
+            // The user stopped it, so there is nothing to tell. A task from another device is
+            // reported there.
+            if snap.status != RunStatus::Stopped && run.ordered.is_none() {
                 let reports = data.index.reports.entry(run.channel_id.clone()).or_default();
                 if !reports.contains(&run.id) {
                     reports.push(run.id);
@@ -424,8 +540,7 @@ pub(super) async fn take_reports(pool: &RepoPool, channel_id: &str, ids: &[u64])
     };
     let mut out = Vec::new();
     for run in runs {
-        let Some(entry) = pool.get_mounted(&run.repo_path).await else { continue };
-        let Some(snap) = snapshot(&entry.state, run.attempt_id).await else { continue };
+        let Some(snap) = current(pool, &run).await else { continue };
         if snap.status == RunStatus::Working {
             continue;
         }
@@ -436,7 +551,7 @@ pub(super) async fn take_reports(pool: &RepoPool, channel_id: &str, ids: &[u64])
             title: run.title.clone(),
             project: run.project.clone(),
             outcome: describe(&snap),
-            words: final_words(&entry.state, run.attempt_id).await,
+            words: words_of(pool, &run).await,
         });
     }
     out
@@ -452,8 +567,7 @@ pub(super) async fn open_tasks(pool: &RepoPool, channel_id: &str, skip: &[Report
     };
     let mut out = String::new();
     for run in runs.iter().rev().take(MAX_OPEN_TASKS) {
-        let Some(entry) = pool.get_mounted(&run.repo_path).await else { continue };
-        let Some(snap) = snapshot(&entry.state, run.attempt_id).await else { continue };
+        let Some(snap) = current(pool, run).await else { continue };
         out.push_str(&format!(
             "- t{} “{}” in {}: {}\n",
             run.id,
@@ -481,6 +595,9 @@ pub(super) async fn put_back(pool: &RepoPool, channel_id: &str, reports: &[Repor
 
 /// One plain sentence about where a task stands.
 pub(super) fn describe(snap: &Snapshot) -> String {
+    if snap.only_note {
+        return snap.note.clone();
+    }
     let mut out = match (snap.status, snap.reason.as_deref()) {
         (RunStatus::Working, _) => "It is still running.".to_string(),
         (RunStatus::Done, _) if snap.merged => {
@@ -522,7 +639,32 @@ pub(super) fn describe(snap: &Snapshot) -> String {
             " The last check by {who} did not pass, and nobody checked again after the last fix."
         ));
     }
+    match &snap.pushed {
+        Some(Ok(())) => out.push_str(" TOMO pushed it to the remote."),
+        Some(Err(why)) => out.push_str(&format!(" It was not pushed to the remote: {why}")),
+        None => {}
+    }
+    if !snap.files.is_empty() {
+        out.push_str(" It handed over these files:");
+        for f in &snap.files {
+            let at = if f.path.is_empty() { "still on the other device; the user can fetch it on the task card" } else { &f.path };
+            out.push_str(&format!("\n- {} ({}): {at}", f.name, human_size(f.size)));
+        }
+        out.push('\n');
+    }
+    if !snap.note.is_empty() {
+        out.push_str(&format!(" {}", snap.note));
+    }
     out
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        0..=1_023 => format!("{bytes} B"),
+        1_024..=1_048_575 => format!("{} KB", bytes / 1_024),
+        1_048_576..=1_073_741_823 => format!("{:.1} MB", bytes as f64 / 1_048_576.0),
+        _ => format!("{:.2} GB", bytes as f64 / 1_073_741_824.0),
+    }
 }
 
 pub(super) fn report_prompt(reports: &[Report]) -> String {
@@ -565,6 +707,55 @@ pub(super) struct NewTask {
     pub(super) prompt: String,
     pub(super) trust: TrustLevel,
     pub(super) via: Option<im::MessengerKind>,
+    /// Set when another device gave the task.
+    pub(super) ordered: Option<devices::orders::Ordered>,
+}
+
+/// Adds a task that a Bot on another device does.
+pub(super) async fn start_far(
+    pool: &RepoPool,
+    auth: &TurnAuth,
+    title: String,
+    plan: Option<&plans::Plan>,
+    far: devices::orders::Far,
+) -> Result<u64, String> {
+    let main = &pool.main_chats;
+    let mut data = main.data.lock().await;
+    let (id, ticket, synced) = match plan {
+        Some(plan) => (plan.id, plan.ticket.clone(), plan.synced.clone()),
+        None => {
+            data.index.next_run += 1;
+            (data.index.next_run, None, String::new())
+        }
+    };
+    let project = far.code.as_ref().map(|c| c.name.clone()).or(far.there.clone());
+    let run = TaskRun {
+        id,
+        channel_id: auth.channel_id.clone(),
+        bot_id: auth.bot_id.clone(),
+        lead_bot_id: format!("{}@{}", far.bot, far.device),
+        repo_path: far.code.as_ref().map(|c| c.repo.clone()).unwrap_or_default(),
+        project: project.unwrap_or_else(|| far.device_name.clone()),
+        title,
+        work_item_id: 0,
+        attempt_id: 0,
+        created_at_ms: now_ms(),
+        status: RunStatus::Working,
+        merged: false,
+        changed_files: None,
+        told: String::new(),
+        via: auth.via,
+        updated_at_ms: now_ms(),
+        ticket,
+        synced,
+        far: Some(far),
+        ordered: None,
+    };
+    data.index.runs.insert(id, run);
+    main.save_index(&mut data)?;
+    drop(data);
+    main.changed();
+    Ok(id)
 }
 
 /// Creates a task in a project and adds it to the main chat.
@@ -623,6 +814,8 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
             updated_at_ms: now_ms(),
             ticket,
             synced,
+            far: None,
+            ordered: new.ordered,
         },
     );
     main.save_index(&mut data)?;
@@ -633,16 +826,16 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
 
 /// Sends words to a task that exists. Returns whether they wait for its next turn.
 pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, auth: &TurnAuth) -> Result<bool, String> {
-    let entry = pool
-        .get_mounted(&run.repo_path)
-        .await
-        .ok_or_else(|| format!("the project '{}' is not open", run.project))?;
-    let state = &entry.state;
-    let queued = queue_note_if_busy(state, AttemptId(run.attempt_id), text)
-        .await
-        .map_err(|(_, e)| e)?;
     let mut attempt = (run.work_item_id, run.attempt_id);
-    if !queued {
+    let entry = pool.get_mounted(&run.repo_path).await;
+    let queued = match (&run.far, &entry) {
+        (Some(_), _) => devices::orders::say(pool, run, text, auth.trust()).await?,
+        (None, Some(entry)) => {
+            queue_note_if_busy(&entry.state, AttemptId(run.attempt_id), text).await.map_err(|(_, e)| e)?
+        }
+        (None, None) => return Err(format!("the project '{}' is not open", run.project)),
+    };
+    if let (false, None, Some(state)) = (queued, &run.far, entry.as_ref().map(|e| &e.state)) {
         let session = ArbiterSession::by_setting(state, "main-chat").await;
         let derived = (auth.trust() == TrustLevel::UntrustedExternal).then_some(auth.trust());
         let sent = followup_attempt_internal(
@@ -676,6 +869,70 @@ pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, auth: &Turn
     Ok(queued)
 }
 
+#[derive(Deserialize)]
+pub(crate) struct FileAction {
+    /// `open`, `reveal` or `fetch`
+    action: String,
+}
+
+/// Opens a file that a task handed over, or fetches it from the device where it is.
+pub(crate) async fn use_file(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Path((id, n)): Path<(u64, usize)>,
+    Json(req): Json<FileAction>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    let run = pool.main_chats.data.lock().await.index.runs.get(&id).cloned();
+    let run = run.ok_or((StatusCode::NOT_FOUND, "the task is unknown".to_string()))?;
+    if req.action == "fetch" {
+        devices::orders::fetch_result(&pool, &run, n).await.map_err(|e| (StatusCode::BAD_GATEWAY, e))?;
+    }
+    let path = devices::orders::result_path(&pool, &run, n);
+    let path = path.ok_or((StatusCode::NOT_FOUND, "the file is not here".to_string()))?;
+    let show = match req.action.as_str() {
+        "fetch" => None,
+        "open" => Some(false),
+        "reveal" => Some(true),
+        _ => return Err((StatusCode::BAD_REQUEST, "unknown action".to_string())),
+    };
+    if let Some(reveal) = show {
+        show_file(&path, reveal).map_err(internal)?;
+    }
+    Ok(Json(serde_json::json!({ "path": path })))
+}
+
+/// Shows a file in the file manager, or opens it with the program for its type. A program is never
+/// started: a result may come from anywhere.
+fn show_file(path: &FsPath, reveal: bool) -> Result<(), String> {
+    let kind = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let harmless = [
+        "mp4", "mov", "mkv", "webm", "mp3", "wav", "m4a", "flac", "png", "jpg", "jpeg", "gif", "webp", "heic",
+        "pdf", "txt", "md", "csv", "docx", "xlsx", "pptx", "srt",
+    ];
+    let reveal = reveal || !harmless.contains(&kind.as_str());
+    let mut cmd = if cfg!(target_os = "macos") {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if reveal {
+            cmd.arg("-R");
+        }
+        cmd.arg(path);
+        cmd
+    } else if cfg!(windows) {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        match reveal {
+            true => cmd.arg(format!("/select,{}", path.display())),
+            false => cmd.arg(path),
+        };
+        cmd
+    } else {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(if reveal { path.parent().unwrap_or(path) } else { path });
+        cmd
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Starts the task of a schedule and shows it in the main chat of its Bot.
 pub(crate) async fn start_scheduled_task(
     pool: &RepoPool,
@@ -707,6 +964,7 @@ pub(crate) async fn start_scheduled_task(
             prompt: prompt.to_string(),
             trust: TrustLevel::HumanAuthored,
             via: None,
+            ordered: None,
         },
     )
     .await?;

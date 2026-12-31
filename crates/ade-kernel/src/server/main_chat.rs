@@ -30,7 +30,7 @@ use crate::chat::{validate_channel_id, ChatStore, FromDevice, MessageOrigin};
 use crate::limits::{self, Limits};
 use crate::multi_repo::RepoPool;
 
-pub(crate) use runs::start_scheduled_task;
+pub(crate) use runs::{start_scheduled_task, use_file};
 use runs::{RunStatus, RunView, TaskRun};
 pub(crate) use tools::{main_chat_mcp_route, main_chat_tool_route};
 
@@ -686,6 +686,21 @@ pub(crate) async fn remember(
         main.changed();
     }
     Ok(Json(record))
+}
+
+/// Addresses of the open projects that have a remote, by folder.
+pub(crate) async fn list_remotes(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+) -> Result<Json<BTreeMap<String, String>>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    let paths = pool.repo_paths().await;
+    let read = move || {
+        let known = paths.into_iter().filter_map(|p| Some((p.clone(), code::remote_of(FsPath::new(&p))?)));
+        // A password in an address is nobody's business.
+        known.map(|(p, url)| (p, url.split_once("://").map_or(url.clone(), |(_, r)| r.rsplit_once('@').map_or(r, |(_, r)| r).to_string()))).collect()
+    };
+    tokio::task::spawn_blocking(read).await.map(Json).map_err(|e| internal(e.to_string()))
 }
 
 /// Watches the tasks of all main chats until the server stops.

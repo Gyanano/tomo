@@ -15,7 +15,7 @@ const WAITS: [u64; 4] = [2, 4, 8, 15];
 /// A lost answer is noticed after this, and the request goes out again.
 const CALL_LIMIT: Duration = Duration::from_secs(10);
 /// For a file of the largest size over a slow network.
-const FILE_LIMIT: Duration = Duration::from_secs(120);
+pub(super) const FILE_LIMIT: Duration = Duration::from_secs(120);
 /// An engine may be asked what fills its session.
 const CONTEXT_LIMIT: Duration = Duration::from_secs(45);
 
@@ -113,7 +113,7 @@ pub(super) async fn call(
     call_within(devices, id, CALL_LIMIT, ask).await
 }
 
-async fn call_within(
+pub(super) async fn call_within(
     devices: &Devices,
     id: &str,
     limit: Duration,
@@ -199,6 +199,7 @@ async fn watch(pool: &RepoPool, client: &reqwest::Client, id: &str, route: &Rout
         let mut has: BTreeMap<String, String> = chats.map(|(c, (digest, _))| (c.clone(), digest.clone())).collect();
         if let Some(seen) = seen {
             has.insert("bots".to_string(), seen.mark.clone());
+            has.insert("orders".to_string(), seen.orders_mark.clone());
         }
         has
     };
@@ -219,16 +220,23 @@ async fn watch(pool: &RepoPool, client: &reqwest::Client, id: &str, route: &Rout
     })?;
     devices.learn(id, &clean(news.card));
     let mut changed = devices.set_state(id, LinkState::Online, Some(route.clone()));
+    if let Some((_, orders)) = &news.orders {
+        orders::learn(pool, id, orders.clone()).await;
+    }
     if let Some((_, bots)) = &news.bots {
         fetch_avatars(client, route, bots).await;
     }
     {
         let mut all = lock(&devices.seen);
         let seen = all.entry(id.to_string()).or_default();
-        changed |= news.bots.is_some() || !news.chats.is_empty() || seen.chats.len() != news.all.len();
+        changed |= news.bots.is_some() || news.orders.is_some() || !news.chats.is_empty() || seen.chats.len() != news.all.len();
         if let Some((mark, bots)) = news.bots {
             (seen.mark, seen.bots) = (mark, bots);
         }
+        if let Some((mark, _)) = news.orders {
+            seen.orders_mark = mark;
+        }
+        seen.projects = news.projects;
         seen.chats.extend(news.chats);
         seen.chats.retain(|channel, _| news.all.contains(channel));
     }

@@ -1009,6 +1009,12 @@ export interface ChatRun {
   id: number;
   /** Name of the other device on which the task runs. */
   device?: string;
+  /** Who on which device gave this task. */
+  ordered_by?: string;
+  /** Files that the task handed over. The path is empty while a file is on another device. */
+  files?: Array<{ name: string; size: number; path: string }>;
+  /** `null` when nothing was to be pushed, empty when it worked, else why it did not. */
+  push?: string | null;
   channel_id: string;
   /** Bot that reports about the task. */
   bot_id: string;
@@ -1631,6 +1637,8 @@ export interface UserSettings {
   dsh_bin?: string;
   /** Model and thinking of an engine for Bots that choose none. */
   engine_defaults?: Record<string, EngineDefault>;
+  /** Folders of the projects that are pushed to `origin` after a merge. */
+  push_projects?: string[];
   claude_keep_user_mcp: boolean;
   codex_keep_user_mcp: boolean;
   agy_keep_user_mcp?: boolean;
@@ -1664,6 +1672,8 @@ export interface UserSettings {
 export interface FallbackSettings {
   enabled: boolean;
   chain: Array<{ driver: string; model: string; reasoning_effort: "" | ReasoningEffort }>;
+  /** Bot on another device, as `bot@device`, for tasks that no engine here can go on with. */
+  far?: string;
 }
 
 /** An engine whose quota is used up. */
