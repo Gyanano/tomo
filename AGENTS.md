@@ -80,7 +80,7 @@
    - **输入框模型选择 `ModelPicker`（按引擎分组搜索、思考深度）**：由官方 `Popover` + `Command` + `ToggleGroup` + `Button` 组合实现；
    - **上下文圆圈 `ContextRing`（占用百分比、悬浮概览、分类明细）**：由官方 `Tooltip` + `Popover` + `Accordion` + `Button` + `Skeleton` 组合实现，圆圈为不可交互的内联 SVG，分段条为纯展示元素；
    - **任务面板 `TaskPanel`（需要你、进行中、计划中、定时、已结束，搜索和项目筛选）**：由官方 `Input` + `Select` + `Button` + `Dialog` + `Textarea` + `Label` + `Skeleton` + `Tooltip` 组合实现；
-   - **Bot 资料卡 `BotInfo`（头像、昵称、角色、工作偏好、模型、置顶、手机连接）**：由官方 `Card` + `Input` + `Textarea` + `Switch` + `Label` + `Separator` + `Button` + `Tooltip` 组合实现，头像复用已报备实现；
+   - **Bot 资料卡 `BotInfo`（只读资料、模型、置顶、手机连接、折叠的「高级」）和侧边栏专注页 `FocusPage`（整栏阅读和编辑工作偏好、记忆、文件、资料）**：由官方 `Card` + `Collapsible` + `Input` + `Textarea` + `ScrollArea` + `AlertDialog` + `Switch` + `Label` + `Separator` + `Button` + `Tooltip` 组合实现，头像复用已报备实现；
    - **Linear 任务同步 `LinearSync`（按项目开关、标题前缀、团队、同步状态）**：由官方 `Switch` + `Input` + `Select` + `Badge` + `Skeleton` 组合实现。
 4. **本地严格安全策略**：保持零 `innerHTML` / `dangerouslySetInnerHTML`、零外部 CDN/图片源（CSP `img-src 'self' data:`，仅允许内置头像与经魔数校验的本地上传头像）。
 

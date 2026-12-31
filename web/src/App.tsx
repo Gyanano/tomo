@@ -259,6 +259,8 @@ export function App() {
 
   // Desktop / Tauri state
   const [desktopReady, setDesktopReady] = useState(!isTauri);
+  // Before the settings arrive, the app would show Bots that are not those of the user.
+  const [settingsAsked, setSettingsAsked] = useState(false);
   const [activeRepoPath, setActiveRepoPath] = useState<string | null>(null);
   const [activeRepoIsWorkbench, setActiveRepoIsWorkbench] = useState(false);
   const [recentRepos, setRecentRepos] = useState<string[]>([]);
@@ -879,6 +881,8 @@ export function App() {
       }
     } catch {
       // Non-fatal: UI still operates with local defaults.
+    } finally {
+      setSettingsAsked(true);
     }
   }, [hasBackendConnection, token, setLanguageSetting]);
 
@@ -3327,7 +3331,7 @@ export function App() {
   return (
     <MotionConfig reducedMotion="user">
       <TooltipProvider delayDuration={250} skipDelayDuration={300}>
-        {isTauri && !desktopReady ? (
+        {isTauri && (!desktopReady || (activeRepoPath !== null && !settingsAsked)) ? (
           <div className="flex h-full w-full items-center justify-center bg-bg-base text-xs text-fg-muted">
             <SpinnerGap className="mr-2 h-4 w-4 animate-spin text-accent" />
             {t("common.connecting")}

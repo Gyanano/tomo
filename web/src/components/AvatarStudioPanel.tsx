@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowCounterClockwise,
   ArrowLeft,
@@ -38,6 +38,8 @@ interface AvatarStudioPanelProps {
   onUploadCustom?: (file: File) => Promise<BotAvatarId | null>;
   onSave: (nextAvatar: BotAvatarId) => void | Promise<void>;
   onCancel: () => void;
+  /** Whether the picture differs from the saved one now. */
+  onChanged?: (changed: boolean) => void;
 }
 
 const SLOT_ORDER: ReadonlyArray<{
@@ -61,6 +63,7 @@ export function AvatarStudioPanel({
   onUploadCustom,
   onSave,
   onCancel,
+  onChanged,
 }: AvatarStudioPanelProps) {
   const { t } = useI18n();
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -103,6 +106,9 @@ export function AvatarStudioPanel({
 
   const effectiveAvatarId: BotAvatarId =
     customId ?? encodeAvatarKit(selection);
+  const [firstAvatarId] = useState(effectiveAvatarId);
+  const changed = effectiveAvatarId !== firstAvatarId;
+  useEffect(() => onChanged?.(changed), [changed, onChanged]);
   const heroUrl = useMemo(
     () => (customId ? null : renderAvatarKitDataUrl(selection)),
     [customId, selection],
@@ -115,21 +121,26 @@ export function AvatarStudioPanel({
     >
       {/* Compact Header */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 items-center gap-1">
-          <Button
-            variant="ghost"
-            size="sm"
-            type="button"
-            onClick={onCancel}
-            className="h-7 gap-1 px-1.5 text-xs text-fg-muted hover:text-fg"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            <span>{t("avatarStudio.back")}</span>
-          </Button>
-          <span className="truncate text-xs font-semibold text-fg">
-            {t("avatarStudio.title")}
-          </span>
-        </div>
+        {/* In the sidebar the page has a title and a way back already. */}
+        {compact ? (
+          <span />
+        ) : (
+          <div className="flex min-w-0 items-center gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              type="button"
+              onClick={onCancel}
+              className="h-7 gap-1 px-1.5 text-xs text-fg-muted hover:text-fg"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>{t("avatarStudio.back")}</span>
+            </Button>
+            <span className="truncate text-xs font-semibold text-fg">
+              {t("avatarStudio.title")}
+            </span>
+          </div>
+        )}
 
         <div className="flex shrink-0 items-center gap-1">
           <Tip label={t("avatarStudio.undo")} side="bottom">

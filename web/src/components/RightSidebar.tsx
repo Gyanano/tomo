@@ -3,7 +3,6 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowsClockwise,
-  Brain,
   FileText,
   FolderOpen,
   GitBranch,
@@ -69,7 +68,8 @@ import { HandoffCard } from "./HandoffCard";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { InspectorDrawer } from "./InspectorDrawer";
-import { BotInfo } from "./BotInfo";
+import { BotInfo, BotProfilePage, type BotPage } from "./BotInfo";
+import { DocumentPage, FocusPage } from "./FocusPage";
 import type { UpdateBotModel } from "./ModelPicker";
 import { TaskPanel } from "./TaskPanel";
 import { Badge } from "@/components/ui/badge";
@@ -281,13 +281,20 @@ export function RightSidebar({
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [savingSkill, setSavingSkill] = useState<string | null>(null);
   const [openingFolder, setOpeningFolder] = useState(false);
-  const [editingAvatar, setEditingAvatar] = useState(false);
+  const [page, setPage] = useState<BotPage | { file: string } | null>(null);
+  const [avatarChanged, setAvatarChanged] = useState(false);
   const [savingAvatar, setSavingAvatar] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
 
   useEffect(() => {
-    setEditingAvatar(false);
+    setPage(null);
   }, [activeBot?.id, activeTab]);
+
+  /** The settings hold the instructions too, so the two best known files open on their own pages. */
+  const openBotFile = (relPath: string) =>
+    setPage(
+      relPath === "SOUL.md" ? "persona" : relPath === "MEMORY.md" ? "memory" : { file: relPath },
+    );
 
   const handleUploadBotAvatar = async (
     file: File,
@@ -325,7 +332,7 @@ export function RightSidebar({
       );
       await onSaveSettings({ ...settings, bots: updatedBots });
       toast.success(t("avatarStudio.saved"));
-      setEditingAvatar(false);
+      setPage("profile");
     } catch (err) {
       toast.error(t("bot.uploadError"), {
         description: err instanceof Error ? err.message : String(err),
@@ -482,6 +489,62 @@ export function RightSidebar({
     }
   };
 
+  const back = () => setPage(null);
+  const botPage = (bot: BotProfile) => {
+    const leave = { onBack: back, onClose };
+    if (page === "profile") {
+      return (
+        <BotProfilePage
+          bot={bot}
+          onChange={handleChangeBot}
+          onEditAvatar={() => setPage("avatar")}
+          {...leave}
+        />
+      );
+    }
+    if (page === "avatar") {
+      return (
+        <FocusPage
+          title={t("botInfo.changeAvatar")}
+          unsaved={avatarChanged}
+          onBack={() => setPage("profile")}
+          onClose={onClose}
+        >
+          <ScrollArea className="min-h-0 flex-1 px-3 py-3" viewportClassName="[&>div]:!block">
+            <AvatarStudioPanel
+              compact
+              botName={bot.name}
+              initialAvatar={bot.avatar}
+              saving={savingAvatar}
+              uploading={uploadingAvatar}
+              canUpload={hasToken}
+              onUploadCustom={handleUploadBotAvatar}
+              onSave={handleSaveBotAvatar}
+              onCancel={() => setPage("profile")}
+              onChanged={setAvatarChanged}
+            />
+          </ScrollArea>
+        </FocusPage>
+      );
+    }
+    if (page === "persona") {
+      return (
+        <DocumentPage
+          id={`${bot.id}/persona`}
+          title={t("settings.botPersona")}
+          text={bot.persona_prompt}
+          emptyText={t("botInfo.personaHint")}
+          placeholder={t("settings.botPersonaPlaceholder")}
+          editable={hasToken}
+          onSave={(text) => handleChangeBot({ persona_prompt: text.trim() })}
+          {...leave}
+        />
+      );
+    }
+    const shared = { botId: bot.id, token, hasToken, ...leave };
+    if (page === "memory") return <BotMemoryPage {...shared} />;
+    return page ? <BotFilePage key={page.file} relPath={page.file} {...shared} /> : null;
+  };
   const panelRef = useFadeOnChange<HTMLDivElement>(`${channelId}/${activeTab}`);
   // Changes belong to a task, so they appear next to the tasks once one is open.
   const isBot = isBotDm && activeBot !== null;
@@ -503,6 +566,10 @@ export function RightSidebar({
       data-testid="right-sidebar"
       className="flex h-full w-full min-w-0 flex-col border-l border-border/60 bg-bg-surface"
     >
+      {page !== null && activeBot && isBotDm && !isTaskTab(activeTab) ? (
+        botPage(activeBot)
+      ) : (
+      <>
       {/* Title or tabs, and close */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5">
         {tabs.length === 1 ? (
@@ -573,49 +640,22 @@ export function RightSidebar({
           {activeTab === "overview" && (
             <div className="flex flex-col gap-3">
               {isBotDm && activeBot ? (
-                editingAvatar ? (
-                  <AvatarStudioPanel
-                    key={activeBot.id}
-                    compact
-                    botName={activeBot.name}
-                    initialAvatar={activeBot.avatar}
-                    saving={savingAvatar}
-                    uploading={uploadingAvatar}
-                    canUpload={hasToken}
-                    onUploadCustom={handleUploadBotAvatar}
-                    onSave={handleSaveBotAvatar}
-                    onCancel={() => setEditingAvatar(false)}
-                  />
-                ) : (
-                <>
-                  <BotInfo
-                    key={`info-${activeBot.id}`}
-                    bot={activeBot}
-                    settings={settings}
-                    installedClis={installedClis}
-                    readyApiProviders={readyApiProviders}
-                    pinned={
-                      chatState?.pinned_channel_ids?.includes(channelId) ?? false
-                    }
-                    token={token}
-                    hasToken={hasToken}
-                    openingFolder={openingFolder}
-                    onEditAvatar={() => setEditingAvatar(true)}
-                    onChange={handleChangeBot}
-                    onUpdateModel={onUpdateBotModel}
-                    onTogglePin={() => onTogglePin(channelId)}
-                    onOpenFolder={() => void handleOpenBotFolder()}
-                    onOpenSettings={() => onOpenSettingsTab("team")}
-                  />
-
-                  <BotMemoryCard
-                    key={activeBot.id}
-                    botId={activeBot.id}
-                    token={token}
-                    hasToken={hasToken}
-                  />
-                </>
-                )
+                <BotInfo
+                  key={activeBot.id}
+                  bot={activeBot}
+                  settings={settings}
+                  installedClis={installedClis}
+                  readyApiProviders={readyApiProviders}
+                  pinned={chatState?.pinned_channel_ids?.includes(channelId) ?? false}
+                  token={token}
+                  hasToken={hasToken}
+                  openingFolder={openingFolder}
+                  onOpenPage={setPage}
+                  onUpdateModel={onUpdateBotModel}
+                  onTogglePin={() => onTogglePin(channelId)}
+                  onOpenFolder={() => void handleOpenBotFolder()}
+                  onOpenSettings={() => onOpenSettingsTab("team")}
+                />
               ) : isGroup && activeGroup ? (
                 <>
                   <Card className="flex flex-col gap-3 p-3">
@@ -715,6 +755,7 @@ export function RightSidebar({
                   bot={activeBot}
                   token={token}
                   hasToken={hasToken}
+                  onOpenFile={openBotFile}
                   onOpenFolder={handleOpenBotFolder}
                 />
                 <Separator />
@@ -898,6 +939,8 @@ export function RightSidebar({
         </ScrollArea>
       )}
       </div>
+      </>
+      )}
     </aside>
   );
 }
@@ -906,11 +949,13 @@ function BotWorkspacePanel({
   bot,
   token,
   hasToken,
+  onOpenFile,
   onOpenFolder,
 }: {
   bot: BotProfile;
   token: string | null;
   hasToken: boolean;
+  onOpenFile: (relPath: string) => void;
   onOpenFolder: () => Promise<void>;
 }) {
   const { t } = useI18n();
@@ -925,13 +970,7 @@ function BotWorkspacePanel({
   );
   const [searching, setSearching] = useState(false);
 
-  const [activeFile, setActiveFile] = useState<BotWorkspaceFileContent | null>(
-    null,
-  );
-  const [fileLoading, setFileLoading] = useState(false);
-  const [editContent, setEditContent] = useState("");
   const [savingFile, setSavingFile] = useState(false);
-  const [deletingFile, setDeletingFile] = useState(false);
 
   const [creatingNote, setCreatingNote] = useState(false);
   const [newNoteName, setNewNoteName] = useState("");
@@ -987,73 +1026,6 @@ function BotWorkspacePanel({
     };
   }, [bot.id, searchQuery, token]);
 
-  const openFile = async (relPath: string) => {
-    setFileLoading(true);
-    try {
-      const res = await fetchBotWorkspaceFile(bot.id, relPath, token);
-      if (botIdRef.current !== bot.id) return;
-      setActiveFile(res);
-      setEditContent(res.content ?? "");
-    } catch (err) {
-      toast.error(t("rightSidebar.memoryLoadFailed"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (botIdRef.current === bot.id) setFileLoading(false);
-    }
-  };
-
-  const handleSaveFile = async () => {
-    if (!hasToken || !activeFile || !activeFile.is_text || savingFile) return;
-    if (activeFile.category === "skills") return;
-    setSavingFile(true);
-    try {
-      const res = await saveBotWorkspaceFile(
-        token,
-        bot.id,
-        activeFile.rel_path,
-        editContent,
-      );
-      if (botIdRef.current !== bot.id) return;
-      setActiveFile(res);
-      setEditContent(res.content ?? editContent);
-      toast.success(t("rightSidebar.memorySaved"));
-      void loadListing();
-    } catch (err) {
-      toast.error(t("rightSidebar.memorySaveFailed"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (botIdRef.current === bot.id) setSavingFile(false);
-    }
-  };
-
-  const handleDeleteFile = async () => {
-    if (
-      !hasToken ||
-      !activeFile ||
-      (activeFile.category !== "memory" &&
-        activeFile.category !== "artifacts") ||
-      deletingFile
-    )
-      return;
-    setDeletingFile(true);
-    try {
-      await deleteBotWorkspaceFile(token, bot.id, activeFile.rel_path);
-      if (botIdRef.current !== bot.id) return;
-      setActiveFile(null);
-      setEditContent("");
-      toast.success(t("rightSidebar.noteDeleted"));
-      void loadListing();
-    } catch (err) {
-      toast.error(t("rightSidebar.memorySaveFailed"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (botIdRef.current === bot.id) setDeletingFile(false);
-    }
-  };
-
   const handleCreateNote = async () => {
     if (!hasToken) return;
     const raw = newNoteName
@@ -1064,18 +1036,11 @@ function BotWorkspacePanel({
     const relPath = `memory/${raw}.md`;
     setSavingFile(true);
     try {
-      const res = await saveBotWorkspaceFile(
-        token,
-        bot.id,
-        relPath,
-        `# ${raw}\n\n`,
-      );
+      await saveBotWorkspaceFile(token, bot.id, relPath, `# ${raw}\n\n`);
       if (botIdRef.current !== bot.id) return;
       setNewNoteName("");
       setCreatingNote(false);
-      setActiveFile(res);
-      setEditContent(res.content ?? "");
-      void loadListing();
+      onOpenFile(relPath);
     } catch (err) {
       toast.error(t("rightSidebar.memorySaveFailed"), {
         description: err instanceof Error ? err.message : String(err),
@@ -1085,92 +1050,6 @@ function BotWorkspacePanel({
     }
   };
 
-  if (fileLoading) {
-    return (
-      <div className="flex items-center justify-center gap-2 py-8 text-xs text-fg-subtle">
-        <SpinnerGap className="h-4 w-4 animate-spin" />
-        {t("common.connecting")}
-      </div>
-    );
-  }
-
-  if (activeFile) {
-    const canEdit = activeFile.is_text && activeFile.category !== "skills";
-    const canDelete =
-      activeFile.category === "memory" || activeFile.category === "artifacts";
-    const isDirty = editContent !== (activeFile.content ?? "");
-    return (
-      <div
-        data-testid="bot-workspace-editor"
-        className="flex flex-col gap-2.5"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="gap-1 px-1.5 text-xs"
-            onClick={() => setActiveFile(null)}
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            {t("rightSidebar.backToFiles")}
-          </Button>
-          {canDelete && (
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              disabled={!hasToken || deletingFile}
-              aria-label={t("common.delete")}
-              onClick={() => void handleDeleteFile()}
-            >
-              <Trash className="h-3.5 w-3.5 text-status-danger" />
-            </Button>
-          )}
-        </div>
-
-        <div className="flex items-center justify-between gap-2 px-0.5">
-          <span className="truncate font-mono text-[11px] font-medium text-fg">
-            {activeFile.rel_path}
-          </span>
-          <Badge variant="neutral" className="font-mono text-[9px]">
-            {t("rightSidebar.memoryBytes", { bytes: activeFile.bytes })}
-          </Badge>
-        </div>
-
-        {activeFile.is_image && activeFile.data_url ? (
-          <div className="overflow-hidden rounded-lg border border-border bg-bg-base p-2">
-            <img
-              src={activeFile.data_url}
-              alt={activeFile.name}
-              className="max-h-80 w-full rounded object-contain"
-            />
-          </div>
-        ) : (
-          <Textarea
-            rows={14}
-            value={editContent}
-            disabled={!hasToken || !canEdit || savingFile}
-            onChange={(e) => setEditContent(e.target.value)}
-            className="font-mono text-[11px] leading-relaxed"
-          />
-        )}
-
-        {canEdit && (
-          <div className="flex justify-end gap-2">
-            <Button
-              variant="default"
-              size="sm"
-              disabled={!hasToken || savingFile || !isDirty}
-              onClick={() => void handleSaveFile()}
-            >
-              {savingFile && <SpinnerGap className="h-3 w-3 animate-spin" />}
-              {t("rightSidebar.memorySave")}
-            </Button>
-          </div>
-        )}
-      </div>
-    );
-  }
-
   const coreFiles = files.filter((f) => f.category === "core");
   const memoryFiles = files.filter((f) => f.category === "memory");
   const artifactFiles = files.filter((f) => f.category === "artifacts");
@@ -1179,7 +1058,7 @@ function BotWorkspacePanel({
     <Button
       key={file.rel_path}
       variant="ghost"
-      onClick={() => void openFile(file.rel_path)}
+      onClick={() => onOpenFile(file.rel_path)}
       className="h-auto w-full justify-between gap-2 rounded-md border border-transparent px-2 py-1.5 text-left hover:border-border hover:bg-card"
     >
       <div className="flex min-w-0 items-center gap-2">
@@ -1271,7 +1150,7 @@ function BotWorkspacePanel({
               <Button
                 key={`${hit.rel_path}:${hit.line}:${idx}`}
                 variant="ghost"
-                onClick={() => void openFile(hit.rel_path)}
+                onClick={() => onOpenFile(hit.rel_path)}
                 className="h-auto w-full flex-col items-start gap-0.5 rounded-md border border-border bg-card px-2.5 py-1.5 text-left"
               >
                 <span className="font-mono text-[10px] font-medium text-fg">
@@ -1365,132 +1244,154 @@ function BotWorkspacePanel({
   );
 }
 
-function BotMemoryCard({
+/** Memory of a Bot on a page of its own. */
+function BotMemoryPage({
   botId,
   token,
   hasToken,
+  onBack,
+  onClose,
 }: {
   botId: string;
   token: string | null;
   hasToken: boolean;
+  onBack: () => void;
+  onClose: () => void;
 }) {
   const { t } = useI18n();
-  const [content, setContent] = useState("");
-  const [baseline, setBaseline] = useState("");
-  const [bytes, setBytes] = useState(0);
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const [savedFlag, setSavedFlag] = useState(false);
-  const botIdRef = useRef(botId);
-  botIdRef.current = botId;
-
+  const [text, setText] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     const controller = new AbortController();
-    let cancelled = false;
-    setLoading(true);
-    setLoadError(null);
-    setSavedFlag(false);
-    fetchBotMemory(botId, token, controller.signal)
-      .then((res) => {
-        if (cancelled || botIdRef.current !== botId) return;
-        setContent(res.content ?? "");
-        setBaseline(res.content ?? "");
-        setBytes(res.bytes ?? 0);
-      })
-      .catch((err) => {
-        if (
-          cancelled ||
-          controller.signal.aborted ||
-          botIdRef.current !== botId
-        )
-          return;
-        setLoadError(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => {
-        if (!cancelled && botIdRef.current === botId) setLoading(false);
-      });
+    fetchBotMemory(botId, token, controller.signal).then(
+      (memory) => setText(memory.content ?? ""),
+      (err) => {
+        if (!controller.signal.aborted) {
+          setError(`${t("rightSidebar.memoryLoadFailed")}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [botId, token, t]);
+  return (
+    <DocumentPage
+      id={`${botId}/memory`}
+      title={t("botInfo.memory")}
+      text={text}
+      loadError={error}
+      emptyText={t("botInfo.memoryHint")}
+      placeholder={t("rightSidebar.memoryPlaceholder")}
+      editable={hasToken}
+      onSave={async (next) => {
+        try {
+          const saved = await saveBotMemory(token, botId, next);
+          setText(saved.content ?? next);
+          return true;
+        } catch (err) {
+          toast.error(t("rightSidebar.memorySaveFailed"), {
+            description: err instanceof Error ? err.message : String(err),
+          });
+          return false;
+        }
+      }}
+      onBack={onBack}
+      onClose={onClose}
+    />
+  );
+}
+
+/** A file from the folder of a Bot on a page of its own. */
+function BotFilePage({
+  botId,
+  relPath,
+  token,
+  hasToken,
+  onBack,
+  onClose,
+}: {
+  botId: string;
+  relPath: string;
+  token: string | null;
+  hasToken: boolean;
+  onBack: () => void;
+  onClose: () => void;
+}) {
+  const { t } = useI18n();
+  const [file, setFile] = useState<BotWorkspaceFileContent | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  useEffect(() => {
+    let over = false;
+    fetchBotWorkspaceFile(botId, relPath, token).then(
+      (found) => !over && setFile(found),
+      (err) =>
+        !over &&
+        setError(`${t("rightSidebar.memoryLoadFailed")}: ${err instanceof Error ? err.message : String(err)}`),
+    );
     return () => {
-      cancelled = true;
-      controller.abort();
+      over = true;
     };
-  }, [botId, token]);
-
-  const isDirty = content !== baseline;
-
-  const handleSave = async () => {
-    if (!hasToken || saving || loading || Boolean(loadError) || !isDirty)
-      return;
-    const targetBotId = botId;
-    setSaving(true);
-    setSavedFlag(false);
+  }, [botId, relPath, token, t]);
+  const failed = (err: unknown) =>
+    toast.error(t("rightSidebar.memorySaveFailed"), {
+      description: err instanceof Error ? err.message : String(err),
+    });
+  const remove = async () => {
+    setDeleting(true);
     try {
-      const res = await saveBotMemory(token, targetBotId, content);
-      if (botIdRef.current !== targetBotId) return;
-      setContent(res.content ?? content);
-      setBaseline(res.content ?? content);
-      setBytes(res.bytes ?? content.length);
-      setSavedFlag(true);
-      toast.success(t("rightSidebar.memorySaved"));
+      await deleteBotWorkspaceFile(token, botId, relPath);
+      toast.success(t("rightSidebar.noteDeleted"));
+      onBack();
     } catch (err) {
-      if (botIdRef.current !== targetBotId) return;
-      toast.error(t("rightSidebar.memorySaveFailed"), {
-        description: err instanceof Error ? err.message : String(err),
-      });
-    } finally {
-      if (botIdRef.current === targetBotId) setSaving(false);
+      failed(err);
+      setDeleting(false);
     }
   };
-
+  const name = relPath.split("/").at(-1) ?? relPath;
+  const canDelete = file?.category === "memory" || file?.category === "artifacts";
+  const trash = canDelete && (
+    <Button
+      variant="ghost"
+      size="icon-sm"
+      className="h-7 w-7 shrink-0"
+      disabled={!hasToken || deleting}
+      aria-label={t("common.delete")}
+      onClick={() => void remove()}
+    >
+      <Trash className="h-3.5 w-3.5 text-status-danger" />
+    </Button>
+  );
+  if (file?.is_image && file.data_url) {
+    return (
+      <FocusPage title={name} actions={trash} onBack={onBack} onClose={onClose}>
+        <div className="flex min-h-0 flex-1 items-center justify-center p-3">
+          <img src={file.data_url} alt={name} className="max-h-full max-w-full rounded object-contain" />
+        </div>
+      </FocusPage>
+    );
+  }
   return (
-    <Card data-testid="bot-memory-card" className="flex flex-col gap-2 p-3">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 text-xs font-semibold text-fg">
-          <Brain className="h-3.5 w-3.5 text-fg-subtle" />
-          <span>{t("rightSidebar.memory")}</span>
-        </div>
-        <Badge variant="neutral" className="font-mono text-[9px]">
-          {t("rightSidebar.memoryBytes", { bytes })}
-        </Badge>
-      </div>
-      {loadError ? (
-        <div className="rounded-md border border-status-danger/30 bg-status-danger-soft px-2 py-1.5 text-[11px] text-status-danger">
-          {t("rightSidebar.memoryLoadFailed")}: {loadError}
-        </div>
-      ) : (
-        <Textarea
-          rows={4}
-          value={content}
-          disabled={loading || saving || !hasToken}
-          onChange={(e) => {
-            setContent(e.target.value);
-            if (savedFlag) setSavedFlag(false);
-          }}
-          placeholder={t("rightSidebar.memoryPlaceholder")}
-          className="text-[11px] leading-relaxed"
-        />
-      )}
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[10px] text-fg-subtle">
-          {loading
-            ? t("common.connecting")
-            : savedFlag
-              ? t("rightSidebar.memorySaved")
-              : ""}
-        </span>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={
-            !hasToken || saving || loading || Boolean(loadError) || !isDirty
-          }
-          onClick={() => void handleSave()}
-        >
-          {saving && <SpinnerGap className="h-3 w-3 animate-spin" />}
-          {t("rightSidebar.memorySave")}
-        </Button>
-      </div>
-    </Card>
+    <DocumentPage
+      id={`${botId}/file/${relPath}`}
+      title={name}
+      text={file ? (file.content ?? "") : null}
+      loadError={error}
+      emptyText={t("botInfo.fileEmpty")}
+      editable={hasToken && file?.is_text === true && file.category !== "skills"}
+      plain={!/\.md$/i.test(name)}
+      extra={trash}
+      onSave={async (next) => {
+        try {
+          setFile(await saveBotWorkspaceFile(token, botId, relPath, next));
+          return true;
+        } catch (err) {
+          failed(err);
+          return false;
+        }
+      }}
+      onBack={onBack}
+      onClose={onClose}
+    />
   );
 }
 
