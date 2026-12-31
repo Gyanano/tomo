@@ -104,12 +104,19 @@ export const RunCard = memo(function RunCard({
             </span>
           )}
         </span>
-        <Button variant="outline" size="sm" type="button" onClick={() => onOpen(run)}>
-          {run.status === "needs_you" && !asks ? t("run.handle") : t("run.open")}
-        </Button>
+        {run.device ? (
+          <span className="text-fg-subtle">{t("devices.runsOn", { name: run.device })}</span>
+        ) : (
+          <Button variant="outline" size="sm" type="button" onClick={() => onOpen(run)}>
+            {run.status === "needs_you" && !asks ? t("run.handle") : t("run.open")}
+          </Button>
+        )}
       </div>
       {run.status !== "working" && <FailedCheckHint by={run.failed_check_by} />}
-      {asks && (
+      {asks && run.device && (
+        <p className="text-[11px] text-fg-muted">{t("devices.answerHere")}</p>
+      )}
+      {asks && !run.device && (
         <QuestionCard
           attemptId={run.attempt_id}
           token={token}

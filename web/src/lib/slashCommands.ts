@@ -1,3 +1,4 @@
+import { deviceOfChannel } from "./devices";
 import type { TranslateFn, TranslationKey } from "./i18n";
 
 export type SlashCommandId =
@@ -16,6 +17,8 @@ export interface SlashCommand {
   botOnly?: boolean;
   /** Needs text after the name, so picking it from the menu fills the composer. */
   takesArgument?: boolean;
+  /** Works only with the Bots of this device. */
+  nearOnly?: boolean;
 }
 
 export const SLASH_COMMANDS: readonly SlashCommand[] = [
@@ -23,13 +26,14 @@ export const SLASH_COMMANDS: readonly SlashCommand[] = [
   { id: "new", descriptionKey: "chat.cmdNewDesc" },
   { id: "clear", descriptionKey: "chat.cmdClearDesc" },
   { id: "stop", descriptionKey: "chat.cmdStopDesc" },
-  { id: "status", descriptionKey: "chat.cmdStatusDesc" },
-  { id: "model", descriptionKey: "chat.cmdModelDesc", botOnly: true },
+  { id: "status", descriptionKey: "chat.cmdStatusDesc", nearOnly: true },
+  { id: "model", descriptionKey: "chat.cmdModelDesc", botOnly: true, nearOnly: true },
   {
     id: "remember",
     descriptionKey: "chat.cmdRememberDesc",
     botOnly: true,
     takesArgument: true,
+    nearOnly: true,
   },
 ];
 
@@ -37,6 +41,7 @@ export function isSlashCommandAvailable(
   command: SlashCommand,
   channelId: string,
 ): boolean {
+  if (command.nearOnly && deviceOfChannel(channelId)) return false;
   return !command.botOnly || channelId.startsWith("bot:");
 }
 

@@ -2018,6 +2018,29 @@ async fn serve_custom_avatar(Path(file): Path<String>) -> Response {
     resp
 }
 
+/// Keeps an uploaded picture of a Bot from another device, unless it is here already.
+pub(crate) async fn keep_custom_avatar<F>(file: &str, fetch: impl FnOnce() -> F) -> Result<(), String>
+where
+    F: std::future::Future<Output = Result<Bytes, String>>,
+{
+    if !crate::settings::is_valid_custom_avatar_file(file) {
+        return Err("invalid avatar filename".to_string());
+    }
+    let dir = custom_avatars_dir()?;
+    if std::fs::symlink_metadata(dir.join(file)).is_ok() {
+        return Ok(());
+    }
+    let bytes = fetch().await?;
+    let known = sniff_avatar_image_format(&bytes).filter(|_| bytes.len() <= MAX_CUSTOM_AVATAR_BYTES);
+    let (ext, _) = known.ok_or("not a picture")?;
+    use sha2::{Digest, Sha256};
+    // The name is a digest, so another content cannot take it.
+    if file != format!("{}.{ext}", &hex::encode(Sha256::digest(&bytes))[..16]) {
+        return Err("the picture does not fit its name".to_string());
+    }
+    crate::memory::write_regular_atomic(&dir, file, &bytes)
+}
+
 async fn upload_custom_avatar(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -10472,6 +10495,9 @@ pub struct PostChatMessageRequest {
     pub content: String,
     #[serde(default)]
     pub attachments: Vec<ChatAttachmentRef>,
+    /// Set by a paired device that passes the message on.
+    #[serde(default)]
+    pub device: Option<crate::chat::FromDevice>,
 }
 
 pub(crate) const MAX_CHAT_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;

@@ -21,6 +21,7 @@ import {
   ArrowSquareOut,
   Brain,
   CaretDown,
+  Devices,
   FileText,
   FolderOpen,
   GearSix,
@@ -98,6 +99,7 @@ import {
 import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
 import { ApiEngineRow, CliEngineRow, EngineRows } from "./EngineRows";
+import { DevicesPane } from "./DevicesPane";
 import { FallbackChain } from "./FallbackChain";
 import { LinearSync } from "./LinearSync";
 import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
@@ -566,6 +568,7 @@ type SettingsPane =
   | "workflows"
   | "rules"
   | "integrations"
+  | "devices"
   | "runtime";
 
 type IntegrationsTab = "mcp" | "trackers";
@@ -1599,6 +1602,7 @@ export function SettingsDialog({
           label: t("settings.tabIntegrations"),
           icon: PuzzlePiece,
         },
+        { id: "devices", label: t("settings.tabDevices"), icon: Devices },
         { id: "runtime", label: t("settings.tabRuntime"), icon: LockKey },
       ],
     },
@@ -2783,6 +2787,8 @@ export function SettingsDialog({
 
               </div>
             )}
+
+            {tab === "devices" && <DevicesPane token={token} disabled={!canEditServerFields} />}
 
             {tab === "runtime" && (
               <div className="flex flex-col gap-5">

@@ -105,6 +105,13 @@ import {
 } from "@/lib/i18n";
 import { botDisplayName, getAvailableBots, getEnabledBots, isBotProviderAvailable, pickPreferredProvider, withBotSkill } from "@/lib/bots";
 import { startCatalog } from "@/lib/catalog";
+import {
+  deviceOfChannel,
+  isLostChannel,
+  refreshDevices,
+  useDevices,
+  withoutFarChats,
+} from "@/lib/devices";
 import { formatTokenCount } from "@/lib/models";
 import type { BotRolePreset } from "@/lib/avatar-kit";
 import { BotTemplatesDialog, CreateBotDialog } from "@/components/BotCreateDialogs";
@@ -448,12 +455,17 @@ export function App() {
   });
   const chatStateRef = useRef<ChatStateResponse | null>(null);
   chatStateRef.current = chatState;
+  // A paired device that is gone takes its chats along.
+  useDevices();
   const activeChannelId =
-    pickedChannelId ||
+    (isLostChannel(pickedChannelId) ? "" : pickedChannelId) ||
     homeChannel(
       settings,
       chatState?.pinned_channel_ids ?? settings?.pinned_channel_ids ?? [],
     );
+  const farAway = deviceOfChannel(activeChannelId) !== null;
+  /** Views about projects know nothing of other devices. */
+  const nearState = useMemo(() => chatState && withoutFarChats(chatState), [chatState]);
   // Old tasks are not part of the chat state, so the opened one is kept here.
   const [openedRun, setOpenedRun] = useState<ChatRun | null>(null);
   const activeRun =
@@ -994,7 +1006,7 @@ export function App() {
     const reqEpoch = ++chatReqEpochRef.current;
     const repoEpoch = backendEpochRef.current;
     try {
-      const data = await getChatState(token);
+      const [data] = await Promise.all([getChatState(token), refreshDevices(token)]);
       if (
         reqEpoch < chatReqEpochRef.current ||
         repoEpoch !== backendEpochRef.current
@@ -2114,7 +2126,12 @@ export function App() {
         return true;
       } catch (err) {
         toast.error(t("chat.sendFailed"), {
-          description: err instanceof Error ? err.message : String(err),
+          description:
+            err instanceof ApiError && err.body === "device_offline"
+              ? t("devices.unreachable")
+              : err instanceof Error
+                ? err.message
+                : String(err),
         });
         return false;
       }
@@ -2678,7 +2695,7 @@ export function App() {
   };
 
   // Memoized because App re-renders on every composer keystroke.
-  const attachmentChatState = token ? chatState : null;
+  const attachmentChatState = token ? nearState : null;
   const threadAttachments = useMemo(
     () =>
       collectThreadAttachments(
@@ -2795,7 +2812,7 @@ export function App() {
       activeTab={rightSidebarTab}
       onTabChange={setRightSidebarTab}
       channelId={activeChannelId}
-      chatState={chatState}
+      chatState={nearState}
       views={views}
       settings={settings}
       installedClis={installedClis}
@@ -3241,7 +3258,7 @@ export function App() {
             <DagView
               views={views}
               settings={settings}
-              chatState={chatState}
+              chatState={nearState}
               hasToken={hasToken}
               busyKeys={busyKeys}
               focusWorkItemId={dagFocusWorkItemId}
@@ -3263,7 +3280,7 @@ export function App() {
             <TimelineView
               views={views}
               settings={settings}
-              chatState={chatState}
+              chatState={nearState}
               onOpenAttempt={handleOpenAttempt}
               onSelectThread={handleSelectThread}
               onJumpToChat={handleSelectChannel}
@@ -3492,7 +3509,7 @@ export function App() {
                 <ResizableSidePanel
                   id="inspector"
                   side="right"
-                  open={inspectorOpen}
+                  open={inspectorOpen && !farAway}
                   onOpenChange={setInspectorOpen}
                   width={380}
                   minWidth={300}
@@ -3517,7 +3534,7 @@ export function App() {
                   </SheetContent>
                 </Sheet>
 
-                <Sheet open={inspectorOpen} onOpenChange={setInspectorOpen}>
+                <Sheet open={inspectorOpen && !farAway} onOpenChange={setInspectorOpen}>
                   <SheetContent
                     side="right"
                     className="w-[min(380px,100vw)] p-0"

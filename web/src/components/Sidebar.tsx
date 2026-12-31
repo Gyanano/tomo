@@ -54,6 +54,7 @@ import { formatRelativeTime } from "@/lib/humanize";
 import { stripMarkdown } from "@/lib/markdown";
 import { basename, cn, shortRef } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
+import { FarBots } from "./FarBots";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import {
   AlertDialog,
@@ -1510,6 +1511,13 @@ export function Sidebar({
                   </Collapsible>
                 </div>
               )}
+
+              <FarBots
+                chatState={chatState ?? null}
+                query={q}
+                activeChannelId={activeChannelId ?? ""}
+                onSelect={(cid) => onSelectChannel?.(cid)}
+              />
             </div>
           </ScrollArea>
         </div>

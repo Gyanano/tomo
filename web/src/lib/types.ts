@@ -837,6 +837,33 @@ export interface ChatMessage {
   project?: string;
   /** Set when the user wrote the message outside the app. */
   origin?: { via: MessengerKind; message_id: string };
+  /** Set when the user wrote the message on another device. */
+  device?: { id: string; name: string };
+}
+
+/** Another device of the user that is paired with this one. */
+export interface PairedDevice {
+  id: string;
+  name: string;
+  /** `macos`, `windows` or `linux` */
+  os: string;
+  bots: Array<
+    Pick<BotProfile, "id" | "name" | "role" | "avatar" | "driver" | "persona_prompt">
+  >;
+  state: "connecting" | "online" | "offline" | "unpaired";
+  since_ms: number;
+  paired_at_ms: number;
+  route: "lan" | "tailscale" | "other" | null;
+}
+
+export interface DevicesView {
+  /** Other devices can connect. */
+  on: boolean;
+  id: string;
+  name: string;
+  addresses: string[];
+  code_until_ms: number | null;
+  devices: PairedDevice[];
 }
 
 export type MessengerKind = "feishu" | "weixin";
@@ -980,6 +1007,8 @@ export type RunStatus = "working" | "needs_you" | "done" | "failed" | "stopped";
 /** A task in some project that a main chat started. */
 export interface ChatRun {
   id: number;
+  /** Name of the other device on which the task runs. */
+  device?: string;
   channel_id: string;
   /** Bot that reports about the task. */
   bot_id: string;

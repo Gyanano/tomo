@@ -1,4 +1,5 @@
 import type {
+  DevicesView,
   EngineLimit,
   EngineModel,
   LinearSyncView,
@@ -1493,4 +1494,33 @@ export function clearEngineLimit(
   driver: string,
 ): Promise<{ limits: EngineLimit[] }> {
   return deleteJson(`/api/v1/limits/${encodeURIComponent(driver)}`, token, null);
+}
+
+export function fetchDevices(token: string | null): Promise<DevicesView> {
+  return getJson("/api/v1/devices", undefined, token, null);
+}
+
+export function changeDevices(
+  token: string | null,
+  change: { on?: boolean; name?: string },
+): Promise<DevicesView> {
+  return putJson("/api/v1/devices", token, change, null);
+}
+
+/** Makes a code that pairs one other device within ten minutes. */
+export function inviteDevice(
+  token: string | null,
+): Promise<{ code: string; until_ms: number }> {
+  return postJson("/api/v1/devices/code", token, {}, null);
+}
+
+export function joinDevice(
+  token: string | null,
+  code: string,
+): Promise<{ id: string; devices: DevicesView }> {
+  return postJson("/api/v1/devices/join", token, { code }, null);
+}
+
+export function forgetDevice(token: string | null, id: string): Promise<DevicesView> {
+  return deleteJson(`/api/v1/devices/${encodeURIComponent(id)}`, token, null);
 }

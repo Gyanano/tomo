@@ -1,0 +1,397 @@
+//! What a paired device may ask of this one: its chats with the user, and nothing about settings,
+//! rules, projects or files outside of them.
+
+use axum::body::Body;
+use axum::extract::connect_info::Connected;
+use axum::extract::ConnectInfo;
+use axum::serve::IncomingStream;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::server::TlsStream;
+use tokio_rustls::TlsAcceptor;
+
+use super::*;
+
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(8);
+const MAX_HANDSHAKES: usize = 32;
+/// An idle answer comes this often, so that the other side notices a lost network soon.
+pub(super) const IDLE: Duration = Duration::from_secs(5);
+const MAX_BODY: usize = MAX_CHAT_ATTACHMENT_BYTES + 64 * 1024;
+
+/// Fingerprint of the certificate that the caller proved to have.
+#[derive(Clone, Debug)]
+struct Caller(String);
+
+struct Listener {
+    ready: tokio::sync::mpsc::Receiver<(TlsStream<TcpStream>, Caller)>,
+}
+
+impl axum::serve::Listener for Listener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = Caller;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.ready.recv().await {
+            Some(next) => next,
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        Ok(Caller(String::new()))
+    }
+}
+
+impl Connected<IncomingStream<'_, Listener>> for Caller {
+    fn connect_info(stream: IncomingStream<'_, Listener>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+#[derive(Clone)]
+struct Serving {
+    pool: RepoPool,
+    /// Routes of the app. Requests that `may_ask` go there.
+    app: Router,
+}
+
+async fn bind(kept: u16) -> Result<(TcpListener, u16), String> {
+    let mut last = String::new();
+    let usual = FIRST_PORT..FIRST_PORT + PORTS;
+    for port in std::iter::once(kept).filter(|p| *p > 0).chain(usual) {
+        match TcpListener::bind(("0.0.0.0", port)).await {
+            Ok(listener) => return Ok((listener, port)),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+pub(super) async fn start(pool: &RepoPool) -> Result<tokio::task::JoinHandle<()>, String> {
+    let devices = &pool.main_chats.devices;
+    let config = tls::server(&devices.identity()?)?;
+    let kept = lock(&devices.book).port;
+    let (tcp, port) = bind(kept).await?;
+    if port != kept {
+        devices.change(|book| book.port = port);
+    }
+    tracing::info!(port, "listening for paired devices");
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let (tx, ready) = tokio::sync::mpsc::channel(16);
+    let serving = Serving { pool: pool.clone(), app: crate::multi_repo::build_pool_router(pool.clone()) };
+    let app = Router::new()
+        .route("/v1/hello", get(hello))
+        .route("/v1/pair", post(pair))
+        .route("/v1/unpair", post(unpair))
+        .route("/v1/watch", post(watch))
+        .fallback(ask_app)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
+        .with_state(serving)
+        .into_make_service_with_connect_info::<Caller>();
+    Ok(tokio::spawn(async move {
+        let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
+        let accepting = async {
+            loop {
+                let Ok((stream, _)) = tcp.accept().await else {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                };
+                // Strangers in the network can only hold up other strangers.
+                let Ok(slot) = handshakes.clone().try_acquire_owned() else { continue };
+                let (acceptor, tx) = (acceptor.clone(), tx.clone());
+                tokio::spawn(async move {
+                    let _ = stream.set_nodelay(true);
+                    let done = tokio::time::timeout(HANDSHAKE_LIMIT, acceptor.accept(stream)).await;
+                    drop(slot);
+                    let Ok(Ok(stream)) = done else { return };
+                    let cert = stream.get_ref().1.peer_certificates().and_then(|c| c.first());
+                    let Some(caller) = cert.map(|c| Caller(tls::print_of(c))) else { return };
+                    let _ = tx.send((stream, caller)).await;
+                });
+            }
+        };
+        tokio::select! {
+            () = accepting => {}
+            done = axum::serve(Listener { ready }, app) => {
+                if let Err(e) = done {
+                    tracing::error!(error = %e, "the listener for devices stopped");
+                }
+            }
+        }
+    }))
+}
+
+/// The paired device that calls.
+fn known(serving: &Serving, caller: &Caller) -> Result<(String, Device), HttpError> {
+    let devices = &serving.pool.main_chats.devices;
+    let id = id_of(&caller.0);
+    if !lock(&devices.book).on {
+        // A connection from before can outlive the switch.
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "off".to_string()));
+    }
+    let device = devices.device(&id).filter(|d| d.print == caller.0);
+    device.map(|d| (id, d)).ok_or((StatusCode::FORBIDDEN, "unpaired".to_string()))
+}
+
+async fn hello(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+) -> Result<Json<Card>, HttpError> {
+    known(&serving, &caller)?;
+    Ok(Json(serving.pool.main_chats.devices.card()))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct PairRequest {
+    pub(super) secret: String,
+    pub(super) card: Card,
+}
+
+async fn pair(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Json(req): Json<PairRequest>,
+) -> Result<Json<Card>, HttpError> {
+    let devices = &serving.pool.main_chats.devices;
+    {
+        let mut code = lock(&devices.code);
+        let fits = code.as_ref().is_some_and(|c| {
+            c.until_ms > now_ms() && crate::server::constant_time_eq(c.secret.as_bytes(), req.secret.as_bytes())
+        });
+        if !fits {
+            return Err((StatusCode::FORBIDDEN, "code_invalid".to_string()));
+        }
+        // A code pairs one device.
+        *code = None;
+    }
+    devices.pair(&caller.0, clean(req.card));
+    serving.pool.main_chats.changed();
+    Ok(Json(devices.card()))
+}
+
+/// Words of another device, cut to what the app can show.
+pub(super) fn clean(card: Card) -> Card {
+    let short = |s: String| s.chars().filter(|c| !c.is_control()).take(40).collect::<String>();
+    let addresses = card.addresses.into_iter().filter(|a| a.parse::<std::net::SocketAddr>().is_ok());
+    Card {
+        name: clean_name(&card.name).unwrap_or_else(|| "TOMO".to_string()),
+        os: short(card.os),
+        version: short(card.version),
+        addresses: addresses.take(16).collect(),
+    }
+}
+
+async fn unpair(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+) -> Result<Json<Value>, HttpError> {
+    let (id, _) = known(&serving, &caller)?;
+    serving.pool.main_chats.devices.forget(&id);
+    serving.pool.main_chats.changed();
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct WatchRequest {
+    pub(super) card: Card,
+    /// Digests of what the caller has, by channel. The Bots are under `bots`.
+    pub(super) has: BTreeMap<String, String>,
+    /// Without news, the answer may take a while.
+    pub(super) wait: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct News {
+    pub(super) card: Card,
+    /// Set when they changed.
+    pub(super) bots: Option<(String, Vec<Value>)>,
+    pub(super) chats: BTreeMap<String, (String, Value)>,
+    /// All chats that there are.
+    pub(super) all: Vec<String>,
+}
+
+fn digest(value: &Value) -> String {
+    hex::encode(&Sha256::digest(value.to_string().as_bytes())[..8])
+}
+
+async fn news(pool: &RepoPool, has: &BTreeMap<String, String>) -> News {
+    let bots: Vec<BotProfile> =
+        pool.settings.read().await.bots.iter().filter(|b| b.enabled).cloned().collect();
+    let mut state = serde_json::to_value(state_of(pool).await).unwrap_or_default();
+    let all_runs = state["runs"].take();
+    let mut chats = BTreeMap::new();
+    let mut all = Vec::new();
+    for bot in &bots {
+        let channel = format!("bot:{}", bot.id);
+        let messages = state["messages"][&channel].take();
+        let shown: BTreeSet<u64> = messages
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|m| m["runs"].as_array().into_iter().flatten().filter_map(Value::as_u64))
+            .collect();
+        let runs: Vec<&Value> = all_runs
+            .as_object()
+            .into_iter()
+            .flat_map(|runs| runs.values())
+            .filter(|r| r["id"].as_u64().is_some_and(|id| shown.contains(&id)))
+            .collect();
+        let chat = json!({
+            "messages": if messages.is_null() { json!([]) } else { messages },
+            "live": state["live"][&channel], "queued": state["queued"][&channel],
+            "budget": state["channel_budgets"][&channel],
+            "floor": state["channel_context_floor"][&channel], "runs": runs,
+        });
+        let digest = digest(&chat);
+        if has.get(&channel) != Some(&digest) {
+            chats.insert(channel.clone(), (digest, chat));
+        }
+        all.push(channel);
+    }
+    let cards: Vec<Value> = bots
+        .iter()
+        .map(|b| {
+            let about: String = b.persona_prompt.chars().take(300).collect();
+            json!({ "id": b.id, "name": b.name, "role": b.role, "avatar": b.avatar,
+                "driver": b.driver, "persona_prompt": about })
+        })
+        .collect();
+    let mark = digest(&json!(cards));
+    let bots = (has.get("bots") != Some(&mark)).then_some((mark, cards));
+    News { card: pool.main_chats.devices.card(), bots, chats, all }
+}
+
+/// Answers as soon as something differs from what the caller has, or after [`IDLE`].
+async fn watch(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    Json(req): Json<WatchRequest>,
+) -> Result<Json<News>, HttpError> {
+    let pool = &serving.pool;
+    let (id, _) = known(&serving, &caller)?;
+    let devices = &pool.main_chats.devices;
+    devices.learn(&id, &clean(req.card));
+    if devices.condition(&id).state == LinkState::Offline {
+        // It is back, so the way there is worth another look.
+        devices.changed.notify_waiters();
+    }
+    let mut events = pool.main_chats.events.subscribe();
+    let end = Instant::now() + if req.wait { IDLE } else { Duration::ZERO };
+    loop {
+        let news = news(pool, &req.has).await;
+        let same = news.bots.is_none()
+            && news.chats.is_empty()
+            && news.all.len() + 1 == req.has.len();
+        if !same || Instant::now() >= end || pool.shutting_down.load(Ordering::SeqCst) {
+            // The user may have unpaired it meanwhile.
+            known(&serving, &caller)?;
+            return Ok(Json(news));
+        }
+        // Changes of the settings send no event, so there is a look every two seconds too.
+        let wait = Duration::from_secs(2).min(end.saturating_duration_since(Instant::now()));
+        if let Ok(event) = tokio::time::timeout(wait, events.recv()).await {
+            if matches!(event, Err(broadcast::error::RecvError::Closed)) {
+                return Err(internal("the chats are closed".to_string()));
+            }
+            // A running turn changes the chat many times a second; the last change is enough.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = events.try_recv() {}
+        }
+    }
+}
+
+/// Whether a device may send this request on to the app, and whether its body names a chat.
+fn may_ask(method: &axum::http::Method, path: &str) -> Option<bool> {
+    let own_chat = |channel: &str| channel.starts_with("bot%3A") || channel.starts_with("bot:");
+    let near = |channel: &str| own_chat(channel) && !channel.contains('@') && !channel.contains("%40");
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method.as_str(), parts.as_slice()) {
+        ("POST", ["api", "v1", "chat", "channels", c, "messages" | "retry"]) if near(c) => Some(false),
+        ("POST", ["api", "v1", "chat", "channels", c, "messages", "cancel"]) if near(c) => Some(false),
+        ("GET", ["api", "v1", "chat", "channels", c, "context"]) if near(c) => Some(false),
+        ("POST", ["api", "v1", "chat", "compact" | "reset" | "restore-context"]) => Some(true),
+        ("POST", ["api", "v1", "chat", "attachments"]) => Some(false),
+        ("GET", ["api", "v1", "chat", "attachments", _]) => Some(false),
+        ("GET", ["api", "v1", "avatars", _]) => Some(false),
+        _ => None,
+    }
+}
+
+async fn ask_app(
+    State(serving): State<Serving>,
+    ConnectInfo(caller): ConnectInfo<Caller>,
+    req: Request,
+) -> Result<Response, HttpError> {
+    let (id, device) = known(&serving, &caller)?;
+    let (parts, body) = req.into_parts();
+    let path = parts.uri.path().to_string();
+    let no = || (StatusCode::FORBIDDEN, "not allowed for other devices".to_string());
+    let names_chat = may_ask(&parts.method, &path).ok_or_else(no)?;
+    let mut body = axum::body::to_bytes(body, MAX_BODY)
+        .await
+        .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "too large".to_string()))?;
+    let is_message = path.ends_with("/messages");
+    if names_chat || is_message {
+        let mut json: Value = serde_json::from_slice(&body).map_err(|e| bad(&e.to_string()))?;
+        if names_chat {
+            let channel = json["channel_id"].as_str().unwrap_or_default();
+            if !channel.starts_with("bot:") || channel.contains('@') {
+                return Err(no());
+            }
+        }
+        if is_message {
+            // Who wrote it comes from the certificate, not from the request.
+            let request = json["device"]["request"].as_str().unwrap_or_default().to_string();
+            json["device"] = json!(FromDevice { id, name: device.card.name, request });
+        }
+        body = json.to_string().into();
+    }
+    let mut on = Request::builder()
+        .method(parts.method)
+        .uri(path)
+        .header(header::HOST, format!("127.0.0.1:{}", serving.pool.bound_port))
+        .header("x-ade-arbiter-token", serving.pool.session_token.as_str());
+    for name in [header::CONTENT_TYPE.as_str(), "x-tomo-filename"] {
+        if let Some(value) = parts.headers.get(name) {
+            on = on.header(name, value);
+        }
+    }
+    let on = on.body(Body::from(body)).map_err(|e| internal(e.to_string()))?;
+    let answer = tower::ServiceExt::oneshot(serving.app.clone(), on).await;
+    let answer = answer.map_err(|e| internal(e.to_string()))?;
+    if !names_chat || !answer.status().is_success() {
+        return Ok(answer);
+    }
+    // The answer holds all chats, also those with groups. The caller gets its news by watching.
+    let raw = axum::body::to_bytes(answer.into_body(), usize::MAX).await.map_err(|e| internal(e.to_string()))?;
+    let mut json: Value = serde_json::from_slice(&raw).map_err(|e| internal(e.to_string()))?;
+    if let Some(all) = json.as_object_mut() {
+        all.remove("chat_state");
+    }
+    Ok(Json(json).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Method;
+
+    #[test]
+    fn a_device_reaches_chats_and_nothing_else() {
+        let may = |m: Method, p: &str| may_ask(&m, p).is_some();
+        assert!(may(Method::POST, "/api/v1/chat/channels/bot:x/messages"));
+        assert!(may(Method::POST, "/api/v1/chat/channels/bot:x/messages/cancel"));
+        assert!(may(Method::GET, "/api/v1/chat/attachments/a.png"));
+        for (method, path) in [
+            (Method::POST, "/api/v1/chat/channels/bot:x@abc/messages"),
+            (Method::POST, "/api/v1/chat/channels/group:x/messages"),
+            (Method::GET, "/api/v1/chat/state"),
+            (Method::PUT, "/api/v1/arbiter/settings"),
+            (Method::GET, "/api/v1/devices"),
+            (Method::POST, "/api/v1/devices/code"),
+            (Method::POST, "/api/v1/projects/open"),
+            (Method::POST, "/api/v1/chat/channels/bot:x/../../devices/code"),
+        ] {
+            assert!(!may(method, path), "{path}");
+        }
+    }
+}

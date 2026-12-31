@@ -574,7 +574,7 @@ impl Running {
         let channel = self.channel();
         let hold = if text.is_empty() { HOLD_PICTURE } else { HOLD_WORDS };
         lock(&self.pool.main_chats.holds).insert(channel.clone(), Instant::now() + hold);
-        match super::accept(&self.pool, &channel, &content, attachments, Some(origin)).await {
+        match super::accept(&self.pool, &channel, &content, attachments, Some(origin), None).await {
             Ok(Some(taken)) => {
                 let this = self.clone();
                 tokio::spawn(async move {

@@ -1854,6 +1854,11 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route("/api/v1/models/{driver}", get(main_chat::models::engine_models))
         .route("/api/v1/limits/{driver}", delete(main_chat::quota::clear_limit))
         .route("/api/v1/linear", get(main_chat::linear::get_sync).put(main_chat::linear::set_sync))
+        // Other devices of the user
+        .route("/api/v1/devices", get(main_chat::devices::list_devices).put(main_chat::devices::change_devices))
+        .route("/api/v1/devices/code", post(main_chat::devices::invite_device))
+        .route("/api/v1/devices/join", post(main_chat::devices::join_device))
+        .route("/api/v1/devices/{id}", delete(main_chat::devices::forget_device))
         // Messengers that a main chat is linked to
         .route("/api/v1/messengers", get(main_chat::im::list_links))
         .route(
@@ -1882,6 +1887,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route("/ws/readonly", get(ws_readonly_pool))
         // Everything else routed to resolved RepoEntry router
         .fallback(route_to_repo_fallback)
+        .layer(middleware::from_fn_with_state(pool.clone(), main_chat::devices::route_remote))
         .with_state(pool);
 
     if allow_tauri_origin {

@@ -13,6 +13,7 @@ import {
   ArrowUp,
   Plus,
   CheckCircle,
+  Desktop,
   DeviceMobile,
   DotsThree,
   ListChecks,
@@ -63,12 +64,14 @@ import {
 import {
   formatRelativeTime,
 } from "@/lib/humanize";
+import { deviceOfChannel, useDevices, useFarBots } from "@/lib/devices";
 import { LIVE_EVENT_TRANSITION } from "@/lib/motion";
 import { cn, formatClock } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { PermissionPresetMenu } from "./PermissionPresetMenu";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { ContextRing } from "./ContextRing";
+import { deviceState, DeviceIcon } from "./DevicesPane";
 import { MESSENGER_NAMES } from "./MessengerLinks";
 import { ModelPicker, type UpdateBotModel } from "./ModelPicker";
 import { isTaskTab, type RightSidebarTab } from "./RightSidebar";
@@ -448,14 +451,18 @@ export function ChatView({
     });
   };
 
+  const farBots = useFarBots();
+  const { devices } = useDevices();
+  /** The device on which this chat lives, if it is another one. */
+  const farDevice = devices.find((d) => d.id === deviceOfChannel(channelId)) ?? null;
   const allBots = useMemo(() => getAvailableBots(settings), [settings]);
   const enabledBots = useMemo(
     () => allBots.filter((b) => b.enabled),
     [allBots],
   );
   const botById = useMemo(
-    () => new Map(allBots.map((b) => [b.id, b])),
-    [allBots],
+    () => new Map([...allBots, ...farBots].map((b) => [b.id, b])),
+    [allBots, farBots],
   );
 
   const isGroup = channelId.startsWith("group:");
@@ -568,6 +575,11 @@ export function ChatView({
     [installedClis, readyApiProviders],
   );
   const composerBlockedMessage = useMemo(() => {
+    if (farDevice) {
+      return farDevice.state === "online"
+        ? null
+        : t("devices.chatOff", { name: farDevice.name, state: deviceState(t, farDevice) });
+    }
     if (!providerCheckReady) return null;
     if (installedReal.length === 0) {
       return t("provider.noneInstalledDesc");
@@ -583,6 +595,7 @@ export function ChatView({
     }
     return null;
   }, [
+    farDevice,
     providerCheckReady,
     installedReal.length,
     isBotDm,
@@ -607,7 +620,7 @@ export function ChatView({
   const openRuns = useMemo(
     () =>
       Object.values(runs ?? {})
-        .filter((run) => run.channel_id === channelId)
+        .filter((run) => run.channel_id === channelId && !run.device)
         .filter((run) => run.status === "needs_you" || run.status === "working")
         .sort(
           (a, b) =>
@@ -1000,6 +1013,11 @@ export function ChatView({
 
   useEffect(() => {
     if (slashQuery === null || !hasToken) return;
+    if (farDevice) {
+      // The skills of the other device are not known here.
+      setSkillsCatalog([]);
+      return;
+    }
     let cancelled = false;
     void listSkills(undefined, token, activeBot?.id ?? null)
       .then((res) => {
@@ -1011,7 +1029,7 @@ export function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [slashQuery, hasToken, token, activeBot?.id]);
+  }, [slashQuery, hasToken, token, activeBot?.id, farDevice?.id]);
 
   const botSupportsMcpInjection = useMemo(() => {
     const drv = activeBot?.driver ?? settings?.default_driver ?? "claude";
@@ -1263,6 +1281,12 @@ export function ChatView({
                       {activeBot.role}
                     </Badge>
                   )}
+                  {farDevice && (
+                    <Badge variant="neutral" className="gap-1 text-[10px]">
+                      <DeviceIcon os={farDevice.os} className="h-2.5 w-2.5" />
+                      {farDevice.name}
+                    </Badge>
+                  )}
                 </div>
                 {activeBot?.persona_prompt && (
                   <div className="max-w-md truncate text-[11px] text-fg-muted">
@@ -1273,7 +1297,7 @@ export function ChatView({
             </>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className={cn("flex shrink-0 items-center gap-1", farDevice && "hidden")}>
           <Tip label={t("rightSidebar.tasks")} side="bottom">
             <Button
               variant={rightPanel && isTaskTab(rightPanel) ? "secondary" : "ghost"}
@@ -1786,7 +1810,7 @@ export function ChatView({
                 <WarningCircle className="h-4 w-4 shrink-0" />
                 <span>{composerBlockedMessage}</span>
               </AlertDescription>
-              {onOpenProviderSettings && (
+              {onOpenProviderSettings && !farDevice && (
                 <Button
                   variant="outline"
                   size="sm"
@@ -2067,16 +2091,18 @@ export function ChatView({
                     )}
                   </PopoverContent>
                 </Popover>
-                <PermissionPresetMenu
-                  token={token}
-                  repoPath={repoPath}
-                  hasToken={hasToken}
-                  sessionKey={channelId}
-                />
+                {!farDevice && (
+                  <PermissionPresetMenu
+                    token={token}
+                    repoPath={repoPath}
+                    hasToken={hasToken}
+                    sessionKey={channelId}
+                  />
+                )}
               </PromptInputTools>
 
               <PromptInputTools className="ml-auto justify-end">
-                {activeBot && onUpdateBotModel && activeBot.driver !== "mock" && (
+                {activeBot && !farDevice && onUpdateBotModel && activeBot.driver !== "mock" && (
                   <ModelPicker
                     bot={activeBot}
                     settings={settings}
@@ -2114,7 +2140,7 @@ export function ChatView({
         </div>
       </div>
 
-      {activeBot && onUpdateBotModel && (
+      {activeBot && !farDevice && onUpdateBotModel && (
         <BotModelDialog
           bot={activeBot}
           settings={settings}
@@ -2281,6 +2307,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
 }: ChatMessageRowProps) {
   const { onOpenRun, onAnswered, onPreviewImage } = handlers;
   const { t } = useI18n();
+  const { id: selfId } = useDevices();
   const isUser = message.role === "user";
   const relTime =
     formatRelativeTime(message.created_at_ms, t) ||
@@ -2334,6 +2361,12 @@ const ChatMessageRow = memo(function ChatMessageRow({
           <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
             <DeviceMobile className="h-3 w-3" />
             {t("messenger.from", { app: t(MESSENGER_NAMES[message.origin.via]) })}
+          </span>
+        )}
+        {message.device && message.device.id !== selfId && (
+          <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
+            <Desktop className="h-3 w-3" />
+            {t("messenger.from", { app: message.device.name })}
           </span>
         )}
         {isUser ? (

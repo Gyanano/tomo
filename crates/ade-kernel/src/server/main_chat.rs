@@ -5,6 +5,7 @@
 //! Bot, watches them, and wakes the Bot with a report when one finishes or needs the user.
 
 pub(crate) mod context;
+pub(crate) mod devices;
 pub(crate) mod history;
 pub(crate) mod im;
 mod import;
@@ -25,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex, MutexGuard};
 
 use super::*;
-use crate::chat::{validate_channel_id, ChatStore, MessageOrigin};
+use crate::chat::{validate_channel_id, ChatStore, FromDevice, MessageOrigin};
 use crate::limits::{self, Limits};
 use crate::multi_repo::RepoPool;
 
@@ -140,6 +141,7 @@ pub struct MainChats {
     /// What filled a session when somebody last looked, by session key.
     contexts: std::sync::Mutex<BTreeMap<String, context::Seen>>,
     im: im::Messengers,
+    devices: devices::Devices,
     linear: linear::Linear,
     pub(crate) events: broadcast::Sender<String>,
 }
@@ -180,6 +182,7 @@ impl MainChats {
             .unwrap_or_default();
         Self {
             im: im::Messengers::load(&config.join("chats")),
+            devices: devices::Devices::load(&config.join("chats")),
             linear: linear::Linear::load(&config.join("chats")),
             dir,
             files: home.join("chat-files"),
@@ -384,12 +387,19 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
     MainChatState { chat, live, queued, runs, plans: data.index.plans.clone() }
 }
 
+/// What the app shows: the chats here and those of the paired devices.
+async fn app_state(pool: &RepoPool) -> serde_json::Value {
+    let mut state = serde_json::to_value(state_of(pool).await).unwrap_or_default();
+    pool.main_chats.devices.add_chats(&mut state);
+    state
+}
+
 pub(crate) async fn get_state(
     State(pool): State<RepoPool>,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
-    Ok(Json(state_of(&pool).await).into_response())
+    Ok(Json(app_state(&pool).await).into_response())
 }
 
 pub(crate) async fn post_message(
@@ -399,7 +409,8 @@ pub(crate) async fn post_message(
     Json(req): Json<PostChatMessageRequest>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
-    let message = accept(&pool, &channel_id, &req.content, req.attachments, None).await?;
+    let message =
+        accept(&pool, &channel_id, &req.content, req.attachments, None, req.device).await?;
     turn::wake(&pool, &channel_id);
     Ok(Json(serde_json::json!({ "ok": true, "user_message": message })))
 }
@@ -411,6 +422,7 @@ async fn accept(
     content: &str,
     attachments: Vec<ChatAttachmentRef>,
     origin: Option<MessageOrigin>,
+    device: Option<FromDevice>,
 ) -> Result<Option<ChatMessage>, HttpError> {
     if pool.shutting_down.load(Ordering::SeqCst) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "server is shutting down".to_string()));
@@ -445,7 +457,10 @@ async fn accept(
         let mut data = main.data.lock().await;
         let store = main.chat(&mut data, channel_id).map_err(internal)?;
         let known = store.messages().get(channel_id).into_iter().flatten();
-        if origin.is_some() && known.into_iter().any(|m| m.origin == origin) {
+        let again = |m: &ChatMessage| {
+            (origin.is_some() && m.origin == origin) || (device.is_some() && m.device == device)
+        };
+        if known.into_iter().any(again) {
             return Ok(None);
         }
         let mut message = store.append_message_with_attachments(
@@ -461,9 +476,10 @@ async fn accept(
             false,
             attachments,
         );
-        message.origin.clone_from(&origin);
+        message.origin = origin;
+        message.device = device;
         if let Some(kept) = store.get_message_mut(message.id) {
-            kept.origin = origin;
+            kept.clone_from(&message);
         }
         store.save().map_err(internal)?;
         let waiting = data.index.waiting.entry(channel_id.to_string()).or_default();
@@ -561,7 +577,7 @@ pub(crate) async fn reset_context(
     Ok(Json(serde_json::json!({
         "ok": true,
         "reset_message": message,
-        "chat_state": state_of(&pool).await,
+        "chat_state": app_state(&pool).await,
     })))
 }
 
@@ -586,7 +602,7 @@ pub(crate) async fn restore_context(
     Ok(Json(serde_json::json!({
         "ok": true,
         "restored_message": message,
-        "chat_state": state_of(&pool).await,
+        "chat_state": app_state(&pool).await,
     })))
 }
 
@@ -622,7 +638,7 @@ pub(crate) async fn compact(
         "tokens_after": done.as_ref().map_or(0, |d| d.tokens_after),
         "summary": done.as_ref().map(|d| d.summary.clone()),
         "budget": budget,
-        "chat_state": state,
+        "chat_state": app_state(&pool).await,
     })))
 }
 
@@ -675,7 +691,12 @@ pub(crate) async fn remember(
 /// Watches the tasks of all main chats until the server stops.
 pub(crate) async fn run(pool: RepoPool) {
     import::import_old_chats(&pool).await;
-    tokio::join!(runs::watch(pool.clone()), linear::run(pool.clone()), im::run(pool));
+    tokio::join!(
+        runs::watch(pool.clone()),
+        linear::run(pool.clone()),
+        devices::run(pool.clone()),
+        im::run(pool)
+    );
 }
 
 #[cfg(test)]

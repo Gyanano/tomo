@@ -185,6 +185,18 @@ fn sync_with_target(c: &Candidate) -> Result<Vec<String>, String> {
     Ok(conflicts)
 }
 
+fn is_clean(ws: &Path) -> bool {
+    git_stdout(ws, GitOpClass::ReadOnly, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
+}
+
+/// Removes files that the checks left in a tree that was clean before, such as `__pycache__`. They
+/// would be merged with the work of the Bot otherwise. Ignored files stay.
+fn drop_new_files(ws: &Path) {
+    if let Err(e) = run_safe_git(ws, GitOpClass::WorktreeLocal, &["clean", "-fdq"]) {
+        tracing::warn!(error = %e, "cannot remove what the checks left behind");
+    }
+}
+
 /// Runs the checks. `Ok(None)` means the project has none that apply to this change.
 async fn run_checks(state: &AppState, aid: u64, c: &Candidate) -> Result<Option<String>, String> {
     let changed = git_stdout(
@@ -274,7 +286,14 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
                 "conflict",
                 format!("Conflicts with {}: {}", c.target, files.join(", ")),
             )),
-            Ok(_) => run_checks(state, aid, &c).await.map_err(|e| ("checks", e)),
+            Ok(_) => {
+                let clean = is_clean(&c.ws);
+                let checked = run_checks(state, aid, &c).await.map_err(|e| ("checks", e));
+                if clean {
+                    drop_new_files(&c.ws);
+                }
+                checked
+            }
         };
         guard.complete_idle();
         result
@@ -319,5 +338,31 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
             update_handoff(state, aid, |h| h.merged = true).await;
         }
         Some(detail) => hand_to_user(state, attempt_id, "merge", &detail).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_checks_leave_behind_is_not_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        let git = |args: &[&str]| run_safe_git(ws, GitOpClass::WorktreeLocal, args).unwrap();
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(ws.join("a.py"), "x = 1\n").unwrap();
+        std::fs::write(ws.join(".gitignore"), "node_modules/\n").unwrap();
+        assert!(!is_clean(ws));
+        git(&["add", "-A"]);
+        git(&["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-qm", "init"]);
+        assert!(is_clean(ws));
+        for made in ["__pycache__", "node_modules"] {
+            std::fs::create_dir(ws.join(made)).unwrap();
+            std::fs::write(ws.join(made).join("f"), "x").unwrap();
+        }
+        drop_new_files(ws);
+        assert!(!ws.join("__pycache__").exists());
+        assert!(ws.join("node_modules/f").exists() && ws.join("a.py").exists());
     }
 }

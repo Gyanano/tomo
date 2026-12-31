@@ -371,6 +371,7 @@ mod tests {
             runs: Vec::new(),
             project: None,
             origin: None,
+            device: None,
         }
     }
 

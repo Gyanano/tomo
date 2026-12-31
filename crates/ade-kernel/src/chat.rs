@@ -208,6 +208,15 @@ pub struct MessageOrigin {
     pub message_id: String,
 }
 
+/// Paired device on which the user wrote a message, if not on this one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FromDevice {
+    pub id: String,
+    pub name: String,
+    /// ID of the request. A repeated one is not a new message.
+    pub request: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: u64,
@@ -244,6 +253,8 @@ pub struct ChatMessage {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<MessageOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<FromDevice>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1069,6 +1080,7 @@ impl ChatStore {
             runs: Vec::new(),
             project: None,
             origin: None,
+            device: None,
         };
         self.data
             .messages
