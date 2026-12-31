@@ -966,6 +966,7 @@ export const zhCN: Messages = {
   "settings.saveAndClose": "保存并关闭",
   "settings.logsEmpty": "暂无日志记录。",
   "onboarding.bootFailedTitle": "本地工作台启动失败",
+  "onboarding.gitMissing": "TOMO 需要 Git，但在这台电脑上没有找到。请安装 Git（Windows 上是 Git for Windows，网址 git-scm.com），然后重新打开 TOMO。",
   "onboarding.bootFailedDesc": "TOMO 无法连接本地守护进程，请重试或直接打开本地目录。",
   "onboarding.retryBoot": "重试启动",
   "onboarding.enterDirectly": "跳过",

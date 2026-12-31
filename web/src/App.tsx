@@ -394,6 +394,7 @@ export function App() {
     plugins: true,
     autoHide: false,
   });
+  const [bootProblem, setBootProblem] = useState<string | null>(null);
   const [onboardingPrefs, setOnboardingPrefs] = usePreferences<{
     completed: boolean;
   }>("tomo.onboarding.v1", { completed: false });
@@ -570,6 +571,7 @@ export function App() {
           setActiveRepoIsWorkbench(Boolean(res.active.is_workbench));
           setBackendEpoch((e) => e + 1);
         } else {
+          setBootProblem(res.problem ?? null);
           activeBackendRef.current = { baseUrl: "", token: null };
           setApiRuntimeConfig({ baseUrl: "", token: null, repoPath: null });
           setActiveRepoPath(null);
@@ -3363,6 +3365,8 @@ export function App() {
             <WelcomeView
               recentRepos={recentRepos}
               openingPath={openingRepoPath}
+              errorMessage={bootProblem === "git_missing" ? t("onboarding.gitMissing") : bootProblem}
+              onRetry={() => window.location.reload()}
               onPickFolder={() => void handlePickRepositoryFolder()}
               onOpenRepo={(p) => void handleOpenRepository(p, false)}
               onRemoveRecent={(p) => void handleRemoveRecentRepo(p)}

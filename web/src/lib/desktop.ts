@@ -7,6 +7,8 @@ export interface ActiveBackendInfo {
 
 export interface ActiveBackendResponse {
   active: ActiveBackendInfo | null;
+  /** Why nothing is active: `git_missing`, or the message of the error. */
+  problem?: string | null;
   recent_repos: string[];
 }
 

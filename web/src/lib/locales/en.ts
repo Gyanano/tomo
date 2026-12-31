@@ -989,6 +989,7 @@ export const en = {
   "settings.saveAndClose": "Save & close",
   "settings.logsEmpty": "No log entries yet.",
   "onboarding.bootFailedTitle": "Local workbench failed to start",
+  "onboarding.gitMissing": "TOMO needs Git and found none on this computer. Install it (Git for Windows from git-scm.com on Windows), then open TOMO again.",
   "onboarding.bootFailedDesc": "TOMO could not connect to the local daemon. Retry or open a folder directly.",
   "onboarding.retryBoot": "Retry startup",
   "onboarding.enterDirectly": "Skip",

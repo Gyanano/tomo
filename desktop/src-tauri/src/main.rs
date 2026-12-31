@@ -108,6 +108,8 @@ struct ActiveBackend {
 #[derive(Clone, Debug, Serialize)]
 struct ActiveBackendResponse {
     active: Option<ActiveBackend>,
+    /// Why nothing is active: `git_missing`, or the message of the error.
+    problem: Option<String>,
     recent_repos: Vec<String>,
 }
 
@@ -970,6 +972,7 @@ async fn ensure_daemon_booted_handles(
 async fn get_active_backend(
     state: State<'_, DesktopState>,
 ) -> Result<ActiveBackendResponse, String> {
+    let mut problem = None;
     let active = match ensure_daemon_booted_handles(
         &state.server,
         &state.boot_lock,
@@ -981,6 +984,9 @@ async fn get_active_backend(
         Ok(b) => Some(b),
         Err(err) => {
             tracing::warn!("failed to boot global workbench daemon: {err}");
+            let git = tokio::task::spawn_blocking(|| ade_proto::os::git().arg("--version").output()).await;
+            let missing = !matches!(git, Ok(Ok(out)) if out.status.success());
+            problem = Some(if missing { "git_missing".to_string() } else { err });
             None
         }
     };
@@ -993,6 +999,7 @@ async fn get_active_backend(
     };
     Ok(ActiveBackendResponse {
         active,
+        problem,
         recent_repos,
     })
 }
