@@ -844,7 +844,7 @@ mod tests {
     fn init_test_repo(repo: &std::path::Path) -> String {
         std::fs::create_dir_all(repo).unwrap();
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = ade_proto::os::git()
                 .current_dir(repo)
                 .args(args)
                 .output()

@@ -96,7 +96,7 @@ pub(super) async fn net(settings: &UserSettings, dir: &Path, args: &[&str]) -> R
         BTreeMap::new()
     };
     env.extend(settings.proxy_env_overrides());
-    let mut cmd = tokio::process::Command::new("git");
+    let mut cmd = tokio::process::Command::from(ade_proto::os::git());
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"] {
         cmd.env_remove(name);
     }
@@ -183,7 +183,7 @@ pub(super) enum Landed {
 }
 
 fn conflicts(repo: &Path, a: &str, b: &str) -> Vec<String> {
-    let out = std::process::Command::new("git")
+    let out = ade_proto::os::git()
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .args(["-c", "core.quotepath=false", "merge-tree", "--write-tree", "--name-only", "--no-messages", a, b])

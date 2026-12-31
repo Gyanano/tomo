@@ -413,7 +413,7 @@ impl Kernel {
         strategy: CloneStrategy,
         max_heavy_permits: usize,
     ) -> Result<Self, KernelError> {
-        let canon_repo = std::fs::canonicalize(&layout.canonical_repo)?;
+        let canon_repo = ade_proto::os::canonicalize(&layout.canonical_repo)?;
         if paths_overlap(&layout.state_dir, &canon_repo)
             || paths_overlap(&layout.workspaces_dir, &canon_repo)
             || paths_overlap(&layout.state_dir, &layout.workspaces_dir)
@@ -592,7 +592,7 @@ impl Kernel {
         };
         let physical_repo_hash = {
             let mut h = Sha256::new();
-            let canon = std::fs::canonicalize(&authoritative_repo)
+            let canon = ade_proto::os::canonicalize(&authoritative_repo)
                 .unwrap_or_else(|_| authoritative_repo.clone());
             h.update(b"ADE-PHYSICAL-REPO-V2\0");
             h.update(canon.to_string_lossy().as_bytes());

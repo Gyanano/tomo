@@ -742,7 +742,7 @@ mod tests {
             vec!["config", "user.name", "Test"],
             vec!["config", "user.email", "test@local"],
         ] {
-            let ok = std::process::Command::new("git")
+            let ok = ade_proto::os::git()
                 .current_dir(repo)
                 .args(args)
                 .status()
@@ -751,13 +751,13 @@ mod tests {
             assert!(ok);
         }
         std::fs::write(repo.join("app.txt"), "base\n").unwrap();
-        assert!(std::process::Command::new("git")
+        assert!(ade_proto::os::git()
             .current_dir(repo)
             .args(["add", "."])
             .status()
             .unwrap()
             .success());
-        assert!(std::process::Command::new("git")
+        assert!(ade_proto::os::git()
             .current_dir(repo)
             .args(["commit", "-m", "base"])
             .status()

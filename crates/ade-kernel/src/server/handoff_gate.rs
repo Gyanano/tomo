@@ -1099,7 +1099,7 @@ mod tests {
 
     fn init_git_repo(dir: &Path) {
         let git = |args: &[&str]| {
-            let st = std::process::Command::new("git")
+            let st = ade_proto::os::git()
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
                 .args(args)
                 .current_dir(dir)

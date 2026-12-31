@@ -3749,7 +3749,7 @@ async fn handle_ws_readonly(mut socket: WebSocket, state: AppState) {
 /// Safely creates a new file inside `ws_path` using atomic `create_new(true)` (`O_CREAT | O_EXCL`),
 /// which POSIX guarantees refuses pre-existing files AND symbolic links (even dangling ones — F-05).
 fn write_mock_summary_no_symlink(ws_path: &FsPath, file_name: &str, content: &str) -> std::io::Result<()> {
-    let canon_ws = std::fs::canonicalize(ws_path)?;
+    let canon_ws = ade_proto::os::canonicalize(ws_path)?;
     let target = canon_ws.join(file_name);
     if std::fs::symlink_metadata(&target).is_ok() {
         return Err(std::io::Error::new(
@@ -8032,6 +8032,12 @@ async fn create_task_internal(
     let admitted_tier = admitted_sandbox.tier();
     let admitted_iso = admitted_sandbox.capabilities();
     drop(admitted_sandbox);
+    if external_source.is_some() && !admitted_iso.denies_credential_read {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "a task written by someone else needs a system sandbox, and TOMO has none on this system".to_string(),
+        ));
+    }
 
     // F-01: Validate and freeze structured verification recipe if provided at task creation,
     // or auto-bind the repository's detected default recipe when ADE auto-merge mode is active.
@@ -10048,7 +10054,7 @@ async fn bridge_hand_over(bridge: &ServerKernelToolBridge, args: HandOverArgs) -
         let a = k.attempts.get(&bridge.parent_attempt_id).ok_or("this task is over")?;
         (k.authoritative_repo.to_string_lossy().into_owned(), a.work_item_id.0)
     };
-    let ws = bridge.parent_ws_path.canonicalize().map_err(|e| e.to_string())?;
+    let ws = ade_proto::os::canonicalize(&bridge.parent_ws_path).map_err(|e| e.to_string())?;
     let kept = parcels_of(&bridge.state.settings_path);
     let key = result_key(&repo, work_item);
     if args.files.is_empty() {
@@ -10057,7 +10063,7 @@ async fn bridge_hand_over(bridge: &ServerKernelToolBridge, args: HandOverArgs) -
     tokio::task::spawn_blocking(move || {
         let mut taken = Vec::new();
         for name in &args.files {
-            let path = ws.join(name).canonicalize().map_err(|e| format!("'{name}': {e}"))?;
+            let path = ade_proto::os::canonicalize(ws.join(name)).map_err(|e| format!("'{name}': {e}"))?;
             let rel = path.strip_prefix(&ws).map_err(|_| format!("'{name}' is not in your workspace"))?;
             if !path.is_file() || rel.starts_with(".git") {
                 return Err(format!("'{name}' is not a file; pack a folder into one first"));
@@ -10778,7 +10784,7 @@ fn chat_attachments_dir(state_dir: &FsPath) -> Result<PathBuf, String> {
         let dir_fd = crate::settings::open_verified_dir_fd(&dir)?;
         let _ = fchmod(&dir_fd, Mode::from_bits_truncate(0o700));
     }
-    Ok(std::fs::canonicalize(&dir).unwrap_or(dir))
+    Ok(ade_proto::os::canonicalize(&dir).unwrap_or(dir))
 }
 
 static ATTACHMENT_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -10918,7 +10924,7 @@ fn stage_image_attachments_for_turn(
     prompt: &str,
 ) -> Option<(String, StagedAttachmentsGuard)> {
     let att_dir = state_dir.join("attachments");
-    let canon_att_dir = std::fs::canonicalize(&att_dir).ok()?;
+    let canon_att_dir = ade_proto::os::canonicalize(&att_dir).ok()?;
     let prefix = format!("{}/", canon_att_dir.display());
     if !prompt.contains(&prefix) {
         return None;
@@ -11114,7 +11120,7 @@ fn format_attachments_prompt_block(
             continue;
         }
         let path = dir.join(&att.file);
-        let canon = std::fs::canonicalize(&path).unwrap_or(path);
+        let canon = ade_proto::os::canonicalize(&path).unwrap_or(path);
         out.push_str(&format!(
             "- {} ({}, {} bytes): `{}`\n",
             att.filename,
@@ -12315,8 +12321,8 @@ async fn run_adopt(
                 ));
             };
             // B3: Strictly verify canonical repository identity matches originating comparison.
-            let canon_exp = std::fs::canonicalize(&req.expected_repo_path).ok();
-            let canon_cur = std::fs::canonicalize(&k.authoritative_repo)
+            let canon_exp = ade_proto::os::canonicalize(&req.expected_repo_path).ok();
+            let canon_cur = ade_proto::os::canonicalize(&k.authoritative_repo)
                 .unwrap_or_else(|_| k.authoritative_repo.clone());
             if canon_exp.as_deref() != Some(canon_cur.as_path())
                 && req.expected_repo_path != k.authoritative_repo.to_string_lossy().as_ref()
@@ -13942,7 +13948,7 @@ mod tests {
     pub(super) const TEST_PORT: u16 = 49_390;
 
     fn run_git(dir: &FsPath, args: &[&str]) {
-        let status = std::process::Command::new("git")
+        let status = ade_proto::os::git()
             .current_dir(dir)
             .args(args)
             .stdout(std::process::Stdio::null())
@@ -14835,7 +14841,7 @@ mod tests {
         let img_name = "11112222333344445555666677778888.png";
         let img_bytes = b"\x89PNG\r\n\x1a\nimg";
         std::fs::write(dir.join(img_name), img_bytes).unwrap();
-        let img_abs = std::fs::canonicalize(dir.join(img_name)).unwrap();
+        let img_abs = ade_proto::os::canonicalize(dir.join(img_name)).unwrap();
         let img_prompt = format!("Look at `{}`", img_abs.display());
         let staged_dir_path;
         {

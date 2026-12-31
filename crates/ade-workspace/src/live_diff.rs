@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -219,7 +219,7 @@ fn pin_root_dir(
         }
     }
 
-    let canon_ws = fs::canonicalize(repo_or_ws)?;
+    let canon_ws = ade_proto::os::canonicalize(repo_or_ws)?;
     let canon_meta = fs::symlink_metadata(&canon_ws)?;
     if canon_meta.file_type().is_symlink()
         || !canon_meta.file_type().is_dir()
@@ -244,7 +244,7 @@ fn pin_root_dir(
     if initial_meta.file_type().is_symlink() || !initial_meta.file_type().is_dir() {
         return Err(WorkspaceError::PhysicalIdentityMismatch(0));
     }
-    let canon_ws = fs::canonicalize(repo_or_ws)?;
+    let canon_ws = ade_proto::os::canonicalize(repo_or_ws)?;
     Ok(PinnedRoot { canon_ws })
 }
 
@@ -405,7 +405,7 @@ fn run_bounded_readonly_git(
         });
     }
 
-    let mut cmd = Command::new("git");
+    let mut cmd = ade_proto::os::git();
     cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
@@ -434,7 +434,7 @@ fn run_bounded_readonly_git(
         "-c",
         "core.sshCommand=/usr/bin/false",
         "-c",
-        "core.autocrlf=false",
+        ade_proto::os::git_autocrlf(),
         "-c",
         "core.pager=cat",
         "-c",
@@ -805,7 +805,7 @@ fn open_regular_file_no_follow(
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
-    let canon_file = fs::canonicalize(&cur).ok()?;
+    let canon_file = ade_proto::os::canonicalize(&cur).ok()?;
     if !canon_file.starts_with(&pinned.canon_ws) {
         return None;
     }

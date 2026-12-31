@@ -194,7 +194,7 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        true
+        ade_proto::os::has_program_ending(path)
     }
 }
 
@@ -232,7 +232,7 @@ fn cli_search_dirs() -> Vec<PathBuf> {
 fn find_binary_in_search_paths(name: &str) -> Option<PathBuf> {
     cli_search_dirs()
         .into_iter()
-        .map(|dir| dir.join(name))
+        .flat_map(|dir| ade_proto::os::program_files(&dir, name))
         .find(|candidate| is_executable_file(candidate))
 }
 
@@ -243,7 +243,7 @@ fn canonical_executable_path(source_label: &str, path: &Path) -> Result<String, 
             path.display()
         )));
     }
-    let canonical = std::fs::canonicalize(path).map_err(|e| {
+    let canonical = ade_proto::os::canonicalize(path).map_err(|e| {
         HarnessError::Driver(format!(
             "{source_label} binary failed to canonicalize '{}': {e}",
             path.display()
@@ -1562,7 +1562,7 @@ pub(crate) fn writable_package_caches() -> Vec<PathBuf> {
 }
 
 fn is_safe_home_subdir(home: &Path, candidate: &Path) -> bool {
-    let Ok(canon_home) = std::fs::canonicalize(home) else {
+    let Ok(canon_home) = ade_proto::os::canonicalize(home) else {
         return false;
     };
     let Ok(rel) = candidate.strip_prefix(home) else {
@@ -1584,7 +1584,7 @@ fn is_safe_home_subdir(home: &Path, candidate: &Path) -> bool {
             return false;
         }
     }
-    std::fs::canonicalize(&cur)
+    ade_proto::os::canonicalize(&cur)
         .map(|canon| canon.starts_with(&canon_home) && canon != canon_home)
         .unwrap_or(false)
 }
@@ -1775,11 +1775,33 @@ fn append_unparsed_tail(tail: &mut String, line: &str) {
     }
 }
 
+/// Takes the prompt out of the arguments of an engine and returns what its stdin must get instead.
+/// Windows limits a whole command line to 32,767 characters.
+fn prompt_for_stdin(harness_name: &str, args: &mut Vec<String>, prompt: &str) -> Option<String> {
+    if !matches!(harness_name, "claude-code" | "codex" | "opencode" | "pi" | "agy") {
+        return None;
+    }
+    args.pop();
+    if args.last().is_some_and(|a| a == "--" || (a == "-p" && harness_name == "agy")) {
+        args.pop();
+    }
+    match harness_name {
+        "codex" => args.push("-".to_string()),
+        "agy" => {
+            args.extend(["--input-format", "stream-json", "--print="].map(str::to_string));
+            let line = serde_json::json!({ "event": "user", "message": { "role": "user", "content": prompt } });
+            return Some(format!("{line}\n"));
+        }
+        _ => {}
+    }
+    Some(prompt.to_string())
+}
+
 fn spawn_live_turn(
     harness_name: &'static str,
     dot_config_dir: &str,
     program: String,
-    args: Vec<String>,
+    mut args: Vec<String>,
     spec: &TurnStartSpec,
     sandbox: Box<dyn SandboxProvider>,
     mut parser: Box<dyn TurnStreamParser>,
@@ -1788,13 +1810,14 @@ fn spawn_live_turn(
         HarnessError::Driver("live harness turn requires an active tokio runtime".to_string())
     })?;
 
+    let typed = if cfg!(windows) { prompt_for_stdin(harness_name, &mut args, &spec.prompt) } else { None };
     let cmd_spec = build_turn_command_spec(program, args, dot_config_dir, spec);
     let isolation = sandbox.enforced_for(&cmd_spec);
     let prepared = sandbox.prepare(&cmd_spec)?;
     let mut proc = SupervisedProcess::spawn(&prepared)?;
     let process_identity = proc.identity().cloned();
     // Headless CLIs would wait for the end of an open stdin.
-    let mut stdin = proc.take_stdin().filter(|_| parser.keeps_stdin());
+    let mut stdin = proc.take_stdin().filter(|_| parser.keeps_stdin() || typed.is_some());
 
     let stdout = proc
         .take_stdout()
@@ -1866,6 +1889,10 @@ fn spawn_live_turn(
         let mut cancelled = false;
         let mut unparsed_tail = String::new();
         let mut quota_error: Option<String> = None;
+        if let (Some(pipe), Some(prompt)) = (stdin.as_mut(), &typed) {
+            // A process that is gone is noticed when its output ends.
+            let _ = pipe.write_all(prompt.as_bytes()).await;
+        }
 
         loop {
             for text in parser.take_messages() {
@@ -2240,7 +2267,9 @@ impl CodexDriver {
             "ADE_CODEX_BIN",
             "codex",
         )?;
-        let args = build_codex_args(spec, sandbox.tier());
+        // Only the sandbox of Codex itself keeps a reviewer from writing on Windows.
+        let bare = cfg!(windows) && spec.role == DriverRole::ReviewerReadOnly;
+        let args = build_codex_args(spec, if bare { SandboxTier::LocalTrusted } else { sandbox.tier() });
         spawn_live_turn(
             "codex",
             ".codex",
@@ -3342,6 +3371,29 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_moves_from_the_arguments_to_stdin() {
+        let args = |list: &[&str]| list.iter().map(|a| (*a).to_string()).collect::<Vec<_>>();
+        for (engine, before, after) in [
+            ("claude-code", args(&["-p", "--", "- hi"]), args(&["-p"])),
+            ("codex", args(&["exec", "--json", "--", "- hi"]), args(&["exec", "--json", "-"])),
+            ("codex", args(&["exec", "resume", "id", "- hi"]), args(&["exec", "resume", "id", "-"])),
+            ("opencode", args(&["run", "--auto", "- hi"]), args(&["run", "--auto"])),
+            ("pi", args(&["-p", "--mode", "json", "--", "- hi"]), args(&["-p", "--mode", "json"])),
+        ] {
+            let mut list = before;
+            assert_eq!(prompt_for_stdin(engine, &mut list, "- hi").as_deref(), Some("- hi"));
+            assert_eq!(list, after, "{engine}");
+        }
+        for mut list in [args(&["--no-server", "-p", "a\nb"]), args(&["--no-server", "--print=a\nb"])] {
+            let line = prompt_for_stdin("agy", &mut list, "a\nb").unwrap();
+            assert_eq!(list, ["--no-server", "--input-format", "stream-json", "--print="]);
+            assert_eq!(line.lines().count(), 1);
+            assert!(line.contains(r#""content":"a\nb""#));
+        }
+        assert_eq!(prompt_for_stdin("dsh", &mut args(&["acp"]), "x"), None);
+    }
+
+    #[test]
     fn codex_args_inner_enforces_tier_and_readonly_invariants() {
         let resume = Some(SessionRef {
             harness: "codex".to_string(),
@@ -3436,7 +3488,7 @@ mod tests {
         std::fs::write(&non_exec, "plain text").unwrap();
 
         let ok_str = ok_bin.to_string_lossy().to_string();
-        let expected_canon = std::fs::canonicalize(&ok_bin)
+        let expected_canon = ade_proto::os::canonicalize(&ok_bin)
             .unwrap()
             .to_string_lossy()
             .to_string();

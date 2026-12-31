@@ -1,3 +1,4 @@
+import { isWindows } from "@/lib/desktop";
 import { ConversationEmptyState } from "./ai/conversation";
 import { TomoLogo } from "./TomoLogo";
 import { Popover, PopoverTrigger, PopoverContent } from "./ui/popover";
@@ -882,25 +883,27 @@ export function Composer({
                         ))}
                       </Suggestions>
                     )}
-                    <div className="w-[112px] sm:w-[120px]">
-                      <Select
-                        value={sandbox}
-                        onValueChange={(v) => setSandbox(v as SandboxChoice)}
-                      >
-                        <SelectTrigger aria-label={t("composer.sandboxAria")}>
-                          <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="native">
-                            {t("composer.sandboxNative")}
-                          </SelectItem>
-                          <SelectItem value="local">
-                            {t("composer.sandboxLocal")}
-                          </SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
+                    {!isWindows && (
+                      <div className="w-[112px] sm:w-[120px]">
+                        <Select
+                          value={sandbox}
+                          onValueChange={(v) => setSandbox(v as SandboxChoice)}
+                        >
+                          <SelectTrigger aria-label={t("composer.sandboxAria")}>
+                            <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="native">
+                              {t("composer.sandboxNative")}
+                            </SelectItem>
+                            <SelectItem value="local">
+                              {t("composer.sandboxLocal")}
+                            </SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
 
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="flex flex-col gap-1">

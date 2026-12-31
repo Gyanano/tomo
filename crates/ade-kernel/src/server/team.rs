@@ -392,7 +392,7 @@ pub(super) async fn request_host_command(
     let ask = serde_json::json!({
         "question": request.reason,
         "options": [
-            { "id": APPROVE_OPTION, "label": "Run it", "effect": "TOMO runs the command on this Mac." },
+            { "id": APPROVE_OPTION, "label": "Run it", "effect": format!("TOMO runs the command on this {}.", ade_proto::os::COMPUTER) },
             { "id": "deny", "label": "Do not run it", "effect": "The Bot looks for another way." }
         ],
     });
@@ -424,12 +424,20 @@ pub(super) fn clear_host_command(state_dir: &Path, attempt_id: AttemptId) {
 
 /// Runs an approved command in the user's login shell and returns the text for the Bot.
 pub(super) async fn run_host_command(state: &AppState, attempt_id: AttemptId, cmd: &str) -> String {
-    append_attempt_log(state, attempt_id.0, format!("[cmd] (approved, on this Mac) {cmd}")).await;
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+    append_attempt_log(state, attempt_id.0, format!("[cmd] (approved, on this {}) {cmd}", ade_proto::os::COMPUTER)).await;
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".to_string());
-    let run = tokio::process::Command::new(shell)
-        .args(["-lc", cmd])
-        .current_dir(home)
+    let mut shell = if cfg!(windows) {
+        let mut shell = ade_proto::os::command("powershell.exe");
+        let utf8 = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;";
+        shell.args(["-NoProfile", "-NonInteractive", "-Command", &format!("{utf8} {cmd}")]);
+        shell
+    } else {
+        let mut shell = std::process::Command::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string()));
+        shell.args(["-lc", cmd]);
+        shell
+    };
+    shell.current_dir(home);
+    let run = tokio::process::Command::from(shell)
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true)
         .output();
@@ -450,10 +458,11 @@ pub(super) async fn run_host_command(state: &AppState, attempt_id: AttemptId, cm
 /// Explains the team tools and the hand-off to a lead.
 pub(super) fn lead_guide(uses_helper: bool) -> String {
     let how = if uses_helper {
-        "Run these with the shell helper: `\"$TOMO_TEAM\" <tool> '<json arguments>'` (use `-` to read the JSON from stdin). `\"$TOMO_TEAM\" help` prints every tool and its arguments."
+        format!("Run these with the shell helper. {HELPER_USE}")
     } else {
-        "They are MCP tools of the server `tomo-worker-bridge`."
+        "They are MCP tools of the server `tomo-worker-bridge`.".to_string()
     };
+    let installer = if cfg!(windows) { "winget" } else { "Homebrew" };
     format!(
         "<tomo_team>\n\
          You lead this task inside TOMO. Decide yourself how to work: do small work directly, and \
@@ -467,7 +476,7 @@ pub(super) fn lead_guide(uses_helper: bool) -> String {
          files to avoid conflicts.\n\
          - ask_teammate: a quick read-only question to one Bot.\n\
          - request_host_command: ask the user to approve one command that must run outside the \
-         sandbox, such as a Homebrew install. First try an install that needs no approval (npm, \
+         sandbox, such as an install with {installer}. First try an install that needs no approval (npm, \
          pnpm, uv, pip in a virtual environment, cargo).\n\
          - ask_human: only for a decision that is really the user's.\n\
          - hand_over_files: give back results that are no code of the project, such as a video or \
@@ -496,10 +505,23 @@ pub(super) fn teammate_guide(lead_task: &str) -> String {
     )
 }
 
+/// How a Bot calls the helper. PowerShell drops quotes and other scripts than Latin on the way to a
+/// program, so the arguments go through a file on Windows.
+pub(super) const HELPER_USE: &str = if cfg!(windows) {
+    "Write the JSON arguments of a tool to a UTF-8 file in your temporary folder and run, in PowerShell, `& $env:TOMO_TEAM <tool> file:<path of that file>`; in Git Bash it is `\"$TOMO_TEAM\" <tool> file:<path>`. `& $env:TOMO_TEAM help` prints every tool and its arguments."
+} else {
+    "Like this: `\"$TOMO_TEAM\" <tool> '<json arguments>'` (use `-` to read the JSON from stdin). `\"$TOMO_TEAM\" help` prints every tool and its arguments."
+};
+
 const HELPER: &str = r#"#!/bin/sh
-# Calls a TOMO team tool: tomo-team <tool> [json | -]
+# Calls a TOMO team tool: tomo-team <tool> [json | - | file:path]
 tool="${1:-help}"
-if [ $# -lt 2 ]; then body='{}'; elif [ "$2" = "-" ]; then body="$(cat)"; else body="$2"; fi
+case "$2" in
+  "") body='{}' ;;
+  -) body="$(cat)" ;;
+  file:*) body="$(sed '1s/^\xEF\xBB\xBF//' "${2#file:}")" ;;
+  *) body="$2" ;;
+esac
 printf '%s' "$body" | exec curl -sS --noproxy '*' -H 'content-type: application/json' \
   --data-binary @- "$TOMO_TEAM_URL/$tool?repo=$TOMO_TEAM_REPO"
 echo
@@ -508,13 +530,22 @@ echo
 /// Writes the shell helper next to the built-in skills, where sandboxed turns can read it.
 pub(super) fn materialize_helper() -> Option<PathBuf> {
     let dir = crate::builtin_skills::builtin_skills_dir()?.join("bin");
-    let path = dir.join("tomo-team");
-    if std::fs::read(&path).is_ok_and(|b| b == HELPER.as_bytes()) {
+    let script = write_helper(&dir, "tomo-team", HELPER)?;
+    if !cfg!(windows) {
+        return Some(script);
+    }
+    let starter = format!("@\"{}\" \"%~dp0tomo-team\" %*\r\n", ade_proto::os::shell());
+    write_helper(&dir, "tomo-team.cmd", &starter)
+}
+
+fn write_helper(dir: &FsPath, name: &str, text: &str) -> Option<PathBuf> {
+    let path = dir.join(name);
+    if std::fs::read(&path).is_ok_and(|b| b == text.as_bytes()) {
         return Some(path);
     }
-    std::fs::create_dir_all(&dir).ok()?;
-    let mut tmp = tempfile::NamedTempFile::new_in(&dir).ok()?;
-    std::io::Write::write_all(&mut tmp, HELPER.as_bytes()).ok()?;
+    std::fs::create_dir_all(dir).ok()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).ok()?;
+    std::io::Write::write_all(&mut tmp, text.as_bytes()).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

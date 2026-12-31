@@ -107,7 +107,7 @@ pub fn validate_extra_writable_dir_with_repo(
     if !path.is_absolute() {
         return Err("directory path must be absolute".to_string());
     }
-    let canon = std::fs::canonicalize(&path)
+    let canon = ade_proto::os::canonicalize(&path)
         .map_err(|e| format!("cannot resolve directory '{}': {e}", path.display()))?;
     if !canon.is_dir() {
         return Err("path must be an existing directory".to_string());
@@ -128,20 +128,20 @@ pub fn validate_extra_writable_dir_with_repo(
     }
 
     if let Some(repo) = auth_repo {
-        let repo_canon = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+        let repo_canon = ade_proto::os::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
         if paths_overlap(&canon, &repo_canon) {
             return Err("directory overlapping or enclosing the current repository is forbidden".to_string());
         }
     }
 
     let mut protected_roots: Vec<PathBuf> = Vec::new();
-    if let Ok(sc) = std::fs::canonicalize(state_dir) {
+    if let Ok(sc) = ade_proto::os::canonicalize(state_dir) {
         protected_roots.push(sc);
     } else {
         protected_roots.push(state_dir.to_path_buf());
     }
     if let Some(parent) = settings_path.parent() {
-        if let Ok(pc) = std::fs::canonicalize(parent) {
+        if let Ok(pc) = ade_proto::os::canonicalize(parent) {
             protected_roots.push(pc);
         } else {
             protected_roots.push(parent.to_path_buf());
@@ -150,7 +150,7 @@ pub fn validate_extra_writable_dir_with_repo(
 
     if let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         let home_raw = PathBuf::from(home_os);
-        let home = std::fs::canonicalize(&home_raw).unwrap_or(home_raw);
+        let home = ade_proto::os::canonicalize(&home_raw).unwrap_or(home_raw);
         let home_norm = strip_macos_data_prefix(&home);
         if canon_norm == home_norm {
             return Err("home directory cannot be granted wholesale".to_string());
@@ -188,7 +188,7 @@ pub fn validate_extra_writable_dir_with_repo(
     }
 
     for root in protected_roots {
-        let resolved_root = std::fs::canonicalize(&root).unwrap_or(root);
+        let resolved_root = ade_proto::os::canonicalize(&root).unwrap_or(root);
         if paths_overlap(&canon, &resolved_root) {
             return Err(format!(
                 "directory '{}' overlaps protected path '{}'",
@@ -583,7 +583,7 @@ mod tests {
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&repo).unwrap();
         let git = |args: &[&str]| {
-            let st = std::process::Command::new("git")
+            let st = ade_proto::os::git()
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
                 .args(args)
                 .current_dir(&repo)

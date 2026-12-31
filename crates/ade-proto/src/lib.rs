@@ -8,6 +8,7 @@ pub mod ids;
 pub mod interruption;
 pub mod manifest;
 pub mod merge;
+pub mod os;
 pub mod policy;
 pub mod rules;
 pub mod sandbox;

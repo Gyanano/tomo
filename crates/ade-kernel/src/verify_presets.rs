@@ -643,7 +643,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let git = |args: &[&str]| {
-            let ok = std::process::Command::new("git")
+            let ok = ade_proto::os::git()
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
                 .args(args)
                 .current_dir(root)

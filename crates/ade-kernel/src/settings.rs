@@ -1432,11 +1432,11 @@ pub fn check_bot_repo_allowed(bot: &BotProfile, canonical_repo: &Path) -> Result
     if bot.allowed_repo_paths.is_empty() {
         return Ok(());
     }
-    let target = std::fs::canonicalize(canonical_repo)
+    let target = ade_proto::os::canonicalize(canonical_repo)
         .unwrap_or_else(|_| canonical_repo.to_path_buf());
     let allowed = bot.allowed_repo_paths.iter().any(|raw| {
         let p = Path::new(raw.trim());
-        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let canon = ade_proto::os::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
         canon == target
     });
     if allowed {
@@ -1488,7 +1488,7 @@ fn resolve_canonical_including_nonexistent(path: &Path) -> Option<PathBuf> {
             Component::CurDir => {}
             Component::ParentDir => {
                 if normalized.exists() {
-                    if let Ok(c) = std::fs::canonicalize(&normalized) {
+                    if let Ok(c) = ade_proto::os::canonicalize(&normalized) {
                         normalized = c;
                     }
                 }
@@ -1499,7 +1499,7 @@ fn resolve_canonical_including_nonexistent(path: &Path) -> Option<PathBuf> {
             Component::Normal(seg) => {
                 normalized.push(seg);
                 if normalized.exists() {
-                    if let Ok(c) = std::fs::canonicalize(&normalized) {
+                    if let Ok(c) = ade_proto::os::canonicalize(&normalized) {
                         normalized = c;
                     }
                 }
@@ -1511,7 +1511,7 @@ fn resolve_canonical_including_nonexistent(path: &Path) -> Option<PathBuf> {
 
 /// Returns true if `settings_path` (canonicalized) falls inside or overlaps `canonical_repo`.
 pub fn settings_path_overlaps_repo(settings_path: &Path, canonical_repo: &Path) -> bool {
-    let repo_canon = std::fs::canonicalize(canonical_repo)
+    let repo_canon = ade_proto::os::canonicalize(canonical_repo)
         .unwrap_or_else(|_| canonical_repo.to_path_buf());
     let Some(resolved) = resolve_canonical_including_nonexistent(settings_path) else {
         return true;
@@ -1646,7 +1646,7 @@ pub fn ensure_settings_config_dir(settings_path: &Path) -> Result<PathBuf, Strin
                 parent.display()
             )
         })?;
-        let canon = std::fs::canonicalize(parent).map_err(|e| {
+        let canon = ade_proto::os::canonicalize(parent).map_err(|e| {
             format!(
                 "failed to canonicalize settings dir '{}': {e}",
                 parent.display()
@@ -1672,7 +1672,7 @@ pub fn ensure_settings_config_dir(settings_path: &Path) -> Result<PathBuf, Strin
     #[cfg(not(unix))]
     {
         verify_non_symlink_dir(parent)?;
-        Ok(std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+        Ok(ade_proto::os::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
     }
 }
 
@@ -1723,7 +1723,7 @@ pub fn validate_verify_program(program: &str) -> Result<(), String> {
     // F-05: Also inspect canonical symlink target when absolute or present on PATH. Unresolved
     // programs are accepted here (the tool may be installed later); verification refuses them.
     if let Some(cand) = resolve_verify_program(prog) {
-        if let Ok(resolved) = std::fs::canonicalize(&cand) {
+        if let Ok(resolved) = ade_proto::os::canonicalize(&cand) {
             if is_forbidden_verify_basename(&resolved) {
                 return Err(format!(
                     "verify_recipe.program '{prog}' resolves via symlink to forbidden executable '{}'",

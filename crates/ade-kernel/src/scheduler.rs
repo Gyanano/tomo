@@ -172,69 +172,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn parse_tz_offset_hhmm(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if s.len() != 5 {
-        return None;
-    }
-    let sign = match s.as_bytes()[0] {
-        b'+' => 1i64,
-        b'-' => -1i64,
-        _ => return None,
-    };
-    let hours: i64 = s[1..3].parse().ok()?;
-    let mins: i64 = s[3..5].parse().ok()?;
-    if hours > 14 || mins > 59 {
-        return None;
-    }
-    Some(sign * (hours * 3600 + mins * 60))
-}
-
-/// Resolves the host local UTC offset in seconds for a specific UTC epoch timestamp (F-12),
-/// avoiding stale permanent `OnceLock` caching across DST transitions. Falls back to UTC `0`.
+/// Resolves the host local UTC offset in seconds for a specific UTC epoch timestamp (F-12), so a
+/// change to or from daylight saving time counts. Falls back to UTC `0`.
 pub fn local_utc_offset_seconds_at(epoch_secs: i64) -> i64 {
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd"
-    ))]
-    {
-        std::process::Command::new("date")
-            .args(["-r", &epoch_secs.to_string(), "+%z"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|s| parse_tz_offset_hhmm(&s))
-            .unwrap_or(0)
-    }
-
-    #[cfg(all(
-        unix,
-        not(any(
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        ))
-    ))]
-    {
-        std::process::Command::new("date")
-            .args(["-d", &format!("@{epoch_secs}"), "+%z"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| String::from_utf8(out.stdout).ok())
-            .and_then(|s| parse_tz_offset_hhmm(&s))
-            .unwrap_or(0)
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = epoch_secs;
-        0
-    }
+    use chrono::{Offset, TimeZone};
+    let at = chrono::Local.timestamp_opt(epoch_secs, 0).single();
+    at.map_or(0, |at| i64::from(at.offset().fix().local_minus_utc()))
 }
 
 /// Howard Hinnant's civil-from-days algorithm: days since 1970-01-01 -> `(year, month 1..=12, day 1..=31)`.
@@ -1652,7 +1595,7 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let repo_dir = tmp.path().join("repo-sched");
         init_temp_git_repo(&repo_dir);
-        let canon_repo = std::fs::canonicalize(&repo_dir).unwrap();
+        let canon_repo = ade_proto::os::canonicalize(&repo_dir).unwrap();
 
         let settings_path = tmp.path().join("config").join("settings.json");
         let mut settings = UserSettings::default();

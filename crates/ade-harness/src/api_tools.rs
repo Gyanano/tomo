@@ -232,7 +232,7 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
         ),
         (
             BRIDGE_TOOLS[11],
-            "Ask the user to approve one shell command that must run outside the sandbox on their Mac, for example `brew install ffmpeg`. The user sees the exact command and your reason. End your turn afterwards; you continue with its output.",
+            "Ask the user to approve one shell command that must run outside the sandbox on their computer, for example `brew install ffmpeg` on a Mac or `winget install ffmpeg` on Windows. The user sees the exact command and your reason. End your turn afterwards; you continue with its output.",
             json!({
                 "type": "object",
                 "properties": {
@@ -400,7 +400,7 @@ pub fn resolve_confined_path(
         return Err("modifying files inside .git is forbidden".into());
     }
     for denied in denied_read_paths {
-        let canon_denied = denied.canonicalize().unwrap_or_else(|_| denied.clone());
+        let canon_denied = ade_proto::os::canonicalize(denied).unwrap_or_else(|_| denied.clone());
         if resolved.starts_with(&canon_denied) {
             return Err(format!("access denied to protected path: '{trimmed}'"));
         }
@@ -1023,8 +1023,11 @@ async fn run_in_sandbox(
     let prepared = sandbox
         .prepare(&spec)
         .map_err(|e| format!("failed to prepare the sandbox: {e}"))?;
-    let mut cmd = Command::new(&prepared.program);
-    cmd.args(&prepared.args)
+    let (program, first) =
+        ade_proto::os::launch(&prepared.program, prepared.env.get("PATH").map(String::as_str));
+    let mut cmd = Command::from(ade_proto::os::command(program));
+    cmd.args(first)
+        .args(&prepared.args)
         .current_dir(&prepared.cwd)
         .env_clear()
         .envs(&prepared.env)

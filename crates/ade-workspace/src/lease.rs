@@ -53,7 +53,7 @@ impl PhysicalIdentity {
         #[cfg(not(unix))]
         {
             let _ = meta;
-            let canon = fs::canonicalize(path)?;
+            let canon = ade_proto::os::canonicalize(path)?;
             let mut h = Sha256::new();
             h.update(canon.to_string_lossy().as_bytes());
             Ok(Self {
@@ -228,7 +228,7 @@ impl WorkspaceManager {
             return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
         }
 
-        let canon = fs::canonicalize(&rec.path)?;
+        let canon = ade_proto::os::canonicalize(&rec.path)?;
         if !canon.starts_with(&self.root_dir) {
             return Err(WorkspaceError::PhysicalIdentityMismatch(ws_id.0));
         }

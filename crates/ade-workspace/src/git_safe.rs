@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::thread;
 use std::time::Duration;
 
@@ -55,7 +55,7 @@ pub fn run_safe_git(
 
     loop {
         attempt += 1;
-        let mut cmd = Command::new("git");
+        let mut cmd = ade_proto::os::git();
         cmd.env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
@@ -81,7 +81,7 @@ pub fn run_safe_git(
             "-c",
             "core.sshCommand=/usr/bin/false",
             "-c",
-            "core.autocrlf=false",
+            ade_proto::os::git_autocrlf(),
             "-c",
             "core.pager=cat",
             "-c",
@@ -168,7 +168,7 @@ fn inspect_git_config_file_safe(cfg_path: &Path) -> Result<(), WorkspaceError> {
             ),
         });
     }
-    let out = Command::new("git")
+    let out = ade_proto::os::git()
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -227,7 +227,7 @@ fn inspect_git_config_file_safe(cfg_path: &Path) -> Result<(), WorkspaceError> {
 /// without executing hooks/filters. Rejects symlinked `.git`, unexpected gitfiles pointing outside
 /// the workspace, and Bot-planted executable config/attribute keys (neutralizes F-08).
 pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), WorkspaceError> {
-    let canon_repo = fs::canonicalize(repo_dir)?;
+    let canon_repo = ade_proto::os::canonicalize(repo_dir)?;
     let dot_git = canon_repo.join(".git");
     if !dot_git.exists() && fs::symlink_metadata(&dot_git).is_err() {
         return Ok(());
@@ -254,7 +254,7 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
         } else {
             canon_repo.join(target)
         };
-        let canon_target = fs::canonicalize(&target_path).map_err(|_| WorkspaceError::GitFailed {
+        let canon_target = ade_proto::os::canonicalize(&target_path).map_err(|_| WorkspaceError::GitFailed {
             cmd: "verify_no_untrusted_local_git_config".to_string(),
             stderr: format!("rejected unresolvable .git gitfile target `{target}`"),
         })?;
@@ -292,7 +292,7 @@ pub fn verify_no_untrusted_local_git_config(repo_dir: &Path) -> Result<(), Works
             git_dir.join(rel)
         };
         let canon_common =
-            fs::canonicalize(&common_path).map_err(|_| WorkspaceError::GitFailed {
+            ade_proto::os::canonicalize(&common_path).map_err(|_| WorkspaceError::GitFailed {
                 cmd: "verify_no_untrusted_local_git_config".to_string(),
                 stderr: format!("rejected unresolvable .git/commondir `{rel}`"),
             })?;
@@ -371,7 +371,7 @@ pub fn rebuild_git_control_files(workspace: &Path) -> Result<(), WorkspaceError>
         cmd: "rebuild_git_control_files".to_string(),
         stderr,
     };
-    let git_dir = fs::canonicalize(workspace)?.join(".git");
+    let git_dir = ade_proto::os::canonicalize(workspace)?.join(".git");
     // The kernel provisions a plain directory. A link or gitfile here is someone else's work.
     if !fs::symlink_metadata(&git_dir)?.file_type().is_dir() {
         return Err(refuse("workspace .git is not a plain directory".into()));
@@ -387,7 +387,7 @@ pub fn rebuild_git_control_files(workspace: &Path) -> Result<(), WorkspaceError>
     if fs::symlink_metadata(&config).is_ok_and(|m| {
         m.file_type().is_file() && m.len() <= MAX_LOCAL_GIT_CONFIG_BYTES
     }) {
-        let out = Command::new("git")
+        let out = ade_proto::os::git()
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -547,7 +547,7 @@ pub fn compute_working_tree_oid(repo_dir: &Path) -> Result<String, WorkspaceErro
     let idx_path = tmp.path().join("ade-temp-index");
 
     let run_with_idx = |args: &[&str]| -> Result<String, WorkspaceError> {
-        let out = Command::new("git")
+        let out = ade_proto::os::git()
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -560,7 +560,7 @@ pub fn compute_working_tree_oid(repo_dir: &Path) -> Result<String, WorkspaceErro
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
-                "core.autocrlf=false",
+                ade_proto::os::git_autocrlf(),
                 "-c",
                 "gc.auto=0",
             ])
@@ -779,8 +779,8 @@ pub fn materialize_frozen_tree(
         GitOpClass::ReadOnly,
         &["archive", "--format=tar", frozen_tree_oid],
     )?;
-    let mut tar = Command::new("tar")
-        .args(["-x", "-C"])
+    let mut tar = ade_proto::os::command("tar")
+        .args(["-xf", "-", "-C"])
         .arg(dest_dir)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -832,5 +832,5 @@ pub fn diff_between_trees(
 
 pub fn ensure_dir_exists(path: &Path) -> Result<PathBuf, WorkspaceError> {
     fs::create_dir_all(path)?;
-    Ok(fs::canonicalize(path)?)
+    Ok(ade_proto::os::canonicalize(path)?)
 }

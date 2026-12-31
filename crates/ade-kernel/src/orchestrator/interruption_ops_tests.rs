@@ -1,7 +1,6 @@
 //! W31 lives inside the crate because switching `auto_continue` on needs presence, which nothing
 //! outside it can report.
 
-use std::process::Command;
 
 use tempfile::TempDir;
 
@@ -10,7 +9,7 @@ use super::policy_ops_tests::{decide, decide_present};
 use super::*;
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+    let out = ade_proto::os::git().current_dir(dir).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
 }
 

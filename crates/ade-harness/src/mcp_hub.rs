@@ -309,9 +309,12 @@ async fn stdio_exchange(
     requests: Vec<(u64, Value)>,
     timeout: Duration,
 ) -> Result<BTreeMap<u64, Value>, String> {
-    let mut cmd = Command::new(spec.command.trim());
-    cmd.args(&spec.args)
-        .env("PATH", crate::sandbox::effective_tool_path())
+    let path = crate::sandbox::effective_tool_path();
+    let (program, first) = ade_proto::os::launch(spec.command.trim(), Some(&path));
+    let mut cmd = Command::from(ade_proto::os::command(program));
+    cmd.args(first)
+        .args(&spec.args)
+        .env("PATH", path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

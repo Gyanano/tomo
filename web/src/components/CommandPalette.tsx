@@ -1,3 +1,4 @@
+import { shortcut } from "@/lib/desktop";
 import { useEffect, useState } from "react";
 import {
   CalendarBlank,
@@ -197,19 +198,19 @@ export function CommandPalette({
               <CommandItem onSelect={() => run(onNewThread)}>
                 <Plus className="h-3.5 w-3.5" />
                 <span className="flex-1">{t("palette.newThread")}</span>
-                <Kbd>⌘N</Kbd>
+                <Kbd>{shortcut("N")}</Kbd>
               </CommandItem>
               {isTauri && onOpenRepo && (
                 <CommandItem onSelect={() => run(onOpenRepo)}>
                   <FolderOpen className="h-3.5 w-3.5" />
                   <span className="flex-1">{t("desktop.openRepository")}</span>
-                  <Kbd>⌘O</Kbd>
+                  <Kbd>{shortcut("O")}</Kbd>
                 </CommandItem>
               )}
               <CommandItem onSelect={() => run(onOpenSettings)}>
                 <GearSix className="h-3.5 w-3.5" />
                 <span className="flex-1">{t("palette.openSettings")}</span>
-                <Kbd>⌘,</Kbd>
+                <Kbd>{shortcut(",")}</Kbd>
               </CommandItem>
               <CommandItem onSelect={() => run(onToggleInspector)}>
                 <GitDiff className="h-3.5 w-3.5" />

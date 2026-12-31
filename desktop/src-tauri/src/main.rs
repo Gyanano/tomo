@@ -142,8 +142,8 @@ fn global_workbench_repo_path() -> PathBuf {
 }
 
 fn is_workbench_path_matching(candidate: &Path, workbench: &Path) -> bool {
-    let a = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    let b = fs::canonicalize(workbench).unwrap_or_else(|_| workbench.to_path_buf());
+    let a = ade_proto::os::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let b = ade_proto::os::canonicalize(workbench).unwrap_or_else(|_| workbench.to_path_buf());
     a == b
 }
 
@@ -192,12 +192,12 @@ fn ensure_global_workbench_repo() -> Result<PathBuf, String> {
         ensure_git_repo_ready(&dir, true)
             .map_err(|e| format!("failed to initialize global workbench repo: {e}"))?;
     }
-    fs::canonicalize(&dir)
+    ade_proto::os::canonicalize(&dir)
         .map_err(|e| format!("failed to canonicalize global workbench '{}': {e}", dir.display()))
 }
 
 fn normalize_repo_key(raw: &str) -> String {
-    fs::canonicalize(raw)
+    ade_proto::os::canonicalize(raw)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| raw.to_string())
 }
@@ -1018,7 +1018,7 @@ async fn open_repository(
 
     let canonical_target = tokio::task::spawn_blocking({
         let repo = repo.clone();
-        move || fs::canonicalize(&repo)
+        move || ade_proto::os::canonicalize(&repo)
     })
     .await
     .map_err(|e| format!("failed to canonicalize repository path: {e}"))?
@@ -1143,6 +1143,7 @@ async fn remove_recent_repo(
     remove_recent_repo_entry(&state.recent_lock, &path, active_repo.as_deref())
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn build_native_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let settings_item =
         MenuItem::with_id(app, "menu:settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
@@ -1255,6 +1256,9 @@ fn set_webview_zoom(window: tauri::WebviewWindow, factor: f64) -> Result<(), Str
 #[tauri::command]
 fn set_dock_badge(window: tauri::WebviewWindow, count: u32) -> Result<(), String> {
     let badge = if count == 0 { None } else { Some(count as i64) };
+    if cfg!(windows) {
+        return Ok(());
+    }
     window
         .set_badge_count(badge)
         .map_err(|e| format!("set_badge_count failed: {e}"))
@@ -1296,7 +1300,7 @@ fn open_external_link(target: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
+        ade_proto::os::command("cmd")
             .args(["/C", "start", "", url])
             .spawn()
             .map_err(|e| format!("failed to open external link: {e}"))?;
@@ -1310,7 +1314,11 @@ fn open_external_link(target: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn send_desktop_notification(title: String, body: String) -> Result<(), String> {
+fn send_desktop_notification(
+    #[allow(unused_variables)] app: AppHandle,
+    title: String,
+    body: String,
+) -> Result<(), String> {
     let safe_title: String = title.chars().take(120).collect();
     let safe_body: String = body.chars().take(320).collect();
     #[cfg(target_os = "macos")]
@@ -1331,19 +1339,26 @@ fn send_desktop_notification(title: String, body: String) -> Result<(), String> 
                 .status();
         });
     }
+    #[cfg(windows)]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        let note = app.notification().builder().title(safe_title).body(safe_body);
+        note.show().map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
-/// macOS starts GUI apps with a minimal `PATH`. Append the user's tool directories before any
-/// thread exists, so every child process (git helpers, connectors, CLIs) can find them. Existing
+/// macOS starts GUI apps with a minimal `PATH`, and Windows keeps an old one until the next sign-in.
+/// Append the user's tool directories before any thread exists, so every child process (git helpers, connectors, CLIs) can find them. Existing
 /// entries keep their order and precedence.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn enrich_gui_path() {
     std::env::set_var("PATH", ade_harness::effective_tool_path());
 }
 
 fn main() {
-    #[cfg(target_os = "macos")]
+    ade_proto::os::set_home();
+    #[cfg(any(target_os = "macos", windows))]
     enrich_gui_path();
     let settings_path = default_settings_path();
     let logs_dir = ade_kernel::logging::default_logs_dir_from_settings(&settings_path);
@@ -1355,7 +1370,22 @@ fn main() {
     let exit_started = Arc::new(AtomicBool::new(false));
     let shutdown_done = Arc::new(AtomicBool::new(false));
 
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Two kernels must not share one state folder. macOS itself starts an app only once.
+    #[cfg(windows)]
+    let builder = builder
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_notification::init());
+    // The page handles the shortcuts itself, so Windows needs no menu bar.
+    #[cfg(not(windows))]
+    let builder = builder.menu(build_native_menu);
+
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState {
             server: server_state.clone(),
@@ -1363,7 +1393,6 @@ fn main() {
             recent_lock: recent_lock.clone(),
             is_exiting: is_exiting.clone(),
         })
-        .menu(build_native_menu)
         .on_menu_event(|app, event| {
             let id = event.id().as_ref();
             match id {
@@ -1492,7 +1521,7 @@ mod tests {
 
         let spaced_repo = tmp.path().join(" spaced repo ");
         fs::create_dir_all(&spaced_repo).expect("create spaced repo");
-        let canon_spaced = fs::canonicalize(&spaced_repo)
+        let canon_spaced = ade_proto::os::canonicalize(&spaced_repo)
             .expect("canon")
             .to_string_lossy()
             .to_string();

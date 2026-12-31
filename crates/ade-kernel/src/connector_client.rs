@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
 const MAX_RPC_FRAME_BYTES: usize = 1024 * 1024;
 
@@ -43,7 +43,7 @@ impl JsonRpcTicketClient {
         args: &[&str],
         init_params: serde_json::Value,
     ) -> Result<Self, KernelError> {
-        let mut cmd = Command::new(binary);
+        let mut cmd = ade_proto::os::command(binary);
         cmd.args(args)
             .env_clear()
             .stdin(Stdio::piped())

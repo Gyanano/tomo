@@ -1951,7 +1951,7 @@ mod tests {
     }
 
     fn git_cmd(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = ade_proto::os::git()
             .current_dir(dir)
             .args(args)
             .output()

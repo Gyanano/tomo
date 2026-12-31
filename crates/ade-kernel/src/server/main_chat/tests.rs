@@ -48,7 +48,7 @@ pub(super) async fn fixture() -> Fixture {
             pinned: false,
             created_at_ms: 0,
         }],
-        default_projects_root: tmp.path().canonicalize().unwrap().join("projects").to_string_lossy().into_owned(),
+        default_projects_root: ade_proto::os::canonicalize(tmp.path()).unwrap().join("projects").to_string_lossy().into_owned(),
         ..UserSettings::default()
     };
     let pool = RepoPool::new(
@@ -72,7 +72,7 @@ pub(super) async fn fixture() -> Fixture {
         )
         .await
         .unwrap();
-        projects.push(std::fs::canonicalize(repo).unwrap());
+        projects.push(ade_proto::os::canonicalize(repo).unwrap());
     }
     Fixture { app: build_pool_router(pool.clone()), pool, projects, _tmp: tmp }
 }

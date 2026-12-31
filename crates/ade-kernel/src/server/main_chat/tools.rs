@@ -15,9 +15,9 @@ const MAX_PROMPT_CHARS: usize = 60_000;
 /// Explains the main chat and its tools to the Bot.
 pub(super) fn guide(uses_helper: bool, group: bool) -> String {
     let how = if uses_helper {
-        "Run the tools with the shell helper: `\"$TOMO_TEAM\" <tool> '<json arguments>'` (use `-` to read the JSON from stdin). `\"$TOMO_TEAM\" help` prints every tool and its arguments."
+        format!("Run the tools with the shell helper. {}", team::HELPER_USE)
     } else {
-        "The tools are MCP tools of the server `tomo-worker-bridge`."
+        "The tools are MCP tools of the server `tomo-worker-bridge`.".to_string()
     };
     let place = if group {
         "This is a group chat with the user and other Bots inside TOMO. It is shared by all projects, and your turn runs in your own folder, not in a project. Answer only what is meant for you."
@@ -273,12 +273,12 @@ fn may_send(pool: &RepoPool, raw: &str) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err(format!("'{raw}' is not an absolute path"));
     }
-    let path = path.canonicalize().map_err(|e| format!("'{raw}': {e}"))?;
+    let path = ade_proto::os::canonicalize(path).map_err(|e| format!("'{raw}': {e}"))?;
     if !path.is_file() {
         return Err(format!("'{raw}' is not a file; pack a folder into an archive first"));
     }
     let mut closed = canonical_settings_deny_paths(&pool.settings_path);
-    if let Some(home) = std::env::var_os("HOME").and_then(|h| PathBuf::from(h).canonicalize().ok()) {
+    if let Some(home) = std::env::var_os("HOME").and_then(|h| ade_proto::os::canonicalize(h).ok()) {
         for private in [".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", "Library/Keychains", "Library/Cookies"] {
             closed.push(home.join(private));
         }

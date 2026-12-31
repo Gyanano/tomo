@@ -447,7 +447,7 @@ mod tests {
 
     fn init_repo(dir: &std::path::Path) -> String {
         let git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
+            let out = ade_proto::os::git()
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
                 .args(args)
                 .current_dir(dir)
@@ -484,20 +484,20 @@ mod tests {
         assert_eq!(created_oid, base_oid);
 
         // Add one commit on tomo/integration branch (not detached HEAD!)
-        let st = std::process::Command::new("git")
+        let st = ade_proto::os::git()
             .args(["checkout", "-q", "tomo/integration"])
             .current_dir(&repo)
             .status()
             .unwrap();
         assert!(st.success());
         std::fs::write(repo.join("feat.txt"), "hello\n").unwrap();
-        let st2 = std::process::Command::new("git")
+        let st2 = ade_proto::os::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "add", "-A"])
             .current_dir(&repo)
             .status()
             .unwrap();
         assert!(st2.success());
-        let st3 = std::process::Command::new("git")
+        let st3 = ade_proto::os::git()
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "feat: add greeting"])
             .current_dir(&repo)
             .status()
@@ -513,7 +513,7 @@ mod tests {
 
         // Switch repo HEAD back to main so main != tomo/integration, then verify B2:
         // WorkspaceManager::provision_from_ref checks out tomo/integration OID (NOT stale main!).
-        let st4 = std::process::Command::new("git")
+        let st4 = ade_proto::os::git()
             .args(["checkout", "-q", "main"])
             .current_dir(&repo)
             .status()

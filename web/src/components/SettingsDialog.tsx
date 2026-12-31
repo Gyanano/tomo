@@ -12,6 +12,7 @@ import { projectLabel } from "@/lib/humanize";
 import {
   openExternalLink,
   type ExternalLinkTarget,
+  isWindows,
 } from "@/lib/desktop";
 import { toast } from "@/components/ui/sonner";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -2797,44 +2798,48 @@ export function SettingsDialog({
                   {t("settings.tabSandbox")}
                 </div>
                 <div className="flex flex-col gap-2">
-                <SettingRow
-                  label={t("settings.defaultSandbox")}
-                  description={t("settings.defaultSandboxDesc")}
-                >
-                  <div className="w-full min-[520px]:w-[230px]">
-                    <Select
-                      value={draft.default_sandbox_tier}
-                      disabled={!canEditServerFields}
-                      onValueChange={(v) => {
-                        const nextTier = v as SandboxChoice;
-                        if (
-                          draft.default_sandbox_tier === "native" &&
-                          nextTier === "local"
-                        ) {
-                          setPendingSandboxDowngrade({ target: "default" });
-                          return;
-                        }
-                        void patchInstant("default_sandbox_tier", nextTier);
-                      }}
-                    >
-                      <SelectTrigger aria-label={t("settings.defaultSandbox")}>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="native">
-                          {t("settings.sandboxNativeShort")}
-                        </SelectItem>
-                        <SelectItem value="local">
-                          {t("settings.sandboxLocalShort")}
-                        </SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </SettingRow>
+                {!isWindows && (
+                  <SettingRow
+                    label={t("settings.defaultSandbox")}
+                    description={t("settings.defaultSandboxDesc")}
+                  >
+                    <div className="w-full min-[520px]:w-[230px]">
+                      <Select
+                        value={draft.default_sandbox_tier}
+                        disabled={!canEditServerFields}
+                        onValueChange={(v) => {
+                          const nextTier = v as SandboxChoice;
+                          if (
+                            draft.default_sandbox_tier === "native" &&
+                            nextTier === "local"
+                          ) {
+                            setPendingSandboxDowngrade({ target: "default" });
+                            return;
+                          }
+                          void patchInstant("default_sandbox_tier", nextTier);
+                        }}
+                      >
+                        <SelectTrigger aria-label={t("settings.defaultSandbox")}>
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="native">
+                            {t("settings.sandboxNativeShort")}
+                          </SelectItem>
+                          <SelectItem value="local">
+                            {t("settings.sandboxLocalShort")}
+                          </SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </SettingRow>
+                )}
                 <p className="text-[11px] leading-relaxed text-fg-muted">
-                  {draft.default_sandbox_tier === "local"
-                    ? t("settings.sandboxLocalHonest")
-                    : t("settings.sandboxNativeHonest")}
+                  {isWindows
+                    ? t("settings.sandboxWindows")
+                    : draft.default_sandbox_tier === "local"
+                      ? t("settings.sandboxLocalHonest")
+                      : t("settings.sandboxNativeHonest")}
                 </p>
                 </div>
 

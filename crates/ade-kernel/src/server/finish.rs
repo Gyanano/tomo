@@ -313,9 +313,10 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
     update_handoff(state, aid, |h| h.preflight = Some(result.to_string())).await;
 
     // The checks above ran on this exact tree, so the kernel only has to prove a clean merge.
+    let (program, args) = ade_proto::os::nothing();
     let recipe = VerificationRecipe::new(
-        "/usr/bin/true".to_string(),
-        Vec::new(),
+        program,
+        args,
         Duration::from_secs(60),
         None,
     );

@@ -1,3 +1,4 @@
+import { isWindows } from "@/lib/desktop";
 import { Gauge } from "@phosphor-icons/react";
 import { useI18n, translateState } from "@/lib/i18n";
 import { formatElapsed, stateTone } from "@/lib/utils";
@@ -95,7 +96,7 @@ export function ContextContent({
         </div>
         <div className="flex items-center justify-between px-2.5 py-1.5">
           <span className="text-fg-muted">{t("inspector.sandbox")}</span>
-          <span className="font-mono text-fg">{sandboxTier}</span>
+          <span className="font-mono text-fg">{isWindows ? t("settings.sandboxNone") : sandboxTier}</span>
         </div>
         <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
           <span className="shrink-0 text-fg-muted">{t("inspector.sessionRef")}</span>

@@ -51,7 +51,7 @@ impl PrivateIntegrationRepo {
             &["config", "user.email", "ade-kernel@local"],
         )?;
         Ok(Self {
-            path: std::fs::canonicalize(dest)?,
+            path: ade_proto::os::canonicalize(dest)?,
         })
     }
 
@@ -75,7 +75,7 @@ impl PrivateIntegrationRepo {
                 &["config", "user.email", "ade-kernel@local"],
             );
             return Ok(Self {
-                path: std::fs::canonicalize(dest)?,
+                path: ade_proto::os::canonicalize(dest)?,
             });
         }
         Self::init_from(authoritative_repo, dest)
@@ -382,9 +382,9 @@ pub fn merge_op_ref_name(merge_operation_id: u64) -> String {
 
 fn run_safe_git_update_ref_stdin(repo_dir: &Path, script: &str) -> Result<(), WorkspaceError> {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
-    let mut cmd = Command::new("git");
+    let mut cmd = ade_proto::os::git();
     cmd.env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
@@ -405,7 +405,7 @@ fn run_safe_git_update_ref_stdin(repo_dir: &Path, script: &str) -> Result<(), Wo
             "-c",
             "core.sshCommand=/usr/bin/false",
             "-c",
-            "core.autocrlf=false",
+            ade_proto::os::git_autocrlf(),
             "-c",
             "core.pager=cat",
             "-c",

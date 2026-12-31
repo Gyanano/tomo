@@ -95,6 +95,7 @@ async fn shutdown_signal() {
 
 #[tokio::main]
 async fn main() {
+    ade_proto::os::set_home();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
         print_usage();
@@ -175,7 +176,7 @@ async fn main() {
             eprintln!("Error: {msg}");
             std::process::exit(2);
         }
-        match std::fs::canonicalize(repo) {
+        match ade_proto::os::canonicalize(repo) {
             Ok(c) => canonical_repos.push(c),
             Err(e) => {
                 eprintln!("Error: failed to canonicalize '{}': {e}", repo.display());

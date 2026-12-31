@@ -1,3 +1,4 @@
+import { isWindows } from "@/lib/desktop";
 import { useEffect, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
@@ -306,7 +307,7 @@ export function InspectorDrawer({
                       />
                       <DetailRow
                         label={t("inspector.sandbox")}
-                        value={meta?.sandbox_tier || "native"}
+                        value={isWindows ? t("settings.sandboxNone") : meta?.sandbox_tier || "native"}
                         mono
                       />
                       <DetailRow

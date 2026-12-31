@@ -1,0 +1,80 @@
+name: Windows
+
+on:
+  push:
+    branches: [windows]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: kernel
+            args: -p ade-kernel --lib
+          - part: routes
+          - part: others
+            args: -p ade-proto -p ade-policy -p ade-workspace -p ade-harness -p ade-projector
+    steps:
+      - run: git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - run: pnpm --dir web install --frozen-lockfile && pnpm --dir web run build
+      - name: Tests
+        run: |
+          case "${{ matrix.part }}" in
+            routes) args="-p ade-kernel $(ls crates/ade-kernel/tests/*.rs | xargs -n1 basename | sed 's/.rs$//;s/^/--test /' | tr '\n' ' ')" ;;
+            *) args="${{ matrix.args }}" ;;
+          esac
+          cargo test --all-features --no-fail-fast $args 2>&1 | tee test.log | grep -E "^test result|FAILED|panicked at" -A4 | head -400
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: log-${{ matrix.part }}
+          path: test.log
+
+  app:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web run build
+          cd web && VITE_TARGET=desktop pnpm exec vite build
+      - run: pnpm --dir desktop install && pnpm --dir desktop exec tauri build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TOMO-windows-x64
+          path: desktop/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error

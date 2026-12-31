@@ -88,6 +88,21 @@ const SAFE_BASE_ENV_KEYS: &[&str] = &[
     "TMP",
     "APPDATA",
     "LOCALAPPDATA",
+    "USERPROFILE",
+    "USERNAME",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    // Where Claude Code finds the shell it needs on Windows, when the user has set it.
+    "CLAUDE_CODE_GIT_BASH_PATH",
 ];
 
 const NETWORK_CLI_ENV_KEYS: &[&str] = &[
@@ -266,7 +281,75 @@ fn detect_macos_system_proxy() -> &'static BTreeMap<String, String> {
     })
 }
 
-const FALLBACK_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+const FALLBACK_SYSTEM_PATH: &str = if cfg!(windows) {
+    r"C:\Windows\System32;C:\Windows;C:\Windows\System32\WindowsPowerShell\v1.0"
+} else {
+    "/usr/bin:/bin:/usr/sbin:/sbin"
+};
+
+/// Reads the proxy that Windows uses from the output of `reg query`.
+#[cfg(any(windows, test))]
+fn parse_windows_proxy(output: &str) -> BTreeMap<String, String> {
+    let value = |name: &str| {
+        output.lines().find_map(|line| {
+            let mut words = line.trim().splitn(3, "    ");
+            (words.next()? == name).then(|| words.nth(1).unwrap_or_default().trim().to_string())
+        })
+    };
+    let mut out = BTreeMap::new();
+    let server = value("ProxyServer").filter(|s| !s.is_empty());
+    let (Some("0x1"), Some(server)) = (value("ProxyEnable").as_deref(), server) else {
+        return out;
+    };
+    let address = |raw: &str| if raw.contains("://") { raw.to_string() } else { format!("http://{raw}") };
+    let mut set = |key: &str, value: String| {
+        out.insert(key.to_string(), value.clone());
+        out.insert(key.to_lowercase(), value);
+    };
+    if server.contains('=') {
+        for (kind, at) in server.split(';').filter_map(|part| part.split_once('=')) {
+            match kind.trim() {
+                "http" => set("HTTP_PROXY", address(at.trim())),
+                "https" => set("HTTPS_PROXY", address(at.trim())),
+                "socks" => set("ALL_PROXY", format!("socks5://{}", at.trim())),
+                _ => {}
+            }
+        }
+    } else {
+        set("HTTP_PROXY", address(&server));
+        set("HTTPS_PROXY", address(&server));
+    }
+    let mut direct = vec!["localhost".to_string(), "127.0.0.1".to_string(), "::1".to_string()];
+    for entry in value("ProxyOverride").unwrap_or_default().split(';').map(str::trim) {
+        // `<local>` and patterns such as `192.168.*` have no counterpart in the variables.
+        let entry = entry.trim_start_matches('*');
+        if !entry.is_empty() && !entry.contains(['<', '*']) && !direct.iter().any(|d| d == entry) {
+            direct.push(entry.to_string());
+        }
+    }
+    set("NO_PROXY", direct.join(","));
+    out
+}
+
+/// The proxy may change while TOMO runs, for example when the user switches it on, so the answer
+/// is kept for a short time only.
+#[cfg(windows)]
+fn detect_windows_system_proxy() -> BTreeMap<String, String> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, BTreeMap<String, String>)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, proxy)) = last.as_ref() {
+        if at.elapsed() < Duration::from_secs(30) {
+            return proxy.clone();
+        }
+    }
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    let out = ade_proto::os::command("reg").args(["query", key]).output();
+    let proxy = out.map(|o| parse_windows_proxy(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default();
+    *last = Some((Instant::now(), proxy.clone()));
+    proxy
+}
 
 fn absolute_non_empty(raw: Option<&str>) -> Option<PathBuf> {
     let p = PathBuf::from(raw?.trim());
@@ -303,7 +386,7 @@ fn list_nvm_node_bins(home: &Path) -> Vec<PathBuf> {
 /// Bot granted write access to `~/.gemini` can never shadow a verification executable (R1-03).
 fn is_bot_writable_path(dir: &Path, home: Option<&Path>) -> bool {
     let codex_app_res = Path::new("/Applications/Codex.app/Contents/Resources");
-    let canon_dir = std::fs::canonicalize(dir).ok();
+    let canon_dir = ade_proto::os::canonicalize(dir).ok();
     let matches_target = |target: &Path| {
         if dir.starts_with(target) {
             return true;
@@ -312,7 +395,7 @@ fn is_bot_writable_path(dir: &Path, home: Option<&Path>) -> bool {
             if cd.starts_with(target) {
                 return true;
             }
-            if let Ok(canon_target) = std::fs::canonicalize(target) {
+            if let Ok(canon_target) = ade_proto::os::canonicalize(target) {
                 if cd.starts_with(&canon_target) {
                     return true;
                 }
@@ -341,6 +424,23 @@ fn is_bot_writable_path(dir: &Path, home: Option<&Path>) -> bool {
     BOT_WRITABLE_SUBDIRS
         .iter()
         .any(|sub| matches_target(&hp.join(sub)))
+}
+
+/// Folders of tools that an installer may have added to `PATH` after TOMO was started.
+fn windows_tool_dirs(var: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+    [
+        ("APPDATA", "npm"),
+        ("LOCALAPPDATA", "pnpm"),
+        ("LOCALAPPDATA", "Volta/bin"),
+        ("LOCALAPPDATA", "Microsoft/WinGet/Links"),
+        ("LOCALAPPDATA", "Programs/Git/cmd"),
+        ("USERPROFILE", "scoop/shims"),
+        ("ProgramFiles", "nodejs"),
+        ("ProgramFiles", "Git/cmd"),
+    ]
+    .into_iter()
+    .filter_map(|(base, rel)| Some(var(base)?.join(rel)))
+    .collect()
 }
 
 fn augment_path_with_user_bins(
@@ -372,10 +472,11 @@ fn augment_path_with_user_bins(
         })
         .collect();
 
-    let mut candidates = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
+    let mut candidates = if cfg!(windows) {
+        windows_tool_dirs(|key| std::env::var_os(key).map(PathBuf::from))
+    } else {
+        vec![PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]
+    };
     if let Some(ch) = absolute_non_empty(cargo_home) {
         candidates.push(ch.join("bin"));
     }
@@ -438,7 +539,7 @@ pub fn find_on_effective_tool_path(name: &str) -> Option<PathBuf> {
         return None;
     }
     std::env::split_paths(&effective_tool_path())
-        .map(|dir| dir.join(name))
+        .flat_map(|dir| ade_proto::os::program_files(&dir, name))
         .find(|candidate| crate::driver::is_executable_file(candidate))
 }
 
@@ -449,7 +550,7 @@ pub fn find_on_effective_verify_path(name: &str) -> Option<PathBuf> {
         return None;
     }
     std::env::split_paths(&effective_verify_path())
-        .map(|dir| dir.join(name))
+        .flat_map(|dir| ade_proto::os::program_files(&dir, name))
         .find(|candidate| crate::driver::is_executable_file(candidate))
 }
 
@@ -556,7 +657,11 @@ pub fn detect_system_proxy_env() -> BTreeMap<String, String> {
     {
         detect_macos_system_proxy().clone()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        detect_windows_system_proxy()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         BTreeMap::new()
     }
@@ -666,7 +771,19 @@ fn build_sanitized_env(
             || detect_macos_system_proxy().clone(),
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        build_sanitized_env_inner(
+            allowlist,
+            network_allowed,
+            auto_system_proxy,
+            proxy_env_overrides,
+            false,
+            host_env,
+            detect_windows_system_proxy,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         build_sanitized_env_inner(
             allowlist,
@@ -725,11 +842,11 @@ fn escape_sbpl_str(s: &str) -> String {
 #[cfg(target_os = "macos")]
 fn canonicalize_existing_or_parent(p: &Path) -> Result<PathBuf, HarnessError> {
     if p.exists() {
-        return Ok(std::fs::canonicalize(p)?);
+        return Ok(ade_proto::os::canonicalize(p)?);
     }
     if let (Some(parent), Some(name)) = (p.parent(), p.file_name()) {
         if parent.exists() {
-            return Ok(std::fs::canonicalize(parent)?.join(name));
+            return Ok(ade_proto::os::canonicalize(parent)?.join(name));
         }
     }
     Ok(p.to_path_buf())
@@ -1060,7 +1177,9 @@ impl SandboxProvider for LinuxLightweightProvider {
     }
 }
 
-/// Placeholder capability declaration for Windows Tier 1 (AppContainer / WSL2) runner.
+/// Runs turns on Windows. There is no system sandbox: a turn works in its own workspace and all its
+/// processes end with it, but nothing keeps a command from other files of the user. The tier says
+/// what a turn may ask for; the capabilities say what is enforced, and the UI shows those.
 #[derive(Default)]
 pub struct WindowsLightweightProvider;
 
@@ -1072,27 +1191,28 @@ impl SandboxProvider for WindowsLightweightProvider {
     fn capabilities(&self) -> IsolationCapabilities {
         IsolationCapabilities {
             tier: SandboxTier::NativeLightweight,
-            // Not implemented yet, so nothing is enforced.
             network_denied: false,
             workspace_only_write: false,
             git_dir_readonly: false,
             bot_home_readonly: false,
-            denies_credential_read: true,
-            denies_kernel_port: true,
+            denies_credential_read: false,
+            denies_kernel_port: false,
             kills_process_tree: true,
-            provider_name: "WindowsAppContainer".to_string(),
-            detail: "Stub awaiting Windows target runner verification".to_string(),
+            provider_name: "WindowsJob".to_string(),
+            detail: "Process tree in a job object; no OS file or network confinement".to_string(),
         }
     }
 
     fn is_available(&self) -> bool {
-        false
+        cfg!(windows)
     }
 
-    fn prepare(&self, _spec: &CommandSpec) -> Result<PreparedCommand, HarnessError> {
-        Err(HarnessError::SandboxUnavailable(
-            SandboxTier::NativeLightweight,
-        ))
+    fn prepare(&self, spec: &CommandSpec) -> Result<PreparedCommand, HarnessError> {
+        let mut prepared = LocalTrustedSandbox.prepare(spec)?;
+        // Claude Code runs its commands in Git Bash and does not find every installation of it.
+        let bash = "CLAUDE_CODE_GIT_BASH_PATH".to_string();
+        prepared.env.entry(bash).or_insert_with(ade_proto::os::shell);
+        Ok(prepared)
     }
 }
 
@@ -1142,7 +1262,10 @@ pub fn auto_select_sandbox(preferred: SandboxTier) -> Box<dyn SandboxProvider> {
                 return Box::new(p);
             }
         }
-        let _ = (LinuxLightweightProvider, WindowsLightweightProvider, ContainerOrRemoteProvider);
+        if WindowsLightweightProvider.is_available() {
+            return Box::new(WindowsLightweightProvider);
+        }
+        let _ = (LinuxLightweightProvider, ContainerOrRemoteProvider);
     }
     Box::new(LocalTrustedSandbox)
 }
@@ -1197,6 +1320,20 @@ mod tests {
         assert!(entries.contains(&"*.local"));
         // Ensure no duplicate 127.0.0.1
         assert_eq!(entries.iter().filter(|&&e| e == "127.0.0.1").count(), 1);
+    }
+
+    #[test]
+    fn reads_the_proxy_of_windows() {
+        let one = "\r\nHKEY_CURRENT_USER\\Software\r\n    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:7890\r\n    ProxyOverride    REG_SZ    localhost;192.168.*;*.corp.cn;<local>\r\n";
+        let env = parse_windows_proxy(one);
+        assert_eq!(env["HTTPS_PROXY"], "http://127.0.0.1:7890");
+        assert_eq!(env["http_proxy"], "http://127.0.0.1:7890");
+        assert_eq!(env["NO_PROXY"], "localhost,127.0.0.1,::1,.corp.cn");
+        assert!(parse_windows_proxy(&one.replace("0x1", "0x0")).is_empty());
+        let each = one.replace("127.0.0.1:7890", "http=a:1;https=b:2;socks=c:3");
+        let env = parse_windows_proxy(&each);
+        assert_eq!([&env["HTTP_PROXY"], &env["HTTPS_PROXY"], &env["ALL_PROXY"]], ["http://a:1", "http://b:2", "socks5://c:3"]);
+        assert!(parse_windows_proxy("").is_empty());
     }
 
     #[test]
@@ -1716,12 +1853,12 @@ mod tests {
     fn removing_a_scratch_dir_spares_other_workspaces_and_link_targets() {
         use std::os::unix::fs::symlink;
         let root_guard = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(root_guard.path()).unwrap();
+        let root = ade_proto::os::canonicalize(root_guard.path()).unwrap();
         // Same folder name under two parents, as in two projects.
         let (one, two) = (root.join("a/ws-1"), root.join("b/ws-1"));
         let scratch_of = |ws: &Path| {
             std::fs::create_dir_all(ws).unwrap();
-            let scratch = scratch_dir(&std::fs::canonicalize(ws).unwrap());
+            let scratch = scratch_dir(&ade_proto::os::canonicalize(ws).unwrap());
             assert!(create_scratch_dir(&scratch));
             std::fs::write(scratch.join("file"), "x").unwrap();
             scratch

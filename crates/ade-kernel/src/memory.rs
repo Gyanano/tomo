@@ -285,7 +285,7 @@ pub fn sanitize_runtime_writable_dir(entry: &str, home: &Path) -> Option<PathBuf
     if home_meta.file_type().is_symlink() || !home_meta.is_dir() {
         return None;
     }
-    let canon_home = std::fs::canonicalize(home).ok()?;
+    let canon_home = ade_proto::os::canonicalize(home).ok()?;
     let mut walk = canon_home.clone();
     for comp in clean_rel.components() {
         let Component::Normal(seg) = comp else {
@@ -296,7 +296,7 @@ pub fn sanitize_runtime_writable_dir(entry: &str, home: &Path) -> Option<PathBuf
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return None;
             }
-            let canon_step = std::fs::canonicalize(&walk).ok()?;
+            let canon_step = ade_proto::os::canonicalize(&walk).ok()?;
             if !canon_step.starts_with(&canon_home) || canon_step == canon_home {
                 return None;
             }
@@ -367,8 +367,8 @@ fn resolve_safe_skill_dir(entry: &Path, home: &Path) -> Option<PathBuf> {
     if !meta.file_type().is_symlink() {
         return meta.is_dir().then(|| entry.to_path_buf());
     }
-    let home_canon = std::fs::canonicalize(home).ok()?;
-    let target_canon = std::fs::canonicalize(entry).ok()?;
+    let home_canon = ade_proto::os::canonicalize(home).ok()?;
+    let target_canon = ade_proto::os::canonicalize(entry).ok()?;
     if !target_canon.is_dir() || target_canon == home_canon {
         return None;
     }
@@ -469,7 +469,7 @@ pub fn discover_local_skills_in_roots(
             {
                 runtime_writable_dirs.push("~/.ego-browser".to_string());
             }
-            let canon_path = std::fs::canonicalize(&skill_md).unwrap_or(skill_md);
+            let canon_path = ade_proto::os::canonicalize(&skill_md).unwrap_or(skill_md);
             out.push(DiscoveredSkill {
                 name: skill_name,
                 description: description.chars().take(400).collect(),
@@ -871,7 +871,7 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<PathBuf, String> {
         let dir_fd = crate::settings::open_verified_dir_fd(path)?;
         fchmod(&dir_fd, Mode::from_bits_truncate(0o700))
             .map_err(|e| format!("failed to chmod '{}' to 0700: {e}", path.display()))?;
-        let canon = std::fs::canonicalize(path)
+        let canon = ade_proto::os::canonicalize(path)
             .map_err(|e| format!("failed to canonicalize '{}': {e}", path.display()))?;
         let canon_meta = std::fs::symlink_metadata(&canon)
             .map_err(|e| format!("failed to stat '{}': {e}", canon.display()))?;
@@ -890,7 +890,7 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<PathBuf, String> {
     }
     #[cfg(not(unix))]
     {
-        std::fs::canonicalize(path)
+        ade_proto::os::canonicalize(path)
             .map_err(|e| format!("failed to canonicalize '{}': {e}", path.display()))
     }
 }
@@ -1780,7 +1780,7 @@ impl BotMemoryStore {
                     self.memory_dir.display()
                 )
             })?;
-            let canon = std::fs::canonicalize(&self.memory_dir).map_err(|e| {
+            let canon = ade_proto::os::canonicalize(&self.memory_dir).map_err(|e| {
                 format!(
                     "failed to canonicalize memory directory '{}': {e}",
                     self.memory_dir.display()
@@ -1805,7 +1805,7 @@ impl BotMemoryStore {
         }
         #[cfg(not(unix))]
         {
-            Ok(std::fs::canonicalize(&self.memory_dir)
+            Ok(ade_proto::os::canonicalize(&self.memory_dir)
                 .unwrap_or_else(|_| self.memory_dir.clone()))
         }
     }
@@ -2246,7 +2246,7 @@ mod tests {
         assert!(prompt.contains("name=\"ego-browser\""));
         assert!(prompt.contains("Use ego-browser skill."));
         assert!(prompt.contains("</enabled_skills>"));
-        let canon_home = std::fs::canonicalize(home).unwrap();
+        let canon_home = ade_proto::os::canonicalize(home).unwrap();
         assert!(dirs.contains(&canon_home.join(".ego-browser")));
         assert!(dirs.contains(&canon_home.join(".custom-cache")));
         assert!(!dirs.iter().any(|d| d.ends_with(".ssh")));

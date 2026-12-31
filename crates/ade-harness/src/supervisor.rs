@@ -53,9 +53,10 @@ impl ProcessIdentity {
             i32::try_from(self.pid)
                 .is_ok_and(|pid| killpg(Pid::from_raw(pid), None) == Err(Errno::ESRCH))
         }
+        // The job of a turn ends all its processes at the latest when TOMO itself ends.
         #[cfg(not(unix))]
         {
-            false
+            true
         }
     }
 }
@@ -76,9 +77,10 @@ fn current_boot_id() -> String {
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|_| "unknown-boot".to_string())
     }
+    // The start time of a process on Windows is exact enough to tell two of them apart.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        "unknown-boot".to_string()
+        "any-boot".to_string()
     }
 }
 
@@ -97,9 +99,110 @@ fn process_start_stamp(pid: u32) -> Result<String, HarnessError> {
         }
         Ok(stamp)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        Ok(format!("win-{pid}"))
+        job::start_stamp(pid).ok_or_else(|| HarnessError::Process(format!("pid {pid} not found")))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(format!("pid-{pid}"))
+    }
+}
+
+/// Process trees on Windows: a job holds a process with everything it starts, and ends them all
+/// when it is closed.
+#[cfg(windows)]
+mod job {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    use windows_sys::Win32::Foundation::{FILETIME, STILL_ACTIVE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    pub struct Job(OwnedHandle);
+
+    impl Job {
+        /// Puts a process that was just started into a job of its own.
+        pub fn holding(process: std::os::windows::io::RawHandle) -> std::io::Result<Self> {
+            let fail = std::io::Error::last_os_error;
+            // SAFETY: plain calls into the system. The handle is owned from here on, and `limits`
+            // outlives the call that reads it.
+            unsafe {
+                let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if raw.is_null() {
+                    return Err(fail());
+                }
+                let job = Self(OwnedHandle::from_raw_handle(raw));
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let size = std::mem::size_of_val(&limits) as u32;
+                let set = SetInformationJobObject(
+                    raw,
+                    JobObjectExtendedLimitInformation,
+                    std::ptr::from_ref(&limits).cast(),
+                    size,
+                );
+                if set == 0 {
+                    return Err(fail());
+                }
+                let mut code = 0;
+                if AssignProcessToJobObject(raw, process) == 0
+                    && (GetExitCodeProcess(process, &mut code) == 0 || code == STILL_ACTIVE as u32)
+                {
+                    return Err(fail());
+                }
+                Ok(job)
+            }
+        }
+
+        pub fn end(&self) {
+            // SAFETY: the handle is open as long as `self` lives.
+            unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+        }
+
+        pub fn is_empty(&self) -> bool {
+            // SAFETY: as above, and `facts` is as large as the size says.
+            unsafe {
+                let mut facts: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = std::mem::zeroed();
+                let size = std::mem::size_of_val(&facts) as u32;
+                let read = QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    std::ptr::from_mut(&mut facts).cast(),
+                    size,
+                    std::ptr::null_mut(),
+                );
+                read != 0 && facts.ActiveProcesses == 0
+            }
+        }
+    }
+
+    /// When a running process started. `None` once it has ended.
+    pub fn start_stamp(pid: u32) -> Option<String> {
+        // SAFETY: the handle is checked and owned; the times are plain values.
+        unsafe {
+            let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if raw.is_null() {
+                return None;
+            }
+            let process = OwnedHandle::from_raw_handle(raw);
+            let raw = process.as_raw_handle();
+            let mut code = 0;
+            if GetExitCodeProcess(raw, &mut code) == 0 || code != STILL_ACTIVE as u32 {
+                return None;
+            }
+            let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let (mut start, mut end, mut kernel, mut user) = (zero, zero, zero, zero);
+            (GetProcessTimes(raw, &mut start, &mut end, &mut kernel, &mut user) != 0)
+                .then(|| format!("{:08x}{:08x}", start.dwHighDateTime, start.dwLowDateTime))
+        }
     }
 }
 
@@ -110,12 +213,16 @@ pub struct SupervisedProcess {
     pid: u32,
     identity: Option<ProcessIdentity>,
     state: ProcessState,
+    #[cfg(windows)]
+    job: job::Job,
 }
 
 impl SupervisedProcess {
     pub fn spawn(prepared: &PreparedCommand) -> Result<Self, HarnessError> {
-        let mut cmd = Command::new(&prepared.program);
-        cmd.args(&prepared.args)
+        let (program, first) = ade_proto::os::launch(&prepared.program, prepared.env.get("PATH").map(String::as_str));
+        let mut cmd = Command::from(ade_proto::os::command(program));
+        cmd.args(first)
+            .args(&prepared.args)
             .current_dir(&prepared.cwd)
             .env_clear()
             .envs(&prepared.env)
@@ -134,12 +241,19 @@ impl SupervisedProcess {
         let pid = child
             .id()
             .ok_or_else(|| HarnessError::Process("spawned child had no PID".to_string()))?;
+        #[cfg(windows)]
+        let job = {
+            let handle = child.raw_handle().ok_or_else(|| HarnessError::Process("the program ended at once".into()))?;
+            job::Job::holding(handle).map_err(|e| HarnessError::Process(format!("no job for the program: {e}")))?
+        };
         let identity = ProcessIdentity::capture(pid).ok();
         Ok(Self {
             child,
             pid,
             identity,
             state: ProcessState::Running,
+            #[cfg(windows)]
+            job,
         })
     }
 
@@ -196,10 +310,9 @@ impl SupervisedProcess {
             let pgid = Pid::from_raw(self.pid as i32);
             let _ = killpg(pgid, Signal::SIGTERM);
         }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.start_kill();
-        }
+        // Windows has no polite way to end a program without a window.
+        #[cfg(windows)]
+        self.job.end();
 
         if let Ok(Ok(_)) = tokio::time::timeout(grace, self.child.wait()).await {
             self.state = ProcessState::Stopped;
@@ -213,10 +326,8 @@ impl SupervisedProcess {
             let pgid = Pid::from_raw(self.pid as i32);
             let _ = killpg(pgid, Signal::SIGKILL);
         }
-        #[cfg(not(unix))]
-        {
-            let _ = self.child.kill().await;
-        }
+        #[cfg(windows)]
+        self.job.end();
 
         match tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await {
             Ok(Ok(_)) => {
@@ -234,6 +345,19 @@ impl SupervisedProcess {
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
                     if killpg(pgid, None).is_ok() {
+                        self.state = ProcessState::Unknown;
+                        return self.state;
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    for _ in 0..50 {
+                        if self.job.is_empty() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    if !self.job.is_empty() {
                         self.state = ProcessState::Unknown;
                         return self.state;
                     }
@@ -284,7 +408,7 @@ fn canonical_editor_binary(path: &Path) -> Option<String> {
     if !is_executable_file(path) {
         return None;
     }
-    let canonical = std::fs::canonicalize(path).ok()?;
+    let canonical = ade_proto::os::canonicalize(path).ok()?;
     if !canonical.is_absolute() || !is_executable_file(&canonical) {
         return None;
     }
@@ -303,7 +427,8 @@ fn find_cli_editor_command_in(
     if let Some(path_val) = path_os {
         for dir in std::env::split_paths(path_val) {
             if !dir.as_os_str().is_empty() && dir.is_absolute() {
-                if let Some(resolved) = canonical_editor_binary(&dir.join(bin)) {
+                let files = ade_proto::os::program_files(&dir, bin);
+                if let Some(resolved) = files.iter().find_map(|f| canonical_editor_binary(f)) {
                     return Some(resolved);
                 }
             }
@@ -337,7 +462,7 @@ fn resolve_editor_executable(bin: &str) -> Result<PathBuf, HarnessError> {
                 "editor binary is not executable or missing: {bin}"
             )));
         }
-        let canonical = std::fs::canonicalize(p).map_err(|e| {
+        let canonical = ade_proto::os::canonicalize(p).map_err(|e| {
             HarnessError::Process(format!("editor binary failed to canonicalize '{bin}': {e}"))
         })?;
         if !canonical.is_absolute() || !is_executable_file(&canonical) {
@@ -538,7 +663,7 @@ pub fn launch_external_editor(editor_spec: &str, target_path: &Path) -> Result<u
         }
         ParsedEditor::Executable(bin) => {
             let resolved = resolve_editor_executable(&bin)?;
-            let mut cmd = std::process::Command::new(&resolved);
+            let mut cmd = ade_proto::os::command(&resolved);
             cmd.arg(target_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -714,7 +839,7 @@ mod tests {
         perms.set_mode(0o755);
         std::fs::set_permissions(&fake_vim, perms).unwrap();
 
-        let expected = std::fs::canonicalize(&fake_vim)
+        let expected = ade_proto::os::canonicalize(&fake_vim)
             .unwrap()
             .to_str()
             .unwrap()

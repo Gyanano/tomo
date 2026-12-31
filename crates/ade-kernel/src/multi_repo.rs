@@ -302,7 +302,7 @@ impl RepoPool {
             }
             return None;
         }
-        if let Ok(canon) = std::fs::canonicalize(raw_path) {
+        if let Ok(canon) = ade_proto::os::canonicalize(raw_path) {
             let key = canon.to_string_lossy();
             if let Some(entry) = repos.get(key.as_ref()) {
                 if !entry.closing.load(Ordering::SeqCst) {
@@ -465,7 +465,7 @@ impl RepoPool {
         // Pre-check overlap on canonicalized existing path BEFORE creating any directories (F-05).
         let pre_canon = tokio::task::spawn_blocking({
             let rp = repo_path.clone();
-            move || std::fs::canonicalize(&rp)
+            move || ade_proto::os::canonicalize(&rp)
         })
         .await
         .map_err(|e| {
@@ -1058,8 +1058,8 @@ pub fn bot_allowed_repo_paths(bot: &BotProfile) -> Vec<String> {
 }
 
 fn canonical_path_eq(a: &Path, b: &Path) -> bool {
-    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
-    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    let ca = ade_proto::os::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = ade_proto::os::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
     // Exact canonical path comparison so case-sensitive volumes on macOS never conflate distinct repos (F-02).
     ca == cb
 }
@@ -1980,8 +1980,8 @@ mod tests {
         .await
         .expect("mount repo2");
 
-        let c1 = std::fs::canonicalize(&repo1).unwrap();
-        let c2 = std::fs::canonicalize(&repo2).unwrap();
+        let c1 = ade_proto::os::canonicalize(&repo1).unwrap();
+        let c2 = ade_proto::os::canonicalize(&repo2).unwrap();
         (pool, c1, c2)
     }
 
@@ -2540,7 +2540,7 @@ mod tests {
         .await
         .expect("mount unicode");
 
-        let canon_unicode = std::fs::canonicalize(&repo_unicode).unwrap();
+        let canon_unicode = ade_proto::os::canonicalize(&repo_unicode).unwrap();
         let canon_unicode_str = canon_unicode.to_string_lossy().to_string();
 
         // F-28: Percent-encode Unicode path (matching JS encodeURIComponent) in X-TOMO-Repo header.

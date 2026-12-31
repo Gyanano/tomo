@@ -50,7 +50,7 @@ impl WorkspaceLayout {
         ade_home_env: Option<&OsStr>,
         home_env: Option<&OsStr>,
     ) -> Result<Self, WorkspaceError> {
-        let canonical_repo = std::fs::canonicalize(repo_path)?;
+        let canonical_repo = ade_proto::os::canonicalize(repo_path)?;
         let repo_slug = compute_repo_slug(&canonical_repo);
 
         let resolve_base = || -> Result<PathBuf, WorkspaceError> {
@@ -165,7 +165,7 @@ fn resolve_canonical_including_nonexistent(path: &Path) -> Result<PathBuf, Works
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 if normalized.exists() {
-                    normalized = std::fs::canonicalize(&normalized)?;
+                    normalized = ade_proto::os::canonicalize(&normalized)?;
                 }
                 if !normalized.pop() {
                     return Err(WorkspaceError::UnsafeArchivePath(
@@ -176,7 +176,7 @@ fn resolve_canonical_including_nonexistent(path: &Path) -> Result<PathBuf, Works
             std::path::Component::Normal(seg) => {
                 normalized.push(seg);
                 if normalized.exists() {
-                    normalized = std::fs::canonicalize(&normalized)?;
+                    normalized = ade_proto::os::canonicalize(&normalized)?;
                 }
             }
         }

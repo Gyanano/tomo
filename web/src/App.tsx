@@ -95,6 +95,7 @@ import {
   sendDesktopNotification,
   setDockBadge,
   setWebviewZoom,
+  isWindows,
 } from "@/lib/desktop";
 import {
   LANG_STORAGE_KEY,
@@ -130,7 +131,7 @@ import {
   getPrimaryAttemptId,
   isTerminalState,
 } from "@/lib/selectors";
-import { basename } from "@/lib/utils";
+import { basename, cn } from "@/lib/utils";
 import { TooltipProvider, Tip } from "@/components/ui/tooltip";
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -3388,7 +3389,11 @@ export function App() {
               <header
                 data-tauri-drag-region
                 data-testid="macos-titlebar"
-                className="flex h-[var(--titlebar-height)] w-full shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-bg-surface/95 pl-[78px] pr-3"
+                className={cn(
+                  "flex h-[var(--titlebar-height)] w-full shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-bg-surface/95 pr-3",
+                  // The window buttons of macOS lie on top of this bar.
+                  isWindows ? "pl-3" : "pl-[78px]",
+                )}
               >
                 <div className="flex items-center gap-2" data-no-drag>
                   <Tip

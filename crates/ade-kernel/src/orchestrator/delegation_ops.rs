@@ -635,7 +635,6 @@ mod tests {
     use crate::orchestrator::NewWorkItem;
     use ade_proto::{RepoId, TargetRef, TrustLevel};
     use ade_workspace::CloneStrategy;
-    use std::process::Command;
 
     #[test]
     fn close_open_consults_on_mount_recovers_after_crash_and_unblocks_asker() {
@@ -648,11 +647,11 @@ mod tests {
             vec!["config", "user.name", "Test"],
             vec!["config", "user.email", "test@local"],
         ] {
-            assert!(Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+            assert!(ade_proto::os::git().current_dir(&repo).args(args).status().unwrap().success());
         }
         std::fs::write(repo.join("README.md"), "init\n").unwrap();
-        assert!(Command::new("git").current_dir(&repo).args(["add", "."]).status().unwrap().success());
-        assert!(Command::new("git").current_dir(&repo).args(["commit", "-m", "init"]).status().unwrap().success());
+        assert!(ade_proto::os::git().current_dir(&repo).args(["add", "."]).status().unwrap().success());
+        assert!(ade_proto::os::git().current_dir(&repo).args(["commit", "-m", "init"]).status().unwrap().success());
 
         let wid;
         let aid;

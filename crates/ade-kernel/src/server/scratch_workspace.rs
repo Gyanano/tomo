@@ -130,7 +130,7 @@ pub fn create_managed_scratch_workspace(
         ],
     )
     .map_err(|e| format!("initial commit failed: {e}"))?;
-    let canon = std::fs::canonicalize(&target).unwrap_or(target);
+    let canon = ade_proto::os::canonicalize(&target).unwrap_or(target);
     Ok((canon, "refs/heads/work".to_string(), date_dir, slug))
 }
 

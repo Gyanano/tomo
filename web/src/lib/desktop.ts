@@ -26,6 +26,14 @@ export interface DesktopMenuHandlers {
   onCommandPalette: () => void;
 }
 
+export const isWindows =
+  typeof navigator !== "undefined" && navigator.userAgent.includes("Windows");
+
+/** Shortcut with the main key of the system, for display. */
+export function shortcut(key: string): string {
+  return isWindows ? `Ctrl+${key}` : `⌘${key}`;
+}
+
 export function isTauriRuntime(): boolean {
   return (
     typeof window !== "undefined" &&
