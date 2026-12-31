@@ -39,6 +39,7 @@ import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
+import { isWindows } from "@/lib/desktop";
 import { copyText } from "@/lib/utils";
 
 const LOOK_MS = 2_000;
@@ -114,7 +115,10 @@ export function DevicesPane({ token, disabled }: { token: string | null; disable
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <Label htmlFor="devices-on">{t("devices.on")}</Label>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-fg-muted">{t("devices.onHint")}</p>
+            <p className="mt-0.5 text-[11px] leading-relaxed text-fg-muted">
+              {t("devices.onHint")}
+              {isWindows && ` ${t("devices.firewallHint")}`}
+            </p>
           </div>
           <Switch
             id="devices-on"

@@ -571,7 +571,7 @@ fn a_replaced_executable_is_not_run() {
 
     let pinned = k.pin_effect_executable(effect, &tool).unwrap();
     std::fs::write(&tool, "#!/bin/sh\necho replaced\n").unwrap();
-    let out = Command::new("/bin/sh").arg(pinned.path()).output().unwrap();
+    let out = Command::new(ade_proto::os::shell()).arg(pinned.path()).output().unwrap();
     assert_eq!(out.stdout, b"approved\n", "the private copy is unaffected");
     assert!(k.pin_effect_executable(effect, &tool).is_err());
 }

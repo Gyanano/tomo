@@ -1787,6 +1787,7 @@ export const en = {
   "settings.tabDevices": "Devices",
   "devices.on": "Let my other devices connect",
   "devices.onHint": "This computer then waits for connections in the local network and in Tailscale. Only paired devices get through. They can chat with the Bots here and give them tasks, but not change the settings.",
+  "devices.firewallHint": "The first time, Windows Firewall asks whether TOMO may accept connections. Choose Allow.",
   "devices.name": "Name of this device",
   "devices.paired": "Paired devices",
   "devices.none": "No device is paired yet. Make a pairing code on one device and enter it on the other.",

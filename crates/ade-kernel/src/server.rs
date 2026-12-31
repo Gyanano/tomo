@@ -10925,7 +10925,7 @@ fn stage_image_attachments_for_turn(
 ) -> Option<(String, StagedAttachmentsGuard)> {
     let att_dir = state_dir.join("attachments");
     let canon_att_dir = ade_proto::os::canonicalize(&att_dir).ok()?;
-    let prefix = format!("{}/", canon_att_dir.display());
+    let prefix = format!("{}{}", canon_att_dir.display(), std::path::MAIN_SEPARATOR);
     if !prompt.contains(&prefix) {
         return None;
     }
@@ -11843,7 +11843,7 @@ fn trust_label(trust: TrustLevel) -> &'static str {
 }
 
 fn default_chat_sandbox_tier(bot_tier: &str, force_mock: bool) -> String {
-    if force_mock && !cfg!(target_os = "macos") {
+    if force_mock && !cfg!(any(target_os = "macos", windows)) {
         "local".to_string()
     } else if matches!(bot_tier, "native" | "local") {
         bot_tier.to_string()
@@ -14187,8 +14187,13 @@ mod tests {
     async fn failed_driver_is_interrupted_and_a_human_command_resumes_it() {
         let tmp = tempfile::TempDir::new().unwrap();
         let state = test_state(&tmp);
-        let cli = tmp.path().join("claude");
-        std::fs::write(&cli, "#!/bin/sh\necho 'boom detail' >&2\nexit 3\n").unwrap();
+        let cli = tmp.path().join(if cfg!(windows) { "claude.cmd" } else { "claude" });
+        let script = if cfg!(windows) {
+            "@echo boom detail 1>&2\r\n@exit /b 3\r\n"
+        } else {
+            "#!/bin/sh\necho 'boom detail' >&2\nexit 3\n"
+        };
+        std::fs::write(&cli, script).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

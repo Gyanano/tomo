@@ -102,6 +102,10 @@
    - 推送前严格检查（自动）：`bash scripts/lint-all.sh --strict`，指纹过期会拦截
    - 完整证明（只在手动执行时运行）：`bash scripts/lint-all.sh --full`
 
+6. **Windows 门禁（GitHub Actions，`.github/workflows/windows.yml`）**：推送到 `windows` 分支时，在 Windows 机器上运行全部 Rust 测试、`scripts/smoke-test.py`（用脚本代替付费引擎，跑完整任务）、打 NSIS 安装包，并安装启动一次。
+   - 平台差异集中在 `crates/ade-proto/src/os.rs`：解析路径用 `os::canonicalize`，启动 Git 用 `os::git`，启动其他程序用 `os::command` 或 `os::launch`。业务代码不得直接写 `std::fs::canonicalize` 或 `Command::new("git")`。
+   - Windows 上没有系统沙箱。维护者已同意任务在无沙箱的情况下运行：工作区仍然隔离，停止任务时结束整个进程树，界面必须写明没有系统沙箱。来自外部系统的任务（`external_source`）在 Windows 上一律拒绝。
+
 ## 六、版本发布与语义化版本铁律
 
 本仓库所有清单文件（`Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`desktop/package.json`、`web/package.json`）当前统一锁定为初始发布版本 **`0.1.0`**，并严格遵守以下规则：

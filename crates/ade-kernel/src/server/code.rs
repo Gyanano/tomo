@@ -298,7 +298,7 @@ mod tests {
         assert!(pack(&home, &["refs/heads/main"], &[], &file).unwrap());
         unpack(&far, &file, "refs/tomo/from").unwrap();
         move_branch(&far, "refs/heads/main", None, &base).unwrap();
-        assert_eq!(std::fs::read_to_string(far.join("a.txt")).unwrap(), "1\n");
+        assert_eq!(std::fs::read_to_string(far.join("a.txt")).unwrap().replace('\r', ""), "1\n");
         // Nothing is sent twice.
         assert!(!pack(&home, &["refs/heads/main"], &tips(&far), &file).unwrap());
 
@@ -311,7 +311,7 @@ mod tests {
         std::fs::write(home.join("a.txt"), "being edited\n").unwrap();
         assert_eq!(land(&home, &done, &[]).await.unwrap(), Landed::Merged);
         for (name, text) in [("a.txt", "being edited\n"), ("b.txt", "far\n"), ("c.txt", "home\n")] {
-            assert_eq!(std::fs::read_to_string(home.join(name)).unwrap(), text);
+            assert_eq!(std::fs::read_to_string(home.join(name)).unwrap().replace('\r', ""), text);
         }
         assert_eq!(land(&home, &done, &[]).await.unwrap(), Landed::Merged);
 

@@ -6,12 +6,8 @@ fn main() {
         repo_id: RepoId(1),
         workspace_id: WorkspaceId(1),
         physical_identity: PhysicalIdentity {
-            #[cfg(unix)]
             dev: 0,
-            #[cfg(unix)]
             ino: 0,
-            #[cfg(not(unix))]
-            path_digest: [0; 32],
         },
         holder: LeaseHolder::Attempt(AttemptId(1)),
         generation: 1,

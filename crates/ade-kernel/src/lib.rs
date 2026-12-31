@@ -334,6 +334,9 @@ mod git_repo_ready_tests {
         // F-04: Even when a sibling repo without the trailing space exists and is empty,
         // a repo directory ending with a trailing space MUST preserve its exact toplevel path
         // and refuse auto-commit when staged files exist.
+        if cfg!(windows) {
+            return; // Windows drops the space.
+        }
         let sibling_clean = tmp.path().join("trailing-space");
         let spaced = tmp.path().join("trailing-space ");
         std::fs::create_dir_all(&sibling_clean).unwrap();

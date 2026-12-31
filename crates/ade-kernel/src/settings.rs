@@ -3341,11 +3341,12 @@ mod tests {
 
     #[test]
     fn bot_skills_and_repo_binding_validation() {
+        let root = if cfg!(windows) { "C:" } else { "" };
         let mut s = UserSettings::default();
-        s.bots[0].default_repo_path = Some("/Users/tester/repo".to_string());
+        s.bots[0].default_repo_path = Some(format!("{root}/Users/tester/repo"));
         s.bots[0].allowed_repo_paths = vec![
-            "/Users/tester/repo".to_string(),
-            "/Users/tester/other".to_string(),
+            format!("{root}/Users/tester/repo"),
+            format!("{root}/Users/tester/other"),
         ];
         s.bots[0].skills = vec!["ego-browser".to_string(), "apple.design_1".to_string()];
         assert!(validate_settings(&s, validate_verify_program).is_ok());
@@ -3362,7 +3363,7 @@ mod tests {
 
         // > 16 allowed_repo_paths
         let mut too_many = s.clone();
-        too_many.bots[0].allowed_repo_paths = (0..17).map(|i| format!("/tmp/r{i}")).collect();
+        too_many.bots[0].allowed_repo_paths = (0..17).map(|i| format!("{root}/tmp/r{i}")).collect();
         assert!(validate_settings(&too_many, validate_verify_program).is_err());
 
         // Invalid skill names

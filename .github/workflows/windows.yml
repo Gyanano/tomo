@@ -75,6 +75,12 @@ jobs:
       - run: python scripts/smoke-test.py target/debug/ade-server.exe
         env:
           PYTHONUTF8: 1
+      - name: Start the real engines
+        run: |
+          npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai @earendil-works/pi-coding-agent @deepseek-ai/dsh > /dev/null
+          python scripts/smoke-test.py target/debug/ade-server.exe --engines
+        env:
+          PYTHONUTF8: 1
 
   app:
     runs-on: windows-latest
@@ -97,3 +103,35 @@ jobs:
           name: TOMO-windows-x64
           path: desktop/src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
+      - name: Install and start the app
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe
+          Start-Process $setup /S -Wait
+          $exe = "$env:LOCALAPPDATA\TOMO\TOMO.exe"
+          Get-ChildItem (Split-Path $exe) | Format-Table Name, Length
+          Start-Process $exe
+          Start-Sleep 20
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Shot($name) {
+            $b = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bmp = New-Object Drawing.Bitmap $b.Width, $b.Height
+            [Drawing.Graphics]::FromImage($bmp).CopyFromScreen(0, 0, 0, 0, $bmp.Size)
+            $bmp.Save("$pwd\$name.png")
+          }
+          Shot started
+          Start-Process $exe
+          Start-Sleep 4
+          $all = @(Get-Process TOMO)
+          "windows: " + ($all | % { $_.MainWindowTitle + " " + $_.MainWindowHandle })
+          "ports: " + ((Get-NetTCPConnection -State Listen | ? { $all.Id -contains $_.OwningProcess } | % { $_.LocalAddress + ":" + $_.LocalPort }) -join " ")
+          Get-Content "$HOME\.tomo\logs\tomo.log" -Tail 20
+          if ($all.Count -ne 1) { throw "$($all.Count) copies of TOMO run" }
+          $all[0].CloseMainWindow() | Out-Null
+          Start-Sleep 10
+          if (Get-Process TOMO -ErrorAction SilentlyContinue) { throw "TOMO still runs after its window was closed" }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: "*.png"

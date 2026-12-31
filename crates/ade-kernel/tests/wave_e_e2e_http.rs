@@ -437,6 +437,8 @@ async fn e1_e4_e5_noncode_adoption_commits_wal_and_unlocks_deferred_dag() {
     );
 }
 
+const ALLOWED: &str = if cfg!(windows) { "C:/allowed/repo-a" } else { "/allowed/repo-a" };
+
 #[tokio::test]
 async fn e3_bot_proposal_chat_state_and_confirm_enforces_live_creator_acl() {
     let (_tmp, _repo, state, token, host, origin) = setup_app(49203).await;
@@ -447,7 +449,7 @@ async fn e3_bot_proposal_chat_state_and_confirm_enforces_live_creator_acl() {
     let creator_id = {
         let mut settings = state.settings.write().await;
         let creator = settings.bots.iter_mut().find(|b| b.enabled).unwrap();
-        creator.allowed_repo_paths = vec!["/allowed/repo-a".to_string()];
+        creator.allowed_repo_paths = vec![ALLOWED.to_string()];
         creator.id.clone()
     };
 
@@ -464,8 +466,8 @@ async fn e3_bot_proposal_chat_state_and_confirm_enforces_live_creator_acl() {
                 requested_cap_bits: CapSet::CAP_READ_REPO.0,
                 requested_tier: SandboxTier::NativeLightweight,
                 allowed_repo_paths: vec![
-                    "/allowed/repo-a".to_string(),
-                    "/forbidden/repo-b".to_string(),
+                    ALLOWED.to_string(),
+                    if cfg!(windows) { "C:/forbidden/repo-b" } else { "/forbidden/repo-b" }.to_string(),
                 ],
                 driver_override: None,
             },
@@ -509,7 +511,7 @@ async fn e3_bot_proposal_chat_state_and_confirm_enforces_live_creator_acl() {
     assert_eq!(conf_json["ok"], true);
     let bot_allowlist = conf_json["bot"]["allowed_repo_paths"].as_array().unwrap();
     assert_eq!(bot_allowlist.len(), 1);
-    assert_eq!(bot_allowlist[0].as_str(), Some("/allowed/repo-a"));
+    assert_eq!(bot_allowlist[0].as_str(), Some(ALLOWED));
     let tier = conf_json["bot"]["sandbox_tier"].as_str().unwrap();
     assert!(tier == "native" || tier == "local");
 }

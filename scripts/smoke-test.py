@@ -2,6 +2,7 @@
 """Runs whole tasks through a real server, with a script in place of a paid engine.
 
     python scripts/smoke-test.py path/to/ade-server
+    python scripts/smoke-test.py path/to/ade-server --engines    # start the installed engines
 
 The script is installed with npm like the real engines, so the way TOMO finds and starts programs
 is part of the test. Written for the Windows build; it runs on any system.
@@ -99,7 +100,8 @@ def until(test, limit=60):
 class Server:
     def __init__(self):
         env = dict(os.environ, TOMO_HOME=str(HOME), ADE_DISABLE_SYSTEM_PROXY="1")
-        env["PATH"] = str(BIN) + os.pathsep + env["PATH"]
+        if "--engines" not in sys.argv:
+            env["PATH"] = str(BIN) + os.pathsep + env["PATH"]
         self.log = ROOT / f"server-{time.time():.0f}.log"
         self.process = subprocess.Popen(
             [SERVER, "--repo", str(REPO)], env=env, cwd=ROOT, stdout=open(self.log, "wb"), stderr=subprocess.STDOUT
@@ -176,6 +178,13 @@ BIN = prefix if WINDOWS else prefix / "bin"
 
 server = Server()
 settings = server("GET", "/api/v1/query/settings")
+if "--engines" in sys.argv:
+    for engine, path in sorted(settings["installed_cli_paths"].items()):
+        began = time.time()
+        answer = json.dumps(server("GET", f"/api/v1/models/{engine}?refresh=true"), ensure_ascii=False)
+        print(f"{engine:9} {time.time() - began:4.1f} s  {path}\n          {answer[:400]}")
+    server.process.kill()
+    sys.exit(0)
 settings = settings.get("settings", settings)
 bot = next(b for b in settings["bots"] if b["driver"] == "claude")
 CHANNEL = f"bot:{bot['id']}"

@@ -550,7 +550,7 @@ fn cas_advance_syncs_checked_out_working_tree_and_preserves_dirty_edits() {
         "hello-merged-v1\n"
     );
     assert_eq!(
-        fs::read_to_string(main_repo.join("merged.txt")).unwrap(),
+        fs::read_to_string(main_repo.join("merged.txt")).unwrap().replace('\r', ""),
         "brand new file on disk\n"
     );
     let status = Command::new("git")
@@ -597,7 +597,7 @@ fn cas_advance_syncs_checked_out_working_tree_and_preserves_dirty_edits() {
         cand2.head_oid
     );
     assert_eq!(
-        fs::read_to_string(main_repo.join("app.txt")).unwrap(),
+        fs::read_to_string(main_repo.join("app.txt")).unwrap().replace('\r', ""),
         "human local wip DO NOT CLOBBER\n"
     );
 
@@ -718,7 +718,7 @@ fn cas_advance_syncs_checked_out_working_tree_and_preserves_dirty_edits() {
         PrivateIntegrationRepo::target_head_oid(&split_repo, "refs/heads/main").unwrap(),
         split_cand.head_oid
     );
-    assert_eq!(fs::read_to_string(split_repo.join("app.txt")).unwrap(), "hello\n");
+    assert_eq!(fs::read_to_string(split_repo.join("app.txt")).unwrap().replace('\r', ""), "hello\n");
     assert!(!split_repo.join("split_new.txt").exists());
 
     // Wrong new_oid (HEAD != new_oid) MUST decline sync cleanly.
@@ -744,11 +744,11 @@ fn cas_advance_syncs_checked_out_working_tree_and_preserves_dirty_edits() {
         .unwrap()
     );
     assert_eq!(
-        fs::read_to_string(split_repo.join("app.txt")).unwrap(),
+        fs::read_to_string(split_repo.join("app.txt")).unwrap().replace('\r', ""),
         "after split cas\n"
     );
     assert_eq!(
-        fs::read_to_string(split_repo.join("split_new.txt")).unwrap(),
+        fs::read_to_string(split_repo.join("split_new.txt")).unwrap().replace('\r', ""),
         "created by split cas\n"
     );
     let split_status = Command::new("git")

@@ -4509,7 +4509,8 @@ async fn views_expose_presets_and_settings_expose_cli_paths_and_verify_warnings(
     assert_eq!(saved["settings"]["default_driver"], "agy");
     assert!(saved["warnings"][0].as_str().unwrap().contains("tomo-missing-tool"));
     let (_, reread) = api.call("GET", uri, serde_json::Value::Null).await;
-    assert!(reread["installed_cli_paths"]["agy"].as_str().unwrap().ends_with("/ls"));
+    let shown = reread["installed_cli_paths"]["agy"].as_str().unwrap();
+    assert!(shown.ends_with(if cfg!(windows) { "\\where.exe" } else { "/ls" }), "{shown}");
     assert!(reread["installed_clis"].as_array().unwrap().iter().any(|c| c == "agy"));
 }
 

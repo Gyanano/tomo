@@ -1764,6 +1764,7 @@ export const zhCN: Messages = {
   "settings.tabDevices": "设备",
   "devices.on": "让我的其他设备连接",
   "devices.onHint": "打开后，这台电脑会在局域网和 Tailscale 里等待连接。只有配对过的设备能连上。它们可以和这里的 Bot 聊天、派任务，不能改这里的设置。",
+  "devices.firewallHint": "第一次打开时，Windows 防火墙会询问是否允许 TOMO 接受连接，请选「允许」。",
   "devices.name": "这台设备的名称",
   "devices.paired": "已配对的设备",
   "devices.none": "还没有配对的设备。在一台设备上生成配对码，在另一台上输入。",

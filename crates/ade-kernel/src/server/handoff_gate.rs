@@ -1302,7 +1302,7 @@ mod tests {
         let auth_repo = k.authoritative_repo.clone();
         let wid = k.attempts[&aid].work_item_id;
         let recipe = VerificationRecipe::new(
-            "/bin/sh",
+            ade_proto::os::shell(),
             vec!["-c".to_string(), "test -f ok.txt".to_string()],
             Duration::from_secs(10),
             None,
