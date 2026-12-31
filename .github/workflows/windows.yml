@@ -72,13 +72,20 @@ jobs:
           version: 12
       - run: pnpm --dir web install --frozen-lockfile && pnpm --dir web run build
       - run: cargo build -p ade-kernel --all-features --bin ade-server
-      - run: python scripts/smoke-test.py target/debug/ade-server.exe
+      - run: python -u scripts/smoke-test.py target/debug/ade-server.exe
         env:
           PYTHONUTF8: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
       - name: Start the real engines
+        timeout-minutes: 14
         run: |
-          npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai @earendil-works/pi-coding-agent @deepseek-ai/dsh@latest > /dev/null
-          python scripts/smoke-test.py target/debug/ade-server.exe --engines
+          # One by one, so that a slow package does not hold up the others.
+          for p in @anthropic-ai/claude-code @openai/codex opencode-ai @earendil-works/pi-coding-agent @deepseek-ai/dsh@latest; do
+            timeout 120 npm install -g --no-audit --no-fund "$p" > /dev/null 2>&1 && echo "installed $p" || echo "NOT installed: $p"
+          done
+          python -u scripts/smoke-test.py target/debug/ade-server.exe --engines
         env:
           PYTHONUTF8: 1
 
