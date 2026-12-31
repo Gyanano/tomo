@@ -262,7 +262,7 @@ async fn a_job_without_a_project_runs_in_a_folder_of_its_own() {
     let args = serde_json::json!({ "title": "Compare tools", "prompt": "Research." });
     tools.call("start_task", args).await.unwrap();
     let path = f.run_view(1).await["repo_path"].as_str().unwrap().to_string();
-    assert!(path.ends_with("projects/tomo-jobs"), "{path}");
+    assert!(FsPath::new(&path).ends_with("projects/tomo-jobs"), "{path}");
     let active = f.pool.active_repo_path().await;
     assert_eq!(active, f.projects[0].to_string_lossy(), "the user's project stays in front");
 }

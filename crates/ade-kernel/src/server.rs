@@ -10981,7 +10981,7 @@ fn stage_image_attachments_for_turn(
                     let _ = std::fs::set_permissions(&dst, perms);
                 }
             }
-            let old_path = format!("{}/{fname}", canon_att_dir.display());
+            let old_path = format!("{prefix}{fname}");
             let new_path = dst.to_string_lossy().to_string();
             rewritten = rewritten.replace(&old_path, &new_path);
             staged_any = true;

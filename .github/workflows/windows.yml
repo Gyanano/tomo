@@ -110,6 +110,7 @@ jobs:
           Start-Process $setup /S -Wait
           $exe = "$env:LOCALAPPDATA\TOMO\TOMO.exe"
           Get-ChildItem (Split-Path $exe) | Format-Table Name, Length
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
           Start-Process $exe
           Start-Sleep 20
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -120,6 +121,8 @@ jobs:
             $bmp.Save("$pwd\$name.png")
           }
           Shot started
+          node scripts/windows-ui.mjs '[["models","Models & CLIs"],["security","Runtime & Security"],["devices","Devices"]]'
+          Shot walked
           Start-Process $exe
           Start-Sleep 4
           $all = @(Get-Process TOMO)

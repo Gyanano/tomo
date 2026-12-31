@@ -488,22 +488,17 @@ pub(super) async fn run(pool: RepoPool) {
     let devices = &pool.main_chats.devices;
     let kept = crate::server::parcels_of(&pool.settings_path);
     tokio::task::spawn_blocking(move || kept.tidy());
-    let mut server: Option<tokio::task::JoinHandle<()>> = None;
+    let mut server: Option<(tokio::task::JoinHandle<()>, tokio::sync::watch::Sender<()>)> = None;
     let mut links: BTreeMap<String, (u64, tokio::task::JoinHandle<()>)> = BTreeMap::new();
     while !pool.shutting_down.load(Ordering::SeqCst) {
         let (on, known) = {
             let book = lock(&devices.book);
             (book.on, book.devices.iter().map(|(id, d)| (id.clone(), d.paired_at_ms)).collect::<BTreeMap<_, _>>())
         };
-        server = server.filter(|task| {
-            if !on {
-                task.abort();
-            }
-            on && !task.is_finished()
-        });
+        server = server.filter(|(task, _)| on && !task.is_finished());
         if on && server.is_none() {
             match serve::start(&pool).await {
-                Ok(task) => server = Some(task),
+                Ok(started) => server = Some(started),
                 Err(e) => tracing::error!(error = %e, "cannot listen for other devices"),
             }
         }
@@ -525,10 +520,11 @@ pub(super) async fn run(pool: RepoPool) {
     for id in links.keys() {
         devices.save_seen(id);
     }
-    for (_, task) in links.into_values() {
+    // TOMO ends: nobody waits for open requests any more.
+    if let Some((task, _)) = &server {
         task.abort();
     }
-    if let Some(task) = server {
+    for (_, task) in links.into_values() {
         task.abort();
     }
 }

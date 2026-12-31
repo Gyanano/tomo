@@ -57,6 +57,15 @@ struct Serving {
 }
 
 async fn bind(kept: u16) -> Result<(TcpListener, u16), String> {
+    // Windows keeps a port busy until the last connection from before has ended.
+    if cfg!(windows) && kept > 0 {
+        for _ in 0..40 {
+            match TcpListener::bind(("0.0.0.0", kept)).await {
+                Ok(listener) => return Ok((listener, kept)),
+                Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+            }
+        }
+    }
     let mut last = String::new();
     let usual = FIRST_PORT..FIRST_PORT + PORTS;
     for port in std::iter::once(kept).filter(|p| *p > 0).chain(usual) {
@@ -68,7 +77,10 @@ async fn bind(kept: u16) -> Result<(TcpListener, u16), String> {
     Err(last)
 }
 
-pub(super) async fn start(pool: &RepoPool) -> Result<tokio::task::JoinHandle<()>, String> {
+/// Listens until the sender is dropped. Connections end after the request they are at.
+pub(super) async fn start(
+    pool: &RepoPool,
+) -> Result<(tokio::task::JoinHandle<()>, tokio::sync::watch::Sender<()>), String> {
     let devices = &pool.main_chats.devices;
     let config = tls::server(&devices.identity()?)?;
     let kept = lock(&devices.book).port;
@@ -95,11 +107,17 @@ pub(super) async fn start(pool: &RepoPool) -> Result<tokio::task::JoinHandle<()>
         .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY))
         .with_state(serving)
         .into_make_service_with_connect_info::<Caller>();
-    Ok(tokio::spawn(async move {
+    let (stop, mut stopped) = tokio::sync::watch::channel(());
+    let mut closing = stopped.clone();
+    let task = tokio::spawn(async move {
         let handshakes = Arc::new(tokio::sync::Semaphore::new(MAX_HANDSHAKES));
-        let accepting = async {
+        let accepting = async move {
             loop {
-                let Ok((stream, _)) = tcp.accept().await else {
+                let accepted = tokio::select! {
+                    accepted = tcp.accept() => accepted,
+                    _ = stopped.changed() => return,
+                };
+                let Ok((stream, _)) = accepted else {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 };
@@ -117,15 +135,19 @@ pub(super) async fn start(pool: &RepoPool) -> Result<tokio::task::JoinHandle<()>
                 });
             }
         };
-        tokio::select! {
-            () = accepting => {}
-            done = axum::serve(Listener { ready }, app) => {
-                if let Err(e) = done {
-                    tracing::error!(error = %e, "the listener for devices stopped");
-                }
-            }
+        let serving = axum::serve(Listener { ready }, app).with_graceful_shutdown(async move {
+            let _ = closing.changed().await;
+        });
+        let mut serving = std::pin::pin!(std::future::IntoFuture::into_future(serving));
+        let done = tokio::select! {
+            () = accepting => serving.await,
+            done = &mut serving => done,
+        };
+        if let Err(e) = done {
+            tracing::error!(error = %e, "the listener for devices stopped");
         }
-    }))
+    });
+    Ok((task, stop))
 }
 
 /// The paired device that calls.
