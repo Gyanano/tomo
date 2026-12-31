@@ -193,13 +193,13 @@ async fn macos_seatbelt_enforces_all_5_isolation_boundaries() {
     let mut p_echo = SupervisedProcess::spawn(&sb.prepare(&spec_kport_base).unwrap()).unwrap();
     let echo_stderr = p_echo.take_stderr();
     let echo_status = p_echo.wait_with_timeout(Duration::from_secs(5)).await.unwrap().unwrap();
-    assert_eq!(echo_status.code(), Some(0), "SBPL profile failed syntax check!");
+    let mut said = String::new();
     if let Some(mut err) = echo_stderr {
         use tokio::io::AsyncReadExt;
-        let mut s = String::new();
-        let _ = err.read_to_string(&mut s).await;
-        assert!(!s.contains("sandbox-exec:"), "unexpected sandbox-exec stderr: {s}");
+        let _ = err.read_to_string(&mut said).await;
     }
+    assert_eq!(echo_status.code(), Some(0), "SBPL profile failed syntax check: {said}");
+    assert!(!said.contains("sandbox-exec:"), "unexpected sandbox-exec stderr: {said}");
 
     // Positive control B: writing to /dev/null succeeds inside Seatbelt
     let spec_devnull = CommandSpec {

@@ -70,7 +70,7 @@ import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { ContextRing } from "./ContextRing";
 import { MESSENGER_NAMES } from "./MessengerLinks";
 import { ModelPicker, type UpdateBotModel } from "./ModelPicker";
-import type { RightSidebarTab } from "./RightSidebar";
+import { isTaskTab, type RightSidebarTab } from "./RightSidebar";
 import { RunCard, RunIcon } from "./RunCard";
 import { classifyAssistantChatContent } from "@/lib/noise";
 import {
@@ -1274,7 +1274,7 @@ export function ChatView({
         <div className="flex shrink-0 items-center gap-1">
           <Tip label={t("rightSidebar.tasks")} side="bottom">
             <Button
-              variant={rightPanel === "tasks" ? "secondary" : "ghost"}
+              variant={rightPanel && isTaskTab(rightPanel) ? "secondary" : "ghost"}
               size="icon-sm"
               data-testid="chat-header-tasks-btn"
               className="relative h-8 w-8 shrink-0"
@@ -1305,7 +1305,7 @@ export function ChatView({
             side="bottom"
           >
             <Button
-              variant={rightPanel && rightPanel !== "tasks" ? "secondary" : "ghost"}
+              variant={rightPanel && !isTaskTab(rightPanel) ? "secondary" : "ghost"}
               size="icon-sm"
               data-testid="chat-header-details-btn"
               className="h-8 w-8 shrink-0"

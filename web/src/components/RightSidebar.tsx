@@ -54,7 +54,7 @@ import type {
 } from "@/lib/types";
 import type { ThreadSummary } from "@/lib/selectors";
 import type { SettingsTab } from "@/components/SettingsDialog";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, type TranslationKey } from "@/lib/i18n";
 import {
   BUILTIN_SKILL_SOURCE,
   getAvailableBots,
@@ -82,7 +82,12 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
 
-export type RightSidebarTab = "tasks" | "overview" | "workspace" | "skills" | "diff";
+/** The sidebar shows one of two panels: the tasks of the chat, or who the chat is with. */
+export type RightSidebarTab = "tasks" | "diff" | "overview" | "workspace" | "skills";
+
+export function isTaskTab(tab: RightSidebarTab): boolean {
+  return tab === "tasks" || tab === "diff";
+}
 
 interface RightSidebarProps {
   activeTab: RightSidebarTab;
@@ -476,49 +481,50 @@ export function RightSidebar({
     }
   };
 
+  // Changes belong to a task, so they appear next to the tasks once one is open.
+  const isBot = isBotDm && activeBot !== null;
+  const tabs: Array<[RightSidebarTab, TranslationKey]> = isTaskTab(activeTab)
+    ? activeRunId !== null || activeTab === "diff"
+      ? [
+          ["tasks", "rightSidebar.allTasks"],
+          ["diff", "rightSidebar.diff"],
+        ]
+      : [["tasks", "rightSidebar.tasks"]]
+    : [
+        ["overview", isBot ? "rightSidebar.botHome" : "rightSidebar.overview"],
+        ["skills", "rightSidebar.skills"],
+        ["workspace", isBot ? "rightSidebar.botWorkspace" : "rightSidebar.workspace"],
+      ];
+
   return (
     <aside
       data-testid="right-sidebar"
       className="flex h-full w-full min-w-0 flex-col border-l border-border/60 bg-bg-surface"
     >
-      {/* Tabs + close */}
+      {/* Title or tabs, and close */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5">
-        <Tabs
-          value={activeTab}
-          onValueChange={(v) => onTabChange(v as RightSidebarTab)}
-          className="min-w-0 flex-1"
-        >
-          <TabsList className="h-7 w-full justify-start gap-0.5 rounded-lg bg-muted/70 p-0.5">
-            {(
-              [
-                ["tasks", "rightSidebar.tasks"],
-                [
-                  "overview",
-                  isBotDm && activeBot
-                    ? "rightSidebar.botHome"
-                    : "rightSidebar.overview",
-                ],
-                [
-                  "workspace",
-                  isBotDm && activeBot
-                    ? "rightSidebar.botWorkspace"
-                    : "rightSidebar.workspace",
-                ],
-                ["skills", "rightSidebar.skills"],
-                ["diff", "rightSidebar.diff"],
-              ] as const
-            ).map(([val, labelKey]) => (
-              <TabsTrigger
-                key={val}
-                value={val}
-                data-testid={`right-tab-${val}`}
-                className="h-6 flex-1 rounded-md px-1.5 text-[11px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-sm"
-              >
-                {t(labelKey)}
-              </TabsTrigger>
-            ))}
-          </TabsList>
-        </Tabs>
+        {tabs.length === 1 ? (
+          <h2 className="px-1 text-xs font-semibold text-fg">{t(tabs[0][1])}</h2>
+        ) : (
+          <Tabs
+            value={activeTab}
+            onValueChange={(v) => onTabChange(v as RightSidebarTab)}
+            className="min-w-0 flex-1"
+          >
+            <TabsList className="h-7 w-full justify-start gap-0.5 rounded-lg bg-muted/70 p-0.5">
+              {tabs.map(([val, labelKey]) => (
+                <TabsTrigger
+                  key={val}
+                  value={val}
+                  data-testid={`right-tab-${val}`}
+                  className="h-6 flex-1 rounded-md px-1.5 text-[11px] font-medium data-[state=active]:bg-background data-[state=active]:shadow-sm"
+                >
+                  {t(labelKey)}
+                </TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
+        )}
         <Button
           variant="ghost"
           size="icon-sm"

@@ -99,6 +99,7 @@ import {
 } from "@/lib/models";
 import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
+import { LinearSync } from "./LinearSync";
 import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import {
@@ -2418,6 +2419,7 @@ export function SettingsDialog({
                         ) : null}
                       </div>
                     </div>
+                    <LinearSync token={token} disabled={!canEditServerFields} />
                   </Card>
                   </TabsContent>
                   <TabsContent value="github" className="mt-0">

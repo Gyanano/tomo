@@ -1005,6 +1005,7 @@ export interface ChatRun {
     | string
     | null;
   merged: boolean;
+  ticket?: ChatTicket | null;
   /** `null` when it is not known any more. */
   changed_files: number | null;
   failed_check_by: string | null;
@@ -1052,6 +1053,35 @@ export interface ChatPlan {
   repo_path: string | null;
   project: string | null;
   created_at_ms: number;
+  ticket?: ChatTicket | null;
+  /** It came from Linear. */
+  imported?: boolean;
+}
+
+/** Linear ticket of a task or plan. */
+export interface ChatTicket {
+  id: string;
+  /** Empty until Linear has the ticket. */
+  key: string;
+  url: string;
+}
+
+export interface LinearSyncProject {
+  repo_path: string;
+  /** Name of the project in TOMO. */
+  project: string;
+  synced: boolean;
+  team: string | null;
+  /** Name in brackets before the titles of its tickets. */
+  name: string;
+}
+
+export interface LinearSyncView {
+  connected: boolean;
+  state: "off" | "ok" | "offline" | "login";
+  synced_at_ms: number;
+  teams: Array<{ key: string; name: string }>;
+  projects: LinearSyncProject[];
 }
 
 export interface RunPage {

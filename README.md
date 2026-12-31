@@ -49,6 +49,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode` and `Pi`, or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. Change the model or the whole engine from the message box, and the chat goes on.
 - **A context you can see**: A ring next to the message box shows how full the context is. With Claude Code it also shows how much the system prompt, skills, MCP and the conversation take.
 - **On your phone**: Link a Bot to Feishu or WeChat by scanning a QR code. It is the same main chat. TOMO connects out from your Mac, needs no public address and listens only to the person who scanned. Private chats only for now.
+- **In step with Linear**: Turn it on per project. New tasks and plans become Linear issues, and their state and results follow, signed by the Bot. An open issue with the label `bot:<name>` becomes a planned task of that Bot; TOMO looks once a minute. Bots can search, read and comment on issues, so another computer or a new member can see where a project stands.
 - **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
 - **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
 - **Schedules**: Let a Bot work daily, weekly or at an interval.
@@ -149,12 +150,11 @@ bash scripts/lint-all.sh --strict  # Full pre-push verification including dist f
 
 The goal: TOMO feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order. There are no promised dates.
 
-1. **Two-way Linear sync**: State, progress and results of tasks go to Linear, and issues assigned to a Bot appear as planned tasks. On another computer, or as a new member, you read Linear to know where a project stands.
-2. **Several devices**: Link a Mac and a Windows computer into one group. A Bot keeps one chat and one memory, and its tasks can run on any device. When the usage limit of one device is reached, another takes over.
-3. **Windows**: A worker without a window first, then the desktop app.
-4. **More channels**: Email, Feishu groups, task cards with buttons in Feishu, and files sent to the phone.
-5. **Voice**: Voice input and calls with a Bot.
-6. **Phone app**: Last. Until then, use Feishu and WeChat.
+1. **Several devices**: Link a Mac and a Windows computer into one group. A Bot keeps one chat and one memory, and its tasks can run on any device. When the usage limit of one device is reached, another takes over.
+2. **Windows**: A worker without a window first, then the desktop app.
+3. **More channels**: Email, Feishu groups, task cards with buttons in Feishu, and files sent to the phone.
+4. **Voice**: Voice input and calls with a Bot.
+5. **Phone app**: Last. Until then, use Feishu and WeChat.
 
 ## Status & Contributing
 

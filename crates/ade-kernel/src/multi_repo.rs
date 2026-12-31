@@ -1849,6 +1849,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             put(main_chat::plans::change_plan).delete(main_chat::plans::delete_plan),
         )
         .route("/api/v1/chat/plans/{id}/start", post(main_chat::plans::start_plan))
+        .route("/api/v1/linear", get(main_chat::linear::get_sync).put(main_chat::linear::set_sync))
         // Messengers that a main chat is linked to
         .route("/api/v1/messengers", get(main_chat::im::list_links))
         .route(

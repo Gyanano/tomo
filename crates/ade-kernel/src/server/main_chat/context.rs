@@ -254,6 +254,7 @@ async fn ask_claude(
             trust: if session.tainted { TrustLevel::UntrustedExternal } else { TrustLevel::InternalDerived },
             via: None,
             touched: Arc::default(),
+            outside: Arc::default(),
         },
         cancel: &AtomicBool::new(false),
         channel_id,

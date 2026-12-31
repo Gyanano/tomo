@@ -11,6 +11,7 @@ import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { BotAvatar } from "@/components/BotAvatar";
 import { FailedCheckHint } from "@/components/HandoffCard";
 import { QuestionCard } from "@/components/QuestionCard";
+import { TicketLink } from "@/components/TicketLink";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -83,6 +84,7 @@ export const RunCard = memo(function RunCard({
         <span className="min-w-0 flex-1 truncate text-xs font-semibold text-fg">
           {run.title}
         </span>
+        <TicketLink ticket={run.ticket} />
         <Badge variant="neutral" className="max-w-[45%] truncate text-[10px]">
           {run.project}
         </Badge>

@@ -117,6 +117,16 @@ export async function openExternalLink(
   return true;
 }
 
+/** Opens a Linear or GitHub ticket in the browser of the user. */
+export async function openTicketPage(url: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("open_external_link", { target: url });
+}
+
 export async function listenDesktopMenuEvents(
   handlers: DesktopMenuHandlers,
 ): Promise<() => void> {

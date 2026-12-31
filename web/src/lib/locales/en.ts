@@ -1655,6 +1655,7 @@ export const en = {
   "context.sourceEstimated": "The engine has not reported a number yet. This is estimated from the chat, without the engine's own part. It updates after your next message.",
   "botInfo.pin": "Pin chat",
   "botInfo.more": "More settings",
+  "rightSidebar.allTasks": "All tasks",
   "rightSidebar.tasks": "Tasks",
   "tasks.search": "Search tasks, projects or IDs",
   "tasks.add": "Add a planned task",
@@ -1685,6 +1686,20 @@ export const en = {
   "tasks.noteLabel": "What to do",
   "tasks.notePlaceholder": "Goal, limits and what done means",
   "tasks.startedEvent": "Started the planned task “{name}”",
+
+  // Linear sync
+  "linear.title": "Task sync",
+  "linear.off": "Off",
+  "linear.ok": "In sync",
+  "linear.offline": "Unreachable",
+  "linear.login": "Key not accepted",
+  "linear.hint": "When on, new tasks and plans of the project go to Linear: title, brief, progress and result. Open tickets with a label bot:name become plans of that Bot. Earlier tasks are not sent.",
+  "linear.needsKey": "First enter an API key above, save it and turn on Linear.",
+  "linear.syncProject": "Sync {project}",
+  "linear.name": "Title prefix",
+  "linear.team": "Team",
+  "linear.changeFailed": "The sync setting did not change",
+  "linear.open": "Open {ticket} in the browser",
 
   // Messengers
   "messenger.row": "Chat on your phone",

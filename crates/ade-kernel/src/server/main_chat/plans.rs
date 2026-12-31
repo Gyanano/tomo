@@ -4,8 +4,8 @@ use super::tools::Tools;
 use super::*;
 
 const MAX_PLANS: usize = 300;
-const MAX_TITLE_CHARS: usize = 120;
-const MAX_NOTE_CHARS: usize = 8_000;
+pub(super) const MAX_TITLE_CHARS: usize = 120;
+pub(super) const MAX_NOTE_CHARS: usize = 8_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Plan {
@@ -20,6 +20,17 @@ pub(super) struct Plan {
     #[serde(default)]
     pub(super) project: Option<String>,
     pub(super) created_at_ms: u64,
+    #[serde(default)]
+    pub(super) ticket: Option<linear::Ticket>,
+    /// What Linear was told last.
+    #[serde(default)]
+    pub(super) synced: String,
+    /// It came from Linear.
+    #[serde(default)]
+    pub(super) imported: bool,
+    /// Somebody else than the user wrote it.
+    #[serde(default)]
+    pub(super) outside: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +83,10 @@ pub(super) async fn add(
         repo_path: new.repo_path,
         project,
         created_at_ms: now_ms(),
+        ticket: None,
+        synced: String::new(),
+        imported: false,
+        outside: false,
     };
     data.index.plans.insert(plan.id, plan.clone());
     main.save_index(&mut data)?;
@@ -83,11 +98,14 @@ pub(super) async fn add(
 pub(super) async fn remove(pool: &RepoPool, id: u64) -> Result<bool, String> {
     let main = &pool.main_chats;
     let mut data = main.data.lock().await;
-    let found = data.index.plans.remove(&id).is_some();
+    let found = data.index.plans.remove(&id);
+    if let Some(plan) = &found {
+        main.linear.drop_plan(plan);
+    }
     main.save_index(&mut data)?;
     drop(data);
     main.changed();
-    Ok(found)
+    Ok(found.is_some())
 }
 
 fn bad(e: String) -> HttpError {
@@ -165,6 +183,7 @@ pub(crate) async fn start_plan(
             trust: TrustLevel::HumanAuthored,
             via: None,
             touched: Arc::default(),
+            outside: Arc::default(),
         },
     };
     let task = serde_json::json!({ "task": format!("t{id}") });

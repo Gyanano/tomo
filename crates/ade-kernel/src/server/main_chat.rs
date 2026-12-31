@@ -8,6 +8,7 @@ pub(crate) mod context;
 pub(crate) mod history;
 pub(crate) mod im;
 mod import;
+pub(crate) mod linear;
 pub(crate) mod plans;
 mod runs;
 mod tools;
@@ -26,7 +27,7 @@ use crate::chat::{validate_channel_id, ChatStore, MessageOrigin};
 use crate::multi_repo::RepoPool;
 
 pub(crate) use runs::start_scheduled_task;
-use runs::{RunView, TaskRun};
+use runs::{RunStatus, RunView, TaskRun};
 pub(crate) use tools::{main_chat_mcp_route, main_chat_tool_route};
 
 /// Tasks kept in the index. Older ones that ended move to the archive.
@@ -108,6 +109,17 @@ struct TurnAuth {
     via: Option<im::MessengerKind>,
     /// Tasks started or continued in this turn.
     touched: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// A tool returned words that somebody else wrote.
+    outside: Arc<AtomicBool>,
+}
+
+impl TurnAuth {
+    fn trust(&self) -> TrustLevel {
+        match self.outside.load(Ordering::SeqCst) {
+            true => TrustLevel::UntrustedExternal,
+            false => self.trust,
+        }
+    }
 }
 
 pub struct MainChats {
@@ -125,6 +137,7 @@ pub struct MainChats {
     /// What filled a session when somebody last looked, by session key.
     contexts: std::sync::Mutex<BTreeMap<String, context::Seen>>,
     im: im::Messengers,
+    linear: linear::Linear,
     pub(crate) events: broadcast::Sender<String>,
 }
 
@@ -164,6 +177,7 @@ impl MainChats {
             .unwrap_or_default();
         Self {
             im: im::Messengers::load(&config.join("chats")),
+            linear: linear::Linear::load(&config.join("chats")),
             dir,
             files: home.join("chat-files"),
             data: Mutex::new(Data { chats, index }),
@@ -658,7 +672,7 @@ pub(crate) async fn remember(
 /// Watches the tasks of all main chats until the server stops.
 pub(crate) async fn run(pool: RepoPool) {
     import::import_old_chats(&pool).await;
-    tokio::join!(runs::watch(pool.clone()), im::run(pool));
+    tokio::join!(runs::watch(pool.clone()), linear::run(pool.clone()), im::run(pool));
 }
 
 #[cfg(test)]

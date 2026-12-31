@@ -53,7 +53,7 @@ impl Endpoints {
     }
 }
 
-fn is_local(url: &str) -> bool {
+pub(super) fn is_local(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| u.host_str() == Some("127.0.0.1"))
 }
 
@@ -160,7 +160,7 @@ struct LinkView {
     app_id: Option<String>,
 }
 
-fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -738,6 +738,10 @@ impl Words {
             }
         };
         Self { english }
+    }
+
+    pub(super) fn is_english(self) -> bool {
+        self.english
     }
 
     fn say(self, zh: &'static str, en: &'static str) -> &'static str {

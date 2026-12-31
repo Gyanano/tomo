@@ -9,6 +9,7 @@ import {
 } from "@phosphor-icons/react";
 import { fetchTrackerIssues } from "@/lib/api";
 import { getEnabledBots } from "@/lib/bots";
+import { openTicketPage } from "@/lib/desktop";
 import { useI18n } from "@/lib/i18n";
 import type {
   BotProfile,
@@ -240,9 +241,7 @@ export function ExternalTicketsView({
                       size="icon-sm"
                       className="h-7 w-7"
                       aria-label={t("trackers.openExternal")}
-                      onClick={() =>
-                        window.open(issue.url, "_blank", "noopener,noreferrer")
-                      }
+                      onClick={() => void openTicketPage(issue.url)}
                     >
                       <ArrowSquareOut className="h-3.5 w-3.5" />
                     </Button>

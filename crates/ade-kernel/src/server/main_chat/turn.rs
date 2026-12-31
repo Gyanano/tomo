@@ -300,6 +300,7 @@ async fn run_turn(
 
     let mut previous = main.data.lock().await.index.sessions.get(&key).cloned().unwrap_or_default();
     previous.tainted |= reports.iter().any(|r| r.tainted);
+    let outside = Arc::new(AtomicBool::new(false));
     let touched = Arc::new(std::sync::Mutex::new(Vec::new()));
     let taken = || std::mem::take(&mut *touched.lock().unwrap_or_else(|e| e.into_inner()));
 
@@ -326,6 +327,7 @@ async fn run_turn(
             trust,
             via: origins(messages).next().or(reports.iter().find_map(|r| r.via)),
             touched: touched.clone(),
+            outside: outside.clone(),
         };
         let resume = if fresh { None } else { previous.session.clone() };
         let show_context = fresh || previous.context != context.digest;
@@ -346,7 +348,9 @@ async fn run_turn(
             _ => break,
         }
     }
+    previous.tainted |= outside.load(Ordering::SeqCst);
     if let Some((context, trust)) = home {
+        let trust = if previous.tainted { TrustLevel::UntrustedExternal } else { trust };
         context.record_writes(&bot.id, trust);
     }
 

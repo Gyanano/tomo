@@ -160,7 +160,7 @@ import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
 import { Composer } from "@/components/Composer";
 import { ThreadView } from "@/components/ThreadView";
-import { RightSidebar, type RightSidebarTab } from "@/components/RightSidebar";
+import { isTaskTab, RightSidebar, type RightSidebarTab } from "@/components/RightSidebar";
 import {
   IconRail,
   taskTabs,
@@ -2321,13 +2321,12 @@ export function App() {
   );
 
   /** Shows a task inside its chat, and brings the project of the task to the front. */
-  /** Opens a tab of the right sidebar, or closes the sidebar when the tab is open. */
+  /** Opens a panel of the right sidebar, or closes the sidebar when that panel is open. */
   const handleTogglePanel = useCallback(
     (tab: RightSidebarTab) => {
-      const shown = rightSidebarTab === "tasks" ? "tasks" : "overview";
-      const same = tab === shown;
-      if (!(inspectorOpen && same)) setRightSidebarTab(tab);
-      setInspectorOpen(!(inspectorOpen && same));
+      const shown = inspectorOpen && isTaskTab(rightSidebarTab) === isTaskTab(tab);
+      if (!shown) setRightSidebarTab(tab);
+      setInspectorOpen(!shown);
     },
     [inspectorOpen, rightSidebarTab],
   );

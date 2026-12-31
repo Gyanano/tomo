@@ -9,7 +9,7 @@ const PORT: u16 = 43_211;
 pub(super) struct Fixture {
     pub(super) pool: RepoPool,
     app: Router,
-    projects: Vec<PathBuf>,
+    pub(super) projects: Vec<PathBuf>,
     _tmp: tempfile::TempDir,
 }
 
@@ -124,11 +124,12 @@ impl Fixture {
                 trust,
                 via: None,
                 touched: Arc::default(),
+                outside: Arc::default(),
             },
         }
     }
 
-    async fn run_view(&self, id: u64) -> serde_json::Value {
+    pub(super) async fn run_view(&self, id: u64) -> serde_json::Value {
         let (_, state) = self.call("GET", "/api/v1/chat/state", serde_json::Value::Null).await;
         state["runs"][id.to_string()].clone()
     }
@@ -293,7 +294,7 @@ async fn tools_need_the_token_of_a_running_turn() {
     f.pool.main_chats.tokens.lock().unwrap().insert("live".to_string(), auth);
     let (status, body) = f.call("POST", "/api/v1/internal/main/live/mcp", list).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 14);
 }
 
 #[tokio::test]

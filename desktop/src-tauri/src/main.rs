@@ -1260,10 +1260,16 @@ fn set_dock_badge(window: tauri::WebviewWindow, count: u32) -> Result<(), String
         .map_err(|e| format!("set_badge_count failed: {e}"))
 }
 
-fn resolve_external_link_url(target: &str) -> Option<&'static str> {
+/// A fixed page, or the page of a ticket. Everything else stays closed, because pages of the app show
+/// text that others wrote.
+fn resolve_external_link_url(target: &str) -> Option<&str> {
     match target {
         "linear_api_key" => Some("https://linear.app/settings/api"),
         "github_token" => Some("https://github.com/settings/personal-access-tokens"),
+        url if ["https://linear.app/", "https://github.com/"].iter().any(|h| url.starts_with(h)) => {
+            let safe = |c: char| c.is_alphanumeric() || "-_./:%#".contains(c);
+            (url.len() <= 512 && url.chars().all(safe)).then_some(url)
+        }
         _ => None,
     }
 }
@@ -1613,6 +1619,23 @@ mod tests {
         let filtered = filter_valid_recent_entries_excluding(vec![wb_str, repo_str], &wb);
         assert_eq!(filtered.len(), 1);
         assert!(!is_workbench_path_matching(Path::new(&filtered[0]), &wb));
+    }
+
+    #[test]
+    fn only_ticket_pages_and_known_pages_open() {
+        let opens = |url: &str| resolve_external_link_url(url).is_some();
+        assert!(opens("linear_api_key"));
+        assert!(opens("https://linear.app/acme/issue/ENG-1/修复-login"));
+        assert!(opens("https://github.com/acme/app/issues/7"));
+        for bad in [
+            "https://linear.app.evil.test/x",
+            "http://linear.app/x",
+            "file:///etc/passwd",
+            "https://linear.app/x&calc",
+            "https://linear.app/x\" -a Terminal",
+        ] {
+            assert!(!opens(bad), "{bad}");
+        }
     }
 
     #[test]

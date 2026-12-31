@@ -1,4 +1,5 @@
 import type {
+  LinearSyncView,
   ChatPlan,
   ContextReport,
   RunPage,
@@ -1449,4 +1450,16 @@ export function deletePlan(token: string | null, id: number): Promise<{ ok: bool
 
 export function startPlan(token: string | null, id: number): Promise<{ ok: boolean }> {
   return postJson(`/api/v1/chat/plans/${id}/start`, token, {}, null);
+}
+
+export function fetchLinearSync(token: string | null): Promise<LinearSyncView> {
+  return getJson("/api/v1/linear", undefined, token, null);
+}
+
+/** `team: null` turns the sync of a project off. */
+export function setLinearSync(
+  token: string | null,
+  body: { repo_path: string; team: string | null; name: string },
+): Promise<LinearSyncView> {
+  return putJson("/api/v1/linear", token, body, null);
 }

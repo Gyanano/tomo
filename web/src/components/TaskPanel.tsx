@@ -20,6 +20,7 @@ import { useI18n, type TranslateFn } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { RunIcon, runStatusKey } from "./RunCard";
 import { useSchedule } from "./ScheduleView";
+import { TicketLink } from "./TicketLink";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -201,6 +202,7 @@ export function TaskPanel({
       hint={run.status === "needs_you" ? t(runStatusKey(run)) : undefined}
       active={run.id === activeRunId}
       onClick={() => onOpenRun(run)}
+      action={<TicketLink ticket={run.ticket} />}
     />
   );
 
@@ -263,6 +265,8 @@ export function TaskPanel({
               detail={plan.project ?? undefined}
               onClick={() => setEditing(plan)}
               action={
+                <>
+                <TicketLink ticket={plan.ticket} />
                 <Tip label={t("tasks.start")} side="left">
                   <Button
                     variant="ghost"
@@ -279,6 +283,7 @@ export function TaskPanel({
                     )}
                   </Button>
                 </Tip>
+                </>
               }
             />
           ))}

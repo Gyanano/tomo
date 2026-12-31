@@ -52,6 +52,11 @@ pub(super) struct TaskRun {
     /// When its status last changed.
     #[serde(default)]
     pub(super) updated_at_ms: u64,
+    #[serde(default)]
+    pub(super) ticket: Option<linear::Ticket>,
+    /// What Linear was told last.
+    #[serde(default)]
+    pub(super) synced: String,
 }
 
 /// State of a task for the chat card.
@@ -76,6 +81,7 @@ pub(super) struct RunView {
     pub(super) changed_files: Option<usize>,
     pub(super) failed_check_by: Option<String>,
     pub(super) team: Vec<TeamMember>,
+    pub(super) ticket: Option<linear::Ticket>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -116,6 +122,7 @@ impl TaskRun {
             changed_files: self.changed_files,
             failed_check_by: None,
             team: Vec::new(),
+            ticket: self.ticket.clone().filter(|t| !t.key.is_empty()),
         }
     }
 }
@@ -549,8 +556,8 @@ pub(super) fn plain_report(reports: &[Report]) -> String {
 }
 
 pub(super) struct NewTask {
-    /// ID of the plan that this task carries out.
-    pub(super) plan: Option<u64>,
+    /// Plan that this task carries out. The task keeps its ID and ticket.
+    pub(super) plan: Option<plans::Plan>,
     pub(super) channel_id: String,
     pub(super) bot_id: String,
     pub(super) lead: BotProfile,
@@ -588,11 +595,11 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
     let all = pool.repo_paths().await;
     let main = &pool.main_chats;
     let mut data = main.data.lock().await;
-    let id = match new.plan {
-        Some(id) => id,
+    let (id, ticket, synced) = match new.plan {
+        Some(plan) => (plan.id, plan.ticket, plan.synced),
         None => {
             data.index.next_run += 1;
-            data.index.next_run
+            (data.index.next_run, None, String::new())
         }
     };
     data.index.runs.insert(
@@ -614,6 +621,8 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
             told: String::new(),
             via: new.via,
             updated_at_ms: now_ms(),
+            ticket,
+            synced,
         },
     );
     main.save_index(&mut data)?;
@@ -635,7 +644,7 @@ pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, auth: &Turn
     let mut attempt = (run.work_item_id, run.attempt_id);
     if !queued {
         let session = ArbiterSession::by_setting(state, "main-chat").await;
-        let derived = (auth.trust == TrustLevel::UntrustedExternal).then_some(auth.trust);
+        let derived = (auth.trust() == TrustLevel::UntrustedExternal).then_some(auth.trust());
         let sent = followup_attempt_internal(
             state.clone(),
             run.attempt_id,

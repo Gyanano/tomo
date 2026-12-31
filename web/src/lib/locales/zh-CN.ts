@@ -1631,6 +1631,7 @@ export const zhCN: Messages = {
   "context.sourceEstimated": "还没有引擎报告的数字，这里按聊天内容估算，不含引擎自带的部分。发一条消息后会更新。",
   "botInfo.pin": "置顶聊天",
   "botInfo.more": "更多设置",
+  "rightSidebar.allTasks": "任务列表",
   "rightSidebar.tasks": "任务",
   "tasks.search": "搜索任务、项目或编号",
   "tasks.add": "添加计划任务",
@@ -1661,6 +1662,20 @@ export const zhCN: Messages = {
   "tasks.noteLabel": "要求",
   "tasks.notePlaceholder": "目标、限制，以及怎样算完成",
   "tasks.startedEvent": "已开始计划任务「{name}」",
+
+  // Linear sync
+  "linear.title": "任务同步",
+  "linear.off": "未开启",
+  "linear.ok": "已同步",
+  "linear.offline": "连不上",
+  "linear.login": "密钥无效",
+  "linear.hint": "打开后，这个项目的新任务和计划会写到 Linear：标题、要求、进展和结果。带有 bot:名字 标签的未开始工单，会进入对应 Bot 的计划。以前的任务不会写过去。",
+  "linear.needsKey": "请先在上面填写 API Key，保存并启用 Linear。",
+  "linear.syncProject": "同步 {project}",
+  "linear.name": "标题前缀",
+  "linear.team": "团队",
+  "linear.changeFailed": "同步设置没有改成",
+  "linear.open": "在浏览器中打开 {ticket}",
 
   // Messengers
   "messenger.row": "在手机上聊",
