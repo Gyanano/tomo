@@ -6,8 +6,8 @@ use tower::ServiceExt;
 
 const PORT: u16 = 43_211;
 
-struct Fixture {
-    pool: RepoPool,
+pub(super) struct Fixture {
+    pub(super) pool: RepoPool,
     app: Router,
     projects: Vec<PathBuf>,
     _tmp: tempfile::TempDir,
@@ -35,7 +35,7 @@ fn mock_bot(id: &str, name: &str) -> BotProfile {
 }
 
 /// Two open projects that share their folder name, and two Bots without a real engine.
-async fn fixture() -> Fixture {
+pub(super) async fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let settings = UserSettings {
         bots: vec![mock_bot("bot-a", "Ann"), mock_bot("bot-b", "Ben")],
@@ -78,7 +78,7 @@ async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    async fn call(&self, method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    pub(super) async fn call(&self, method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
         let req = axum::http::Request::builder()
             .method(method)
             .uri(uri)
@@ -93,19 +93,19 @@ impl Fixture {
         (status, serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null))
     }
 
-    async fn say(&self, channel: &str, text: &str) {
+    pub(super) async fn say(&self, channel: &str, text: &str) {
         let uri = format!("/api/v1/chat/channels/{channel}/messages");
         let (status, body) = self.call("POST", &uri, serde_json::json!({ "content": text })).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    async fn messages(&self, channel: &str) -> Vec<ChatMessage> {
+    pub(super) async fn messages(&self, channel: &str) -> Vec<ChatMessage> {
         let data = self.pool.main_chats.data.lock().await;
         let store = data.chats.get(channel);
         store.and_then(|s| s.messages().get(channel)).cloned().unwrap_or_default()
     }
 
-    async fn idle(&self, channel: &str) {
+    pub(super) async fn idle(&self, channel: &str) {
         for _ in 0..400 {
             if !self.pool.main_chats.busy.lock().unwrap().contains(channel) {
                 return;
@@ -115,13 +115,14 @@ impl Fixture {
         panic!("'{channel}' did not become idle");
     }
 
-    fn tools(&self, trust: TrustLevel) -> Tools {
+    pub(super) fn tools(&self, trust: TrustLevel) -> Tools {
         Tools {
             pool: self.pool.clone(),
             auth: TurnAuth {
                 channel_id: "bot:bot-a".to_string(),
                 bot_id: "bot-a".to_string(),
                 trust,
+                via: None,
                 touched: Arc::default(),
             },
         }

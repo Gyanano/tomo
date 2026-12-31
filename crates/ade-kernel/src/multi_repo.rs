@@ -1841,6 +1841,22 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             "/api/v1/chat/attachments/{file}",
             get(main_chat::serve_attachment),
         )
+        // Messengers that a main chat is linked to
+        .route("/api/v1/messengers", get(main_chat::im::list_links))
+        .route(
+            "/api/v1/messengers/{kind}/{bot_id}",
+            put(main_chat::im::change_link).delete(main_chat::im::delete_link),
+        )
+        .route(
+            "/api/v1/messengers/{kind}/{bot_id}/login",
+            get(main_chat::im::login_state)
+                .post(main_chat::im::start_login)
+                .delete(main_chat::im::cancel_login),
+        )
+        .route(
+            "/api/v1/messengers/{kind}/{bot_id}/login/code",
+            post(main_chat::im::send_code),
+        )
         .route(
             "/api/v1/internal/main/{token}/mcp",
             post(main_chat::main_chat_mcp_route),

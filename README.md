@@ -38,6 +38,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 ## Key Features
 
 - **Bot-first workspace (not session sprawl)**: Pin bots, organize teams into drag-and-drop folders and groups, `@mention` bots inline, drop files/images as capsules. Every Bot has one main chat for all projects: it answers there, starts tasks in any project, and reports back.
+- **On your phone**: Link a Bot to **Feishu** or **WeChat** by scanning a QR code. It is the same main chat: ask, start tasks, answer questions, and get results there. TOMO connects out from your Mac, needs no public address, and listens only to the person who scanned.
 - **Bring your own CLIs or APIs**: Use local coding CLIs first (`Claude Code`, `OpenAI Codex`, `Gemini CLI`, `OpenCode`, `Pi`, `Cursor Agent`) or connect direct APIs (`OpenAI`, `Anthropic`, `Gemini`, `DeepSeek`) from one clean settings UI. No mocks, no lock-in.
 - **Autonomous multi-agent execution**: Bots can spawn isolated parallel or relay workers, run cross-model reviews, compare candidate outputs, and produce structured handoffs before asking for approval.
 - **Connectors (MCP) & Issue Trackers**: Configure external **Connectors** (MCP servers), invoke slash skills directly from chat, and connect **Linear** or **GitHub Issues** with one-click API key and token links.
@@ -45,7 +46,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Isolated Git Worktrees & Strict Safety**: Every task runs inside an isolated Git worktree with SQLite WAL persistence, capability/permission ratchets that never escalate silently, and strict per-repository binding.
 - **Formally Verified Microkernel**: Core state transitions, merge linearization, permission monotonicity, and crash recovery are backed by **Lean 4**, **Quint**, **TLA+ / TLC**, and **Kani** proofs in `specs/`.
 - **Extensible Plugin Hub**: Manage extensions from the **Plugin Hub** (enable/disable, inspect declared capabilities, pin up to 3 native icons to the left navigation rail, or launch via `⌘K`). Ships with the **UI Review Workbench** for side-by-side and drag-divider before/after visual comparisons.
-- **Native macOS App & 8 Languages**: Built with Tauri v2, React 19, and strict official `shadcn/ui` components, featuring a custom Bot Avatar Studio and full localization for `en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `es`, `fr`, and `de`.
+- **Native macOS App**: Built with Tauri v2, React 19, and strict official `shadcn/ui` components, featuring a custom Bot Avatar Studio and full localization for `en` and `zh-CN`.
 
 ## Visual Tour
 

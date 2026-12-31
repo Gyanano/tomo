@@ -46,6 +46,9 @@ pub(super) struct TaskRun {
     /// News the user knows about.
     #[serde(default)]
     pub(super) told: String,
+    /// Messenger from which the user last gave the task something to do.
+    #[serde(default)]
+    pub(super) via: Option<im::MessengerKind>,
 }
 
 /// State of a task for the chat card.
@@ -117,6 +120,7 @@ impl TaskRun {
 pub(super) struct Report {
     pub(super) run_id: u64,
     pub(super) tainted: bool,
+    pub(super) via: Option<im::MessengerKind>,
     title: String,
     project: String,
     outcome: String,
@@ -306,6 +310,10 @@ async fn wake_waiting(pool: &RepoPool) {
         waiting.chain(reports).map(|(c, _)| c.clone()).collect()
     };
     for channel in channels {
+        let holds = pool.main_chats.holds.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if holds.get(&channel).is_some_and(|until| Instant::now() < *until) {
+            continue;
+        }
         turn::wake(pool, &channel);
     }
 }
@@ -409,6 +417,7 @@ pub(super) async fn take_reports(pool: &RepoPool, channel_id: &str, ids: &[u64])
         out.push(Report {
             run_id: run.id,
             tainted: snap.tainted,
+            via: run.via,
             title: run.title.clone(),
             project: run.project.clone(),
             outcome: describe(&snap),
@@ -538,6 +547,7 @@ pub(super) struct NewTask {
     pub(super) title: String,
     pub(super) prompt: String,
     pub(super) trust: TrustLevel,
+    pub(super) via: Option<im::MessengerKind>,
 }
 
 /// Creates a task in a project and adds it to the main chat.
@@ -587,6 +597,7 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
             merged: false,
             changed_files: None,
             told: String::new(),
+            via: new.via,
         },
     );
     main.save_index(&mut data)?;
@@ -596,7 +607,7 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
 }
 
 /// Sends words to a task that exists. Returns whether they wait for its next turn.
-pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, trust: TrustLevel) -> Result<bool, String> {
+pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, auth: &TurnAuth) -> Result<bool, String> {
     let entry = pool
         .get_mounted(&run.repo_path)
         .await
@@ -608,7 +619,7 @@ pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, trust: Trus
     let mut attempt = (run.work_item_id, run.attempt_id);
     if !queued {
         let session = ArbiterSession::by_setting(state, "main-chat").await;
-        let derived = (trust == TrustLevel::UntrustedExternal).then_some(trust);
+        let derived = (auth.trust == TrustLevel::UntrustedExternal).then_some(auth.trust);
         let sent = followup_attempt_internal(
             state.clone(),
             run.attempt_id,
@@ -625,6 +636,7 @@ pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, trust: Trus
     let mut data = main.data.lock().await;
     if let Some(kept) = data.index.runs.get_mut(&run.id) {
         (kept.work_item_id, kept.attempt_id) = attempt;
+        kept.via = auth.via;
         if !queued {
             kept.status = RunStatus::Working;
             kept.merged = false;
@@ -667,6 +679,7 @@ pub(crate) async fn start_scheduled_task(
             title: title.to_string(),
             prompt: prompt.to_string(),
             trust: TrustLevel::HumanAuthored,
+            via: None,
         },
     )
     .await?;

@@ -360,6 +360,7 @@ impl Tools {
                     changed_files: snap.changed_files.as_ref().map(Vec::len),
                     // Its past is no news; only what happens from now on is.
                     told: snap.news().to_string(),
+                    via: None,
                 };
                 data.index.runs.insert(id, run);
             }
@@ -479,6 +480,7 @@ impl Tools {
             title,
             prompt,
             trust: self.auth.trust,
+            via: self.auth.via,
         };
         let id = runs::start(&self.pool, &entry, new).await?;
         self.touch(id);
@@ -523,7 +525,7 @@ impl Tools {
             return Err("the message must not be empty or too long".to_string());
         }
         let (run, _) = self.task(&wanted.task).await?;
-        let queued = runs::send(&self.pool, &run, text, self.auth.trust).await?;
+        let queued = runs::send(&self.pool, &run, text, &self.auth).await?;
         self.touch(run.id);
         Ok(serde_json::json!({
             "task": format!("t{}", run.id),

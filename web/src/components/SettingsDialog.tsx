@@ -99,6 +99,7 @@ import {
 } from "@/lib/models";
 import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
+import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import {
   COLLAPSE_TRANSITION,
@@ -796,6 +797,7 @@ export function SettingsDialog({
   const [editingWorkflowId, setEditingWorkflowId] = useState<string | null>(
     null,
   );
+  const messengers = useMessengerLinks(token, open && tab === "team");
   const [editingBotId, setEditingBotId] = useState<string | null>(null);
   const [avatarEditingBotId, setAvatarEditingBotId] = useState<string | null>(
     null,
@@ -3902,6 +3904,15 @@ export function SettingsDialog({
                               />
                             </div>
                           </div>
+
+                          {settings?.bots?.some((b) => b.id === bot.id) && (
+                            <MessengerRow
+                              bot={bot}
+                              links={messengers.links}
+                              token={token}
+                              onChanged={messengers.refresh}
+                            />
+                          )}
 
                           <AnimatePresence initial={false}>
                             {isEditing && (

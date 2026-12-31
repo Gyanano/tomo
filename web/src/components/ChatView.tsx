@@ -15,6 +15,7 @@ import {
   CaretDown,
   CheckCircle,
   Command,
+  DeviceMobile,
   DotsThree,
   PencilSimple,
   Play,
@@ -69,6 +70,7 @@ import { cn, formatClock } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { PermissionPresetMenu } from "./PermissionPresetMenu";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
+import { MESSENGER_NAMES } from "./MessengerLinks";
 import { RunCard, RunIcon } from "./RunCard";
 import { classifyAssistantChatContent } from "@/lib/noise";
 import {
@@ -2416,6 +2418,12 @@ const ChatMessageRow = memo(function ChatMessageRow({
               {relTime}
             </span>
           </div>
+        )}
+        {message.origin && (
+          <span className="flex items-center gap-1 text-[11px] text-muted-foreground">
+            <DeviceMobile className="h-3 w-3" />
+            {t("messenger.from", { app: t(MESSENGER_NAMES[message.origin.via]) })}
+          </span>
         )}
         {isUser ? (
           <RichUserMessage

@@ -193,6 +193,21 @@ pub struct ChatAttachmentRef {
     pub url: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessengerKind {
+    Feishu,
+    Weixin,
+}
+
+/// Where a message of the user was written, if not in the app.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageOrigin {
+    pub via: MessengerKind,
+    /// ID that the messenger gave it.
+    pub message_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: u64,
@@ -227,6 +242,8 @@ pub struct ChatMessage {
     /// Project whose old chat the message comes from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<MessageOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1036,6 +1053,7 @@ impl ChatStore {
             system_event: None,
             runs: Vec::new(),
             project: None,
+            origin: None,
         };
         self.data
             .messages

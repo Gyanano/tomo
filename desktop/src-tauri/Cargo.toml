@@ -27,3 +27,8 @@ nix = { version = "0.31", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"
+
+# macOS 27 refuses to load some macro libraries once they are stripped ("mis-aligned LINKEDIT string
+# pool"). They only run during the build, so their size does not matter.
+[profile.release.build-override]
+strip = false

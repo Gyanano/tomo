@@ -62,7 +62,7 @@
 1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
 2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`、`web/src/plugins/**/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
    - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
-3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 13 处组合实现：
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 14 处组合实现：
    - **UI 迭代审阅工作台「拖动分界线前后对比」**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `Separator` + `ScrollArea` 组合实现；
    - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
    - **多 Bot 群聊 2×2 拼图头像**：由 4 个官方 `Avatar` (`AvatarImage` + `AvatarFallback`) 组合实现；
@@ -75,7 +75,8 @@
    - **提问卡（Bot 提问、现在/以后对比选项、自由输入）**：由官方 `Card` + `ToggleGroup` + `Badge` + `Button` + `Textarea` + `Alert` + `Skeleton` 组合实现；
    - **规则页「偏好」分区（按 Bot 的软偏好、Bot 提议、只读投影路径）**：由官方 `Card` + `Badge` + `Alert` + `Button` + `Select` + `Textarea` + `Label` + `Separator` + `Skeleton` 组合实现；
    - **交付卡 `HandoffCard`（完成卡、拍板卡、卡壳卡、同步卡、自检状态）**：由官方 `Card` + `Badge` + `Button` + `Avatar` 组合实现；
-   - **主聊天任务卡 `RunCard`（任务状态、所属项目、提问、查看任务）**：由官方 `Card` + `Badge` + `Button` + `Avatar` 组合实现，提问部分复用提问卡。
+   - **主聊天任务卡 `RunCard`（任务状态、所属项目、提问、查看任务）**：由官方 `Card` + `Badge` + `Button` + `Avatar` 组合实现，提问部分复用提问卡；
+   - **手机聊天连接 `MessengerLinks`（飞书和微信的扫码连接、连接状态、断开）**：由官方 `Dialog` + `AlertDialog` + `Button` + `Badge` + `Alert` + `Input` + `Label` + `Switch` + `Skeleton` 组合实现，二维码为内核生成的 `data:` 图片。
 4. **本地严格安全策略**：保持零 `innerHTML` / `dangerouslySetInnerHTML`、零外部 CDN/图片源（CSP `img-src 'self' data:`，仅允许内置头像与经魔数校验的本地上传头像）。
 
 ## 五、全局 Lint 与形式化回归门禁

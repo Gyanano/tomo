@@ -353,6 +353,7 @@ mod tests {
             system_event: None,
             runs: Vec::new(),
             project: None,
+            origin: None,
         }
     }
 

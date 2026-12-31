@@ -835,6 +835,44 @@ export interface ChatMessage {
   runs?: number[];
   /** Project whose old chat the message comes from. */
   project?: string;
+  /** Set when the user wrote the message outside the app. */
+  origin?: { via: MessengerKind; message_id: string };
+}
+
+export type MessengerKind = "feishu" | "weixin";
+
+/** Link of a Bot's main chat to a messenger. */
+export interface MessengerLink {
+  kind: MessengerKind;
+  bot_id: string;
+  linked_at_ms: number;
+  /** Results of tasks that were started in the app go there too. */
+  all_reports: boolean;
+  state: "connecting" | "online" | "offline" | "login_expired" | "not_enabled";
+  problem: "refused" | "needs_message" | null;
+  unsent: number;
+  app_id: string | null;
+}
+
+export type MessengerLoginStep =
+  | "waiting"
+  | "scanned"
+  | "needs_code"
+  | "wrong_code"
+  | "connected"
+  | "expired"
+  | "denied"
+  | "already_linked"
+  | "lark_account"
+  | "failed";
+
+export interface MessengerLogin {
+  id: string;
+  step: MessengerLoginStep;
+  /** The QR code as a `data:` address. */
+  qr: string;
+  url: string;
+  expires_at_ms: number;
 }
 
 export type ContextResetCommand = "new" | "clear";

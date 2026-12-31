@@ -104,7 +104,13 @@ async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
     }
     for (n, bot) in speakers.iter().enumerate() {
         let reports = if n == 0 { reports.as_slice() } else { &[] };
-        let outcome = run_turn(pool, &settings, channel_id, bot, &work.messages, reports).await;
+        let mut places: BTreeSet<_> = origins(&work.messages).collect();
+        places.extend(reports.iter().filter_map(|r| r.via));
+        if !reports.is_empty() {
+            places.extend(pool.main_chats.im.wanting_reports(&bot.id));
+        }
+        let outcome =
+            run_turn(pool, &settings, channel_id, bot, &work.messages, reports, &places).await;
         if pool.shutting_down.load(Ordering::SeqCst) {
             // Everything stays waiting, so the next start answers it.
             runs::put_back(pool, channel_id, reports).await;
@@ -114,9 +120,48 @@ async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
             Ok((text, touched)) => (text, touched, None),
             Err((e, touched)) => (String::new(), touched, Some(e)),
         };
+        if !places.is_empty() {
+            let asked: Vec<&str> = work.messages.iter().map(|m| m.content.as_str()).collect();
+            let words = im::Words::pick(&settings, &asked.join("\n"));
+            let answer = spoken_answer(words, &text, reports, !message_ids.is_empty(), !touched.is_empty(), &failure);
+            for place in &places {
+                pool.main_chats.im.post(*place, &bot.id, &answer);
+            }
+        }
         store_answer(pool, channel_id, bot, &message_ids, reports, text, touched, failure).await;
     }
     finish(pool, channel_id, &message_ids).await;
+}
+
+fn origins(messages: &[ChatMessage]) -> impl Iterator<Item = im::MessengerKind> + '_ {
+    messages.iter().filter_map(|m| m.origin.as_ref()).map(|o| o.via)
+}
+
+/// What a messenger is sent for a turn. The app shows more, such as task cards and a retry button.
+fn spoken_answer(
+    words: im::Words,
+    text: &str,
+    reports: &[runs::Report],
+    asked: bool,
+    started: bool,
+    failure: &Option<TurnError>,
+) -> String {
+    let text = strip_turn_trailer(text);
+    match failure {
+        None if !text.trim().is_empty() => text,
+        None if started => words.started().to_string(),
+        None => words.failure("failed").to_string(),
+        Some(e) => {
+            let mut parts = Vec::new();
+            if !reports.is_empty() {
+                parts.push(runs::plain_report(reports));
+            }
+            if asked {
+                parts.push(words.failure(e.reason).to_string());
+            }
+            parts.join("\n\n")
+        }
+    }
 }
 
 /// Marks messages as answered.
@@ -228,6 +273,7 @@ async fn run_turn(
     bot: &BotProfile,
     messages: &[ChatMessage],
     reports: &[runs::Report],
+    places: &BTreeSet<im::MessengerKind>,
 ) -> Outcome {
     let main = pool.main_chats.clone();
     let key = session_key(channel_id, bot);
@@ -277,6 +323,7 @@ async fn run_turn(
             channel_id: channel_id.to_string(),
             bot_id: bot.id.clone(),
             trust,
+            via: origins(messages).next().or(reports.iter().find_map(|r| r.via)),
             touched: touched.clone(),
         };
         let resume = if fresh { None } else { previous.session.clone() };
@@ -286,7 +333,7 @@ async fn run_turn(
             let store = data.chats.get(channel_id);
             build_prompt(&main, store, channel_id, bot, &previous, fresh, messages, reports)
         };
-        let prompt = format!("{open_tasks}{prompt}");
+        let prompt = format!("{open_tasks}{}{prompt}", im::place_note(places));
         let block = if show_context { context.block.as_str() } else { "" };
         previous.context = context.digest.clone();
         let run = Run { pool, settings, bot, auth, cancel: &cancel, channel_id };

@@ -1,4 +1,7 @@
 import type {
+  MessengerKind,
+  MessengerLink,
+  MessengerLogin,
   ApiConnectionTestResult,
   ApiVendorId,
   ApprovalCardData,
@@ -1333,4 +1336,63 @@ async function deleteJsonWithBody<T>(
     throw new ApiError(res.status, text || res.statusText);
   }
   return (await res.json()) as T;
+}
+
+function messengerPath(kind: MessengerKind, botId: string): string {
+  return `/api/v1/messengers/${kind}/${encodeURIComponent(botId)}`;
+}
+
+export function fetchMessengerLinks(
+  token: string | null,
+): Promise<{ links: MessengerLink[] }> {
+  return getJson("/api/v1/messengers", undefined, token, null);
+}
+
+export function setMessengerReports(
+  token: string | null,
+  link: MessengerLink,
+  allReports: boolean,
+): Promise<{ links: MessengerLink[] }> {
+  const body = { all_reports: allReports };
+  return putJson(messengerPath(link.kind, link.bot_id), token, body, null);
+}
+
+export function removeMessengerLink(
+  token: string | null,
+  link: MessengerLink,
+): Promise<{ links: MessengerLink[] }> {
+  return deleteJson(messengerPath(link.kind, link.bot_id), token, null);
+}
+
+export function startMessengerLogin(
+  token: string | null,
+  kind: MessengerKind,
+  botId: string,
+): Promise<MessengerLogin> {
+  return postJson(`${messengerPath(kind, botId)}/login`, token, {}, null);
+}
+
+export function fetchMessengerLogin(
+  token: string | null,
+  kind: MessengerKind,
+  botId: string,
+): Promise<MessengerLogin> {
+  return getJson(`${messengerPath(kind, botId)}/login`, undefined, token, null);
+}
+
+export function sendMessengerCode(
+  token: string | null,
+  kind: MessengerKind,
+  botId: string,
+  code: string,
+): Promise<MessengerLogin> {
+  return postJson(`${messengerPath(kind, botId)}/login/code`, token, { code }, null);
+}
+
+export function cancelMessengerLogin(
+  token: string | null,
+  kind: MessengerKind,
+  botId: string,
+): Promise<{ ok: boolean }> {
+  return deleteJson(`${messengerPath(kind, botId)}/login`, token, null);
 }

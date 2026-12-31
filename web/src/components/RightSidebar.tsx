@@ -68,6 +68,7 @@ import { HandoffCard } from "./HandoffCard";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { InspectorDrawer } from "./InspectorDrawer";
+import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -271,6 +272,10 @@ export function RightSidebar({
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [savingSkill, setSavingSkill] = useState<string | null>(null);
+  const messengers = useMessengerLinks(
+    token,
+    Boolean(activeBot) && activeTab === "overview",
+  );
   const [openingFolder, setOpeningFolder] = useState(false);
   const [editingAvatar, setEditingAvatar] = useState(false);
   const [savingAvatar, setSavingAvatar] = useState(false);
@@ -708,6 +713,12 @@ export function RightSidebar({
                         {t("rightSidebar.openBotFolder")}
                       </Button>
                     </div>
+                    <MessengerRow
+                      bot={activeBot}
+                      links={messengers.links}
+                      token={token}
+                      onChanged={messengers.refresh}
+                    />
                   </Card>
 
                   <BotMemoryCard
