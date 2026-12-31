@@ -282,7 +282,7 @@ pub(in super::super) fn snapshot(pool: &RepoPool, run: &TaskRun, far: &Far) -> S
             snap.merged = false;
             snap.only_note = true;
             snap.note = format!(
-                "It is finished on “{name}”, but its result conflicts here with newer changes in: {}. The other device does not have those, so it cannot solve this. Its commits are in this project as `refs/tomo/far/t{}/heads/…`. Start a task here that merges them, for example with `git fetch <path of the project> 'refs/tomo/far/t{}/*:refs/tomo/theirs/*'`, and close this one with `stop_task`.",
+                "It is finished on “{name}”, but its result conflicts here with newer changes in: {}. The other device does not have those, so it cannot solve this. Its commits are in this project as `refs/tomo/far/t{}/heads/…`. Start a task here that merges them, for example with `git fetch <path of the project> 'refs/tomo/far/t{}/*:refs/tomo/theirs/*'`. As soon as that task is started, close this one with `stop_task`; nobody has to be asked for that.",
                 files.join(", "), run.id, run.id
             );
         }
@@ -292,7 +292,7 @@ pub(in super::super) fn snapshot(pool: &RepoPool, run: &TaskRun, far: &Far) -> S
             snap.merged = false;
             snap.only_note = true;
             snap.note = format!(
-                "It is finished on “{name}”, but together with newer changes here the checks fail. The other device does not have those. Its commits are in this project as `refs/tomo/far/t{}/heads/…`. Start a task here that merges them and fixes this, and close this one with `stop_task`:\n{out}",
+                "It is finished on “{name}”, but together with newer changes here the checks fail. The other device does not have those. Its commits are in this project as `refs/tomo/far/t{}/heads/…`. Start a task here that merges them and fixes what is below. As soon as that task is started, close this one with `stop_task`; nobody has to be asked for that:\n{out}",
                 run.id
             );
         }

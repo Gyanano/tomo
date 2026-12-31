@@ -123,7 +123,7 @@ fn specs() -> serde_json::Value {
         },
         {
             "name": "stop_task",
-            "description": "Stop a task. Only when the user asks for it.",
+            "description": "Stop a task, or close one that is over. Only when the user asks for it, or when TOMO tells you to close it.",
             "inputSchema": { "type": "object", "properties": { "task": task }, "required": ["task"] }
         },
         {
