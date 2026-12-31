@@ -1,6 +1,7 @@
 import { memo, useEffect, useState, type ReactNode } from "react";
 import {
   ArrowCounterClockwise,
+  ArrowsClockwise,
   Brain,
   CalendarBlank,
   Play,
@@ -23,7 +24,7 @@ import type {
   UserSettings,
 } from "@/lib/types";
 import { translateDriver, useI18n, type TranslationKey } from "@/lib/i18n";
-import { formatScheduleKind } from "@/lib/humanize";
+import { formatMoment, formatScheduleKind } from "@/lib/humanize";
 import {
   EFFORT_LABELS,
   formatModelDisplayLabel,
@@ -248,6 +249,21 @@ export const SystemEventCard = memo(function SystemEventCard({
         </Card>
       );
     }
+    case "engine_switched":
+      return (
+        <div data-testid={`system-event-${message.id}`}>
+          <EventDivider>
+            <ArrowsClockwise className="h-3 w-3 shrink-0" />
+            <span>
+              {t(event.exact ? "chat.engineSwitched" : "chat.engineSwitchedGuess", {
+                from: translateDriver(t, event.from),
+                to: translateDriver(t, event.to),
+                time: formatMoment(event.until_ms),
+              })}
+            </span>
+          </EventDivider>
+        </div>
+      );
     case "plan_started":
       return (
         <div data-testid={`system-event-${message.id}`}>

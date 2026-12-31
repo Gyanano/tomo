@@ -2397,6 +2397,7 @@ async fn update_settings(
 
     let has_verify_timeout = raw_val.get("verify_timeout_secs").is_some();
     let has_automation = raw_val.get("automation").is_some();
+    let has_fallback = raw_val.get("fallback").is_some();
     let has_default_preset = raw_val.get("default_permission_preset").is_some();
     let has_extra_writable_dirs = raw_val.get("extra_writable_dirs").is_some();
     let req: UserSettings = serde_json::from_value(raw_val)
@@ -2418,6 +2419,9 @@ async fn update_settings(
         merged.pinned_channel_ids = existing.pinned_channel_ids;
         if !has_verify_timeout {
             merged.verify_timeout_secs = existing.verify_timeout_secs;
+        }
+        if !has_fallback {
+            merged.fallback = existing.fallback.clone();
         }
         if !has_automation {
             merged.automation = existing.automation.clone();
@@ -6833,6 +6837,13 @@ fn spawn_attempt_driver_task(
                 stuck.as_deref().unwrap_or("ended without a result")
             );
             Some((InterruptionReason::TurnTimedOut, None, msg))
+        } else if let Some(notice) = final_message
+            .clone()
+            .filter(|m| final_exit_code == Some(0) && ade_harness::is_quota_notice(m))
+        {
+            // Some engines report a used-up quota as if it were their answer.
+            transport_limit.get_or_insert((notice.clone(), None));
+            Some((InterruptionReason::RateLimited, final_exit_code, notice))
         } else if final_exit_code != Some(0) {
             let msg = format!(
                 "[error] Driver '{}' exited with code {final_exit_code:?}: {final_summary}",
@@ -6893,9 +6904,21 @@ fn spawn_attempt_driver_task(
                 let res = match transport_limit.take() {
                     // An expired login already waits for the human.
                     _ if auth_expired_seen && confirmed_stopped => Ok(()),
-                    Some((limit, retry_after_ms)) if confirmed_stopped => k
-                        .handle_transport_limit(attempt_id, &limit, false, retry_after_ms, ended, ts)
-                        .map(drop),
+                    Some((limit, retry_after_ms)) if confirmed_stopped => {
+                        let limits = crate::limits::Limits::of(&state.settings_path);
+                        match limits.note(&launch.driver_kind, &limit, retry_after_ms, ts) {
+                            // The recovery tick goes on with another engine, or later with this one.
+                            Some(until_ms) => {
+                                let wait = Some(until_ms.saturating_sub(ts));
+                                let reason = InterruptionReason::RateLimited;
+                                let cause = interruption::turn_cause(reason, exit_status, wait, limit);
+                                k.interrupt_attempt(attempt_id, cause, ended, true, ts).map(drop)
+                            }
+                            None => k
+                                .handle_transport_limit(attempt_id, &limit, false, retry_after_ms, ended, ts)
+                                .map(drop),
+                        }
+                    }
                     limit => {
                         let retry_after_ms = limit.and_then(|(_, retry)| retry);
                         let cause =
@@ -7941,7 +7964,7 @@ async fn create_task_internal(
                         let mut derived = Vec::with_capacity(resolved_bots.len());
                         for bot in &resolved_bots {
                             validate_driver_name(&bot.driver)?;
-                            derived.push(bot.driver.clone());
+                            derived.push(engine_now(state, bot).await);
                         }
                         derived
                     }
@@ -8965,7 +8988,7 @@ async fn start_readonly_review_for_attempt_inner(
         None => match resolved_reviewer_bot.as_ref() {
             Some(bot) => {
                 validate_driver_name(&bot.driver)?;
-                bot.driver.clone()
+                engine_now(&state, bot).await
             }
             None => {
                 let coder_driver = existing_meta
@@ -11692,6 +11715,15 @@ fn resolve_channel_driver_and_model(
 
 /// Returns `(model, reasoning_effort)` ONLY when `bot.driver == actual_driver` (R1-08)
 /// so a specialist/reviewer driver override never receives an incompatible model ID.
+/// Engine that works for a Bot now: its own, or the one that stands in while its quota is used up.
+async fn engine_now(state: &AppState, bot: &BotProfile) -> String {
+    let settings = state.settings.read().await;
+    let installed = state.installed_clis.read().await;
+    let limits = crate::limits::Limits::of(&state.settings_path);
+    let stand_in = crate::limits::stand_in(&settings, &installed, &limits, bot, now_ms());
+    stand_in.map_or_else(|| bot.driver.clone(), |b| b.driver)
+}
+
 fn bot_model_for_driver(
     settings: &UserSettings,
     bot_id: Option<&str>,
@@ -11700,11 +11732,14 @@ fn bot_model_for_driver(
     let Some(bot) = bot_id.and_then(|bid| settings.bots.iter().find(|b| b.id == bid)) else {
         return (None, None);
     };
-    if bot.driver.trim() != actual_driver.trim() {
-        return (None, None);
-    }
-    let m = bot.model_override.trim();
-    let e = bot.reasoning_effort.trim();
+    let (m, e) = if bot.driver.trim() == actual_driver.trim() {
+        (bot.model_override.trim(), bot.reasoning_effort.trim())
+    } else {
+        // Another engine may stand in for the one of the Bot, with a model of its own.
+        let stand_in = settings.fallback.chain.iter().find(|f| f.driver == actual_driver.trim());
+        let Some(engine) = stand_in.filter(|_| settings.fallback.enabled) else { return (None, None) };
+        (engine.model.trim(), engine.reasoning_effort.trim())
+    };
     (
         (!m.is_empty()).then(|| m.to_string()),
         (!e.is_empty()).then(|| e.to_string()),

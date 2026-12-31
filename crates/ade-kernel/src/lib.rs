@@ -7,6 +7,7 @@ pub mod contracts;
 pub mod credentials;
 pub mod error;
 pub mod history;
+pub mod limits;
 pub mod logging;
 pub mod merge_queue;
 pub mod memory;

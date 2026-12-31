@@ -952,6 +952,22 @@ impl Kernel {
             .collect()
     }
 
+    /// Root attempts that stopped because the quota of their engine is used up.
+    pub fn limited_attempts(&self, now_ms: u64) -> Vec<InterruptionTarget> {
+        self.attempts
+            .values()
+            .filter(|a| a.parent_attempt_id.is_none())
+            .filter_map(|a| self.current_interruption(a.id))
+            .filter(|f| f.observed.normalized_reason == InterruptionReason::RateLimited)
+            .map(|f| InterruptionTarget {
+                attempt_id: f.attempt_id,
+                interruption_id: f.interruption_id,
+                attempt_epoch: f.attempt_epoch,
+            })
+            .filter(|t| matches!(self.check_resume(*t, true, now_ms), Ok(Ok(()))))
+            .collect()
+    }
+
     /// Turns every cooldown past its absolute deadline into an interruption (B15).
     pub fn expire_cooldowns(&mut self, now_ms: u64) -> Result<Vec<AttemptId>, KernelError> {
         let expired: Vec<AttemptId> = self

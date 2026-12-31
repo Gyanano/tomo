@@ -2,6 +2,7 @@ pub mod api_driver;
 pub mod api_tools;
 pub mod driver;
 pub mod filter;
+mod limit;
 pub mod mcp_hub;
 pub mod sandbox;
 pub mod supervisor;
@@ -31,6 +32,7 @@ pub use driver::{
     DriverRole, GenericStreamParser, HarnessDriver, MockScriptedDriver, OpenCodeDriver, PiDriver,
     SteerOutcome, TurnStartSpec,
 };
+pub use limit::{is_quota_error, is_quota_notice, reset_after_ms};
 pub use filter::{EnvelopeFilter, EnvelopeRejectReason};
 #[cfg(target_os = "macos")]
 pub use sandbox::MacOsSeatbeltSandbox;

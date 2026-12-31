@@ -815,6 +815,27 @@ impl Words {
         self.say("已经开始做了，有结果就告诉你。", "I started. I will tell you the result.")
     }
 
+    /// Which engine answers while the own one of the Bot has no quota.
+    pub(super) fn switched(self, from: &str, to: &str, until_ms: u64, exact: bool) -> String {
+        use chrono::{Local, TimeZone};
+        let at = i64::try_from(until_ms).ok().and_then(|ms| Local.timestamp_millis_opt(ms).single());
+        let time = at.map(|t| {
+            let today = t.date_naive() == Local::now().date_naive();
+            let format = match (today, self.english) {
+                (true, _) => "%H:%M",
+                (false, true) => "%b %-d, %H:%M",
+                (false, false) => "%-m月%-d日 %H:%M",
+            };
+            t.format(format).to_string()
+        });
+        match (time.filter(|_| exact), self.english) {
+            (Some(t), true) => format!("({from} has no quota left until {t}. {to} answers until then.)"),
+            (Some(t), false) => format!("（{from} 的额度用完了，{t} 恢复。在那之前由 {to} 回答。）"),
+            (None, true) => format!("({from} has no quota left. {to} answers for now.)"),
+            (None, false) => format!("（{from} 的额度用完了，暂时由 {to} 回答。）"),
+        }
+    }
+
     pub(super) fn failure(self, reason: &str) -> &'static str {
         match reason {
             "stopped" => self.say("已停止。", "Stopped."),

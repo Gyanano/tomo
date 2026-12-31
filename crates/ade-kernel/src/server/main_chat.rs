@@ -10,6 +10,7 @@ pub(crate) mod im;
 mod import;
 pub(crate) mod linear;
 pub(crate) mod plans;
+pub(crate) mod quota;
 mod runs;
 mod tools;
 mod turn;
@@ -24,6 +25,7 @@ use tokio::sync::{broadcast, Mutex, MutexGuard};
 
 use super::*;
 use crate::chat::{validate_channel_id, ChatStore, MessageOrigin};
+use crate::limits::{self, Limits};
 use crate::multi_repo::RepoPool;
 
 pub(crate) use runs::start_scheduled_task;

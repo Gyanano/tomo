@@ -14,7 +14,7 @@ use axum::extract::{FromRequestParts, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex, RwLock};
@@ -1849,6 +1849,8 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             put(main_chat::plans::change_plan).delete(main_chat::plans::delete_plan),
         )
         .route("/api/v1/chat/plans/{id}/start", post(main_chat::plans::start_plan))
+        .route("/api/v1/limits", get(main_chat::quota::get_limits))
+        .route("/api/v1/limits/{driver}", delete(main_chat::quota::clear_limit))
         .route("/api/v1/linear", get(main_chat::linear::get_sync).put(main_chat::linear::set_sync))
         // Messengers that a main chat is linked to
         .route("/api/v1/messengers", get(main_chat::im::list_links))

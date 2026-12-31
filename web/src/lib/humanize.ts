@@ -488,3 +488,13 @@ export function projectLabel(
   const parent = project.repo_path.split(/[\\/]/).filter(Boolean).at(-2);
   return shared && parent ? `${parent}/${project.name}` : project.name;
 }
+
+/** Clock time today, otherwise with the date. */
+export function formatMoment(atMs: number): string {
+  const at = new Date(atMs);
+  const today = at.toDateString() === new Date().toDateString();
+  const time = { hour: "2-digit", minute: "2-digit" } as const;
+  return today
+    ? at.toLocaleTimeString([], time)
+    : at.toLocaleString([], { month: "short", day: "numeric", ...time });
+}

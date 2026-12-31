@@ -100,6 +100,7 @@ import {
 } from "@/lib/models";
 import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
+import { FallbackChain } from "./FallbackChain";
 import { LinearSync } from "./LinearSync";
 import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
@@ -2600,6 +2601,15 @@ export function SettingsDialog({
 
             {tab === "models" && (
               <div className="flex flex-col gap-4">
+                <FallbackChain
+                  fallback={draft.fallback ?? { enabled: false, chain: [] }}
+                  settings={draft}
+                  installedClis={installedClis}
+                  readyApiProviders={readyApiProviders}
+                  token={token}
+                  disabled={!canEditServerFields}
+                  onChange={(next) => void patchInstant("fallback", next)}
+                />
                 <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-bg-base/50 p-3.5 min-[540px]:grid-cols-2">
                   <div className="flex flex-col gap-1.5">
                     <div className="text-xs font-medium text-fg">

@@ -287,12 +287,22 @@ async fn resume_attempt_inner(
         let d = canonical_driver_id(&d).to_string();
         validate_driver_name(&d)?;
         if d != meta.driver {
+            let own = {
+                let settings = state.settings.read().await;
+                let bot = settings.bots.iter().find(|b| Some(&b.id) == meta.bot_id.as_ref());
+                bot.is_some_and(|b| canonical_driver_id(&b.driver) == d)
+                    || crate::limits::may_stand_in(&settings, &d)
+            };
             meta.driver = d;
             meta.session_id = None;
+            if own {
+                // The Bot goes on, only with another engine.
+            } else {
             meta.bot_id = None;
             meta.bot_name = None;
             meta.bot_role = None;
             meta.bot_avatar = None;
+            }
         }
     }
     let mut op_guard = reserve_attempt_op(&state, aid, AttemptOpState::Starting)?;
@@ -642,6 +652,11 @@ pub(super) fn run_recovery_tick(state: &AppState) {
     } else {
         k.due_self_resumes(ts)
     };
+    let handing_over = state.settings.try_read().is_ok_and(|s| s.fallback.enabled);
+    if handing_over {
+        let waiting = k.limited_attempts(ts);
+        hand_over_limited(state, waiting.into_iter().filter(|t| !due.contains(t)).collect());
+    }
     for target in due {
         let state = state.clone();
         tokio::spawn(async move {
@@ -660,6 +675,43 @@ pub(super) fn run_recovery_tick(state: &AppState) {
             };
             if let Err((_, e)) = resume_attempt(state, req).await {
                 tracing::warn!(attempt_id = target.attempt_id.0, error = %e, "self-resume refused");
+            }
+        });
+    }
+}
+
+/// Goes on with tasks that stopped at a used-up quota, with the engine that can work now. Without
+/// one they wait until the quota is back.
+fn hand_over_limited(state: &AppState, limited: Vec<InterruptionTarget>) {
+    for target in limited {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let Some(launch) = load_launch_note(&state, target.attempt_id).await else { return };
+            let settings = state.settings.read().await.clone();
+            let bot = settings.bots.iter().find(|b| Some(&b.id) == launch.meta.bot_id.as_ref());
+            let Some(bot) = bot.filter(|_| settings.fallback.enabled) else { return };
+            let driver = canonical_driver_id(&engine_now(&state, bot).await).to_string();
+            let limits = crate::limits::Limits::of(&state.settings_path);
+            if driver == launch.meta.driver || limits.until(&driver, now_ms()).is_some() {
+                return;
+            }
+            let line = format!(
+                "[status] The quota of '{}' is used up; '{driver}' goes on",
+                launch.meta.driver
+            );
+            let session = ArbiterSession::by_setting(&state, "setting:fallback").await;
+            let req = ResumeRequest {
+                target,
+                origin: ResumeOrigin::Human(Arc::new(session)),
+                note: None,
+                note_trust: None,
+                driver: Some(driver),
+            };
+            match resume_attempt(state.clone(), req).await {
+                Ok(_) => append_attempt_log(&state, target.attempt_id.0, line).await,
+                Err((_, e)) => {
+                    tracing::warn!(attempt_id = target.attempt_id.0, error = %e, "no engine took over");
+                }
             }
         });
     }

@@ -41,6 +41,7 @@ export function ModelPicker({
   settings,
   installedClis,
   readyApiProviders,
+  without = [],
   disabled,
   onUpdate,
   onCustom,
@@ -50,6 +51,8 @@ export function ModelPicker({
   settings: UserSettings | null;
   installedClis: readonly string[];
   readyApiProviders: readonly string[];
+  /** Engines that are not offered. */
+  without?: readonly string[];
   disabled: boolean;
   onUpdate: UpdateBotModel;
   /** Opens the editor for a model that is not listed. */
@@ -67,12 +70,13 @@ export function ModelPicker({
     const ready = Object.keys(DRIVER_MODEL_PRESETS).filter(
       (driver) =>
         driver === bot.driver ||
-        isBotProviderAvailable(driver, installedClis, readyApiProviders),
+        (!without.includes(driver) &&
+          isBotProviderAvailable(driver, installedClis, readyApiProviders)),
     );
     return ready.sort(
       (a, b) => Number(b === bot.driver) - Number(a === bot.driver),
     );
-  }, [bot.driver, installedClis, readyApiProviders]);
+  }, [bot.driver, installedClis, readyApiProviders, without]);
 
   const pick = (driver: string, model: string) => {
     setOpen(false);

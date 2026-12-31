@@ -1,4 +1,5 @@
 import type {
+  EngineLimit,
   LinearSyncView,
   ChatPlan,
   ContextReport,
@@ -1462,4 +1463,16 @@ export function setLinearSync(
   body: { repo_path: string; team: string | null; name: string },
 ): Promise<LinearSyncView> {
   return putJson("/api/v1/linear", token, body, null);
+}
+
+export function fetchEngineLimits(token: string | null): Promise<{ limits: EngineLimit[] }> {
+  return getJson("/api/v1/limits", undefined, token, null);
+}
+
+/** Lets TOMO use an engine again before the time it noted. */
+export function clearEngineLimit(
+  token: string | null,
+  driver: string,
+): Promise<{ limits: EngineLimit[] }> {
+  return deleteJson(`/api/v1/limits/${encodeURIComponent(driver)}`, token, null);
 }

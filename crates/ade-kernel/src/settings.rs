@@ -628,6 +628,52 @@ pub struct UserSettings {
     pub extra_writable_dirs: Vec<String>,
     #[serde(default)]
     pub automation: AutomationSettings,
+    #[serde(default)]
+    pub fallback: FallbackSettings,
+}
+
+const MAX_FALLBACK_ENGINES: usize = 8;
+
+/// Which engines stand in while the engine of a Bot has used up its quota. Off by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FallbackSettings {
+    pub enabled: bool,
+    /// The first one that can work is taken.
+    pub chain: Vec<FallbackEngine>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FallbackEngine {
+    pub driver: String,
+    /// Empty for the default of the engine.
+    pub model: String,
+    pub reasoning_effort: String,
+}
+
+fn validate_fallback(fallback: &FallbackSettings) -> Result<(), String> {
+    if fallback.chain.len() > MAX_FALLBACK_ENGINES {
+        return Err(format!("fallback.chain takes at most {MAX_FALLBACK_ENGINES} engines"));
+    }
+    let mut seen = BTreeSet::new();
+    for engine in &fallback.chain {
+        let driver = engine.driver.as_str();
+        if driver == "mock" || !ALLOWED_BOT_DRIVERS.contains(&driver) {
+            return Err(format!("fallback.chain has the unknown engine '{driver}'"));
+        }
+        if !seen.insert(driver) {
+            return Err(format!("fallback.chain names '{driver}' twice"));
+        }
+        if engine.model.len() > 200 || engine.model.chars().any(char::is_control) {
+            return Err(format!("fallback.chain has an invalid model for '{driver}'"));
+        }
+        let effort = engine.reasoning_effort.as_str();
+        if !effort.is_empty() && !ALLOWED_REASONING_EFFORTS.contains(&effort) {
+            return Err(format!("fallback.chain has an invalid effort for '{driver}'"));
+        }
+    }
+    Ok(())
 }
 
 /// How much TOMO steers a turn. By default the harness runs the task on its own; TOMO stops it
@@ -858,6 +904,7 @@ impl Default for UserSettings {
             default_permission_preset: default_permission_preset(),
             extra_writable_dirs: Vec::new(),
             automation: AutomationSettings::default(),
+            fallback: FallbackSettings::default(),
         }
     }
 }
@@ -1722,6 +1769,7 @@ pub fn validate_settings(
     settings: &UserSettings,
     recipe_validator: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), String> {
+    validate_fallback(&settings.fallback)?;
     if !ALLOWED_LANGUAGES.contains(&settings.language.as_str()) {
         return Err(format!(
             "invalid language '{}' (expected one of: {})",

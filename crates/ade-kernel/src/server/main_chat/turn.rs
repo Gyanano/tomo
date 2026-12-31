@@ -31,6 +31,8 @@ pub(super) struct TurnError {
     detail: String,
     /// The harness did something before it failed, so the same prompt must not run again unasked.
     acted: bool,
+    /// How long the engine asked to wait.
+    pub(super) wait_ms: Option<u64>,
 }
 
 /// Starts the loop of a channel unless it runs already.
@@ -110,8 +112,9 @@ async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
         if !reports.is_empty() {
             places.extend(pool.main_chats.im.wanting_reports(&bot.id));
         }
-        let outcome =
-            run_turn(pool, &settings, channel_id, bot, &work.messages, reports, &places).await;
+        let (outcome, switched) =
+            run_with_stand_ins(pool, &settings, &installed, channel_id, bot, &work.messages, reports, &places)
+                .await;
         if pool.shutting_down.load(Ordering::SeqCst) {
             // Everything stays waiting, so the next start answers it.
             runs::put_back(pool, channel_id, reports).await;
@@ -124,14 +127,90 @@ async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
         if !places.is_empty() {
             let asked: Vec<&str> = work.messages.iter().map(|m| m.content.as_str()).collect();
             let words = im::Words::pick(&settings, &asked.join("\n"));
-            let answer = spoken_answer(words, &text, reports, !message_ids.is_empty(), !touched.is_empty(), &failure);
+            let mut answer = spoken_answer(words, &text, reports, !message_ids.is_empty(), !touched.is_empty(), &failure);
+            if let Some(ChatSystemEvent::EngineSwitched { from, to, until_ms, exact }) = &switched {
+                let note = words.switched(engine_name(from), engine_name(to), *until_ms, *exact);
+                answer = format!("{note}\n\n{answer}");
+            }
             for place in &places {
                 pool.main_chats.im.post(*place, &bot.id, &answer);
+            }
+        }
+        if let Some(event) = switched {
+            let mut data = pool.main_chats.data.lock().await;
+            if let Ok(store) = pool.main_chats.chat(&mut data, channel_id) {
+                store.append_system_event(channel_id.to_string(), event, String::new(), now_ms());
             }
         }
         store_answer(pool, channel_id, bot, &message_ids, reports, text, touched, failure).await;
     }
     finish(pool, channel_id, &message_ids).await;
+}
+
+/// Runs a turn. When the quota of the engine is used up, the next one of the user's chain takes it
+/// over. Also returns what the chat has to be told about that.
+#[allow(clippy::too_many_arguments)]
+async fn run_with_stand_ins(
+    pool: &RepoPool,
+    settings: &UserSettings,
+    installed: &[String],
+    channel_id: &str,
+    bot: &BotProfile,
+    messages: &[ChatMessage],
+    reports: &[runs::Report],
+    places: &BTreeSet<im::MessengerKind>,
+) -> (Outcome, Option<ChatSystemEvent>) {
+    let limits = Limits::of(&pool.settings_path);
+    let own = canonical_driver_id(&bot.driver).to_string();
+    let mut cut_off = false;
+    loop {
+        let stand_in = limits::stand_in(settings, installed, &limits, bot, now_ms());
+        let speaker = stand_in.as_ref().unwrap_or(bot);
+        let driver = canonical_driver_id(&speaker.driver).to_string();
+        let mut with = settings.clone();
+        if let Some(b) = with.bots.iter_mut().find(|b| b.id == bot.id) {
+            b.clone_from(speaker);
+        }
+        let outcome =
+            run_turn(pool, &with, channel_id, speaker, messages, reports, places, cut_off).await;
+        match &outcome {
+            Err((e, touched)) if e.reason == "rate_limited" => {
+                let noted = limits.note(&driver, &e.detail, e.wait_ms, now_ms());
+                // Tasks that the turn started must not be started again.
+                let again = noted.is_some() && touched.is_empty();
+                if again && limits::stand_in(settings, installed, &limits, bot, now_ms()).is_some() {
+                    cut_off |= e.acted;
+                    continue;
+                }
+            }
+            Ok(_) => limits.clear(&driver),
+            Err(_) => {}
+        }
+        let news = match (&outcome, limits.until(&own, now_ms())) {
+            (Ok(_), Some(until_ms)) if driver != own && limits.tell(&own, channel_id) => {
+                let known = limits.current(now_ms());
+                let exact = known.iter().any(|(d, l)| *d == own && l.exact);
+                Some(ChatSystemEvent::EngineSwitched { from: own, to: driver, until_ms, exact })
+            }
+            _ => None,
+        };
+        return (outcome, news);
+    }
+}
+
+pub(super) fn engine_name(driver: &str) -> &str {
+    match driver {
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "agy" => "Antigravity",
+        "opencode" => "OpenCode",
+        "pi" => "Pi",
+        "openai_api" => "OpenAI API",
+        "anthropic_api" => "Anthropic API",
+        "gemini_api" => "Gemini API",
+        "deepseek_api" => "DeepSeek API",
+        other => other,
+    }
 }
 
 fn origins(messages: &[ChatMessage]) -> impl Iterator<Item = im::MessengerKind> + '_ {
@@ -267,6 +346,7 @@ fn strip_turn_trailer(text: &str) -> String {
 
 type Outcome = Result<(String, Vec<u64>), (TurnError, Vec<u64>)>;
 
+#[allow(clippy::too_many_arguments)]
 async fn run_turn(
     pool: &RepoPool,
     settings: &UserSettings,
@@ -275,6 +355,7 @@ async fn run_turn(
     messages: &[ChatMessage],
     reports: &[runs::Report],
     places: &BTreeSet<im::MessengerKind>,
+    cut_off: bool,
 ) -> Outcome {
     let main = pool.main_chats.clone();
     let key = session_key(channel_id, bot);
@@ -298,7 +379,18 @@ async fn run_turn(
         }
     }));
 
-    let mut previous = main.data.lock().await.index.sessions.get(&key).cloned().unwrap_or_default();
+    let mut previous = {
+        let data = main.data.lock().await;
+        let sessions = &data.index.sessions;
+        let mut own = sessions.get(&key).cloned().unwrap_or_default();
+        // Another engine of this Bot went on with the chat, so this session missed a part of it.
+        let person = format!("{channel_id}|{}|", bot.id);
+        let others = sessions.iter().filter(|(k, _)| k.starts_with(&person) && **k != key);
+        if others.map(|(_, s)| s.seen).max() > Some(own.seen) {
+            own.session = None;
+        }
+        own
+    };
     previous.tainted |= reports.iter().any(|r| r.tainted);
     let outside = Arc::new(AtomicBool::new(false));
     let touched = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -308,6 +400,7 @@ async fn run_turn(
         reason: "failed",
         detail: String::new(),
         acted: false,
+        wait_ms: None,
     });
     let mut home = None;
     let open_tasks = runs::open_tasks(pool, channel_id, reports).await;
@@ -316,7 +409,7 @@ async fn run_turn(
         let context = match BotContext::load(pool, bot) {
             Ok(c) => c,
             Err(e) => {
-                result = Err(TurnError { reason: "start_failed", detail: e, acted: false });
+                result = Err(TurnError { reason: "start_failed", detail: e, acted: false, wait_ms: None });
                 break;
             }
         };
@@ -336,7 +429,8 @@ async fn run_turn(
             let store = data.chats.get(channel_id);
             build_prompt(&main, store, channel_id, bot, &previous, fresh, messages, reports)
         };
-        let prompt = format!("{open_tasks}{}{prompt}", im::place_note(places));
+        let taken_over = if cut_off { CUT_OFF_NOTE } else { "" };
+        let prompt = format!("{taken_over}{open_tasks}{}{prompt}", im::place_note(places));
         let block = if show_context { context.block.as_str() } else { "" };
         previous.context = context.digest.clone();
         let run = Run { pool, settings, bot, auth, cancel: &cancel, channel_id, looks: false };
@@ -387,6 +481,8 @@ async fn run_turn(
         }
     }
 }
+
+const CUT_OFF_NOTE: &str = "<taken_over>\nFrom TOMO: another engine began to answer this and was cut off when its quota ran out. It may have done a part already. Check that before you do something that must not happen twice.\n</taken_over>\n\n";
 
 struct OnDrop<F: FnOnce()>(Option<F>);
 
@@ -563,7 +659,7 @@ impl Run<'_> {
         prompt: &str,
         resume: Option<SessionRef>,
     ) -> Result<TurnResult, TurnError> {
-        let fail = |detail: String| TurnError { reason: "start_failed", detail, acted: false };
+        let fail = |detail: String| TurnError { reason: "start_failed", detail, acted: false, wait_ms: None };
         let main = self.pool.main_chats.clone();
         let driver = canonical_driver_id(&self.bot.driver).to_string();
         let token = generate_session_token();
@@ -693,6 +789,7 @@ impl Run<'_> {
         let mut reason = "failed";
         // Words of the engine about a limit, such as the time when it ends.
         let mut limit = String::new();
+        let mut wait_ms = None;
         let mut acted = false;
         let mut ended: Option<(Option<i32>, String)> = None;
         let mut stuck = None;
@@ -713,9 +810,10 @@ impl Run<'_> {
                             .any(|p| summary.trim_start().starts_with(p));
                         self.show(&summary);
                     }
-                    ActorEvent::RateLimitedOrOffline { auth_expired, reason: words, .. } => {
+                    ActorEvent::RateLimitedOrOffline { auth_expired, reason: words, retry_after_ms } => {
                         reason = if auth_expired { "auth_expired" } else { "rate_limited" };
                         limit = words;
+                        wait_ms = retry_after_ms.or(wait_ms);
                     }
                     ActorEvent::TurnTerminated { exit_code, summary, .. } => {
                         ended = Some((exit_code, summary));
@@ -741,6 +839,11 @@ impl Run<'_> {
             .final_message()
             .or_else(|| handler.verbatim_assistant_output())
             .filter(|t| !t.trim().is_empty());
+        // Some engines report a used-up quota as if it were their answer.
+        let notice = words.clone().filter(|w| ade_harness::is_quota_notice(w));
+        if let (Some((Some(0), _)), Some(detail)) = (&ended, notice) {
+            return Err(TurnError { reason: "rate_limited", detail, acted, wait_ms });
+        }
         match ended {
             Some((Some(0), summary)) => Ok(TurnResult {
                 text: words.unwrap_or(summary),
@@ -750,12 +853,13 @@ impl Run<'_> {
             }),
             Some((_, summary)) => {
                 let detail = if limit.is_empty() { summary } else { limit };
-                Err(TurnError { reason, detail: clip(&detail, 600), acted })
+                Err(TurnError { reason, detail: clip(&detail, 600), acted, wait_ms })
             }
             None => Err(TurnError {
                 reason: if stuck.is_some() { "failed" } else { "stopped" },
                 detail: stuck.map(|why| format!("the turn was stopped: it {why}")).unwrap_or_default(),
                 acted: true,
+                wait_ms: None,
             }),
         }
     }

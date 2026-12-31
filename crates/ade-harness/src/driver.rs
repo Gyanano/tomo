@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ade_proto::{
     ActorEvent, ActorEventEnvelope, AttemptEpoch, AttemptId, HarnessCapabilities,
@@ -26,6 +26,7 @@ pub fn allocate_driver_instance_id() -> u64 {
     NEXT_DRIVER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+use crate::limit::{is_quota_error, reset_after_ms};
 use crate::sandbox::{select_sandbox_strict, CommandSpec, HarnessError, SandboxProvider};
 use crate::supervisor::{ProcessIdentity, SupervisedProcess};
 
@@ -390,8 +391,7 @@ fn classify_rate_limit_or_auth(msg: &str) -> Option<ActorEvent> {
         || has_word_boundary_match(&lower, "rate-limit")
         || has_word_boundary_match(&lower, "rate_limit")
         || has_word_boundary_match(&lower, "too many requests")
-        || lower.contains("usage limit reached")
-        || lower.contains("hit your usage limit")
+        || is_quota_error(msg)
         || has_word_boundary_match(&lower, "http 429")
         || has_word_boundary_match(&lower, "status 429")
         || lower.contains("status: 429")
@@ -402,7 +402,7 @@ fn classify_rate_limit_or_auth(msg: &str) -> Option<ActorEvent> {
     if is_rate_limit {
         return Some(ActorEvent::RateLimitedOrOffline {
             reason: bounded_block(msg, MAX_ERROR_TEXT_BYTES),
-            retry_after_ms: Some(5_000),
+            retry_after_ms: reset_after_ms(msg),
             auth_expired: false,
         });
     }
@@ -700,6 +700,20 @@ pub fn parse_claude_stream_json_events(line: &str) -> (Option<String>, Vec<Actor
                 .or_else(|| val.get("message").and_then(|s| s.as_str()))
                 .unwrap_or("unknown error");
             events.push(classify_error_event(msg));
+        }
+        // Says when the quota is back. The error that follows says it in words.
+        "rate_limit_event" => {
+            let info = &val["rate_limit_info"];
+            let refused = info["status"].as_str() == Some("rejected");
+            if refused && info["isUsingOverage"].as_bool() != Some(true) {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+                let wait = info["resetsAt"].as_u64().map(|at| at.saturating_sub(now) * 1000);
+                events.push(ActorEvent::RateLimitedOrOffline {
+                    reason: "Claude usage limit reached".to_string(),
+                    retry_after_ms: wait.filter(|w| *w > 0),
+                    auth_expired: false,
+                });
+            }
         }
         _ => {}
     }

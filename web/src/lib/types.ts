@@ -909,6 +909,7 @@ export type ChatSystemEvent =
       message_ids: number[];
     }
   | { kind: "plan_started"; title: string }
+  | { kind: "engine_switched"; from: string; to: string; until_ms: number; exact: boolean }
   | { kind: "schedule_started"; name: string };
 
 export type ActionProposalKind =
@@ -1608,6 +1609,22 @@ export interface UserSettings {
   bot_category_map?: Record<string, string>;
   pinned_channel_ids?: string[];
   automation?: AutomationSettings;
+  fallback?: FallbackSettings;
+}
+
+/** Engines that stand in while the engine of a Bot has no quota left, in this order. */
+export interface FallbackSettings {
+  enabled: boolean;
+  chain: Array<{ driver: string; model: string; reasoning_effort: "" | ReasoningEffort }>;
+}
+
+/** An engine whose quota is used up. */
+export interface EngineLimit {
+  driver: string;
+  until_ms: number;
+  /** The engine said when. Otherwise the time is a guess. */
+  exact: boolean;
+  words: string;
 }
 
 /** Mirrors `AutomationSettings` in `crates/ade-kernel/src/settings.rs`. */

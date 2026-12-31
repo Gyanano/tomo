@@ -287,6 +287,15 @@ pub enum ChatSystemEvent {
     ScheduleStarted {
         name: String,
     },
+    /// Another engine answers, because the own one of the Bot has used up its quota.
+    EngineSwitched {
+        from: String,
+        to: String,
+        /// When the own engine is back.
+        until_ms: u64,
+        /// The engine said when. Otherwise the time is a guess.
+        exact: bool,
+    },
     /// The user started a planned task in the task list.
     PlanStarted {
         title: String,
@@ -314,6 +323,7 @@ impl ChatSystemEvent {
             Self::ContextReset { .. }
             | Self::ContextRestored { .. }
             | Self::PlanStarted { .. }
+            | Self::EngineSwitched { .. }
             | Self::ScheduleStarted { .. } => {}
         }
         self

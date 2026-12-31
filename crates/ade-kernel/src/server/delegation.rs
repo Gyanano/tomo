@@ -215,7 +215,7 @@ pub(super) async fn bridge_spawn_workers(
                 canon
             }
             None => match &assignment.bot {
-                Some(bot) => canonical_driver_id(&bot.driver).to_string(),
+                Some(bot) => canonical_driver_id(&engine_now(&bridge.state, bot).await).to_string(),
                 None => bridge.parent_driver_kind.clone(),
             },
         };
@@ -410,7 +410,7 @@ pub(super) async fn bridge_ask_teammate(
     }
     check_bot_repo_allowed(&bot, &bridge.auth_repo)?;
 
-    let answerer_driver = canonical_driver_id(&bot.driver).to_string();
+    let answerer_driver = canonical_driver_id(&engine_now(&bridge.state, &bot).await).to_string();
     validate_driver_name(&answerer_driver).map_err(|(_, msg)| msg)?;
 
     let (asker_trust, work_trust) = {
