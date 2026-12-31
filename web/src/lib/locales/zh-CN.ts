@@ -1804,6 +1804,7 @@ export const zhCN: Messages = {
   "devices.unpairedThere": "对方已取消配对",
   "devices.connecting": "正在连接",
   "devices.chatOff": "「{name}」{state}，暂时不能发消息。",
+  "devices.taskAway": "「{name}」连不上，暂时看不到进度",
   "devices.runsOn": "在「{name}」上运行",
   "devices.answerHere": "直接在这里回复，Bot 会把你的回答带给任务。",
   "devices.orderedBy": "来自{who}，结果会发回去",

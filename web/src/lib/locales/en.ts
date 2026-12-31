@@ -1827,6 +1827,7 @@ export const en = {
   "devices.unpairedThere": "unpaired by the other device",
   "devices.connecting": "connecting",
   "devices.chatOff": "{name}: {state}. Messages cannot be sent now.",
+  "devices.taskAway": "Cannot reach {name}, progress is unknown",
   "devices.runsOn": "Runs on {name}",
   "devices.answerHere": "Just reply here. The Bot passes your answer on to the task.",
   "devices.orderedBy": "From {who}, who gets the result",

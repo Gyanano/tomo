@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from "react";
 import { fetchDevices } from "./api";
-import type { BotProfile, ChatStateResponse, DevicesView, PairedDevice } from "./types";
+import type { BotProfile, ChatRun, ChatStateResponse, DevicesView, PairedDevice } from "./types";
 
 const NOTHING: DevicesView = {
   on: false,
@@ -47,6 +47,20 @@ export function deviceOfChannel(channelId: string): string | null {
   if (!channelId.startsWith("bot:")) return null;
   const at = channelId.lastIndexOf("@");
   return at < 0 ? null : channelId.slice(at + 1);
+}
+
+/** Whether a device cannot be reached. What is known of it is old then. */
+export function isAway(device: PairedDevice): boolean {
+  return device.state === "offline" || device.state === "unpaired";
+}
+
+/** The other device that works on a task, while it cannot be reached. What is known of the task is old then. */
+export function useAwayDevice(run: ChatRun): PairedDevice | null {
+  const { devices } = useDevices();
+  const at = run.lead_bot_id.lastIndexOf("@");
+  if (run.status !== "working" || at < 0) return null;
+  const device = devices.find((d) => d.id === run.lead_bot_id.slice(at + 1));
+  return device && isAway(device) ? device : null;
 }
 
 /** Whether a chat belongs to a device that is not paired any more. */

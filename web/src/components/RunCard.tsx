@@ -4,10 +4,11 @@ import {
   SpinnerGap,
   StopCircle,
   WarningCircle,
+  WifiSlash,
   XCircle,
 } from "@phosphor-icons/react";
 import type { BotProfile, ChatRun } from "@/lib/types";
-import { deviceOfChannel } from "@/lib/devices";
+import { deviceOfChannel, useAwayDevice } from "@/lib/devices";
 import { formatMoment } from "@/lib/humanize";
 import { useI18n, type TranslateFn, type TranslationKey } from "@/lib/i18n";
 import { BotAvatar } from "@/components/BotAvatar";
@@ -61,6 +62,7 @@ function runStatusKey(run: ChatRun): TranslationKey {
 
 export function RunIcon({ run }: { run: ChatRun }) {
   const size = "h-3.5 w-3.5 shrink-0";
+  if (useAwayDevice(run)) return <WifiSlash className={`${size} text-status-warn`} />;
   switch (run.status) {
     case "working":
       return <SpinnerGap className={`${size} animate-spin text-fg-muted`} />;
@@ -92,6 +94,7 @@ export const RunCard = memo(function RunCard({
   onAnswered: () => void;
 }) {
   const { t } = useI18n();
+  const away = useAwayDevice(run);
   const lead = botById.get(run.lead_bot_id) ?? null;
   const asks = run.status === "needs_you" && run.reason === "question";
   return (
@@ -109,7 +112,7 @@ export const RunCard = memo(function RunCard({
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
         <span className="flex min-w-0 items-center gap-1.5">
           <RunIcon run={run} />
-          <span>{runStatusText(run, t)}</span>
+          <span>{away ? t("devices.taskAway", { name: away.name }) : runStatusText(run, t)}</span>
           {run.team.length > 0 && (
             <span className="text-fg-subtle">
               · {t("run.team", { count: run.team.length })}
