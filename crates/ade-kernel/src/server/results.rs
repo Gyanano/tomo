@@ -356,7 +356,7 @@ pub(crate) async fn show(
             }
             diff.truncate(end);
         }
-        let undo = undo_view(&source, &outcome);
+        let undo = undo_view(&source, &kept);
         ResultView {
             undo,
             title: source.title,
@@ -448,9 +448,11 @@ fn landed(source: &Source, outcome: &Outcome) -> Vec<Range> {
     if outcome.landed.is_empty() { source.merged.clone() } else { outcome.landed.clone() }
 }
 
-fn undo_view(source: &Source, outcome: &Outcome) -> Option<UndoView> {
+fn undo_view(source: &Source, kept: &Parcels) -> Option<UndoView> {
     let repo = &source.repos[0];
+    // In this order: when it is no longer running, its outcome is written.
     let now = undoing().get(&source.key).cloned().unwrap_or_default();
+    let outcome = &read(kept, &source.key);
     if outcome.undone.is_none() {
         let ranges = landed(source, outcome);
         let tip = code::default_ref(repo).ok().and_then(|target| code::oid(repo, &target))?;
