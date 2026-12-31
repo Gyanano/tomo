@@ -529,12 +529,15 @@ impl RepoPool {
         // Validate Git readiness and resolve layout in spawn_blocking (outside lifecycle_lock so
         // shutdown never stalls behind slow git/FS init — F-04).
         let repo_for_init = pre_canon.clone();
+        // Tests must not write into the folder of whoever runs them.
+        let tomo_home = self.settings_path.parent().and_then(Path::parent);
+        let tomo_home = tomo_home.filter(|_| cfg!(test)).map(Path::to_path_buf);
         let (layout, canonical_key) = tokio::task::spawn_blocking(move || {
             ensure_git_repo_ready(&repo_for_init, auto_init)
                 .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
             let layout = WorkspaceLayout::resolve(
                 &repo_for_init,
-                None,
+                tomo_home.as_deref(),
                 state_dir_override.as_deref(),
                 workspaces_dir_override.as_deref(),
             )
