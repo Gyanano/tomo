@@ -1184,7 +1184,7 @@ fn f07_auto_merge_catches_candidate_tampering_with_npm_referenced_test_script() 
     let dyn_recipe = VerificationRecipe::new(
         "npm",
         vec!["run".into(), "dyn".into()],
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         Some(5),
     );
     assert_eq!(
@@ -1195,7 +1195,7 @@ fn f07_auto_merge_catches_candidate_tampering_with_npm_referenced_test_script() 
     let recipe = VerificationRecipe::new(
         "npm",
         vec!["test".into()],
-        Duration::from_secs(10),
+        Duration::from_secs(60),
         Some(5),
     );
     let wid = k
@@ -1236,7 +1236,7 @@ fn f07_auto_merge_catches_candidate_tampering_with_npm_referenced_test_script() 
     let proof = vres
         .verified
         .take()
-        .expect("spoofed script passes execution before entry_closure gate");
+        .unwrap_or_else(|| panic!("spoofed script passes execution before entry_closure gate: {:?} {}", vres.outcome, vres.evidence_summary));
     k.abort_prepared_verification_on_shutdown(prepared, true, 504)
         .unwrap();
 

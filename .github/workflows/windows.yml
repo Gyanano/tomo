@@ -110,7 +110,6 @@ jobs:
           Start-Process $setup /S -Wait
           $exe = "$env:LOCALAPPDATA\TOMO\TOMO.exe"
           Get-ChildItem (Split-Path $exe) | Format-Table Name, Length
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
           Start-Process $exe
           Start-Sleep 20
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -121,8 +120,27 @@ jobs:
             $bmp.Save("$pwd\$name.png")
           }
           Shot started
-          node scripts/windows-ui.mjs '[["models","Models & CLIs"],["security","Runtime & Security"],["devices","Devices"]]'
-          Shot walked
+          Add-Type -MemberDefinition @"
+          [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+          [DllImport("user32.dll")] public static extern void mouse_event(int f, int x, int y, int d, int e);
+          [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int how);
+          "@ -Name Win -Namespace Test
+          function Click($x, $y) {
+            [Test.Win]::SetCursorPos($x, $y) | Out-Null
+            [Test.Win]::mouse_event(2, 0, 0, 0, 0); [Test.Win]::mouse_event(4, 0, 0, 0, 0)
+            Start-Sleep 2
+          }
+          function Press($keys) { [Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep 2 }
+          [Test.Win]::ShowWindow((Get-Process TOMO)[0].MainWindowHandle, 3) | Out-Null
+          Start-Sleep 2
+          Shot maximized
+          Click 985 48
+          Shot main
+          Press "^k"
+          Shot palette
+          Press "{ESC}"
+          Press "^,"
+          Shot settings
           Start-Process $exe
           Start-Sleep 4
           $all = @(Get-Process TOMO)
