@@ -1,4 +1,4 @@
-import { CheckCircle, Package, XCircle } from "@phosphor-icons/react";
+import { ArrowUUpLeft, CheckCircle, Package, XCircle } from "@phosphor-icons/react";
 import type { ChatRun, ResultMark } from "@/lib/types";
 import { deviceOfChannel } from "@/lib/devices";
 import { useI18n } from "@/lib/i18n";
@@ -22,12 +22,13 @@ function Mark({
   const results = useResults();
   const shown = sameTask(results.shown, target);
   const parts = [
-    mark.checked === true && t("results.passed"),
+    mark.undone && t("undo.undone"),
+    mark.checked === true && !mark.undone && t("results.passed"),
     mark.checked === false && t("results.notPassed"),
     mark.files > 0 && t("results.fileCount", { count: mark.files }),
   ].filter(Boolean);
   const words = parts.length > 0 ? parts.join(" · ") : t("results.title");
-  const Icon = mark.checked === true ? CheckCircle : mark.checked === false ? XCircle : Package;
+  const Icon = mark.undone ? ArrowUUpLeft : mark.checked === true ? CheckCircle : mark.checked === false ? XCircle : Package;
   const button = (
     <Button
       variant="outline"
@@ -47,11 +48,11 @@ function Mark({
       )}
     >
       <Icon
-        weight={mark.checked === null ? "regular" : "fill"}
+        weight={mark.checked === null || mark.undone ? "regular" : "fill"}
         className={cn(
           "h-3.5 w-3.5 shrink-0",
-          mark.checked === true && "text-status-ok",
-          mark.checked === false && "text-status-danger",
+          !mark.undone && mark.checked === true && "text-status-ok",
+          !mark.undone && mark.checked === false && "text-status-danger",
         )}
       />
       {compact ? (mark.files > 0 ? <span className="tabular-nums">{mark.files}</span> : null) : <span>{words}</span>}
@@ -85,5 +86,5 @@ export function RunResult({ run, compact, className }: {
   // The files of a chat of another device are over there.
   if (deviceOfChannel(run.channel_id)) return null;
   if (run.status !== "done" && checked === null && files === 0) return null;
-  return <Mark target={runTarget(run)} mark={{ checked, files }} compact={compact} className={className} />;
+  return <Mark target={runTarget(run)} mark={{ checked, files, undone: run.undone }} compact={compact} className={className} />;
 }

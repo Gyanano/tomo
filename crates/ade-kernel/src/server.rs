@@ -9901,7 +9901,11 @@ async fn run_verify_merge(
             let said = last_evidence.as_deref().unwrap_or_default();
             let said = said.split_once(", output=\n").map_or(said, |(_, out)| out);
             let check = results::Check::new(&command, ok, said);
-            results::note_for(&state, work_item_id, |o| o.check = Some(check)).await;
+            results::note_for(&state, work_item_id, |o| {
+                o.check = Some(check);
+                o.start_anew();
+            })
+            .await;
         }
 
         let mut backup_ref = None;

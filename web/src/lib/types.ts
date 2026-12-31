@@ -1011,6 +1011,18 @@ export interface ResultMark {
   /** `null` without a check. */
   checked: boolean | null;
   files: number;
+  /** Its work was taken out of the main branch again. */
+  undone?: boolean;
+}
+
+/** How far taking the work of a task out of the main branch is. */
+export interface ResultUndo {
+  undone: boolean;
+  running: boolean;
+  why: "conflict" | "dirty" | "checks" | "gone" | "nothing" | "error" | null;
+  detail: string;
+  /** Why it was not pushed. */
+  unpushed: string | null;
 }
 
 export type ResultFileKind =
@@ -1041,6 +1053,8 @@ export interface TaskResult {
   changed: Array<{ path: string; change: "added" | "changed" | "deleted"; kind: ResultFileKind }>;
   diff: string;
   diff_cut: boolean;
+  /** `null` when nothing in the main branch could be taken out. */
+  undo: ResultUndo | null;
 }
 
 export type RunStatus = "working" | "needs_you" | "done" | "failed" | "stopped";
@@ -1056,6 +1070,8 @@ export interface ChatRun {
   files?: Array<{ name: string; size: number; path: string }>;
   /** How its checks went. `null` without any. */
   checked?: boolean | null;
+  /** The user took its changes out of the main branch again. */
+  undone?: boolean;
   /** `null` when nothing was to be pushed, empty when it worked, else why it did not. */
   push?: string | null;
   channel_id: string;

@@ -358,9 +358,6 @@ export function ChatView({
         proposal.id,
         proposal.repo_path ?? repoPath,
       );
-      toast.success(
-        t("chat.botProposalConfirmed", { name: proposal.specialist.name }),
-      );
       onProposalConfirmed?.();
     } catch (err) {
       toast.error(t("chat.botProposalFailed"), {

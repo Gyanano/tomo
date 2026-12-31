@@ -37,6 +37,7 @@ export function runStatusKey(run: ChatRun): TranslationKey {
       return REASONS[run.reason ?? ""] ?? "run.review";
     case "done":
       // A check-only task counts as merged too, but it changed nothing.
+      if (run.undone) return "run.undone";
       return run.merged && run.changed_files !== 0 ? "run.doneMerged" : "run.done";
     case "failed":
       return "run.failed";

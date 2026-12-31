@@ -96,7 +96,12 @@ import {
 import { SafeMarkdown, stripMarkdown } from "@/components/ai/message";
 import type { RejectTarget } from "./RejectDialog";
 
-type StatusFilter = "all" | "decision" | "working" | "issue";
+type StatusFilter = "needs" | "all" | "decision" | "working" | "issue";
+
+/** What the user has to look at. The rest goes on by itself or is over. */
+function needsUser(entry: ActivityEntry): boolean {
+  return entry.category === "decision" || entry.category === "issue" || isPinnedEntry(entry);
+}
 
 interface ActivityEntry {
   key: string;
@@ -520,7 +525,7 @@ export function InboxView({
   } = activity;
   const [botFilter, setBotFilter] = useState<string>("all");
   const [unreadOnly, setUnreadOnly] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("needs");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -551,7 +556,7 @@ export function InboxView({
     return visibleEntries.filter((entry) => {
       if (botFilter !== "all" && entry.bot.id !== botFilter) return false;
       if (unreadOnly && !entry.isUnread) return false;
-      if (statusFilter !== "all" && entry.category !== statusFilter) {
+      if (statusFilter === "needs" ? !needsUser(entry) : statusFilter !== "all" && entry.category !== statusFilter) {
         return false;
       }
       if (q) {
@@ -585,7 +590,7 @@ export function InboxView({
                 className="h-auto p-0 hover:bg-transparent"
                 onClick={() =>
                   setStatusFilter((prev) =>
-                    prev === "decision" ? "all" : "decision",
+                    prev === "decision" ? "needs" : "decision",
                   )
                 }
                 aria-pressed={statusFilter === "decision"}
@@ -668,6 +673,7 @@ export function InboxView({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value="needs">{t("inbox.filterNeeds")}</SelectItem>
                 <SelectItem value="all">{t("inbox.filterAll")}</SelectItem>
                 <SelectItem value="decision">
                   {t("inbox.filterDecision")}
@@ -751,10 +757,15 @@ export function InboxView({
       <ScrollArea className="min-h-0 flex-1">
         <div className="mx-auto flex w-full max-w-3xl flex-col gap-1.5 px-2 py-4 sm:px-4">
           {filteredEntries.length === 0 ? (
-            <div className="py-16 text-center text-xs text-fg-subtle">
-              {visibleEntries.length === 0
+            <div className="flex flex-col items-center gap-3 py-16 text-center text-xs text-fg-subtle">
+              {visibleEntries.length === 0 || (statusFilter === "needs" && !searchQuery && botFilter === "all" && !unreadOnly)
                 ? t("inbox.allClear")
                 : t("inbox.emptyFiltered")}
+              {statusFilter === "needs" && visibleEntries.length > 0 && (
+                <Button variant="outline" size="sm" type="button" onClick={() => setStatusFilter("all")}>
+                  {t("inbox.showAll", { count: visibleEntries.length })}
+                </Button>
+              )}
             </div>
           ) : (
             filteredEntries.map((entry) => {
@@ -1181,9 +1192,6 @@ export function AutonomyProposalActions({
             },
         repoPath,
       );
-      toast.success(
-        t(action === "confirm" ? "prefs.toastCreated" : "prefs.toastRejected"),
-      );
       await onDecided?.();
     } catch (err) {
       toast.error(t("prefs.toastFailed"), {
@@ -1267,7 +1275,6 @@ export function MergeReconcileCard({
         },
         repoPath,
       );
-      toast.success(t("mergeReconcile.toastResolved"));
       await onDecided?.();
     } catch (err) {
       toast.error(t("rules.toastFailed"), {

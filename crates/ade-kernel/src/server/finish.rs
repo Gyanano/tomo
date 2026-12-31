@@ -189,7 +189,11 @@ fn sync_with_target(c: &Candidate) -> Result<Vec<String>, String> {
 async fn note_range(state: &AppState, c: &Candidate) {
     let read = |name: &str| git_stdout(&c.ws, GitOpClass::ReadOnly, &["rev-parse", name]).ok();
     if let (Some(base), Some(head)) = (read("FETCH_HEAD"), read("HEAD")) {
-        results::note_for(state, c.work_item_id, |o| o.range = Some((base, head))).await;
+        results::note_for(state, c.work_item_id, |o| {
+            o.range = Some((base, head));
+            o.start_anew();
+        })
+        .await;
     }
 }
 

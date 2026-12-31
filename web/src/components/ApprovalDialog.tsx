@@ -9,10 +9,9 @@ import {
   Timer,
   XCircle,
 } from "@phosphor-icons/react";
-import { toast } from "sonner";
 import type { ApprovalCardData, ApprovalTier } from "@/lib/types";
 import { getApprovalCard, sendCommand } from "@/lib/api";
-import { useI18n, type TranslationKey } from "@/lib/i18n";
+import { useI18n } from "@/lib/i18n";
 import {
   humanizeActionClass,
   humanizeAuthorizationError,
@@ -40,12 +39,6 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 
 const HOUR_MS = 60 * 60 * 1000;
-
-const DONE_TEXT: Record<ApprovalTier, TranslationKey> = {
-  Once: "toast.approved",
-  Session: "approval.toastSession",
-  Always: "approval.toastAlways",
-};
 
 export interface ApprovalTarget {
   attemptId: number;
@@ -131,7 +124,6 @@ export function ApprovalDialog({
         },
         repoPath,
       );
-      toast.success(t(DONE_TEXT[tier]));
       onClose();
       await onDecided();
     } catch (err) {

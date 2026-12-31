@@ -250,7 +250,19 @@ try:
             refused = server("GET", RESULT.replace("results?", "results/content?") + "&" + urllib.parse.urlencode({"path": bad}))
             check(f"another file cannot be read ({bad})", refused.get("error") == 404, str(refused))
         mark = server("GET", "/api/v1/query/views").get("results", {}).get(str(run["work_item_id"]))
-        check("cards know about the result", mark == {"checked": True, "files": 2} and (done.get("checked"), len(done["files"])) == (True, 2), str(mark))
+        check("cards know about the result", mark == {"checked": True, "files": 2, "undone": False} and (done.get("checked"), len(done["files"])) == (True, 2), str(mark))
+        def undo(**options):
+            print("      ", server("POST", "/api/v1/results/undo", {"run": run["id"], **options}))
+            return until(lambda: (u := server("GET", RESULT)["undo"]) and not u["running"] and u, 60)
+        gone = undo()
+        check("the user can undo the merge", bool(gone) and gone["undone"] and not (REPO / "index.js").exists() and (REPO / "说明.md").read_bytes().count(b"\n") == 1, str(gone))
+        check("the card knows of it", bool(until(lambda: server.last_run().get("undone"), 10)))
+        back = undo(redo=True)
+        check("and bring it back", bool(back) and not back["undone"] and (REPO / "index.js").exists() and (REPO / "说明.md").read_bytes() == text, str(back))
+        (REPO / "index.js").write_text("module.exports = 2;\n")
+        dirty = undo()
+        check("open changes of the user are left alone", bool(dirty) and dirty["why"] == "dirty" and "2" in (REPO / "index.js").read_text(), str(dirty))
+        git("checkout", "--", "index.js")
         check("Git sees no open changes", git("status", "--short") == "", git("status", "--short"))
 
     for what in ("stopping a task", "killing TOMO"):

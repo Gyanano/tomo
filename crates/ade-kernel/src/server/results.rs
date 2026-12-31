@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-use ade_proto::{AttemptId, GitOpClass, WorkItemId};
+use ade_proto::{AttemptId, GitOpClass, KernelDomainEvent, WorkItemId};
 use ade_workspace::{git_stdout, run_safe_git};
 use axum::body::Body;
 use axum::extract::{Query, State};
@@ -16,6 +16,7 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use super::main_chat::{self, results_of_run};
+use super::code::{self, Range, Reversed};
 use super::parcels::{Item, Parcels};
 use super::{now_ms, parcels_of, result_key, AppState};
 use crate::multi_repo::RepoPool;
@@ -51,10 +52,36 @@ pub(super) struct Outcome {
     pub(super) check: Option<Check>,
     /// The commits around the work of the task.
     #[serde(default)]
-    pub(super) range: Option<(String, String)>,
+    pub(super) range: Option<Range>,
     /// Closing words of the Bot.
     #[serde(default)]
     pub(super) words: String,
+    /// What its work moved the default branch from and to, where the project does not know it.
+    #[serde(default)]
+    pub(super) landed: Vec<Range>,
+    /// Set while its work is taken out of the default branch.
+    #[serde(default)]
+    pub(super) undone: Option<Range>,
+    /// Why taking it out was not pushed.
+    #[serde(default)]
+    pub(super) unpushed: Option<String>,
+}
+
+impl Outcome {
+    /// For new work in the project itself, which notes what is merged.
+    pub(super) fn start_anew(&mut self) {
+        self.landed.clear();
+        self.undone = None;
+        self.unpushed = None;
+    }
+
+    /// For new work that came from another device.
+    pub(super) fn landed_again(&mut self, range: Range) {
+        if self.undone.is_some() {
+            self.start_anew();
+        }
+        self.landed.push(range);
+    }
 }
 
 /// What a card says about the result of a task.
@@ -63,6 +90,8 @@ pub struct ResultMark {
     /// `None` without a check.
     pub checked: Option<bool>,
     pub files: usize,
+    /// Its work was taken out of the default branch again.
+    pub undone: bool,
 }
 
 fn outcome_dir(kept: &Parcels) -> PathBuf {
@@ -106,23 +135,25 @@ pub(super) async fn note_words(state: &AppState, attempt: AttemptId) {
 }
 
 pub(super) fn mark(kept: &Parcels, key: &str) -> ResultMark {
-    type Known = HashMap<PathBuf, (SystemTime, Option<bool>)>;
+    type Known = HashMap<PathBuf, (SystemTime, Option<bool>, bool)>;
     /// Views ask for all marks again and again, and the files seldom change.
     static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
     let path = outcome_dir(kept).join(format!("{key}.json"));
-    let checked = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|at| {
+    let seen = std::fs::metadata(&path).and_then(|m| m.modified()).ok().map(|at| {
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         let known = known.get_or_insert_with(HashMap::new);
         match known.get(&path) {
-            Some((then, checked)) if *then == at => *checked,
+            Some((then, checked, undone)) if *then == at => (*checked, *undone),
             _ => {
-                let checked = read(kept, key).check.map(|c| c.ok);
-                known.insert(path.clone(), (at, checked));
-                checked
+                let outcome = read(kept, key);
+                let (checked, undone) = (outcome.check.map(|c| c.ok), outcome.undone.is_some());
+                known.insert(path.clone(), (at, checked, undone));
+                (checked, undone)
             }
         }
     });
-    ResultMark { checked, files: kept.list(key).len() }
+    let (checked, undone) = seen.unwrap_or_default();
+    ResultMark { checked, files: kept.list(key).len(), undone }
 }
 
 /// Marks of the tasks of a project that have something to show: `items` tells which are done.
@@ -186,7 +217,9 @@ pub(super) struct Source {
     /// Projects that may have the commits, the best one first.
     pub(super) repos: Vec<PathBuf>,
     /// For tasks from before results were kept.
-    pub(super) range: Option<(String, String)>,
+    pub(super) range: Option<Range>,
+    /// What the project notes about merging it.
+    pub(super) merged: Vec<Range>,
     /// Its number in the chats.
     pub(super) run: Option<u64>,
     /// What the device tells on which it ran.
@@ -196,7 +229,7 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn new(title: &str, key: String, repo: PathBuf) -> Self {
-        Self { title: title.to_string(), key, repos: vec![repo], range: None, run: None, check: None, words: String::new() }
+        Self { title: title.to_string(), key, repos: vec![repo], range: None, merged: Vec::new(), run: None, check: None, words: String::new() }
     }
 }
 
@@ -219,6 +252,11 @@ pub(super) async fn of_item(pool: &RepoPool, repo: &str, item: u64) -> Option<So
     let repo = k.authoritative_repo.to_string_lossy().into_owned();
     let mut source = Source::new(&work.title, result_key(&repo, item), k.authoritative_repo.clone());
     source.repos.extend(workspace.map(Path::to_path_buf));
+    let of_task = |a: AttemptId| k.attempts.get(&a).is_some_and(|a| a.work_item_id == work.id);
+    source.merged = k.event_log().iter().filter(|e| e.attempt_id.is_some_and(of_task)).filter_map(|e| match &e.payload {
+        KernelDomainEvent::MergeCasCommitted { old_oid, new_oid, .. } => Some((old_oid.clone(), new_oid.clone())),
+        _ => None,
+    }).collect();
     source.range = attempt.and_then(|a| Some((a.base_oid.clone()?, a.candidate_oid.clone()?)));
     Some(source)
 }
@@ -252,6 +290,8 @@ pub(crate) struct ResultView {
     changed: Vec<Changed>,
     diff: String,
     diff_cut: bool,
+    /// `None` when there is nothing in the default branch that could be taken out.
+    undo: Option<UndoView>,
 }
 
 fn has(repo: &Path, commit: &str) -> bool {
@@ -260,7 +300,8 @@ fn has(repo: &Path, commit: &str) -> bool {
 
 /// The project that has both commits, and the commits.
 fn commits(source: &Source, outcome: &Outcome) -> Option<(PathBuf, String, String)> {
-    let known = [outcome.range.clone(), source.range.clone()].into_iter().flatten();
+    let merged = source.merged.last().cloned();
+    let known = [merged, outcome.range.clone(), source.range.clone()].into_iter().flatten();
     known.into_iter().find_map(|(base, head)| {
         let repo = source.repos.iter().find(|r| has(r, &base) && has(r, &head))?;
         Some((repo.clone(), base, head))
@@ -315,7 +356,9 @@ pub(crate) async fn show(
             }
             diff.truncate(end);
         }
+        let undo = undo_view(&source, &outcome);
         ResultView {
+            undo,
             title: source.title,
             run: source.run,
             words: if outcome.words.is_empty() { source.words } else { outcome.words },
@@ -379,6 +422,119 @@ pub(crate) async fn content(
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(bytes))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+/// How far taking the work of a task out of the default branch is.
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct UndoView {
+    undone: bool,
+    running: bool,
+    /// Why it did not work: `conflict`, `dirty`, `checks`, `gone`, `nothing` or `error`.
+    why: Option<&'static str>,
+    detail: String,
+    /// Why it was not pushed.
+    unpushed: Option<String>,
+}
+
+/// Tasks whose work is being taken out or brought back, and those for which that failed.
+static UNDOING: Mutex<BTreeMap<String, UndoView>> = Mutex::new(BTreeMap::new());
+
+fn undoing() -> std::sync::MutexGuard<'static, BTreeMap<String, UndoView>> {
+    UNDOING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the work of a task moved the default branch from and to.
+fn landed(source: &Source, outcome: &Outcome) -> Vec<Range> {
+    if outcome.landed.is_empty() { source.merged.clone() } else { outcome.landed.clone() }
+}
+
+fn undo_view(source: &Source, outcome: &Outcome) -> Option<UndoView> {
+    let repo = &source.repos[0];
+    let now = undoing().get(&source.key).cloned().unwrap_or_default();
+    if outcome.undone.is_none() {
+        let ranges = landed(source, outcome);
+        let tip = code::default_ref(repo).ok().and_then(|target| code::oid(repo, &target))?;
+        if ranges.is_empty() || !ranges.iter().all(|(_, to)| code::contains(repo, &tip, to)) {
+            return None;
+        }
+    }
+    Some(UndoView { undone: outcome.undone.is_some(), unpushed: outcome.unpushed.clone(), ..now })
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Undo {
+    #[serde(flatten)]
+    target: Target,
+    /// Brings the work back instead.
+    #[serde(default)]
+    redo: bool,
+    /// Does not care whether the checks pass.
+    #[serde(default)]
+    force: bool,
+}
+
+/// Starts to take the work of a task out of the default branch. The checks run first, so the page
+/// asks again how it went.
+pub(crate) async fn undo(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Json(req): Json<Undo>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    let source = source(&pool, &req.target).await?;
+    let kept = parcels_of(&pool.settings_path);
+    let outcome = read(&kept, &source.key);
+    let ranges = match (&outcome.undone, req.redo) {
+        (Some(range), true) => vec![range.clone()],
+        (None, false) => landed(&source, &outcome),
+        _ => Vec::new(),
+    };
+    if ranges.is_empty() {
+        return Err((StatusCode::CONFLICT, "there is nothing to undo".to_string()));
+    }
+    {
+        let mut all = undoing();
+        if all.get(&source.key).is_some_and(|u| u.running) {
+            return Err((StatusCode::CONFLICT, "it is being undone already".to_string()));
+        }
+        all.insert(source.key.clone(), UndoView { running: true, ..UndoView::default() });
+    }
+    tokio::spawn(async move {
+        let repo = source.repos[0].clone();
+        let denied = super::canonical_settings_deny_paths(&pool.settings_path);
+        let message = match req.redo {
+            true => format!("tomo: bring back \"{}\"", source.title),
+            false => format!("tomo: undo \"{}\"", source.title),
+        };
+        let files = |files: Vec<String>| files.join("\n");
+        let (why, detail) = match code::reverse(&repo, &ranges, &message, req.force, &denied).await {
+            Ok(Reversed::Done(range)) => {
+                note(&kept, &source.key, |o| {
+                    o.unpushed = None;
+                    match req.redo {
+                        true => (o.landed, o.undone) = (vec![range], None),
+                        false => o.undone = Some(range),
+                    }
+                });
+                let settings = pool.settings.read().await.clone();
+                if settings.push_projects.iter().any(|p| Path::new(p) == repo) {
+                    let unpushed = code::push(&settings, &repo, &denied).await.err();
+                    note(&kept, &source.key, |o| o.unpushed = unpushed);
+                }
+                undoing().remove(&source.key);
+                pool.main_chats.changed();
+                return;
+            }
+            Ok(Reversed::Nothing) => ("nothing", String::new()),
+            Ok(Reversed::Gone) => ("gone", String::new()),
+            Ok(Reversed::Conflict(list)) => ("conflict", files(list)),
+            Ok(Reversed::Dirty(list)) => ("dirty", files(list)),
+            Ok(Reversed::Checks(out)) => ("checks", out),
+            Err(e) => ("error", e),
+        };
+        undoing().insert(source.key, UndoView { why: Some(why), detail, ..UndoView::default() });
+    });
+    Ok(Json(serde_json::json!({ "ok": true })))
 }
 
 #[derive(Debug, Deserialize)]

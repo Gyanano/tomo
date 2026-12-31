@@ -1586,3 +1586,14 @@ export function openResultFile(
   const target = run !== undefined ? { run } : { repo, item };
   return postJson("/api/v1/results", token, { ...target, ...which, reveal }, null);
 }
+
+/** Starts to take the work of a task out of the main branch, or to bring it back. */
+export function undoResult(
+  token: string | null,
+  of: ResultOf,
+  options: { redo?: boolean; force?: boolean },
+): Promise<{ ok: boolean }> {
+  const { run, repo, item } = of;
+  const target = run !== undefined ? { run } : { repo, item };
+  return postJson("/api/v1/results/undo", token, { ...target, ...options }, null);
+}

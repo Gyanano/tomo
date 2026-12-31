@@ -204,9 +204,13 @@ pub(super) fn move_branch(repo: &Path, target: &str, old: Option<&str>, new: &st
     Ok(())
 }
 
+/// The default branch before and after something.
+pub(super) type Range = (String, String);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Landed {
-    Merged,
+    /// The commits before and after, unless everything was there already.
+    Merged(Option<Range>),
     Conflict(Vec<String>),
     /// The checks failed on the merged code.
     Checks(String),
@@ -223,6 +227,113 @@ fn conflicts(repo: &Path, a: &str, b: &str) -> Vec<String> {
     text.lines().skip(1).filter(|l| !l.trim().is_empty()).map(str::to_string).collect()
 }
 
+/// Runs the checks of the project in `tree`. Returns what the one that failed said.
+async fn failed_checks(tree: &Path, denied: &[PathBuf]) -> Result<Option<String>, String> {
+    let Some(check) = detect_workspace_check(tree) else { return Ok(None) };
+    for cmd in check.install.iter().chain([&check.command]) {
+        let (code, out) = ade_harness::run_workspace_command(tree, cmd, CHECK_LIMIT, denied.to_vec()).await?;
+        if code != Some(0) {
+            let tail = crate::verify::tail_excerpt(&out, MAX_OUTPUT);
+            return Ok(Some(format!("{cmd} (exit {code:?})\n{tail}")));
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Reversed {
+    Done(Range),
+    /// Nothing of it is left.
+    Nothing,
+    /// The branch does not have these commits any more.
+    Gone,
+    /// Newer changes in these files are built on it.
+    Conflict(Vec<String>),
+    /// The user has changes in these files that are not committed.
+    Dirty(Vec<String>),
+    /// The checks fail without it.
+    Checks(String),
+}
+
+/// A commit with the files of `tree`. It is not on any branch yet.
+fn commit_of(repo: &Path, tree: &str, parent: &str, message: &str) -> Result<String, String> {
+    let who = ["-c", "user.name=TOMO Agent", "-c", "user.email=tomo-agent@local"];
+    let args = [&who[..], &["commit-tree", tree, "-p", parent, "-m", message]].concat();
+    git_stdout(repo, GitOpClass::WorktreeLocal, &args).map_err(|e| e.to_string())
+}
+
+/// Files that both commits have in different versions and that the user is changing right now.
+fn in_the_way(repo: &Path, target: &str, old: &str, new: &str) -> Vec<String> {
+    if read(repo, &["symbolic-ref", "-q", "HEAD"]).ok().as_deref() != Some(target) {
+        return Vec::new();
+    }
+    let names = |args: &[&str]| -> Vec<String> {
+        let list = read(repo, args).unwrap_or_default();
+        list.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()
+    };
+    let mut own = names(&["diff", "--name-only", "--no-renames", "-z", "HEAD"]);
+    own.extend(names(&["ls-files", "--others", "--exclude-standard", "-z"]));
+    let mut files = names(&["diff", "--name-only", "--no-renames", "-z", old, new]);
+    files.retain(|f| own.contains(f));
+    files
+}
+
+/// Takes what `ranges` changed out of the default branch again, with one new commit on top. The
+/// history stays as it is, so this also works for what was pushed. `force` skips the checks.
+pub(super) async fn reverse(
+    repo: &Path,
+    ranges: &[Range],
+    message: &str,
+    force: bool,
+    denied: &[PathBuf],
+) -> Result<Reversed, String> {
+    let target = default_ref(repo)?;
+    for _ in 0..ROUNDS {
+        let old = oid(repo, &target).ok_or("the default branch has no commit")?;
+        let mut tip = old.clone();
+        for (before, after) in ranges.iter().rev() {
+            if oid(repo, before).is_none() || oid(repo, after).is_none() || !contains(repo, &old, after) {
+                return Ok(Reversed::Gone);
+            }
+            // The state before it, as if somebody had gone back there right after it. Git then merges
+            // that with everything that came later.
+            let back = commit_of(repo, &format!("{before}^{{tree}}"), after, message)?;
+            let merged = git_stdout(repo, GitOpClass::WorktreeLocal, &["merge-tree", "--write-tree", "--no-messages", &tip, &back]);
+            let Ok(tree) = merged else {
+                let files = conflicts(repo, &tip, &back);
+                return match files.is_empty() {
+                    true => Err(merged.map_err(|e| e.to_string()).unwrap_err()),
+                    false => Ok(Reversed::Conflict(files)),
+                };
+            };
+            tip = commit_of(repo, &tree, &tip, message)?;
+        }
+        let tree = |commit: &str| read(repo, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        if tree(&tip)? == tree(&old)? {
+            return Ok(Reversed::Nothing);
+        }
+        let new = commit_of(repo, &tree(&tip)?, &old, message)?;
+        let dirty = in_the_way(repo, &target, &old, &new);
+        if !dirty.is_empty() {
+            return Ok(Reversed::Dirty(dirty));
+        }
+        if !force {
+            let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+            let private = ade_workspace::PrivateIntegrationRepo::init_from(repo, dir.path().join("undo")).map_err(|e| e.to_string())?;
+            private.fetch_object_to_ref(repo, &new, "refs/tomo/undo").map_err(|e| e.to_string())?;
+            local(private.path(), &["checkout", "-q", "--detach", "--force", &new])?;
+            if let Some(out) = failed_checks(private.path(), denied).await? {
+                return Ok(Reversed::Checks(out));
+            }
+        }
+        if move_branch(repo, &target, Some(&old), &new).is_ok() {
+            return Ok(Reversed::Done((old, new)));
+        }
+        // A task was merged in between.
+    }
+    Err("the default branch kept changing".to_string())
+}
+
 /// Brings `tip`, whose own checks passed elsewhere, into the default branch. When the branch went
 /// on meanwhile, the two are merged and the project's checks run on the result first.
 pub(super) async fn land(repo: &Path, tip: &str, denied: &[PathBuf]) -> Result<Landed, String> {
@@ -230,7 +341,7 @@ pub(super) async fn land(repo: &Path, tip: &str, denied: &[PathBuf]) -> Result<L
     for _ in 0..ROUNDS {
         let old = oid(repo, &target).ok_or("the default branch has no commit")?;
         if contains(repo, &old, tip) {
-            return Ok(Landed::Merged);
+            return Ok(Landed::Merged(None));
         }
         let new = if contains(repo, tip, &old) {
             tip.to_string()
@@ -243,22 +354,15 @@ pub(super) async fn land(repo: &Path, tip: &str, denied: &[PathBuf]) -> Result<L
             let Ok((merged, _)) = merged else {
                 return Ok(Landed::Conflict(conflicts(repo, &old, tip)));
             };
-            if let Some(check) = detect_workspace_check(private.path()) {
-                for cmd in check.install.iter().chain([&check.command]) {
-                    let ran = ade_harness::run_workspace_command(private.path(), cmd, CHECK_LIMIT, denied.to_vec());
-                    let (code, out) = ran.await?;
-                    if code != Some(0) {
-                        let tail = crate::verify::tail_excerpt(&out, MAX_OUTPUT);
-                        return Ok(Landed::Checks(format!("{cmd} (exit {code:?})\n{tail}")));
-                    }
-                }
+            if let Some(out) = failed_checks(private.path(), denied).await? {
+                return Ok(Landed::Checks(out));
             }
             let from = private.path().to_string_lossy().into_owned();
             local(repo, &["fetch", "-q", "--no-tags", &from, &merged])?;
             merged
         };
         if move_branch(repo, &target, Some(&old), &new).is_ok() {
-            return Ok(Landed::Merged);
+            return Ok(Landed::Merged(Some((old, new))));
         }
         // Another task was merged in between.
     }
@@ -289,7 +393,7 @@ pub(super) async fn push(settings: &UserSettings, repo: &Path, denied: &[PathBuf
             return Err(words);
         }
         match land(repo, &theirs, denied).await? {
-            Landed::Merged => {}
+            Landed::Merged(_) => {}
             Landed::Conflict(files) => {
                 return Err(format!("the remote has changes that conflict with these files: {}", files.join(", ")))
             }
@@ -320,6 +424,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn what_a_task_changed_is_taken_out_and_brought_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = repo(tmp.path(), "home");
+        let text = |name: &str| std::fs::read_to_string(home.join(name)).ok();
+        let start = commit(&home, "a.txt", "1\n2\n3\n4\n5\n6\n7\n");
+        std::fs::write(home.join("新.txt"), "new\n").unwrap();
+        let first = commit(&home, "a.txt", "ONE\n2\n3\n4\n5\n6\n7\n");
+        let later = commit(&home, "b.txt", "later\n");
+        let range = vec![(start.clone(), first.clone())];
+
+        // The user is changing a file that would have to change.
+        std::fs::write(home.join("a.txt"), "mine\n").unwrap();
+        let undone = reverse(&home, &range, "undo", false, &[]).await.unwrap();
+        assert_eq!(undone, Reversed::Dirty(vec!["a.txt".to_string()]));
+        local(&home, &["checkout", "-q", "--", "a.txt"]).unwrap();
+
+        let Reversed::Done(back) = reverse(&home, &range, "undo", false, &[]).await.unwrap() else { panic!() };
+        assert_eq!((back.0.as_str(), oid(&home, "HEAD").as_ref()), (later.as_str(), Some(&back.1)));
+        assert_eq!((text("a.txt").unwrap().as_str(), text("新.txt"), text("b.txt").unwrap().as_str()), ("1\n2\n3\n4\n5\n6\n7\n", None, "later\n"));
+        assert_eq!(read(&home, &["status", "--porcelain"]).unwrap(), "");
+        assert!(contains(&home, "HEAD", &first));
+        assert_eq!(reverse(&home, &range, "undo", false, &[]).await.unwrap(), Reversed::Nothing);
+
+        let Reversed::Done(again) = reverse(&home, &[back], "redo", false, &[]).await.unwrap() else { panic!() };
+        assert!(text("a.txt").unwrap().starts_with("ONE") && text("新.txt").is_some());
+
+        // Newer work on the same lines, and a branch that was reset.
+        commit(&home, "a.txt", "uno\n2\n3\n4\n5\n6\n7\n");
+        let head = oid(&home, "HEAD");
+        assert_eq!(reverse(&home, std::slice::from_ref(&again), "undo", false, &[]).await.unwrap(), Reversed::Conflict(vec!["a.txt".to_string()]));
+        assert_eq!(oid(&home, "HEAD"), head);
+        local(&home, &["reset", "-q", "--hard", &later]).unwrap();
+        assert_eq!(reverse(&home, &[again], "undo", false, &[]).await.unwrap(), Reversed::Gone);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_taken_out_that_the_checks_need() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = repo(tmp.path(), "home");
+        std::fs::write(home.join("package.json"), r#"{"scripts":{"test":"node t.js"}}"#).unwrap();
+        let start = commit(&home, "t.js", "");
+        let first = commit(&home, "a.js", "module.exports = 1;\n");
+        commit(&home, "t.js", "require('./a.js');\n");
+        let head = oid(&home, "HEAD");
+        let range = [(start, first)];
+        let undone = reverse(&home, &range, "undo", false, &[]).await.unwrap();
+        assert!(matches!(&undone, Reversed::Checks(out) if out.contains("a.js")), "{undone:?}");
+        assert_eq!(oid(&home, "HEAD"), head);
+        assert!(matches!(reverse(&home, &range, "undo", true, &[]).await.unwrap(), Reversed::Done(_)));
+    }
+
+    #[tokio::test]
     async fn code_goes_to_another_device_and_comes_back() {
         let tmp = tempfile::tempdir().unwrap();
         let (home, far) = (repo(tmp.path(), "home"), repo(tmp.path(), "far"));
@@ -339,11 +495,11 @@ mod tests {
         // The user went on at home meanwhile, with other files and an unsaved edit.
         commit(&home, "c.txt", "home\n");
         std::fs::write(home.join("a.txt"), "being edited\n").unwrap();
-        assert_eq!(land(&home, &done, &[]).await.unwrap(), Landed::Merged);
+        assert!(matches!(land(&home, &done, &[]).await.unwrap(), Landed::Merged(_)));
         for (name, text) in [("a.txt", "being edited\n"), ("b.txt", "far\n"), ("c.txt", "home\n")] {
             assert_eq!(std::fs::read_to_string(home.join(name)).unwrap().replace('\r', ""), text);
         }
-        assert_eq!(land(&home, &done, &[]).await.unwrap(), Landed::Merged);
+        assert!(matches!(land(&home, &done, &[]).await.unwrap(), Landed::Merged(_)));
 
         let theirs = commit(&far, "c.txt", "other\n");
         std::fs::remove_file(&file).unwrap();

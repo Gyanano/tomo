@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   ArrowSquareOut,
+  ArrowUUpLeft,
+  ArrowUUpRight,
   CaretDown,
   ChatCircle,
   CheckCircle,
@@ -21,9 +23,10 @@ import {
   fetchResultContent,
   openResultFile,
   runFileAction,
+  undoResult,
 } from "@/lib/api";
-import type { ResultFileKind, TaskResult } from "@/lib/types";
-import { useI18n } from "@/lib/i18n";
+import type { ResultFileKind, ResultUndo, TaskResult } from "@/lib/types";
+import { useI18n, type TranslationKey } from "@/lib/i18n";
 import {
   decodeText,
   formatSize,
@@ -35,6 +38,7 @@ import {
 import { cn } from "@/lib/utils";
 import { DiffViewer } from "@/components/DiffViewer";
 import { SafeMarkdown } from "@/components/ai/message";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -220,7 +224,11 @@ function FileRow({ target, which, name, note, kind, preview, here, first, token,
       await work();
     } catch (err) {
       const words = err instanceof Error ? err.message : String(err);
-      toast.error(failure, { description: words === "device_offline" ? t("devices.unreachable") : words });
+      const known: Record<string, TranslationKey> = {
+        device_offline: "devices.unreachable",
+        "the file is not here": "results.missing",
+      };
+      toast.error(failure, { description: known[words] ? t(known[words]) : words });
     } finally {
       setBusy(false);
     }
@@ -340,17 +348,92 @@ function CheckView({ check }: { check: NonNullable<TaskResult["check"]> }) {
   );
 }
 
+const UNDO_PROBLEMS: Record<NonNullable<ResultUndo["why"]>, TranslationKey> = {
+  conflict: "undo.conflict",
+  dirty: "undo.dirty",
+  checks: "undo.checks",
+  gone: "undo.gone",
+  nothing: "undo.nothing",
+  error: "undo.error",
+};
+
+/** Takes the work of the task out of the main branch, and brings it back. */
+function UndoBar({ undo, disabled, onUndo, onAskBot }: {
+  undo: ResultUndo;
+  disabled: boolean;
+  onUndo: (options: { redo?: boolean; force?: boolean }) => void;
+  /** Lets the Bot do it by hand. */
+  onAskBot?: (words: string) => void;
+}) {
+  const { t } = useI18n();
+  const redo = undo.undone;
+  const problem = undo.why && t(UNDO_PROBLEMS[undo.why]);
+  const Icon = undo.running ? SpinnerGap : redo ? ArrowUUpRight : ArrowUUpLeft;
+  return (
+    <div data-testid="undo-bar" className="flex shrink-0 flex-col gap-2 border-t border-border/60 px-3 py-2.5">
+      {problem && (
+        <Alert variant="warn" className="flex-col gap-1.5">
+          <AlertDescription>{problem}</AlertDescription>
+          {undo.detail && (
+            <pre className="max-h-32 w-full overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed thin-scroll">
+              {plainOutput(undo.detail)}
+            </pre>
+          )}
+          {(undo.why === "conflict" || undo.why === "checks") && (
+            <div className="flex flex-wrap gap-2">
+              {onAskBot && !redo && (
+                <Button variant="secondary" size="sm" type="button" disabled={disabled} onClick={() => onAskBot(undo.detail)}>
+                  {t("undo.askBot")}
+                </Button>
+              )}
+              {undo.why === "checks" && (
+                <Button variant="ghost" size="sm" type="button" disabled={disabled} onClick={() => onUndo({ redo, force: true })}>
+                  {t("undo.force")}
+                </Button>
+              )}
+            </div>
+          )}
+        </Alert>
+      )}
+      {undo.unpushed && (
+        <p className="text-[11px] text-status-warn [overflow-wrap:anywhere]">{t("push.failed", { reason: undo.unpushed })}</p>
+      )}
+      <div className="flex items-center justify-between gap-2">
+        <span className="min-w-0 truncate text-[11px] text-fg-muted">
+          {t(undo.running ? "undo.running" : redo ? "undo.isUndone" : "undo.isMerged")}
+        </span>
+        <Button
+          variant="outline"
+          size="sm"
+          type="button"
+          disabled={disabled || undo.running}
+          onClick={() => onUndo({ redo })}
+          className="shrink-0 gap-1.5"
+        >
+          <Icon className={cn("h-3.5 w-3.5", undo.running && "animate-spin")} />
+          {t(redo ? "undo.redo" : "undo.undo")}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /** What a task left: closing words, files, changes and its check. */
-export function ResultPanel({ target, token, hasToken, onOpenTask, onClose }: {
+export function ResultPanel({ target, token, hasToken, onOpenTask, onAskBot, onChanged, onClose }: {
   target: ResultTarget;
   token: string | null;
   hasToken: boolean;
   onOpenTask?: () => void;
+  /** Sends words to the Bot that gave the task. */
+  onAskBot?: (words: string) => void;
+  /** Something about the task is different now. */
+  onChanged: () => void;
   onClose: () => void;
 }) {
   const { t } = useI18n();
   const [result, setResult] = useState<TaskResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [asked, setAsked] = useState(0);
   const { run, repo, item, version } = target;
 
   useEffect(() => {
@@ -362,7 +445,26 @@ export function ResultPanel({ target, token, hasToken, onOpenTask, onClose }: {
         if (!stop.signal.aborted) setError(err instanceof Error ? err.message : String(err));
       });
     return () => stop.abort();
-  }, [token, run, repo, item, version]);
+  }, [token, run, repo, item, version, asked]);
+
+  // The checks run before anything is taken out, so it takes a while.
+  const undoing = result?.undo?.running ?? false;
+  useEffect(() => {
+    if (!undoing) return undefined;
+    const timer = window.setInterval(() => setAsked((n) => n + 1), 1500);
+    return () => {
+      window.clearInterval(timer);
+      onChanged();
+    };
+  }, [undoing, onChanged]);
+  const undo = async (options: { redo?: boolean; force?: boolean }) => {
+    try {
+      await undoResult(token, { run, repo, item }, options);
+      setAsked((n) => n + 1);
+    } catch (err) {
+      toast.error(t("undo.error"), { description: err instanceof Error ? err.message : String(err) });
+    }
+  };
 
   // Code is read as a change. The rest is easier to judge when it is shown as it is.
   const worthSeeing = useMemo(
@@ -475,6 +577,17 @@ export function ResultPanel({ target, token, hasToken, onOpenTask, onClose }: {
           </div>
         )}
       </div>
+      {result?.undo && (
+        <UndoBar
+          undo={result.undo}
+          disabled={disabled}
+          onUndo={(options) => void undo(options)}
+          onAskBot={
+            onAskBot &&
+            ((detail) => onAskBot(t("undo.askBotWords", { title: result.title, detail })))
+          }
+        />
+      )}
     </aside>
   );
 }

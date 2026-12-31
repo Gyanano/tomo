@@ -302,9 +302,6 @@ export function ScheduleView({
     try {
       await deleteSchedule(token, job.id);
       setJobs((prev) => prev.filter((j) => j.id !== job.id));
-      toast.success(t("schedule.deleted"), {
-        description: jobDisplayName(job),
-      });
       if (editingJob?.id === job.id) {
         setEditingJob(null);
         setViewMode("list");
@@ -338,7 +335,6 @@ export function ScheduleView({
         setJobs((prev) =>
           prev.map((j) => (j.id === editingJob.id ? res.job : j)),
         );
-        toast.success(t("schedule.saved"));
       } else {
         const res = await createSchedule(token, {
           name: trimmedName,
@@ -349,7 +345,6 @@ export function ScheduleView({
           schedule_kind,
         });
         setJobs((prev) => [res.job, ...prev]);
-        toast.success(t("schedule.created"));
       }
       setEditingJob(null);
       setViewMode("list");

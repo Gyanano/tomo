@@ -126,7 +126,6 @@ export function PermissionPresetMenu({
       });
       setActive(id);
       onChanged?.(id);
-      toast.success(t("preset.sessionSaved"));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -144,7 +143,6 @@ export function PermissionPresetMenu({
         apply_policy_ceiling: true,
       });
       setGlobalDefault(active);
-      toast.success(t("preset.globalSaved"));
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -159,7 +157,6 @@ export function PermissionPresetMenu({
     try {
       const res = await addExtraWritableDir(token, repoPath, trimmed);
       setExtraDirs(res.extra_writable_dirs ?? []);
-      toast.success(t("preset.writableDirAdded"));
       setDirInput("");
     } catch (err) {
       toast.error(t("preset.writableDirFailed"), {

@@ -213,6 +213,8 @@ pub struct SupervisedProcess {
     pid: u32,
     identity: Option<ProcessIdentity>,
     state: ProcessState,
+    /// The sandbox reads its rules from this file only after the process has started.
+    _profile: Option<std::sync::Arc<tempfile::TempPath>>,
     #[cfg(windows)]
     job: job::Job,
 }
@@ -252,6 +254,7 @@ impl SupervisedProcess {
             pid,
             identity,
             state: ProcessState::Running,
+            _profile: prepared._profile_guard.clone(),
             #[cfg(windows)]
             job,
         })

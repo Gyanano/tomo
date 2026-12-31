@@ -193,6 +193,7 @@ import { PanoramaView } from "@/components/PanoramaView";
 import { TimelineView } from "@/components/TimelineView";
 import { RunFiles } from "@/components/RunFiles";
 import { ItemResult, RunResult } from "@/components/ResultBadge";
+import { runStatusKey } from "@/components/RunCard";
 import { ResultPanel } from "@/components/ResultPanel";
 import { ResultsContext, runTarget, sameTask, type ResultTarget } from "@/lib/results";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -717,11 +718,9 @@ export function App() {
           setActiveView("chat");
         }
 
-        toast.success(
-          autoInit
-            ? t("desktop.repoInitialized", { name: basename(res.repo_path) })
-            : t("desktop.repoOpened", { name: basename(res.repo_path) }),
-        );
+        if (autoInit) {
+          toast.success(t("desktop.repoInitialized", { name: basename(res.repo_path) }));
+        }
         return true;
       } catch (err) {
         if (!autoInit && isNeedsGitInitError(err) !== null) {
@@ -1305,6 +1304,24 @@ export function App() {
     [views],
   );
   const blockingAttentionCount = blockingAttentionItems.length;
+
+  // Tells about a task that ended while the user looked elsewhere. The one above only knows the
+  // open project, so a task of another project that needs the user is told here as well.
+  const runStatusRef = useRef<Map<number, string> | null>(null);
+  useEffect(() => {
+    if (!nearState) return;
+    const runs = Object.values(nearState.runs ?? {});
+    const before = runStatusRef.current;
+    runStatusRef.current = new Map(runs.map((run) => [run.id, run.status]));
+    if (!before || !isTauri || document.hasFocus()) return;
+    for (const run of runs) {
+      if (before.get(run.id) !== "working" || run.status === "working") continue;
+      // The device that gave the task tells about it.
+      if (run.status === "stopped" || run.ordered_by) continue;
+      if (run.status === "needs_you" && run.repo_path === views?.repo_path) continue;
+      void sendDesktopNotification(t(runStatusKey(run)), run.title);
+    }
+  }, [isTauri, nearState, t, views?.repo_path]);
   // Counts tasks, like the member badges do, plus requests that belong to no listed task.
   const pendingHumanCount = useMemo(() => {
     const workItemIds = new Set(threads.map((th) => th.workItemId));
@@ -1494,10 +1511,6 @@ export function App() {
           toast.warning(t("toast.taskBlocked", { id: res.work_item_id }), {
             description,
           });
-        } else {
-          toast.success(t("toast.taskStarted", { id: res.work_item_id }), {
-            description,
-          });
         }
         setSelectedWorkItemId(res.work_item_id);
         setSelectedAttemptId(res.attempt_ids[0] ?? null);
@@ -1625,17 +1638,10 @@ export function App() {
       addBusyKey("create-task");
       try {
         const first = await createTask(token, stage1);
-        const second = await createTask(token, {
+        await createTask(token, {
           ...stage2,
           depends_on: [first.work_item_id],
         });
-        toast.success(
-          t("toast.dagStarted", {
-            first: first.work_item_id,
-            second: second.work_item_id,
-          }),
-          { description: t("toast.dagDetail") },
-        );
         setSelectedWorkItemId(first.work_item_id);
         setSelectedAttemptId(first.attempt_ids[0] ?? null);
         setComposing(false);
@@ -1665,7 +1671,6 @@ export function App() {
         const res = await sendFollowUp(token, attemptId, { prompt });
         await refreshViews();
         if (res.reopened && typeof res.work_item_id === "number") {
-          toast.success(t("toast.reopenedTask", { id: res.work_item_id }));
           setSelectedWorkItemId(res.work_item_id);
           setSelectedAttemptId(res.attempt_id);
           void refreshChatState();
@@ -1700,17 +1705,12 @@ export function App() {
       const busyKey = `review-${attemptId}`;
       addBusyKey(busyKey);
       try {
-        const res = await requestReview(
+        await requestReview(
           token,
           attemptId,
           reviewerDriver,
           reviewerBotId,
         );
-        toast.success(t("toast.reviewStarted", { id: attemptId }), {
-          description: t("toast.reviewerDetail", {
-            driver: res.reviewer_driver,
-          }),
-        });
         await refreshViews();
       } catch (err) {
         toast.error(t("toast.reviewFailed", { id: attemptId }), {
@@ -1820,7 +1820,6 @@ export function App() {
           true,
           { expectedRepoPath: views.repo_path, expectedRevision: rev },
         );
-        toast.success(t("thread.adoptedToast", { id: workItemId }));
         closeVerifyMerge(attemptId);
         await Promise.all([refreshViews(), refreshChatState()]);
       } catch (err) {
@@ -1854,11 +1853,6 @@ export function App() {
             attempt_epoch: fact.attempt_epoch,
           },
           boundRepo,
-        );
-        toast.success(
-          resume
-            ? t("interruption.toastResumed", { id })
-            : t("interruption.toastAbandoned", { id }),
         );
       } catch (err) {
         toast.error(
@@ -1940,9 +1934,7 @@ export function App() {
           // The kernel ignores attempts that already finished.
           if (res.already_terminal !== true) stoppedAny = true;
         }
-        if (stoppedAny) {
-          toast.info(t("sidebar.taskCancelled", { id: workItemId }));
-        } else {
+        if (!stoppedAny) {
           toast.warning(t("sidebar.taskCancelFailed", { id: workItemId }));
         }
       } catch (err) {
@@ -1993,7 +1985,6 @@ export function App() {
           setSelectedWorkItemId(null);
           setSelectedAttemptId(null);
         }
-        toast.success(t("sidebar.taskDeleted", { id: workItemId }));
         await refreshViews();
       } catch (err) {
         toast.error(t("sidebar.taskDeleteFailed", { id: workItemId }), {
@@ -2027,7 +2018,6 @@ export function App() {
             comment,
             fail_attempt: false,
           });
-          toast.info(t("toast.rejected"));
         } else if (typeof target.attemptId === "number") {
           await sendCommand(token, {
             kind: "Abort",
@@ -2066,11 +2056,6 @@ export function App() {
           toast.info(t("toast.workspaceReturned", { id: workspaceId }));
         } else {
           await openEditor(token, workspaceId, action);
-          toast.success(
-            action === "take_over"
-              ? t("toast.workspaceTakenOver", { id: workspaceId })
-              : t("toast.workspaceOpenedReadOnly", { id: workspaceId }),
-          );
         }
         await refreshViews();
       } catch (err) {
@@ -2323,11 +2308,6 @@ export function App() {
         ),
       });
       if (ok) {
-        toast.success(
-          t("chat.modelUpdated", {
-            bot: bots.find((b) => b.id === botId)?.name ?? botId,
-          }),
-        );
         // Context usage depends on the model's window.
         void refreshChatState();
       }
@@ -2341,7 +2321,6 @@ export function App() {
       try {
         await confirmActionProposal(token, proposalId, repoPath);
         void refreshChatState();
-        toast.success(t("chat.proposalConfirmed"));
         void refreshViews();
       } catch (err) {
         toast.error(t("chat.proposalConfirmFailed"), {
@@ -2357,7 +2336,6 @@ export function App() {
       try {
         await dismissActionProposal(token, proposalId, repoPath);
         void refreshChatState();
-        toast.info(t("chat.proposalDismissed"));
       } catch (err) {
         toast.error(t("chat.proposalDismissFailed"), {
           description: err instanceof Error ? err.message : String(err),
@@ -2383,6 +2361,10 @@ export function App() {
       setResult((now) => (sameTask(now, target) && target.file === undefined ? null : target)),
     [],
   );
+  const refreshAfterUndo = useCallback(() => {
+    void refreshViews();
+    void refreshChatState();
+  }, [refreshChatState, refreshViews]);
   const resultMarks = views?.results;
   const resultRepo = views?.repo_path ?? null;
   const results = useMemo(
@@ -2438,6 +2420,12 @@ export function App() {
     },
     [activeRepoPath, handleSelectChannel, handleSwitchRepo, rail.autoHide, t],
   );
+
+  // Keeps the newest state of the opened task for when the chat state no longer has it.
+  const freshRun = activeRunId !== null ? chatState?.runs?.[String(activeRunId)] : undefined;
+  useEffect(() => {
+    if (freshRun) setOpenedRun(freshRun);
+  }, [freshRun]);
 
   // A follow-up on a finished task goes on under a new number.
   const activeRunWorkItem = activeRun?.work_item_id ?? null;
@@ -2901,6 +2889,16 @@ export function App() {
       ...result,
       version: shownRun ? runTarget(shownRun).version : shownMark ? JSON.stringify(shownMark) : result.version,
     };
+  const shownOwner =
+    shownRun ??
+    Object.values(nearState?.runs ?? {}).find(
+      (run) => !run.device && run.work_item_id === result?.item && run.repo_path === result?.repo,
+    );
+  const askShownBot = (words: string) => {
+    if (!shownOwner) return;
+    handleSelectChannel(shownOwner.channel_id);
+    void handleSendChatMessage(shownOwner.channel_id, words);
+  };
   const openShownTask = () => {
     if (shownRun) void handleSelectRun(shownRun);
     else if (result?.item !== undefined) handleSelectThread(result.item);
@@ -2914,6 +2912,8 @@ export function App() {
       onOpenTask={
         (shownRun && !shownRun.device) || shownMark ? openShownTask : undefined
       }
+      onAskBot={shownOwner ? askShownBot : undefined}
+      onChanged={refreshAfterUndo}
       onClose={() => setResult(null)}
     />
   );
@@ -3755,7 +3755,6 @@ export function App() {
                   const nextBots = [...(settings.bots ?? []), bot];
                   await handleSaveSettings({ ...settings, bots: nextBots });
                   handleSelectChannel(`bot:${bot.id}`);
-                  toast.success(t("createBot.created"));
                   return true;
                 } catch (err) {
                   toast.error(t("bot.uploadError"), {

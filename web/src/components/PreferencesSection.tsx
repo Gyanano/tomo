@@ -150,7 +150,6 @@ export function PreferencesSection({
       });
       setNewText("");
       setAdding(false);
-      toast.success(t("prefs.toastCreated"));
     } catch (err) {
       toast.error(t("prefs.toastFailed"), {
         description: humanizeAuthorizationError(t, err),
@@ -172,7 +171,6 @@ export function PreferencesSection({
         setEditingId(null);
         setEditText("");
       }
-      toast.success(t("prefs.toastRevoked"));
     } catch (err) {
       toast.error(t("prefs.toastFailed"), {
         description: humanizeAuthorizationError(t, err),
@@ -216,7 +214,6 @@ export function PreferencesSection({
       }
       setEditingId(null);
       setEditText("");
-      toast.success(t("prefs.toastCreated"));
     } catch (err) {
       toast.error(t("prefs.toastFailed"), {
         description: humanizeAuthorizationError(t, err),
@@ -237,7 +234,6 @@ export function PreferencesSection({
         proposal_id: proposal.proposal_id,
         text_digest: digest,
       });
-      toast.success(t("prefs.toastCreated"));
     } catch (err) {
       toast.error(t("prefs.toastFailed"), {
         description: humanizeAuthorizationError(t, err),
@@ -255,7 +251,6 @@ export function PreferencesSection({
         kind: "RejectAutonomyProposal",
         proposal_id: proposalId,
       });
-      toast.success(t("prefs.toastRejected"));
     } catch (err) {
       toast.error(t("prefs.toastFailed"), {
         description: humanizeAuthorizationError(t, err),

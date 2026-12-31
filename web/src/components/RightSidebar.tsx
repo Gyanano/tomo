@@ -302,7 +302,6 @@ export function RightSidebar({
         b.id === activeBot.id ? { ...b, avatar: nextAvatar } : b,
       );
       await onSaveSettings({ ...settings, bots: updatedBots });
-      toast.success(t("avatarStudio.saved"));
       setPage("profile");
     } catch (err) {
       toast.error(t("bot.uploadError"), {
@@ -1310,7 +1309,6 @@ function BotFilePage({
     setDeleting(true);
     try {
       await deleteBotWorkspaceFile(token, botId, relPath);
-      toast.success(t("rightSidebar.noteDeleted"));
       onBack();
     } catch (err) {
       failed(err);

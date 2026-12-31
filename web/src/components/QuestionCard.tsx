@@ -133,7 +133,6 @@ export function QuestionCard({
         repoPath,
       );
       setAnswered(true);
-      toast.success(t("question.answered"));
       await onAnswered?.();
     } catch (err) {
       if (isStaleError(err)) {

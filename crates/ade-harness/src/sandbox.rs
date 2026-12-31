@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ade_proto::{IsolationCapabilities, SandboxTier};
 use tempfile::TempPath;
@@ -52,7 +53,7 @@ pub struct PreparedCommand {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: BTreeMap<String, String>,
-    pub _profile_guard: Option<TempPath>,
+    pub _profile_guard: Option<Arc<TempPath>>,
 }
 
 pub trait SandboxProvider: Send + Sync {
@@ -1138,7 +1139,7 @@ impl SandboxProvider for MacOsSeatbeltSandbox {
             args,
             cwd: spec.cwd.clone(),
             env,
-            _profile_guard: Some(temp_path),
+            _profile_guard: Some(Arc::new(temp_path)),
         })
     }
 }

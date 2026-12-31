@@ -14,7 +14,7 @@ import {
   listUntrustedMemories,
   sendCommand,
 } from "@/lib/api";
-import { useI18n, type TranslationKey } from "@/lib/i18n";
+import { useI18n } from "@/lib/i18n";
 import { humanizeActionClass, humanizeAuthorizationError } from "@/lib/humanize";
 import { AutonomySwitches } from "@/components/AutonomySwitches";
 import { PreferencesSection } from "@/components/PreferencesSection";
@@ -92,7 +92,6 @@ function UntrustedMemoryCleanupSection({
     setBusy(true);
     try {
       await deleteUntrustedMemories(token, null, botId.trim(), picked);
-      toast.success(t("memoryCleanup.deleted"));
       await loadFiles();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -214,15 +213,10 @@ function RulesSection({ token, hasToken, botName }: RulesPaneProps) {
     return () => controller.abort();
   }, [load]);
 
-  const run = async (
-    key: string,
-    body: ArbiterCommandBody,
-    done: TranslationKey,
-  ) => {
+  const run = async (key: string, body: ArbiterCommandBody) => {
     setBusy(key);
     try {
       await sendCommand(token, body);
-      toast.success(t(done));
     } catch (err) {
       toast.error(t("rules.toastFailed"), {
         description: humanizeAuthorizationError(t, err),
@@ -249,7 +243,6 @@ function RulesSection({ token, hasToken, botName }: RulesPaneProps) {
         bots,
         ...(replaces === undefined ? {} : { replaces }),
       },
-      "rules.toastCreated",
     );
 
   const time = (ms: number) => new Date(ms).toLocaleString(locale);
@@ -349,7 +342,6 @@ function RulesSection({ token, hasToken, botName }: RulesPaneProps) {
                         void run(
                           `rule-${rule.rule_id}`,
                           { kind: "RevokeStandingRule", rule_id: rule.rule_id },
-                          "rules.toastRevoked",
                         )
                       }
                     />
@@ -383,7 +375,6 @@ function RulesSection({ token, hasToken, botName }: RulesPaneProps) {
                           request_id: p.request_id,
                           predicate_digest: p.predicate_digest,
                         },
-                        "rules.toastCreated",
                       )
                     }
                   >
@@ -398,7 +389,6 @@ function RulesSection({ token, hasToken, botName }: RulesPaneProps) {
                       void run(
                         `decline-${p.request_id}`,
                         { kind: "RejectRuleProposal", request_id: p.request_id },
-                        "rules.toastDeclined",
                       )
                     }
                   >
@@ -430,7 +420,6 @@ function RulesSection({ token, hasToken, botName }: RulesPaneProps) {
                       void run(
                         `grant-${grant.grant_id}`,
                         { kind: "RevokeScopedGrant", grant_id: grant.grant_id },
-                        "rules.toastRevoked",
                       )
                     }
                   />

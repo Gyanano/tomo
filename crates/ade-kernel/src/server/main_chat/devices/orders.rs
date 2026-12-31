@@ -547,7 +547,12 @@ async fn bring_home(pool: &RepoPool, run: &TaskRun, far: &Far) -> Result<(), Tro
         results::note(&parcels(pool), &far_key(run, far), |o| o.range = Some((base, back.tip.clone())));
     }
     let landed = match code::land(repo, &back.tip, &denied).await? {
-        Landed::Merged => Home::Merged,
+        Landed::Merged(range) => {
+            if let Some(range) = range {
+                results::note(&parcels(pool), &far_key(run, far), |o| o.landed_again(range));
+            }
+            Home::Merged
+        }
         Landed::Conflict(files) => Home::Conflict(files),
         Landed::Checks(out) => Home::Checks(out),
     };

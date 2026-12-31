@@ -99,6 +99,8 @@ pub(super) struct RunView {
     pub(super) files: Vec<FileView>,
     /// How the checks went. `None` without any.
     pub(super) checked: Option<bool>,
+    /// The user took its changes out of the main branch again.
+    pub(super) undone: bool,
     /// `None` when nothing was to be pushed, else the reason why it failed, or an empty text.
     pub(super) push: Option<String>,
 }
@@ -150,6 +152,7 @@ impl Snapshot {
             team: Vec::new(),
             files: Vec::new(),
             checked: None,
+            undone: false,
             pushed: None,
             note: String::new(),
             only_note: false,
@@ -187,6 +190,7 @@ impl TaskRun {
             ordered_by: self.ordered.as_ref().map(|o| format!("{} · {}", o.device_name, o.from)),
             files: Vec::new(),
             checked: None,
+            undone: false,
             push: None,
         }
     }
@@ -206,6 +210,7 @@ impl TaskRun {
         RunView {
             files: kept.list(&key).iter().map(|i| FileView::new(kept, &key, i)).collect(),
             checked: results::mark(kept, &key).checked.or(far),
+            undone: results::mark(kept, &key).undone,
             ..self.last_known_view()
         }
     }
@@ -270,6 +275,7 @@ pub(super) struct Snapshot {
     pub(super) team: Vec<TeamMember>,
     pub(super) files: Vec<FileView>,
     pub(super) checked: Option<bool>,
+    pub(super) undone: bool,
     /// `None` when nothing was to be pushed.
     pub(super) pushed: Option<Result<(), String>>,
     /// What else there is to say about where it stands.
@@ -282,6 +288,17 @@ pub(super) struct Snapshot {
 
 /// Where a task stands, wherever it runs.
 pub(super) async fn current(pool: &RepoPool, run: &TaskRun) -> Option<Snapshot> {
+    let kept = crate::server::parcels_of(&pool.settings_path);
+    let mark = results::mark(&kept, &run.result_key());
+    let mut snap = state_of(pool, run).await?;
+    if snap.status == RunStatus::Done && mark.undone {
+        snap.undone = true;
+        snap.note = "The user has taken its changes out of the main branch again since then.".to_string();
+    }
+    Some(snap)
+}
+
+async fn state_of(pool: &RepoPool, run: &TaskRun) -> Option<Snapshot> {
     if let Some(far) = &run.far {
         return Some(devices::orders::snapshot(pool, run, far));
     }
@@ -409,6 +426,7 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
         team,
         files: Vec::new(),
         checked: None,
+        undone: false,
         pushed: match handoff.push.as_deref() {
             None | Some("running") => None,
             Some("") => Some(Ok(())),
@@ -510,6 +528,7 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
         view.team.clone_from(&snap.team);
         view.files.clone_from(&snap.files);
         view.checked = snap.checked;
+        view.undone = snap.undone;
         view.push = snap.pushed.as_ref().map(|p| p.clone().err().unwrap_or_default());
         {
             let mut views = main.views.lock().unwrap_or_else(|e| e.into_inner());

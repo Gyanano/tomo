@@ -165,7 +165,6 @@ export function AutonomySwitches({
         auto_complete_noncode: autoCompleteNonCode,
         auto_merge: nextAutoMerge,
       });
-      toast.success(t("autonomy.toastSaved"));
       await onChanged();
     } catch (err) {
       toast.error(t("rules.toastFailed"), {

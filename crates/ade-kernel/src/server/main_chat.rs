@@ -86,6 +86,9 @@ struct Data {
     index: Index,
 }
 
+/// How long a page still hears of a task that ended.
+const JUST_ENDED_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// A turn that runs now.
 #[derive(Clone)]
 struct Live {
@@ -198,7 +201,7 @@ impl MainChats {
         }
     }
 
-    fn changed(&self) {
+    pub(super) fn changed(&self) {
         let _ = self.events.send("main_chat".to_string());
     }
 
@@ -368,6 +371,7 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
             queued.insert(channel.clone(), ids);
         }
     }
+    let now = now_ms();
     let shown: BTreeSet<u64> = data
         .chats
         .values()
@@ -379,7 +383,9 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
         .index
         .runs
         .values()
-        .filter(|run| !run.is_over() || shown.contains(&run.id))
+        // One that just ended may be open on a page although no message shows it, for example because
+        // another device gave it.
+        .filter(|run| !run.is_over() || shown.contains(&run.id) || run.updated_at_ms + JUST_ENDED_MS > now)
         .map(|run| {
             let view = views.get(&run.id).cloned().unwrap_or_else(|| run.last_known_view());
             (run.id, view)

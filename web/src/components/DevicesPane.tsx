@@ -326,10 +326,8 @@ function JoinDialog({ open, onClose, token }: {
     setBusy(true);
     setProblem("");
     try {
-      const { id, devices } = await joinDevice(token, code);
+      const { devices } = await joinDevice(token, code);
       setDevices(devices);
-      const name = devices.devices.find((d) => d.id === id)?.name ?? "";
-      toast.success(t("devices.joined", { name }));
       onClose();
     } catch (err) {
       setProblem(problemOf(t, err));

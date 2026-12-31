@@ -231,6 +231,10 @@ async fn a_task_goes_to_another_device_and_its_code_comes_home() {
     let there = b.pool.main_chats.data.lock().await.index.runs.values().next().cloned().unwrap();
     assert_eq!(there.last_known_view().ordered_by.unwrap(), "Mac · Ann");
 
+    // A page there that has the task open hears that it ended, although no message shows it.
+    let (_, state) = ask(&b, "GET", "/api/v1/chat/state", json!({})).await;
+    assert_eq!(state["runs"][there.id.to_string()]["status"], "done", "{}", state["runs"]);
+
     // More words go to the same task, and its new result comes home too.
     let second = head(&a);
     let more = json!({ "task": "t1", "message": "And a button." });
@@ -243,6 +247,17 @@ async fn a_task_goes_to_another_device_and_its_code_comes_home() {
     let wanted = json!({ "title": "Second", "prompt": "Do it.", "project": "shop/app", "bot_id": far });
     tools.call("start_task", wanted).await.unwrap();
     until("the next one", || async { run_of(&a, 2).await["status"] == "done" }).await;
+    // Both rounds of the first task are taken out here, and the second task stays.
+    let (status, words) = ask(&a, "POST", "/api/v1/results/undo", json!({ "run": 1 })).await;
+    assert_eq!(status, StatusCode::OK, "{words}");
+    until("the undo", || async {
+        let (_, result) = ask(&a, "GET", "/api/v1/results?run=1", json!({})).await;
+        assert!(result["undo"]["why"].is_null(), "{result}");
+        result["undo"]["undone"] == true
+    })
+    .await;
+    let known = tools.call("read_task", json!({ "task": "t1" })).await.unwrap();
+    assert!(known["state"].as_str().unwrap().contains("taken its changes out"), "{known}");
     let paths: BTreeSet<String> = b.pool.main_chats.data.lock().await.index.runs.values().map(|r| r.repo_path.clone()).collect();
     assert_eq!(paths.len(), 1);
 }
