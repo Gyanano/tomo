@@ -352,6 +352,9 @@ async fn run_turn(
     if let Some((context, trust)) = home {
         let trust = if previous.tainted { TrustLevel::UntrustedExternal } else { trust };
         context.record_writes(&bot.id, trust);
+        if trust != TrustLevel::UntrustedExternal {
+            context.show_new_soul(pool, &bot.id).await;
+        }
     }
 
     let newest = messages.iter().map(|m| m.id).max();
@@ -403,6 +406,7 @@ pub(super) struct BotContext {
     digest: String,
     trust: TrustLevel,
     before: Option<MemorySnapshot>,
+    soul: String,
 }
 
 impl BotContext {
@@ -421,10 +425,28 @@ impl BotContext {
             .into_iter()
             .filter_map(|(file, text)| store.memory_trust(&bot.id, file, text))
             .fold(TrustLevel::InternalDerived, TrustLevel::min_trust);
-        let block = format_bot_context_prompt(&soul, &memory, &prefs, Some(&dir));
+        let block = format!(
+            "Your name is {0}. If SOUL.md names you differently, use {0}. Your role in the team: {1}.\n\n{2}",
+            bot.name,
+            if bot.role.is_empty() { "none given" } else { &bot.role },
+            format_bot_context_prompt(&soul, &memory, &prefs, Some(&dir))
+        );
         let digest = hex::encode(Sha256::digest(block.as_bytes()));
         let before = store.snapshot_memory(&bot.id).ok();
-        Ok(Self { store, dir, block, digest, trust, before })
+        Ok(Self { store, dir, block, digest, trust, before, soul })
+    }
+
+    /// The Bot may edit its `SOUL.md` itself. The settings then show the new text.
+    async fn show_new_soul(&self, pool: &RepoPool, bot_id: &str) {
+        let read = self.store.read_file(bot_id, "SOUL.md", None).ok();
+        let Some(now) = read.and_then(|f| f.content) else { return };
+        if now == self.soul || now.trim().is_empty() {
+            return;
+        }
+        let Some(entry) = pool.open_entries().await.into_iter().next() else { return };
+        if let Err(e) = team::adopt_persona(&entry.state, bot_id, &now).await {
+            tracing::warn!(bot_id, error = %e, "the settings show old instructions of a Bot");
+        }
     }
 
     fn record_writes(&self, bot_id: &str, trust: TrustLevel) {

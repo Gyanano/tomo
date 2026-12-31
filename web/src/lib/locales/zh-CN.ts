@@ -1683,6 +1683,8 @@ export const zhCN: Messages = {
   "messenger.feishu": "飞书",
   "messenger.weixin": "微信",
   "messenger.connect": "连接",
+  "messenger.leave": "断开",
+  "messenger.settings": "{app}的连接设置",
   "messenger.connecting": "连接中",
   "messenger.online": "已连接",
   "messenger.offline": "连不上",

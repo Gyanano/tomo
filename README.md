@@ -43,7 +43,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 
 ## What works today
 
-- **Every Bot is a lasting colleague**: Each Bot has a role, a memory and one main chat for all projects. You say what you want; it answers, starts tasks and reports back.
+- **Every Bot is a lasting colleague**: Each Bot has a role, a memory and one main chat for all projects. You say what you want; it answers, starts tasks and reports back. Ask it in the chat, also from your phone, to take another name or role or to work differently, and it does.
 - **Several projects at once**: Every task runs in its own Git worktree. When the project's checks pass, the result is merged into your local default branch and never pushed. You are asked only about conflicts and failed checks.
 - **All tasks in one place**: Next to the chat, tasks are listed as needing you, in progress, planned, scheduled and ended. Ended tasks are grouped by time, and you can search them or filter by project.
 - **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode` and `Pi`, or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. Change the model or the whole engine from the message box, and the chat goes on.

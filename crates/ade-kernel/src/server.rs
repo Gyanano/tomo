@@ -2527,6 +2527,7 @@ async fn update_settings(
             ready_apis = %req.ready_api_driver_ids().join(","),
             "settings updated and persisted"
         );
+        team::keep_persona_files(&state.settings_path, &existing.bots, &req.bots);
         *state.settings.write().await = req.clone();
         let bot_permissions = req
             .bots

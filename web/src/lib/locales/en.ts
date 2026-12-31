@@ -1707,6 +1707,8 @@ export const en = {
   "messenger.feishu": "Feishu",
   "messenger.weixin": "WeChat",
   "messenger.connect": "Connect",
+  "messenger.leave": "Disconnect",
+  "messenger.settings": "Settings of the {app} link",
   "messenger.connecting": "Connecting",
   "messenger.online": "Connected",
   "messenger.offline": "Unreachable",

@@ -253,6 +253,99 @@ pub(super) async fn create_bot_as(
     Ok(serde_json::json!({ "bot_id": id, "status": "created" }))
 }
 
+#[derive(Debug, Deserialize)]
+struct ProfileChange {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    effort: Option<String>,
+    #[serde(default)]
+    instructions: Option<String>,
+}
+
+/// Changes what a Bot is called and how it works. Its engine, projects and permissions stay with
+/// the user.
+pub(super) async fn update_profile(
+    state: &AppState,
+    bot_id: &str,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let wanted: ProfileChange = parse_tool_args(args)?;
+    let bounded = |field: &str, text: &Option<String>, max| {
+        text.as_ref().map(|t| bounded_tool_text(field, t, max)).transpose()
+    };
+    let name = bounded("name", &wanted.name, 48)?;
+    let role = bounded("role", &wanted.role, 64)?;
+    let instructions = bounded("instructions", &wanted.instructions, 8_000)?;
+    let effort = bounded("effort", &wanted.effort, 10)?;
+    if name.is_none() && role.is_none() && effort.is_none() && instructions.is_none() {
+        return Err("give a new name, role, effort or instructions".to_string());
+    }
+    let _write_guard = state.settings_write_lock.lock().await;
+    let mut next = state.settings.read().await.clone();
+    if let Some(name) = &name {
+        let taken = |b: &BotProfile| b.id != bot_id && b.name.to_lowercase() == name.to_lowercase();
+        if next.bots.iter().any(taken) {
+            return Err(format!("another Bot is called '{name}' already"));
+        }
+    }
+    let bot = next.bots.iter_mut().find(|b| b.id == bot_id);
+    let bot = bot.ok_or_else(|| "this Bot does not exist any more".to_string())?;
+    let before = bot.clone();
+    bot.name = name.unwrap_or_else(|| before.name.clone());
+    bot.role = role.unwrap_or_else(|| before.role.clone());
+    bot.reasoning_effort = effort.unwrap_or_else(|| before.reasoning_effort.clone());
+    bot.persona_prompt = instructions.unwrap_or_else(|| before.persona_prompt.clone());
+    let after = bot.clone();
+    validate_settings(&next, validate_verify_program)?;
+    save_settings_atomic_detailed(&state.settings_path, &next).map_err(|e| e.to_string())?;
+    keep_persona_files(&state.settings_path, &[before], &next.bots);
+    *state.settings.write().await = next;
+    let _ = state.chat_events.send(SETTINGS_EVENT.to_string());
+    Ok(serde_json::json!({
+        "status": "updated",
+        "name": after.name,
+        "role": after.role,
+        "effort": after.reasoning_effort,
+        "note": "It counts from your next message. Tell the user in a line what changed.",
+    }))
+}
+
+/// Shows instructions in the settings that a Bot wrote into its `SOUL.md` itself.
+pub(super) async fn adopt_persona(state: &AppState, bot_id: &str, text: &str) -> Result<(), String> {
+    let _write_guard = state.settings_write_lock.lock().await;
+    let mut next = state.settings.read().await.clone();
+    let Some(bot) = next.bots.iter_mut().find(|b| b.id == bot_id) else { return Ok(()) };
+    if bot.persona_prompt.trim() == text.trim() {
+        return Ok(());
+    }
+    bot.persona_prompt = text.trim().to_string();
+    validate_settings(&next, validate_verify_program)?;
+    save_settings_atomic_detailed(&state.settings_path, &next).map_err(|e| e.to_string())?;
+    *state.settings.write().await = next;
+    let _ = state.chat_events.send(SETTINGS_EVENT.to_string());
+    Ok(())
+}
+
+/// A Bot reads its instructions from `SOUL.md`, so a change of the settings has to arrive there.
+pub(super) fn keep_persona_files(settings_path: &Path, before: &[BotProfile], after: &[BotProfile]) {
+    for bot in after {
+        let old = before.iter().find(|b| b.id == bot.id);
+        let changed = old.is_some_and(|b| b.persona_prompt.trim() != bot.persona_prompt.trim());
+        if !changed {
+            continue;
+        }
+        let text = format!("{}\n", bot.persona_prompt.trim());
+        let saved = crate::memory::BotWorkspaceStore::from_settings_path(settings_path)
+            .and_then(|store| store.write_text_file(&bot.id, "SOUL.md", &text));
+        if let Err(e) = saved {
+            tracing::warn!(bot_id = bot.id, error = %e, "the new instructions of a Bot did not reach its folder");
+        }
+    }
+}
+
 /// A command the user has to approve, because it runs outside the sandbox.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct HostCommand {

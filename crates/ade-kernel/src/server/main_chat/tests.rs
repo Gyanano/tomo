@@ -285,6 +285,40 @@ async fn limits_of_a_bot_hold_in_its_main_chat() {
 }
 
 #[tokio::test]
+async fn a_bot_changes_its_own_name_and_instructions() {
+    let f = fixture().await;
+    let tools = f.tools(TrustLevel::HumanAuthored);
+    f.pool.settings.write().await.bot_category_map.clear();
+    let bot = f.pool.settings.read().await.bots[0].clone();
+    turn::BotContext::load(&f.pool, &bot).unwrap();
+    let change = serde_json::json!({ "name": "Nova", "effort": "high", "instructions": "Answer in one line." });
+    let done = tools.call("update_profile", change).await.unwrap();
+    assert_eq!((&done["name"], &done["role"]), (&"Nova".into(), &bot.role.as_str().into()));
+    let saved = crate::settings::load_settings(&f.pool.settings_path);
+    let now = saved.bots.iter().find(|b| b.id == bot.id).unwrap();
+    assert_eq!((now.name.as_str(), now.persona_prompt.as_str()), ("Nova", "Answer in one line."));
+    assert_eq!((&now.driver, &now.allowed_repo_paths), (&bot.driver, &bot.allowed_repo_paths));
+    // The next turn knows both.
+    let block = turn::BotContext::load(&f.pool, now).unwrap().block;
+    assert_eq!(now.reasoning_effort, "high");
+    let odd = tools.call("update_profile", serde_json::json!({ "effort": "huge" })).await;
+    assert!(odd.is_err());
+    assert!(block.contains("Your name is Nova") && block.contains("Answer in one line."), "{block}");
+
+    // Its own edit of the file shows in the settings.
+    let entry = f.pool.open_entries().await.into_iter().next().unwrap();
+    team::adopt_persona(&entry.state, &bot.id, "Be brief.\n").await.unwrap();
+    assert_eq!(f.pool.settings.read().await.bots[0].persona_prompt, "Be brief.");
+
+    let other = f.pool.settings.read().await.bots[1].name.to_uppercase();
+    let taken = tools.call("update_profile", serde_json::json!({ "name": other })).await;
+    assert!(taken.unwrap_err().contains("already"));
+    assert!(tools.call("update_profile", serde_json::json!({})).await.is_err());
+    let tainted = f.tools(TrustLevel::UntrustedExternal);
+    assert!(tainted.call("update_profile", serde_json::json!({ "name": "Evil" })).await.is_err());
+}
+
+#[tokio::test]
 async fn tools_need_the_token_of_a_running_turn() {
     let f = fixture().await;
     let list = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
@@ -294,7 +328,7 @@ async fn tools_need_the_token_of_a_running_turn() {
     f.pool.main_chats.tokens.lock().unwrap().insert("live".to_string(), auth);
     let (status, body) = f.call("POST", "/api/v1/internal/main/live/mcp", list).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 15);
 }
 
 #[tokio::test]
