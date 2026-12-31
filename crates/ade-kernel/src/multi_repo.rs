@@ -1841,6 +1841,14 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             "/api/v1/chat/attachments/{file}",
             get(main_chat::serve_attachment),
         )
+        .route("/api/v1/chat/channels/{channel_id}/context", get(main_chat::context::get_context))
+        .route("/api/v1/chat/runs", get(main_chat::history::find_runs))
+        .route("/api/v1/chat/plans", post(main_chat::plans::create_plan))
+        .route(
+            "/api/v1/chat/plans/{id}",
+            put(main_chat::plans::change_plan).delete(main_chat::plans::delete_plan),
+        )
+        .route("/api/v1/chat/plans/{id}/start", post(main_chat::plans::start_plan))
         // Messengers that a main chat is linked to
         .route("/api/v1/messengers", get(main_chat::im::list_links))
         .route(

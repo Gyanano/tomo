@@ -908,6 +908,7 @@ export type ChatSystemEvent =
       detail: string;
       message_ids: number[];
     }
+  | { kind: "plan_started"; title: string }
   | { kind: "schedule_started"; name: string };
 
 export type ActionProposalKind =
@@ -989,6 +990,8 @@ export interface ChatRun {
   work_item_id: number;
   attempt_id: number;
   created_at_ms: number;
+  /** When its status last changed. */
+  updated_at_ms: number;
   status: RunStatus;
   /** Set with `needs_you`. */
   reason:
@@ -1034,7 +1037,27 @@ export interface ChatStateResponse {
   live: Record<string, ChatLiveTurn>;
   /** Messages that wait for the running turn to end. */
   queued: Record<string, number[]>;
+  /** Open tasks, and the ones that messages show. `findRuns` gets the others. */
   runs: Record<string, ChatRun>;
+  plans: Record<string, ChatPlan>;
+}
+
+/** A task that nobody started yet. */
+export interface ChatPlan {
+  id: number;
+  channel_id: string;
+  bot_id: string;
+  title: string;
+  note: string;
+  repo_path: string | null;
+  project: string | null;
+  created_at_ms: number;
+}
+
+export interface RunPage {
+  runs: ChatRun[];
+  total: number;
+  projects: string[];
 }
 
 export interface SendChatMessageBody {
@@ -1428,6 +1451,41 @@ export interface ContextBudgetSnapshot {
   auto_compact_threshold: number;
   model_name?: string;
   soft_context_budget?: number | null;
+  /** The harness reported the size. Otherwise it is estimated. */
+  measured?: boolean;
+}
+
+export type ContextRowId =
+  | "my_words"
+  | "replies"
+  | "other_messages"
+  | "tomo"
+  | "system_prompt"
+  | "system_tools"
+  | "skills"
+  | "mcp"
+  | "memory_files"
+  | "agents"
+  | "engine"
+  | "reserved"
+  | "on_demand";
+
+export interface ContextPart {
+  name: string;
+  tokens: number;
+}
+
+/** What fills the context of a chat. */
+export interface ContextReport {
+  measured: boolean;
+  /** The harness itself split up what it put in. */
+  detailed: boolean;
+  used: number;
+  window: number;
+  rows: Array<{ id: ContextRowId; tokens: number }>;
+  skills: ContextPart[];
+  mcp: ContextPart[];
+  files: ContextPart[];
 }
 
 export interface CompactChannelResponse {

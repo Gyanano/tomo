@@ -12,11 +12,10 @@ import { motion } from "motion/react";
 import {
   ArrowUp,
   Plus,
-  CaretDown,
   CheckCircle,
-  Command,
   DeviceMobile,
   DotsThree,
+  ListChecks,
   PencilSimple,
   Play,
   PlugCharging,
@@ -43,7 +42,6 @@ import type {
   ChatStateResponse,
   ContextResetCommand,
   DiscoveredSkill,
-  ReasoningEffort,
   UserSettings,
 } from "@/lib/types";
 import { toast } from "@/components/ui/sonner";
@@ -55,7 +53,6 @@ import {
   isBotProviderAvailable,
   isBotSkillEnabled,
 } from "@/lib/bots";
-import { formatTokenCount } from "@/lib/models";
 import {
   filterSlashCommands,
   isSlashCommandAvailable,
@@ -70,7 +67,10 @@ import { cn, formatClock } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { PermissionPresetMenu } from "./PermissionPresetMenu";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
+import { ContextRing } from "./ContextRing";
 import { MESSENGER_NAMES } from "./MessengerLinks";
+import { ModelPicker, type UpdateBotModel } from "./ModelPicker";
+import type { RightSidebarTab } from "./RightSidebar";
 import { RunCard, RunIcon } from "./RunCard";
 import { classifyAssistantChatContent } from "@/lib/noise";
 import {
@@ -105,18 +105,11 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
-import {
   Popover,
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Kbd } from "@/components/ui/kbd";
-import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Tip } from "@/components/ui/tooltip";
@@ -261,7 +254,6 @@ interface ChatViewProps {
   installedClis?: string[];
   readyApiProviders?: string[];
   onOpenProviderSettings?: () => void;
-  onOpenPalette?: () => void;
   token?: string | null;
   repoPath?: string | null;
   hasToken: boolean;
@@ -288,11 +280,7 @@ interface ChatViewProps {
     channelId: string,
   ) => Promise<boolean>;
   /** Resolves to `false` when the settings were not saved. */
-  onUpdateBotModel?: (
-    botId: string,
-    model: string,
-    effort: "" | ReasoningEffort,
-  ) => Promise<boolean>;
+  onUpdateBotModel?: UpdateBotModel;
   onConfirmActionProposal?: (
     proposalId: string,
     repoPath?: string,
@@ -305,8 +293,9 @@ interface ChatViewProps {
   activeRun?: ChatRun | null;
   onSelectRun: (run: ChatRun | null) => void;
   activeSessionNode?: React.ReactNode;
-  rightSidebarOpen?: boolean;
-  onToggleRightSidebar?: () => void;
+  /** Tab of the right sidebar, or `null` when it is closed. */
+  rightPanel: RightSidebarTab | null;
+  onTogglePanel: (tab: RightSidebarTab) => void;
   onProposalConfirmed?: () => void;
   /** Stops the turn that runs in this chat. */
   onStopMessage: (channelId: string) => void;
@@ -322,7 +311,6 @@ export function ChatView({
   installedClis = [],
   readyApiProviders = [],
   onOpenProviderSettings,
-  onOpenPalette,
   token = null,
   repoPath = null,
   hasToken,
@@ -341,8 +329,8 @@ export function ChatView({
   activeRun = null,
   onSelectRun,
   activeSessionNode,
-  rightSidebarOpen = false,
-  onToggleRightSidebar,
+  rightPanel,
+  onTogglePanel,
   onProposalConfirmed,
   onStopMessage,
   onAnswered,
@@ -613,19 +601,24 @@ export function ChatView({
     return att.ref.filename;
   };
 
-  /** Tasks of this chat: the ones that need the user first, then running ones, then the newest. */
-  const channelRuns = useMemo(() => {
-    const rank = { needs_you: 0, working: 1, done: 2, failed: 2, stopped: 2 };
-    return Object.values(runs ?? {})
-      .filter((run) => run.channel_id === channelId)
-      .sort((a, b) => rank[a.status] - rank[b.status] || b.id - a.id);
-  }, [runs, channelId]);
-  const isOpenRun = (run: ChatRun) =>
-    run.status === "working" || run.status === "needs_you";
-  const tabRuns = channelRuns.filter(
-    (run) => isOpenRun(run) || run.id === activeRun?.id,
+  /** Open tasks of this chat: the ones that need the user first, then the newest. */
+  const openRuns = useMemo(
+    () =>
+      Object.values(runs ?? {})
+        .filter((run) => run.channel_id === channelId)
+        .filter((run) => run.status === "needs_you" || run.status === "working")
+        .sort(
+          (a, b) =>
+            Number(b.status === "needs_you") - Number(a.status === "needs_you") ||
+            b.id - a.id,
+        ),
+    [runs, channelId],
   );
-  const otherRuns = channelRuns.filter((run) => !tabRuns.includes(run));
+  // A finished task that is being read keeps its tab. The task panel lists all others.
+  const tabRuns =
+    activeRun && !openRuns.some((run) => run.id === activeRun.id)
+      ? [...openRuns, activeRun]
+      : openRuns;
 
   const resolveComposerToken = (
     kind: ComposerTokenKind,
@@ -1225,7 +1218,7 @@ export function ChatView({
         </div>
       )}
       {/* Header */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-4">
+      <header className="flex shrink-0 items-center justify-between gap-3 px-5 py-4">
         <div className="flex min-w-0 items-center gap-2.5">
           {isGroup && activeGroup ? (
             <>
@@ -1278,50 +1271,57 @@ export function ChatView({
             </>
           )}
         </div>
-        {(onOpenPalette || onToggleRightSidebar) && (
-          <div className="flex shrink-0 items-center gap-1">
-            {onOpenPalette && (
-              <Tip label={t("sidebar.paletteShortcut")} side="bottom">
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="h-7 w-7 shrink-0 text-fg-muted hover:text-fg"
-                  onClick={onOpenPalette}
-                  aria-label={t("chat.searchCommands")}
+        <div className="flex shrink-0 items-center gap-1">
+          <Tip label={t("rightSidebar.tasks")} side="bottom">
+            <Button
+              variant={rightPanel === "tasks" ? "secondary" : "ghost"}
+              size="icon-sm"
+              data-testid="chat-header-tasks-btn"
+              className="relative h-8 w-8 shrink-0"
+              onClick={() => onTogglePanel("tasks")}
+              aria-label={
+                openRuns.length > 0
+                  ? t("tasks.openCount", { count: openRuns.length })
+                  : t("rightSidebar.tasks")
+              }
+            >
+              <ListChecks className="h-[18px] w-[18px]" />
+              {openRuns.length > 0 && (
+                <span
+                  className={cn(
+                    "absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[9px] font-semibold tabular-nums",
+                    openRuns.some((run) => run.status === "needs_you")
+                      ? "bg-status-warn text-black"
+                      : "bg-accent text-accent-fg",
+                  )}
                 >
-                  <Command className="h-4 w-4" />
-                </Button>
-              </Tip>
-            )}
-            {onToggleRightSidebar && (
-              <Tip
-                label={
-                  isBotDm ? t("chat.botDetailsMenu") : t("rightSidebar.toggle")
-                }
-                side="bottom"
-              >
-                <Button
-                  variant={rightSidebarOpen ? "secondary" : "ghost"}
-                  size="icon-sm"
-                  data-testid="chat-header-details-btn"
-                  className="h-7 w-7 shrink-0"
-                  onClick={onToggleRightSidebar}
-                  aria-label={
-                    isBotDm
-                      ? t("chat.botDetailsMenu")
-                      : t("rightSidebar.toggle")
-                  }
-                >
-                  <DotsThree className="h-4 w-4" weight="bold" />
-                </Button>
-              </Tip>
-            )}
-          </div>
-        )}
+                  {openRuns.length}
+                </span>
+              )}
+            </Button>
+          </Tip>
+          <Tip
+            label={isBotDm ? t("chat.botDetailsMenu") : t("rightSidebar.toggle")}
+            side="bottom"
+          >
+            <Button
+              variant={rightPanel && rightPanel !== "tasks" ? "secondary" : "ghost"}
+              size="icon-sm"
+              data-testid="chat-header-details-btn"
+              className="h-8 w-8 shrink-0"
+              onClick={() => onTogglePanel("overview")}
+              aria-label={
+                isBotDm ? t("chat.botDetailsMenu") : t("rightSidebar.toggle")
+              }
+            >
+              <DotsThree className="h-[18px] w-[18px]" weight="bold" />
+            </Button>
+          </Tip>
+        </div>
       </header>
 
       {/* Main chat, and the tasks that are still open */}
-      {channelRuns.length > 0 && (
+      {(openRuns.length > 0 || activeRun !== null) && (
         <div
           data-testid="bot-session-tabs"
           className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/60 bg-bg-surface/40 px-5 py-1.5 thin-scroll"
@@ -1351,38 +1351,6 @@ export function ChatView({
               </span>
             </Button>
           ))}
-          {otherRuns.length > 0 && (
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="h-7 shrink-0 gap-1 rounded-full px-2.5 text-[11px] text-fg-muted"
-                >
-                  <span>{t("chat.moreSessions", { count: otherRuns.length })}</span>
-                  <CaretDown className="h-3 w-3" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent
-                align="start"
-                className="max-h-80 w-72 overflow-y-auto"
-              >
-                {otherRuns.map((run) => (
-                  <DropdownMenuItem
-                    key={run.id}
-                    onSelect={() => onSelectRun(run)}
-                    className="flex items-center gap-2 text-xs"
-                  >
-                    <RunIcon run={run} />
-                    <span className="min-w-0 flex-1 truncate">{run.title}</span>
-                    <span className="max-w-[90px] truncate text-[10px] text-fg-subtle">
-                      {run.project}
-                    </span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          )}
         </div>
       )}
 
@@ -2104,88 +2072,27 @@ export function ChatView({
               </PromptInputTools>
 
               <PromptInputTools className="ml-auto justify-end">
-                {(() => {
-                  const budget = chatState?.channel_budgets?.[channelId];
-                  if (!budget) return null;
-                  const pct = Math.min(100, Math.round(budget.usage_ratio * 100));
-                  const fmtTok = formatTokenCount;
-                  const toneClass =
-                    pct >= 85
-                      ? "border-status-danger/50 text-status-danger"
-                      : pct >= budget.auto_compact_threshold
-                        ? "border-status-warn/50 text-status-warn"
-                        : "border-border-strong text-muted-foreground";
-                  return (
-                    <Popover>
-                      <PopoverTrigger asChild>
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className={cn(
-                            "h-7 rounded-full px-2.5 text-[11px] tabular-nums",
-                            toneClass,
-                          )}
-                          aria-label={t("chat.contextBudgetTitle")}
-                        >
-                          {`${fmtTok(budget.estimated_tokens)} / ${fmtTok(budget.context_window)} · ${pct}%`}
-                        </Button>
-                      </PopoverTrigger>
-                      <PopoverContent align="end" className="w-72 p-3">
-                        <div className="flex flex-col gap-2.5">
-                          <div className="flex items-center justify-between gap-2 text-xs font-medium">
-                            <span>
-                              {t("chat.contextBudgetTitle")}
-                            </span>
-                            <span className="tabular-nums text-fg-muted">
-                              {pct}%
-                            </span>
-                          </div>
-                              {budget.model_name && (
-                                <div className="truncate font-mono text-[10px] text-fg-subtle">
-                                  {budget.model_name}
-                                  {budget.soft_context_budget
-                                    ? ` · ${fmtTok(budget.soft_context_budget)}`
-                                    : ""}
-                                </div>
-                              )}
-                              <Progress value={pct} className="h-1.5" />
-                          <div className="grid grid-cols-2 gap-1.5 text-[11px] text-fg-muted tabular-nums">
-                            <span>
-                              {t("chat.contextMessages", {
-                                count: budget.message_count,
-                              })}
-                            </span>
-                            <span>
-                              {t("chat.contextCompacted", {
-                                count: budget.compacted_count,
-                              })}
-                            </span>
-                                <span>
-                                  {t("chat.contextInTok", {
-                                    count: fmtTok(budget.total_input_tokens),
-                                  })}
-                                </span>
-                                <span>
-                                  {t("chat.contextOutTok", {
-                                    count: fmtTok(budget.total_output_tokens),
-                                  })}
-                                </span>
-                          </div>
-                          {onCompactChannel && (
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              disabled={!hasToken || budget.message_count <= 10}
-                              onClick={() => void onCompactChannel(channelId)}
-                            >
-                              {t("chat.compactContextBtn")}
-                            </Button>
-                          )}
-                        </div>
-                      </PopoverContent>
-                    </Popover>
-                  );
-                })()}
+                {activeBot && onUpdateBotModel && activeBot.driver !== "mock" && (
+                  <ModelPicker
+                    bot={activeBot}
+                    settings={settings}
+                    installedClis={installedClis}
+                    readyApiProviders={readyApiProviders}
+                    disabled={!hasToken}
+                    onUpdate={onUpdateBotModel}
+                    onCustom={() => setModelDialogBotId(activeBot.id)}
+                  />
+                )}
+                {chatState?.channel_budgets?.[channelId] && (
+                  <ContextRing
+                    channelId={channelId}
+                    budget={chatState.channel_budgets[channelId]}
+                    token={token}
+                    hasToken={hasToken}
+                    busy={live !== null}
+                    onCompact={onCompactChannel}
+                  />
+                )}
               </PromptInputTools>
               <PromptInputSubmit
                 status={live && !hasDraft ? "submitted" : "ready"}

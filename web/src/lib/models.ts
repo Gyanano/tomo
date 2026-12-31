@@ -86,6 +86,24 @@ export function formatModelDisplayLabel(
   return getDriverModelPresets(driver).find((p) => p.value === id)?.label ?? id;
 }
 
+const NAME_WORDS: Record<string, string> = {
+  gpt: "GPT",
+  deepseek: "DeepSeek",
+};
+
+/** Short name for people, e.g. `Opus 5.6` for `claude-opus-5-6`. */
+export function modelName(id: string): string {
+  const bare = id.slice(id.lastIndexOf("/") + 1);
+  if (!/^(claude|gpt|gemini|deepseek)-/.test(bare)) return id;
+  // `5-6` is a version, and Claude needs no family name.
+  const words = bare
+    .replace(/^claude-/, "")
+    .replace(/(\d)-(?=\d)/g, "$1.")
+    .split("-")
+    .map((w) => NAME_WORDS[w] ?? w.charAt(0).toUpperCase() + w.slice(1));
+  return words.join(" ").replace(/^GPT /, "GPT-");
+}
+
 export function resolveBotModel(
   driver: string,
   override?: string,

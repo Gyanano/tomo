@@ -25,6 +25,17 @@
   --ring-hsl: 0 0% 83.1%;
 
   --status-ok-hsl: 142.1 70.6% 45.3%;
+  /* Parts of the context bar. A name stands next to every color. */
+  --context-1-hsl: 210 90% 60%;
+  --context-2-hsl: 172 60% 45%;
+  --context-3-hsl: 190 25% 45%;
+  --context-4-hsl: 42 90% 58%;
+  --context-5-hsl: 215 18% 62%;
+  --context-6-hsl: 24 85% 58%;
+  --context-7-hsl: 95 45% 50%;
+  --context-8-hsl: 335 65% 62%;
+  --context-9-hsl: 55 45% 50%;
+  --context-10-hsl: 12 45% 48%;
   --status-warn-hsl: 38 92% 50%;
   --status-danger-hsl: 0 84.2% 60.2%;
   --status-info-hsl: 213 94% 68%;
@@ -107,6 +118,16 @@
   --ring-hsl: 0 0% 3.9%;
 
   --status-ok-hsl: 142.1 76.2% 30%;
+  --context-1-hsl: 212 85% 48%;
+  --context-2-hsl: 174 72% 32%;
+  --context-3-hsl: 195 22% 58%;
+  --context-4-hsl: 40 92% 46%;
+  --context-5-hsl: 215 16% 47%;
+  --context-6-hsl: 22 88% 50%;
+  --context-7-hsl: 98 50% 38%;
+  --context-8-hsl: 336 65% 50%;
+  --context-9-hsl: 52 60% 38%;
+  --context-10-hsl: 12 50% 42%;
   --status-warn-hsl: 32.1 94.6% 36%;
   --status-danger-hsl: 0 72.2% 45%;
   --status-info-hsl: 221.2 83.2% 48%;

@@ -10,7 +10,6 @@ import {
   GearSix,
   Image as ImageIcon,
   MagnifyingGlass,
-  PencilSimple,
   Plus,
   SpinnerGap,
   Trash,
@@ -42,10 +41,12 @@ import type {
   BotWorkspaceFileEntry,
   BotWorkspaceSearchHit,
   ChatGroup,
+  ChatRun,
   ChatStateResponse,
   DiscoveredSkill,
   IntegrationSyncStatus,
   LiveDiffResponse,
+  ProjectSummary,
   SharedContractDetail,
   SharedContractSummary,
   UserSettings,
@@ -57,18 +58,19 @@ import { useI18n } from "@/lib/i18n";
 import {
   BUILTIN_SKILL_SOURCE,
   getAvailableBots,
-  isBotProviderAvailable,
   isBotSkillEnabled,
   resolveBotForAttempt,
   withBotSkill,
 } from "@/lib/bots";
-import { basename, driverLabel, shortRef } from "@/lib/utils";
+import { basename, shortRef } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { HandoffCard } from "./HandoffCard";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
 import { InspectorDrawer } from "./InspectorDrawer";
-import { MessengerRow, useMessengerLinks } from "./MessengerLinks";
+import { BotInfo } from "./BotInfo";
+import type { UpdateBotModel } from "./ModelPicker";
+import { TaskPanel } from "./TaskPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -78,17 +80,9 @@ import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { Tip } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/sonner";
-import {
-  EFFORT_LABELS,
-  formatModelDisplayLabel,
-  normalizeBotEffort,
-  resolveBotModel,
-} from "@/lib/models";
-import { BotModelPicker } from "./BotModelPicker";
 
-export type RightSidebarTab = "overview" | "workspace" | "skills" | "diff";
+export type RightSidebarTab = "tasks" | "overview" | "workspace" | "skills" | "diff";
 
 interface RightSidebarProps {
   activeTab: RightSidebarTab;
@@ -117,6 +111,13 @@ interface RightSidebarProps {
   onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
   onEditGroup: (group: ChatGroup) => void;
   onOpenSettingsTab: (tab: SettingsTab) => void;
+  projects: ProjectSummary[];
+  activeRunId: number | null;
+  onOpenRun: (run: ChatRun) => void;
+  onOpenSchedules: () => void;
+  onTasksChanged: () => void;
+  onUpdateBotModel: UpdateBotModel;
+  onTogglePin: (channelId: string) => void;
 }
 
 export function RightSidebar({
@@ -141,6 +142,13 @@ export function RightSidebar({
   onOpenWorkItem,
   onEditGroup,
   onOpenSettingsTab,
+  projects,
+  activeRunId,
+  onOpenRun,
+  onOpenSchedules,
+  onTasksChanged,
+  onUpdateBotModel,
+  onTogglePin,
 }: RightSidebarProps) {
   const { t } = useI18n();
 
@@ -156,12 +164,6 @@ export function RightSidebar({
   const activeBot: BotProfile | null = isBotDm
     ? (botById.get(channelId.slice(4)) ?? null)
     : null;
-
-  const activeEffort = activeBot && normalizeBotEffort(
-    activeBot.driver,
-    resolveBotModel(activeBot.driver, activeBot.model_override, settings?.api_providers),
-    activeBot.reasoning_effort,
-  );
 
   const activeGroup: ChatGroup | null = isGroup
     ? (chatState?.chat_groups.find((g) => `group:${g.id}` === channelId) ??
@@ -272,10 +274,6 @@ export function RightSidebar({
   const [skillsLoading, setSkillsLoading] = useState(false);
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [savingSkill, setSavingSkill] = useState<string | null>(null);
-  const messengers = useMessengerLinks(
-    token,
-    Boolean(activeBot) && activeTab === "overview",
-  );
   const [openingFolder, setOpeningFolder] = useState(false);
   const [editingAvatar, setEditingAvatar] = useState(false);
   const [savingAvatar, setSavingAvatar] = useState(false);
@@ -451,6 +449,19 @@ export function RightSidebar({
     );
   };
 
+  const handleChangeBot = async (change: Partial<BotProfile>): Promise<boolean> => {
+    const latest = settingsRef.current;
+    if (!latest || !activeBot || !onSaveSettings) return false;
+    const bots = (latest.bots ?? []).map((b) =>
+      b.id === activeBot.id ? { ...b, ...change } : b,
+    );
+    const saved = await Promise.resolve(onSaveSettings({ ...latest, bots })).catch(
+      () => false,
+    );
+    if (saved === false) toast.error(t("settings.settingsSaveFailed"));
+    return saved !== false;
+  };
+
   const handleOpenBotFolder = async () => {
     if (!hasToken || !activeBot || openingFolder) return;
     setOpeningFolder(true);
@@ -470,7 +481,7 @@ export function RightSidebar({
       data-testid="right-sidebar"
       className="flex h-full w-full min-w-0 flex-col border-l border-border/60 bg-bg-surface"
     >
-      {/* Header with 4 extensible tabs + close */}
+      {/* Tabs + close */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2.5">
         <Tabs
           value={activeTab}
@@ -480,6 +491,7 @@ export function RightSidebar({
           <TabsList className="h-7 w-full justify-start gap-0.5 rounded-lg bg-muted/70 p-0.5">
             {(
               [
+                ["tasks", "rightSidebar.tasks"],
                 [
                   "overview",
                   isBotDm && activeBot
@@ -531,6 +543,19 @@ export function RightSidebar({
             onClose={onClose}
           />
         </div>
+      ) : activeTab === "tasks" ? (
+        <TaskPanel
+          key={channelId}
+          channelId={channelId}
+          chatState={chatState}
+          projects={projects}
+          token={token}
+          hasToken={hasToken}
+          activeRunId={activeRunId}
+          onOpenRun={onOpenRun}
+          onOpenSchedules={onOpenSchedules}
+          onChanged={onTasksChanged}
+        />
       ) : (
         <ScrollArea
           className="min-h-0 flex-1 px-3 py-3"
@@ -554,172 +579,25 @@ export function RightSidebar({
                   />
                 ) : (
                 <>
-                  <Card className="flex flex-col gap-3 p-3">
-                    <div className="flex items-center gap-3">
-                      <Tip label={t("avatarStudio.clickToEdit")} side="top">
-                        <Button
-                          data-no-press-scale
-                          variant="ghost"
-                          type="button"
-                          disabled={!hasToken}
-                          onClick={() => setEditingAvatar(true)}
-                          aria-label={t("avatarStudio.clickToEdit")}
-                          className="group/av relative h-10 w-10 shrink-0 rounded-xl p-0 hover:bg-transparent"
-                        >
-                          <BotAvatar
-                            avatar={activeBot.avatar}
-                            size={40}
-                            label={activeBot.name}
-                          />
-                          <span className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl bg-black/55 text-white opacity-0 transition-opacity group-hover/av:opacity-100">
-                            <PencilSimple className="h-4 w-4" />
-                          </span>
-                        </Button>
-                      </Tip>
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-semibold text-fg">
-                          {activeBot.name}
-                        </div>
-                        <div className="truncate text-[11px] text-fg-muted">
-                          {activeBot.role}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {isBotProviderAvailable(
-                        activeBot.driver,
-                        installedClis,
-                        readyApiProviders,
-                      ) ? (
-                        <Badge variant="neutral">
-                          {driverLabel(activeBot.driver)}
-                        </Badge>
-                      ) : (
-                        <Tip
-                          label={t("settings.driverUnavailableHint", {
-                            driver: driverLabel(activeBot.driver),
-                          })}
-                        >
-                          <span className="inline-flex">
-                            <Badge variant="warn">
-                              {t("settings.driverUnavailable", {
-                                driver: driverLabel(activeBot.driver),
-                              })}
-                            </Badge>
-                          </span>
-                        </Tip>
-                      )}
-                      {activeBot.model_override?.trim() && (
-                        <Badge
-                          variant="neutral"
-                          className="max-w-full truncate text-[10px]"
-                        >
-                          {formatModelDisplayLabel(activeBot.driver, activeBot.model_override)}
-                        </Badge>
-                      )}
-                      {activeEffort && (
-                        <Badge variant="neutral">
-                          {t("settings.apiThinkingLabel")} · {t(EFFORT_LABELS[activeEffort])}
-                        </Badge>
-                      )}
-                      <Badge variant="neutral">{activeBot.sandbox_tier}</Badge>
-                      {activeBot.default_repo_path && (
-                        <Badge variant="info" className="max-w-full truncate">
-                          {basename(activeBot.default_repo_path)}
-                        </Badge>
-                      )}
-                    </div>
-                    {activeBot.driver !== "mock" &&
-                      settings &&
-                      onSaveSettings && (
-                        <div className="flex flex-col gap-1">
-                          <span className="text-[10px] font-medium text-fg-subtle">
-                            {t("settings.botModelOverride")}
-                          </span>
-                          <BotModelPicker
-                            key={`${activeBot.id}:${activeBot.driver}`}
-                            driver={activeBot.driver}
-                            value={activeBot.model_override ?? ""}
-                            compact
-                            commitMode="blur"
-                            disabled={!hasToken}
-                            onChange={(nextModel) => {
-                              const latest = settingsRef.current;
-                              if (!latest) return;
-                              const nextBots = (latest.bots ?? []).map((b) =>
-                                b.id === activeBot.id
-                                  ? {
-                                      ...b,
-                                      model_override: nextModel,
-                                      reasoning_effort: normalizeBotEffort(
-                                        b.driver,
-                                        resolveBotModel(b.driver, nextModel, latest.api_providers),
-                                        b.reasoning_effort,
-                                      ),
-                                    }
-                                  : b,
-                              );
-                              void Promise.resolve(
-                                onSaveSettings({
-                                  ...latest,
-                                  bots: nextBots,
-                                }),
-                              )
-                                .then((ok) => {
-                                  if (ok === false) {
-                                    toast.error(
-                                      t("settings.settingsSaveFailed"),
-                                    );
-                                  }
-                                })
-                                .catch((err) => {
-                                  toast.error(
-                                    t("settings.settingsSaveFailed"),
-                                    {
-                                      description:
-                                        err instanceof Error
-                                          ? err.message
-                                          : String(err),
-                                    },
-                                  );
-                                });
-                            }}
-                          />
-                        </div>
-                      )}
-                    {activeBot.persona_prompt && (
-                      <p className="text-[11px] leading-relaxed text-fg-muted">
-                        {activeBot.persona_prompt}
-                      </p>
-                    )}
-                    <div className="grid grid-cols-2 gap-1.5">
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="w-full gap-1.5 text-xs"
-                        onClick={() => onOpenSettingsTab("team")}
-                      >
-                        <GearSix className="h-3.5 w-3.5" />
-                        {t("rightSidebar.editBot")}
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        className="w-full gap-1.5 text-xs"
-                        disabled={!hasToken || openingFolder}
-                        onClick={() => void handleOpenBotFolder()}
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                        {t("rightSidebar.openBotFolder")}
-                      </Button>
-                    </div>
-                    <MessengerRow
-                      bot={activeBot}
-                      links={messengers.links}
-                      token={token}
-                      onChanged={messengers.refresh}
-                    />
-                  </Card>
+                  <BotInfo
+                    key={`info-${activeBot.id}`}
+                    bot={activeBot}
+                    settings={settings}
+                    installedClis={installedClis}
+                    readyApiProviders={readyApiProviders}
+                    pinned={
+                      chatState?.pinned_channel_ids?.includes(channelId) ?? false
+                    }
+                    token={token}
+                    hasToken={hasToken}
+                    openingFolder={openingFolder}
+                    onEditAvatar={() => setEditingAvatar(true)}
+                    onChange={handleChangeBot}
+                    onUpdateModel={onUpdateBotModel}
+                    onTogglePin={() => onTogglePin(channelId)}
+                    onOpenFolder={() => void handleOpenBotFolder()}
+                    onOpenSettings={() => onOpenSettingsTab("team")}
+                  />
 
                   <BotMemoryCard
                     key={activeBot.id}
@@ -727,41 +605,6 @@ export function RightSidebar({
                     token={token}
                     hasToken={hasToken}
                   />
-
-                  <div className="flex flex-col gap-1.5">
-                    <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                      {t("rightSidebar.activeTasks")}
-                    </div>
-                    {botThreads.length === 0 ? (
-                      <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
-                        {t("rightSidebar.noActiveTasks")}
-                      </div>
-                    ) : (
-                      botThreads.map((th) => (
-                        <Button
-                          key={th.workItemId}
-                          variant="ghost"
-                          onClick={() =>
-                            onOpenWorkItem(
-                              th.workItemId,
-                              th.attemptIds[th.attemptIds.length - 1],
-                            )
-                          }
-                          className="h-auto w-full justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-left"
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="truncate text-xs font-medium text-fg">
-                              {th.title}
-                            </div>
-                            <div className="font-mono text-[10px] text-fg-subtle">
-                              #{th.workItemId} · {th.changedFilesCount}f
-                            </div>
-                          </div>
-                          <ArrowRight className="h-3.5 w-3.5 shrink-0 text-fg-subtle" />
-                        </Button>
-                      ))
-                    )}
-                  </div>
                 </>
                 )
               ) : isGroup && activeGroup ? (

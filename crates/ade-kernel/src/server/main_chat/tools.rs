@@ -30,6 +30,7 @@ pub(super) fn guide(uses_helper: bool, group: bool) -> String {
          - Several projects can go on at the same time: start one task for each. Give one project two tasks only when they change different files.\n\
          - To add to a task, change it, answer it, continue it or let it fix something, use `send_to_task`. This also works for a finished one. Never start a second task for the same work.\n\
          - After you start or continue a task, tell the user so in one or two sentences and end your turn. Do not wait or poll: TOMO wakes you here when it finishes, fails or needs the user.\n\
+         - Something for later goes into the task list with `plan_task`. Nothing runs until it is started.\n\
          - When the user asks how things are going, call `list_tasks` first and answer from it, not from memory.\n\
          - When a report arrives, write one message for the user: first what needs them, then what is finished and how to use it, then what is still open. Keep it short, in your own words. Name a check that did not pass.\n\
          - A question of a task belongs to the user. Put it to them with what each answer leads to, and never answer for them. When they answer here, pass the answer on with `send_to_task`. A command that needs approval can be approved only on the task card.\n\
@@ -65,11 +66,21 @@ fn specs() -> serde_json::Value {
             "name": "start_task",
             "description": "Start a task in a project, or without a project for research and documents. Returns its ID at once; TOMO reports the result here later.",
             "inputSchema": { "type": "object", "properties": {
+                "task": { "type": "string", "description": "ID of a planned task to start. Its title, brief and project are used unless you give others" },
                 "title": { "type": "string", "description": "Short title in the user's language" },
                 "prompt": { "type": "string", "description": "Self-contained brief: goal, what the user said, limits, what done means" },
                 "project": project,
                 "bot_id": { "type": "string", "description": "Bot that leads the task, from list_team. Default: you" }
-            }, "required": ["title", "prompt"] }
+            } }
+        },
+        {
+            "name": "plan_task",
+            "description": "Put something into the task list for later, without starting it.",
+            "inputSchema": { "type": "object", "properties": {
+                "title": { "type": "string", "description": "Short title in the user's language" },
+                "prompt": { "type": "string", "description": "What is known about it so far" },
+                "project": project
+            }, "required": ["title"] }
         },
         {
             "name": "send_to_task",
@@ -134,12 +145,26 @@ struct TaskArgs {
 
 #[derive(Debug, Deserialize)]
 struct StartTaskArgs {
+    /// A planned task to carry out.
+    #[serde(default)]
+    task: Option<String>,
+    #[serde(default)]
     title: String,
+    #[serde(default)]
     prompt: String,
     #[serde(default)]
     project: Option<String>,
     #[serde(default)]
     bot_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlanTaskArgs {
+    title: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    project: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -164,6 +189,13 @@ struct CreateScheduleArgs {
 pub(super) struct Tools {
     pub(super) pool: RepoPool,
     pub(super) auth: TurnAuth,
+}
+
+fn task_number(raw: &str) -> Result<u64, String> {
+    raw.trim()
+        .trim_start_matches(['t', 'T', '#'])
+        .parse()
+        .map_err(|_| format!("'{raw}' is not a task ID; see list_tasks"))
 }
 
 fn args<T: serde::de::DeserializeOwned>(raw: serde_json::Value) -> Result<T, String> {
@@ -199,6 +231,7 @@ impl Tools {
             "list_projects" => self.list_projects().await,
             "list_tasks" => self.list_tasks(args(raw)?).await,
             "read_task" => self.read_task(args(raw)?).await,
+            "plan_task" => self.plan_task(args(raw)?).await,
             "start_task" => self.start_task(args(raw)?).await,
             "send_to_task" => self.send_to_task(args(raw)?).await,
             "stop_task" => self.stop_task(args(raw)?).await,
@@ -304,6 +337,10 @@ impl Tools {
     /// Adds tasks that were not started from a main chat, so every task has one kind of ID.
     async fn adopt_tasks(&self) -> Result<(), String> {
         let projects = self.projects().await?;
+        let old: BTreeSet<(String, u64)> = history::archived(&self.pool.main_chats.dir)
+            .into_iter()
+            .map(|r| (r.repo_path, r.work_item_id))
+            .collect();
         for (label, entry) in projects {
             let meta = entry.state.attempt_meta.read().await.clone();
             let roots: Vec<(u64, u64, String, u64)> = {
@@ -331,7 +368,7 @@ impl Tools {
                 let known = data.index.runs.values().any(|r| {
                     r.repo_path == entry.repo_path && r.work_item_id == work_item_id
                 });
-                if known {
+                if known || old.contains(&(entry.repo_path.clone(), work_item_id)) {
                     continue;
                 }
                 let lead = meta.get(&attempt_id).and_then(|m| m.bot_id.clone());
@@ -361,6 +398,7 @@ impl Tools {
                     // Its past is no news; only what happens from now on is.
                     told: snap.news().to_string(),
                     via: None,
+                    updated_at_ms: started,
                 };
                 data.index.runs.insert(id, run);
             }
@@ -408,15 +446,19 @@ impl Tools {
                 "state": runs::describe(&snap),
             }));
         }
-        Ok(serde_json::json!({ "tasks": out, "older_tasks_not_listed": more }))
+        let plans: Vec<serde_json::Value> = {
+            let data = self.pool.main_chats.data.lock().await;
+            let plans = data.index.plans.values();
+            plans
+                .filter(|p| only.is_none() || only == p.repo_path)
+                .map(|p| serde_json::json!({ "task": format!("t{}", p.id), "title": p.title, "project": p.project }))
+                .collect()
+        };
+        Ok(serde_json::json!({ "tasks": out, "older_tasks_not_listed": more, "planned": plans }))
     }
 
     async fn task(&self, raw: &str) -> Result<(TaskRun, Arc<RepoEntry>), String> {
-        let id: u64 = raw
-            .trim()
-            .trim_start_matches(['t', 'T', '#'])
-            .parse()
-            .map_err(|_| format!("'{raw}' is not a task ID; see list_tasks"))?;
+        let id = task_number(raw)?;
         let run = {
             let data = self.pool.main_chats.data.lock().await;
             data.index.runs.get(&id).cloned()
@@ -430,6 +472,13 @@ impl Tools {
             .await
             .ok_or_else(|| format!("the project of t{id} is not open in TOMO"))?;
         Ok((run, entry))
+    }
+
+    async fn plan(&self, raw: &str) -> Result<plans::Plan, String> {
+        let id = task_number(raw)?;
+        let data = self.pool.main_chats.data.lock().await;
+        let plan = data.index.plans.get(&id).cloned();
+        plan.ok_or_else(|| format!("t{id} is not a planned task; see list_tasks"))
     }
 
     async fn read_task(&self, wanted: TaskArgs) -> Result<serde_json::Value, String> {
@@ -455,7 +504,51 @@ impl Tools {
         }))
     }
 
+    async fn plan_task(&self, wanted: PlanTaskArgs) -> Result<serde_json::Value, String> {
+        let repo_path = match wanted.project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => Some(self.project(p).await?.repo_path.clone()),
+            None => None,
+        };
+        let plan = plans::NewPlan { title: wanted.title, note: wanted.prompt, repo_path };
+        let plan = plans::add(&self.pool, &self.auth.channel_id, &self.auth.bot_id, plan).await?;
+        Ok(serde_json::json!({
+            "task": format!("t{}", plan.id),
+            "status": "planned",
+            "note": "It is in the task list. Nothing runs until the user or start_task starts it.",
+        }))
+    }
+
     async fn start_task(&self, wanted: StartTaskArgs) -> Result<serde_json::Value, String> {
+        let Some(raw) = wanted.task.clone() else {
+            return self.start_with(wanted, None).await;
+        };
+        // Taken out first, so that nobody can start it twice.
+        let plan = self.plan(&raw).await?;
+        let main = &self.pool.main_chats;
+        if main.data.lock().await.index.plans.remove(&plan.id).is_none() {
+            return Err(format!("t{} was started already", plan.id));
+        }
+        let started = self.start_with(wanted, Some(&plan)).await;
+        if started.is_err() {
+            main.data.lock().await.index.plans.insert(plan.id, plan);
+        }
+        started
+    }
+
+    async fn start_with(
+        &self,
+        mut wanted: StartTaskArgs,
+        plan: Option<&plans::Plan>,
+    ) -> Result<serde_json::Value, String> {
+        if let Some(plan) = plan {
+            if wanted.title.trim().is_empty() {
+                wanted.title.clone_from(&plan.title);
+            }
+            if wanted.prompt.trim().is_empty() {
+                wanted.prompt = if plan.note.is_empty() { plan.title.clone() } else { plan.note.clone() };
+            }
+            wanted.project = wanted.project.or(plan.repo_path.clone());
+        }
         let title: String = wanted.title.trim().chars().take(MAX_TITLE_CHARS).collect();
         let prompt = wanted.prompt.trim();
         if title.is_empty() || prompt.is_empty() {
@@ -474,6 +567,7 @@ impl Tools {
             ),
         };
         let new = NewTask {
+            plan: plan.map(|p| p.id),
             channel_id: self.auth.channel_id.clone(),
             bot_id: self.auth.bot_id.clone(),
             lead,
@@ -534,8 +628,16 @@ impl Tools {
     }
 
     async fn stop_task(&self, wanted: TaskArgs) -> Result<serde_json::Value, String> {
+        if let Ok(plan) = self.plan(&wanted.task).await {
+            plans::remove(&self.pool, plan.id).await?;
+            return Ok(serde_json::json!({ "task": wanted.task, "status": "removed from the plan" }));
+        }
         let (run, entry) = self.task(&wanted.task).await?;
-        let command = serde_json::json!({ "Abort": { "attempt_id": run.attempt_id } });
+        let command = KernelCommand::Abort {
+            attempt_id: AttemptId(run.attempt_id),
+            reason: "stopped in the main chat".to_string(),
+        };
+        let command = serde_json::to_value(&command).map_err(|e| e.to_string())?;
         self.pool.command(&entry, &command).await?;
         self.touch(run.id);
         Ok(serde_json::json!({ "task": format!("t{}", run.id), "status": "stopped" }))

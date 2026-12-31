@@ -96,6 +96,18 @@ fn thinking_arg(raw: Option<&str>, off: &'static str) -> Option<&'static str> {
     }
 }
 
+/// How much of a model's context a session fills, as its harness reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ContextSize {
+    pub used: u64,
+    /// Size of the whole context. `None` when the harness does not say.
+    pub window: Option<u64>,
+}
+
+/// Prompt that makes Claude Code list what fills its context. It answers by itself, without a model
+/// call. The session it looks at stays as it is.
+pub const CLAUDE_CONTEXT_PROMPT: &str = "/context";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SteerOutcome {
     Delivered { command_seq: u64 },
@@ -142,6 +154,10 @@ pub trait ActorHandler: Send {
     /// Tokens this turn used, taken from the structured usage report of the harness, never from
     /// text a model can write. `None` when the usage is unreported or incomplete.
     fn reported_tokens(&self) -> Option<u64> {
+        None
+    }
+    /// How full the context was after the last model call of this turn.
+    fn context_size(&self) -> Option<ContextSize> {
         None
     }
     /// Returns whether this turn yielded immediately after spawning a child worker (v2.1 E2/F05).
@@ -995,11 +1011,22 @@ fn build_claude_args_inner(
         "--permission-mode".to_string(),
         permission_mode.to_string(),
     ];
+    let only_context = spec.prompt == CLAUDE_CONTEXT_PROMPT;
+    let mut settings = serde_json::Map::new();
     if outer_tier >= SandboxTier::NativeLightweight {
         // Prevent nested macOS Seatbelt `Exit code 71 sandbox_apply: Operation not permitted`
         // inside TOMO's outer sandbox.
+        settings.insert("sandbox".to_string(), serde_json::json!({ "enabled": false }));
+    }
+    if only_context {
+        // Hooks may take long and have nothing to do here.
+        settings.insert("disableAllHooks".to_string(), true.into());
+        args.push("--fork-session".to_string());
+        args.push("--no-session-persistence".to_string());
+    }
+    if !settings.is_empty() {
         args.push("--settings".to_string());
-        args.push(r#"{"sandbox":{"enabled":false}}"#.to_string());
+        args.push(serde_json::Value::Object(settings).to_string());
     }
     if let Some(ref mcp_path) = spec.mcp_config_path {
         args.push("--mcp-config".to_string());
@@ -1264,7 +1291,88 @@ fn terminal_usage_tokens(line: &str) -> Option<u64> {
     )
 }
 
+/// Context size in one line of a harness, taken from its last model call. `turn.completed` of Codex
+/// sums up all calls, so [`codex_context_size`] reads its session file instead.
+fn context_size_in(line: &str) -> Option<ContextSize> {
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let kind = val.get("type").or_else(|| val.get("event"))?.as_str()?;
+    let number = |v: &serde_json::Value, key: &str| v.get(key).and_then(serde_json::Value::as_u64);
+    let used = match kind {
+        // A subagent has a context of its own.
+        "assistant" if val.get("parent_tool_use_id").is_none_or(serde_json::Value::is_null) => {
+            let usage = val.pointer("/message/usage")?;
+            let cached = ["cache_creation_input_tokens", "cache_read_input_tokens"];
+            let cached: u64 = cached.iter().filter_map(|key| number(usage, key)).sum();
+            number(usage, "input_tokens")? + cached + number(usage, "output_tokens")?
+        }
+        "step_update" => {
+            let usage = val.pointer("/step_update/usage")?;
+            number(usage, "input_tokens")? + number(usage, "output_tokens")?
+        }
+        "step_finish" => val.pointer("/part/tokens/total")?.as_u64()?,
+        "message_end" => val.pointer("/message/usage/totalTokens")?.as_u64()?,
+        _ => return None,
+    };
+    (used > 0).then_some(ContextSize { used, window: None })
+}
+
+/// Size of the context that Claude names with its result.
+fn context_window_in(line: &str) -> Option<u64> {
+    let val: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let models = val.get("modelUsage")?.as_object()?;
+    // Small helper models are listed too. The one that read most is the one that talks.
+    let read = |m: &serde_json::Value| -> u64 {
+        ["inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"]
+            .iter()
+            .filter_map(|key| m.get(key).and_then(serde_json::Value::as_u64))
+            .sum()
+    };
+    models.values().max_by_key(|m| read(m))?.get("contextWindow")?.as_u64()
+}
+
+/// Reads the last context size from the session file that Codex keeps.
+fn codex_context_size(home: &Path, session_id: &str) -> Option<ContextSize> {
+    fn newest_first(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let mut paths: Vec<PathBuf> = entries.map(|e| e.path()).collect();
+        paths.sort();
+        paths.reverse();
+        paths
+    }
+    if session_id.is_empty() {
+        return None;
+    }
+    let ending = format!("{session_id}.jsonl");
+    let days = newest_first(&home.join("sessions"))
+        .into_iter()
+        .flat_map(|year| newest_first(&year))
+        .flat_map(|month| newest_first(&month));
+    let file = days
+        .flat_map(|day| newest_first(&day))
+        .find(|f| f.file_name().is_some_and(|n| n.to_string_lossy().ends_with(&ending)))?;
+    let mut file = std::fs::File::open(file).ok()?;
+    let len = file.metadata().ok()?.len();
+    let mut tail = Vec::new();
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::Start(len.saturating_sub(512 * 1024))).ok()?;
+        file.read_to_end(&mut tail).ok()?;
+    }
+    String::from_utf8_lossy(&tail).lines().rev().find_map(|line| {
+        if !line.contains("\"token_count\"") {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_str(line).ok()?;
+        let info = val.pointer("/payload/info")?;
+        Some(ContextSize {
+            used: info.pointer("/last_token_usage/total_tokens")?.as_u64()?,
+            window: info.get("model_context_window").and_then(serde_json::Value::as_u64),
+        })
+    })
+}
+
 struct LiveActorHandler {
+    context_size: Arc<Mutex<Option<ContextSize>>>,
     last_activity: Arc<Mutex<Instant>>,
     final_message: Arc<Mutex<String>>,
     process_identity: Option<ProcessIdentity>,
@@ -1323,6 +1431,17 @@ impl ActorHandler for LiveActorHandler {
 
     fn reported_tokens(&self) -> Option<u64> {
         self.reported_tokens.lock().ok().and_then(|t| *t)
+    }
+
+    fn context_size(&self) -> Option<ContextSize> {
+        let session = self.session_ref()?;
+        if session.harness == "codex" {
+            let home = std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".codex")))?;
+            return codex_context_size(&home, &session.session_id);
+        }
+        *self.context_size.lock().ok()?
     }
 
     fn driver_instance_id(&self) -> u64 {
@@ -1652,6 +1771,8 @@ fn spawn_live_turn(
     let final_bg = Arc::clone(&final_message);
     let reported_tokens = Arc::new(Mutex::new(None::<u64>));
     let tokens_bg = Arc::clone(&reported_tokens);
+    let context_size = Arc::new(Mutex::new(None::<ContextSize>));
+    let context_bg = Arc::clone(&context_size);
     let events_bg = Arc::clone(&events);
     let session_bg = Arc::clone(&session_ref);
     let verbatim_bg = Arc::clone(&verbatim_assistant);
@@ -1739,6 +1860,17 @@ fn spawn_live_turn(
                             if let Some(tokens) = terminal_usage_tokens(&line) {
                                 if let Ok(mut slot) = tokens_bg.lock() {
                                     *slot = Some(slot.unwrap_or(0).saturating_add(tokens));
+                                }
+                            }
+                            if let Ok(mut slot) = context_bg.lock() {
+                                if let Some(size) = context_size_in(&line) {
+                                    let window = slot.and_then(|s| s.window);
+                                    *slot = Some(ContextSize { window, ..size });
+                                }
+                                if let (Some(size), Some(window)) =
+                                    (slot.as_mut(), context_window_in(&line))
+                                {
+                                    size.window = Some(window);
                                 }
                             }
                             // Plain-text stdout is not a chat event, but it is often the only
@@ -1920,6 +2052,7 @@ fn spawn_live_turn(
         final_message,
         process_identity,
         isolation,
+        context_size,
         reported_tokens,
         driver_instance_id,
         events,
@@ -3390,6 +3523,17 @@ mod tests {
             reasoning_effort: None,
         };
 
+        // Looking at the context leaves the session alone.
+        let mut look = mk_spec(DriverRole::Coder, "claude", "s1");
+        assert!(!build_claude_args(&look).contains(&"--fork-session".to_string()));
+        look.prompt = CLAUDE_CONTEXT_PROMPT.to_string();
+        let args = build_claude_args(&look);
+        for flag in ["--fork-session", "--no-session-persistence"] {
+            assert!(args.contains(&flag.to_string()), "{args:?}");
+        }
+        assert!(args.iter().any(|a| a.contains("disableAllHooks")), "{args:?}");
+
+
         let mut agy_spec = mk_spec(DriverRole::Coder, "agy", "g-123");
         agy_spec.reasoning_effort = Some("off".to_string());
         assert_eq!(
@@ -3450,6 +3594,31 @@ mod tests {
             err_evs.first(),
             Some(ActorEvent::RateLimitedOrOffline { auth_expired: false, .. })
         ));
+    }
+
+    #[test]
+    fn the_context_size_is_that_of_the_last_call() {
+        let used = |line: &str| context_size_in(line).map(|s| s.used);
+        assert_eq!(used(r#"{"type":"assistant","parent_tool_use_id":null,"message":{"usage":{"input_tokens":2,"cache_creation_input_tokens":30,"cache_read_input_tokens":400,"output_tokens":5}}}"#), Some(437));
+        assert_eq!(used(r#"{"type":"assistant","parent_tool_use_id":"x","message":{"usage":{"input_tokens":2,"output_tokens":5}}}"#), None);
+        // What Claude writes by itself used no context.
+        assert_eq!(used(r#"{"type":"assistant","message":{"usage":{"input_tokens":0,"output_tokens":0}}}"#), None);
+        assert_eq!(used(r#"{"event":"step_update","step_update":{"usage":{"input_tokens":29875,"output_tokens":93}}}"#), Some(29968));
+        assert_eq!(used(r#"{"type":"step_finish","part":{"tokens":{"total":26098}}}"#), Some(26098));
+        assert_eq!(used(r#"{"type":"turn.completed","usage":{"input_tokens":9,"output_tokens":9}}"#), None);
+        let models = r#"{"type":"result","modelUsage":{"small":{"inputTokens":9,"contextWindow":200000},"big":{"inputTokens":1,"cacheReadInputTokens":90,"contextWindow":1000000}}}"#;
+        assert_eq!(context_window_in(models), Some(1_000_000));
+
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/12/30");
+        std::fs::create_dir_all(&day).unwrap();
+        let line = |used: u64| format!(r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"last_token_usage":{{"total_tokens":{used}}},"model_context_window":258400}}}}}}"#);
+        std::fs::write(day.join("rollout-2026-abc.jsonl"), format!("{}\n{}\n{{}}\n", line(5), line(16367))).unwrap();
+        assert_eq!(
+            codex_context_size(home.path(), "abc"),
+            Some(ContextSize { used: 16367, window: Some(258_400) })
+        );
+        assert_eq!(codex_context_size(home.path(), "other"), None);
     }
 
     #[test]

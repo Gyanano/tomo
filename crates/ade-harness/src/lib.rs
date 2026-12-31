@@ -22,6 +22,7 @@ pub use trackers::{
     ExternalIssue, TrackerProvider, TrackerTestResult,
 };
 pub use driver::{
+    ContextSize, CLAUDE_CONTEXT_PROMPT,
     allocate_driver_instance_id, build_agy_args, build_claude_args, build_claude_args_with_tier, build_codex_args,
     build_opencode_args, build_pi_args, detect_installed_cli_paths, detect_installed_clis,
     parse_claude_stream_json_events, parse_claude_stream_json_line,

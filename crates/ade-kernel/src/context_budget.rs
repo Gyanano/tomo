@@ -39,6 +39,22 @@ pub struct ContextBudgetSnapshot {
     /// Effective downward-clamped soft context budget (if configured by the user).
     #[serde(default)]
     pub soft_context_budget: Option<u64>,
+    /// The harness reported the size. Otherwise it is estimated from the visible messages.
+    #[serde(default)]
+    pub measured: bool,
+}
+
+impl ContextBudgetSnapshot {
+    /// Replaces the estimate with what the harness reported. `window` is left out when the model
+    /// changed since then.
+    pub fn measure(&mut self, used: u64, window: Option<u64>) {
+        if let Some(window) = window.filter(|w| *w > 0) {
+            self.context_window = self.soft_context_budget.map_or(window, |soft| soft.min(window));
+        }
+        self.estimated_tokens = used;
+        self.usage_ratio = (used as f64 / self.context_window.max(1) as f64).min(1.0);
+        self.measured = true;
+    }
 }
 
 fn now_ms() -> u64 {
@@ -237,6 +253,7 @@ pub fn compute_channel_budget(
         auto_compact_threshold: threshold,
         model_name: model.trim().to_string(),
         soft_context_budget: effective_soft,
+        measured: false,
     }
 }
 

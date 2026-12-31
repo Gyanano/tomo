@@ -25,7 +25,7 @@ const REASONS: Record<string, TranslationKey> = {
   review: "run.review",
 };
 
-function statusKey(run: ChatRun): TranslationKey {
+export function runStatusKey(run: ChatRun): TranslationKey {
   switch (run.status) {
     case "working":
       return "run.working";
@@ -90,7 +90,7 @@ export const RunCard = memo(function RunCard({
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
         <span className="flex min-w-0 items-center gap-1.5">
           <RunIcon run={run} />
-          <span>{t(statusKey(run))}</span>
+          <span>{t(runStatusKey(run))}</span>
           {run.team.length > 0 && (
             <span className="text-fg-subtle">
               · {t("run.team", { count: run.team.length })}

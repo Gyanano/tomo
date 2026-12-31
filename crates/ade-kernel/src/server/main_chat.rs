@@ -4,8 +4,11 @@
 //! Work on a project runs as a task in that project's kernel. This module starts such tasks for the
 //! Bot, watches them, and wakes the Bot with a report when one finishes or needs the user.
 
+pub(crate) mod context;
+pub(crate) mod history;
 pub(crate) mod im;
 mod import;
+pub(crate) mod plans;
 mod runs;
 mod tools;
 mod turn;
@@ -14,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use ade_harness::ContextSize;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex, MutexGuard};
 
@@ -25,7 +29,7 @@ pub(crate) use runs::start_scheduled_task;
 use runs::{RunView, TaskRun};
 pub(crate) use tools::{main_chat_mcp_route, main_chat_tool_route};
 
-/// Tasks kept in the index. Older ones that ended are forgotten here; their project keeps them.
+/// Tasks kept in the index. Older ones that ended move to the archive.
 const MAX_RUNS: usize = 400;
 
 /// Session of one Bot in one channel.
@@ -42,6 +46,11 @@ struct ChatSession {
     /// The Bot read a report that contains text from an outside source.
     #[serde(default)]
     tainted: bool,
+    /// How full the session was after its last turn, and the model that ran it.
+    #[serde(default)]
+    size: Option<ContextSize>,
+    #[serde(default)]
+    model: String,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -50,6 +59,9 @@ struct Index {
     next_run: u64,
     #[serde(default)]
     runs: BTreeMap<u64, TaskRun>,
+    /// Tasks that nobody started yet. They share their IDs with `runs`.
+    #[serde(default)]
+    plans: BTreeMap<u64, plans::Plan>,
     /// Keyed by channel, Bot and driver.
     #[serde(default)]
     sessions: BTreeMap<String, ChatSession>,
@@ -110,6 +122,8 @@ pub struct MainChats {
     views: std::sync::Mutex<BTreeMap<u64, RunView>>,
     /// Channels whose next message may belong to the last one, so the turn waits a moment.
     holds: std::sync::Mutex<BTreeMap<String, Instant>>,
+    /// What filled a session when somebody last looked, by session key.
+    contexts: std::sync::Mutex<BTreeMap<String, context::Seen>>,
     im: im::Messengers,
     pub(crate) events: broadcast::Sender<String>,
 }
@@ -158,6 +172,7 @@ impl MainChats {
             tokens: std::sync::Mutex::default(),
             views: std::sync::Mutex::default(),
             holds: std::sync::Mutex::default(),
+            contexts: std::sync::Mutex::default(),
             events: broadcast::channel(256).0,
         }
     }
@@ -170,6 +185,9 @@ impl MainChats {
         while data.index.runs.len() > MAX_RUNS {
             let oldest = data.index.runs.iter().find(|(_, r)| r.is_over()).map(|(id, _)| *id);
             let Some(id) = oldest else { break };
+            if let Some(run) = data.index.runs.get(&id) {
+                history::archive(&self.dir, run)?;
+            }
             data.index.runs.remove(&id);
         }
         let raw = serde_json::to_vec_pretty(&data.index).map_err(|e| e.to_string())?;
@@ -238,6 +256,11 @@ fn channel_bots(settings: &UserSettings, channel_id: &str) -> Result<Vec<BotProf
         .map_err(|e| (StatusCode::BAD_REQUEST, e))
 }
 
+fn model_of(settings: &UserSettings, bot: &BotProfile) -> String {
+    let driver = canonical_driver_id(&bot.driver).to_string();
+    bot_model_for_driver(settings, Some(&bot.id), &driver).0.unwrap_or_default()
+}
+
 /// Bots that answer `text`: the mentioned members of a group, or its first one that can run.
 fn addressed_bots(bots: &[BotProfile], installed: &[String], text: &str) -> Vec<BotProfile> {
     let mentioned = crate::chat::mentioned_bots(text, bots);
@@ -255,7 +278,9 @@ struct MainChatState {
     live: BTreeMap<String, LiveView>,
     /// Messages that wait for the running turn to end.
     queued: BTreeMap<String, Vec<u64>>,
+    /// Open tasks, and the ones that messages show. `history` finds the others.
     runs: BTreeMap<u64, RunView>,
+    plans: BTreeMap<u64, plans::Plan>,
 }
 
 async fn state_of(pool: &RepoPool) -> MainChatState {
@@ -286,7 +311,7 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
     for (channel, store) in &data.chats {
         let messages = store.messages().get(channel).cloned().unwrap_or_default();
         let (driver, model, soft) = resolve_channel_driver_and_model(&settings, channel);
-        let budget = compute_channel_budget(
+        let mut budget = compute_channel_budget(
             channel,
             &messages,
             store.channel_summary(channel),
@@ -297,6 +322,15 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
             soft,
             store.context_floor(channel),
         );
+        let bots = channel_bots(&settings, channel).unwrap_or_default();
+        let sessions = bots.iter().filter_map(|bot| {
+            let session = data.index.sessions.get(&session_key(channel, bot))?;
+            Some((session.size?, session.model == model_of(&settings, bot)))
+        });
+        // In a group every Bot has its own session; the fullest one matters.
+        if let Some((size, same_model)) = sessions.max_by_key(|(size, _)| size.used) {
+            budget.measure(size.used, size.window.filter(|_| same_model));
+        }
         chat.channel_budgets.insert(channel.clone(), budget);
         let floor = store.context_floor(channel);
         if floor > 0 {
@@ -313,17 +347,24 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
             queued.insert(channel.clone(), ids);
         }
     }
+    let shown: BTreeSet<u64> = data
+        .chats
+        .values()
+        .flat_map(|store| store.messages().values().flatten())
+        .flat_map(|m| m.runs.iter().copied())
+        .collect();
     let views = main.views.lock().unwrap_or_else(|e| e.into_inner());
     let runs = data
         .index
         .runs
         .values()
+        .filter(|run| !run.is_over() || shown.contains(&run.id))
         .map(|run| {
             let view = views.get(&run.id).cloned().unwrap_or_else(|| run.last_known_view());
             (run.id, view)
         })
         .collect();
-    MainChatState { chat, live, queued, runs }
+    MainChatState { chat, live, queued, runs, plans: data.index.plans.clone() }
 }
 
 pub(crate) async fn get_state(

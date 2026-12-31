@@ -293,7 +293,7 @@ async fn tools_need_the_token_of_a_running_turn() {
     f.pool.main_chats.tokens.lock().unwrap().insert("live".to_string(), auth);
     let (status, body) = f.call("POST", "/api/v1/internal/main/live/mcp", list).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 11);
 }
 
 #[tokio::test]
@@ -352,4 +352,117 @@ async fn old_chats_of_all_projects_move_into_the_main_chats_once() {
     assert_eq!(texts, ["ask blog", "done blog", "ask shop", "done shop"], "in order of time, once");
     assert_eq!(all[0].project.as_deref(), Some("blog"));
     assert!(late.join("chat.json").is_file() && late.join("chat.before-main-chat.json").is_file());
+}
+
+#[tokio::test]
+async fn a_planned_task_waits_until_it_is_started() {
+    let f = fixture().await;
+    let watcher = tokio::spawn(super::run(f.pool.clone()));
+    let tools = f.tools(TrustLevel::HumanAuthored);
+    let made = tools
+        .call("plan_task", serde_json::json!({ "title": "Dark mode", "prompt": "Add it", "project": "shop/app" }))
+        .await
+        .unwrap();
+    assert_eq!(made["task"], "t1");
+    let new = serde_json::json!({ "channel_id": "bot:bot-a", "title": "Later" });
+    let (status, body) = f.call("POST", "/api/v1/chat/plans", new).await;
+    assert_eq!((status, body["plan"]["id"].as_u64()), (StatusCode::OK, Some(2)), "{body}");
+    let bad = serde_json::json!({ "channel_id": "bot:bot-a", "title": "x", "repo_path": "/nowhere" });
+    assert_eq!(f.call("POST", "/api/v1/chat/plans", bad).await.0, StatusCode::BAD_REQUEST);
+
+    let listed = tools.call("list_tasks", serde_json::json!({})).await.unwrap();
+    assert_eq!(listed["planned"].as_array().unwrap().len(), 2, "{listed}");
+    let (_, state) = f.call("GET", "/api/v1/chat/state", serde_json::Value::Null).await;
+    assert_eq!(state["plans"]["1"]["project"], "shop/app");
+    assert_eq!(state["runs"], serde_json::json!({}));
+
+    let (status, body) = f.call("POST", "/api/v1/chat/plans/1/start", serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = f.call("POST", "/api/v1/chat/plans/1/start", serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // It keeps its ID, and the chat shows its card.
+    assert_eq!(f.run_view(1).await["title"], "Dark mode");
+    let chat = f.messages("bot:bot-a").await;
+    assert_eq!(chat[0].runs, [1]);
+    assert!(matches!(chat[0].system_event, Some(ChatSystemEvent::PlanStarted { .. })));
+
+    assert_eq!(f.call("DELETE", "/api/v1/chat/plans/2", serde_json::Value::Null).await.0, StatusCode::OK);
+    let (_, state) = f.call("GET", "/api/v1/chat/state", serde_json::Value::Null).await;
+    assert_eq!(state["plans"], serde_json::json!({}));
+    watcher.abort();
+}
+
+#[tokio::test]
+async fn old_tasks_are_found_and_do_not_weigh_on_the_chat_state() {
+    let f = fixture().await;
+    let main = &f.pool.main_chats;
+    {
+        let mut data = main.data.lock().await;
+        for id in 1..=(MAX_RUNS as u64 + 5) {
+            let run = serde_json::json!({
+                "id": id, "channel_id": "bot:bot-a", "bot_id": "bot-a", "lead_bot_id": "bot-a",
+                "repo_path": "/p", "project": if id % 2 == 0 { "shop" } else { "blog" },
+                "title": format!("Job number {id}"), "work_item_id": id, "attempt_id": id,
+                "created_at_ms": id * 1000, "status": "done",
+            });
+            data.index.runs.insert(id, serde_json::from_value(run).unwrap());
+        }
+        main.save_index(&mut data).unwrap();
+        assert_eq!(data.index.runs.len(), MAX_RUNS);
+    }
+    let (_, state) = f.call("GET", "/api/v1/chat/state", serde_json::Value::Null).await;
+    assert_eq!(state["runs"], serde_json::json!({}));
+
+    let find = async |query: &str| {
+        let uri = format!("/api/v1/chat/runs?channel=bot:bot-a&{query}");
+        f.call("GET", &uri, serde_json::Value::Null).await.1
+    };
+    let all = find("limit=10").await;
+    assert_eq!(all["total"], MAX_RUNS as u64 + 5);
+    assert_eq!(all["runs"][0]["id"], MAX_RUNS as u64 + 5);
+    assert_eq!(all["projects"], serde_json::json!(["blog", "shop"]));
+    // The oldest ones left the index, but not the list.
+    assert_eq!(find("q=t3").await["runs"][0]["title"], "Job number 3");
+    assert_eq!(find("q=number%203%20blog&limit=100").await["runs"].as_array().unwrap().last().unwrap()["id"], 3);
+    assert_eq!(find("project=shop&offset=200&limit=100").await["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(find("q=nothing").await["total"], 0);
+}
+
+#[tokio::test]
+async fn the_context_ring_shows_what_the_harness_reported() {
+    let f = fixture().await;
+    f.say("bot:bot-a", "你好").await;
+    f.idle("bot:bot-a").await;
+    let uri = "/api/v1/chat/channels/bot:bot-a/context";
+    let (_, view) = f.call("GET", uri, serde_json::Value::Null).await;
+    assert_eq!((&view["measured"], &view["detailed"]), (&false.into(), &false.into()), "{view}");
+
+    let bot = mock_bot("bot-a", "Ann");
+    let key = session_key("bot:bot-a", &bot);
+    {
+        let mut data = f.pool.main_chats.data.lock().await;
+        let session = data.index.sessions.entry(key).or_default();
+        session.size = Some(ContextSize { used: 40_000, window: Some(400_000) });
+    }
+    let (_, state) = f.call("GET", "/api/v1/chat/state", serde_json::Value::Null).await;
+    let budget = &state["channel_budgets"]["bot:bot-a"];
+    assert_eq!(budget["estimated_tokens"], 40_000);
+    assert_eq!(budget["context_window"], 400_000);
+    assert_eq!(budget["measured"], true);
+    let (_, view) = f.call("GET", uri, serde_json::Value::Null).await;
+    let rows = view["rows"].as_array().unwrap();
+    assert_eq!(rows.iter().map(|r| r["tokens"].as_u64().unwrap()).sum::<u64>(), 40_000);
+    assert!(rows.iter().any(|r| r["id"] == "engine"));
+}
+
+#[tokio::test]
+async fn a_bot_can_stop_a_task() {
+    let f = fixture().await;
+    let tools = f.tools(TrustLevel::HumanAuthored);
+    let task = serde_json::json!({ "title": "Long job", "prompt": "go", "project": "shop/app" });
+    tools.call("start_task", task).await.unwrap();
+    let stopped = tools.call("stop_task", serde_json::json!({ "task": "t1" })).await.unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    let read = tools.call("read_task", serde_json::json!({ "task": "t1" })).await.unwrap();
+    assert_eq!(read["state"], "It was stopped.");
 }

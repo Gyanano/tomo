@@ -80,6 +80,9 @@ const config: Config = {
           fg: "hsl(var(--accent-fg-hsl) / <alpha-value>)",
         },
         ring: "hsl(var(--ring-hsl) / <alpha-value>)",
+        context: Object.fromEntries(
+          Array.from({ length: 10 }, (_, n) => [n + 1, `hsl(var(--context-${n + 1}-hsl))`]),
+        ),
         status: {
           ok: "hsl(var(--status-ok-hsl) / <alpha-value>)",
           "ok-soft": "var(--status-ok-soft)",

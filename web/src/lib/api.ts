@@ -1,4 +1,7 @@
 import type {
+  ChatPlan,
+  ContextReport,
+  RunPage,
   MessengerKind,
   MessengerLink,
   MessengerLogin,
@@ -1395,4 +1398,55 @@ export function cancelMessengerLogin(
   botId: string,
 ): Promise<{ ok: boolean }> {
   return deleteJson(`${messengerPath(kind, botId)}/login`, token, null);
+}
+
+export function fetchChannelContext(
+  token: string | null,
+  channelId: string,
+  signal?: AbortSignal,
+): Promise<ContextReport> {
+  const url = `/api/v1/chat/channels/${encodeURIComponent(channelId)}/context`;
+  return getJson(url, signal, token, null);
+}
+
+/** Finds tasks that are over, the latest first. */
+export function findRuns(
+  token: string | null,
+  wanted: { channel: string; q: string; project?: string; offset: number; limit: number },
+  signal?: AbortSignal,
+): Promise<RunPage> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(wanted)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  return getJson(`/api/v1/chat/runs?${query}`, signal, token, null);
+}
+
+export interface PlanBody {
+  title: string;
+  note: string;
+  repo_path: string | null;
+}
+
+export function createPlan(
+  token: string | null,
+  body: PlanBody & { channel_id: string },
+): Promise<{ plan: ChatPlan }> {
+  return postJson("/api/v1/chat/plans", token, body, null);
+}
+
+export function updatePlan(
+  token: string | null,
+  id: number,
+  body: PlanBody,
+): Promise<{ plan: ChatPlan }> {
+  return putJson(`/api/v1/chat/plans/${id}`, token, body, null);
+}
+
+export function deletePlan(token: string | null, id: number): Promise<{ ok: boolean }> {
+  return deleteJson(`/api/v1/chat/plans/${id}`, token, null);
+}
+
+export function startPlan(token: string | null, id: number): Promise<{ ok: boolean }> {
+  return postJson(`/api/v1/chat/plans/${id}/start`, token, {}, null);
 }

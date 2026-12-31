@@ -49,6 +49,9 @@ pub(super) struct TaskRun {
     /// Messenger from which the user last gave the task something to do.
     #[serde(default)]
     pub(super) via: Option<im::MessengerKind>,
+    /// When its status last changed.
+    #[serde(default)]
+    pub(super) updated_at_ms: u64,
 }
 
 /// State of a task for the chat card.
@@ -64,6 +67,7 @@ pub(super) struct RunView {
     pub(super) work_item_id: u64,
     pub(super) attempt_id: u64,
     pub(super) created_at_ms: u64,
+    pub(super) updated_at_ms: u64,
     pub(super) status: RunStatus,
     /// Why the task needs the user: `question`, `checks`, `conflict`, `merge`, `untrusted`,
     /// `interrupted` or `review`.
@@ -105,6 +109,7 @@ impl TaskRun {
             work_item_id: self.work_item_id,
             attempt_id: self.attempt_id,
             created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms.max(self.created_at_ms),
             status: self.status,
             reason: None,
             merged: self.merged,
@@ -361,6 +366,9 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
             if kept.attempt_id != run.attempt_id || kept.told != run.told {
                 continue;
             }
+            if kept.status != snap.status {
+                kept.updated_at_ms = now_ms();
+            }
             kept.status = snap.status;
             kept.merged = snap.merged;
             if let Some(files) = &snap.changed_files {
@@ -541,6 +549,8 @@ pub(super) fn plain_report(reports: &[Report]) -> String {
 }
 
 pub(super) struct NewTask {
+    /// ID of the plan that this task carries out.
+    pub(super) plan: Option<u64>,
     pub(super) channel_id: String,
     pub(super) bot_id: String,
     pub(super) lead: BotProfile,
@@ -578,8 +588,13 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
     let all = pool.repo_paths().await;
     let main = &pool.main_chats;
     let mut data = main.data.lock().await;
-    data.index.next_run += 1;
-    let id = data.index.next_run;
+    let id = match new.plan {
+        Some(id) => id,
+        None => {
+            data.index.next_run += 1;
+            data.index.next_run
+        }
+    };
     data.index.runs.insert(
         id,
         TaskRun {
@@ -598,6 +613,7 @@ pub(super) async fn start(pool: &RepoPool, entry: &RepoEntry, new: NewTask) -> R
             changed_files: None,
             told: String::new(),
             via: new.via,
+            updated_at_ms: now_ms(),
         },
     );
     main.save_index(&mut data)?;
@@ -642,6 +658,7 @@ pub(super) async fn send(pool: &RepoPool, run: &TaskRun, text: &str, auth: &Turn
             kept.merged = false;
             kept.changed_files = None;
             kept.told.clear();
+            kept.updated_at_ms = now_ms();
         }
     }
     main.save_index(&mut data)?;
@@ -673,6 +690,7 @@ pub(crate) async fn start_scheduled_task(
         pool,
         entry,
         NewTask {
+            plan: None,
             channel_id: channel_id.clone(),
             bot_id: lead.id.clone(),
             lead: lead.clone(),

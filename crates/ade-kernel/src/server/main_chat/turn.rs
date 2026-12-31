@@ -18,13 +18,14 @@ struct Work {
     reports: Vec<u64>,
 }
 
-struct TurnResult {
-    text: String,
+pub(super) struct TurnResult {
+    pub(super) text: String,
+    size: Option<ContextSize>,
     session: Option<SessionRef>,
     tokens: Option<u64>,
 }
 
-struct TurnError {
+pub(super) struct TurnError {
     /// `rate_limited`, `auth_expired`, `start_failed`, `stopped` or `failed`.
     reason: &'static str,
     detail: String,
@@ -336,7 +337,7 @@ async fn run_turn(
         let prompt = format!("{open_tasks}{}{prompt}", im::place_note(places));
         let block = if show_context { context.block.as_str() } else { "" };
         previous.context = context.digest.clone();
-        let run = Run { pool, settings, bot, auth, cancel: &cancel, channel_id };
+        let run = Run { pool, settings, bot, auth, cancel: &cancel, channel_id, looks: false };
         let resumed = resume.is_some();
         result = run.go(&context, block, &prompt, resume).await;
         home = Some((context, trust));
@@ -356,6 +357,8 @@ async fn run_turn(
     match result {
         Ok(done) => {
             entry.session = done.session;
+            entry.size = done.size;
+            entry.model = model_of(settings, bot);
             entry.context = previous.context;
             entry.seen = newest.unwrap_or(entry.seen).max(entry.seen);
             if let Some(tokens) = done.tokens {
@@ -370,6 +373,7 @@ async fn run_turn(
             // A stopped or failed turn may be half in the session, so the next one starts anew from
             // the visible history.
             entry.session = None;
+            entry.size = None;
             entry.context.clear();
             let _ = main.save_index(&mut data);
             Err((e, taken()))
@@ -388,17 +392,17 @@ impl<F: FnOnce()> Drop for OnDrop<F> {
 }
 
 /// Persona and memory of a Bot, and the folder its main chat runs in.
-struct BotContext {
+pub(super) struct BotContext {
     store: BotWorkspaceStore,
     dir: PathBuf,
-    block: String,
+    pub(super) block: String,
     digest: String,
     trust: TrustLevel,
     before: Option<MemorySnapshot>,
 }
 
 impl BotContext {
-    fn load(pool: &RepoPool, bot: &BotProfile) -> Result<Self, String> {
+    pub(super) fn load(pool: &RepoPool, bot: &BotProfile) -> Result<Self, String> {
         let store = BotWorkspaceStore::from_settings_path(&pool.settings_path)?;
         let persona = Some(bot.persona_prompt.as_str());
         let dir = store.ensure_workspace(&bot.id, persona)?;
@@ -514,17 +518,19 @@ fn build_prompt(
     out.trim_end().to_string()
 }
 
-struct Run<'a> {
-    pool: &'a RepoPool,
-    settings: &'a UserSettings,
-    bot: &'a BotProfile,
-    auth: TurnAuth,
-    cancel: &'a AtomicBool,
-    channel_id: &'a str,
+pub(super) struct Run<'a> {
+    pub(super) pool: &'a RepoPool,
+    pub(super) settings: &'a UserSettings,
+    pub(super) bot: &'a BotProfile,
+    pub(super) auth: TurnAuth,
+    pub(super) cancel: &'a AtomicBool,
+    pub(super) channel_id: &'a str,
+    /// Only asks what fills the session. It changes nothing and is not shown as a turn.
+    pub(super) looks: bool,
 }
 
 impl Run<'_> {
-    async fn go(
+    pub(super) async fn go(
         &self,
         context: &BotContext,
         context_block: &str,
@@ -549,6 +555,7 @@ impl Run<'_> {
             tokio::time::sleep(Duration::from_millis(30)).await;
             return Ok(TurnResult {
                 text: format!("[mock] {prompt}"),
+                size: None,
                 session: None,
                 tokens: Some(0),
             });
@@ -612,7 +619,10 @@ impl Run<'_> {
             epoch: AttemptEpoch(0),
             turn_id: TurnId(0),
             work_dir: context.dir.clone(),
-            prompt: format!("{context_block}{guide}{prompt}"),
+            prompt: match self.looks {
+                true => ade_harness::CLAUDE_CONTEXT_PROMPT.to_string(),
+                false => format!("{context_block}{guide}{prompt}"),
+            },
             role: DriverRole::Coder,
             resume,
             sandbox_tier: sandbox.tier(),
@@ -655,6 +665,8 @@ impl Run<'_> {
     async fn follow(&self, mut handler: Box<dyn ActorHandler>) -> Result<TurnResult, TurnError> {
         let mut watch = TurnWatch::new(u64::MAX / 2, &self.settings.automation);
         let mut reason = "failed";
+        // Words of the engine about a limit, such as the time when it ends.
+        let mut limit = String::new();
         let mut acted = false;
         let mut ended: Option<(Option<i32>, String)> = None;
         let mut stuck = None;
@@ -675,8 +687,9 @@ impl Run<'_> {
                             .any(|p| summary.trim_start().starts_with(p));
                         self.show(&summary);
                     }
-                    ActorEvent::RateLimitedOrOffline { auth_expired, .. } => {
+                    ActorEvent::RateLimitedOrOffline { auth_expired, reason: words, .. } => {
                         reason = if auth_expired { "auth_expired" } else { "rate_limited" };
+                        limit = words;
                     }
                     ActorEvent::TurnTerminated { exit_code, summary, .. } => {
                         ended = Some((exit_code, summary));
@@ -705,10 +718,14 @@ impl Run<'_> {
         match ended {
             Some((Some(0), summary)) => Ok(TurnResult {
                 text: words.unwrap_or(summary),
+                size: handler.context_size(),
                 session: handler.session_ref(),
                 tokens: handler.reported_tokens(),
             }),
-            Some((_, summary)) => Err(TurnError { reason, detail: clip(&summary, 600), acted }),
+            Some((_, summary)) => {
+                let detail = if limit.is_empty() { summary } else { limit };
+                Err(TurnError { reason, detail: clip(&detail, 600), acted })
+            }
             None => Err(TurnError {
                 reason: if stuck.is_some() { "failed" } else { "stopped" },
                 detail: stuck.map(|why| format!("the turn was stopped: it {why}")).unwrap_or_default(),
@@ -718,6 +735,9 @@ impl Run<'_> {
     }
 
     fn show(&self, line: &str) {
+        if self.looks {
+            return;
+        }
         let main = &self.pool.main_chats;
         let line = clip(line.trim().lines().next().unwrap_or_default(), MAX_ACTIVITY_CHARS);
         let mut live = main.live.lock().unwrap_or_else(|e| e.into_inner());

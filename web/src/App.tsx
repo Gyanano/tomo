@@ -17,6 +17,7 @@ import {
   SpinnerGap,
 } from "@phosphor-icons/react";
 import type {
+  DriverChoice,
   BotProfile,
   ChatAttachmentRef,
   ChatCategory,
@@ -454,9 +455,12 @@ export function App() {
       settings,
       chatState?.pinned_channel_ids ?? settings?.pinned_channel_ids ?? [],
     );
+  // Old tasks are not part of the chat state, so the opened one is kept here.
+  const [openedRun, setOpenedRun] = useState<ChatRun | null>(null);
   const activeRun =
     activeRunId !== null
-      ? (chatState?.runs?.[String(activeRunId)] ?? null)
+      ? (chatState?.runs?.[String(activeRunId)] ??
+        (openedRun?.id === activeRunId ? openedRun : null))
       : null;
   const settingsRef = useRef<UserSettings | null>(null);
   settingsRef.current = settings;
@@ -1300,10 +1304,6 @@ export function App() {
     }
   }, [isTauri, views, blockingAttentionItems, t]);
 
-  const handleToggleTheme = useCallback(() => {
-    setThemeMode(resolvedTheme === "dark" ? "light" : "dark");
-  }, [resolvedTheme]);
-
   const handleSaveSettings = useCallback(
     async (next: UserSettings): Promise<boolean> => {
       setSavingSettings(true);
@@ -1361,6 +1361,14 @@ export function App() {
     },
     [token, setLanguageSetting, t],
   );
+
+  const handleToggleTheme = useCallback(() => {
+    const theme = resolvedTheme === "dark" ? "light" : "dark";
+    setThemeMode(theme);
+    // Saved too, or the next change of any setting would bring the old theme back.
+    const latest = settingsRef.current;
+    if (latest && token) void handleSaveSettings({ ...latest, theme });
+  }, [resolvedTheme, token, handleSaveSettings]);
 
   const handleToggleBotSkill = useCallback(
     async (
@@ -2238,6 +2246,7 @@ export function App() {
       botId: string,
       model: string,
       effort: "" | ReasoningEffort,
+      driver?: DriverChoice,
     ): Promise<boolean> => {
       const latest = settingsRef.current;
       if (!latest) return false;
@@ -2246,7 +2255,12 @@ export function App() {
         ...latest,
         bots: bots.map((b) =>
           b.id === botId
-            ? { ...b, model_override: model, reasoning_effort: effort }
+            ? {
+                ...b,
+                driver: driver ?? b.driver,
+                model_override: model,
+                reasoning_effort: effort,
+              }
             : b,
         ),
       });
@@ -2307,6 +2321,17 @@ export function App() {
   );
 
   /** Shows a task inside its chat, and brings the project of the task to the front. */
+  /** Opens a tab of the right sidebar, or closes the sidebar when the tab is open. */
+  const handleTogglePanel = useCallback(
+    (tab: RightSidebarTab) => {
+      const shown = rightSidebarTab === "tasks" ? "tasks" : "overview";
+      const same = tab === shown;
+      if (!(inspectorOpen && same)) setRightSidebarTab(tab);
+      setInspectorOpen(!(inspectorOpen && same));
+    },
+    [inspectorOpen, rightSidebarTab],
+  );
+
   const handleSelectRun = useCallback(
     async (run: ChatRun | null) => {
       if (run && run.repo_path !== activeRepoPath) {
@@ -2320,6 +2345,7 @@ export function App() {
         setSelectedAttemptId(run.attempt_id);
         setComposing(false);
       }
+      setOpenedRun(run);
       setActiveRunId(run?.id ?? null);
       setActiveView("chat");
       if (!getIsDesktop() || rail.autoHide) setSidebarOpen(false);
@@ -2771,6 +2797,13 @@ export function App() {
         setGroupDialogOpen(true);
       }}
       onOpenSettingsTab={(tab) => openSettings(tab)}
+      projects={projects}
+      activeRunId={activeRunId}
+      onOpenRun={(run) => void handleSelectRun(run)}
+      onOpenSchedules={() => setActiveView("schedule")}
+      onTasksChanged={() => void refreshChatState()}
+      onUpdateBotModel={handleUpdateBotModel}
+      onTogglePin={handleTogglePinChannel}
     />
   );
 
@@ -3048,7 +3081,6 @@ export function App() {
               installedClis={installedClis}
               readyApiProviders={effectiveReadyApiProviders}
               onOpenProviderSettings={() => openSettings("models")}
-              onOpenPalette={() => setPaletteOpen(true)}
               token={token}
               repoPath={activeRepoPath}
               hasToken={hasToken}
@@ -3108,8 +3140,8 @@ export function App() {
                   </div>
                 )
               }
-              rightSidebarOpen={inspectorOpen}
-              onToggleRightSidebar={() => setInspectorOpen((prev) => !prev)}
+              rightPanel={inspectorOpen ? rightSidebarTab : null}
+              onTogglePanel={handleTogglePanel}
             />
           ) : taskTabs.some((tab) => tab === activeView) &&
             taskPlatform !== "tomo" ? (
@@ -3352,6 +3384,7 @@ export function App() {
             <IconRail
               view={activeView}
               prefs={rail}
+              onOpenPalette={() => setPaletteOpen(true)}
               onPrefs={(next) => {
                 if (next.autoHide !== rail.autoHide)
                   setSidebarOpen(isDesktop && !next.autoHide);

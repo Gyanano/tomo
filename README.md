@@ -35,18 +35,25 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 
 **TOMO turns that into a calm team chat.** You talk to specialist bots (Architect, UI Engineer, Backend Reviewer, etc.) in one desktop app. Behind the scenes, TOMO isolates every attempt in its own Git worktree, coordinates parallel or relay workers, enforces non-escalating permissions, runs verification before anything touches your main branch, and surfaces only the decisions that need you.
 
-## Key Features
+## Is it for you?
 
-- **Bot-first workspace (not session sprawl)**: Pin bots, organize teams into drag-and-drop folders and groups, `@mention` bots inline, drop files/images as capsules. Every Bot has one main chat for all projects: it answers there, starts tasks in any project, and reports back.
-- **On your phone**: Link a Bot to **Feishu** or **WeChat** by scanning a QR code. It is the same main chat: ask, start tasks, answer questions, and get results there. TOMO connects out from your Mac, needs no public address, and listens only to the person who scanned.
-- **Bring your own CLIs or APIs**: Use local coding CLIs first (`Claude Code`, `OpenAI Codex`, `Gemini CLI`, `OpenCode`, `Pi`, `Cursor Agent`) or connect direct APIs (`OpenAI`, `Anthropic`, `Gemini`, `DeepSeek`) from one clean settings UI. No mocks, no lock-in.
-- **Autonomous multi-agent execution**: Bots can spawn isolated parallel or relay workers, run cross-model reviews, compare candidate outputs, and produce structured handoffs before asking for approval.
-- **Connectors (MCP) & Issue Trackers**: Configure external **Connectors** (MCP servers), invoke slash skills directly from chat, and connect **Linear** or **GitHub Issues** with one-click API key and token links.
-- **Calm Activity Inbox & Schedules**: Review blocking decisions, diffs, and progress in human-readable language instead of raw logs. Set up recurring scheduled tasks with built-in Cron management.
-- **Isolated Git Worktrees & Strict Safety**: Every task runs inside an isolated Git worktree with SQLite WAL persistence, capability/permission ratchets that never escalate silently, and strict per-repository binding.
-- **Formally Verified Microkernel**: Core state transitions, merge linearization, permission monotonicity, and crash recovery are backed by **Lean 4**, **Quint**, **TLA+ / TLC**, and **Kani** proofs in `specs/`.
-- **Extensible Plugin Hub**: Manage extensions from the **Plugin Hub** (enable/disable, inspect declared capabilities, pin up to 3 native icons to the left navigation rail, or launch via `⌘K`). Ships with the **UI Review Workbench** for side-by-side and drag-divider before/after visual comparisons.
-- **Native macOS App**: Built with Tauri v2, React 19, and strict official `shadcn/ui` components, featuring a custom Bot Avatar Studio and full localization for `en` and `zh-CN`.
+**Yes, if** you have a few coding subscriptions (Claude, ChatGPT, Gemini and others) and want to hand them work the way you message a colleague, and only deal with what needs your decision.
+
+**Not yet, if** you need a desktop app for Windows or Linux, a phone app, team accounts, or the stability of commercial software. None of that exists yet; see the [roadmap](#roadmap).
+
+## What works today
+
+- **Every Bot is a lasting colleague**: Each Bot has a role, a memory and one main chat for all projects. You say what you want; it answers, starts tasks and reports back.
+- **Several projects at once**: Every task runs in its own Git worktree. When the project's checks pass, the result is merged into your local default branch and never pushed. You are asked only about conflicts and failed checks.
+- **All tasks in one place**: Next to the chat, tasks are listed as needing you, in progress, planned, scheduled and ended. Ended tasks are grouped by time, and you can search them or filter by project.
+- **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode` and `Pi`, or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. Change the model or the whole engine from the message box, and the chat goes on.
+- **A context you can see**: A ring next to the message box shows how full the context is. With Claude Code it also shows how much the system prompt, skills, MCP and the conversation take.
+- **On your phone**: Link a Bot to Feishu or WeChat by scanning a QR code. It is the same main chat. TOMO connects out from your Mac, needs no public address and listens only to the person who scanned. Private chats only for now.
+- **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
+- **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
+- **Schedules**: Let a Bot work daily, weekly or at an interval.
+- **Plugins**: A UI review workbench is included. It compares two versions of an interface side by side or with a draggable divider.
+- **Local first**: Chats, memories and tasks stay on your computer. Engines run inside the macOS sandbox.
 
 ## Visual Tour
 
@@ -79,7 +86,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **macOS** 13.0+ (Apple Silicon recommended)
 - **Rust** (stable toolchain via `rustup`)
 - **Node.js** 20+ and **pnpm**
-- At least one coding CLI (`claude`, `codex`, `gemini`, `opencode`, `pi`, or `cursor-agent`) or an API key for OpenAI, Anthropic, Gemini, or DeepSeek
+- At least one coding CLI (`claude`, `codex`, `agy`, `opencode` or `pi`) or an API key for OpenAI, Anthropic, Gemini, or DeepSeek
 
 ### Build the Native macOS App
 
@@ -117,7 +124,7 @@ Open the authenticated `http://127.0.0.1:<port>/#token=...` URL printed at start
 
 ```mermaid
 flowchart LR
-  UI["Tauri v2 / React 19 UI<br/>(shadcn/ui, 8 locales)"] -->|"HTTP + WS (strict repo binding)"| Kernel["ade-kernel<br/>(SQLite WAL, Scheduler, Merge Queue)"]
+  UI["Tauri v2 / React 19 UI<br/>(shadcn/ui, English and Chinese)"] -->|"HTTP + WS (strict repo binding)"| Kernel["ade-kernel<br/>(SQLite WAL, Scheduler, Merge Queue)"]
   Kernel --> Policy["ade-policy<br/>(Permission Ratchets & Capabilities)"]
   Kernel --> Workspace["ade-workspace<br/>(Isolated Git Worktrees)"]
   Kernel --> Harness["ade-harness<br/>(CLI Agents, Direct APIs, MCP Bridge)"]
@@ -134,9 +141,20 @@ The Rust workspace is strictly organized into 6 acyclic crates (`ade-proto`, `ad
 ## Quality Gates
 
 ```bash
-bash scripts/lint-all.sh --fast    # UI/shadcn, 8-locale i18n, Rust<->TS contracts, tsc, formal guard
+bash scripts/lint-all.sh --fast    # UI/shadcn, i18n, Rust<->TS contracts, tsc, formal guard
 bash scripts/lint-all.sh --strict  # Full pre-push verification including dist freshness
 ```
+
+## Roadmap
+
+The goal: TOMO feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order. There are no promised dates.
+
+1. **Two-way Linear sync**: State, progress and results of tasks go to Linear, and issues assigned to a Bot appear as planned tasks. On another computer, or as a new member, you read Linear to know where a project stands.
+2. **Several devices**: Link a Mac and a Windows computer into one group. A Bot keeps one chat and one memory, and its tasks can run on any device. When the usage limit of one device is reached, another takes over.
+3. **Windows**: A worker without a window first, then the desktop app.
+4. **More channels**: Email, Feishu groups, task cards with buttons in Feishu, and files sent to the phone.
+5. **Voice**: Voice input and calls with a Bot.
+6. **Phone app**: Last. Until then, use Feishu and WeChat.
 
 ## Status & Contributing
 

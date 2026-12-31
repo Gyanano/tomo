@@ -15,7 +15,7 @@ use crate::api_tools::{
     ToolDefinition, ToolExecutionContext, TurnOutcome,
 };
 use crate::driver::{
-    allocate_driver_instance_id, push_envelope, ActorHandler, SteerOutcome, TurnStartSpec,
+    allocate_driver_instance_id, push_envelope, ActorHandler, ContextSize, SteerOutcome, TurnStartSpec,
     MAX_VERBATIM_ASSISTANT_BYTES,
 };
 use crate::mcp_hub::McpServerSpec;
@@ -951,6 +951,7 @@ pub async fn test_api_provider_connection(cfg: &ApiTurnConfig) -> ApiConnectionT
 struct DirectApiActorHandler {
     /// `None` while a request is in flight and after any response without usage.
     reported_tokens: Arc<Mutex<Option<u64>>>,
+    context_size: Arc<Mutex<Option<ContextSize>>>,
     driver_instance_id: u64,
     events: Arc<Mutex<VecDeque<ActorEventEnvelope>>>,
     session_ref: Arc<Mutex<Option<SessionRef>>>,
@@ -989,6 +990,10 @@ impl ActorHandler for DirectApiActorHandler {
 
     fn reported_tokens(&self) -> Option<u64> {
         self.reported_tokens.lock().ok().and_then(|t| *t)
+    }
+
+    fn context_size(&self) -> Option<ContextSize> {
+        *self.context_size.lock().ok()?
     }
 
     fn driver_instance_id(&self) -> u64 {
@@ -1085,6 +1090,8 @@ impl DirectApiDriver {
 
         let reported_tokens = Arc::new(Mutex::new(Some(0u64)));
         let tokens_bg = reported_tokens.clone();
+        let context_size = Arc::new(Mutex::new(None));
+        let context_bg = context_size.clone();
         let events_bg = events.clone();
         let verbatim_bg = verbatim_assistant.clone();
         let yielded_bg = yielded_outcome.clone();
@@ -1382,6 +1389,10 @@ impl DirectApiDriver {
                 if let Ok(mut slot) = tokens_bg.lock() {
                     *slot = usage_complete.then(|| total_in_tokens.saturating_add(total_out_tokens));
                 }
+                if let Ok(mut slot) = context_bg.lock() {
+                    let used = in_tok.saturating_add(out_tok);
+                    *slot = (used > 0).then_some(ContextSize { used, window: None });
+                }
 
                 let parsed = match parse_api_response(vendor, &parsed_json) {
                     Ok(p) => p,
@@ -1619,6 +1630,7 @@ impl DirectApiDriver {
 
         Ok(Box::new(DirectApiActorHandler {
             reported_tokens,
+            context_size,
             driver_instance_id,
             events,
             session_ref,

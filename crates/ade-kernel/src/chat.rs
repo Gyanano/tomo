@@ -287,6 +287,10 @@ pub enum ChatSystemEvent {
     ScheduleStarted {
         name: String,
     },
+    /// The user started a planned task in the task list.
+    PlanStarted {
+        title: String,
+    },
 }
 
 fn bound_chars(text: &mut String, max_chars: usize) {
@@ -309,6 +313,7 @@ impl ChatSystemEvent {
             Self::TurnFailed { detail, .. } => bound_chars(detail, MAX_SYSTEM_EVENT_NOTE_CHARS),
             Self::ContextReset { .. }
             | Self::ContextRestored { .. }
+            | Self::PlanStarted { .. }
             | Self::ScheduleStarted { .. } => {}
         }
         self

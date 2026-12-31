@@ -3,6 +3,7 @@ import {
   ArrowCounterClockwise,
   Brain,
   CalendarBlank,
+  Play,
   CalendarDots,
   CaretDown,
   CheckCircle,
@@ -247,6 +248,15 @@ export const SystemEventCard = memo(function SystemEventCard({
         </Card>
       );
     }
+    case "plan_started":
+      return (
+        <div data-testid={`system-event-${message.id}`}>
+          <EventDivider>
+            <Play className="h-3 w-3 shrink-0" />
+            <span>{t("tasks.startedEvent", { name: event.title })}</span>
+          </EventDivider>
+        </div>
+      );
     case "schedule_started":
       return (
         <div data-testid={`system-event-${message.id}`}>

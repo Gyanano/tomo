@@ -35,18 +35,25 @@
 
 **TOMO 把它变成一个安静、清晰的团队聊天工作台。** 你只需要像跟同事沟通一样找对应的专业 Bot（架构师、界面工程师、后端审阅官等）对话。底层由 TOMO 自动为每次尝试创建隔离的 Git Worktree、调度并行或接力 Worker、执行只降不升的权限约束、完成验证与跨模型审阅，并只把真正需要你拍板的事项推送到收件箱。
 
-## 核心特性
+## 适合你吗？
 
-- **以 Bot 为中心的协作体验（告别会话堆砌）**：支持置顶 Bot、拖拽调整分组与文件夹、输入框内嵌 `@` 胶囊标签与图片/文件附件胶囊。每个 Bot 有一个不分项目的主聊天：它在那里回答你、给任意项目派任务，并汇报结果。
-- **在手机上继续聊**：扫码把 Bot 连接到**飞书**或**微信**。手机上用的是同一个主聊天，可以提问、派任务、回答 Bot 的问题、收结果。TOMO 从你的 Mac 主动连出，不需要公网地址，只听扫码人的消息。
-- **自由接入本地 CLI 与直连 API**：优先使用本机已有的编程 CLI（`Claude Code`、`OpenAI Codex`、`Gemini CLI`、`OpenCode`、`Pi`、`Cursor Agent`），同时支持直连 API（`OpenAI`、`Anthropic`、`Gemini`、`DeepSeek`），统一在设置界面管理，零 Mock、零锁定。
-- **自治多 Agent 协作**：Bot 可以按需派生隔离的并行或接力 Worker、发起跨模型审阅、横向对比多份候选方案，并生成结构化交接摘要供你一键确认。
-- **连接器（MCP）与外部工单**：在设置中统一配置 **连接器**（MCP 服务），在对话框中通过 `/` 快捷调用技能，支持接入 **Linear** 与 **GitHub Issues**（内置一键直达凭证申请链接）。
-- **清晰的动态收件箱与定时任务**：用面向人类的自然语言汇总需要决策的事项、变更差异与执行进度；内置 Cron 定时任务配置页，轻松管理周期任务。
-- **隔离的 Git Worktree 与严格安全边界**：每个任务在独立的 Git Worktree 中运行，结合 SQLite WAL 持久化、单调权限棘轮以及严格的仓库实例绑定，防止越权与跨仓串改。
-- **形式化验证的 Rust 微内核**：核心状态机、合并队列线性化、权限单调性与崩溃恢复协议均由 `specs/` 下的 **Lean 4**、**Quint**、**TLA+ / TLC** 与 **Kani** 证明约束。
-- **可扩展插件中心（Plugin Hub）**：支持按需启停插件、查看声明的能力徽标、将常用插件固定为左侧栏原生图标（最多 3 个），或通过 `⌘K` 快捷直达；内置 **UI 评审工作台**，支持并排与拖动分界线对比。
-- **原生 macOS 应用**：基于 Tauri v2、React 19 与严格官方 `shadcn/ui` 组件构建，内置 Bot 头像工作室，支持 `en` 和 `zh-CN`。
+**适合**：你手上有几份编程订阅（Claude、ChatGPT、Gemini 等），想像发微信一样把活派给它们，自己只处理需要拿主意的事。
+
+**暂时不适合**：你需要 Windows 或 Linux 桌面版、手机 App、多人团队账号，或者商业软件级别的稳定性。这些还没有做，见[规划](#规划)。
+
+## 现在能做什么
+
+- **每个 Bot 是一位长期同事**：每个 Bot 有自己的角色、记忆和一个主聊天，主聊天不分项目。你说要做什么，它回答、派任务、汇报结果。
+- **同时推进多个项目**：每个任务在自己的 Git Worktree 里运行。项目检查通过后，结果自动合入本地默认分支，不会推送。冲突或检查失败时才找你。
+- **一处看全任务**：聊天右侧按「需要你、进行中、计划中、定时、已结束」列出这个 Bot 的任务。已结束的任务按时间分组，可以搜索，也可以按项目筛选。
+- **用你已有的订阅**：支持 `Claude Code`、`OpenAI Codex`、`Antigravity`（`agy`）、`OpenCode` 和 `Pi`，也支持 OpenAI、Anthropic、Gemini、DeepSeek 的 API。在输入框里就能换模型或换引擎，聊天接着继续。
+- **看得见的上下文**：输入框旁的圆圈显示上下文占用。使用 Claude Code 时，还能看到系统提示、技能、MCP 和对话各占多少。
+- **在手机上继续聊**：扫码把 Bot 连接到飞书或微信，用的是同一个主聊天。TOMO 从你的 Mac 主动连出，不需要公网地址，只听扫码人的消息。目前只支持私聊。
+- **团队协作**：Bot 可以拉其他 Bot 一起做，也可以互相审阅。你可以建群聊，用 `@` 点名。
+- **技能、MCP 和工单**：可以按 Bot 开关技能，接入 MCP 服务，查看 Linear 和 GitHub 的工单。
+- **定时任务**：让 Bot 按天、按周或按间隔运行。
+- **插件**：自带 UI 评审工作台，可以并排或拖动分界线对比两版界面。
+- **本地优先**：聊天、记忆和任务记录都存在你的电脑上。引擎在 macOS 沙箱里运行。
 
 ## 界面预览
 
@@ -79,7 +86,7 @@
 - **macOS** 13.0+（推荐 Apple Silicon）
 - **Rust**（通过 `rustup` 安装 stable 工具链）
 - **Node.js** 20+ 与 **pnpm**
-- 至少一个本地编程 CLI（`claude`、`codex`、`gemini`、`opencode`、`pi`、`cursor-agent`），或 OpenAI / Anthropic / Gemini / DeepSeek 的 API Key
+- 至少一个本地编程 CLI（`claude`、`codex`、`agy`、`opencode`、`pi`），或 OpenAI / Anthropic / Gemini / DeepSeek 的 API Key
 
 ### 构建原生 macOS 应用
 
@@ -117,7 +124,7 @@ cargo run --release -p ade-kernel --features server --bin ade-server -- --repo /
 
 ```mermaid
 flowchart LR
-  UI["Tauri v2 / React 19 UI<br/>(shadcn/ui, 8 语言)"] -->|"HTTP + WS（严格仓库绑定）"| Kernel["ade-kernel<br/>(SQLite WAL / 调度器 / 合并队列)"]
+  UI["Tauri v2 / React 19 UI<br/>(shadcn/ui, 中英双语)"] -->|"HTTP + WS（严格仓库绑定）"| Kernel["ade-kernel<br/>(SQLite WAL / 调度器 / 合并队列)"]
   Kernel --> Policy["ade-policy<br/>(权限棘轮与能力约束)"]
   Kernel --> Workspace["ade-workspace<br/>(隔离 Git Worktree)"]
   Kernel --> Harness["ade-harness<br/>(CLI Agent / 直连 API / MCP 桥接)"]
@@ -134,9 +141,20 @@ Rust Workspace 严格划分为 6 个无环 crate（`ade-proto`、`ade-policy`、
 ## 质量门禁
 
 ```bash
-bash scripts/lint-all.sh --fast    # UI/shadcn、8 语言 i18n、Rust<->TS 契约、tsc 与形式化守卫
+bash scripts/lint-all.sh --fast    # UI/shadcn、中英双语 i18n、Rust<->TS 契约、tsc 与形式化守卫
 bash scripts/lint-all.sh --strict  # 推送前完整严格检查（含构建产物新鲜度）
 ```
+
+## 规划
+
+目标：TOMO 用起来像微信或飞书，每个好友都是有自己记忆的数字员工。下面按打算做的顺序排列，还没有承诺日期。
+
+1. **Linear 双向同步**：任务的状态、进展和结果同步到 Linear，Linear 里分给 Bot 的工单进入「计划中」。换一台电脑或加入新成员时，看 Linear 就能了解项目进展。
+2. **多设备协作**：把 Mac 和 Windows 电脑连成一组。Bot 的聊天和记忆只有一份，任务可以派到任意一台设备；一台设备的额度用完后，由另一台接手。
+3. **Windows 支持**：先支持无界面的执行端，再做桌面版。
+4. **更多消息通道**：邮箱、飞书群聊、飞书里的任务卡片和按钮、往手机发文件。
+5. **语音**：语音输入，以及和 Bot 通话。
+6. **手机 App**：排在最后，之前先用飞书和微信。
 
 ## 项目状态与贡献说明
 
