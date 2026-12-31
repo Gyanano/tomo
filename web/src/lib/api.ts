@@ -49,6 +49,7 @@ import type {
   UnifiedInboxResponse,
   UpdateChatOrganizationBody,
   UpdateScheduleBody,
+  TaskResult,
   UserSettings,
   VerifyMergeResponse,
   VerifyRecipeBody,
@@ -1526,4 +1527,62 @@ export function runFileAction(
   action: "open" | "reveal" | "fetch",
 ): Promise<{ path: string }> {
   return postJson(`/api/v1/chat/runs/${runId}/files/${index}`, token, { action }, null);
+}
+
+/** A task by its number in the chats, or by its number in a project. */
+interface ResultOf {
+  run?: number;
+  repo?: string;
+  item?: number;
+}
+
+function resultQuery(of: ResultOf): URLSearchParams {
+  const query = new URLSearchParams();
+  if (of.run !== undefined) query.set("run", String(of.run));
+  else {
+    query.set("repo", of.repo ?? "");
+    query.set("item", String(of.item ?? ""));
+  }
+  return query;
+}
+
+export function fetchResult(
+  token: string | null,
+  of: ResultOf,
+  signal?: AbortSignal,
+): Promise<TaskResult> {
+  return getJson(`/api/v1/results?${resultQuery(of)}`, signal, token, null);
+}
+
+export async function fetchResultContent(
+  token: string | null,
+  of: ResultOf,
+  which: { file: number } | { path: string },
+  signal?: AbortSignal,
+): Promise<{ bytes: ArrayBuffer; type: string }> {
+  const query = resultQuery(of);
+  if ("file" in which) query.set("file", String(which.file));
+  else query.set("path", which.path);
+  const headers: Record<string, string> = {};
+  const authToken = resolveToken(token);
+  if (authToken) headers["X-ADE-Arbiter-Token"] = authToken;
+  const res = await fetch(resolveApiUrl(`/api/v1/results/content?${query}`), {
+    headers,
+    cache: "no-store",
+    signal,
+  });
+  if (!res.ok) throw new ApiError(res.status, await parseError(res));
+  return { bytes: await res.arrayBuffer(), type: res.headers.get("content-type") ?? "" };
+}
+
+/** Opens a file of a result with the program for its type, or shows it in its folder. */
+export function openResultFile(
+  token: string | null,
+  of: ResultOf,
+  which: { file: number } | { path: string },
+  reveal: boolean,
+): Promise<{ path: string }> {
+  const { run, repo, item } = of;
+  const target = run !== undefined ? { run } : { repo, item };
+  return postJson("/api/v1/results", token, { ...target, ...which, reveal }, null);
 }

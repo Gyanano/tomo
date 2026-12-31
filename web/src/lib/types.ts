@@ -254,6 +254,8 @@ export interface ViewsSnapshot {
   hidden_work_items?: number[];
   /** Open interruption of each interrupted attempt, keyed by attempt ID. */
   interruptions?: Record<string, InterruptionFact>;
+  /** What the cards say about the results, by work item. */
+  results?: Record<string, ResultMark>;
   inbox: {
     items: Record<string, InboxItem>;
   };
@@ -1004,6 +1006,43 @@ export interface BotProposalRecord {
   repo_path?: string;
 }
 
+/** What a card says about the result of a task. */
+export interface ResultMark {
+  /** `null` without a check. */
+  checked: boolean | null;
+  files: number;
+}
+
+export type ResultFileKind =
+  | "image"
+  | "video"
+  | "audio"
+  | "html"
+  | "markdown"
+  | "table"
+  | "text"
+  | "other";
+
+/** What a task left to look at. */
+export interface TaskResult {
+  title: string;
+  /** Its number in the chats. */
+  run: number | null;
+  words: string;
+  check: { command: string; ok: boolean; output: string; at_ms: number } | null;
+  files: Array<{
+    name: string;
+    size: number;
+    /** `false` while it is on another device. */
+    here: boolean;
+    kind: ResultFileKind;
+    preview: boolean;
+  }>;
+  changed: Array<{ path: string; change: "added" | "changed" | "deleted"; kind: ResultFileKind }>;
+  diff: string;
+  diff_cut: boolean;
+}
+
 export type RunStatus = "working" | "needs_you" | "done" | "failed" | "stopped";
 
 /** A task in some project that a main chat started. */
@@ -1015,6 +1054,8 @@ export interface ChatRun {
   ordered_by?: string;
   /** Files that the task handed over. The path is empty while a file is on another device. */
   files?: Array<{ name: string; size: number; path: string }>;
+  /** How its checks went. `null` without any. */
+  checked?: boolean | null;
   /** `null` when nothing was to be pushed, empty when it worked, else why it did not. */
   push?: string | null;
   channel_id: string;

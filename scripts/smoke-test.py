@@ -53,6 +53,15 @@ async function tool(name, args_) {
     fs.writeFileSync("中文 文件.txt", "第一行\n第二行\n");
     const text = fs.readFileSync("说明.md", "utf8");
     fs.writeFileSync("说明.md", text + "Bot 加的一行" + (text.includes("\r\n") ? "\r\n" : "\n"));
+    fs.mkdirSync("交付", { recursive: true });
+    fs.writeFileSync("交付/月 报.html", "<h1>月报</h1>");
+    fs.writeFileSync("交付/明细.csv", "名称,金额\n甲,12\n");
+    say("交文件：" + (await tool("hand_over_files", { files: ["交付/月 报.html"] })));
+    const own = path.join(process.env.TOMO_BOT_HOME, "artifacts", "明细.csv");
+    fs.copyFileSync("交付/明细.csv", own);
+    await tool("hand_over_files", { files: [own] });
+    fs.rmSync("交付", { recursive: true });
+    fs.writeFileSync("看板.html", "<p>看板</p>");
     say("写好了，提示词 " + prompt.length + " 字，Git：" + execFileSync("git", ["status", "--short"]).toString().trim());
     // Some models never stop after they have said that they are done.
     for (;;) {
@@ -131,6 +140,11 @@ class Server:
             return json.load(OPENER.open(request, timeout=90))
         except urllib.error.HTTPError as error:
             return {"error": error.code, "body": error.read().decode("utf-8", "replace")[:500]}
+
+    def raw(self, path):
+        request = urllib.request.Request(self.base + path, headers={"x-ade-arbiter-token": self.token})
+        answer = OPENER.open(request, timeout=90)
+        return answer.headers["content-type"], answer.read()
 
     def state(self):
         return self("GET", "/api/v1/chat/state")
@@ -218,6 +232,25 @@ try:
         check("npm test ran before the merge", "npm" in logs and "No checks apply" not in logs, "\n".join(l for l in logs.splitlines() if "[verify]" in l)[:600])
         heard = until(lambda: "收到「写好了」" in json.dumps(server.state()["messages"].get(CHANNEL, []), ensure_ascii=False), 20)
         check("a Bot that never stops is stopped, and its real words arrive", "again and again" in logs and bool(heard))
+        look = lambda of: {
+            "files": [f["name"] for f in of.get("files", [])], "changed": sorted(c["path"] for c in of.get("changed", [])),
+            "check": of.get("check") and (of["check"]["ok"], "checked" in of["check"]["output"]), "words": bool(of.get("words")), "diff": "module.exports" in of.get("diff", ""),
+        }
+        wanted = {"files": ["月 报.html", "明细.csv"], "changed": sorted(["index.js", "中文 文件.txt", "说明.md", "看板.html"]), "check": (True, True), "words": True, "diff": True}
+        RESULT = f"/api/v1/results?run={run['id']}"
+        result = server("GET", RESULT)
+        check("the result has its files, changes, check and words", look(result) == wanted, json.dumps(result, ensure_ascii=False)[:900])
+        same = server("GET", "/api/v1/results?" + urllib.parse.urlencode({"repo": run["repo_path"], "item": run["work_item_id"]}))
+        check("a project finds the same result", look(same) == wanted)
+        kind, body = server.raw(RESULT.replace("results?", "results/content?") + "&file=0")
+        check("a page comes as plain text", kind.startswith("text/plain") and body.decode() == "<h1>月报</h1>", kind)
+        kind, body = server.raw(RESULT.replace("results?", "results/content?") + "&" + urllib.parse.urlencode({"path": "看板.html"}))
+        check("a changed file can be read", body.decode() == "<p>看板</p>")
+        for bad in ("package.json", "../stray.txt", ".git/config"):
+            refused = server("GET", RESULT.replace("results?", "results/content?") + "&" + urllib.parse.urlencode({"path": bad}))
+            check(f"another file cannot be read ({bad})", refused.get("error") == 404, str(refused))
+        mark = server("GET", "/api/v1/query/views").get("results", {}).get(str(run["work_item_id"]))
+        check("cards know about the result", mark == {"checked": True, "files": 2} and (done.get("checked"), len(done["files"])) == (True, 2), str(mark))
         check("Git sees no open changes", git("status", "--short") == "", git("status", "--short"))
 
     for what in ("stopping a task", "killing TOMO"):
@@ -242,6 +275,7 @@ try:
     server = Server()
     pids = until(lambda: STRAY.exists() and len(STRAY.read_text().split()) == 2 and STRAY.read_text().split(), 60)
     check("the task that was cut off goes on after a restart", bool(pids) and all(alive(p) for p in pids), str(pids))
+    check("the result is still there after a restart", look(server("GET", RESULT)) == wanted)
     answer = server.say("你还在吗")
     check("TOMO starts again after a hard end", "你还在吗" in answer, answer[-60:])
     server.say(f"停任务〔{server.last_run()['id']}〕")

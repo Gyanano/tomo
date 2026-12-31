@@ -26,6 +26,7 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
+import { ItemResult } from "./ResultBadge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -333,11 +334,11 @@ function PanoramaTaskCard({
           : "border-border hover:border-border-strong",
       )}
     >
-      <div className="flex min-h-[76px] items-stretch">
+      <div className="flex min-h-[76px] flex-wrap items-stretch">
         <Button
           variant="ghost"
           onClick={() => onOpenThread(task.work_item_id, openAttemptId)}
-          className="h-auto min-w-0 flex-1 flex-col items-stretch justify-center gap-1.5 whitespace-normal rounded-none px-4 py-3 text-left font-normal hover:bg-bg-hover/40 focus-visible:z-10 focus-visible:ring-inset"
+          className="h-auto min-w-0 flex-[1_1_240px] flex-col items-stretch justify-center gap-1.5 whitespace-normal rounded-none px-4 py-3 text-left font-normal hover:bg-bg-hover/40 focus-visible:z-10 focus-visible:ring-inset"
         >
           <span className="flex min-w-0 items-center gap-2">
             <span
@@ -408,7 +409,8 @@ function PanoramaTaskCard({
           </span>
         </Button>
 
-        <div className="flex shrink-0 items-center gap-1 pr-2.5">
+        <div className="ml-auto flex shrink-0 items-center gap-1 py-1.5 pr-2.5">
+          <ItemResult item={task.work_item_id} title={task.title} className="h-7 px-2.5 text-[11px]" />
           {workerCount > 0 && (
             <Button
               variant="ghost"

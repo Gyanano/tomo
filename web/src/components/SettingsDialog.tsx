@@ -30,7 +30,7 @@ import {
   MagnifyingGlass,
   PencilSimple,
   Plus,
-  PuzzlePiece,
+  Plug,
   Robot,
   Scales,
   ShieldCheck,
@@ -1574,7 +1574,7 @@ export function SettingsDialog({
         {
           id: "integrations",
           label: t("settings.tabIntegrations"),
-          icon: PuzzlePiece,
+          icon: Plug,
         },
         { id: "devices", label: t("settings.tabDevices"), icon: Devices },
         { id: "runtime", label: t("settings.tabRuntime"), icon: LockKey },
@@ -1668,8 +1668,7 @@ export function SettingsDialog({
                         />
                       )}
                       <Icon
-                        weight={active ? "fill" : "regular"}
-                        className="relative z-10 h-4 w-4 shrink-0"
+                        className={cn("relative z-10 h-4 w-4 shrink-0", active && "text-fg/75")}
                       />
                       <span className="relative z-10 truncate">
                         {item.label}

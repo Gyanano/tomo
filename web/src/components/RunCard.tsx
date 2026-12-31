@@ -13,6 +13,7 @@ import { BotAvatar } from "@/components/BotAvatar";
 import { FailedCheckHint } from "@/components/HandoffCard";
 import { QuestionCard } from "@/components/QuestionCard";
 import { RunFiles } from "@/components/RunFiles";
+import { RunResult } from "@/components/ResultBadge";
 import { TicketLink } from "@/components/TicketLink";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -106,13 +107,16 @@ export const RunCard = memo(function RunCard({
             </span>
           )}
         </span>
-        {run.device ? (
-          <span className="text-fg-subtle">{t("devices.runsOn", { name: run.device })}</span>
-        ) : (
-          <Button variant="outline" size="sm" type="button" onClick={() => onOpen(run)}>
-            {run.status === "needs_you" && !asks ? t("run.handle") : t("run.open")}
-          </Button>
-        )}
+        <span className="flex items-center gap-2">
+          <RunResult run={run} />
+          {run.device ? (
+            <span className="text-fg-subtle">{t("devices.runsOn", { name: run.device })}</span>
+          ) : (
+            <Button variant="outline" size="sm" type="button" onClick={() => onOpen(run)}>
+              {run.status === "needs_you" && !asks ? t("run.handle") : t("run.open")}
+            </Button>
+          )}
+        </span>
       </div>
       {run.ordered_by && (
         <p className="text-[11px] text-fg-muted">{t("devices.orderedBy", { who: run.ordered_by })}</p>

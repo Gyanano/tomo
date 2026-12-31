@@ -12,6 +12,7 @@ use super::link::{call_within, FILE_LIMIT};
 use super::*;
 use crate::server::code::{self, Landed};
 use crate::server::parcels::{self, Item, Parcels};
+use crate::server::results::{self, Check};
 
 /// Results up to this size are fetched at once, whatever the connection.
 const FETCH_AT_ONCE: u64 = 64 * 1024 * 1024;
@@ -117,6 +118,9 @@ pub(super) struct OrderNews {
     says: u32,
     #[serde(default)]
     pushed: Option<Result<(), String>>,
+    /// How the checks over there went.
+    #[serde(default)]
+    check: Option<Check>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -173,7 +177,7 @@ fn parcels(pool: &RepoPool) -> Parcels {
 }
 
 /// Key of the results of a task that runs elsewhere.
-fn far_key(run: &TaskRun, far: &Far) -> String {
+pub(in super::super) fn far_key(run: &TaskRun, far: &Far) -> String {
     format!("{}-t{}", far.device, run.id)
 }
 
@@ -214,6 +218,15 @@ impl Far {
 
     pub(in super::super) fn words(&self) -> String {
         self.current().map(|n| n.words.clone()).unwrap_or_default()
+    }
+
+    /// How the checks went, first of all the ones that ran here.
+    pub(in super::super) fn check(&self) -> Option<Check> {
+        if let Some(Home::Checks(out)) = &self.landed {
+            let (command, output) = out.split_once('\n').unwrap_or((out, ""));
+            return Some(Check::new(command, false, output));
+        }
+        self.current()?.check.clone()
     }
 
     /// Whether something is left to do here.
@@ -263,6 +276,7 @@ pub(in super::super) fn snapshot(pool: &RepoPool, run: &TaskRun, far: &Far) -> S
     };
     snap.tainted = news.tainted;
     snap.changed = news.changed_files;
+    snap.checked = far.check().map(|c| c.ok);
     snap.failed_check_by.clone_from(&news.failed_check_by);
     snap.question.clone_from(&news.question);
     let kept = parcels(pool);
@@ -527,6 +541,11 @@ async fn bring_home(pool: &RepoPool, run: &TaskRun, far: &Far) -> Result<(), Tro
         return Err(Trouble::Refused("its commits did not arrive".to_string()));
     }
     let denied = canonical_settings_deny_paths(&pool.settings_path);
+    // Both commits stay here, so the changes can be looked at later.
+    let base = code::default_ref(repo).ok().and_then(|t| code::meeting(repo, &t, &back.tip));
+    if let Some(base) = base.filter(|b| *b != back.tip) {
+        results::note(&parcels(pool), &far_key(run, far), |o| o.range = Some((base, back.tip.clone())));
+    }
     let landed = match code::land(repo, &back.tip, &denied).await? {
         Landed::Merged => Home::Merged,
         Landed::Conflict(files) => Home::Conflict(files),
@@ -766,6 +785,7 @@ pub(super) async fn for_device(pool: &RepoPool, device: &str) -> BTreeMap<u64, O
             files,
             says: ordered.says,
             pushed: snap.pushed.clone(),
+            check: (snap.status != RunStatus::Working).then(|| results::read(&kept, &key).check).flatten(),
         });
     }
     out

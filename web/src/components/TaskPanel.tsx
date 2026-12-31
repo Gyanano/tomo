@@ -20,6 +20,7 @@ import { useI18n, type TranslateFn } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { RunIcon, runStatusKey } from "./RunCard";
 import { useSchedule } from "./ScheduleView";
+import { RunResult } from "./ResultBadge";
 import { TicketLink } from "./TicketLink";
 import { Button } from "@/components/ui/button";
 import {
@@ -202,7 +203,12 @@ export function TaskPanel({
       hint={run.status === "needs_you" ? t(runStatusKey(run)) : undefined}
       active={run.id === activeRunId}
       onClick={() => onOpenRun(run)}
-      action={<TicketLink ticket={run.ticket} />}
+      action={
+        <>
+          <RunResult run={run} compact />
+          <TicketLink ticket={run.ticket} />
+        </>
+      }
     />
   );
 

@@ -3,21 +3,10 @@ import { DownloadSimple, File, FolderOpen, SpinnerGap } from "@phosphor-icons/re
 import type { ChatRun } from "@/lib/types";
 import { runFileAction } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { formatSize, runTarget, useResults } from "@/lib/results";
 import { Button } from "@/components/ui/button";
 import { Tip } from "@/components/ui/tooltip";
 import { toast } from "@/components/ui/sonner";
-
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB"];
-  let size = bytes / 1024;
-  let unit = 0;
-  while (size >= 1024 && unit < units.length - 1) {
-    size /= 1024;
-    unit += 1;
-  }
-  return `${size.toFixed(size < 10 ? 1 : 0)} ${units[unit]}`;
-}
 
 /** Files that a task handed over, such as a finished video. */
 export function RunFiles({ run, token, disabled }: {
@@ -26,9 +15,10 @@ export function RunFiles({ run, token, disabled }: {
   disabled: boolean;
 }) {
   const { t } = useI18n();
+  const results = useResults();
   const [busy, setBusy] = useState<number | null>(null);
   if (!run.files?.length) return null;
-  const act = async (index: number, action: "open" | "reveal" | "fetch") => {
+  const act = async (index: number, action: "reveal" | "fetch") => {
     setBusy(index);
     try {
       await runFileAction(token, run.id, index, action);
@@ -52,8 +42,7 @@ export function RunFiles({ run, token, disabled }: {
             <Button
               variant="ghost"
               type="button"
-              disabled={disabled || !here}
-              onClick={() => void act(index, "open")}
+              onClick={() => results.open(runTarget(run, index))}
               className="h-auto min-w-0 flex-1 justify-start truncate p-0 text-xs font-medium text-fg hover:bg-transparent hover:underline disabled:opacity-100"
             >
               <span className="truncate">{file.name}</span>

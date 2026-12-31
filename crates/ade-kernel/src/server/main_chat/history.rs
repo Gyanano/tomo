@@ -84,9 +84,10 @@ pub(crate) async fn find_runs(
     let ended = |r: &TaskRun| r.updated_at_ms.max(r.created_at_ms);
     runs.sort_by_key(|r| std::cmp::Reverse((ended(r), r.id)));
     let limit = wanted.limit.unwrap_or(30).min(MAX_PAGE);
+    let kept = parcels_of(&pool.settings_path);
     let views = main.views.lock().unwrap_or_else(|e| e.into_inner());
     let page = runs.iter().skip(wanted.offset).take(limit);
-    let page = page.map(|r| views.get(&r.id).cloned().unwrap_or_else(|| r.last_known_view()));
+    let page = page.map(|r| views.get(&r.id).cloned().unwrap_or_else(|| r.archived_view(&kept)));
     Ok(Json(RunPage {
         runs: page.collect(),
         total: runs.len(),

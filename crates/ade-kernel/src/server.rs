@@ -15,6 +15,7 @@ mod outcome;
 mod panorama;
 mod parcels;
 mod presets;
+pub(crate) mod results;
 pub mod scratch_workspace;
 mod team;
 mod turn_watch;
@@ -1292,6 +1293,9 @@ pub struct ViewsResponse {
     /// Open interruption of each interrupted attempt.
     #[serde(default)]
     pub interruptions: BTreeMap<u64, InterruptionFact>,
+    /// What the cards say about the results, by work item.
+    #[serde(default)]
+    pub results: BTreeMap<u64, results::ResultMark>,
 }
 
 fn now_ms() -> u64 {
@@ -2270,6 +2274,8 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         .iter()
         .copied()
         .collect();
+    let items = state.kernel.lock().await.work_items.values().map(|w| (w.id.0, w.state == WorkState::Succeeded)).collect();
+    let results = results::marks(&state.settings_path, &repo_path, items);
 
     Json(ViewsResponse {
         cursor,
@@ -2297,6 +2303,7 @@ async fn query_views(State(state): State<AppState>) -> Json<ViewsResponse> {
         verify_presets,
         hidden_work_items,
         interruptions,
+        results,
     })
 }
 
@@ -9615,6 +9622,8 @@ async fn run_verify_merge(
         build_verification_recipe(input, None, verify_timeout)?;
     }
 
+    // The caller that brings its own recipe already kept what the checks said.
+    let own = checked_recipe.is_none();
     // F-01 & F-03(D): Run Verify & Merge inside a detached tokio::spawn task tracked in
     // `verify_waiters` so HTTP disconnect cannot drop `OpReserveGuard` mid-run AND
     // `shutdown_gracefully` awaits/gates verification before any authoritative HEAD commit!
@@ -9674,6 +9683,7 @@ async fn run_verify_merge(
         // F-01 & F-04 & F-18: Resolve frozen recipe + strict sandbox + Stage 1 under short lock
         append_attempt_log(&state, attempt_id, "[verify] Starting Verify & Merge...".to_string())
             .await;
+        let mut shown_command = None;
         let (mut prepared, sandbox, ws_id_opt, work_item_id, candidate_before, rev_before, log_len) = {
             let mut k = state.kernel.lock().await;
             let log_len = k.event_log().len();
@@ -9731,6 +9741,10 @@ async fn run_verify_merge(
                     ));
                 }
             };
+            if own {
+                let words = std::iter::once(&recipe.program).chain(&recipe.args);
+                shown_command = Some(words.map(String::as_str).collect::<Vec<_>>().join(" "));
+            }
             reject_info_only_recipe(&recipe.program, &recipe.args)?;
             if !verify_program_is_resolvable(&recipe.program) {
                 return Err((
@@ -9882,6 +9896,13 @@ async fn run_verify_merge(
                 FinalizeVerifyStep::NeedsReverify(next_p) => prepared = *next_p,
             }
         };
+        if let Some(command) = shown_command {
+            let ok = outcome == VerifyOutcome::Passed;
+            let said = last_evidence.as_deref().unwrap_or_default();
+            let said = said.split_once(", output=\n").map_or(said, |(_, out)| out);
+            let check = results::Check::new(&command, ok, said);
+            results::note_for(&state, work_item_id, |o| o.check = Some(check)).await;
+        }
 
         let mut backup_ref = None;
         if outcome == VerifyOutcome::Passed {
@@ -10063,6 +10084,11 @@ async fn bridge_hand_over(bridge: &ServerKernelToolBridge, args: HandOverArgs) -
     let ws = ade_proto::os::canonicalize(&bridge.parent_ws_path).map_err(|e| e.to_string())?;
     let kept = parcels_of(&bridge.state.settings_path);
     let key = result_key(&repo, work_item);
+    // Bots are told to keep reports and pictures there.
+    let own = bridge.parent_bot_id.as_deref().and_then(|bot| {
+        let store = crate::memory::BotWorkspaceStore::from_settings_path(&bridge.state.settings_path).ok()?;
+        ade_proto::os::canonicalize(store.bot_dir(bot).join("artifacts")).ok()
+    });
     if args.files.is_empty() {
         return Err("name at least one file".to_string());
     }
@@ -10070,15 +10096,21 @@ async fn bridge_hand_over(bridge: &ServerKernelToolBridge, args: HandOverArgs) -
         let mut taken = Vec::new();
         for name in &args.files {
             let path = ade_proto::os::canonicalize(ws.join(name)).map_err(|e| format!("'{name}': {e}"))?;
-            let rel = path.strip_prefix(&ws).map_err(|_| format!("'{name}' is not in your workspace"))?;
+            let in_own = own.as_ref().is_some_and(|own| path.starts_with(own));
+            let rel = match in_own {
+                true => FsPath::new(""),
+                false => path.strip_prefix(&ws).map_err(|_| {
+                    format!("'{name}' is neither in your workspace nor in `artifacts/` of your own folder; copy it there first")
+                })?,
+            };
             if !path.is_file() || rel.starts_with(".git") {
                 return Err(format!("'{name}' is not a file; pack a folder into one first"));
             }
             let rel = ade_proto::os::with_slashes(rel);
             let item = parcels::describe(&path)?;
-            // A file of the project stays in the project.
-            let tracked = ade_workspace::git_stdout(&ws, ade_proto::GitOpClass::ReadOnly, &["ls-files", "--error-unmatch", "--", &rel]).is_ok();
-            let from = if tracked {
+            // A file of the project stays in the project, and one of the Bot with the Bot.
+            let stays = in_own || ade_workspace::git_stdout(&ws, ade_proto::GitOpClass::ReadOnly, &["ls-files", "--error-unmatch", "--", &rel]).is_ok();
+            let from = if stays {
                 let copy = kept.draft(&item.name)?;
                 std::fs::copy(&path, &copy).map_err(|e| e.to_string())?;
                 copy
@@ -12124,6 +12156,8 @@ async fn record_clean_attempt_output(
             diff_summary,
         },
     );
+    drop(outputs);
+    results::note_words(state, aid).await;
 }
 
 async fn record_merge_handoff_and_reveal(

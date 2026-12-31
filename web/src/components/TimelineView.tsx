@@ -45,6 +45,7 @@ import {
 import { cn, formatClock, formatElapsed } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { MessageAvatar } from "./MessageAvatar";
+import { ItemResult } from "./ResultBadge";
 import { stripAttachmentMarkers } from "./RichUserMessage";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -721,6 +722,10 @@ function DecisionRow({
               </Button>
             </Tip>
           ))}
+          {(ev.kind === "merged" || ev.kind === "adopted" || ev.kind === "failed") &&
+            ev.workItemIds.map((id) => (
+              <ItemResult key={`result-${id}`} item={id} title={titleOf.get(id) ?? `#${id}`} className="h-5" />
+            ))}
           {ev.cause && <CauseChip cause={ev.cause} />}
           {ev.durationMs !== undefined && ev.durationMs >= 1000 && (
             <span className="tabular-nums">

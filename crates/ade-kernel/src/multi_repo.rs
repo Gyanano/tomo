@@ -25,6 +25,7 @@ use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
 use crate::server::main_chat::{self, MainChats};
 use crate::server::{
+    results,
     build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
 use crate::settings::{
@@ -1849,6 +1850,8 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route("/api/v1/chat/channels/{channel_id}/context", get(main_chat::context::get_context))
         .route("/api/v1/chat/runs", get(main_chat::history::find_runs))
         .route("/api/v1/chat/runs/{id}/files/{n}", post(main_chat::use_file))
+        .route("/api/v1/results", get(results::show).post(results::open))
+        .route("/api/v1/results/content", get(results::content))
         .route("/api/v1/chat/plans", post(main_chat::plans::create_plan))
         .route(
             "/api/v1/chat/plans/{id}",

@@ -484,7 +484,9 @@ pub(super) fn lead_guide(uses_helper: bool) -> String {
          pnpm, uv, pip in a virtual environment, cargo).\n\
          - ask_human: only for a decision that is really the user's.\n\
          - hand_over_files: give back results that are no code of the project, such as a video or \
-         a document. They are not merged. Keep intermediate files out of the project. If you took \
+         a document. They are not merged. They may lie in your workspace or in `artifacts/` of your \
+         own folder. The user sees and opens them only when they are handed over, so do not give \
+         paths instead. Keep intermediate files out of the project. If you took \
          screenshots to check your work, hand over the ones that show the result before you clean \
          up; a small change needs none.\n\
          TOMO commits, checks and merges your workspace after your last turn. Do not run git \

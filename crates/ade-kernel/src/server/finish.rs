@@ -8,10 +8,10 @@ use ade_proto::GitOpClass;
 use ade_workspace::{git_stdout, run_safe_git};
 
 use super::handoff_gate::update_handoff;
+use super::results::Check;
 use super::*;
 use crate::verify_presets::detect_workspace_check;
 
-const MAX_CHECK_OUTPUT_BYTES: usize = 8 * 1024;
 /// A first build in a new workspace takes minutes before any test runs.
 const MIN_CHECK_LIMIT: Duration = Duration::from_secs(1_800);
 
@@ -185,6 +185,14 @@ fn sync_with_target(c: &Candidate) -> Result<Vec<String>, String> {
     Ok(conflicts)
 }
 
+/// Notes which commits are the work of this task, without what came from the default branch.
+async fn note_range(state: &AppState, c: &Candidate) {
+    let read = |name: &str| git_stdout(&c.ws, GitOpClass::ReadOnly, &["rev-parse", name]).ok();
+    if let (Some(base), Some(head)) = (read("FETCH_HEAD"), read("HEAD")) {
+        results::note_for(state, c.work_item_id, |o| o.range = Some((base, head))).await;
+    }
+}
+
 fn is_clean(ws: &Path) -> bool {
     git_stdout(ws, GitOpClass::ReadOnly, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
 }
@@ -198,7 +206,7 @@ fn drop_new_files(ws: &Path) {
 }
 
 /// Runs the checks. `Ok(None)` means the project has none that apply to this change.
-async fn run_checks(state: &AppState, aid: u64, c: &Candidate) -> Result<Option<String>, String> {
+async fn run_checks(state: &AppState, aid: u64, c: &Candidate) -> Result<Option<Check>, String> {
     let changed = git_stdout(
         &c.ws,
         GitOpClass::ReadOnly,
@@ -227,15 +235,18 @@ async fn run_checks(state: &AppState, aid: u64, c: &Candidate) -> Result<Option<
     if let Some(install) = check.install {
         let (code, out) = run(install.clone()).await?;
         if code != Some(0) {
+            let check = Check::new(&install, false, &out);
+            results::note_for(state, c.work_item_id, |o| o.check = Some(check)).await;
             return Err(format!("{install}: {out}"));
         }
     }
     let (code, out) = run(check.command.clone()).await?;
-    let tail = crate::verify::tail_excerpt(&out, MAX_CHECK_OUTPUT_BYTES);
-    if code == Some(0) {
-        Ok(Some(check.command))
+    let ran = Check::new(&check.command, code == Some(0), &out);
+    results::note_for(state, c.work_item_id, |o| o.check = Some(ran.clone())).await;
+    if ran.ok {
+        Ok(Some(ran))
     } else {
-        Err(format!("{} (exit {code:?})\n{tail}", check.command))
+        Err(format!("{} (exit {code:?})\n{}", ran.command, ran.output))
     }
 }
 
@@ -287,6 +298,7 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
                 format!("Conflicts with {}: {}", c.target, files.join(", ")),
             )),
             Ok(_) => {
+                note_range(state, &c).await;
                 let clean = is_clean(&c.ws);
                 let checked = run_checks(state, aid, &c).await.map_err(|e| ("checks", e));
                 if clean {
@@ -300,11 +312,12 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
     };
     let result = match checked {
         Err((why, detail)) => return hand_to_user(state, attempt_id, why, &detail).await,
-        Ok(Some(cmd)) => {
-            append_attempt_log(state, aid, format!("[verify] Checks passed: {cmd}")).await;
+        Ok(Some(check)) => {
+            append_attempt_log(state, aid, format!("[verify] Checks passed: {}", check.command)).await;
             "passed"
         }
         Ok(None) => {
+            results::note_for(state, c.work_item_id, |o| o.check = None).await;
             let line = "[verify] No checks apply to this change; merging without tests";
             append_attempt_log(state, aid, line.to_string()).await;
             "none"

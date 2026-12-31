@@ -3,7 +3,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const alertVariants = cva(
-  "relative flex w-full items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed",
+  "relative flex w-full items-start gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs leading-relaxed [&>svg]:mt-px [&>svg]:shrink-0",
   {
     variants: {
       variant: {
@@ -40,7 +40,7 @@ export const AlertTitle = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <h5
     ref={ref}
-    className={cn("text-xs font-semibold leading-none tracking-tight", className)}
+    className={cn("text-xs font-semibold leading-[18px] tracking-tight", className)}
     {...props}
   />
 ));
@@ -52,7 +52,7 @@ export const AlertDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("mt-1 text-[11px] leading-relaxed opacity-90", className)}
+    className={cn("text-[11px] leading-relaxed opacity-90", className)}
     {...props}
   />
 ));

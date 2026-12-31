@@ -97,6 +97,8 @@ pub(super) struct RunView {
     pub(super) ordered_by: Option<String>,
     /// Files that it handed over.
     pub(super) files: Vec<FileView>,
+    /// How the checks went. `None` without any.
+    pub(super) checked: Option<bool>,
     /// `None` when nothing was to be pushed, else the reason why it failed, or an empty text.
     pub(super) push: Option<String>,
 }
@@ -147,6 +149,7 @@ impl Snapshot {
             failed_check_by: None,
             team: Vec::new(),
             files: Vec::new(),
+            checked: None,
             pushed: None,
             note: String::new(),
             only_note: false,
@@ -183,9 +186,46 @@ impl TaskRun {
             device: self.far.as_ref().map(|f| f.device_name.clone()),
             ordered_by: self.ordered.as_ref().map(|o| format!("{} · {}", o.device_name, o.from)),
             files: Vec::new(),
+            checked: None,
             push: None,
         }
     }
+
+    /// Key under which its result is kept.
+    pub(super) fn result_key(&self) -> String {
+        match &self.far {
+            Some(far) => devices::orders::far_key(self, far),
+            None => crate::server::result_key(&self.repo_path, self.work_item_id),
+        }
+    }
+
+    /// View of a task that is over and that nobody looks after any more.
+    pub(super) fn archived_view(&self, kept: &Parcels) -> RunView {
+        let key = self.result_key();
+        let far = self.far.as_ref().and_then(|f| f.check()).map(|c| c.ok);
+        RunView {
+            files: kept.list(&key).iter().map(|i| FileView::new(kept, &key, i)).collect(),
+            checked: results::mark(kept, &key).checked.or(far),
+            ..self.last_known_view()
+        }
+    }
+}
+
+/// Where the parts of the result of a task are, wherever it ran.
+pub(in crate::server) async fn results_of_run(pool: &RepoPool, id: u64) -> Option<results::Source> {
+    let run = pool.main_chats.data.lock().await.index.runs.get(&id).cloned();
+    let run = run.or_else(|| history::archived(&pool.main_chats.dir).into_iter().find(|r| r.id == id))?;
+    let mut source = match run.far {
+        Some(_) => None,
+        None => results::of_item(pool, &run.repo_path, run.work_item_id).await,
+    }
+    .unwrap_or_else(|| results::Source::new(&run.title, run.result_key(), PathBuf::from(&run.repo_path)));
+    source.run = Some(id);
+    if let Some(far) = &run.far {
+        source.check = far.check();
+        source.words = far.words();
+    }
+    Some(source)
 }
 
 /// News of one task for its Bot.
@@ -229,6 +269,7 @@ pub(super) struct Snapshot {
     pub(super) failed_check_by: Option<String>,
     pub(super) team: Vec<TeamMember>,
     pub(super) files: Vec<FileView>,
+    pub(super) checked: Option<bool>,
     /// `None` when nothing was to be pushed.
     pub(super) pushed: Option<Result<(), String>>,
     /// What else there is to say about where it stands.
@@ -247,8 +288,11 @@ pub(super) async fn current(pool: &RepoPool, run: &TaskRun) -> Option<Snapshot> 
     let entry = pool.get_mounted(&run.repo_path).await?;
     let mut snap = snapshot(&entry.state, run.attempt_id).await?;
     let kept = crate::server::parcels_of(&pool.settings_path);
-    let key = crate::server::result_key(&run.repo_path, run.work_item_id);
+    let key = run.result_key();
     snap.files = kept.list(&key).iter().map(|i| FileView::new(&kept, &key, i)).collect();
+    if snap.status != RunStatus::Working {
+        snap.checked = results::mark(&kept, &key).checked;
+    }
     Some(snap)
 }
 
@@ -364,6 +408,7 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
         failed_check_by: handoff.failed_check_by,
         team,
         files: Vec::new(),
+        checked: None,
         pushed: match handoff.push.as_deref() {
             None | Some("running") => None,
             Some("") => Some(Ok(())),
@@ -464,6 +509,7 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
         view.failed_check_by.clone_from(&snap.failed_check_by);
         view.team.clone_from(&snap.team);
         view.files.clone_from(&snap.files);
+        view.checked = snap.checked;
         view.push = snap.pushed.as_ref().map(|p| p.clone().err().unwrap_or_default());
         {
             let mut views = main.views.lock().unwrap_or_else(|e| e.into_inner());
@@ -916,7 +962,7 @@ fn select_in_explorer<'a>(cmd: &'a mut std::process::Command, path: &FsPath) -> 
 
 /// Shows a file in the file manager, or opens it with the program for its type. A program is never
 /// started: a result may come from anywhere.
-fn show_file(path: &FsPath, reveal: bool) -> Result<(), String> {
+pub(in crate::server) fn show_file(path: &FsPath, reveal: bool) -> Result<(), String> {
     let kind = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let harmless = [
         "mp4", "mov", "mkv", "webm", "mp3", "wav", "m4a", "flac", "png", "jpg", "jpeg", "gif", "webp", "heic",

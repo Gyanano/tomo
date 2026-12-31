@@ -1,5 +1,6 @@
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { Card } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import type { KanbanCard, UserSettings, ViewsSnapshot } from "@/lib/types";
 import { translateState, useI18n, type TranslationKey } from "@/lib/i18n";
@@ -14,6 +15,7 @@ import {
 } from "@/lib/selectors";
 import { stateTone } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
+import { ItemResult } from "./ResultBadge";
 
 type BoardColumnKey = "queued" | "running" | "attention" | "done" | "stopped";
 
@@ -205,52 +207,61 @@ export function BoardView({
                           resolveBotForAttempt(views, settings, aid),
                         );
                       return (
-                        <Button
-                          variant="ghost"
+                        <Card
                           key={card.work_item_id}
-                          type="button"
-                          onClick={() => onSelectThread(card.work_item_id)}
-                          className="press-scale flex h-auto w-full flex-col items-stretch justify-start gap-2 whitespace-normal rounded-md border border-border bg-bg-elevated p-2.5 text-left hover:border-border-strong hover:bg-bg-hover"
+                          className="flex flex-col overflow-hidden rounded-md bg-bg-elevated hover:border-border-strong"
                         >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono text-[10px] text-fg-subtle">
-                              #{card.work_item_id}
-                            </span>
-                            {bots.length > 0 && (
-                              <span className="inline-flex min-w-0 items-center gap-1 text-[10px] text-fg-muted">
-                                <BotAvatar avatar={bots[0].avatar} size={16} />
-                                <span className="max-w-[96px] truncate">
-                                  {bots.length > 1
-                                    ? `${bots[0].name} ${t("bot.versusLabel")} ${bots[1].name}`
-                                    : bots[0].name}
+                          <Button
+                            variant="ghost"
+                            type="button"
+                            onClick={() => onSelectThread(card.work_item_id)}
+                            className="flex h-auto w-full flex-col items-stretch justify-start gap-2 whitespace-normal rounded-none p-2.5 text-left hover:bg-bg-hover"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-[10px] text-fg-subtle">
+                                #{card.work_item_id}
+                              </span>
+                              {bots.length > 0 && (
+                                <span className="inline-flex min-w-0 items-center gap-1 text-[10px] text-fg-muted">
+                                  <BotAvatar avatar={bots[0].avatar} size={16} />
+                                  <span className="max-w-[96px] truncate">
+                                    {bots.length > 1
+                                      ? `${bots[0].name} ${t("bot.versusLabel")} ${bots[1].name}`
+                                      : bots[0].name}
+                                  </span>
                                 </span>
-                              </span>
-                            )}
-                          </div>
+                              )}
+                            </div>
 
-                          <div className="line-clamp-3 break-words text-xs font-medium leading-snug text-fg">
-                            {card.title}
-                          </div>
+                            <div className="line-clamp-3 break-words text-xs font-medium leading-snug text-fg">
+                              {card.title}
+                            </div>
 
-                          <div className="flex flex-wrap items-center justify-between gap-1.5">
-                            <Badge
-                              variant={
-                                card.isResult
-                                  ? "info"
-                                  : stateTone(card.effectiveState)
-                              }
-                            >
-                              {card.isResult
-                                ? t("inbox.resultReady")
-                                : translateState(t, card.effectiveState)}
-                            </Badge>
-                            {typeof card.winner_attempt_id === "number" && (
-                              <span className="font-mono text-[10px] text-status-ok">
-                                {t("board.winner", { id: card.winner_attempt_id })}
-                              </span>
-                            )}
-                          </div>
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <Badge
+                                variant={
+                                  card.isResult
+                                    ? "info"
+                                    : stateTone(card.effectiveState)
+                                }
+                              >
+                                {card.isResult
+                                  ? t("inbox.resultReady")
+                                  : translateState(t, card.effectiveState)}
+                              </Badge>
+                              {typeof card.winner_attempt_id === "number" && (
+                                <span className="font-mono text-[10px] text-status-ok">
+                                  {t("board.winner", { id: card.winner_attempt_id })}
+                                </span>
+                              )}
+                            </div>
                         </Button>
+                          <ItemResult
+                            item={card.work_item_id}
+                            title={card.title}
+                            className="mx-2.5 mb-2.5 self-start"
+                          />
+                        </Card>
                       );
                     })
                   )}

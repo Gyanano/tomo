@@ -217,6 +217,11 @@ async fn a_task_goes_to_another_device_and_its_code_comes_home() {
     assert_eq!((&run["merged"], &run["device"]), (&json!(true), &json!("Windows")), "{run}");
     assert_ne!(head(&a), before);
     assert!(crate::server::code::contains(&a.projects[0], &head(&a), &before));
+    // What it changed can be looked at here, and so can what the Bot there said.
+    let (status, result) = ask(&a, "GET", "/api/v1/results?run=1", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert!(!result["changed"].as_array().unwrap().is_empty() && !result["diff"].as_str().unwrap().is_empty(), "{result}");
+    assert!(!result["words"].as_str().unwrap().is_empty(), "{result}");
     // A project of the same name there is another project and stays as it was.
     assert_eq!(head(&b), theirs);
 
@@ -284,6 +289,9 @@ async fn files_go_along_and_come_back_and_a_dead_device_is_waited_for() {
     .await;
     let known = tools.call("read_task", json!({ "task": "t1" })).await.unwrap();
     assert!(known["state"].as_str().unwrap().contains("成片.mp4"), "{known}");
+    let (_, result) = ask(&a, "GET", "/api/v1/results?run=1", json!({})).await;
+    let film = &result["files"][0];
+    assert_eq!((&film["name"], &film["here"], &film["kind"]), (&json!("成片.mp4"), &json!(true), &json!("video")), "{result}");
 }
 
 fn there_file(fx: &Fixture, name: &str, content: &[u8]) -> PathBuf {

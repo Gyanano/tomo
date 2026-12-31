@@ -44,6 +44,7 @@ import { collectTaskIntents, type TaskIntent } from "@/lib/taskIntents";
 import { cn, formatElapsed } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
 import { MessageAvatar } from "./MessageAvatar";
+import { ItemResult } from "./ResultBadge";
 import { stripAttachmentMarkers } from "./RichUserMessage";
 import { TaskLineageView } from "./TaskLineageView";
 import { TomoLogo } from "./TomoLogo";
@@ -720,6 +721,7 @@ export function DagView({
                             {elapsed > 0 && turns > 0 && " · "}
                             {turns > 0 && t("dag.turns", { n: turns })}
                           </span>
+                          <ItemResult item={n.id} title={n.node.title} compact />
                           {attempts.length >= 2 && (
                             <Button
                               variant="ghost"
@@ -969,6 +971,7 @@ function OutcomesPanel({
                   .filter(Boolean)
                   .join(" · ")}
               </span>
+              <ItemResult item={n.id} title={n.node.title} />
               {n.needsHuman && (
                 <Button
                   variant="default"

@@ -35,6 +35,11 @@ pub(super) fn default_ref(repo: &Path) -> Result<String, String> {
     detect_protected_default_branch(repo).map(|r| r.0).map_err(|e| e.to_string())
 }
 
+/// Last commit that two branches have in common.
+pub(super) fn meeting(repo: &Path, a: &str, b: &str) -> Option<String> {
+    read(repo, &["merge-base", a, b]).ok().filter(|o| !o.is_empty())
+}
+
 pub(super) fn oid(repo: &Path, name: &str) -> Option<String> {
     let wanted = format!("{name}^{{commit}}");
     read(repo, &["rev-parse", "-q", "--verify", &wanted]).ok().filter(|o| !o.is_empty())

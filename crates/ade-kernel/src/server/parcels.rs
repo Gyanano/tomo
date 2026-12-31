@@ -86,6 +86,10 @@ impl Parcels {
         }
     }
 
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn dir(&self, name: &str) -> Result<PathBuf, String> {
         let dir = self.root.join(name);
         std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create '{}': {e}", dir.display()))?;

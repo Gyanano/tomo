@@ -42,6 +42,7 @@ import {
 } from "@/lib/taskFlow";
 import { cn, formatElapsed } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
+import { ItemResult } from "./ResultBadge";
 import { stripAttachmentMarkers } from "./RichUserMessage";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -428,6 +429,8 @@ export function TaskLineageView({
             views={views}
             settings={settings}
             attempt={selected}
+            item={wid}
+            title={node.title}
             isWinner={selected.attempt_id === winnerId}
             attention={attentionFor(selected.attempt_id)}
             isResult={isPureResultAttempt(views, wid, selected.attempt_id)}
@@ -448,6 +451,8 @@ function AttemptOutcomeCard({
   views,
   settings,
   attempt,
+  item,
+  title,
   isWinner,
   attention,
   isResult,
@@ -461,6 +466,8 @@ function AttemptOutcomeCard({
   views: ViewsSnapshot | null;
   settings: UserSettings | null;
   attempt: DagAttemptRef;
+  item: number;
+  title: string;
   isWinner: boolean;
   attention?: InboxItem;
   isResult: boolean;
@@ -569,6 +576,7 @@ function AttemptOutcomeCard({
             {t("verifyMerge.adopt")}
           </Button>
         )}
+        {isWinner && <ItemResult item={item} title={title} className="h-7 text-[11px]" />}
         <Button variant="outline" size="sm" onClick={onOpen}>
           {t("inbox.openThread")}
           <ArrowRight className="h-3.5 w-3.5" />

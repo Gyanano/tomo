@@ -31,6 +31,7 @@ use crate::limits::{self, Limits};
 use crate::multi_repo::RepoPool;
 
 pub(crate) use runs::{start_scheduled_task, use_file};
+pub(super) use runs::{results_of_run, show_file};
 use runs::{RunStatus, RunView, TaskRun};
 pub(crate) use tools::{main_chat_mcp_route, main_chat_tool_route};
 

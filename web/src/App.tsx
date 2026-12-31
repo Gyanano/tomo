@@ -192,6 +192,9 @@ import { DagView } from "@/components/DagView";
 import { PanoramaView } from "@/components/PanoramaView";
 import { TimelineView } from "@/components/TimelineView";
 import { RunFiles } from "@/components/RunFiles";
+import { ItemResult, RunResult } from "@/components/ResultBadge";
+import { ResultPanel } from "@/components/ResultPanel";
+import { ResultsContext, runTarget, sameTask, type ResultTarget } from "@/lib/results";
 import { CommandPalette } from "@/components/CommandPalette";
 import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
 import {
@@ -415,6 +418,7 @@ export function App() {
   );
   const activity = useActivity(views, settings);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [result, setResult] = useState<ResultTarget | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [approvalTarget, setApprovalTarget] = useState<ApprovalTarget | null>(
     null,
@@ -2374,15 +2378,38 @@ export function App() {
     [rail.autoHide],
   );
 
+  const openResult = useCallback(
+    (target: ResultTarget) =>
+      setResult((now) => (sameTask(now, target) && target.file === undefined ? null : target)),
+    [],
+  );
+  const resultMarks = views?.results;
+  const resultRepo = views?.repo_path ?? null;
+  const results = useMemo(
+    () => ({ shown: result, open: openResult, marks: resultMarks ?? {}, repo: resultRepo }),
+    [openResult, result, resultMarks, resultRepo],
+  );
+  /** Files and result of a task, for its conversation. */
+  const taskResult = (run: ChatRun | null | undefined) =>
+    run ? (
+      <div className="flex flex-col items-start gap-2 [&>ul]:self-stretch">
+        <RunFiles run={run} token={token} disabled={!hasToken} />
+        <RunResult run={run} />
+      </div>
+    ) : selectedWorkItemId !== null ? (
+      <ItemResult item={selectedWorkItemId} title={`#${selectedWorkItemId}`} />
+    ) : null;
+
   /** Shows a task inside its chat, and brings the project of the task to the front. */
   /** Opens a panel of the right sidebar, or closes the sidebar when that panel is open. */
   const handleTogglePanel = useCallback(
     (tab: RightSidebarTab) => {
-      const shown = inspectorOpen && isTaskTab(rightSidebarTab) === isTaskTab(tab);
+      setResult(null);
+      const shown = !result && inspectorOpen && isTaskTab(rightSidebarTab) === isTaskTab(tab);
       if (!shown) setRightSidebarTab(tab);
       setInspectorOpen(!shown);
     },
-    [inspectorOpen, rightSidebarTab],
+    [inspectorOpen, result, rightSidebarTab],
   );
 
   const handleSelectRun = useCallback(
@@ -2866,6 +2893,31 @@ export function App() {
     />
   );
 
+  // What it shows changes while the task goes on.
+  const shownRun = result?.run !== undefined ? chatState?.runs?.[String(result.run)] : undefined;
+  const shownMark = result?.item !== undefined && result.repo === resultRepo ? views?.results?.[String(result.item)] : undefined;
+  const shownResult =
+    result && {
+      ...result,
+      version: shownRun ? runTarget(shownRun).version : shownMark ? JSON.stringify(shownMark) : result.version,
+    };
+  const openShownTask = () => {
+    if (shownRun) void handleSelectRun(shownRun);
+    else if (result?.item !== undefined) handleSelectThread(result.item);
+  };
+  const resultElement = shownResult && (
+    <ResultPanel
+      key={`${shownResult.repo}/${shownResult.item}/${shownResult.run}`}
+      target={shownResult}
+      token={token}
+      hasToken={hasToken}
+      onOpenTask={
+        (shownRun && !shownRun.device) || shownMark ? openShownTask : undefined
+      }
+      onClose={() => setResult(null)}
+    />
+  );
+
   // Keep the stream mounted across channel changes. Drafts also survive view changes.
   const activeContentKey =
     activeView === "chat"
@@ -3175,7 +3227,7 @@ export function App() {
                     views={views}
                     settings={settings}
                     workItemId={activeRun.work_item_id}
-                    files={<RunFiles run={activeRun} token={token} disabled={!hasToken} />}
+                    files={taskResult(activeRun)}
                     selectedAttemptId={effectiveAttemptId}
                     hasToken={hasToken}
                     inspectorOpen={inspectorOpen}
@@ -3200,7 +3252,7 @@ export function App() {
                   </div>
                 )
               }
-              rightPanel={inspectorOpen ? rightSidebarTab : null}
+              rightPanel={inspectorOpen && !result ? rightSidebarTab : null}
               onTogglePanel={handleTogglePanel}
             />
           ) : taskTabs.some((tab) => tab === activeView) &&
@@ -3233,7 +3285,7 @@ export function App() {
                 views={views}
                 settings={settings}
                 workItemId={selectedWorkItemId}
-                files={selectedRun && <RunFiles run={selectedRun} token={token} disabled={!hasToken} />}
+                files={taskResult(selectedRun)}
                 selectedAttemptId={effectiveAttemptId}
                 hasToken={hasToken}
                 inspectorOpen={inspectorOpen}
@@ -3370,6 +3422,7 @@ export function App() {
 
   return (
     <MotionConfig reducedMotion="user">
+      <ResultsContext.Provider value={results}>
       <TooltipProvider delayDuration={250} skipDelayDuration={300}>
         {isTauri && (!desktopReady || (activeRepoPath !== null && !settingsAsked)) ? (
           <div className="flex h-full w-full items-center justify-center bg-bg-base text-xs text-fg-muted">
@@ -3535,13 +3588,24 @@ export function App() {
                 <ResizableSidePanel
                   id="inspector"
                   side="right"
-                  open={inspectorOpen && !farAway}
+                  open={inspectorOpen && !farAway && !result}
                   onOpenChange={setInspectorOpen}
                   width={380}
                   minWidth={300}
                   maxWidth={580}
                 >
                   {inspectorElement}
+                </ResizableSidePanel>
+                <ResizableSidePanel
+                  id="result"
+                  side="right"
+                  open={result !== null}
+                  onOpenChange={(open) => !open && setResult(null)}
+                  width={480}
+                  minWidth={340}
+                  maxWidth={960}
+                >
+                  {resultElement}
                 </ResizableSidePanel>
               </ResizablePanelGroup>
             ) : (
@@ -3572,6 +3636,18 @@ export function App() {
                       {t("inspector.tabDiff")}
                     </SheetDescription>
                     {inspectorElement}
+                  </SheetContent>
+                </Sheet>
+
+                <Sheet open={result !== null} onOpenChange={(open) => !open && setResult(null)}>
+                  <SheetContent
+                    side="right"
+                    className="w-[min(520px,100vw)] p-0"
+                    onOpenAutoFocus={(e) => e.preventDefault()}
+                  >
+                    <SheetTitle className="sr-only">{t("results.title")}</SheetTitle>
+                    <SheetDescription className="sr-only">{t("results.show")}</SheetDescription>
+                    {resultElement}
                   </SheetContent>
                 </Sheet>
               </>
@@ -3818,6 +3894,7 @@ export function App() {
           </div>
         )}
       </TooltipProvider>
+      </ResultsContext.Provider>
     </MotionConfig>
   );
 }
