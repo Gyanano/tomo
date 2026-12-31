@@ -39,7 +39,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 
 **Yes, if** you have a few coding subscriptions (Claude, ChatGPT, Gemini and others) and want to hand them work the way you message a colleague, and only deal with what needs your decision.
 
-**Not yet, if** you need a desktop app for Windows or Linux, a phone app, team accounts, or the stability of commercial software. None of that exists yet; see the [roadmap](#roadmap).
+**Not yet, if** you need a desktop app for Linux, a phone app, team accounts, or the stability of commercial software. None of that exists yet; see the [roadmap](#roadmap).
 
 ## What works today
 
@@ -55,7 +55,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
 - **Schedules**: Let a Bot work daily, weekly or at an interval.
 - **Plugins**: A UI review workbench is included. It compares two versions of an interface side by side or with a draggable divider.
-- **Local first**: Chats, memories and tasks stay on your computer. Engines run inside the macOS sandbox.
+- **Local first**: Chats, memories and tasks stay on your computer. Engines run inside the macOS sandbox. Windows has no system sandbox, only separate workspaces.
 
 ## Visual Tour
 
@@ -85,7 +85,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 
 ### Prerequisites
 
-- **macOS** 13.0+ (Apple Silicon recommended)
+- **macOS** 13.0+ (Apple Silicon recommended), or **Windows** 10/11 x64 (in testing, needs [Git for Windows](https://git-scm.com/download/win))
 - **Rust** (stable toolchain via `rustup`)
 - **Node.js** 20+ and **pnpm**
 - At least one coding CLI (`claude`, `codex`, `agy`, `opencode`, `pi` or `dsh`) or an API key for OpenAI, Anthropic, Gemini, or DeepSeek
@@ -111,6 +111,18 @@ The built application bundle will be located at:
 ```text
 desktop/src-tauri/target/release/bundle/macos/TOMO.app
 ```
+
+### Build the Windows Installer
+
+In Git Bash:
+
+```bash
+pnpm --dir web install --frozen-lockfile && pnpm --dir web run build
+(cd web && VITE_TARGET=desktop pnpm exec vite build)
+pnpm --dir desktop install --frozen-lockfile && pnpm --dir desktop exec tauri build
+```
+
+The installer is in `desktop/src-tauri/target/release/bundle/nsis/`. It is not signed, so Windows warns about an unknown publisher the first time.
 
 ### Run the Local Web Console (Headless Server)
 
@@ -151,8 +163,8 @@ bash scripts/lint-all.sh --strict  # Full pre-push verification including dist f
 
 The goal: TOMO feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order. There are no promised dates.
 
-1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two Macs. Next come Windows, and a phone that connects to each device by itself.
-2. **Windows**: A worker without a window first, then the desktop app.
+1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two Macs. Next comes a phone that connects to each device by itself.
+2. **Windows**: The desktop app builds and runs, and is still in testing. Next it goes on in the background after its window is closed.
 3. **More channels**: Email, Feishu groups, task cards with buttons in Feishu, and files sent to the phone.
 4. **Voice**: Voice input and calls with a Bot.
 5. **Phone app**: Last. Until then, use Feishu and WeChat.

@@ -223,9 +223,13 @@ try:
         elif not gone:
             subprocess.run(["kill", "-9", *pids])
 
+    STRAY.unlink(missing_ok=True)
     server = Server()
+    pids = until(lambda: STRAY.exists() and len(STRAY.read_text().split()) == 2 and STRAY.read_text().split(), 60)
+    check("the task that was cut off goes on after a restart", bool(pids) and all(alive(p) for p in pids), str(pids))
     answer = server.say("你还在吗")
     check("TOMO starts again after a hard end", "你还在吗" in answer, answer[-60:])
+    server.say(f"停任务〔{server.last_run()['id']}〕")
 finally:
     server.process.kill()
     if failures:

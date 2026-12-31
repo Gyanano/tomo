@@ -77,7 +77,7 @@ jobs:
           PYTHONUTF8: 1
       - name: Start the real engines
         run: |
-          npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai @earendil-works/pi-coding-agent @deepseek-ai/dsh > /dev/null
+          npm install -g @anthropic-ai/claude-code @openai/codex opencode-ai @earendil-works/pi-coding-agent @deepseek-ai/dsh@latest > /dev/null
           python scripts/smoke-test.py target/debug/ade-server.exe --engines
         env:
           PYTHONUTF8: 1

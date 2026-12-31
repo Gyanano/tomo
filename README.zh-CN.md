@@ -39,7 +39,7 @@
 
 **适合**：你手上有几份编程订阅（Claude、ChatGPT、Gemini 等），想像发微信一样把活派给它们，自己只处理需要拿主意的事。
 
-**暂时不适合**：你需要 Windows 或 Linux 桌面版、手机 App、多人团队账号，或者商业软件级别的稳定性。这些还没有做，见[规划](#规划)。
+**暂时不适合**：你需要 Linux 桌面版、手机 App、多人团队账号，或者商业软件级别的稳定性。这些还没有做，见[规划](#规划)。
 
 ## 现在能做什么
 
@@ -55,7 +55,7 @@
 - **技能、MCP 和工单**：可以按 Bot 开关技能，接入 MCP 服务，查看 Linear 和 GitHub 的工单。
 - **定时任务**：让 Bot 按天、按周或按间隔运行。
 - **插件**：自带 UI 评审工作台，可以并排或拖动分界线对比两版界面。
-- **本地优先**：聊天、记忆和任务记录都存在你的电脑上。引擎在 macOS 沙箱里运行。
+- **本地优先**：聊天、记忆和任务记录都存在你的电脑上。引擎在 macOS 沙箱里运行；Windows 上没有系统沙箱，只有独立的工作区。
 
 ## 界面预览
 
@@ -85,7 +85,7 @@
 
 ### 环境要求
 
-- **macOS** 13.0+（推荐 Apple Silicon）
+- **macOS** 13.0+（推荐 Apple Silicon），或 **Windows** 10/11 x64（测试版，需要 [Git for Windows](https://git-scm.com/download/win)）
 - **Rust**（通过 `rustup` 安装 stable 工具链）
 - **Node.js** 20+ 与 **pnpm**
 - 至少一个本地编程 CLI（`claude`、`codex`、`agy`、`opencode`、`pi`、`dsh`），或 OpenAI / Anthropic / Gemini / DeepSeek 的 API Key
@@ -111,6 +111,18 @@ MACOSX_DEPLOYMENT_TARGET=15.0 pnpm --dir desktop run build:app
 ```text
 desktop/src-tauri/target/release/bundle/macos/TOMO.app
 ```
+
+### 构建 Windows 安装包
+
+在 Git Bash 里运行：
+
+```bash
+pnpm --dir web install --frozen-lockfile && pnpm --dir web run build
+(cd web && VITE_TARGET=desktop pnpm exec vite build)
+pnpm --dir desktop install --frozen-lockfile && pnpm --dir desktop exec tauri build
+```
+
+安装包位于 `desktop/src-tauri/target/release/bundle/nsis/`。安装包没有签名，第一次运行时 Windows 会提示来源未知。
 
 ### 运行本地 Web 控制台（无桌面壳模式）
 
@@ -151,8 +163,8 @@ bash scripts/lint-all.sh --strict  # 推送前完整严格检查（含构建产�
 
 目标：TOMO 用起来像微信或飞书，每个好友都是有自己记忆的数字员工。下面按打算做的顺序排列，还没有承诺日期。
 
-1. **多设备协作**：两台 Mac 之间的聊天、派任务和额度接力已经能用。接下来支持 Windows，再让手机分别连接每台设备。
-2. **Windows 支持**：先支持无界面的执行端，再做桌面版。
+1. **多设备协作**：两台 Mac 之间的聊天、派任务和额度接力已经能用。接下来让手机分别连接每台设备。
+2. **Windows 支持**：桌面版已能构建和运行，还在测试。接下来是关闭窗口后在后台继续运行。
 3. **更多消息通道**：邮箱、飞书群聊、飞书里的任务卡片和按钮、往手机发文件。
 4. **语音**：语音输入，以及和 Bot 通话。
 5. **手机 App**：排在最后，之前先用飞书和微信。
