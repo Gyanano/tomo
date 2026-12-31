@@ -150,7 +150,7 @@ bash scripts/lint-all.sh --strict  # Full pre-push verification including dist f
 
 The goal: TOMO feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order. There are no promised dates.
 
-1. **Several devices**: Link a Mac and a Windows computer into one group. A Bot keeps one chat and one memory, and its tasks can run on any device. When the usage limit of one device is reached, another takes over.
+1. **Several devices**: Pair a Mac and a Windows computer as equals. Each device has its own Bots, and from any of them you can chat with the Bots of every device that is online. Bots can give each other tasks across devices. When the usage limit of one device is reached, another takes over.
 2. **Windows**: A worker without a window first, then the desktop app.
 3. **More channels**: Email, Feishu groups, task cards with buttons in Feishu, and files sent to the phone.
 4. **Voice**: Voice input and calls with a Bot.
