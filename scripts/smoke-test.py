@@ -55,7 +55,9 @@ async function tool(name, args_) {
     fs.writeFileSync("说明.md", text + "Bot 加的一行" + (text.includes("\r\n") ? "\r\n" : "\n"));
     return end("写好了，提示词 " + prompt.length + " 字，Git：" + execFileSync("git", ["status", "--short"]).toString().trim());
   }
-  if (prompt.includes("一直等")) {
+  // A task that goes on in its old session does not repeat the order.
+  const again = args.includes("--resume") && process.cwd().includes("workspaces");
+  if (prompt.includes("一直等") || again) {
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
     fs.writeFileSync(STRAY, process.pid + " " + child.pid);
     say("等待中");
