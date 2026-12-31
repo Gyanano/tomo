@@ -191,6 +191,7 @@ import { BoardView } from "@/components/BoardView";
 import { DagView } from "@/components/DagView";
 import { PanoramaView } from "@/components/PanoramaView";
 import { TimelineView } from "@/components/TimelineView";
+import { RunFiles } from "@/components/RunFiles";
 import { CommandPalette } from "@/components/CommandPalette";
 import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
 import {
@@ -478,6 +479,9 @@ export function App() {
       ? (chatState?.runs?.[String(activeRunId)] ??
         (openedRun?.id === activeRunId ? openedRun : null))
       : null;
+  const selectedRun = Object.values(chatState?.runs ?? {}).find(
+    (r) => r.work_item_id === selectedWorkItemId && r.repo_path === activeRepoPath,
+  );
   const settingsRef = useRef<UserSettings | null>(null);
   settingsRef.current = settings;
   const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -3171,6 +3175,7 @@ export function App() {
                     views={views}
                     settings={settings}
                     workItemId={activeRun.work_item_id}
+                    files={<RunFiles run={activeRun} token={token} disabled={!hasToken} />}
                     selectedAttemptId={effectiveAttemptId}
                     hasToken={hasToken}
                     inspectorOpen={inspectorOpen}
@@ -3228,6 +3233,7 @@ export function App() {
                 views={views}
                 settings={settings}
                 workItemId={selectedWorkItemId}
+                files={selectedRun && <RunFiles run={selectedRun} token={token} disabled={!hasToken} />}
                 selectedAttemptId={effectiveAttemptId}
                 hasToken={hasToken}
                 inspectorOpen={inspectorOpen}

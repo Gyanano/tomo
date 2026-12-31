@@ -193,6 +193,8 @@ interface ThreadViewProps {
   ) => void;
   onApprove: (item: InboxItem) => void;
   onOpenReject: (target: RejectTarget) => void;
+  /** Files that the task handed over. */
+  files?: ReactNode;
   /** Used to load attachment images. */
   token?: string | null;
   repoPath?: string | null;
@@ -254,6 +256,7 @@ export function ThreadView({
   onEditorAction,
   onApprove,
   onOpenReject,
+  files,
   token = null,
   repoPath = null,
   bots,
@@ -1472,6 +1475,7 @@ export function ThreadView({
               </Suggestions>
             )}
 
+            {files && <div className="mb-2">{files}</div>}
             <PromptInput
               onSubmit={() => void handleSendFollowUp()}
               className={cn(isRunning && "border-accent/35")}

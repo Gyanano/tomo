@@ -6579,6 +6579,13 @@ fn spawn_attempt_driver_task(
             let mut saw_side_effect_or_output = false;
 
             loop {
+                if watch.is_over() {
+                    let line = "[status] The Bot declared its turn finished again and again, so TOMO ended it";
+                    append_attempt_log(&state, attempt_id.0, line.to_string()).await;
+                    let _ = handler.cancel_turn();
+                    (saw_terminated, final_exit_code) = (true, Some(0));
+                    break;
+                }
                 stuck = watch.stuck(handler.as_ref());
                 if stuck.is_some() {
                     break;
@@ -6741,7 +6748,10 @@ fn spawn_attempt_driver_task(
             if let Some(verbatim) = handler.verbatim_assistant_output() {
                 last_verbatim_output = Some(verbatim);
             }
-            if let Some(text) = handler.final_message() {
+            // What a Bot says after its end is often a short echo of the real closing message.
+            let last_words = handler.final_message();
+            let said = watch.closing_words().map(str::to_string).into_iter().chain(last_words).max_by_key(|m| m.chars().count());
+            if let Some(text) = said {
                 final_message = Some(text);
             }
             if matches!(handler.turn_outcome(), TurnOutcome::Yielded { .. }) {

@@ -716,6 +716,7 @@ pub fn launch_external_editor(editor_spec: &str, target_path: &Path) -> Result<u
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn detect_installed_editors_runs_cleanly_and_deduplicates_apps() {
         let live = detect_installed_editors();

@@ -520,6 +520,7 @@ pub(super) async fn bridge_declare(
         "tool": name,
         "attempt_id": bridge.parent_attempt_id.0,
         "turn_id": bridge.turn_id.0,
+        "next": "Recorded. Your turn ends here: call no more tools and write nothing else.",
     }))
 }
 

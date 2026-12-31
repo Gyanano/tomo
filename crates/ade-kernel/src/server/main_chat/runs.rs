@@ -920,7 +920,7 @@ fn show_file(path: &FsPath, reveal: bool) -> Result<(), String> {
     let kind = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     let harmless = [
         "mp4", "mov", "mkv", "webm", "mp3", "wav", "m4a", "flac", "png", "jpg", "jpeg", "gif", "webp", "heic",
-        "pdf", "txt", "md", "csv", "docx", "xlsx", "pptx", "srt",
+        "pdf", "txt", "md", "csv", "docx", "xlsx", "pptx", "srt", "html", "htm",
     ];
     let reveal = reveal || !harmless.contains(&kind.as_str());
     let mut cmd = if cfg!(target_os = "macos") {

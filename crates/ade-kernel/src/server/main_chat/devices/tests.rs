@@ -110,8 +110,12 @@ async fn paired_devices_chat_with_the_bots_of_each_other() {
     ask(&a, "PUT", "/api/v1/devices", json!({ "on": false })).await;
     until("being off", || async { state_of_link(&b, &a_id) == LinkState::Offline }).await;
     ask(&a, "PUT", "/api/v1/devices", json!({ "on": true })).await;
-    at_home(&b, &a_id, port(&a));
-    until("being back", || async { state_of_link(&b, &a_id) == LinkState::Online }).await;
+    until("being back", || async {
+        // Another test may have taken the port meanwhile.
+        at_home(&b, &a_id, port(&a));
+        state_of_link(&b, &a_id) == LinkState::Online
+    })
+    .await;
 
     // A device that was unpaired gets nothing more, and the other side learns of it.
     let (status, _) = ask(&a, "DELETE", &format!("/api/v1/devices/{b_id}"), json!({})).await;

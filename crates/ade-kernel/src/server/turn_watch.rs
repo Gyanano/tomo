@@ -21,6 +21,11 @@ pub(super) struct TurnWatch {
     idle: Duration,
     last_call: String,
     identical_calls: u32,
+    /// Declarations that the turn is over, one after the other without other tools between them.
+    declarations: u32,
+    /// The last message of the Bot, and the one before it first said that it is done.
+    words: String,
+    closing: Option<String>,
 }
 
 impl TurnWatch {
@@ -33,7 +38,21 @@ impl TurnWatch {
             idle: Duration::from_secs(u64::from(settings.turn_idle_timeout_mins) * 60),
             last_call: String::new(),
             identical_calls: 0,
+            declarations: 0,
+            words: String::new(),
+            closing: None,
         }
+    }
+
+    /// The Bot said that its turn is over and then only said it again. Some models never stop by
+    /// themselves after that.
+    pub(super) fn is_over(&self) -> bool {
+        self.declarations >= 2
+    }
+
+    /// What the Bot said last before it declared the end. Later words often only echo it.
+    pub(super) fn closing_words(&self) -> Option<&str> {
+        self.closing.as_deref()
     }
 
     pub(super) fn observe(&mut self, event: &ActorEvent) {
@@ -46,6 +65,22 @@ impl TurnWatch {
             || line.starts_with("[cmd-done]");
         if is_result {
             return;
+        }
+        if let Some(call) = line.strip_prefix("[tool]") {
+            let name = call.trim_start().split([' ', '(', ':']).next().unwrap_or_default();
+            let ends = ["complete_turn", "ask_human", "continue_turn"].iter().any(|t| name.ends_with(t));
+            if ends {
+                self.declarations += 1;
+                if self.closing.is_none() && !self.words.is_empty() {
+                    self.closing = Some(self.words.clone());
+                }
+            } else {
+                (self.declarations, self.closing) = (0, None);
+            }
+        } else if line.starts_with("[cmd]") {
+            (self.declarations, self.closing) = (0, None);
+        } else if let Some(words) = line.strip_prefix("[assistant]") {
+            self.words = words.trim().to_string();
         }
         if !(line.starts_with("[tool]") || line.starts_with("[cmd]")) {
             self.last_call.clear();
@@ -104,6 +139,24 @@ mod tests {
         assert!(w.stuck_at(at(8 * 60), Some(at(8 * 60))).unwrap().contains("turn limit"));
         // Without an activity signal only the overall limit applies.
         assert_eq!(w.stuck_at(at(7 * 60), None), None);
+    }
+
+    #[test]
+    fn a_turn_that_only_repeats_its_end_is_over() {
+        let mut w = watch();
+        let end = "[tool] mcp__tomo-worker-bridge__complete_turn";
+        w.observe(&progress(end));
+        assert!(!w.is_over());
+        // Work after a hasty declaration goes on.
+        w.observe(&progress("[cmd] npm test"));
+        w.observe(&progress("[assistant] I added formatPrice; 16 tests pass."));
+        w.observe(&progress(end));
+        w.observe(&progress("[tool-out] {\"status\":\"declared\"}"));
+        w.observe(&progress("[assistant] Done, nothing left to do."));
+        assert!(!w.is_over());
+        w.observe(&progress(end));
+        assert!(w.is_over());
+        assert_eq!(w.closing_words(), Some("I added formatPrice; 16 tests pass."));
     }
 
     #[test]

@@ -53,7 +53,14 @@ async function tool(name, args_) {
     fs.writeFileSync("中文 文件.txt", "第一行\n第二行\n");
     const text = fs.readFileSync("说明.md", "utf8");
     fs.writeFileSync("说明.md", text + "Bot 加的一行" + (text.includes("\r\n") ? "\r\n" : "\n"));
-    return end("写好了，提示词 " + prompt.length + " 字，Git：" + execFileSync("git", ["status", "--short"]).toString().trim());
+    say("写好了，提示词 " + prompt.length + " 字，Git：" + execFileSync("git", ["status", "--short"]).toString().trim());
+    // Some models never stop after they have said that they are done.
+    for (;;) {
+      out({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "t" + Date.now(), name: "mcp__tomo-worker-bridge__complete_turn", input: { kind: "code_candidate" } }] } });
+      await tool("complete_turn", { kind: "code_candidate" });
+      say("完成了。");
+      await new Promise((r) => setTimeout(r, 200));
+    }
   }
   // A task that goes on in its old session does not repeat the order.
   const again = args.includes("--resume") && process.cwd().includes("workspaces");
@@ -63,7 +70,7 @@ async function tool(name, args_) {
     say("等待中");
     return setInterval(() => {}, 1000);
   }
-  end("好的：" + prompt.slice(-40));
+  end("好的：" + (prompt.includes("写好了") ? "收到「写好了」 " : "") + prompt.slice(-40));
 })().catch((e) => { console.error(e); process.exit(3); });
 """
 
@@ -209,6 +216,8 @@ try:
         check("line endings stay as they were", text.count(b"\n") == 2 and text.count(b"\r\n") == (2 if WINDOWS else 0), repr(text[:60]))
         logs = "".join(p.read_text("utf-8") for p in HOME.glob("state/*/attempt-logs/*.jsonl"))
         check("npm test ran before the merge", "npm" in logs and "No checks apply" not in logs, "\n".join(l for l in logs.splitlines() if "[verify]" in l)[:600])
+        heard = until(lambda: "收到「写好了」" in json.dumps(server.state()["messages"].get(CHANNEL, []), ensure_ascii=False), 20)
+        check("a Bot that never stops is stopped, and its real words arrive", "again and again" in logs and bool(heard))
         check("Git sees no open changes", git("status", "--short") == "", git("status", "--short"))
 
     for what in ("stopping a task", "killing TOMO"):

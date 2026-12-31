@@ -659,7 +659,14 @@ mod tests {
         assert!(obj.contains_key("fs"));
         assert!(obj.contains_key("remote"));
         assert!(!obj.contains_key("bad id"));
-        assert_eq!(obj["fs"]["command"], "npx");
+        if cfg!(windows) {
+            // The program behind the batch file.
+            let args = obj["fs"]["args"].as_array().unwrap();
+            assert!(obj["fs"]["command"].as_str().unwrap().ends_with("node.exe"), "{}", obj["fs"]);
+            assert!(args[0].as_str().unwrap().ends_with("npx-cli.js"), "{}", obj["fs"]);
+        } else {
+            assert_eq!(obj["fs"]["command"], "npx");
+        }
         assert_eq!(obj["remote"]["url"], "https://example.com/mcp");
         assert!(obj["remote"].get("timeout").is_none());
         assert_eq!(obj[TEAM_SERVER_ID]["timeout"], TEAM_CALL_TIMEOUT_MS);

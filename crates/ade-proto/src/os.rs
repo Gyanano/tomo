@@ -269,7 +269,9 @@ pub fn launch(program: &str, search: Option<&str>) -> (String, Vec<String>) {
     let ending = path.extension().and_then(OsStr::to_str).unwrap_or_default().to_lowercase();
     let script = matches!(ending.as_str(), "cmd" | "bat").then(|| std::fs::read_to_string(&path).ok());
     let target = script.flatten().and_then(|text| behind_batch_file(&text));
-    let target = target.and_then(|rel| canonicalize(path.parent()?.join(rel)).ok());
+    // The files of npm itself look their script up in a way of their own.
+    let own = path.file_stem().map(|stem| format!("node_modules/npm/bin/{}-cli.js", stem.to_string_lossy().to_lowercase()));
+    let target = [target, own].into_iter().flatten().find_map(|rel| canonicalize(path.parent()?.join(rel)).ok());
     match target {
         Some(exe) if exe.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) => (text(&exe), Vec::new()),
         Some(js) => {
