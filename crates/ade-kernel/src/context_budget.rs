@@ -372,6 +372,7 @@ mod tests {
             project: None,
             origin: None,
             device: None,
+            typed: false,
         }
     }
 

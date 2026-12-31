@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   ArrowClockwise,
+  CaretDown,
   CaretRight,
   Plugs,
   XCircle,
@@ -10,9 +11,10 @@ import { isInterruptionBusy } from "@/lib/busy";
 import { useI18n } from "@/lib/i18n";
 import {
   MAX_AUTOMATIC_RESUMES,
+  formatMoment,
   humanizeInterruptionReason,
 } from "@/lib/humanize";
-import { cn } from "@/lib/utils";
+import { cn, driverLabel } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
@@ -21,6 +23,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Separator } from "@/components/ui/separator";
 import { Tip } from "@/components/ui/tooltip";
 
@@ -31,6 +34,9 @@ interface InterruptionCardProps {
   hasToken: boolean;
   busyKeys: ReadonlySet<string>;
   onResume: (fact: InterruptionFact) => void;
+  /** Engines that could go on instead. */
+  others?: string[];
+  onResumeWith?: (fact: InterruptionFact, driver: string) => void;
   onAbandon: (fact: InterruptionFact) => void;
   className?: string;
 }
@@ -42,6 +48,8 @@ export function InterruptionCard({
   autoResume,
   busyKeys,
   onResume,
+  others = [],
+  onResumeWith,
   onAbandon,
   className,
 }: InterruptionCardProps) {
@@ -74,9 +82,7 @@ export function InterruptionCard({
       t("interruption.automaticResume"),
       resumesItself
         ? t("interruption.resumesAt", {
-            time: new Date(
-              Math.max(fact.not_before_ms, Date.now()),
-            ).toLocaleTimeString(locale),
+            time: formatMoment(Math.max(fact.not_before_ms, Date.now())),
           })
         : t("interruption.waitsForYou"),
     ],
@@ -186,6 +192,23 @@ export function InterruptionCard({
               </Button>
             </span>
           </Tip>
+          {onResumeWith && others.length > 0 && !blocked && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button variant="outline" size="sm" disabled={!hasToken || busy}>
+                  {t("interruption.otherEngine")}
+                  <CaretDown className="h-3 w-3" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="start">
+                {others.map((driver) => (
+                  <DropdownMenuItem key={driver} onSelect={() => onResumeWith(fact, driver)}>
+                    {driverLabel(driver)}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
           <Tip label={readonlyTip ?? t("interruption.abandonTooltip")}>
             <span>
               <Button

@@ -87,6 +87,11 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     out
 }
 
+/// Headers of an HTTP server. They are kept as variables called `HEADER_<name>`.
+fn headers(env: &BTreeMap<String, String>) -> impl Iterator<Item = (&str, &String)> {
+    env.iter().filter_map(|(k, v)| Some((k.strip_prefix("HEADER_")?.trim(), v))).filter(|(k, _)| !k.is_empty())
+}
+
 pub fn validate_mcp_server_spec(spec: &McpServerSpec) -> Result<(), String> {
     let id = spec.id.trim();
     if id.is_empty()
@@ -165,6 +170,11 @@ pub fn build_mcp_config_json(servers: &[McpServerSpec]) -> Value {
                 let mut obj = serde_json::Map::new();
                 obj.insert("type".into(), Value::String("http".into()));
                 obj.insert("url".into(), Value::String(s.url.trim().to_string()));
+                let headers: serde_json::Map<String, Value> =
+                    headers(&s.env).map(|(k, v)| (k.to_string(), Value::String(v.clone()))).collect();
+                if !headers.is_empty() {
+                    obj.insert("headers".into(), Value::Object(headers));
+                }
                 if s.id == TEAM_SERVER_ID {
                     obj.insert("timeout".into(), TEAM_CALL_TIMEOUT_MS.into());
                 }
@@ -174,6 +184,62 @@ pub fn build_mcp_config_json(servers: &[McpServerSpec]) -> Value {
         map.insert(s.id.trim().to_string(), entry);
     }
     json!({ "mcpServers": map })
+}
+
+/// The servers of such a config as options of Codex, and the variables that its process needs.
+/// Other programs can see the options of a process, so secrets go into the variables.
+pub(crate) fn codex_mcp_options(config: &Value) -> (Vec<String>, BTreeMap<String, String>) {
+    let (mut options, mut vars) = (Vec::new(), BTreeMap::new());
+    for (id, server) in config["mcpServers"].as_object().into_iter().flatten() {
+        let mut set = |key: &str, value: String| options.extend(["-c".to_string(), format!("mcp_servers.{id}.{key}={value}")]);
+        // Codex takes TOML. A JSON string is a TOML string too.
+        let table = |all: &[(&String, String)]| {
+            let all: Vec<String> = all.iter().map(|(k, v)| format!("{}={}", Value::from(k.as_str()), Value::from(v.as_str()))).collect();
+            format!("{{{}}}", all.join(","))
+        };
+        let pairs = |key: &str| server[key].as_object().into_iter().flatten().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))).collect::<Vec<_>>();
+        if server["url"].is_string() {
+            set("url", server["url"].to_string());
+            let mut named = Vec::new();
+            for (name, value) in pairs("headers") {
+                let var = format!("TOMO_MCP_{}", vars.len());
+                vars.insert(var.clone(), value);
+                named.push((name, var));
+            }
+            if !named.is_empty() {
+                set("env_http_headers", table(&named));
+            }
+            continue;
+        }
+        set("command", server["command"].to_string());
+        set("args", server["args"].to_string());
+        // Codex reads some secrets itself, so those must not become its own.
+        let (secret, plain): (Vec<_>, Vec<_>) = pairs("env")
+            .into_iter()
+            .partition(|(k, _)| is_secret_env_key(k) && !k.starts_with("OPENAI_") && !k.starts_with("CODEX_") && !vars.contains_key(*k));
+        if !plain.is_empty() {
+            set("env", table(&plain));
+        }
+        if !secret.is_empty() {
+            set("env_vars", Value::from(secret.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>()).to_string());
+            vars.extend(secret.into_iter().map(|(k, v)| (k.clone(), v)));
+        }
+    }
+    (options, vars)
+}
+
+/// Whether an HTTP server lets nobody in without signing in.
+pub async fn asks_to_sign_in(
+    spec: &McpServerSpec,
+    timeout: Duration,
+    auto_system_proxy: bool,
+    proxy_overrides: &BTreeMap<String, String>,
+) -> bool {
+    if spec.transport != McpTransport::Http {
+        return false;
+    }
+    let found = probe_mcp_server(spec, timeout, auto_system_proxy, proxy_overrides).await;
+    ["MCP HTTP 401", "MCP HTTP 403"].iter().any(|m| found.message.starts_with(m))
 }
 
 /// Writes `{"mcpServers": {...}}` with `0600` permissions on Unix, refusing symlink targets.
@@ -410,12 +476,8 @@ async fn http_jsonrpc(
             req = req.header("mcp-session-id", sid);
         }
     }
-    for (k, v) in &spec.env {
-        if let Some(header_name) = k.strip_prefix("HEADER_") {
-            if !header_name.trim().is_empty() {
-                req = req.header(header_name.trim(), v);
-            }
-        }
+    for (k, v) in headers(&spec.env) {
+        req = req.header(k, v);
     }
     let resp = req
         .send()
@@ -717,6 +779,41 @@ mod tests {
         assert!(!is_secret_env_key("DEBUG"));
         let out = redact_env_values("error with lin_secret_abcdef and true", &env);
         assert_eq!(out, "error with [REDACTED] and true");
+    }
+
+    #[test]
+    fn codex_gets_servers_as_options_and_secrets_as_variables() {
+        let env = |all: &[(&str, &str)]| all.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let spec = |id: &str, transport, env| McpServerSpec {
+            id: id.into(),
+            name: id.into(),
+            transport,
+            command: "node".into(),
+            args: vec!["a \"b\".js".into()],
+            url: "https://example.com/mcp".into(),
+            env,
+        };
+        let servers = [
+            spec("local", McpTransport::Stdio, env(&[("API_TOKEN", "s3cret"), ("OPENAI_API_KEY", "own"), ("MODE", "x")])),
+            spec("web", McpTransport::Http, env(&[("HEADER_Authorization", "Bearer s3cret"), ("OTHER", "x")])),
+        ];
+        let config = build_mcp_config_json(&servers);
+        assert_eq!(config["mcpServers"]["web"]["headers"], json!({ "Authorization": "Bearer s3cret" }));
+        let (options, vars) = codex_mcp_options(&config);
+        let options = options.join(" ");
+        assert!(!options.contains("s3cret"), "{options}");
+        for part in [
+            r#"mcp_servers.local.args=["a \"b\".js"]"#,
+            r#"mcp_servers.local.env={"MODE"="x","OPENAI_API_KEY"="own"}"#,
+            r#"mcp_servers.local.env_vars=["API_TOKEN"]"#,
+            r#"mcp_servers.web.url="https://example.com/mcp""#,
+            r#"mcp_servers.web.env_http_headers={"Authorization"="TOMO_MCP_1"}"#,
+        ] {
+            assert!(options.contains(part), "{part} in {options}");
+        }
+        assert_eq!(vars["API_TOKEN"], "s3cret");
+        assert_eq!(vars["TOMO_MCP_1"], "Bearer s3cret");
+        assert!(!vars.contains_key("OPENAI_API_KEY"));
     }
 
     #[test]

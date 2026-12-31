@@ -14,8 +14,10 @@ pub mod merge_api;
 mod outcome;
 mod panorama;
 mod parcels;
+pub(crate) mod plugins;
 mod presets;
 pub(crate) mod results;
+pub(crate) mod reviews;
 pub mod scratch_workspace;
 mod team;
 mod turn_watch;
@@ -4290,12 +4292,22 @@ fn worker_bridge_tool_specs() -> serde_json::Value {
     serde_json::Value::Array(tools)
 }
 
+/// The tools with those of the plugins that are switched on.
+fn worker_bridge_tools(state: &AppState) -> serde_json::Value {
+    let mut tools = worker_bridge_tool_specs();
+    if let (true, Some(list)) = (plugins::is_on(&state.settings_path, plugins::REVIEW), tools.as_array_mut()) {
+        list.push(reviews::spec());
+    }
+    tools
+}
+
 /// Bridge tools other than `spawn_worker` and `spawn_workers`. None of them yields the turn or
 /// consumes the token.
 fn is_worker_bridge_aux_tool(name: &str) -> bool {
     matches!(
         name,
         "list_team"
+            | "submit_review"
             | "read_contract"
             | "read_attempt_result"
             | "propose_contract_update"
@@ -4380,6 +4392,7 @@ async fn execute_worker_bridge_aux_tool(
         "create_bot" => team::create_bot(bridge, args).await,
         "request_host_command" => team::request_host_command(bridge, args).await,
         "hand_over_files" => bridge_hand_over(bridge, parse_tool_args(args)?).await,
+        "submit_review" => bridge_submit_review(bridge, args).await,
         "ask_teammate" => {
             let call_id = format!(
                 "a{}:t{}:d{}:consult-{}",
@@ -4735,7 +4748,7 @@ async fn mcp_worker_bridge_route(
         "tools/list" => Json(serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": worker_bridge_tool_specs() }
+            "result": { "tools": worker_bridge_tools(&state) }
         }))
         .into_response(),
         "tools/call" => {
@@ -5283,9 +5296,10 @@ async fn run_child_turn(child: ChildTurn) {
     let mut child_confirmed_stopped = true;
     // Teammates get no team tools of their own, so delegation cannot recurse.
     let mut mcp_guard: Option<TempMcpConfigGuard> = None;
-    let mcp_specs = settings_snap.mcp_specs_for_bot(bot_id.as_deref());
+    let mut mcp_specs = settings_snap.mcp_specs_for_bot(bot_id.as_deref());
+    mcp_specs.extend(plugins::servers(&state.settings_path, bot_id.as_deref()));
     let is_api = ApiVendor::from_driver_id(&child_driver).is_some();
-    if child_driver == "claude" && !mcp_specs.is_empty() {
+    if matches!(child_driver.as_str(), "claude" | "codex") && !mcp_specs.is_empty() {
         let path = std::env::temp_dir().join(format!(
             "tomo-mcp-{}-{}-{}.json",
             std::process::id(),
@@ -6212,6 +6226,9 @@ fn spawn_attempt_driver_task(
                         || !builtin_skills_are_readable(disabled);
                     prompt_preamble
                         .push_str(&build_tomo_skills_prompt_block(disabled, inline_bodies));
+                    if ApiVendor::from_driver_id(&launch.driver_kind).is_none() {
+                        prompt_preamble.push_str(&plugins::prompt(&state.settings_path, Some(bid)));
+                    }
                     if !bot_cfg.skills.is_empty() {
                         if let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
                             let home_path = PathBuf::from(home_os);
@@ -6295,6 +6312,7 @@ fn spawn_attempt_driver_task(
                 staged_att_guard = Some(guard);
             }
             let mut bot_mcp_specs = settings_snap.mcp_specs_for_bot(launch.bot_id.as_deref());
+            bot_mcp_specs.extend(plugins::servers(&state.settings_path, launch.bot_id.as_deref()));
             let mut mcp_cfg_guard: Option<TempMcpConfigGuard> = None;
             let mut _worker_bridge_guard: Option<WorkerBridgeSessionGuard> = None;
             let mut bridge_yield_rx: Option<oneshot::Receiver<()>> = None;
@@ -6387,7 +6405,7 @@ fn spawn_attempt_driver_task(
             let mcp_config_path = if !bot_mcp_specs.is_empty()
                 && ApiVendor::from_driver_id(&launch.driver_kind).is_none()
             {
-                if launch.driver_kind != "claude" {
+                if !matches!(launch.driver_kind.as_str(), "claude" | "codex") {
                     tracing::warn!(
                         attempt_id = attempt_id.0,
                         driver = %launch.driver_kind,
@@ -6422,7 +6440,7 @@ fn spawn_attempt_driver_task(
                 prompt_preamble.push_str(&team::lead_guide(team_helper.is_some()));
             }
             let has_bridge_tools = ApiVendor::from_driver_id(&launch.driver_kind).is_some()
-                || (mcp_config_path.is_some() && _worker_bridge_guard.is_some());
+                || (launch.driver_kind == "claude" && mcp_config_path.is_some() && _worker_bridge_guard.is_some());
             if launch.driver_kind != "mock" {
                 if has_bridge_tools {
                     prompt_preamble.push_str(
@@ -10078,6 +10096,35 @@ struct HandOverArgs {
     files: Vec<String>,
 }
 
+/// Folder where a Bot keeps reports and pictures.
+fn artifacts_of(bridge: &ServerKernelToolBridge) -> Option<PathBuf> {
+    let store = crate::memory::BotWorkspaceStore::from_settings_path(&bridge.state.settings_path).ok()?;
+    ade_proto::os::canonicalize(store.bot_dir(bridge.parent_bot_id.as_deref()?).join("artifacts")).ok()
+}
+
+/// Keeps the suggestions of a task for the user. They go to the chat that the task belongs to.
+async fn bridge_submit_review(bridge: &ServerKernelToolBridge, args: serde_json::Value) -> Result<serde_json::Value, String> {
+    let path = &bridge.state.settings_path;
+    let bot = bridge.parent_bot_id.clone().ok_or("only a Bot can hand in a review")?;
+    if !plugins::has(path, Some(&bot), plugins::REVIEW) {
+        return Err("the plugin `ui-review` is switched off for you".to_string());
+    }
+    let main = bridge.state.main_chats.clone().ok_or("there is no chat to show it in")?;
+    let repo = bridge.state.kernel.lock().await.authoritative_repo.to_string_lossy().into_owned();
+    let (channel, project) = main.chat_of_attempt(&repo, bridge.parent_attempt_id.0).await.unwrap_or((format!("bot:{bot}"), None));
+    let from = reviews::From { bot_id: bot, channel_id: channel, repo_path: Some(repo), project };
+    let ws = ade_proto::os::canonicalize(&bridge.parent_ws_path).map_err(|e| e.to_string())?;
+    let own = artifacts_of(bridge);
+    let done = reviews::submit(path, from, args, |raw| {
+        let file = ade_proto::os::canonicalize(ws.join(raw)).map_err(|e| format!("'{raw}': {e}"))?;
+        let mine = file.starts_with(&ws) || own.as_ref().is_some_and(|own| file.starts_with(own));
+        mine.then_some(file).ok_or_else(|| format!("'{raw}' is neither in your workspace nor in `artifacts/` of your own folder"))
+    })
+    .await;
+    main.changed();
+    done
+}
+
 /// Takes files out of the workspace of a task, as its result. They are not merged.
 async fn bridge_hand_over(bridge: &ServerKernelToolBridge, args: HandOverArgs) -> Result<serde_json::Value, String> {
     let (repo, work_item) = {
@@ -10089,10 +10136,7 @@ async fn bridge_hand_over(bridge: &ServerKernelToolBridge, args: HandOverArgs) -
     let kept = parcels_of(&bridge.state.settings_path);
     let key = result_key(&repo, work_item);
     // Bots are told to keep reports and pictures there.
-    let own = bridge.parent_bot_id.as_deref().and_then(|bot| {
-        let store = crate::memory::BotWorkspaceStore::from_settings_path(&bridge.state.settings_path).ok()?;
-        ade_proto::os::canonicalize(store.bot_dir(bot).join("artifacts")).ok()
-    });
+    let own = artifacts_of(bridge);
     if args.files.is_empty() {
         return Err("name at least one file".to_string());
     }

@@ -50,6 +50,11 @@ import type {
   UpdateChatOrganizationBody,
   UpdateScheduleBody,
   FirstRun,
+  InstalledPlugin,
+  PluginContent,
+  PluginOffer,
+  Review,
+  ReviewVerdict,
   TaskResult,
   UserSettings,
   VerifyMergeResponse,
@@ -1555,6 +1560,19 @@ export function fetchResult(
   return getJson(`/api/v1/results?${resultQuery(of)}`, signal, token, null);
 }
 
+async function getBytes(
+  url: string,
+  token: string | null,
+  signal?: AbortSignal,
+): Promise<{ bytes: ArrayBuffer; type: string }> {
+  const headers: Record<string, string> = {};
+  const authToken = resolveToken(token);
+  if (authToken) headers["X-ADE-Arbiter-Token"] = authToken;
+  const res = await fetch(resolveApiUrl(url), { headers, cache: "no-store", signal });
+  if (!res.ok) throw new ApiError(res.status, await parseError(res));
+  return { bytes: await res.arrayBuffer(), type: res.headers.get("content-type") ?? "" };
+}
+
 export async function fetchResultContent(
   token: string | null,
   of: ResultOf,
@@ -1564,16 +1582,7 @@ export async function fetchResultContent(
   const query = resultQuery(of);
   if ("file" in which) query.set("file", String(which.file));
   else query.set("path", which.path);
-  const headers: Record<string, string> = {};
-  const authToken = resolveToken(token);
-  if (authToken) headers["X-ADE-Arbiter-Token"] = authToken;
-  const res = await fetch(resolveApiUrl(`/api/v1/results/content?${query}`), {
-    headers,
-    cache: "no-store",
-    signal,
-  });
-  if (!res.ok) throw new ApiError(res.status, await parseError(res));
-  return { bytes: await res.arrayBuffer(), type: res.headers.get("content-type") ?? "" };
+  return getBytes(`/api/v1/results/content?${query}`, token, signal);
 }
 
 /** Opens a file of a result with the program for its type, or shows it in its folder. */
@@ -1604,10 +1613,93 @@ export function fetchFirstRun(token: string | null): Promise<FirstRun> {
 }
 
 /** Lets the first Bot greet the user. Nothing happens when they know each other already. */
-export function beginFirstRun(
+export function beginFirstRun(token: string | null, language: string): Promise<{ begun: boolean }> {
+  return postJson("/api/v1/first-run", token, { language }, null);
+}
+
+/** Sets the engine of the first Bot, which then goes on with the introduction. */
+export function chooseFirstEngine(
   token: string | null,
   driver: string,
   language: string,
-): Promise<{ begun: boolean }> {
-  return postJson("/api/v1/first-run", token, { driver, language }, null);
+): Promise<{ ok: boolean }> {
+  return postJson("/api/v1/first-run/engine", token, { driver, language }, null);
+}
+
+export function dropBotDraft(token: string | null, id: number): Promise<{ ok: boolean }> {
+  return deleteJson(`/api/v1/chat/bot-drafts/${id}`, token, null);
+}
+
+export function fetchPlugins(
+  token: string | null,
+): Promise<{ plugins: InstalledPlugin[]; in_claude_code: PluginOffer[] }> {
+  return getJson("/api/v1/plugins", undefined, token, null);
+}
+
+interface PluginSource {
+  source: string;
+  path: string;
+}
+
+/** Shows what a folder or a Git address would bring along. It installs nothing. */
+export function lookAtPlugin(
+  token: string | null,
+  { source, path }: PluginSource,
+): Promise<{ plugin: PluginContent | null; offers: PluginOffer[]; replaces: boolean }> {
+  return postJson("/api/v1/plugins/look", token, { source, path }, null);
+}
+
+export function installPlugin(
+  token: string | null,
+  { source, path }: PluginSource,
+): Promise<{ name: string }> {
+  return postJson("/api/v1/plugins/install", token, { source, path }, null);
+}
+
+export function changePlugin(
+  token: string | null,
+  name: string,
+  change: { enabled?: boolean; bots?: string[] },
+): Promise<{ ok: boolean }> {
+  return putJson(`/api/v1/plugins/${encodeURIComponent(name)}`, token, change, null);
+}
+
+export function removePlugin(token: string | null, name: string): Promise<{ ok: boolean }> {
+  return deleteJson(`/api/v1/plugins/${encodeURIComponent(name)}`, token, null);
+}
+
+export function fetchReviews(token: string | null): Promise<{ reviews: Review[] }> {
+  return getJson("/api/v1/reviews", undefined, token, null);
+}
+
+export function fetchReviewPicture(
+  token: string | null,
+  id: number,
+  item: number,
+  side: "before" | "after",
+): Promise<{ bytes: ArrayBuffer; type: string }> {
+  return getBytes(`/api/v1/reviews/${id}/picture?item=${item}&side=${side}`, token);
+}
+
+export function decideReviewItem(
+  token: string | null,
+  id: number,
+  item: number,
+  verdict: ReviewVerdict,
+): Promise<{ ok: boolean }> {
+  return putJson(`/api/v1/reviews/${id}`, token, { item, verdict }, null);
+}
+
+/** Makes one task of all accepted suggestions, and starts it if asked to. */
+export function sendReview(
+  token: string | null,
+  id: number,
+  start: boolean,
+  title: string,
+): Promise<{ task: number; started: boolean }> {
+  return postJson(`/api/v1/reviews/${id}/send`, token, { start, title }, null);
+}
+
+export function deleteReview(token: string | null, id: number): Promise<{ ok: boolean }> {
+  return deleteJson(`/api/v1/reviews/${id}`, token, null);
 }

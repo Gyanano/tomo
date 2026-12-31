@@ -17,7 +17,7 @@ pub use api_driver::{
     DirectApiDriver,
 };
 pub use mcp_hub::{
-    build_mcp_config_json, call_mcp_tool, is_secret_env_key, probe_mcp_server,
+    asks_to_sign_in, build_mcp_config_json, call_mcp_tool, is_secret_env_key, probe_mcp_server,
     validate_mcp_server_spec, write_mcp_config_json, McpProbeResult, McpServerSpec, McpToolInfo, TEAM_SERVER_ID,
     McpTransport,
 };

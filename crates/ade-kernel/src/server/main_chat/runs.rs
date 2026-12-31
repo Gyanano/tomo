@@ -334,6 +334,9 @@ pub(super) async fn abort(pool: &RepoPool, run: &TaskRun, reason: &str) -> Resul
     pool.command(&entry, &command).await.map(|_| ())
 }
 
+/// A longer wait for quota is told to the user.
+const LONG_WAIT_MS: u64 = 20 * 60 * 1000;
+
 pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapshot> {
     let aid = AttemptId(attempt_id);
     let handoff: AttemptHandoffMeta = state
@@ -370,12 +373,18 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
     } else if busy || a.state != AttemptState::WaitingHuman {
         RunStatus::Working
     } else if let Some(f) = interruption {
-        if resumes_on_its_own(f.observed.normalized_reason) {
-            RunStatus::Working
-        } else {
+        let wait = f.not_before_ms.saturating_sub(now_ms());
+        if !resumes_on_its_own(f.observed.normalized_reason) {
             reason = Some("interrupted".to_string());
             news = format!("i{}", f.interruption_id.0);
             RunStatus::NeedsYou
+        } else if f.observed.normalized_reason == InterruptionReason::RateLimited && wait > LONG_WAIT_MS {
+            // It goes on by itself, but the user should not have to find out why nothing happens.
+            reason = Some(format!("quota:{}", f.not_before_ms));
+            news = format!("i{}", f.interruption_id.0);
+            RunStatus::NeedsYou
+        } else {
+            RunStatus::Working
         }
     } else if let Some((ask, _)) = question {
         reason = Some("question".to_string());
@@ -615,7 +624,11 @@ pub(super) async fn take_reports(pool: &RepoPool, channel_id: &str, ids: &[u64])
             via: run.via,
             title: run.title.clone(),
             project: run.project.clone(),
-            outcome: describe(&snap),
+            outcome: [
+                describe(&snap),
+                reviews::after_task(&pool.settings_path, &run.lead_bot_id, &run.channel_id, run.created_at_ms).unwrap_or_default(),
+            ]
+            .join(" "),
             words: words_of(pool, &run).await,
         });
     }
@@ -695,6 +708,14 @@ pub(super) fn describe(snap: &Snapshot) -> String {
         (_, Some("interrupted")) => {
             "It was interrupted and cannot go on by itself, for example because the sign-in of its engine expired. The user can continue it on the task card."
                 .to_string()
+        }
+        (_, Some(why)) if why.starts_with("quota:") => {
+            let at = why[6..].parse::<i64>().ok().and_then(|ms| chrono::DateTime::from_timestamp_millis(ms));
+            let at = at.map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+            format!(
+                "Its engine has no quota left until {}. TOMO goes on with it by itself then, and nothing is lost. If the user does not want to wait, they can let another engine go on with it: open the task and choose one on the card of the interruption. Do not start the same work a second time.",
+                at.unwrap_or_else(|| "later".to_string())
+            )
         }
         _ => "It waits for the user to look at the result and approve it on the task card.".to_string(),
     };

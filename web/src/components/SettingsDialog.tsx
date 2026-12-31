@@ -741,6 +741,7 @@ interface SettingsDialogProps {
   onSave: (next: UserSettings) => Promise<boolean | void>;
   onRedetect: () => Promise<void>;
   onRequestCreateBot?: () => void;
+  onReplayOnboarding?: () => void;
 }
 
 export function SettingsDialog({
@@ -770,6 +771,7 @@ export function SettingsDialog({
   onSave,
   onRedetect,
   onRequestCreateBot,
+  onReplayOnboarding,
 }: SettingsDialogProps) {
   const { t } = useI18n();
   const wasOpenRef = useRef(false);
@@ -1907,6 +1909,23 @@ export function SettingsDialog({
                       {t("settings.revealInFinder")}
                     </Button>
                   </div>
+                  {onReplayOnboarding && (
+                    <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-3">
+                      <span className="text-xs text-fg-muted">
+                        {t("settings.replayOnboardingLabel")}
+                      </span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          onOpenChange(false);
+                          onReplayOnboarding();
+                        }}
+                      >
+                        {t("settings.replayOnboardingBtn")}
+                      </Button>
+                    </div>
+                  )}
                 </div>
               </div>
             )}

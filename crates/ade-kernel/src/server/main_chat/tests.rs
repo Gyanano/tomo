@@ -328,7 +328,7 @@ async fn tools_need_the_token_of_a_running_turn() {
     f.pool.main_chats.tokens.lock().unwrap().insert("live".to_string(), auth);
     let (status, body) = f.call("POST", "/api/v1/internal/main/live/mcp", list).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 16, "with the one of the review plugin");
 }
 
 #[tokio::test]

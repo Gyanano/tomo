@@ -295,7 +295,7 @@ async fn resume_attempt_inner(
             };
             meta.driver = d;
             meta.session_id = None;
-            if own {
+            if own || matches!(origin, ResumeOrigin::Human(_)) {
                 // The Bot goes on, only with another engine.
             } else {
             meta.bot_id = None;

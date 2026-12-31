@@ -48,7 +48,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Several projects at once**: Every task runs in its own Git worktree. When the project's checks pass, the result is merged into your local default branch and pushed only if you allow it for that project. You are asked only about conflicts and failed checks.
 - **All tasks in one place**: Next to the chat, tasks are listed as needing you, in progress, planned, scheduled and ended. Ended tasks are grouped by time, and you can search them or filter by project.
 - **See the result**: Every task card shows whether the checks passed and how many files were handed over. A click opens the files, the output of the checks, the summary and the changes at the right, with pictures and tables shown in place. A merge can be undone and brought back with one click.
-- **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode`, `Pi` and `DeepSeek Harness` (`dsh`), or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. Change the model or the whole engine from the message box, and the chat goes on. When a quota is used up, the engines you listed can stand in until it is back (off by default).
+- **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode`, `Pi` and `DeepSeek Harness` (`dsh`), or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. Change the model or the whole engine from the message box, and the chat goes on. When a quota is used up, the engines you listed can stand in until it is back (off by default). Otherwise TOMO says how long the wait is, and you can let another engine go on at once.
 - **A context you can see**: A ring next to the message box shows how full the context is. With Claude Code it also shows how much the system prompt, skills, MCP and the conversation take.
 - **On your phone**: Link a Bot to Feishu or WeChat by scanning a QR code. It is the same main chat. TOMO connects out from your Mac, needs no public address and listens only to the person who scanned. Private chats only for now.
 - **Bots on another computer**: Pair two Macs with a code under Settings, Devices. They are equals. The Bots of the other one appear in your list. Chat with them, or let your Bots give them tasks: the code comes from the remote or is sent directly and is merged back here, and other work such as a video returns only the finished file. When a quota is used up, the other computer can go on. The connection prefers the local network and falls back to Tailscale. Off by default.
@@ -56,7 +56,8 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
 - **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
 - **Schedules**: Let a Bot work daily, weekly or at an interval.
-- **Plugins**: A UI review workbench is included. It compares two versions of an interface side by side or with a draggable divider.
+- **Plugins**: The format is that of Claude Code. Add one from a folder, a Git address or the plugins you already have in Claude Code. Its skills work with every engine, its MCP servers with Claude Code, Codex and direct APIs, for all Bots or only some. You see what it would run before it is installed.
+- **Interface review**: Ask a Bot to review an interface. It hands in suggestions with a before, an after and a reason. Accept or ignore each one, and the accepted ones go back to it as one task.
 - **Local first**: Chats, memories and tasks stay on your computer. Engines run inside the macOS sandbox. Windows has no system sandbox, only separate workspaces.
 
 ## Visual Tour
@@ -66,12 +67,12 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
     <td width="50%" align="center">
       <img src="docs/assets/plugins-hub.png" alt="TOMO Plugin Hub" />
       <br />
-      <sub><strong>Plugin Hub</strong>: Enable extensions, review declared capabilities, and pin tools as native icons in the left rail.</sub>
+      <sub><strong>Plugin Hub</strong>: Switch plugins on or off, choose which Bots have them, and see their skills and servers.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/ui-review-plugin.png" alt="TOMO UI Review Workbench plugin" />
+      <img src="docs/assets/ui-review-plugin.png" alt="TOMO Interface Review" />
       <br />
-      <sub><strong>UI Review Workbench</strong>: Opens full-canvas from its pinned icon with side-by-side and drag-divider comparisons.</sub>
+      <sub><strong>Interface Review</strong>: Suggestions of a Bot, side by side or with a divider to drag, each to accept or ignore.</sub>
     </td>
   </tr>
   <tr>

@@ -179,7 +179,7 @@ interface ThreadViewProps {
   busyKeys: ReadonlySet<string>;
   onSelectAttempt: (attemptId: number) => void;
   onToggleInspector: () => void;
-  onFollowUp: (attemptId: number, prompt: string) => Promise<void>;
+  onFollowUp: (attemptId: number, prompt: string, driver?: string) => Promise<void>;
   onReview: (
     attemptId: number,
     reviewerDriver: string,
@@ -1256,6 +1256,10 @@ export function ThreadView({
                   hasToken={hasToken}
                   busyKeys={busyKeys}
                   onResume={onResumeInterrupted}
+                  others={[...readyClis, ...readyApis].filter((d) => d !== meta?.driver)}
+                  onResumeWith={(fact, driver) =>
+                    void onFollowUp(fact.attempt_id, t("interruption.goOn"), driver).catch(() => undefined)
+                  }
                   onAbandon={onAbandonInterrupted}
                 />
               )}

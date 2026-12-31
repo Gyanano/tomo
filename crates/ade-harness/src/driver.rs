@@ -2269,7 +2269,15 @@ impl CodexDriver {
         )?;
         // Only the sandbox of Codex itself keeps a reviewer from writing on Windows.
         let bare = cfg!(windows) && spec.role == DriverRole::ReviewerReadOnly;
-        let args = build_codex_args(spec, if bare { SandboxTier::LocalTrusted } else { sandbox.tier() });
+        let mut args = build_codex_args(spec, if bare { SandboxTier::LocalTrusted } else { sandbox.tier() });
+        let mut spec = spec.clone();
+        let servers = spec.mcp_config_path.take().and_then(|p| std::fs::read(p).ok());
+        if let Some(config) = servers.and_then(|raw| serde_json::from_slice(&raw).ok()) {
+            let (options, vars) = crate::mcp_hub::codex_mcp_options(&config);
+            args.splice(0..0, options);
+            spec.extra_env.extend(vars);
+        }
+        let spec = &spec;
         spawn_live_turn(
             "codex",
             ".codex",

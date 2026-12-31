@@ -25,7 +25,7 @@ use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
 use crate::server::main_chat::{self, MainChats};
 use crate::server::{
-    results,
+    plugins, results, reviews,
     build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
 use crate::settings::{
@@ -194,6 +194,7 @@ impl RepoPool {
         let schedule_store = ScheduleStore::load_or_default(&schedules_path);
         let max_concurrency = settings.max_concurrency.clamp(1, 8);
         let installed_clis = detect_cli_ids(&settings);
+        plugins::unpack_builtin(&settings_path);
         let main_chats = Arc::new(MainChats::load(&settings_path));
         Self {
             repos: Arc::new(RwLock::new(BTreeMap::new())),
@@ -1853,7 +1854,17 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route("/api/v1/results", get(results::show).post(results::open))
         .route("/api/v1/results/content", get(results::content))
         .route("/api/v1/results/undo", post(results::undo))
+        .route("/api/v1/plugins", get(plugins::list))
+        .route("/api/v1/plugins/look", post(plugins::look))
+        .route("/api/v1/plugins/install", post(plugins::install))
+        .route("/api/v1/plugins/{name}", put(plugins::change).delete(plugins::remove))
+        .route("/api/v1/reviews", get(reviews::list))
+        .route("/api/v1/reviews/{id}", put(reviews::decide).delete(reviews::remove))
+        .route("/api/v1/reviews/{id}/send", post(reviews::send))
+        .route("/api/v1/reviews/{id}/picture", get(reviews::picture))
         .route("/api/v1/first-run", get(main_chat::first_run::look).post(main_chat::first_run::begin))
+        .route("/api/v1/first-run/engine", post(main_chat::first_run::choose))
+        .route("/api/v1/chat/bot-drafts/{id}", delete(main_chat::first_run::drop_draft))
         .route("/api/v1/chat/plans", post(main_chat::plans::create_plan))
         .route(
             "/api/v1/chat/plans/{id}",

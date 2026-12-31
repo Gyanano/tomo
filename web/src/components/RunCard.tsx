@@ -8,7 +8,8 @@ import {
 } from "@phosphor-icons/react";
 import type { BotProfile, ChatRun } from "@/lib/types";
 import { deviceOfChannel } from "@/lib/devices";
-import { useI18n, type TranslationKey } from "@/lib/i18n";
+import { formatMoment } from "@/lib/humanize";
+import { useI18n, type TranslateFn, type TranslationKey } from "@/lib/i18n";
 import { BotAvatar } from "@/components/BotAvatar";
 import { FailedCheckHint } from "@/components/HandoffCard";
 import { QuestionCard } from "@/components/QuestionCard";
@@ -29,7 +30,19 @@ const REASONS: Record<string, TranslationKey> = {
   review: "run.review",
 };
 
-export function runStatusKey(run: ChatRun): TranslationKey {
+/** When the engine of a task has quota again, if that is what it waits for. */
+function quotaAt(run: ChatRun): number | null {
+  const at = run.status === "needs_you" && run.reason?.startsWith("quota:") ? Number(run.reason.slice(6)) : NaN;
+  return Number.isFinite(at) ? at : null;
+}
+
+/** The status in words, with the time when it is about waiting. */
+export function runStatusText(run: ChatRun, t: TranslateFn): string {
+  const at = quotaAt(run);
+  return at === null ? t(runStatusKey(run)) : t("run.quota", { time: formatMoment(at) });
+}
+
+function runStatusKey(run: ChatRun): TranslationKey {
   switch (run.status) {
     case "working":
       return "run.working";
@@ -96,7 +109,7 @@ export const RunCard = memo(function RunCard({
       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-fg-muted">
         <span className="flex min-w-0 items-center gap-1.5">
           <RunIcon run={run} />
-          <span>{t(runStatusKey(run))}</span>
+          <span>{runStatusText(run, t)}</span>
           {run.team.length > 0 && (
             <span className="text-fg-subtle">
               · {t("run.team", { count: run.team.length })}

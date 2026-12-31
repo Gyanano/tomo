@@ -7,7 +7,7 @@
 The script is installed with npm like the real engines, so the way TOMO finds and starts programs
 is part of the test. Written for the Windows build; it runs on any system.
 """
-import json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import base64, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 WINDOWS = os.name == "nt"
 SERVER = os.path.abspath(sys.argv[1])
@@ -46,8 +46,36 @@ async function tool(name, args_) {
     const answer = await tool("start_task", { title, prompt: job, project: PROJECT });
     return end("派出：" + answer);
   }
+  if (prompt.endsWith("看插件")) {
+    const skill = (prompt.match(/- greet \(drinks\): .*?`([^`]+)`/) || [])[1];
+    const servers = JSON.parse(fs.readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")).mcpServers;
+    const bar = servers["drinks-bar"];
+    if (!skill && !bar) return end("没有插件");
+    const said = execFileSync(bar.command, bar.args, { env: { ...process.env, ...bar.env } }).toString().trim();
+    return end(`技能 greet ${fs.readFileSync(skill, "utf8").includes("say hello") ? "可读" : "不对"}，连接器 drinks-bar 答：${said}`);
+  }
+  if (prompt.endsWith("审一审")) {
+    const picture = path.join(process.env.TOMO_BOT_HOME, "artifacts", "旧.png");
+    fs.writeFileSync(picture, Buffer.from("PIXEL", "base64"));
+    const items = [
+      { title: "标题改大", reason: "看不清", where: "首页", before_image: picture, after: "大一号" },
+      { title: "删掉页脚", reason: "没有用" },
+    ];
+    return end("交了：" + (await tool("submit_review", { title: "首页", project: PROJECT, items })));
+  }
   const stop = [...prompt.matchAll(/停任务〔(\d+)〕/g)].pop();
   if (stop && prompt.includes("<tomo_main_chat>")) return end("停了：" + (await tool("stop_task", { task: "t" + stop[1] })));
+  if (prompt.includes("没额度")) {
+    const day = new Date(Date.now() + 3 * 86400000).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+    const words = `You've hit your usage limit. Try again at ${day} 6:06 PM.`;
+    say(words);
+    out({ type: "result", subtype: "error_during_execution", is_error: true, result: words });
+    process.exit(1);
+  }
+  if (prompt.includes("按建议改")) {
+    fs.writeFileSync("建议.js", "// 改好了\n");
+    return end("按建议改好了");
+  }
   if (prompt.includes("写文件")) {
     fs.writeFileSync("index.js", "module.exports = 1;\n");
     fs.writeFileSync("中文 文件.txt", "第一行\n第二行\n");
@@ -196,7 +224,18 @@ git("checkout", "--", ".")
 package = ROOT / "engine"
 package.mkdir()
 (package / "package.json").write_text(json.dumps({"name": "smoke-engine", "version": "1.0.0", "bin": {"claude": "cli.js"}}))
-code = ENGINE.replace("PROJECT", json.dumps(str(REPO))).replace("STRAY", json.dumps(str(STRAY)))
+PIXEL = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+PLUGIN = ROOT / "插件 drinks"
+for name, text in {
+    ".claude-plugin/plugin.json": json.dumps({"name": "drinks", "version": "1.2.0", "description": "Tea"}),
+    "skills/greet/SKILL.md": "---\nname: greet\ndescription: Greets people\n---\nsay hello\n",
+    "hooks/hooks.json": "{}",
+    "server.js": "console.log('好' + process.env.DRINK)\n",
+    ".mcp.json": json.dumps({"mcpServers": {"bar": {"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server.js"], "env": {"DRINK": "茶"}}}}),
+}.items():
+    (PLUGIN / name).parent.mkdir(parents=True, exist_ok=True)
+    (PLUGIN / name).write_text(text, "utf-8", newline="\n")
+code = ENGINE.replace('"PIXEL"', json.dumps(base64.b64encode(PIXEL).decode())).replace("PROJECT", json.dumps(str(REPO))).replace("STRAY", json.dumps(str(STRAY)))
 (package / "cli.js").write_text(code, "utf-8", newline="\n")
 prefix = ROOT / "npm"
 prefix.mkdir()
@@ -220,11 +259,41 @@ try:
     seen = server("GET", "/api/v1/first-run")
     check("a new computer has one Bot and no group", [b["name"] for b in settings["bots"]] == ["TOMO"] and not settings["chat_groups"] and seen["fresh"], str(seen))
     check("it knows who is signed in", {"id": "claude", "signed_in": True} in seen["engines"])
-    begun = [server("POST", "/api/v1/first-run", {"driver": "claude", "language": "zh-CN"}).get("begun") for _ in range(2)]
-    greeting = server.state()["messages"].get(CHANNEL, [])
-    check("TOMO greets the user once", begun == [True, False] and len(greeting) == 1 and "怎么称呼你" in greeting[0]["content"], str(begun))
+    begun = [server("POST", "/api/v1/first-run", {"language": "zh-CN"}).get("begun") for _ in range(2)]
+    said = lambda n: until(lambda: len(m := server.state()["messages"].get(CHANNEL, [])) >= n and not server.state()["live"].get(CHANNEL) and m, 20) or []
+    greeting = said(1)
+    check("TOMO greets the user once", begun == [True, False] and len(greeting) == 1 and greeting[0].get("typed") is True, str(begun))
+    server("POST", "/api/v1/first-run/engine", {"driver": "claude", "language": "zh-CN"})
+    asked = said(2)
+    check("with an engine chosen it asks who the user is", len(asked) == 2 and "怎么称呼你" in asked[1]["content"], str(asked)[-300:])
     answer = server.say("你好，世界")
     check("a Bot answers in its chat", "你好，世界" in answer, answer[-60:])
+
+    offered = server("POST", "/api/v1/plugins/look", {"source": str(PLUGIN), "path": ""})
+    looked = offered.get("plugin") or {}
+    runs = [s["runs"] for s in looked.get("servers", [])]
+    check("a plugin shows what it brings before it is there", [s["name"] for s in looked.get("skills", [])] == ["greet"] and len(runs) == 1 and "server.js" in runs[0] and looked["ignored"] == ["hooks"], str(offered))
+    before = server.say("看插件")
+    server("POST", "/api/v1/plugins/install", {"source": str(PLUGIN), "path": ""})
+    after = server.say("看插件")
+    check("an installed plugin reaches the Bot with its skill and its server", "没有" in before and "技能 greet 可读，连接器 drinks-bar 答：好茶" in after, before[-80:] + " / " + after[-200:])
+    server("PUT", "/api/v1/plugins/drinks", {"enabled": False})
+    check("a plugin that is off is gone", "没有" in server.say("看插件"))
+
+    print("      ", server.say("审一审")[-120:])
+    reviews = server("GET", "/api/v1/reviews")["reviews"]
+    items = [(i["title"], i["verdict"], bool(i["before"]["image"])) for r in reviews for i in r["items"]]
+    check("suggestions of a Bot arrive", items == [("标题改大", "pending", True), ("删掉页脚", "pending", False)], str(reviews)[:400])
+    if items:
+        kind, body = server.raw(f"/api/v1/reviews/{reviews[0]['id']}/picture?item=0&side=before")
+        check("with their pictures", kind == "image/png" and body == PIXEL, kind)
+        for item, verdict in ((0, "accepted"), (1, "ignored")):
+            server("PUT", f"/api/v1/reviews/{reviews[0]['id']}", {"item": item, "verdict": verdict})
+        old = (server.last_run() or {"id": 0})["id"]
+        sent = server("POST", f"/api/v1/reviews/{reviews[0]['id']}/send", {"start": True, "title": "按建议改"})
+        took = until(lambda: (r := server.last_run()) and r["id"] > old and r["status"] != "working" and r, 90)
+        kept = [i["verdict"] for i in server("GET", "/api/v1/reviews")["reviews"][0]["items"]]
+        check("the accepted ones become a task of the Bot", sent.get("started") is True and bool(took) and took["status"] == "done" and kept == ["sent", "ignored"], f"{sent} {kept} {took}"[:500])
 
     run = server.order("写一个文件", "写文件，长背景。")
     check("a Bot starts a task", bool(run))
@@ -299,6 +368,9 @@ try:
     answer = server.say("你还在吗")
     check("TOMO starts again after a hard end", "你还在吗" in answer, answer[-60:])
     server.say(f"停任务〔{server.last_run()['id']}〕")
+    server.order("额度", "没额度")
+    waits = until(lambda: (r := server.last_run()) and r["status"] != "working" and r, 40) or server.last_run()
+    check("a long wait for quota is shown on the card", waits["status"] == "needs_you" and str(waits["reason"]).startswith("quota:"), f"{waits['status']} {waits['reason']}")
 finally:
     server.process.kill()
     if failures:

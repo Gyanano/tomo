@@ -37,6 +37,7 @@ import {
 } from "@/lib/api";
 import type {
   BotProfile,
+  BotDraft,
   BotProposalRecord,
   ChatAttachmentRef,
   ChatGroup,
@@ -55,7 +56,7 @@ import {
   getInstalledRealProviders,
   isBotProviderAvailable,
   isBotSkillEnabled,
-} from "@/lib/bots";
+ FIRST_BOT_ID } from "@/lib/bots";
 import {
   filterSlashCommands,
   isSlashCommandAvailable,
@@ -97,6 +98,9 @@ import {
   SystemEventCard,
 } from "./ChatCommandCards";
 import { AttachmentPreview } from "./AttachmentPreview";
+import { useIsShown, useTypedText } from "@/lib/typed";
+import { BotDraftCard, EngineCard } from "./FirstRun";
+import { ReviewNotice } from "./ReviewWorkbench";
 import { RichUserMessage, stripAttachmentMarkers } from "./RichUserMessage";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -305,6 +309,9 @@ interface ChatViewProps {
   /** Stops the turn that runs in this chat. */
   onStopMessage: (channelId: string) => void;
   onAnswered: () => void;
+  /** Opens the window for a new Bot, filled in with a suggestion. */
+  onCreateBotFromDraft: (draft: BotDraft) => void;
+  onOpenReview: () => void;
 }
 
 export function ChatView({
@@ -339,6 +346,8 @@ export function ChatView({
   onProposalConfirmed,
   onStopMessage,
   onAnswered,
+  onCreateBotFromDraft,
+  onOpenReview,
 }: ChatViewProps) {
   const tabStripRef = useSidewaysScroll();
   const { t } = useI18n();
@@ -558,6 +567,18 @@ export function ChatView({
     [chatState?.queued, channelId],
   );
   const lastMessage = messages[messages.length - 1];
+  const lastIsShown = useIsShown(lastMessage);
+  const openReviews = (chatState?.reviews ?? []).filter((r) => r.channel_id === channelId);
+  const botDrafts = (chatState?.bot_drafts ?? []).filter((d) => d.channel_id === channelId);
+
+  // The first words of TOMO ask for its engine.
+  const choosesEngine =
+    channelId === `bot:${FIRST_BOT_ID}` &&
+    messages.length === 1 &&
+    lastMessage.typed === true &&
+    lastIsShown &&
+    !live &&
+    !optimisticSend;
 
   // The stored message can arrive before the reply does. Drop the local copy then.
   const optimisticMessage =
@@ -1562,6 +1583,30 @@ export function ChatView({
                 />
               )}
 
+              {choosesEngine && (
+                <EngineCard
+                  token={token}
+                  apiEngines={readyApiProviders}
+                  onChosen={onAnswered}
+                  onAddKey={() => onOpenProviderSettings?.()}
+                />
+              )}
+              {lastIsShown &&
+                botDrafts.map((draft) => (
+                  <BotDraftCard
+                    key={draft.id}
+                    draft={draft}
+                    token={token}
+                    disabled={!hasToken}
+                    onCreate={onCreateBotFromDraft}
+                  />
+                ))}
+
+              {lastIsShown &&
+                openReviews.map((review) => (
+                  <ReviewNotice key={review.id} review={review} onOpen={onOpenReview} />
+                ))}
+
               {live && (
                 <LiveTurnLine
                   bot={botById.get(live.bot_id) ?? null}
@@ -2306,6 +2351,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
   handlers,
 }: ChatMessageRowProps) {
   const { onOpenRun, onAnswered, onPreviewImage } = handlers;
+  const typedText = useTypedText(message);
   const { t } = useI18n();
   const { id: selfId } = useDevices();
   const isUser = message.role === "user";
@@ -2400,7 +2446,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
           </div>
         ) : classified.kind === "suppress" ? null : (
           <>
-            <MessageContent from="assistant" text={message.content} />
+            <MessageContent from="assistant" text={typedText} />
             {message.attachments && message.attachments.length > 0 && (
               <div
                 data-testid={`message-attachments-${message.id}`}

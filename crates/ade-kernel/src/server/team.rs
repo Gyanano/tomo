@@ -595,7 +595,7 @@ pub(super) async fn team_tool_route(
         }
     };
     if tool == "help" {
-        return help_for(&worker_bridge_tool_specs()).into_response();
+        return help_for(&worker_bridge_tools(&state)).into_response();
     }
     let rpc = serde_json::json!({
         "jsonrpc": "2.0",

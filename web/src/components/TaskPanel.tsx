@@ -18,7 +18,7 @@ import { createPlan, deletePlan, findRuns, startPlan, updatePlan } from "@/lib/a
 import { projectLabel, formatScheduleKind } from "@/lib/humanize";
 import { useI18n, type TranslateFn } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
-import { RunIcon, runStatusKey } from "./RunCard";
+import { RunIcon, runStatusText } from "./RunCard";
 import { useSchedule } from "./ScheduleView";
 import { RunResult } from "./ResultBadge";
 import { TicketLink } from "./TicketLink";
@@ -200,7 +200,7 @@ export function TaskPanel({
       icon={<RunIcon run={run} />}
       title={run.title}
       detail={run.device && run.device !== run.project ? `${run.project} · ${run.device}` : run.project}
-      hint={run.status === "needs_you" ? t(runStatusKey(run)) : undefined}
+      hint={run.status === "needs_you" ? runStatusText(run, t) : undefined}
       active={run.id === activeRunId}
       onClick={() => onOpenRun(run)}
       action={

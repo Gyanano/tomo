@@ -45,6 +45,15 @@ pub(super) fn guide(uses_helper: bool, group: bool) -> String {
     )
 }
 
+/// The tools with those of the plugins that are switched on.
+fn specs_with_plugins(pool: &RepoPool) -> serde_json::Value {
+    let mut all = specs();
+    if let (true, Some(list)) = (plugins::is_on(&pool.settings_path, plugins::REVIEW), all.as_array_mut()) {
+        list.push(reviews::spec());
+    }
+    all
+}
+
 fn specs() -> serde_json::Value {
     let task = serde_json::json!({ "type": "string", "description": "Task ID such as t12, from list_tasks or start_task" });
     let project = serde_json::json!({ "type": "string", "description": "Name or path of a project from list_projects" });
@@ -344,6 +353,10 @@ impl Tools {
             "create_bot" => {
                 self.refuse_if_tainted()?;
                 let bot = self.bot(None).await?;
+                // A new user learns the usual way. From a phone there is no window to open.
+                if self.auth.via.is_none() && first_run::shows_around(&self.pool.settings_path, &bot.id) {
+                    return first_run::suggest_bot(&self.pool, &self.auth, &bot.driver, raw).await;
+                }
                 let state = self.any_state().await?;
                 team::create_bot_as(&state, Some(&bot.id), &bot.driver, raw).await
             }
@@ -353,8 +366,30 @@ impl Tools {
                 team::update_profile(&state, &self.auth.bot_id, raw).await
             }
             "create_schedule" => self.create_schedule(args(raw)?).await,
+            "submit_review" => self.submit_review(raw).await,
             other => Err(format!("unknown tool '{other}'")),
         }
+    }
+
+    async fn submit_review(&self, raw: serde_json::Value) -> Result<serde_json::Value, String> {
+        let path = &self.pool.settings_path;
+        let bot = self.auth.bot_id.clone();
+        if !plugins::has(path, Some(&bot), plugins::REVIEW) {
+            return Err("the plugin `ui-review` is switched off for you".to_string());
+        }
+        let (repo_path, project) = match raw["project"].as_str().filter(|p| !p.trim().is_empty()) {
+            Some(name) => {
+                let entry = self.project(name).await?;
+                let label = runs::project_label(&entry.repo_path, &self.pool.repo_paths().await);
+                (Some(entry.repo_path.clone()), Some(label))
+            }
+            None => (None, None),
+        };
+        let from = reviews::From { bot_id: bot.clone(), channel_id: self.auth.channel_id.clone(), repo_path, project };
+        let own = BotWorkspaceStore::from_settings_path(path)?.bot_dir(&bot);
+        let done = reviews::submit(path, from, raw, |file| may_send(&self.pool, &own.join(file).to_string_lossy())).await;
+        self.pool.main_chats.changed();
+        done
     }
 
     /// Text from outside must not leave anything behind that acts on its own later.
@@ -900,7 +935,7 @@ pub(crate) async fn main_chat_mcp_route(
             "serverInfo": { "name": ade_harness::TEAM_SERVER_ID, "version": "1.0.0" }
         })),
         "notifications/initialized" => StatusCode::NO_CONTENT.into_response(),
-        "tools/list" => reply(serde_json::json!({ "tools": specs() })),
+        "tools/list" => reply(serde_json::json!({ "tools": specs_with_plugins(&pool) })),
         "tools/call" => {
             let name = rpc.pointer("/params/name").and_then(|n| n.as_str()).unwrap_or("");
             let raw = rpc
@@ -938,7 +973,7 @@ pub(crate) async fn main_chat_tool_route(
         Err(e) => return e.into_response(),
     };
     if tool == "help" {
-        return team::help_for(&specs()).into_response();
+        return team::help_for(&specs_with_plugins(&pool)).into_response();
     }
     let raw = match serde_json::from_slice(&body) {
         Ok(v) => v,

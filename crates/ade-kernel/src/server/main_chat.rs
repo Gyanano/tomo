@@ -32,6 +32,7 @@ use crate::limits::{self, Limits};
 use crate::multi_repo::RepoPool;
 
 pub(crate) use runs::{start_scheduled_task, use_file};
+pub(super) use plans::{plan_for, start_planned, MAX_NOTE_CHARS as MAX_PLAN_NOTE};
 pub(super) use runs::{results_of_run, show_file};
 use runs::{RunStatus, RunView, TaskRun};
 pub(crate) use tools::{main_chat_mcp_route, main_chat_tool_route};
@@ -78,6 +79,9 @@ struct Index {
     /// Tasks whose news the Bot has not told the user yet.
     #[serde(default)]
     reports: BTreeMap<String, Vec<u64>>,
+    /// Bots that a Bot suggests to create.
+    #[serde(default)]
+    bot_drafts: Vec<first_run::BotDraft>,
     #[serde(default)]
     imported: bool,
 }
@@ -202,6 +206,13 @@ impl MainChats {
         }
     }
 
+    /// Chat and project name of the task that an attempt works on.
+    pub(super) async fn chat_of_attempt(&self, repo_path: &str, attempt_id: u64) -> Option<(String, Option<String>)> {
+        let data = self.data.lock().await;
+        let run = data.index.runs.values().find(|r| r.repo_path == repo_path && r.attempt_id == attempt_id)?;
+        Some((run.channel_id.clone(), Some(run.project.clone())))
+    }
+
     pub(super) fn changed(&self) {
         let _ = self.events.send("main_chat".to_string());
     }
@@ -306,6 +317,9 @@ struct MainChatState {
     /// Open tasks, and the ones that messages show. `history` finds the others.
     runs: BTreeMap<u64, RunView>,
     plans: BTreeMap<u64, plans::Plan>,
+    /// Suggestions of Bots that wait for the user.
+    reviews: Vec<super::reviews::Open>,
+    bot_drafts: Vec<first_run::BotDraft>,
 }
 
 async fn state_of(pool: &RepoPool) -> MainChatState {
@@ -394,7 +408,11 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
             (run.id, view)
         })
         .collect();
-    MainChatState { chat, live, queued, runs, plans: data.index.plans.clone() }
+    let reviews = match super::plugins::is_on(&pool.settings_path, super::plugins::REVIEW) {
+        true => super::reviews::open(&pool.settings_path),
+        false => Vec::new(),
+    };
+    MainChatState { chat, live, queued, runs, plans: data.index.plans.clone(), reviews, bot_drafts: data.index.bot_drafts.clone() }
 }
 
 /// What the app shows: the chats here and those of the paired devices.
@@ -724,5 +742,7 @@ pub(crate) async fn run(pool: RepoPool) {
     );
 }
 
+#[cfg(test)]
+mod plugin_tests;
 #[cfg(test)]
 mod tests;

@@ -520,6 +520,7 @@ pub fn persistent_bot_dirs(settings_path: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(store) = BotWorkspaceStore::from_settings_path(settings_path) {
         dirs.push(store.bots_root().to_path_buf());
+        dirs.extend(crate::server::plugins::folders(settings_path));
     }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()) {
         dirs.extend(shared_skill_roots(&home).map(|(_, dir)| dir));

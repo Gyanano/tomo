@@ -5,7 +5,7 @@ use super::*;
 
 const MAX_PLANS: usize = 300;
 pub(super) const MAX_TITLE_CHARS: usize = 120;
-pub(super) const MAX_NOTE_CHARS: usize = 8_000;
+pub(in crate::server) const MAX_NOTE_CHARS: usize = 8_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Plan {
@@ -166,13 +166,31 @@ pub(crate) async fn delete_plan(
     }
 }
 
-/// Starts a planned task and shows its card in the chat.
 pub(crate) async fn start_plan(
     State(pool): State<RepoPool>,
     headers: HeaderMap,
     Path(id): Path<u64>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    start_planned(&pool, id).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "run": id })))
+}
+
+/// Writes down a task that comes from elsewhere in TOMO. Returns its number.
+pub(in crate::server) async fn plan_for(
+    pool: &RepoPool,
+    channel_id: &str,
+    bot_id: &str,
+    title: &str,
+    note: String,
+    repo_path: Option<String>,
+) -> Result<u64, String> {
+    let new = NewPlan { title: title.to_string(), note, repo_path };
+    add(pool, channel_id, bot_id, new).await.map(|plan| plan.id)
+}
+
+/// Starts a planned task and shows its card in the chat.
+pub(in crate::server) async fn start_planned(pool: &RepoPool, id: u64) -> Result<(), HttpError> {
     let main = &pool.main_chats;
     let plan = main.data.lock().await.index.plans.get(&id).cloned().ok_or_else(unknown)?;
     let tools = Tools {
@@ -198,5 +216,5 @@ pub(crate) async fn start_plan(
     store.save().map_err(internal)?;
     drop(data);
     main.changed();
-    Ok(Json(serde_json::json!({ "ok": true, "run": id })))
+    Ok(())
 }

@@ -48,7 +48,7 @@
 - **同时推进多个项目**：每个任务在自己的 Git Worktree 里运行。项目检查通过后，结果自动合入本地默认分支。默认不推送，可以按项目打开「合入后自动推送」。冲突或检查失败时才找你。
 - **一处看全任务**：聊天右侧按「需要你、进行中、计划中、定时、已结束」列出这个 Bot 的任务。已结束的任务按时间分组，可以搜索，也可以按项目筛选。
 - **结果直接看**：每张任务卡上有检查是否通过和交付文件数。点开就在右侧看到文件、检查输出、说明和代码差异，图片和表格直接显示。合入的改动可以一键撤销，也可以恢复。
-- **用你已有的订阅**：支持 `Claude Code`、`OpenAI Codex`、`Antigravity`（`agy`）、`OpenCode`、`Pi` 和 `DeepSeek Harness`（`dsh`），也支持 OpenAI、Anthropic、Gemini、DeepSeek 的 API。在输入框里就能换模型或换引擎，聊天接着继续。额度用完时，可以按你设定的顺序自动换用其他引擎，恢复后再换回来（默认关闭）。
+- **用你已有的订阅**：支持 `Claude Code`、`OpenAI Codex`、`Antigravity`（`agy`）、`OpenCode`、`Pi` 和 `DeepSeek Harness`（`dsh`），也支持 OpenAI、Anthropic、Gemini、DeepSeek 的 API。在输入框里就能换模型或换引擎，聊天接着继续。额度用完时，可以按你设定的顺序自动换用其他引擎，恢复后再换回来（默认关闭）。没有打开时，TOMO 会说明要等到几点，你也可以当场让另一个引擎接着做。
 - **看得见的上下文**：输入框旁的圆圈显示上下文占用。使用 Claude Code 时，还能看到系统提示、技能、MCP 和对话各占多少。
 - **在手机上继续聊**：扫码把 Bot 连接到飞书或微信，用的是同一个主聊天。TOMO 从你的 Mac 主动连出，不需要公网地址，只听扫码人的消息。目前只支持私聊。
 - **和另一台电脑上的 Bot 聊**：在「设置 → 设备」里用配对码连接两台 Mac，没有主从之分。对方的 Bot 会出现在左侧列表里，可以直接聊，也可以让你的 Bot 给它们派任务。代码从远程仓库拉取或直接传过去，做完合回本机；剪视频这类任务只交回成品。一台的额度用完时，可以由另一台接着做。优先走局域网，不通时走 Tailscale。默认关闭。
@@ -56,7 +56,8 @@
 - **团队协作**：Bot 可以拉其他 Bot 一起做，也可以互相审阅。你可以建群聊，用 `@` 点名。
 - **技能、MCP 和工单**：可以按 Bot 开关技能，接入 MCP 服务，查看 Linear 和 GitHub 的工单。
 - **定时任务**：让 Bot 按天、按周或按间隔运行。
-- **插件**：自带 UI 评审工作台，可以并排或拖动分界线对比两版界面。
+- **插件**：格式和 Claude Code 的插件相同。从文件夹、Git 地址或你在 Claude Code 里装过的插件中添加，里面的技能和 MCP 连接器对所有引擎的 Bot 生效（连接器目前支持 Claude Code、Codex 和直连 API），也可以只给某几个 Bot。安装前先列出它会运行什么。
+- **界面审阅**：让 Bot 审一遍界面，它交回带前后截图和理由的建议。你逐条采纳或忽略，采纳的合成一个任务交回给它做。
 - **本地优先**：聊天、记忆和任务记录都存在你的电脑上。引擎在 macOS 沙箱里运行；Windows 上没有系统沙箱，只有独立的工作区。
 
 ## 界面预览
@@ -66,12 +67,12 @@
     <td width="50%" align="center">
       <img src="docs/assets/plugins-hub.png" alt="TOMO 插件中心" />
       <br />
-      <sub><strong>插件中心（Plugin Hub）</strong>：集中管理插件启停、能力声明与左侧栏原生图标固定。</sub>
+      <sub><strong>插件中心</strong>：开关插件、决定给哪些 Bot 用、查看它带来的技能和连接器。</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/ui-review-plugin.png" alt="TOMO UI 评审工作台插件" />
+      <img src="docs/assets/ui-review-plugin.png" alt="TOMO 界面审阅" />
       <br />
-      <sub><strong>UI 评审工作台</strong>：点击左侧原生图标即可全画幅打开，支持并排与拖动分界线对比。</sub>
+      <sub><strong>界面审阅</strong>：Bot 交来的建议，并排或拖动分界线对比，逐条采纳或忽略。</sub>
     </td>
   </tr>
   <tr>

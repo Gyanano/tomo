@@ -841,6 +841,8 @@ export interface ChatMessage {
   origin?: { via: MessengerKind; message_id: string };
   /** Set when the user wrote the message on another device. */
   device?: { id: string; name: string };
+  /** It appears word by word while it is new. */
+  typed?: boolean;
 }
 
 /** Another device of the user that is paired with this one. */
@@ -1006,10 +1008,97 @@ export interface BotProposalRecord {
   repo_path?: string;
 }
 
+/** What a plugin brings along. */
+export interface PluginContent {
+  name: string;
+  version: string;
+  description: string;
+  skills: Array<{ name: string; description: string }>;
+  servers: Array<{
+    name: string;
+    /** Command or address. */
+    runs: string;
+    /** Environment variables that are not set. */
+    needs: string[];
+    /** It wants the user to sign in, which TOMO cannot do. */
+    signs_in: boolean;
+  }>;
+  /** Parts that have no effect in TOMO. */
+  ignored: string[];
+  view: "review" | string | null;
+}
+
+export interface InstalledPlugin extends PluginContent {
+  builtin: boolean;
+  enabled: boolean;
+  /** Bots that have it. Empty means all. */
+  bots: string[];
+  from: string;
+}
+
+export interface PluginOffer {
+  name: string;
+  description: string;
+  source: string;
+  path: string;
+}
+
+export type ReviewVerdict = "pending" | "accepted" | "ignored" | "sent";
+
+export interface ReviewSide {
+  text: string;
+  image: string | null;
+}
+
+export interface ReviewItem {
+  title: string;
+  reason: string;
+  place: string;
+  before: ReviewSide;
+  after: ReviewSide;
+  verdict: ReviewVerdict;
+  task: number | null;
+}
+
+/** Suggestions that a Bot handed in together. */
+export interface Review {
+  id: number;
+  title: string;
+  bot_id: string;
+  channel_id: string;
+  repo_path: string | null;
+  project: string | null;
+  created_at_ms: number;
+  items: ReviewItem[];
+}
+
+/** A review with something left to decide. */
+export interface OpenReview {
+  id: number;
+  channel_id: string;
+  bot_id: string;
+  title: string;
+  pending: number;
+  /** Accepted, but not given to a Bot yet. */
+  accepted: number;
+}
+
+/** A Bot that another one suggests to create. */
+export interface BotDraft {
+  id: number;
+  channel_id: string;
+  name: string;
+  role: string;
+  instructions: string;
+  driver: string;
+}
+
 /** What a new installation finds on this computer. */
 export interface FirstRun {
   /** Nobody has talked to the first Bot yet. */
   fresh: boolean;
+  /** Engine of the first Bot. */
+  engine: string;
   engines: Array<{
     id: string;
     /** `null` when the engine cannot tell. */
@@ -1137,6 +1226,8 @@ export interface ChatStateResponse {
   pinned_channel_ids: string[];
   messages: Record<string, ChatMessage[]>;
   channel_budgets?: Record<string, ContextBudgetSnapshot>;
+  bot_drafts?: BotDraft[];
+  reviews?: OpenReview[];
   bot_proposals?: BotProposalRecord[];
   /** Last message ID excluded from each channel's context by `/new` or `/clear`. */
   channel_context_floor?: Record<string, number>;

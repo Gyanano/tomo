@@ -1,10 +1,20 @@
+import { useEffect, useState } from "react";
+import { motion } from "motion/react";
 import {
   ArrowCounterClockwise,
+  ArrowLeft,
+  ArrowRight,
+  CheckCircle,
   FolderOpen,
+  GearSix,
   Trash,
   WarningCircle,
 } from "@phosphor-icons/react";
-import { useI18n } from "@/lib/i18n";
+import { TomoLogo } from "./TomoLogo";
+import { BotAvatar } from "./BotAvatar";
+import { translateDriver, useI18n } from "@/lib/i18n";
+import { getInstalledRealProviders } from "@/lib/bots";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Tip } from "@/components/ui/tooltip";
@@ -121,6 +131,255 @@ export function WelcomeView({
             </div>
           )}
         </div>
+      </div>
+    </div>
+  );
+}
+
+interface OnboardingViewProps {
+  installedClis: string[];
+  readyApiProviders: string[];
+  onComplete: () => void;
+  onOpenModelsSettings: () => void;
+}
+
+/** 2-step Agent Team Onboarding (1280x720 zero-scroll, 4-beat ~6s replayable micro-animation). */
+export function OnboardingView({
+  installedClis,
+  readyApiProviders,
+  onComplete,
+  onOpenModelsSettings,
+}: OnboardingViewProps) {
+  const { t } = useI18n();
+  const [step, setStep] = useState<1 | 2>(1);
+  const [beat, setBeat] = useState<number>(0);
+
+  const readyProviders = getInstalledRealProviders(
+    installedClis,
+    readyApiProviders,
+  );
+
+  useEffect(() => {
+    if (step !== 1) return;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (prefersReduced) {
+      setBeat(3);
+      return;
+    }
+    if (beat >= 3) return;
+    const delays = [1100, 1600, 1800];
+    const timer = window.setTimeout(() => {
+      setBeat((b) => Math.min(3, b + 1));
+    }, delays[beat] ?? 1500);
+    return () => window.clearTimeout(timer);
+  }, [step, beat]);
+
+  return (
+    <div
+      data-testid="onboarding-view"
+      className="flex h-full w-full flex-col bg-bg-base text-fg"
+    >
+      <div
+        data-tauri-drag-region
+        className="flex h-11 shrink-0 items-center justify-end px-4 select-none"
+      >
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-7 gap-1 text-xs text-fg-muted hover:text-fg"
+          onClick={onComplete}
+          data-no-drag
+        >
+          {t("onboarding.enterDirectly")}
+          <ArrowRight className="h-3.5 w-3.5" />
+        </Button>
+      </div>
+
+      <div className="flex flex-1 items-center justify-center px-8 pb-10">
+        {step === 1 ? (
+          <div className="grid w-full max-w-4xl grid-cols-1 items-center gap-10 md:grid-cols-[1fr_1.15fr]">
+            <div className="flex flex-col items-start gap-5">
+              <div className="flex items-center gap-2.5">
+                <TomoLogo size={38} />
+                <Badge variant="neutral" className="font-mono text-[10px]">
+                  TOMO
+                </Badge>
+              </div>
+              <div className="flex flex-col gap-2.5">
+                <h1 className="text-2xl font-semibold tracking-tight text-fg">
+                  {t("onboarding.heroTitle")}
+                </h1>
+                <p className="text-sm leading-relaxed text-fg-muted">
+                  {t("onboarding.heroSubtitle")}
+                </p>
+              </div>
+              <div className="flex items-center gap-3 pt-1">
+                <Button onClick={() => setStep(2)}>
+                  {t("onboarding.continue")}
+                  <ArrowRight className="h-4 w-4" />
+                </Button>
+                <div className="flex items-center gap-1.5" aria-hidden="true">
+                  <span className="h-1.5 w-5 rounded-full bg-fg" />
+                  <span className="h-1.5 w-1.5 rounded-full bg-border-strong" />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-col items-center gap-2.5">
+              <Card className="relative flex w-full flex-col gap-3.5 overflow-hidden border-border-strong bg-bg-surface p-5">
+                <motion.div
+                  initial={{ opacity: 0.35, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.3 }}
+                  className="self-end rounded-xl border border-border-strong bg-bg-elevated px-3.5 py-2 text-xs text-fg"
+                >
+                  {t("onboarding.demoPrompt")}
+                </motion.div>
+
+                <motion.div
+                  initial={false}
+                  animate={{ opacity: beat >= 1 ? 1 : 0.2, y: beat >= 1 ? 0 : 8 }}
+                  transition={{ duration: 0.35 }}
+                  className="grid grid-cols-2 gap-2.5"
+                >
+                  <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-base/70 px-3 py-2">
+                    <BotAvatar avatar="avatar-arch" size={24} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[11px] font-medium text-fg">
+                        {t("onboarding.demoBotApi")}
+                      </div>
+                      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-bg-elevated">
+                        <motion.div
+                          className="h-full rounded-full bg-accent"
+                          animate={{ width: beat >= 2 ? "100%" : beat >= 1 ? "65%" : "0%" }}
+                          transition={{ duration: 0.6 }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 rounded-lg border border-border bg-bg-base/70 px-3 py-2">
+                    <BotAvatar avatar="avatar-ui" size={24} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[11px] font-medium text-fg">
+                        {t("onboarding.demoBotUi")}
+                      </div>
+                      <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-bg-elevated">
+                        <motion.div
+                          className="h-full rounded-full bg-status-ok"
+                          animate={{ width: beat >= 2 ? "100%" : beat >= 1 ? "55%" : "0%" }}
+                          transition={{ duration: 0.6 }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </motion.div>
+
+                <motion.div
+                  initial={false}
+                  animate={{ opacity: beat >= 2 ? 1 : 0.15, y: beat >= 2 ? 0 : 8 }}
+                  transition={{ duration: 0.35 }}
+                  className="flex items-center gap-2.5 rounded-lg border border-border bg-bg-base/70 px-3 py-2"
+                >
+                  <BotAvatar avatar="avatar-codex" size={24} />
+                  <span className="flex-1 text-xs text-fg-muted">
+                    {t("onboarding.demoReview")}
+                  </span>
+                  <Badge variant="ok" className="text-[10px]">
+                    LGTM
+                  </Badge>
+                </motion.div>
+
+                <motion.div
+                  initial={false}
+                  animate={{ opacity: beat >= 3 ? 1 : 0.15, y: beat >= 3 ? 0 : 8 }}
+                  transition={{ duration: 0.35 }}
+                  className="flex items-center justify-between rounded-lg border border-status-ok/40 bg-status-ok/10 px-3 py-2 text-xs text-fg"
+                >
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <CheckCircle className="h-4 w-4 text-status-ok" weight="fill" />
+                    {t("onboarding.demoReady")}
+                  </span>
+                  <Badge variant="ok" className="text-[10px]">
+                    {t("onboarding.demoApprove")}
+                  </Badge>
+                </motion.div>
+              </Card>
+
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 gap-1 px-2 text-[10px] text-fg-muted hover:text-fg"
+                onClick={() => setBeat(0)}
+              >
+                <ArrowCounterClockwise className="h-3 w-3" />
+                {t("onboarding.replay")}
+              </Button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex w-full max-w-lg flex-col gap-4">
+            <div className="flex items-center justify-between">
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 gap-1 px-2 text-xs text-fg-muted"
+                onClick={() => setStep(1)}
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                {t("onboarding.back")}
+              </Button>
+              <div className="flex items-center gap-1.5" aria-hidden="true">
+                <span className="h-1.5 w-1.5 rounded-full bg-border-strong" />
+                <span className="h-1.5 w-5 rounded-full bg-fg" />
+              </div>
+            </div>
+
+            <Card className="flex items-center justify-between gap-4 border-border-strong bg-bg-surface p-5">
+              <div className="min-w-0">
+                <div className="text-sm font-semibold text-fg">
+                  {t("onboarding.startFreshTitle")}
+                </div>
+                <p className="mt-1 text-xs text-fg-muted">
+                  {t("onboarding.startFreshDesc")}
+                </p>
+              </div>
+              <Button onClick={onComplete} className="shrink-0">
+                {t("onboarding.enterWorkbench")}
+                <ArrowRight className="h-4 w-4" />
+              </Button>
+            </Card>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-bg-base/40 px-4 py-2.5 text-xs">
+              {readyProviders.length > 0 ? (
+                <span className="flex items-center gap-1.5 text-fg-muted">
+                  <CheckCircle className="h-3.5 w-3.5 text-status-ok" weight="fill" />
+                  {t("onboarding.providersReady", {
+                    list: readyProviders
+                      .slice(0, 3)
+                      .map((p) => translateDriver(t, p))
+                      .join(" · "),
+                  })}
+                </span>
+              ) : (
+                <span className="flex items-center gap-1.5 text-status-warn">
+                  <WarningCircle className="h-3.5 w-3.5" />
+                  {t("onboarding.noProvidersYet")}
+                </span>
+              )}
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 gap-1 px-2 text-[11px]"
+                onClick={onOpenModelsSettings}
+              >
+                <GearSix className="h-3 w-3" />
+                {t("onboarding.configureModels")}
+              </Button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

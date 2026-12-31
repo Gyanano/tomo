@@ -306,6 +306,7 @@ async fn store_answer(
         );
         if let Some(m) = store.get_message_mut(message.id) {
             m.runs = touched;
+            m.typed = first_run::shows_around(&pool.settings_path, &bot.id);
         }
     } else if failure.is_none() {
         // Silence would look like a lost message.
@@ -688,6 +689,7 @@ impl Run<'_> {
         let port = crate::multi_repo::team_bridge_port().unwrap_or(self.pool.bound_port);
         let base = format!("http://127.0.0.1:{port}/api/v1/internal/main/{token}");
         let mut specs = self.settings.mcp_specs_for_bot(Some(&self.bot.id));
+        specs.extend(super::super::plugins::servers(&self.pool.settings_path, Some(&self.bot.id)));
         let mut extra_env = BTreeMap::new();
         extra_env.insert(
             "TOMO_BOT_HOME".to_string(),
@@ -713,7 +715,7 @@ impl Run<'_> {
         }
         let mut mcp_config_path = None;
         let mut _mcp_guard = None;
-        if driver == "claude" {
+        if driver == "claude" || (driver == "codex" && !specs.is_empty()) {
             let path = std::env::temp_dir().join(format!(
                 "tomo-mcp-{}-main-{}.json",
                 std::process::id(),
@@ -738,6 +740,9 @@ impl Run<'_> {
             bot_model_for_driver(self.settings, Some(&self.bot.id), &driver);
         let mut guide = tools::guide(!uses_mcp, self.channel_id.starts_with("group:"));
         guide.extend(first_run::guide(&context.dir));
+        if !is_api {
+            guide.push_str(&super::super::plugins::prompt(&self.pool.settings_path, Some(&self.bot.id)));
+        }
         let spec = TurnStartSpec {
             attempt_id: AttemptId(0),
             epoch: AttemptEpoch(0),

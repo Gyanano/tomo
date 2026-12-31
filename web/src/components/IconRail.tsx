@@ -2,6 +2,7 @@ import {
   Bell,
   CalendarDots,
   ChatCircleDots,
+  Columns,
   DotsThree,
   GearSix,
   ListChecks,
@@ -10,7 +11,6 @@ import {
   Sun,
 } from "@phosphor-icons/react";
 import type { AppView, ResolvedTheme } from "@/lib/types";
-import type { PluginDescriptor } from "@/plugins/registry";
 import { useI18n } from "@/lib/i18n";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -50,9 +50,7 @@ export function IconRail({
   prefs,
   onPrefs,
   onNavigate,
-  pinnedPlugins = [],
-  activePluginId = null,
-  onOpenPlugin,
+  review = null,
   unread,
   theme,
   onTheme,
@@ -62,9 +60,8 @@ export function IconRail({
   prefs: RailPreferences;
   onPrefs: (prefs: RailPreferences) => void;
   onNavigate: (view: WorkspaceView) => void;
-  pinnedPlugins?: readonly PluginDescriptor[];
-  activePluginId?: string | null;
-  onOpenPlugin?: (pluginId: string) => void;
+  /** The review workbench, while it is open or has something to decide. */
+  review?: { active: boolean; pending: number; onOpen: () => void } | null;
   unread: number;
   theme: ResolvedTheme;
   onTheme: () => void;
@@ -95,7 +92,7 @@ export function IconRail({
               return null;
             const active =
               id === "plugins"
-                ? view === "plugins" && activePluginId == null
+                ? view === "plugins" && !review?.active
                 : id === view ||
                   (id === "panorama" && taskTabs.some((tab) => tab === view));
             const tipLabel =
@@ -126,31 +123,29 @@ export function IconRail({
               </SidebarMenuItem>
             );
           })}
-          {prefs.plugins &&
-            pinnedPlugins.map((plugin) => {
-              const PluginIcon = plugin.icon;
-              const pluginLabel = t(plugin.nameKey);
-              const isActive =
-                view === "plugins" && activePluginId === plugin.id;
-              return (
-                <SidebarMenuItem key={`plugin:${plugin.id}`}>
-                  <Tip label={pluginLabel} side="right">
-                    <SidebarMenuButton
-                      aria-label={pluginLabel}
-                      aria-current={isActive ? "page" : undefined}
-                      isActive={isActive}
-                      className="relative h-9 w-9"
-                      onClick={() => onOpenPlugin?.(plugin.id)}
+          {review && (
+            <SidebarMenuItem>
+              <Tip label={t("review.name")} side="right">
+                <SidebarMenuButton
+                  aria-label={t("review.name")}
+                  aria-current={review.active ? "page" : undefined}
+                  isActive={review.active}
+                  className="relative h-9 w-9"
+                  onClick={review.onOpen}
+                >
+                  <Columns size={20} weight={review.active ? "fill" : "regular"} />
+                  {review.pending > 0 && (
+                    <Badge
+                      variant="warn"
+                      className="absolute -right-0.5 top-0 h-3.5 min-w-[14px] justify-center rounded-full border-sidebar bg-status-warn px-0.5 py-0 text-[9px] leading-none text-black tabular-nums"
                     >
-                      <PluginIcon
-                        size={20}
-                        weight={isActive ? "fill" : "regular"}
-                      />
-                    </SidebarMenuButton>
-                  </Tip>
-                </SidebarMenuItem>
-              );
-            })}
+                      {review.pending > 99 ? "99+" : review.pending}
+                    </Badge>
+                  )}
+                </SidebarMenuButton>
+              </Tip>
+            </SidebarMenuItem>
+          )}
           <SidebarMenuItem>
             <DropdownMenu>
               <Tip label={t("rail.more")} side="right">

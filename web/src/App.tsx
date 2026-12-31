@@ -18,6 +18,7 @@ import {
 } from "@phosphor-icons/react";
 import type {
   DriverChoice,
+  BotDraft,
   BotProfile,
   ChatAttachmentRef,
   ChatCategory,
@@ -74,6 +75,8 @@ import {
   saveSettings,
   selectProject,
   retryChatTurn,
+  beginFirstRun,
+  dropBotDraft,
   sendChatMessage,
   stopChatTurn,
   sendCommand,
@@ -166,8 +169,7 @@ import {
 import { Toaster, toast } from "@/components/ui/sonner";
 import { stripMarkdown } from "@/components/ai/message";
 import { Sidebar } from "@/components/Sidebar";
-import { FirstRunView } from "@/components/FirstRunView";
-import { WelcomeView } from "@/components/WelcomeView";
+import { OnboardingView, WelcomeView } from "@/components/WelcomeView";
 import { ExternalTicketsView } from "@/components/ExternalTicketsView";
 import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
@@ -184,8 +186,8 @@ import { ScheduleView, useSchedule } from "@/components/ScheduleView";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { usePreferences } from "@/lib/preferences";
 import { collectTaskIntents } from "@/lib/taskIntents";
-import { type PluginStorage } from "@/plugins/registry";
-import { createPluginStorage, usePluginHost } from "@/plugins/host";
+import { ReviewDetail, ReviewList } from "@/components/ReviewWorkbench";
+import { useReviews } from "@/lib/reviews";
 import { PluginHubView } from "@/components/PluginHubView";
 import { InboxView, useActivity } from "@/components/InboxView";
 import { BoardView } from "@/components/BoardView";
@@ -194,7 +196,7 @@ import { PanoramaView } from "@/components/PanoramaView";
 import { TimelineView } from "@/components/TimelineView";
 import { RunFiles } from "@/components/RunFiles";
 import { ItemResult, RunResult } from "@/components/ResultBadge";
-import { runStatusKey } from "@/components/RunCard";
+import { runStatusText } from "@/components/RunCard";
 import { ResultPanel } from "@/components/ResultPanel";
 import { ResultsContext, runTarget, sameTask, type ResultTarget } from "@/lib/results";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -272,7 +274,7 @@ function homeChannel(
 }
 
 export function App() {
-  const { t, languageSetting, setLanguageSetting } = useI18n();
+  const { t, locale, languageSetting, setLanguageSetting } = useI18n();
   const isTauri = useMemo(() => isTauriRuntime(), []);
 
   // Desktop / Tauri state
@@ -328,19 +330,13 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTab>("general");
-  const pluginHost = usePluginHost();
-  const pluginStoragesRef = useRef<Map<string, PluginStorage>>(new Map());
-  const getPluginStorage = useCallback((id: string): PluginStorage => {
-    let storage = pluginStoragesRef.current.get(id);
-    if (!storage) {
-      storage = createPluginStorage(id);
-      pluginStoragesRef.current.set(id, storage);
-    }
-    return storage;
-  }, []);
+  /** The review workbench instead of the list of plugins. */
+  const [reviewOpen, setReviewOpen] = useState(false);
   const [activeBotModal, setActiveBotModal] = useState<
     "create" | "templates" | null
   >(null);
+  /** Suggestion that the window for a new Bot is filled in with. */
+  const [createdDraft, setCreatedDraft] = useState<BotDraft | null>(null);
   const [createBotSeed, setCreateBotSeed] =
     useState<Partial<BotProfile> | null>(null);
   const [rightSidebarTab, setRightSidebarTab] =
@@ -407,8 +403,6 @@ export function App() {
   const [onboardingPrefs, setOnboardingPrefs] = usePreferences<{
     completed: boolean;
   }>("tomo.onboarding.v1", { completed: false });
-  // The first screen comes back once the settings with the keys are closed.
-  const [addingKey, setAddingKey] = useState(false);
   const seenBlockingKeysRef = useRef<Set<string>>(new Set());
   const hasSeededBlockingRef = useRef(false);
   const [sidebarOpen, setSidebarOpen] = useState(
@@ -1299,10 +1293,6 @@ export function App() {
 
   const hasToken = Boolean(token);
 
-  useEffect(() => {
-    if (!settingsOpen) setAddingKey(false);
-  }, [settingsOpen]);
-
   const blockingAttentionItems = useMemo(
     () =>
       getVisiblePendingAttentionItems(views).filter(
@@ -1326,7 +1316,7 @@ export function App() {
       // The device that gave the task tells about it.
       if (run.status === "stopped" || run.ordered_by) continue;
       if (run.status === "needs_you" && run.repo_path === views?.repo_path) continue;
-      void sendDesktopNotification(t(runStatusKey(run)), run.title);
+      void sendDesktopNotification(runStatusText(run, t), run.title);
     }
   }, [isTauri, nearState, t, views?.repo_path]);
   // Counts tasks, like the member badges do, plus requests that belong to no listed task.
@@ -1671,11 +1661,11 @@ export function App() {
   );
 
   const handleFollowUp = useCallback(
-    async (attemptId: number, prompt: string) => {
+    async (attemptId: number, prompt: string, driver?: string) => {
       const busyKey = `followup-${attemptId}`;
       addBusyKey(busyKey);
       try {
-        const res = await sendFollowUp(token, attemptId, { prompt });
+        const res = await sendFollowUp(token, attemptId, { prompt, driver });
         await refreshViews();
         if (res.reopened && typeof res.work_item_id === "number") {
           setSelectedWorkItemId(res.work_item_id);
@@ -2363,6 +2353,19 @@ export function App() {
     [rail.autoHide],
   );
 
+  /** Leaves the welcome pages. On a new installation TOMO then introduces itself in the chat. */
+  const enterWorkbench = async () => {
+    setOnboardingPrefs({ completed: true });
+    try {
+      const { begun } = await beginFirstRun(token, locale);
+      if (!begun) return;
+      handleSelectChannel(`bot:${FIRST_BOT_ID}`);
+      await Promise.all([refreshSettings(), refreshChatState()]);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const openResult = useCallback(
     (target: ResultTarget) =>
       setResult((now) => (sameTask(now, target) && target.file === undefined ? null : target)),
@@ -2777,18 +2780,19 @@ export function App() {
       : null;
 
   const openPluginHub = useCallback(() => {
-    pluginHost.openHub();
+    setReviewOpen(false);
     handleSelectView("plugins");
-  }, [pluginHost, handleSelectView]);
-
-  const openPluginView = useCallback(
-    (pluginId: string) => {
-      if (pluginHost.openPlugin(pluginId)) {
-        handleSelectView("plugins");
-      }
-    },
-    [pluginHost, handleSelectView],
-  );
+  }, [handleSelectView]);
+  const openReview = useCallback(() => {
+    setReviewOpen(true);
+    setResult(null);
+    setInspectorOpen(false);
+    handleSelectView("plugins");
+    if (getIsDesktop() && !rail.autoHide) setSidebarOpen(true);
+  }, [handleSelectView, rail.autoHide]);
+  const reviewing = activeView === "plugins" && reviewOpen;
+  const openReviews = chatState?.reviews ?? [];
+  const reviews = useReviews(token, reviewing, JSON.stringify(openReviews));
 
   const sidebarElement = (
     <Sidebar
@@ -2925,6 +2929,19 @@ export function App() {
     />
   );
 
+  // The workbench uses the same places as the chats, so its list behaves like every other one.
+  const leftElement = reviewing ? (
+    <ReviewList
+      reviews={reviews}
+      bots={getAvailableBots(settings)}
+      onPicked={() => {
+        if (!isDesktop || rail.autoHide) setSidebarOpen(false);
+      }}
+    />
+  ) : (
+    sidebarElement
+  );
+
   // Keep the stream mounted across channel changes. Drafts also survive view changes.
   const activeContentKey =
     activeView === "chat"
@@ -2937,7 +2954,29 @@ export function App() {
             : `thread-${selectedWorkItemId}`
           : activeView;
 
-  const mainContentElement = (
+  const centerElement = reviewing ? (
+    <ReviewDetail
+      reviews={reviews}
+      bots={getAvailableBots(settings)}
+      token={token}
+      hasToken={hasToken}
+      onSent={(review) => handleSelectChannel(review.channel_id)}
+      leading={
+        !sidebarOpen && !drawsTitlebar ? (
+          <Tip label={t("sidebar.expand")} side="bottom">
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => setSidebarOpen(true)}
+              aria-label={t("sidebar.expand")}
+            >
+              <SidebarSimple className="h-4 w-4" />
+            </Button>
+          </Tip>
+        ) : null
+      }
+    />
+  ) : (
     <main
       onClick={() => {
         if (rail.autoHide && isDesktop && sidebarOpen) setSidebarOpen(false);
@@ -3259,6 +3298,16 @@ export function App() {
                   </div>
                 )
               }
+              onOpenReview={openReview}
+              onCreateBotFromDraft={(draft) => {
+                openCreateBotModal({
+                  name: draft.name,
+                  role: draft.role,
+                  persona_prompt: draft.instructions,
+                  driver: draft.driver as BotProfile["driver"],
+                });
+                setCreatedDraft(draft);
+              }}
               rightPanel={inspectorOpen && !result ? rightSidebarTab : null}
               onTogglePanel={handleTogglePanel}
             />
@@ -3450,20 +3499,14 @@ export function App() {
             {gitInitDialog}
             <Toaster theme={resolvedTheme} />
           </div>
-        ) : !onboardingPrefs.completed && !addingKey ? (
+        ) : !onboardingPrefs.completed ? (
           <div className="h-full w-full overflow-hidden bg-bg-base text-fg">
-            <FirstRunView
-              token={token}
-              apiEngines={effectiveReadyApiProviders}
-              onDone={(begun) => {
-                setOnboardingPrefs({ completed: true });
-                if (!begun) return;
-                void refreshSettings();
-                void refreshChatState();
-                handleSelectChannel(`bot:${FIRST_BOT_ID}`);
-              }}
-              onAddKey={() => {
-                setAddingKey(true);
+            <OnboardingView
+              installedClis={installedClis}
+              readyApiProviders={effectiveReadyApiProviders}
+              onComplete={() => void enterWorkbench()}
+              onOpenModelsSettings={() => {
+                void enterWorkbench();
                 openSettings("models");
               }}
             />
@@ -3527,60 +3570,30 @@ export function App() {
                   handleSelectView(view);
                 }
               }}
-              pinnedPlugins={pluginHost.pinnedPlugins}
-              activePluginId={pluginHost.effectiveActivePluginId}
-              onOpenPlugin={(pluginId) => {
-                if (
-                  activeView === "plugins" &&
-                  pluginHost.effectiveActivePluginId === pluginId
-                ) {
-                  setSidebarOpen((open) => !open);
-                } else {
-                  openPluginView(pluginId);
-                }
-              }}
+              review={
+                reviewing || openReviews.length > 0
+                  ? {
+                      active: reviewing,
+                      pending: reviewing && reviews.reviews ? reviews.pending : openReviews.reduce((sum, r) => sum + r.pending, 0),
+                      onOpen: openReview,
+                    }
+                  : null
+              }
               unread={pendingHumanCount}
               theme={resolvedTheme}
               onTheme={handleToggleTheme}
               onSettings={() => openSettings("general")}
             />
-            {activeView === "plugins" &&
-              pluginHost.effectiveActivePluginId === null && (
-                <PluginHubView
-                  host={pluginHost}
-                  onOpenPlugin={openPluginView}
-                />
-              )}
-            {/* Keep opened plugins mounted in memory (LRU-bounded) until the repository changes. */}
-            {pluginHost.alivePlugins.map((plugin) => {
-              const PluginComponent = plugin.component;
-              const visible =
-                activeView === "plugins" &&
-                pluginHost.effectiveActivePluginId === plugin.id;
-              return (
-                <Activity
-                  key={`${backendEpoch}-${plugin.id}`}
-                  mode={visible ? "visible" : "hidden"}
-                >
-                  <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                    <PluginComponent
-                      host={{
-                        pluginId: plugin.id,
-                        env: { isDesktop, isTauri },
-                        panel: {
-                          open: sidebarOpen,
-                          setOpen: setSidebarOpen,
-                          autoHide: rail.autoHide,
-                        },
-                        dispatch: (brief) => openDraft(brief, true),
-                        storage: getPluginStorage(plugin.id),
-                      }}
-                    />
-                  </div>
-                </Activity>
-              );
-            })}
-            {activeView === "plugins" ? null : isDesktop ? (
+            {activeView === "plugins" && !reviewing && (
+              <PluginHubView
+                token={token}
+                hasToken={hasToken}
+                bots={getEnabledBots(settings)}
+                onOpenReview={openReview}
+                onChanged={() => void refreshChatState()}
+              />
+            )}
+            {activeView === "plugins" && !reviewing ? null : isDesktop ? (
               <ResizablePanelGroup className="flex-1" orientation="horizontal">
                 <ResizableSidePanel
                   id="sidebar"
@@ -3591,11 +3604,11 @@ export function App() {
                   minWidth={210}
                   maxWidth={380}
                 >
-                  {sidebarElement}
+                  {leftElement}
                 </ResizableSidePanel>
 
                 <ResizablePanel id="main" minSize="360px">
-                  {mainContentElement}
+                  {centerElement}
                 </ResizablePanel>
 
                 <ResizableSidePanel
@@ -3623,7 +3636,7 @@ export function App() {
               </ResizablePanelGroup>
             ) : (
               <>
-                {mainContentElement}
+                {centerElement}
 
                 <Sheet open={sidebarOpen} onOpenChange={setSidebarOpen}>
                   <SheetContent side="left" className="w-[260px] p-0">
@@ -3633,7 +3646,7 @@ export function App() {
                     <SheetDescription className="sr-only">
                       {t("sidebar.brand")}
                     </SheetDescription>
-                    {sidebarElement}
+                    {leftElement}
                   </SheetContent>
                 </Sheet>
 
@@ -3682,8 +3695,7 @@ export function App() {
                 if (view === "plugins") openPluginHub();
                 else handleSelectView(view);
               }}
-              enabledPlugins={pluginHost.enabledPlugins}
-              onOpenPlugin={openPluginView}
+              onOpenReview={openReview}
               onSelectBot={(botId) => handleSelectChannel(`bot:${botId}`)}
               onSelectSearchHit={(hit: GlobalSearchHit) => {
                 if (hit.kind === "work_item" && hit.work_item_id) {
@@ -3736,6 +3748,10 @@ export function App() {
               onSave={handleSaveSettings}
               onRedetect={handleRedetect}
               onRequestCreateBot={() => openCreateBotModal(null)}
+              onReplayOnboarding={() => {
+                setSettingsOpen(false);
+                setOnboardingPrefs({ completed: false });
+              }}
             />
 
             <CreateBotDialog
@@ -3755,7 +3771,9 @@ export function App() {
               readyApiProviders={effectiveReadyApiProviders}
               onOpenProviderSettings={() => openSettings("models")}
               onOpenChange={(open) => {
-                if (!open) setActiveBotModal(null);
+                if (open) return;
+                setActiveBotModal(null);
+                setCreatedDraft(null);
               }}
               onOpenTemplates={openBotTemplatesModal}
               onCreateBot={async (bot) => {
@@ -3763,7 +3781,14 @@ export function App() {
                 try {
                   const nextBots = [...(settings.bots ?? []), bot];
                   await handleSaveSettings({ ...settings, bots: nextBots });
-                  handleSelectChannel(`bot:${bot.id}`);
+                  if (createdDraft) {
+                    // The chat goes on where the Bot was suggested, and the one who did hears of it.
+                    setCreatedDraft(null);
+                    void dropBotDraft(token, createdDraft.id).catch(() => undefined);
+                    void handleSendChatMessage(createdDraft.channel_id, t("botDraft.done", { name: bot.name }));
+                  } else {
+                    handleSelectChannel(`bot:${bot.id}`);
+                  }
                   return true;
                 } catch (err) {
                   toast.error(t("bot.uploadError"), {
