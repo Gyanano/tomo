@@ -54,6 +54,7 @@ import type {
 } from "@/lib/types";
 import type { ThreadSummary } from "@/lib/selectors";
 import type { SettingsTab } from "@/components/SettingsDialog";
+import { useFadeOnChange } from "@/lib/motion-effects";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import {
   BUILTIN_SKILL_SOURCE,
@@ -481,6 +482,7 @@ export function RightSidebar({
     }
   };
 
+  const panelRef = useFadeOnChange<HTMLDivElement>(`${channelId}/${activeTab}`);
   // Changes belong to a task, so they appear next to the tasks once one is open.
   const isBot = isBotDm && activeBot !== null;
   const tabs: Array<[RightSidebarTab, TranslationKey]> = isTaskTab(activeTab)
@@ -536,6 +538,7 @@ export function RightSidebar({
         </Button>
       </div>
 
+      <div ref={panelRef} className="flex min-h-0 flex-1 flex-col">
       {activeTab === "diff" ? (
         <div className="flex min-h-0 flex-1 flex-col">
           <InspectorDrawer
@@ -894,6 +897,7 @@ export function RightSidebar({
           )}
         </ScrollArea>
       )}
+      </div>
     </aside>
   );
 }

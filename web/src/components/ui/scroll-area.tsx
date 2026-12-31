@@ -1,5 +1,6 @@
 import * as React from "react";
 import * as ScrollAreaPrimitive from "@radix-ui/react-scroll-area";
+import { scrollSideways } from "@/lib/canvas-view";
 import { cn } from "@/lib/utils";
 
 export const ScrollArea = React.forwardRef<
@@ -20,23 +21,39 @@ export const ScrollArea = React.forwardRef<
       ...props
     },
     ref,
-  ) => (
-    <ScrollAreaPrimitive.Root
-      ref={ref}
-      className={cn("relative overflow-hidden", className)}
-      {...props}
-    >
-      <ScrollAreaPrimitive.Viewport
-        ref={viewportRef}
-        className={cn("h-full max-h-[inherit] w-full rounded-[inherit]", viewportClassName)}
+  ) => {
+    const attachView = React.useCallback(
+      (view: HTMLDivElement | null) => {
+        const stop = view && horizontal ? scrollSideways(view) : undefined;
+        const undo = typeof viewportRef === "function" ? viewportRef(view) : undefined;
+        if (viewportRef && typeof viewportRef !== "function") viewportRef.current = view;
+        return () => {
+          stop?.();
+          if (typeof undo === "function") undo();
+          else if (typeof viewportRef === "function") viewportRef(null);
+          else if (viewportRef) viewportRef.current = null;
+        };
+      },
+      [horizontal, viewportRef],
+    );
+    return (
+      <ScrollAreaPrimitive.Root
+        ref={ref}
+        className={cn("relative overflow-hidden", className)}
+        {...props}
       >
-        {children}
-      </ScrollAreaPrimitive.Viewport>
-      <ScrollBar orientation="vertical" />
-      {horizontal && <ScrollBar orientation="horizontal" />}
-      <ScrollAreaPrimitive.Corner />
-    </ScrollAreaPrimitive.Root>
-  ),
+        <ScrollAreaPrimitive.Viewport
+          ref={attachView}
+          className={cn("h-full max-h-[inherit] w-full rounded-[inherit]", viewportClassName)}
+        >
+          {children}
+        </ScrollAreaPrimitive.Viewport>
+        <ScrollBar orientation="vertical" />
+        {horizontal && <ScrollBar orientation="horizontal" />}
+        <ScrollAreaPrimitive.Corner />
+      </ScrollAreaPrimitive.Root>
+    );
+  },
 );
 ScrollArea.displayName = ScrollAreaPrimitive.Root.displayName;
 

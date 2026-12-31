@@ -60,11 +60,48 @@ struct Dropped {
     bot: String,
 }
 
+/// What a Bot is called in Linear. No two Bots have the same handle, also when they share a name, and
+/// the handle of a deleted Bot is not given to another one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Tag {
+    /// Name of the Bot when the handle was made.
+    name: String,
+    handle: String,
+    #[serde(default)]
+    label_id: Option<String>,
+    /// Handle that the label in Linear shows.
+    #[serde(default)]
+    shown: String,
+}
+
+/// Gives every Bot its handle. A Bot with a new name gets a new handle. Returns whether any changed.
+fn tag_bots(tags: &mut BTreeMap<String, Tag>, bots: &[BotProfile]) -> bool {
+    let mut changed = false;
+    for bot in bots {
+        let name = bot.name.trim();
+        if tags.get(&bot.id).is_some_and(|t| t.name == name) {
+            continue;
+        }
+        let free = |handle: &str| {
+            !tags.iter().any(|(id, t)| *id != bot.id && t.handle.to_lowercase() == handle.to_lowercase())
+        };
+        let numbered = (2..).map(|n| format!("{name}-{n}"));
+        let handle = std::iter::once(name.to_string()).chain(numbered).find(|h| free(h));
+        let tag = tags.entry(bot.id.clone()).or_default();
+        (tag.name, tag.handle) = (name.to_string(), handle.unwrap_or_default());
+        changed = true;
+    }
+    changed
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Book {
     /// By path of the repository.
     #[serde(default)]
     projects: BTreeMap<String, Project>,
+    /// By ID of the Bot.
+    #[serde(default)]
+    tags: BTreeMap<String, Tag>,
     #[serde(default)]
     dropped: Vec<Dropped>,
 }
@@ -134,6 +171,28 @@ impl Linear {
         Some(Project { name: String::new(), ..same.clone() })
     }
 
+    /// Handles of the Bots, after giving one to every Bot that has none.
+    fn tags(&self, settings: &UserSettings) -> BTreeMap<String, Tag> {
+        let mut tags = lock(&self.book).tags.clone();
+        if tag_bots(&mut tags, &settings.bots) {
+            if let Err(e) = self.change(|book| tag_bots(&mut book.tags, &settings.bots)) {
+                tracing::warn!(error = %e, "handles of Bots were not saved");
+            }
+        }
+        tags
+    }
+
+    fn set_label(&self, bot_id: &str, label_id: Option<String>, shown: &str) {
+        let saved = self.change(|book| {
+            if let Some(tag) = book.tags.get_mut(bot_id) {
+                (tag.label_id, tag.shown) = (label_id, shown.to_string());
+            }
+        });
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "the label of a Bot was not saved");
+        }
+    }
+
     fn is_on(&self) -> bool {
         !lock(&self.book).projects.is_empty()
     }
@@ -182,18 +241,48 @@ async fn workspace(pool: &RepoPool, api: &Api) -> Result<Workspace, LinearError>
     Ok(found)
 }
 
-/// ID of the label that stands for a Bot. The first use creates it.
-async fn label_of(pool: &RepoPool, api: &Api, bot_name: &str) -> Result<String, LinearError> {
-    let name = format!("{LABEL}{bot_name}");
-    let known = workspace(pool, api).await?.labels.get(&name.to_lowercase()).cloned();
-    if let Some(id) = known {
-        return Ok(id);
+/// ID of the label that stands for a Bot. The first use creates it. `None` for a deleted Bot that
+/// never had one.
+async fn label_of(
+    pool: &RepoPool,
+    api: &Api,
+    settings: &UserSettings,
+    bot_id: &str,
+) -> Result<Option<String>, LinearError> {
+    let linear = &pool.main_chats.linear;
+    let Some(tag) = linear.tags(settings).remove(bot_id) else { return Ok(None) };
+    if tag.label_id.is_some() {
+        return Ok(tag.label_id);
     }
-    let id = api.create_label(&name).await?;
-    if let Some((_, workspace)) = &mut lock(&pool.main_chats.linear.now).workspace {
+    let name = format!("{LABEL}{}", tag.handle);
+    let known = workspace(pool, api).await?.labels.get(&name.to_lowercase()).cloned();
+    let id = match known {
+        Some(id) => id,
+        None => api.create_label(&name).await?,
+    };
+    if let Some((_, workspace)) = &mut lock(&linear.now).workspace {
         workspace.labels.insert(name.to_lowercase(), id.clone());
     }
-    Ok(id)
+    linear.set_label(bot_id, Some(id.clone()), &tag.handle);
+    Ok(Some(id))
+}
+
+/// Renames the labels of Bots that got a new name, so that their tickets stay theirs. A name that
+/// somebody changed in Linear is left alone.
+async fn rename_labels(pool: &RepoPool, api: &Api, settings: &UserSettings) -> Result<(), LinearError> {
+    let linear = &pool.main_chats.linear;
+    for (bot_id, tag) in linear.tags(settings) {
+        let Some(id) = tag.label_id.filter(|_| tag.shown != tag.handle) else { continue };
+        let kept = match api.rename_label(&id, &format!("{LABEL}{}", tag.handle)).await {
+            Ok(()) => Some(id),
+            // Such a label exists already, or this one was deleted.
+            Err(LinearError::Refused(_)) => None,
+            Err(e) => return Err(e),
+        };
+        linear.set_label(&bot_id, kept, &tag.handle);
+        lock(&linear.now).workspace = None;
+    }
+    Ok(())
 }
 
 fn new_id() -> String {
@@ -299,6 +388,7 @@ impl Say {
 async fn push(pool: &RepoPool, api: &Api) -> Result<(), LinearError> {
     let main = &pool.main_chats;
     let settings = pool.settings.read().await.clone();
+    rename_labels(pool, api, &settings).await?;
     let wanted = |repo: &str, ticket: &Option<Ticket>, created: u64| {
         main.linear.sync_of(repo, ticket.as_ref(), created)
     };
@@ -398,7 +488,7 @@ async fn settle(
 struct Draft<'a> {
     title: &'a str,
     body: &'a str,
-    bot: &'a str,
+    label: Option<String>,
     states: &'a [&'a str],
 }
 
@@ -418,7 +508,7 @@ async fn create(
         "title": titled(project, draft.title),
         "description": draft.body,
         "stateId": team.state(draft.states),
-        "labelIds": [label_of(pool, api, draft.bot).await?],
+        "labelIds": draft.label.iter().collect::<Vec<_>>(),
     });
     let made = match api.create(input).await {
         // An earlier request may have arrived although its answer did not.
@@ -441,7 +531,8 @@ async fn push_plan(
     let bot = bot_name(settings, &plan.bot_id);
     if ticket.key.is_empty() {
         let body = Say::new(settings, &plan.title).signed(&plan.note, &bot);
-        let draft = Draft { title: &plan.title, body: &body, bot: &bot, states: &["backlog", "unstarted"] };
+        let label = label_of(pool, api, settings, &plan.bot_id).await?;
+        let draft = Draft { title: &plan.title, body: &body, label, states: &["backlog", "unstarted"] };
         return create(pool, api, project, ticket, draft).await.map(Some);
     }
     let input = json!({ "title": titled(project, &plan.title), "description": scrub(&plan.note) });
@@ -466,6 +557,7 @@ async fn push_run(
         RunStatus::Failed => &["unstarted", "backlog"],
         RunStatus::Stopped => &["canceled"],
     };
+    let label = label_of(pool, api, settings, &run.lead_bot_id).await?;
     let entry = pool.get_mounted(&run.repo_path).await;
     let state = entry.as_ref().map(|e| &e.state);
     let made = if ticket.key.is_empty() {
@@ -474,13 +566,13 @@ async fn push_run(
             None => None,
         };
         let body = say.signed(&prompt.unwrap_or_default(), &bot);
-        let draft = Draft { title: &run.title, body: &body, bot: &bot, states };
+        let draft = Draft { title: &run.title, body: &body, label, states };
         Some(create(pool, api, project, ticket, draft).await?)
     } else {
         let space = workspace(pool, api).await?;
         let state_id = space.teams.get(&project.team).and_then(|t| t.state(states));
-        let label = label_of(pool, api, &bot).await?;
-        api.update(&ticket.id, json!({ "stateId": state_id, "addedLabelIds": [label] })).await?;
+        let labels: Vec<String> = label.into_iter().collect();
+        api.update(&ticket.id, json!({ "stateId": state_id, "addedLabelIds": labels })).await?;
         None
     };
     let words = match state {
@@ -529,7 +621,7 @@ async fn drop_ticket(
         return Ok(());
     }
     if gone.imported {
-        let label = label_of(pool, api, &bot_name(settings, &gone.bot)).await?;
+        let Some(label) = label_of(pool, api, settings, &gone.bot).await? else { return Ok(()) };
         return api.update(&issue.id, json!({ "removedLabelIds": [label] })).await;
     }
     let state = workspace(pool, api).await?.teams.get(&issue.team).and_then(|t| t.state(&["canceled"]));
@@ -548,6 +640,7 @@ async fn pull(pool: &RepoPool, api: &Api) -> Result<(), LinearError> {
     });
     let (issues, all) = api.issues(filter, PAGE).await?;
     let settings = pool.settings.read().await.clone();
+    let tags = main.linear.tags(&settings);
     let repos = pool.repo_paths().await;
     let dropped: BTreeSet<String> =
         lock(&main.linear.book).dropped.iter().map(|d| d.ticket.id.clone()).collect();
@@ -563,7 +656,7 @@ async fn pull(pool: &RepoPool, api: &Api) -> Result<(), LinearError> {
         if taken.contains(&issue.id) {
             continue;
         }
-        let Some(bot) = bot_of(&settings, issue) else { continue };
+        let Some(bot) = bot_of(&settings, &tags, issue) else { continue };
         let (name, title) = untitled(&issue.title);
         let title: String = title.chars().take(plans::MAX_TITLE_CHARS).collect();
         let note: String = issue.description.chars().take(plans::MAX_NOTE_CHARS).collect();
@@ -629,13 +722,22 @@ async fn pull(pool: &RepoPool, api: &Api) -> Result<(), LinearError> {
     Ok(())
 }
 
-fn bot_of<'a>(settings: &'a UserSettings, issue: &Issue) -> Option<&'a BotProfile> {
+fn bot_of<'a>(
+    settings: &'a UserSettings,
+    tags: &BTreeMap<String, Tag>,
+    issue: &Issue,
+) -> Option<&'a BotProfile> {
     let names: Vec<String> = issue
         .labels
         .iter()
         .filter_map(|l| l.to_lowercase().strip_prefix(LABEL).map(|n| n.trim().to_string()))
         .collect();
-    settings.bots.iter().filter(|b| b.enabled).find(|b| names.contains(&b.name.trim().to_lowercase()))
+    settings.bots.iter().filter(|b| b.enabled).find(|b| {
+        tags.get(&b.id).is_some_and(|tag| {
+            tag.label_id.as_ref().is_some_and(|id| issue.label_ids.contains(id))
+                || names.contains(&tag.handle.to_lowercase())
+        })
+    })
 }
 
 /// Whether the ticket of a plan may be started here. Another computer may have been faster.
@@ -839,7 +941,12 @@ async fn view(pool: &RepoPool) -> Value {
         })
         .collect();
     let synced_at_ms = lock(&linear.now).synced_at_ms;
-    json!({ "connected": connected.is_some(), "state": state, "synced_at_ms": synced_at_ms, "teams": teams, "projects": list })
+    let settings = pool.settings.read().await.clone();
+    let tags = linear.tags(&settings);
+    let enabled = settings.bots.iter().filter(|b| b.enabled);
+    let labels: Vec<String> =
+        enabled.filter_map(|b| Some(format!("{LABEL}{}", tags.get(&b.id)?.handle))).collect();
+    json!({ "labels": labels, "connected": connected.is_some(), "state": state, "synced_at_ms": synced_at_ms, "teams": teams, "projects": list })
 }
 
 pub(crate) async fn get_sync(

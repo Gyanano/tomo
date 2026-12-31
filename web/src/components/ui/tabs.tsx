@@ -1,5 +1,6 @@
 import * as React from "react";
 import * as TabsPrimitive from "@radix-ui/react-tabs";
+import { useSlidingChoice } from "@/lib/motion-effects";
 import { cn } from "@/lib/utils";
 
 export const Tabs = TabsPrimitive.Root;
@@ -9,9 +10,9 @@ export const TabsList = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof TabsPrimitive.List>
 >(({ className, ...props }, ref) => (
   <TabsPrimitive.List
-    ref={ref}
+    ref={useSlidingChoice(ref)}
     className={cn(
-      "inline-flex items-center gap-0.5 rounded-md border border-border bg-bg-base p-0.5",
+      "relative inline-flex items-center gap-0.5 rounded-md border border-border bg-bg-base p-0.5",
       className,
     )}
     {...props}
@@ -40,7 +41,7 @@ export const TabsContent = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <TabsPrimitive.Content
     ref={ref}
-    className={cn("focus-visible:outline-none", className)}
+    className={cn("tomo-tab-content focus-visible:outline-none", className)}
     {...props}
   />
 ));

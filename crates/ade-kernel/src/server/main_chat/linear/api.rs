@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use super::*;
 
 const TICKET_FIELDS: &str = "id identifier title description url creator { isMe } state { name type } \
-    labels { nodes { name } } team { key }";
+    labels { nodes { id name } } team { key }";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum LinearError {
@@ -40,6 +40,7 @@ pub(super) struct Issue {
     /// `triage`, `backlog`, `unstarted`, `started`, `completed`, `canceled` or `duplicate`.
     pub(super) state_type: String,
     pub(super) labels: Vec<String>,
+    pub(super) label_ids: Vec<String>,
     pub(super) team: String,
     /// The owner of the API key wrote it.
     pub(super) mine: bool,
@@ -48,7 +49,9 @@ pub(super) struct Issue {
 impl Issue {
     fn read(v: &Value) -> Option<Self> {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
-        let labels = v["labels"]["nodes"].as_array().into_iter().flatten();
+        let labels = |field: &str| -> Vec<String> {
+            v["labels"]["nodes"].as_array().into_iter().flatten().map(|l| text(&l[field])).collect()
+        };
         Some(Self {
             id: v["id"].as_str()?.to_string(),
             key: text(&v["identifier"]),
@@ -57,7 +60,8 @@ impl Issue {
             description: text(&v["description"]),
             state: text(&v["state"]["name"]),
             state_type: text(&v["state"]["type"]),
-            labels: labels.map(|l| text(&l["name"])).collect(),
+            labels: labels("name"),
+            label_ids: labels("id"),
             team: text(&v["team"]["key"]),
             mine: v["creator"]["isMe"].as_bool().unwrap_or(false),
         })
@@ -175,6 +179,11 @@ impl Api {
             .await?;
         let id = data["issueLabelCreate"]["issueLabel"]["id"].as_str();
         id.map(str::to_string).ok_or_else(|| LinearError::Refused("no label came back".to_string()))
+    }
+
+    pub(super) async fn rename_label(&self, id: &str, name: &str) -> Result<(), LinearError> {
+        let query = "mutation($id: String!, $input: IssueLabelUpdateInput!) { issueLabelUpdate(id: $id, input: $input) { success } }";
+        self.call(query, json!({ "id": id, "input": { "name": name } })).await.map(|_| ())
     }
 
     pub(super) async fn create(&self, input: Value) -> Result<Issue, LinearError> {

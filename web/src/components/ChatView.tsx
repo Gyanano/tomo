@@ -27,6 +27,7 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
+import { useSidewaysScroll } from "@/lib/canvas-view";
 import {
   confirmBotProposal,
   listSkills,
@@ -335,6 +336,7 @@ export function ChatView({
   onStopMessage,
   onAnswered,
 }: ChatViewProps) {
+  const tabStripRef = useSidewaysScroll();
   const { t } = useI18n();
   const [confirmingProposalId, setConfirmingProposalId] = useState<string | null>(
     null,
@@ -1323,6 +1325,7 @@ export function ChatView({
       {/* Main chat, and the tasks that are still open */}
       {(openRuns.length > 0 || activeRun !== null) && (
         <div
+          ref={tabStripRef}
           data-testid="bot-session-tabs"
           className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border/60 bg-bg-surface/40 px-5 py-1.5 thin-scroll"
         >
@@ -1373,6 +1376,7 @@ export function ChatView({
           ) : (
           <Conversation
             key={channelId}
+            className="tomo-appear"
             resetKey={optimisticMessage ? "sending" : lastSentId}
           >
             <ConversationContent

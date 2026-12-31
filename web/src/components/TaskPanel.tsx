@@ -15,7 +15,7 @@ import type {
   RunPage,
 } from "@/lib/types";
 import { createPlan, deletePlan, findRuns, startPlan, updatePlan } from "@/lib/api";
-import { formatScheduleKind } from "@/lib/humanize";
+import { projectLabel, formatScheduleKind } from "@/lib/humanize";
 import { useI18n, type TranslateFn } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { RunIcon, runStatusKey } from "./RunCard";
@@ -501,7 +501,7 @@ function PlanDialog({
                 <SelectItem value={NONE}>{t("tasks.noProject")}</SelectItem>
                 {projects.map((p) => (
                   <SelectItem key={p.repo_path} value={p.repo_path}>
-                    {p.name}
+                    {projectLabel(p, projects)}
                   </SelectItem>
                 ))}
               </SelectContent>

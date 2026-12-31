@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { useSidewaysScroll } from "@/lib/canvas-view";
 import { cn } from "@/lib/utils";
 
 export function Suggestions({
@@ -10,6 +11,7 @@ export function Suggestions({
 }) {
   return (
     <div
+      ref={useSidewaysScroll()}
       className={cn(
         "flex w-full min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 thin-scroll",
         className,

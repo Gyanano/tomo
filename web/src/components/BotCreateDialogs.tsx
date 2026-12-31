@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { projectLabel } from "@/lib/humanize";
 import {
   MagnifyingGlass,
   PencilSimple,
@@ -32,7 +33,7 @@ import type {
   ReasoningEffort,
   SandboxChoice,
 } from "@/lib/types";
-import { basename, cn } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { BotAvatar } from "./BotAvatar";
 import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
@@ -419,7 +420,7 @@ export function CreateBotDialog({
                     </SelectItem>
                     {projects.map((p) => (
                       <SelectItem key={p.repo_path} value={p.repo_path}>
-                        {basename(p.repo_path)}
+                        {projectLabel(p, projects)}
                       </SelectItem>
                     ))}
                   </SelectContent>

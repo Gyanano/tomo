@@ -26,6 +26,7 @@ import type {
 } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
 import {
+  projectLabel,
   formatRelativeTime,
   formatScheduleKind,
   formatWeekday,
@@ -657,7 +658,7 @@ export function ScheduleView({
                   </SelectItem>
                   {projects.map((p) => (
                     <SelectItem key={p.repo_path} value={p.repo_path}>
-                      {p.name}
+                      {projectLabel(p, projects)}
                     </SelectItem>
                   ))}
                 </SelectContent>

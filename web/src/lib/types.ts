@@ -1081,6 +1081,8 @@ export interface LinearSyncView {
   state: "off" | "ok" | "offline" | "login";
   synced_at_ms: number;
   teams: Array<{ key: string; name: string }>;
+  /** Label of every enabled Bot, such as `bot:Ann`. */
+  labels: string[];
   projects: LinearSyncProject[];
 }
 

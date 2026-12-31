@@ -74,6 +74,14 @@ export function LinearSync({ token, disabled }: { token: string | null; disabled
         </span>
       </div>
       <p className="text-[11px] leading-relaxed text-fg-muted">{t("linear.hint")}</p>
+      <div className="flex flex-wrap items-center gap-1 text-[11px] text-fg-muted">
+        <span>{t("linear.labels")}</span>
+        {view.labels.map((label) => (
+          <Badge key={label} className="select-text">
+            {label}
+          </Badge>
+        ))}
+      </div>
       {!view.connected ? (
         <p className="text-[11px] text-fg-subtle">{t("linear.needsKey")}</p>
       ) : (

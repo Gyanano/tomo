@@ -5,8 +5,6 @@ import {
   ChatCircle,
   GitBranch,
   HandPalm,
-  MagnifyingGlassMinus,
-  MagnifyingGlassPlus,
   Plus,
 } from "@phosphor-icons/react";
 import type {
@@ -52,6 +50,8 @@ import { TomoLogo } from "./TomoLogo";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { ZoomControl } from "@/components/ZoomControl";
+import { useCanvasZoom } from "@/lib/canvas-view";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Tip } from "@/components/ui/tooltip";
 
@@ -381,7 +381,7 @@ export function DagView({
   onExitFocus,
 }: DagViewProps) {
   const { t } = useI18n();
-  const [zoom, setZoom] = useState(1);
+  const zoom = useCanvasZoom();
   const [hoveredId, setHoveredId] = useState<number | null>(null);
   const [selectedDrillWorkItemId, setSelectedDrillWorkItemId] = useState<
     number | null
@@ -524,37 +524,7 @@ export function DagView({
           </div>
 
           {layout && (
-            <div className="inline-flex items-center gap-1 rounded-md border border-border bg-bg-surface p-0.5">
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label={t("dag.zoomOut")}
-                onClick={() =>
-                  setZoom((z) => Math.max(0.6, +(z - 0.1).toFixed(2)))
-                }
-              >
-                <MagnifyingGlassMinus className="h-3.5 w-3.5" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="px-2 font-mono tabular-nums"
-                title={t("dag.zoomReset")}
-                onClick={() => setZoom(1)}
-              >
-                {Math.round(zoom * 100)}%
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label={t("dag.zoomIn")}
-                onClick={() =>
-                  setZoom((z) => Math.min(1.4, +(z + 0.1).toFixed(2)))
-                }
-              >
-                <MagnifyingGlassPlus className="h-3.5 w-3.5" />
-              </Button>
-            </div>
+            <ZoomControl zoom={zoom} />
           )}
         </div>
       </div>
@@ -567,12 +537,12 @@ export function DagView({
         </Card>
       ) : (
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg-surface/40">
-          <ScrollArea horizontal className="min-h-0 flex-1">
+          <ScrollArea horizontal viewportRef={zoom.viewRef} className="min-h-0 flex-1">
             <div
               className="relative"
               style={{
-                width: Math.ceil(layout.width * zoom),
-                height: Math.ceil(layout.height * zoom),
+                width: `calc(${layout.width}px * var(--zoom, 1))`,
+                height: `calc(${layout.height}px * var(--zoom, 1))`,
               }}
             >
               <div
@@ -580,7 +550,7 @@ export function DagView({
                 style={{
                   width: layout.width,
                   height: layout.height,
-                  transform: `scale(${zoom})`,
+                  transform: "scale(var(--zoom, 1))",
                 }}
               >
                 <svg

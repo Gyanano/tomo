@@ -5,6 +5,7 @@
 :root,
 .dark {
   color-scheme: dark;
+  --titlebar-height: 0px;
   --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
   --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
@@ -448,6 +449,46 @@
   animation: tomo-accordion-up 160ms var(--ease-out) both;
 }
 
+@keyframes tomo-collapsible-down {
+  from {
+    height: 0;
+    opacity: 0;
+  }
+  to {
+    height: var(--radix-collapsible-content-height);
+    opacity: 1;
+  }
+}
+@keyframes tomo-collapsible-up {
+  from {
+    height: var(--radix-collapsible-content-height);
+    opacity: 1;
+  }
+  to {
+    height: 0;
+    opacity: 0;
+  }
+}
+.tomo-collapsible-content {
+  overflow: hidden;
+}
+.tomo-collapsible-content[data-state="open"] {
+  animation: tomo-collapsible-down 220ms var(--ease-out);
+}
+.tomo-collapsible-content[data-state="closed"] {
+  animation: tomo-collapsible-up 180ms var(--ease-out) both;
+}
+
+.tomo-appear,
+.tomo-tab-content[data-state="active"] {
+  animation: tomo-fade-in 180ms var(--ease-out);
+}
+
+/* Side panels slide only when they open or close, never while the user drags the divider. */
+[data-group][data-sliding] > [data-panel] {
+  transition: flex-grow 240ms var(--ease-drawer);
+}
+
 /* Custom hairline scrollbars for raw overflow areas */
 .thin-scroll::-webkit-scrollbar {
   width: 8px;
@@ -482,6 +523,9 @@ textarea.thin-scroll::-webkit-scrollbar:horizontal {
   background-color: var(--border);
   transition: background-color 140ms ease;
   touch-action: none;
+}
+.tomo-resize-handle-off {
+  width: 0;
 }
 .tomo-resize-handle::after {
   content: "";

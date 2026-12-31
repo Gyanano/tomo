@@ -8,6 +8,7 @@ import {
   testTrackerProvider,
   uploadCustomAvatar,
 } from "@/lib/api";
+import { projectLabel } from "@/lib/humanize";
 import {
   openExternalLink,
   type ExternalLinkTarget,
@@ -4181,7 +4182,7 @@ export function SettingsDialog({
                                             key={proj.repo_path}
                                             value={proj.repo_path}
                                           >
-                                            {proj.name}
+                                            {projectLabel(proj, projects)}
                                           </SelectItem>
                                         ))}
                                         {bot.default_repo_path &&

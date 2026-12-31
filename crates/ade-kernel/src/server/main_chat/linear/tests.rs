@@ -27,7 +27,7 @@ const STATES: [&str; 6] = ["backlog", "unstarted", "started", "completed", "canc
 
 impl Fake {
     fn json(&self, id: &str) -> Value {
-        let labels: Vec<Value> = self.labels.iter().map(|l| json!({ "name": l })).collect();
+        let labels: Vec<Value> = self.labels.iter().map(|l| json!({ "id": l, "name": l })).collect();
         json!({
             "id": id, "identifier": format!("ENG-{}", self.number), "title": self.title,
             "description": self.description, "url": format!("https://linear.app/x/issue/ENG-{}", self.number),
@@ -54,6 +54,16 @@ impl Service {
                 "teams": { "nodes": [{ "id": "team", "key": "ENG", "name": "Engineering", "states": { "nodes": states } }] },
                 "issueLabels": { "nodes": labels },
             }));
+        }
+        if query.contains("issueLabelUpdate") {
+            let (old, new) = (text(&v["id"]), text(&input["name"]));
+            let mut labels = self.labels.lock().unwrap();
+            *labels.iter_mut().find(|l| **l == old).ok_or("Entity not found")? = new.clone();
+            // This service uses the name as the ID.
+            for issue in issues.values_mut() {
+                issue.labels.iter_mut().filter(|l| **l == old).for_each(|l| l.clone_from(&new));
+            }
+            return Ok(json!({ "issueLabelUpdate": { "success": true } }));
         }
         if query.contains("issueLabelCreate") {
             self.labels.lock().unwrap().push(text(&input["name"]));
@@ -228,7 +238,8 @@ async fn a_task_becomes_a_ticket_and_its_result_follows() {
     w.call("start_task", task).await.unwrap();
     // The first answer gets lost, and the ticket must not exist twice.
     workspace(&w.f.pool, &w.api).await.unwrap();
-    label_of(&w.f.pool, &w.api, "Ann").await.unwrap();
+    let settings = w.f.pool.settings.read().await.clone();
+    label_of(&w.f.pool, &w.api, &settings, "bot-a").await.unwrap();
     w.service.loses_answer.store(true, Ordering::SeqCst);
     w.becomes(1, RunStatus::Working).await;
     assert!(matches!(w.sync().await, Err(LinearError::Offline(_))));
@@ -358,6 +369,40 @@ async fn words_of_others_lower_the_trust_of_a_turn() {
     tools.call("update_ticket", change).await.unwrap();
     assert_eq!(w.service.all()[0].state, "started");
     assert_eq!(w.service.said(), ["Started on it\n\nFrom Ann · TOMO"]);
+}
+
+#[tokio::test]
+async fn a_renamed_bot_keeps_its_tickets() {
+    let w = World::new().await;
+    w.turn_on().await;
+    w.call("plan_task", json!({ "title": "Mine", "project": "shop/app" })).await.unwrap();
+    w.sync().await.unwrap();
+    assert_eq!(w.service.all()[0].labels, ["bot:Ann"]);
+    w.f.pool.settings.write().await.bots.iter_mut().find(|b| b.id == "bot-a").unwrap().name = "Anna".into();
+    w.sync().await.unwrap();
+    assert_eq!(w.service.all()[0].labels, ["bot:Anna"]);
+    assert_eq!(w.service.labels.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn no_two_bots_share_a_handle() {
+    let bots = |names: &[(&str, &str)]| -> Vec<BotProfile> {
+        let mut bots = UserSettings::default().bots;
+        bots.truncate(names.len());
+        assert_eq!(bots.len(), names.len());
+        for (bot, (id, name)) in bots.iter_mut().zip(names) {
+            (bot.id, bot.name) = (id.to_string(), name.to_string());
+        }
+        bots
+    };
+    let mut tags = BTreeMap::new();
+    assert!(tag_bots(&mut tags, &bots(&[("1", "Ann"), ("2", "ann")])));
+    assert_eq!((tags["1"].handle.as_str(), tags["2"].handle.as_str()), ("Ann", "ann-2"));
+    assert!(!tag_bots(&mut tags, &bots(&[("1", "Ann"), ("2", "ann")])));
+    // The first one was deleted. Its handle stays taken, because its tickets carry it.
+    assert!(!tag_bots(&mut tags, &bots(&[("2", "ann")])));
+    assert!(tag_bots(&mut tags, &bots(&[("2", "Bea"), ("3", "Ann")])));
+    assert_eq!((tags["2"].handle.as_str(), tags["3"].handle.as_str()), ("Bea", "Ann-2"));
 }
 
 #[test]

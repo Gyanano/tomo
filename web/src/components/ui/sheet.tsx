@@ -16,7 +16,7 @@ export const SheetOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      "tomo-overlay fixed inset-0 z-50 bg-black/55 backdrop-blur-[1px]",
+      "tomo-overlay fixed inset-x-0 bottom-0 top-[var(--titlebar-height)] z-50 bg-black/55 backdrop-blur-[1px]",
       className,
     )}
     {...props}
@@ -38,7 +38,7 @@ export const SheetContent = React.forwardRef<
       <DialogPrimitive.Content
         ref={ref}
         className={cn(
-          "fixed inset-y-0 z-50 flex h-full max-w-[100vw] flex-col bg-bg-surface text-fg shadow-xl outline-none",
+          "fixed bottom-0 top-[var(--titlebar-height)] z-50 flex max-w-[100vw] flex-col bg-bg-surface text-fg shadow-xl outline-none",
           side === "left"
             ? "tomo-sheet-left left-0 border-r border-border"
             : "tomo-sheet-right right-0 border-l border-border",

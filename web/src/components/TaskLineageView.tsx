@@ -53,6 +53,8 @@ import {
 } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import { ZoomControl } from "@/components/ZoomControl";
+import { useCanvasZoom } from "@/lib/canvas-view";
 import { ScrollArea } from "@/components/ui/scroll-area";
 
 const ATT_W = 232;
@@ -123,6 +125,7 @@ export function TaskLineageView({
   backLabel?: string;
 }) {
   const { t } = useI18n();
+  const zoom = useCanvasZoom();
   const [showDiscarded, setShowDiscarded] = useState(true);
   const [pickedId, setPickedId] = useState<number | null>(null);
 
@@ -221,22 +224,25 @@ export function TaskLineageView({
             </BreadcrumbItem>
           </BreadcrumbList>
         </Breadcrumb>
-        {discarded.size > 0 && (
-          <Button
-            variant="outline"
-            size="sm"
-            aria-expanded={showDiscarded}
-            onClick={() => setShowDiscarded((v) => !v)}
-          >
-            {t("dag.discarded", { n: discarded.size })}
-            <CaretDown
-              className={cn(
-                "h-3 w-3 transition-transform duration-150",
-                !showDiscarded && "-rotate-90",
-              )}
-            />
-          </Button>
-        )}
+        <div className="flex items-center gap-2">
+          {discarded.size > 0 && (
+            <Button
+              variant="outline"
+              size="sm"
+              aria-expanded={showDiscarded}
+              onClick={() => setShowDiscarded((v) => !v)}
+            >
+              {t("dag.discarded", { n: discarded.size })}
+              <CaretDown
+                className={cn(
+                  "h-3 w-3 transition-transform duration-150",
+                  !showDiscarded && "-rotate-90",
+                )}
+              />
+            </Button>
+          )}
+          <ZoomControl zoom={zoom} />
+        </div>
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-3 lg:flex-row">
@@ -280,128 +286,139 @@ export function TaskLineageView({
         </Card>
 
         <Card className="flex min-h-[200px] min-w-0 flex-1 flex-col overflow-hidden bg-bg-surface/40">
-          <ScrollArea horizontal className="min-h-0 flex-1">
+          <ScrollArea horizontal viewportRef={zoom.viewRef} className="min-h-0 flex-1">
             <div
-              className="relative"
-              style={{ width: layout.width, height: layout.height }}
+              style={{
+                width: `calc(${layout.width}px * var(--zoom, 1))`,
+                height: `calc(${layout.height}px * var(--zoom, 1))`,
+              }}
             >
-              <svg
-                className="pointer-events-none absolute inset-0"
-                width={layout.width}
-                height={layout.height}
-                aria-hidden="true"
+              <div
+                className="relative origin-top-left"
+                style={{
+                  width: layout.width,
+                  height: layout.height,
+                  transform: "scale(var(--zoom, 1))",
+                }}
               >
-                {layout.shown.map((a) => {
-                  const to = layout.pos.get(a.attempt_id)!;
-                  const from =
-                    typeof a.parent_attempt_id === "number"
-                      ? layout.pos.get(a.parent_attempt_id)
-                      : undefined;
-                  if (!from) return null;
-                  return (
-                    <path
-                      key={a.attempt_id}
-                      d={curvePath(
-                        from.x + ATT_W,
-                        from.y + ATT_H / 2,
-                        to.x,
-                        to.y + ATT_H / 2,
-                      )}
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth={1.5}
-                      className={cn(
-                        "text-fg-subtle/60",
-                        discarded.has(a.attempt_id) && "opacity-50",
-                      )}
-                    />
-                  );
-                })}
-              </svg>
-
-              {layout.shown.map((a) => {
-                const parentId = a.parent_attempt_id;
-                if (typeof parentId !== "number") return null;
-                const from = layout.pos.get(parentId);
-                const to = layout.pos.get(a.attempt_id)!;
-                const reason = from ? correctionReason(parentId) : null;
-                if (!from || !reason) return null;
-                return (
-                  <div
-                    key={`reason-${a.attempt_id}`}
-                    className="absolute flex -translate-x-1/2 -translate-y-1/2 justify-center"
-                    style={{
-                      left: (from.x + ATT_W + to.x) / 2,
-                      top: (from.y + to.y + ATT_H) / 2,
-                      width: COL_GAP - 28,
-                    }}
-                  >
-                    <Badge variant="warn" className="max-w-full" title={reason}>
-                      <span className="truncate">{reason}</span>
-                    </Badge>
-                  </div>
-                );
-              })}
-
-              {layout.shown.map((a) => {
-                const aid = a.attempt_id;
-                const { x, y } = layout.pos.get(aid)!;
-                const bot = resolveBotForAttempt(views, settings, aid);
-                const item = attentionFor(aid);
-                const isResult = isPureResultAttempt(views, wid, aid);
-                const elapsed = attemptElapsedMs(views, aid);
-                return (
-                  <Button
-                    key={aid}
-                    variant="outline"
-                    aria-pressed={aid === selectedId}
-                    onClick={() => setPickedId(aid)}
-                    className={cn(
-                      "absolute flex-col items-stretch justify-between gap-1 whitespace-normal rounded-lg bg-bg-elevated p-2.5 text-left font-normal",
-                      aid === selectedId && "border-border-strong bg-bg-hover",
-                      item?.attention.blocking &&
-                        !isResult &&
-                        "border-accent ring-1 ring-accent/40",
-                      discarded.has(aid) && "opacity-50",
-                    )}
-                    style={{ left: x, top: y, width: ATT_W, height: ATT_H }}
-                  >
-                    <span className="flex items-center gap-1.5">
-                      <span
+                <svg
+                  className="pointer-events-none absolute inset-0"
+                  width={layout.width}
+                  height={layout.height}
+                  aria-hidden="true"
+                >
+                  {layout.shown.map((a) => {
+                    const to = layout.pos.get(a.attempt_id)!;
+                    const from =
+                      typeof a.parent_attempt_id === "number"
+                        ? layout.pos.get(a.parent_attempt_id)
+                        : undefined;
+                    if (!from) return null;
+                    return (
+                      <path
+                        key={a.attempt_id}
+                        d={curvePath(
+                          from.x + ATT_W,
+                          from.y + ATT_H / 2,
+                          to.x,
+                          to.y + ATT_H / 2,
+                        )}
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth={1.5}
                         className={cn(
-                          "h-2 w-2 shrink-0 rounded-full",
-                          TONE_DOT[
-                            flowTone(
-                              a.state,
-                              Boolean(item) && !isResult,
-                              isResult,
-                            )
-                          ],
+                          "text-fg-subtle/60",
+                          discarded.has(a.attempt_id) && "opacity-50",
                         )}
                       />
-                      <BotAvatar avatar={bot.avatar} size={16} />
-                      <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg">
-                        {bot.name}{" "}
-                        <span className="font-mono text-fg-subtle">#{aid}</span>
-                      </span>
-                      {aid === winnerId && (
-                        <Trophy
-                          className="h-3.5 w-3.5 shrink-0 text-status-ok"
-                          weight="fill"
-                          aria-label={t("thread.winnerTag")}
-                        />
+                    );
+                  })}
+                </svg>
+
+                {layout.shown.map((a) => {
+                  const parentId = a.parent_attempt_id;
+                  if (typeof parentId !== "number") return null;
+                  const from = layout.pos.get(parentId);
+                  const to = layout.pos.get(a.attempt_id)!;
+                  const reason = from ? correctionReason(parentId) : null;
+                  if (!from || !reason) return null;
+                  return (
+                    <div
+                      key={`reason-${a.attempt_id}`}
+                      className="absolute flex -translate-x-1/2 -translate-y-1/2 justify-center"
+                      style={{
+                        left: (from.x + ATT_W + to.x) / 2,
+                        top: (from.y + to.y + ATT_H) / 2,
+                        width: COL_GAP - 28,
+                      }}
+                    >
+                      <Badge variant="warn" className="max-w-full" title={reason}>
+                        <span className="truncate">{reason}</span>
+                      </Badge>
+                    </div>
+                  );
+                })}
+
+                {layout.shown.map((a) => {
+                  const aid = a.attempt_id;
+                  const { x, y } = layout.pos.get(aid)!;
+                  const bot = resolveBotForAttempt(views, settings, aid);
+                  const item = attentionFor(aid);
+                  const isResult = isPureResultAttempt(views, wid, aid);
+                  const elapsed = attemptElapsedMs(views, aid);
+                  return (
+                    <Button
+                      key={aid}
+                      variant="outline"
+                      aria-pressed={aid === selectedId}
+                      onClick={() => setPickedId(aid)}
+                      className={cn(
+                        "absolute flex-col items-stretch justify-between gap-1 whitespace-normal rounded-lg bg-bg-elevated p-2.5 text-left font-normal",
+                        aid === selectedId && "border-border-strong bg-bg-hover",
+                        item?.attention.blocking &&
+                          !isResult &&
+                          "border-accent ring-1 ring-accent/40",
+                        discarded.has(aid) && "opacity-50",
                       )}
-                    </span>
-                    <span className="truncate text-[11px] text-fg-muted">
-                      {attemptNowLine(t, views, aid, a.state, item)}
-                    </span>
-                    <span className="truncate text-[10px] text-fg-subtle">
-                      {attemptStateLabel(t, a.state, isResult)}
-                      {elapsed > 0 && ` · ${formatElapsed(elapsed)}`}
-                    </span>
-                  </Button>
-                );
-              })}
+                      style={{ left: x, top: y, width: ATT_W, height: ATT_H }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <span
+                          className={cn(
+                            "h-2 w-2 shrink-0 rounded-full",
+                            TONE_DOT[
+                              flowTone(
+                                a.state,
+                                Boolean(item) && !isResult,
+                                isResult,
+                              )
+                            ],
+                          )}
+                        />
+                        <BotAvatar avatar={bot.avatar} size={16} />
+                        <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-fg">
+                          {bot.name}{" "}
+                          <span className="font-mono text-fg-subtle">#{aid}</span>
+                        </span>
+                        {aid === winnerId && (
+                          <Trophy
+                            className="h-3.5 w-3.5 shrink-0 text-status-ok"
+                            weight="fill"
+                            aria-label={t("thread.winnerTag")}
+                          />
+                        )}
+                      </span>
+                      <span className="truncate text-[11px] text-fg-muted">
+                        {attemptNowLine(t, views, aid, a.state, item)}
+                      </span>
+                      <span className="truncate text-[10px] text-fg-subtle">
+                        {attemptStateLabel(t, a.state, isResult)}
+                        {elapsed > 0 && ` · ${formatElapsed(elapsed)}`}
+                      </span>
+                    </Button>
+                  );
+                })}
+              </div>
             </div>
           </ScrollArea>
         </Card>

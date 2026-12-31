@@ -1,5 +1,6 @@
 import * as React from "react";
 import * as ToggleGroupPrimitive from "@radix-ui/react-toggle-group";
+import { useSlidingChoice } from "@/lib/motion-effects";
 import { cn } from "@/lib/utils";
 
 export const ToggleGroup = React.forwardRef<
@@ -7,9 +8,9 @@ export const ToggleGroup = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof ToggleGroupPrimitive.Root>
 >(({ className, ...props }, ref) => (
   <ToggleGroupPrimitive.Root
-    ref={ref}
+    ref={useSlidingChoice(ref)}
     className={cn(
-      "inline-flex items-center rounded-md border border-border bg-bg-base p-0.5 gap-0.5",
+      "relative inline-flex items-center rounded-md border border-border bg-bg-base p-0.5 gap-0.5",
       className,
     )}
     {...props}

@@ -135,9 +135,9 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  ResizableHandle,
   ResizablePanel,
   ResizablePanelGroup,
+  ResizableSidePanel,
 } from "@/components/ui/resizable";
 import {
   Sheet,
@@ -974,6 +974,19 @@ export function App() {
     void refreshUnifiedInbox();
   }, [hasBackendConnection, backendEpoch, refreshProjects, refreshUnifiedInbox]);
 
+  // The desktop app opens the other projects in the background after the start. Some may be gone.
+  const missingProjects = isTauri && projects.length < recentRepos.length;
+  useEffect(() => {
+    if (!hasBackendConnection || !missingProjects) return undefined;
+    let left = 20;
+    const timer = window.setInterval(() => {
+      left -= 1;
+      if (left <= 0) window.clearInterval(timer);
+      void refreshProjects();
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [hasBackendConnection, missingProjects, backendEpoch, refreshProjects]);
+
   const refreshChatState = useCallback(async () => {
     if (!hasBackendConnection) return;
     const reqEpoch = ++chatReqEpochRef.current;
@@ -1179,6 +1192,11 @@ export function App() {
     const scale = settings?.ui_scale ?? 100;
     void setWebviewZoom(scale / 100);
   }, [settings?.ui_scale]);
+
+  // Drawers start below the title bar, because the window buttons of macOS lie on top of it.
+  useEffect(() => {
+    document.documentElement.style.setProperty("--titlebar-height", isTauri ? "38px" : "0px");
+  }, [isTauri]);
 
   // Prevent dropping files outside the composer from navigating the webview away.
   useEffect(() => {
@@ -3345,7 +3363,7 @@ export function App() {
               <header
                 data-tauri-drag-region
                 data-testid="macos-titlebar"
-                className="flex h-[38px] w-full shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-bg-surface/95 pl-[78px] pr-3"
+                className="flex h-[var(--titlebar-height)] w-full shrink-0 select-none items-center justify-between gap-2 border-b border-border/60 bg-bg-surface/95 pl-[78px] pr-3"
               >
                 <div className="flex items-center gap-2" data-no-drag>
                   <Tip
@@ -3453,37 +3471,33 @@ export function App() {
             })}
             {activeView === "plugins" ? null : isDesktop ? (
               <ResizablePanelGroup className="flex-1" orientation="horizontal">
-                {sidebarOpen && (
-                  <>
-                    <ResizablePanel
-                      id="sidebar"
-                      defaultSize="260px"
-                      minSize="210px"
-                      maxSize="380px"
-                    >
-                      {sidebarElement}
-                    </ResizablePanel>
-                    <ResizableHandle />
-                  </>
-                )}
+                <ResizableSidePanel
+                  id="sidebar"
+                  side="left"
+                  open={sidebarOpen}
+                  onOpenChange={setSidebarOpen}
+                  width={260}
+                  minWidth={210}
+                  maxWidth={380}
+                >
+                  {sidebarElement}
+                </ResizableSidePanel>
 
                 <ResizablePanel id="main" minSize="360px">
                   {mainContentElement}
                 </ResizablePanel>
 
-                {inspectorOpen && (
-                  <>
-                    <ResizableHandle />
-                    <ResizablePanel
-                      id="inspector"
-                      defaultSize="380px"
-                      minSize="300px"
-                      maxSize="580px"
-                    >
-                      {inspectorElement}
-                    </ResizablePanel>
-                  </>
-                )}
+                <ResizableSidePanel
+                  id="inspector"
+                  side="right"
+                  open={inspectorOpen}
+                  onOpenChange={setInspectorOpen}
+                  width={380}
+                  minWidth={300}
+                  maxWidth={580}
+                >
+                  {inspectorElement}
+                </ResizableSidePanel>
               </ResizablePanelGroup>
             ) : (
               <>

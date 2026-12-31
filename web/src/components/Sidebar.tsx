@@ -83,6 +83,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { Tip } from "@/components/ui/tooltip";
@@ -1448,12 +1449,12 @@ export function Sidebar({
                       )}
                     >
                       {renderCategoryHeader(cat, idx)}
-                      {!cat.collapsed && (
-                        <>
+                      <Collapsible open={!cat.collapsed}>
+                        <CollapsibleContent className="flex flex-col gap-0.5">
                           {catGroups.map((g) => renderGroupRow(g, false, cat.id))}
                           {catBots.map((b) => renderBotRow(b, false, cat.id))}
-                        </>
-                      )}
+                        </CollapsibleContent>
+                      </Collapsible>
                     </div>
                     {reorderAfter && renderDropLine()}
                   </div>
@@ -1477,8 +1478,11 @@ export function Sidebar({
                     groupsCollapsed,
                     () => setGroupsCollapsed((prev) => !prev),
                   )}
-                  {!groupsCollapsed &&
-                    uncatGroups.map((g) => renderGroupRow(g, false, null))}
+                  <Collapsible open={!groupsCollapsed}>
+                    <CollapsibleContent className="flex flex-col gap-0.5">
+                      {uncatGroups.map((g) => renderGroupRow(g, false, null))}
+                    </CollapsibleContent>
+                  </Collapsible>
                 </div>
               )}
 
@@ -1499,11 +1503,11 @@ export function Sidebar({
                     botsCollapsed,
                     () => setBotsCollapsed((prev) => !prev),
                   )}
-                  {!botsCollapsed && (
-                    <>
+                  <Collapsible open={!botsCollapsed}>
+                    <CollapsibleContent className="flex flex-col gap-0.5">
                       {uncatBots.map((b) => renderBotRow(b, false, null))}
-                    </>
-                  )}
+                    </CollapsibleContent>
+                  </Collapsible>
                 </div>
               )}
             </div>

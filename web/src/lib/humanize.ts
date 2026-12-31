@@ -478,3 +478,13 @@ export function formatUsageTokens(
     ? t("panorama.tokensAtLeast", { n: formatted })
     : t("panorama.tokens", { n: formatted });
 }
+
+/** Name of a project, with its parent folder when another one has the same name. */
+export function projectLabel(
+  project: { name: string; repo_path: string },
+  all: ReadonlyArray<{ name: string; repo_path: string }>,
+): string {
+  const shared = all.some((p) => p.name === project.name && p.repo_path !== project.repo_path);
+  const parent = project.repo_path.split(/[\\/]/).filter(Boolean).at(-2);
+  return shared && parent ? `${parent}/${project.name}` : project.name;
+}
