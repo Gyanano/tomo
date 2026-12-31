@@ -68,7 +68,7 @@ async fn a_plugin_of_claude_code_is_installed_used_and_removed() {
     assert!(!plugins::prompt(&settings, Some("bot-a")).contains("take-notes"), "looking installs nothing");
 
     ok(&f, "POST", "/api/v1/plugins/install", wanted).await;
-    let home = settings.parent().unwrap().parent().unwrap().join("plugins/notes");
+    let home = settings.parent().unwrap().parent().unwrap().join("plugins").join("notes");
     assert!(home.join("server.js").is_file() && !home.join("hosts").exists());
     // It no longer needs the folder that it came from.
     std::fs::remove_dir_all(&source).unwrap();
