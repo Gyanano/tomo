@@ -40,6 +40,7 @@ import {
   isLifecycleNoise,
   isStreamNoise,
   isTechnicalLine,
+  mergedWithoutChecks,
   stripAttentionPrefix,
   cleanUserAnswerLog,
   stripReviewFinishedPrefix,
@@ -451,21 +452,14 @@ export function ThreadView({
     () => collapseProcessRuns(streamItems),
     [streamItems],
   );
-  const cleanLogs = rawLogs.filter((line) => !isStreamNoise(line));
-  const visibleLogs = cleanLogs.filter(
-    (line) => !isTechnicalLine(line) && !isInternalReviewOrMergeLine(line),
-  );
-  const technicalLogs = cleanLogs.filter(
-    (line) => isTechnicalLine(line) || isInternalReviewOrMergeLine(line),
+  const visibleLogs = rawLogs.filter(
+    (line) => !isStreamNoise(line) && !isTechnicalLine(line) && !isInternalReviewOrMergeLine(line),
   );
   const activeHandoff =
     activeAttemptId !== null
       ? views?.attempt_handoffs?.[String(activeAttemptId)] ?? null
       : null;
-  const lastContentIdx = streamItems.reduce(
-    (last, item, idx) => (item.type === "details" ? last : idx),
-    -1,
-  );
+  const lastContentIdx = streamItems.length - 1;
 
   const followUp =
     activeAttemptId !== null ? (drafts[activeAttemptId] ?? "") : "";
@@ -1101,18 +1095,6 @@ export function ThreadView({
                 />
               )}
 
-              {streamItems.length === 0 && technicalLogs.length > 0 && (
-                <div className="-mt-3 pl-9">
-                  <TechnicalDetails
-                    rows={technicalLogs.map((line, i) => ({
-                      key: `log-${i}`,
-                      label: "",
-                      text: line,
-                    }))}
-                  />
-                </div>
-              )}
-
               {showFallbackAnswer &&
                 (fallbackAnswer ? (
                   <Message from="assistant">
@@ -1159,12 +1141,15 @@ export function ThreadView({
               )}
 
               {/* Outcome of the last verification. A new turn makes it stale. */}
-              {diff && !isRunning && verifyOutcome === "passed" && (
+              {diff && !isRunning && verifyOutcome === "passed" && !activeHandoff?.merged && (
                 <MessageDivider>
                   <ShieldCheck className="h-4 w-4 shrink-0 text-status-ok" />
-                  {t("thread.verificationLabel", {
-                    outcome: translateState(t, diff.verify_outcome),
-                  })}
+                  {mergedWithoutChecks(events.map((e) => e.detail))
+                    ? t("thread.noChecks")
+                    : t("thread.verificationLabel", {
+                        outcome: translateState(t, diff.verify_outcome),
+                      })}
+                  {" · "}
                   {t("thread.changedCount", {
                     count: diff.changed_paths.length,
                   })}
@@ -1619,7 +1604,6 @@ type StreamItem = StreamItemBase &
       }
     | { type: "tools"; cards: ToolCard[] }
     | { type: "alert"; tone: "danger" | "warn"; text: string; tsMs: number }
-    | { type: "details"; events: AttemptEvent[] }
   );
 
 type ToolGroup = Extract<StreamItem, { type: "tools" }>;
@@ -1641,7 +1625,7 @@ function classifyEvent(event: AttemptEvent): { role: EventRole; text: string } {
   const text = event.detail;
   const as = (role: EventRole, body = text) => ({ role, text: body });
 
-  // The exit event carries the turn's exit code, so it stays in the technical details.
+  // The exit event can hold the only answer of a turn.
   if (k !== "exit" && !isUserKind(k)) {
     if (isLifecycleNoise(text)) return as("noise");
     if (isTechnicalLine(text) || isInternalReviewOrMergeLine(text)) {
@@ -1705,7 +1689,6 @@ function buildStream(events: AttemptEvent[]): StreamItem[] {
   const items: StreamItem[] = [];
 
   let group: ToolGroup | null = null;
-  let diagnostics: AttemptEvent[] = [];
   let pendingCmds: ToolCard[] = [];
   let batch: { group: ToolGroup; calls: ToolCard[]; results: ToolCard[] } | null =
     null;
@@ -1776,16 +1759,7 @@ function buildStream(events: AttemptEvent[]): StreamItem[] {
             },
       );
     }
-    if (diagnostics.length > 0) {
-      items.push({
-        type: "details",
-        key: `details-${diagnostics[0].seq}`,
-        eventKey: eventKey(diagnostics[0]),
-        events: diagnostics,
-      });
-    }
     group = null;
-    diagnostics = [];
     pendingCmds = [];
     hasAnswer = false;
     hasAlert = false;
@@ -1808,16 +1782,13 @@ function buildStream(events: AttemptEvent[]): StreamItem[] {
     });
 
     switch (role) {
+      // What the kernel notes for itself stays in its logs. Errors and limits have roles of their own.
+      case "diagnostic":
       case "noise":
         break;
 
       case "exit":
         exit = { event, at: items.length };
-        diagnostics.push(event);
-        break;
-
-      case "diagnostic":
-        diagnostics.push(event);
         break;
 
       case "tool": {
@@ -1919,10 +1890,7 @@ function buildStream(events: AttemptEvent[]): StreamItem[] {
         if (role === "review") {
           // The closing verdict usually repeats the reviewer's last message.
           const verdict = text.replace(REVIEW_DONE_RE, "").trim() || text;
-          if (reviewTexts.has(verdict)) {
-            diagnostics.push(event);
-            break;
-          }
+          if (reviewTexts.has(verdict)) break;
           reviewTexts.add(verdict);
           group = null;
           items.push({
@@ -1964,7 +1932,6 @@ type DisplayStreamEntry =
   | { type: "process_run"; key: string; items: StreamItem[]; lastIndex: number };
 
 function isQuietProcessItem(item: StreamItem): boolean {
-  if (item.type === "details") return true;
   if (item.type === "event" && item.role === "thinking") return true;
   if (item.type === "tools") {
     return item.cards.every((c) => c.state !== "error");
@@ -2027,7 +1994,6 @@ function ProcessRunDisclosure({
   const { t } = useI18n();
   const count = items.reduce((sum, item) => {
     if (item.type === "tools") return sum + item.cards.length;
-    if (item.type === "details") return sum + item.events.length;
     return sum + 1;
   }, 0);
 
@@ -2089,16 +2055,6 @@ function StreamItemView({
   const node =
     item.type === "tools" ? (
       <ToolGroupCard cards={item.cards} isActive={isStreaming} />
-    ) : item.type === "details" ? (
-      <div className="-mt-3 pl-9">
-        <TechnicalDetails
-          rows={item.events.map((ev) => ({
-            key: `${ev.seq}-${ev.ts_ms}`,
-            label: `${formatClock(ev.ts_ms)} ${ev.title || ev.kind}`,
-            text: ev.detail,
-          }))}
-        />
-      </div>
     ) : item.type === "alert" ? (
       <StreamAlert tone={item.tone} text={item.text} tsMs={item.tsMs} />
     ) : (
@@ -2183,41 +2139,6 @@ function ToolGroupCard({
         })}
       </ChainOfThoughtContent>
     </ChainOfThought>
-  );
-}
-
-function TechnicalDetails({
-  rows,
-}: {
-  rows: Array<{ key: string; label: string; text: string }>;
-}) {
-  const { t } = useI18n();
-  return (
-    <Collapsible>
-      <CollapsibleTrigger asChild>
-        <Button
-          variant="ghost"
-          size="sm"
-          data-no-press-scale
-          className="group h-6 gap-1.5 px-1.5 text-[11px] font-normal text-fg-subtle"
-        >
-          <CaretDown className="h-3 w-3 transition-transform group-data-[state=open]:rotate-180" />
-          {t("thread.technicalDetails")}
-        </Button>
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <div className="mt-1 flex max-h-72 flex-col gap-1.5 overflow-y-auto rounded-md border border-border bg-bg-surface px-3 py-2 font-mono text-[11px] leading-relaxed text-fg-muted thin-scroll">
-          {rows.map((row) => (
-            <div key={row.key} className="whitespace-pre-wrap break-words">
-              {row.label && (
-                <span className="text-fg-subtle">{row.label} </span>
-              )}
-              {row.text}
-            </div>
-          ))}
-        </div>
-      </CollapsibleContent>
-    </Collapsible>
   );
 }
 

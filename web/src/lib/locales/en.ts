@@ -170,6 +170,7 @@ export const en = {
   "thread.noAttempts": "No attempts have started for this task yet.",
   "thread.prompt": "Prompt",
   "thread.verificationLabel": "Verification: {outcome}",
+  "thread.noChecks": "No automatic checks to run, merged as it is",
   "thread.changedCount": "{count} changed",
   "thread.waitingForOutput": "Waiting for agent output...",
   "thread.noEvents": "No events recorded for this attempt yet.",

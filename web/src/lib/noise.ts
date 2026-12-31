@@ -5,7 +5,7 @@ const HARNESS_NOISE_RE =
 const LIFECYCLE_NOISE_RE =
   /^(?:\S+ )?turn (?:completed|cancelled|canceled)(?: \((?:in|out|tools)=\d+(?:, (?:in|out|tools)=\d+)*\))?$/i;
 
-/** Clean-exit, memory, and driver bookkeeping lines. They belong in the collapsed details. */
+/** Clean-exit, memory, and driver bookkeeping lines. The conversation leaves them out. */
 const TECHNICAL_RE =
   /^(?:\[exit=(?:Some\(0\)|0)\]|\[memory\] saved\b|(?:\[status\]\s*)?Driver '[^']*' completed turn\b)/;
 
@@ -119,9 +119,10 @@ export function isUndeclaredOutcomeQuestion(summary: string): boolean {
 const REVIEW_VERDICT_LINE_RE =
   /(?:\r?\n)?[ \t]*TOMO_REVIEW_VERDICT:\s*(?:approved|changes_requested)[ \t]*$/i;
 
-/** Internal review, preflight, and auto-merge bookkeeping lines kept in collapsed details. */
+/** Internal review, check, and auto-merge bookkeeping lines, left out of the conversation. Checks
+ * that fail stay visible, and the end of the conversation names the result. */
 const INTERNAL_REVIEW_OR_MERGE_RE =
-  /^(?:\[(?:review|auto-merge|verify)\]\s*)?(?:Verdict recorded:|Missing or malformed final-line TOMO_REVIEW_VERDICT|Discarded stale review|Failed to record review verdict|Starting read-only cross-review|Auto-merge |Integrated candidate |Skipped automatic read-only review|Post-CAS |preflight (?:fetch skipped|program |sandbox unavailable|permit unavailable|error|failed|skipped|passed)|Ready for review & merge\b)/i;
+  /^(?:\[(?:review|auto-merge|verify)\]\s*)?(?:Verdict recorded:|Missing or malformed final-line TOMO_REVIEW_VERDICT|Discarded stale review|Failed to record review verdict|Starting read-only cross-review|Auto-merge |Integrated candidate |Skipped automatic read-only review|Post-CAS |preflight (?:fetch skipped|program |sandbox unavailable|permit unavailable|error|failed|skipped|passed)|Ready for review & merge\b|Running checks: |Checks passed: |No checks apply to this change|Starting Verify & Merge|Verify & Merge outcome: Passed\b)/i;
 
 const REVIEW_FINISHED_PREFIX_RE =
   /^(?:\[review\]\s*)?Review finished \(exit=0\):\s*/i;
@@ -132,6 +133,14 @@ export function stripReviewVerdictLine(text: string): string {
 
 export function stripReviewFinishedPrefix(text: string): string {
   return stripReviewVerdictLine(text.trim().replace(REVIEW_FINISHED_PREFIX_RE, ""));
+}
+
+/** Whether the last merge had no checks to run, by the lines of its log. */
+export function mergedWithoutChecks(lines: readonly string[]): boolean {
+  const last = lines
+    .filter((l) => /^(?:Checks passed: |No checks apply to this change)/.test(l.trim()))
+    .at(-1);
+  return last !== undefined && !last.trim().startsWith("Checks passed");
 }
 
 export function isInternalReviewOrMergeLine(text: string): boolean {

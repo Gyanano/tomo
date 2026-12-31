@@ -164,6 +164,7 @@ export const zhCN: Messages = {
   "thread.noAttempts": "此任务尚未启动任何尝试。",
   "thread.prompt": "提示词",
   "thread.verificationLabel": "验证结果：{outcome}",
+  "thread.noChecks": "没有可运行的自动检查，已直接合入",
   "thread.changedCount": "{count} 项变更",
   "thread.waitingForOutput": "等待 Agent 输出...",
   "thread.noEvents": "暂无事件记录。",
