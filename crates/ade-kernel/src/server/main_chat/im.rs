@@ -411,6 +411,7 @@ struct Inbound {
     message_id: String,
     text: String,
     quote: Option<Quote>,
+    audio_key: Option<String>,
     files: Vec<InFile>,
     context_token: Option<String>,
     /// Set when it was written in a group.
@@ -585,7 +586,7 @@ impl Running {
     }
 
     /// Takes one message of the messenger into the main chat.
-    async fn take(self: &Arc<Self>, message: Inbound) {
+    async fn take(self: &Arc<Self>, mut message: Inbound) {
         let Some(link) = self.im().link(&self.id) else { return };
         if !self.im().first_time(&self.id, &message.message_id) {
             return;
@@ -603,6 +604,17 @@ impl Running {
         }
         self.set_problem(None);
         let settings = self.pool.settings.read().await.clone();
+        if let (Client::Feishu(client), Some(key)) = (&self.client, message.audio_key.take()) {
+            let words = Words::pick(&settings, "");
+            match client.transcribe(&self.pool.recognition, &message.message_id, &key, words).await {
+                Ok(text) => message.text = text,
+                Err(reason) => {
+                    let letter = Letter { text: reason.into(), room: message.room, ..Letter::default() };
+                    self.im().post(self.kind(), &self.bot_id, letter);
+                    return;
+                }
+            }
+        }
         let words = Words::pick(&settings, &message.text);
         let text = message.text.trim();
         if message.files.is_empty() && self.command(text, words).await {

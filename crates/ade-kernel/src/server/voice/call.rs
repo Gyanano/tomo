@@ -25,7 +25,8 @@ use super::{HttpError, RepoPool};
 use crate::chat::ChatRole;
 use crate::server::main_chat::calls::{self, Approval};
 
-const MAX_PCM: usize = 120 * 16_000 * 2;
+pub(super) const MAX_SAMPLES: usize = 120 * 16_000;
+const MAX_PCM: usize = MAX_SAMPLES * 2;
 pub(crate) const MAX_WAV: usize = MAX_PCM + 65536;
 const IDLE: Duration = Duration::from_secs(300);
 const LIMIT: Duration = Duration::from_secs(3600);

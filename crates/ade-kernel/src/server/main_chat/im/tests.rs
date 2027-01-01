@@ -7,6 +7,8 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+// Task 08's synthesized “你好呀，今天心情怎么样？”, encoded once with libopus.
+const HELLO: &[u8] = include_bytes!("hello.opus");
 const KEY: [u8; 16] = [7; 16];
 
 /// Plays Feishu and WeChat.
@@ -82,6 +84,8 @@ async fn serve(State(s): Shared, method: axum::http::Method, uri: axum::http::Ur
             json!({ "code": 0, "data": { "message_id": "om_answer" } })
         }
         p if p.ends_with("/reactions") => json!({ "code": 0, "data": { "reaction_id": "r1" } }),
+        p if p.ends_with("/resources/hello") => return HELLO.into_response(),
+        p if p.ends_with("/resources/broken") => return HELLO[..HELLO.len() - 1].to_vec().into_response(),
         p if p.contains("/resources/") || p == "/file" => {
             let raw = if p == "/file" { weixin::tests::encrypt(PNG, KEY) } else { PNG.to_vec() };
             return raw.into_response();
@@ -316,6 +320,57 @@ fn event(id: &str, kind: &str, content: Value) -> Value {
             "message": { "message_id": id, "chat_type": "p2p", "message_type": kind, "content": content.to_string() },
         },
     })
+}
+
+async fn feishu_voice() -> World {
+    let w = world().await;
+    w.f.pool.settings.write().await.call_recognition = crate::settings::CallRecognition::Cloud;
+    w.service.cursor.store(u64::from(w.port), Ordering::SeqCst);
+    w.login("feishu").await;
+    w.heard(1).await;
+    w
+}
+
+#[tokio::test]
+async fn feishu_voice_needs_a_local_model_and_rejects_truncated_audio() {
+    let w = feishu_voice().await;
+    let send = |id, key| w.service.events.lock().unwrap().push(event(id, "audio", json!({"file_key":key})));
+    send("om_1", "hello");
+    assert!(w.heard(2).await[1].contains("SenseVoiceSmall"));
+    assert!(w.service.calls_to("/resources/").is_empty());
+
+    // Files present, but unverified. Bad audio must fail before it reaches the model.
+    let dir = w.f.pool.settings_path.with_file_name("sensevoice-small-int8-2024-07-17");
+    std::fs::create_dir(&dir).unwrap();
+    for name in ["model.int8.onnx", "tokens.txt"] {
+        std::fs::write(dir.join(name), []).unwrap();
+    }
+    w.f.pool.settings.write().await.language = "zh-CN".into();
+    send("om_2", "broken");
+    assert!(w.heard(3).await[2].contains("重新录制"));
+    send("om_3", "hello");
+    assert!(w.heard(4).await[3].contains("语音通话"));
+    assert!(w.f.messages("bot:bot-a").await.is_empty());
+}
+
+#[tokio::test]
+async fn feishu_voice_becomes_one_text_message_with_the_downloaded_model() {
+    let Some(dir) = std::env::var_os("TOMO_VOICE_TEST_DIR").map(PathBuf::from) else { return };
+    let w = feishu_voice().await;
+    let dest = w.f.pool.settings_path.with_file_name("sensevoice-small-int8-2024-07-17");
+    std::fs::create_dir(&dest).unwrap();
+    for name in ["model.int8.onnx", "tokens.txt"] {
+        std::fs::copy(dir.join(name), dest.join(name)).unwrap();
+    }
+    let voice = event("om_voice", "audio", json!({"file_key":"hello"}));
+    w.service.events.lock().unwrap().extend([voice.clone(), voice]);
+    let heard = w.heard(2).await;
+    assert!(heard[1].contains("心情怎么样"), "{heard:?}");
+    assert_eq!(w.service.calls_to("GET /open-apis/im/v1/messages/om_voice/resources/hello?type=file").len(), 1);
+    let chat = w.f.messages("bot:bot-a").await;
+    assert_eq!(chat.len(), 2);
+    assert!(chat[0].content.contains("心情怎么样") && chat[0].attachments.is_empty());
+    assert_eq!(chat[0].origin.as_ref().unwrap().message_id, "om_voice");
 }
 
 #[tokio::test]

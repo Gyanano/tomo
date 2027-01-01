@@ -6,6 +6,7 @@ mod tests;
 use super::{call, edge, verify_pool_arbiter_request, Bytes, HeaderMap, HttpError, Json, RepoPool, State, StatusCode};
 use crate::settings::CallRecognition;
 use axum::http::Method;
+use opus_pure::{OggOpusReader, OpusDecoder, Trim};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sherpa_onnx::{OfflineRecognizer, OfflineRecognizerConfig};
@@ -21,7 +22,7 @@ use tokio::{
 
 const MODEL: &str = "model.int8.onnx";
 const TOKENS: &str = "tokens.txt";
-const UNAVAILABLE: &str = "local_unavailable";
+pub(crate) const UNAVAILABLE: &str = "local_unavailable";
 
 #[derive(Default)]
 struct Transfer {
@@ -53,6 +54,29 @@ fn verified(dir: &Path) -> bool {
     )
 }
 
+fn opus(bytes: &[u8]) -> Option<Vec<f32>> {
+    // Reject truncated pages instead of acting on part of a request.
+    let mut reader = OggOpusReader::new_strict(bytes).ok()?;
+    let head = reader.head();
+    if head.mapping_family != 0 {
+        return None;
+    }
+    let mut decoder = OpusDecoder::new(16_000, 1).ok()?;
+    decoder.gain_q8 = i32::from(head.output_gain_q8);
+    let mut trim = Trim::new(head, 16_000, 1).ok()?;
+    let mut block = [0.0; 120 * 16]; // At most 120 ms per Opus packet.
+    let mut samples = Vec::new();
+    for packet in reader.packets() {
+        let packet = packet.ok()?;
+        let n = decoder.decode(&packet.data, block.len(), &mut block).ok()?;
+        samples.extend_from_slice(trim.keep(&packet, &block[..n]));
+        if samples.len() > call::MAX_SAMPLES {
+            return None;
+        }
+    }
+    (!samples.is_empty()).then_some(samples)
+}
+
 impl Local {
     pub(crate) fn new(settings: &Path) -> Self {
         Self {
@@ -72,11 +96,33 @@ impl Local {
     }
 
     pub(super) async fn hear(&self, wav: Bytes) -> Result<String, &'static str> {
+        self.recognize(move || {
+            let pcm = call::pcm(&wav).ok_or("invalid_wav")?;
+            Ok(pcm
+                .chunks_exact(2)
+                .map(|x| i16::from_le_bytes([x[0], x[1]]) as f32 / 32768.0)
+                .collect())
+        })
+        .await
+    }
+
+    pub(crate) fn installed(&self) -> bool {
+        self.dir.join(MODEL).is_file() && self.dir.join(TOKENS).is_file()
+    }
+
+    pub(crate) async fn hear_opus(&self, bytes: Vec<u8>) -> Result<String, &'static str> {
+        self.recognize(move || opus(&bytes).ok_or("invalid_opus")).await
+    }
+
+    async fn recognize(
+        &self,
+        decode: impl FnOnce() -> Result<Vec<f32>, &'static str> + Send + 'static,
+    ) -> Result<String, &'static str> {
         let dir = self.dir.clone();
         // Queue outside the blocking pool. Interrupting a queued turn drops it immediately.
         let mut engine = self.engine.clone().lock_owned().await;
         spawn_blocking(move || {
-            let pcm = call::pcm(&wav).ok_or("invalid_wav")?;
+            let samples = decode()?;
             if engine.is_none() {
                 if !verified(&dir) {
                     return Err(UNAVAILABLE);
@@ -91,10 +137,6 @@ impl Local {
                 *engine = OfflineRecognizer::create(&config);
             }
             let recognizer = engine.as_ref().ok_or(UNAVAILABLE)?;
-            let samples: Vec<_> = pcm
-                .chunks_exact(2)
-                .map(|x| i16::from_le_bytes([x[0], x[1]]) as f32 / 32768.0)
-                .collect();
             let stream = recognizer.create_stream();
             stream.accept_waveform(16000, &samples);
             recognizer.decode(&stream);

@@ -9,6 +9,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::frame::Frame;
 use super::*;
+use crate::server::voice::local;
 
 const HANDSHAKE: Duration = Duration::from_secs(15);
 /// The connection is dead when a ping stays unanswered for this long.
@@ -215,6 +216,24 @@ impl Client {
         read_file(request.send().await.map_err(|e| e.without_url().to_string())?).await
     }
 
+    pub(super) async fn transcribe(
+        &self, local: &local::Local, id: &str, key: &str, words: Words,
+    ) -> Result<String, &'static str> {
+        let setup = words.say(
+            "请在电脑上打开 Tomo 的「设置」→「语音通话」，下载 SenseVoiceSmall 后再发语音。",
+            "On your computer, open Tomo Settings → Voice calls and download SenseVoiceSmall, then resend your voice message.",
+        );
+        let retry = words.say("没听清这段语音，请重新录制或发文字。", "I couldn't hear that. Please record it again or send text.");
+        // A call's cloud setting never applies to voice messages.
+        if !local.installed() {
+            return Err(setup);
+        }
+        let audio = self.download(id, key, "file").await.map_err(|_| {
+            words.say("语音下载失败，请重新发送。", "I couldn't download the recording. Please send it again.")
+        })?;
+        local.hear_opus(audio).await.map_err(|e| if e == local::UNAVAILABLE { setup } else { retry })
+    }
+
     /// Asks for the address of the long connection.
     async fn socket_address(&self) -> Result<(String, Duration), ApiError> {
         let body = json!({ "AppID": self.app_id, "AppSecret": self.app_secret });
@@ -239,6 +258,7 @@ fn read_content(kind: &str, content: &Value, out: &mut Inbound) {
     };
     match kind {
         "text" => out.text = content["text"].as_str().unwrap_or_default().to_string(),
+        "audio" => out.audio_key = content["file_key"].as_str().filter(|k| !k.is_empty()).map(str::to_owned),
         "image" => out.files.extend(picture(&content["image_key"])),
         "file" => {
             if let Some(key) = content["file_key"].as_str() {
@@ -514,6 +534,7 @@ mod tests {
         assert_eq!(m.text, "计划\n看 这里 (https://a.test)");
         assert_eq!(m.files.len(), 1);
         let m = parse(&event("audio", json!({ "file_key": "f" }))).unwrap();
+        assert_eq!(m.audio_key.as_deref(), Some("f"));
         assert!(m.text.is_empty() && m.files.is_empty());
     }
 

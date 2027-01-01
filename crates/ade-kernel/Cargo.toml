@@ -16,6 +16,7 @@ server = [
     "dep:async-stream",
     "dep:edge-tts-rust",
     "dep:nanomp3",
+    "dep:opus-pure",
     "dep:sherpa-onnx",
     "dep:bzip2",
     "dep:tar",
@@ -75,6 +76,7 @@ sherpa-onnx = { version = "=2.0.4", optional = true }
 bzip2 = { version = "0.4", optional = true }
 tar = { version = "0.4", optional = true }
 nanomp3 = { workspace = true, optional = true }
+opus-pure = { version = "0.2.7", optional = true }
 pulldown-cmark = { workspace = true, optional = true }
 regex-lite = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
