@@ -844,8 +844,8 @@ impl Words {
                 "The usage limit of this Bot is reached, so this is not answered yet. Please send it again later.",
             ),
             "auth_expired" => self.say(
-                "这个 Bot 的登录已过期，这条还没有回答。请在电脑上重新登录，然后再发一次。",
-                "The sign-in of this Bot expired, so this is not answered yet. Please sign in again on the computer, then send it again.",
+                "这个 Bot 的引擎没有登录，或者账号没有权限，这条还没有回答。请在电脑上处理好，然后再发一次。",
+                "The engine of this Bot is not signed in, or the account has no access, so this is not answered yet. Please sort that out on the computer, then send it again.",
             ),
             _ => self.say(
                 "这条没有回答成功。请再发一次；原因可以在电脑上的 TOMO 里看到。",

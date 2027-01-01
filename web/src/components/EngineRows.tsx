@@ -16,6 +16,7 @@ import {
   type ReasoningEffort,
 } from "@/lib/types";
 import { loadModels, useCatalog } from "@/lib/catalog";
+import type { AcpEngine } from "@/lib/engines";
 import {
   EFFORT_LABELS,
   engineOwnModel,
@@ -52,6 +53,10 @@ export interface CliEngine {
   own: EngineDefault;
   /** Absent for an engine that cannot choose. */
   keepMcp?: boolean;
+  /** Command with which the user signs in, for an engine that cannot say whether that was done. */
+  login?: string;
+  /** Nobody tried it out with TOMO yet. */
+  untested?: boolean;
 }
 
 export interface ApiEngine {
@@ -228,6 +233,12 @@ export function CliEngineRow({ engine, disabled, onOwn, onBin, onKeepMcp }: {
       name={name}
       state={installed ? parts.filter(Boolean).join(" · ") : t("settings.providerMissing")}
     >
+      {installed && engine.login && (
+        <p className="text-[11px] leading-relaxed text-fg-muted">
+          {engine.untested && <span className="text-status-warn">{t("engines.untested")} </span>}
+          {t("engines.signIn", { command: engine.login })}
+        </p>
+      )}
       {installed ? (
         <Choices
           driver={id}
@@ -277,6 +288,37 @@ export function CliEngineRow({ engine, disabled, onOwn, onBin, onKeepMcp }: {
         )}
       </Advanced>
     </Row>
+  );
+}
+
+/** Engines that would work too, once they are installed. */
+export function MoreEngines({ engines }: { engines: readonly AcpEngine[] }) {
+  const { t } = useI18n();
+  if (engines.length === 0) return null;
+  return (
+    <Collapsible className="-mt-2">
+      <CollapsibleTrigger asChild>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-7 gap-1 px-1.5 text-[11px] font-normal text-fg-muted hover:text-fg [&[data-state=closed]>svg]:-rotate-90"
+        >
+          <CaretDown className="h-3 w-3 transition-transform duration-150" />
+          {t("engines.more", { count: engines.length })}
+        </Button>
+      </CollapsibleTrigger>
+      <CollapsibleContent className="flex flex-col gap-2 px-1.5 pt-1.5">
+        <p className="text-[11px] leading-relaxed text-fg-muted">{t("engines.moreHint")}</p>
+        <div className="flex flex-wrap gap-1.5">
+          {engines.map((e) => (
+            <Tip key={e.id} label={`${e.vendor} · ${e.bins[0]}`}>
+              <Badge variant="neutral">{e.name}</Badge>
+            </Tip>
+          ))}
+        </div>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 

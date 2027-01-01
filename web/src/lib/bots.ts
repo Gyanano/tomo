@@ -1,3 +1,4 @@
+import { ACP_ENGINES } from "./engines";
 import type {
   ApiVendorId,
   BotAvatarId,
@@ -45,6 +46,7 @@ export const CLI_PROVIDER_IDS: ReadonlyArray<DriverChoice> = [
   "opencode",
   "pi",
   "dsh",
+  ...ACP_ENGINES.map((e) => e.id),
 ];
 
 export const API_PROVIDER_IDS: ReadonlyArray<DirectApiDriverId> = [

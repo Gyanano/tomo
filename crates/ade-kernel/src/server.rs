@@ -928,7 +928,7 @@ fn session_matches_driver(sref: &SessionRef, driver_kind: &str) -> bool {
         "opencode" => sref.harness == "opencode",
         "pi" => sref.harness == "pi",
         "dsh" => sref.harness == "dsh",
-        _ => false,
+        other => sref.harness == other && ade_harness::acp_engine(other).is_some(),
     }
 }
 
@@ -1363,7 +1363,8 @@ fn validate_driver_name(driver: &str) -> Result<(), (StatusCode, String)> {
             | "gemini_api"
             | "deepseek_api"
             | "mock"
-    ) {
+    ) || ade_harness::acp_engine(driver).is_some()
+    {
         Ok(())
     } else {
         Err((
@@ -1476,7 +1477,7 @@ fn driver_overrides_from_settings(
         "opencode" => non_empty_trimmed(&settings.opencode_bin),
         "pi" => non_empty_trimmed(&settings.pi_bin),
         "dsh" => non_empty_trimmed(&settings.dsh_bin),
-        _ => None,
+        other => settings.engine_bins.get(other).and_then(|bin| non_empty_trimmed(bin)),
     };
     let keep_user_mcp = match driver_kind {
         "claude" => Some(settings.claude_keep_user_mcp),
@@ -1608,6 +1609,7 @@ fn resolve_default_reviewer_driver(coder_driver: &str, settings: &UserSettings) 
         | "gemini_api"
         | "deepseek_api"
         | "mock" => settings.default_review_driver.clone(),
+        other if ade_harness::acp_engine(other).is_some() => other.to_string(),
         _ => match coder_driver {
             "claude" => "codex".to_string(),
             "codex" => "claude".to_string(),
@@ -5299,7 +5301,7 @@ async fn run_child_turn(child: ChildTurn) {
     let mut mcp_specs = settings_snap.mcp_specs_for_bot(bot_id.as_deref());
     mcp_specs.extend(plugins::servers(&state.settings_path, bot_id.as_deref()));
     let is_api = ApiVendor::from_driver_id(&child_driver).is_some();
-    if matches!(child_driver.as_str(), "claude" | "codex") && !mcp_specs.is_empty() {
+    if ade_harness::takes_mcp_servers(&child_driver) && !mcp_specs.is_empty() {
         let path = std::env::temp_dir().join(format!(
             "tomo-mcp-{}-{}-{}.json",
             std::process::id(),
@@ -6405,7 +6407,7 @@ fn spawn_attempt_driver_task(
             let mcp_config_path = if !bot_mcp_specs.is_empty()
                 && ApiVendor::from_driver_id(&launch.driver_kind).is_none()
             {
-                if !matches!(launch.driver_kind.as_str(), "claude" | "codex") {
+                if !ade_harness::takes_mcp_servers(&launch.driver_kind) {
                     tracing::warn!(
                         attempt_id = attempt_id.0,
                         driver = %launch.driver_kind,

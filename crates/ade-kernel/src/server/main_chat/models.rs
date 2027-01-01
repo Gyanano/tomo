@@ -108,7 +108,7 @@ pub(crate) async fn engine_models(
     Query(query): Query<ModelsQuery>,
 ) -> Result<Json<serde_json::Value>, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
-    if driver == "mock" || !crate::settings::ALLOWED_BOT_DRIVERS.contains(&driver.as_str()) {
+    if driver == "mock" || !crate::settings::is_bot_driver(&driver) {
         return Err((StatusCode::NOT_FOUND, "unknown engine".to_string()));
     }
     let asked_ms = now_ms();

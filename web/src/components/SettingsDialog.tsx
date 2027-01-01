@@ -97,7 +97,8 @@ import {
 } from "@/lib/models";
 import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
-import { ApiEngineRow, CliEngineRow, EngineRows } from "./EngineRows";
+import { ApiEngineRow, CliEngineRow, EngineRows, MoreEngines } from "./EngineRows";
+import { ACP_ENGINES, type AcpEngine } from "@/lib/engines";
 import { DevicesPane } from "./DevicesPane";
 import { FallbackChain } from "./FallbackChain";
 import { LinearSync } from "./LinearSync";
@@ -648,6 +649,7 @@ function makeFallbackSettings(
     opencode_bin: "",
     pi_bin: "",
     dsh_bin: "",
+    engine_bins: {},
     engine_defaults: {},
     claude_keep_user_mcp: false,
     codex_keep_user_mcp: false,
@@ -1362,6 +1364,32 @@ export function SettingsDialog({
   ) => {
     setDraft((prev) => ({ ...prev, [key]: value }));
   };
+
+  const shownEngine = (e: AcpEngine) => cliSet.has(e.id) || Boolean(draft.engine_bins?.[e.id]);
+  const cliRow = (p: (typeof PROVIDER_CARDS)[number]) => (
+    <CliEngineRow
+      key={p.id}
+      engine={{
+        id: p.id,
+        name: "nameKey" in p ? t(p.nameKey) : p.name,
+        installed: cliSet.has(p.id),
+        path: installedCliPaths[p.id] ?? "",
+        bin: draft[p.binKey] ?? "",
+        defaultBin: p.defaultBin,
+        own: draft.engine_defaults?.[p.id] ?? { model: "", reasoning_effort: "" },
+        keepMcp: p.supportsKeepMcp ? Boolean(draft[p.mcpKey]) : undefined,
+      }}
+      disabled={!canEditServerFields}
+      onOwn={(own) =>
+        void patchInstant("engine_defaults", {
+          ...draft.engine_defaults,
+          [p.id]: own,
+        })
+      }
+      onBin={(bin) => updateDraft(p.binKey, bin)}
+      onKeepMcp={(keep) => p.mcpKey && void patchInstant(p.mcpKey, keep)}
+    />
+  );
 
   const handleLanguageChange = (value: LanguageSetting) => {
     onLiveLanguageChange(value);
@@ -2592,33 +2620,37 @@ export function SettingsDialog({
                     </Button>
                   }
                 >
-                  {[...PROVIDER_CARDS]
-                    .sort((a, b) => Number(cliSet.has(b.id)) - Number(cliSet.has(a.id)))
-                    .map((p) => (
-                      <CliEngineRow
-                        key={p.id}
-                        engine={{
-                          id: p.id,
-                          name: "nameKey" in p ? t(p.nameKey) : p.name,
-                          installed: cliSet.has(p.id),
-                          path: installedCliPaths[p.id] ?? "",
-                          bin: draft[p.binKey] ?? "",
-                          defaultBin: p.defaultBin,
-                          own: draft.engine_defaults?.[p.id] ?? { model: "", reasoning_effort: "" },
-                          keepMcp: p.supportsKeepMcp ? Boolean(draft[p.mcpKey]) : undefined,
-                        }}
-                        disabled={!canEditServerFields}
-                        onOwn={(own) =>
-                          void patchInstant("engine_defaults", {
-                            ...draft.engine_defaults,
-                            [p.id]: own,
-                          })
-                        }
-                        onBin={(bin) => updateDraft(p.binKey, bin)}
-                        onKeepMcp={(keep) => p.mcpKey && void patchInstant(p.mcpKey, keep)}
-                      />
-                    ))}
+                  {PROVIDER_CARDS.filter((p) => cliSet.has(p.id)).map(cliRow)}
+                  {ACP_ENGINES.filter(shownEngine).map((e) => (
+                    <CliEngineRow
+                      key={e.id}
+                      engine={{
+                        id: e.id,
+                        name: e.name,
+                        installed: cliSet.has(e.id),
+                        path: installedCliPaths[e.id] ?? "",
+                        bin: draft.engine_bins?.[e.id] ?? "",
+                        defaultBin: e.bins[0],
+                        own: draft.engine_defaults?.[e.id] ?? { model: "", reasoning_effort: "" },
+                        login: e.login,
+                        untested: !e.tested,
+                      }}
+                      disabled={!canEditServerFields}
+                      onOwn={(own) =>
+                        void patchInstant("engine_defaults", {
+                          ...draft.engine_defaults,
+                          [e.id]: own,
+                        })
+                      }
+                      onBin={(bin) =>
+                        updateDraft("engine_bins", { ...draft.engine_bins, [e.id]: bin })
+                      }
+                      onKeepMcp={() => undefined}
+                    />
+                  ))}
+                  {PROVIDER_CARDS.filter((p) => !cliSet.has(p.id)).map(cliRow)}
                 </EngineRows>
+                <MoreEngines engines={ACP_ENGINES.filter((e) => !shownEngine(e))} />
 
                 <EngineRows label={t("settings.tabDirectApi")}>
                   {API_VENDORS.map((vendor) => (

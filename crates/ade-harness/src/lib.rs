@@ -2,6 +2,7 @@ mod acp;
 pub mod api_driver;
 pub mod api_tools;
 pub mod driver;
+mod engines;
 pub mod filter;
 mod limit;
 pub mod mcp_hub;
@@ -25,6 +26,7 @@ pub use trackers::{
     fetch_github_issues, fetch_linear_issues, test_github_connection, test_linear_connection,
     ExternalIssue, TrackerProvider, TrackerTestResult,
 };
+pub use engines::{acp_engine, acp_engines, takes_mcp_servers, AcpEngine};
 pub use driver::{
     ContextSize, CLAUDE_CONTEXT_PROMPT,
     allocate_driver_instance_id, build_agy_args, build_claude_args, build_claude_args_with_tier, build_codex_args,

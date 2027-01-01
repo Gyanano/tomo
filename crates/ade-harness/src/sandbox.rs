@@ -424,7 +424,9 @@ fn is_bot_writable_path(dir: &Path, home: Option<&Path>) -> bool {
     ];
     BOT_WRITABLE_SUBDIRS
         .iter()
-        .any(|sub| matches_target(&hp.join(sub)))
+        .map(|sub| hp.join(sub))
+        .chain(crate::engines::acp_engines().iter().flat_map(|e| e.homes(hp)))
+        .any(|dir| matches_target(&dir))
 }
 
 /// Folders of tools that an installer may have added to `PATH` after TOMO was started.
@@ -462,6 +464,8 @@ fn augment_path_with_user_bins(
             list.push(hp.join(".gemini/antigravity/bin"));
             list.push(hp.join("Library/Application Support/Antigravity/bin"));
             list.push(hp.join(".opencode/bin"));
+            let engines = crate::engines::acp_engines().iter().flat_map(|e| &e.folders);
+            list.extend(engines.map(|f| hp.join(format!(".{f}/bin"))));
         }
         list.push(PathBuf::from("/Applications/Codex.app/Contents/Resources"));
         list
@@ -1666,8 +1670,11 @@ mod tests {
             |h| vec![h.join("nvm22/bin"), h.join("nvm20/bin")],
         )
         .unwrap();
+        let of_engines = |dir: &&str| crate::engines::acp_engines().iter().any(|e| dir.starts_with(&format!("/Users/tester/.{}/bin", e.folders[0])));
+        assert_eq!(full.split(':').filter(of_engines).count(), crate::engines::acp_engines().len());
+        let extra: Vec<String> = crate::engines::acp_engines().iter().flat_map(|e| &e.folders).map(|f| format!("/Users/tester/.{f}/bin")).collect();
         assert_eq!(
-            full.split(':').collect::<Vec<_>>(),
+            full.split(':').filter(|d| !extra.iter().any(|e| e == d)).collect::<Vec<_>>(),
             vec![
                 "/Users/tester/.local/bin",
                 "/usr/bin",

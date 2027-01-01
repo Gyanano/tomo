@@ -1,3 +1,4 @@
+import { acpEngine } from "./engines";
 import {
   createContext,
   useCallback,
@@ -175,5 +176,5 @@ export function translateDriver(t: TranslateFn, rawDriver: string): string {
   if (d === "deepseek_api") return "DeepSeek API";
   if (d === "compare") return t("driver.compare");
   if (d === "mock") return t("composer.driverMock");
-  return rawDriver || t("common.unknown");
+  return acpEngine(d)?.name ?? (rawDriver || t("common.unknown"));
 }

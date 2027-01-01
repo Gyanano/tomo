@@ -80,7 +80,18 @@ pub async fn list_cli_models(query: &ModelQuery<'_>) -> Result<Vec<ModelInfo>, S
         "agy" => agy_models(&read(query, bin, args(&["models"])).await?),
         "opencode" => opencode_models(&read(query, bin, args(&["models"])).await?),
         "pi" => pi_models(&read(query, bin, args(&["--list-models"])).await?),
-        other => return Err(format!("'{other}' has no list of models")),
+        other => match crate::engines::acp_engine(other) {
+            Some(engine) => {
+                let lines = acp::probe_lines(&query.work_dir.to_string_lossy());
+                let answer = ask(query, bin, engine.args.clone(), &lines, |line| line["id"] == 2).await?;
+                let refused = answer["error"]["message"].as_str();
+                if let Some(said) = refused {
+                    return Err(format!("{said}. Run `{}` in a terminal.", engine.login));
+                }
+                acp_models(&answer["result"])
+            }
+            None => return Err(format!("'{other}' has no list of models")),
+        },
     };
     models.truncate(MAX_MODELS);
     if models.is_empty() {

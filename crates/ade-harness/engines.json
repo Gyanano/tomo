@@ -1,0 +1,23 @@
+[
+  { "id": "grok", "name": "Grok Build", "vendor": "xAI", "bins": ["grok"], "args": ["agent", "stdio"], "folders": ["grok"], "login": "grok login", "auth": ["cached_token", "xai.api_key"] },
+  { "id": "kimi", "name": "Kimi Code", "vendor": "Moonshot", "bins": ["kimi"], "args": ["acp"], "folders": ["kimi-code", "kimi"], "login": "kimi login" },
+  { "id": "qwen", "name": "Qwen Code", "vendor": "Alibaba", "bins": ["qwen"], "args": ["--acp"], "folders": ["qwen"], "login": "qwen" },
+  { "id": "codebuddy", "name": "CodeBuddy", "vendor": "Tencent", "bins": ["codebuddy", "cbc"], "args": ["--acp"], "folders": ["codebuddy"], "login": "codebuddy" },
+  { "id": "qoder", "name": "Qoder CLI", "vendor": "Qoder", "bins": ["qodercli", "qoder"], "args": ["--acp"], "folders": ["qoder"], "login": "qodercli" },
+  { "id": "minimax", "name": "MiniMax Code", "vendor": "MiniMax", "bins": ["mcode"], "args": ["acp"], "folders": ["minimax", "mcode"], "login": "mcode" },
+  { "id": "omp", "name": "OMP", "vendor": "Oh My Pi", "bins": ["omp"], "args": ["acp"], "folders": ["omp"], "login": "omp", "tested": true },
+  { "id": "copilot", "name": "GitHub Copilot", "vendor": "GitHub", "bins": ["copilot"], "args": ["--acp"], "folders": ["copilot", "github-copilot"], "login": "copilot login" },
+  { "id": "cursor_cli", "name": "Cursor CLI", "vendor": "Cursor", "bins": ["cursor-agent"], "args": ["acp"], "folders": ["cursor", "cursor-agent"], "login": "cursor-agent login" },
+  { "id": "gemini_cli", "name": "Gemini CLI", "vendor": "Google", "bins": ["gemini"], "args": ["--acp"], "folders": ["gemini"], "login": "gemini" },
+  { "id": "goose", "name": "Goose", "vendor": "Block", "bins": ["goose"], "args": ["acp"], "folders": ["goose"], "login": "goose configure" },
+  { "id": "kilo", "name": "Kilo Code", "vendor": "Kilo", "bins": ["kilo"], "args": ["acp"], "folders": ["kilo", "kilocode"], "login": "kilo auth login" },
+  { "id": "kiro", "name": "Kiro CLI", "vendor": "AWS", "bins": ["kiro-cli"], "args": ["acp"], "folders": ["kiro", "kiro-cli"], "login": "kiro-cli login" },
+  { "id": "cline", "name": "Cline", "vendor": "Cline", "bins": ["cline"], "args": ["--acp"], "folders": ["cline"], "login": "cline auth" },
+  { "id": "auggie", "name": "Auggie", "vendor": "Augment", "bins": ["auggie"], "args": ["--acp"], "folders": ["augment"], "login": "auggie login" },
+  { "id": "devin", "name": "Devin", "vendor": "Cognition", "bins": ["devin"], "args": ["acp"], "folders": ["devin"], "login": "devin" },
+  { "id": "vibe", "name": "Mistral Vibe", "vendor": "Mistral", "bins": ["vibe-acp"], "args": [], "folders": ["vibe"], "login": "vibe --setup" },
+  { "id": "muse", "name": "Muse Code", "vendor": "Meta", "bins": ["muse"], "args": ["acp"], "folders": ["muse"], "login": "muse" },
+  { "id": "autohand", "name": "Autohand Code", "vendor": "Autohand", "bins": ["autohand"], "args": ["--acp"], "folders": ["autohand"], "login": "autohand" },
+  { "id": "hermes", "name": "Hermes", "vendor": "Nous Research", "bins": ["hermes"], "args": ["acp"], "folders": ["hermes"], "login": "hermes setup" },
+  { "id": "ante", "name": "Ante", "vendor": "Antigma", "bins": ["ante"], "args": ["acp"], "folders": ["ante"], "login": "ante" }
+]

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { ArrowsClockwise, CheckCircle, Key, WarningCircle, X } from "@phosphor-icons/react";
 import { chooseFirstEngine, dropBotDraft, fetchFirstRun } from "@/lib/api";
 import { REAL_PROVIDER_PRIORITY } from "@/lib/bots";
+import { loginCommand } from "@/lib/engines";
 import { translateDriver, useI18n } from "@/lib/i18n";
 import type { BotDraft, DriverChoice, FirstRun } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -15,12 +16,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/sonner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tip } from "@/components/ui/tooltip";
-
-/** How to sign in to the engines that can tell whether the user is. */
-const SIGN_IN: Record<string, string> = {
-  claude: "claude auth login",
-  codex: "codex login",
-};
 
 /** In the first chat: the user chooses an engine for TOMO and a color. */
 export function EngineCard({ token, apiEngines, onChosen, onAddKey }: {
@@ -120,9 +115,9 @@ export function EngineCard({ token, apiEngines, onChosen, onAddKey }: {
                 ))}
               </ToggleGroup>
             )}
-            {engine?.signed_in === false && SIGN_IN[engine.id] && (
+            {engine?.signed_in === false && loginCommand(engine.id) && (
               <p className="text-[11px] leading-relaxed text-fg-muted">
-                {t("firstRun.signInHint", { command: SIGN_IN[engine.id] })}
+                {t("firstRun.signInHint", { command: loginCommand(engine.id) ?? "" })}
               </p>
             )}
             <Button variant="ghost" size="sm" type="button" onClick={onAddKey} className="h-6 gap-1 self-start px-1.5 text-[11px] text-fg-muted">

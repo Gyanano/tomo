@@ -348,6 +348,11 @@ const CLI_PROVIDERS: &[(&str, &str, &str)] = &[
 
 /// Path of the CLI of an engine, as a live turn would use it.
 pub(crate) fn resolve_cli_binary(driver: &str, own: Option<&str>) -> Result<String, HarnessError> {
+    if let Some(engine) = crate::engines::acp_engine(driver) {
+        let env_var = format!("ADE_{}_BIN", driver.to_ascii_uppercase());
+        let found = engine.bins.iter().map(|bin| resolve_driver_binary_with_override(own, &env_var, bin));
+        return found.reduce(|first, next| first.or(next)).expect("an engine has a program");
+    }
     let provider = CLI_PROVIDERS.iter().find(|(id, _, _)| *id == driver);
     let (_, env_var, bin) =
         provider.ok_or_else(|| HarnessError::Driver(format!("unknown engine '{driver}'")))?;
@@ -357,13 +362,12 @@ pub(crate) fn resolve_cli_binary(driver: &str, own: Option<&str>) -> Result<Stri
 /// Resolves every supported CLI exactly as a live turn would, returning `(driver id, absolute
 /// path)` in canonical order. `overrides` maps driver IDs to user-configured binaries.
 pub fn detect_installed_cli_paths(overrides: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    CLI_PROVIDERS
-        .iter()
-        .filter_map(|(id, env_var, bin)| {
-            let user_bin = overrides.get(*id).map(String::as_str);
-            resolve_driver_binary_with_override(user_bin, env_var, bin)
-                .ok()
-                .map(|path| ((*id).to_string(), path))
+    let known = CLI_PROVIDERS.iter().map(|(id, _, _)| *id);
+    known
+        .chain(crate::engines::acp_engines().iter().map(|e| e.id.as_str()))
+        .filter_map(|id| {
+            let path = resolve_cli_binary(id, overrides.get(id).map(String::as_str)).ok()?;
+            Some((id.to_string(), path))
         })
         .collect()
 }
@@ -1621,7 +1625,10 @@ fn build_turn_command_spec(
         let mut runtime_dirs = match dot_config_dir {
             ".opencode" => opencode_runtime_dirs(&home_path),
             ".gemini" => vec![home_path.join("Library/Application Support/antigravity")],
-            _ => Vec::new(),
+            other => {
+                let engine = crate::engines::acp_engines().iter().find(|e| e.dot_folder() == other);
+                engine.map(|e| e.homes(&home_path)).unwrap_or_default()
+            }
         };
         if spec.role == DriverRole::Coder {
             runtime_dirs.extend(package_cache_dirs(&home_path));
@@ -3142,34 +3149,56 @@ pub fn start_cli_turn(
         "opencode" => OpenCodeDriver::new(isolation).start_live_turn_with_sandbox(spec, sandbox),
         "pi" => PiDriver::new(isolation).start_live_turn_with_sandbox(spec, sandbox),
         "dsh" => start_dsh_turn(spec, sandbox),
-        other => Err(HarnessError::Driver(format!("unsupported driver '{other}'"))),
+        other => match crate::engines::acp_engine(other) {
+            Some(engine) => {
+                let bin = resolve_cli_binary(other, spec.binary_override.as_deref())?;
+                let extras = crate::acp::Extras { auth: &engine.auth, login: &engine.login, ..Default::default() };
+                start_acp_turn(&engine.id, &engine.dot_folder(), bin, engine.args.clone(), extras, spec, sandbox)
+            }
+            None => Err(HarnessError::Driver(format!("unsupported driver '{other}'"))),
+        },
     }
 }
 
 pub(crate) const DSH_ARGS: [&str; 2] = ["--profile", "acp"];
 
-/// DeepSeek Harness speaks the Agent Client Protocol.
 fn start_dsh_turn(
+    spec: &TurnStartSpec,
+    sandbox: Box<dyn SandboxProvider>,
+) -> Result<Box<dyn ActorHandler>, HarnessError> {
+    let bin = resolve_driver_binary_with_override(spec.binary_override.as_deref(), "ADE_DSH_BIN", "dsh")?;
+    let mut spec = spec.clone();
+    // Its own sandbox cannot start inside the one of TOMO, which sets the limits here.
+    spec.extra_env.insert("DSH_PERMISSION_MODE".to_string(), "danger-full-access".to_string());
+    let args = DSH_ARGS.map(str::to_string).to_vec();
+    start_acp_turn("dsh", ".dsh", bin, args, crate::acp::Extras::default(), &spec, sandbox)
+}
+
+/// One turn of an engine that speaks the Agent Client Protocol.
+fn start_acp_turn(
+    harness: &'static str,
+    dot_folder: &str,
+    bin: String,
+    args: Vec<String>,
+    mut extras: crate::acp::Extras,
     spec: &TurnStartSpec,
     sandbox: Box<dyn SandboxProvider>,
 ) -> Result<Box<dyn ActorHandler>, HarnessError> {
     if sandbox.tier() < spec.sandbox_tier {
         return Err(HarnessError::SandboxUnavailable(spec.sandbox_tier));
     }
-    let bin = resolve_driver_binary_with_override(spec.binary_override.as_deref(), "ADE_DSH_BIN", "dsh")?;
-    let mut spec = spec.clone();
-    // Its own sandbox cannot start inside the one of TOMO, which sets the limits here.
-    spec.extra_env.insert("DSH_PERMISSION_MODE".to_string(), "danger-full-access".to_string());
-    let resume = spec.resume.as_ref().filter(|s| s.harness == "dsh" && !s.session_id.trim().is_empty());
+    let servers = spec.mcp_config_path.as_ref().and_then(|p| std::fs::read(p).ok());
+    extras.servers = servers.and_then(|raw| serde_json::from_slice(&raw).ok()).unwrap_or_default();
+    let resume = spec.resume.as_ref().filter(|s| s.harness == harness && !s.session_id.trim().is_empty());
     let turn = crate::acp::AcpTurn::new(
         spec.work_dir.to_string_lossy().into_owned(),
         spec.prompt.clone(),
         resume.map(|s| s.session_id.clone()),
         spec.model.clone().filter(|m| !m.trim().is_empty()),
         spec.reasoning_effort.clone().filter(|e| !e.trim().is_empty()),
+        extras,
     );
-    let args = DSH_ARGS.map(str::to_string).to_vec();
-    spawn_live_turn("dsh", ".dsh", bin, args, &spec, sandbox, Box::new(turn))
+    spawn_live_turn(harness, dot_folder, bin, args, spec, sandbox, Box::new(turn))
 }
 
 define_generic_cli_driver!(

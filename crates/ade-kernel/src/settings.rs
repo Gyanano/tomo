@@ -24,34 +24,11 @@ static SETTINGS_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const ALLOWED_LANGUAGES: &[&str] = &["auto", "en", "zh-CN"];
 pub const ALLOWED_THEMES: &[&str] = &["dark", "light", "system"];
-pub const ALLOWED_DRIVERS: &[&str] = &[
-    "claude",
-    "codex",
-    "agy",
-    "opencode",
-    "pi",
-    "dsh",
-    "openai_api",
-    "anthropic_api",
-    "gemini_api",
-    "deepseek_api",
-    "compare",
-    "mock",
-];
-pub const ALLOWED_REVIEW_DRIVERS: &[&str] = &[
-    "auto",
-    "claude",
-    "codex",
-    "agy",
-    "opencode",
-    "pi",
-    "dsh",
-    "openai_api",
-    "anthropic_api",
-    "gemini_api",
-    "deepseek_api",
-    "mock",
-];
+/// Engines that a Bot can have: those above and the ones that speak the Agent Client Protocol.
+pub fn is_bot_driver(driver: &str) -> bool {
+    ALLOWED_BOT_DRIVERS.contains(&driver) || ade_harness::acp_engine(driver).is_some()
+}
+
 /// Maps retired CLI driver IDs to their replacement: `gemini` and `cursor` are now served by `agy`.
 /// `gemini_api` (Direct API) is a separate driver and stays unchanged.
 pub fn canonical_driver_id(driver: &str) -> &str {
@@ -593,6 +570,9 @@ pub struct UserSettings {
     pub pi_bin: String,
     #[serde(default)]
     pub dsh_bin: String,
+    /// Programs of the engines that speak the Agent Client Protocol, where the user set one.
+    #[serde(default)]
+    pub engine_bins: BTreeMap<String, String>,
     /// Folders of the projects whose default branch TOMO pushes to `origin` after a merge.
     #[serde(default)]
     pub push_projects: Vec<String>,
@@ -687,7 +667,7 @@ fn validate_fallback(fallback: &FallbackSettings) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for engine in &fallback.chain {
         let driver = engine.driver.as_str();
-        if driver == "mock" || !ALLOWED_BOT_DRIVERS.contains(&driver) {
+        if driver == "mock" || !is_bot_driver(driver) {
             return Err(format!("fallback.chain has the unknown engine '{driver}'"));
         }
         if !seen.insert(driver) {
@@ -1004,6 +984,7 @@ impl Default for UserSettings {
             opencode_bin: String::new(),
             pi_bin: String::new(),
             dsh_bin: String::new(),
+            engine_bins: BTreeMap::new(),
             engine_defaults: BTreeMap::new(),
             push_projects: Vec::new(),
             claude_keep_user_mcp: false,
@@ -1234,6 +1215,7 @@ impl UserSettings {
             ("dsh", &self.dsh_bin),
         ]
         .into_iter()
+        .chain(self.engine_bins.iter().map(|(id, bin)| (id.as_str(), bin)))
         .filter(|(_, bin)| !bin.trim().is_empty())
         .map(|(id, bin)| (id.to_string(), bin.trim().to_string()))
         .collect()
@@ -1915,13 +1897,13 @@ pub fn validate_settings(
             settings.theme
         ));
     }
-    if !ALLOWED_DRIVERS.contains(&settings.default_driver.as_str()) {
+    if settings.default_driver != "compare" && !is_bot_driver(&settings.default_driver) {
         return Err(format!(
             "invalid default_driver '{}' (expected claude, codex, compare, or mock)",
             settings.default_driver
         ));
     }
-    if !ALLOWED_REVIEW_DRIVERS.contains(&settings.default_review_driver.as_str()) {
+    if settings.default_review_driver != "auto" && !is_bot_driver(&settings.default_review_driver) {
         return Err(format!(
             "invalid default_review_driver '{}' (expected auto, claude, codex, or mock)",
             settings.default_review_driver
@@ -2007,11 +1989,17 @@ pub fn validate_settings(
     validate_driver_bin_field("opencode_bin", &settings.opencode_bin)?;
     validate_driver_bin_field("pi_bin", &settings.pi_bin)?;
     validate_driver_bin_field("dsh_bin", &settings.dsh_bin)?;
+    for (driver, bin) in &settings.engine_bins {
+        if ade_harness::acp_engine(driver).is_none() {
+            return Err(format!("engine_bins has the unknown engine '{driver}'"));
+        }
+        validate_driver_bin_field("engine_bins", bin)?;
+    }
     if settings.push_projects.len() > 500 || settings.push_projects.iter().any(|p| !Path::new(p).is_absolute() || p.contains('\0')) {
         return Err("push_projects must hold absolute paths".to_string());
     }
     for (driver, default) in &settings.engine_defaults {
-        if !ALLOWED_BOT_DRIVERS.contains(&driver.as_str()) {
+        if !is_bot_driver(driver) {
             return Err(format!("engine_defaults has the unknown engine '{driver}'"));
         }
         if default.model.len() > 200 || default.model.chars().any(char::is_control) {
@@ -2121,7 +2109,7 @@ pub fn validate_settings(
                 wf.mode
             ));
         }
-        if !ALLOWED_DRIVERS.contains(&wf.driver.as_str()) {
+        if wf.driver != "compare" && !is_bot_driver(&wf.driver) {
             return Err(format!(
                 "workflow '{id}' has invalid driver '{}' (expected claude, codex, compare, or mock)",
                 wf.driver
@@ -2185,7 +2173,7 @@ pub fn validate_settings(
                 ALLOWED_BOT_AVATARS.join(", ")
             ));
         }
-        if !ALLOWED_BOT_DRIVERS.contains(&bot.driver.as_str()) {
+        if !is_bot_driver(&bot.driver) {
             return Err(format!(
                 "bot '{id}' has invalid driver '{}' (expected claude, codex, or mock)",
                 bot.driver

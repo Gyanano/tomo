@@ -16,6 +16,7 @@
 ### 2. 人只处理需要人的事
 - 检查通过的任务自动合入仓库默认分支。默认只在本地合并；用户按项目打开「合入后自动推送」后，才推送到远程，并且从不强制覆盖。冲突或检查失败时才通知人。
 - 任何中断都要先保留工作区改动，再改变任务状态。
+- 支持 ACP 协议的引擎只在 `crates/ade-harness/engines.json` 里加一行，内核和界面共用这张表，不另写驱动。用真实账号跑通对话和任务后，才把 `tested` 设为 `true`。
 - 不得把内核的英文报错放进「来自 Bot 的提问」。提问卡只承载 Bot 真正提出的问题。
 
 ### 3. 形式化资产冻结
@@ -84,7 +85,7 @@
    - **Bot 资料卡 `BotInfo`（只读资料、模型、置顶、手机连接、折叠的「高级」）和侧边栏专注页 `FocusPage`（整栏阅读和编辑工作偏好、记忆、文件、资料）**：由官方 `Card` + `Collapsible` + `Input` + `Textarea` + `ScrollArea` + `AlertDialog` + `Switch` + `Label` + `Separator` + `Button` + `Tooltip` 组合实现，头像复用已报备实现；
    - **Linear 任务同步 `LinearSync`（按项目开关、标题前缀、团队、同步状态）**：由官方 `Switch` + `Input` + `Select` + `Badge` + `Skeleton` 组合实现；
    - **额度退避链 `FallbackChain`（开关、引擎顺序、恢复时间）**：由官方 `Switch` + `Popover` + `Command` + `Badge` + `Button` + `Tooltip` 组合实现；
-   - **引擎设置列表 `EngineRows`（CLI 和直连 API 各占一行，点开设置密钥、默认模型、思考深度、高级选项）**：由官方 `Accordion` + `Select` + `Input` + `Switch` + `Collapsible` + `Badge` + `Button` + `Label` + `Tooltip` 组合实现，标志为内置的内联 SVG 或 `data:` 小图；
+   - **引擎设置列表 `EngineRows`（CLI 和直连 API 各占一行，点开设置密钥、默认模型、思考深度、高级选项；没装的引擎收在 `MoreEngines` 里）**：由官方 `Accordion` + `Select` + `Input` + `Switch` + `Collapsible` + `Badge` + `Button` + `Label` + `Tooltip` 组合实现，标志为内置的内联 SVG 或 `data:` 小图；
    - **设备配对 `DevicesPane` 和侧栏的远程 Bot `FarBots`（开关、配对码、连接状态、按设备分组）**：由官方 `Switch` + `Input` + `Dialog` + `Textarea` + `AlertDialog` + `Alert` + `Badge` + `Collapsible` + `Button` + `Label` + `Tooltip` 组合实现，头像复用已报备实现；
    - **任务交回的文件 `RunFiles`（文件名、大小、打开、在访达中显示、从另一台设备取回）**：由官方 `Button` + `Tooltip` 组合实现；
    - **成果面板 `ResultPanel` 和成果标记 `ResultBadge`（交付的文件和预览、检查结果、说明、改动）**：由官方 `Button` + `Collapsible` + `Dialog` + `Table` + `Skeleton` + `Tooltip` 组合实现，放在可调宽度的 `Resizable` 侧栏或 `Sheet` 里，代码差异复用 `DiffViewer`；

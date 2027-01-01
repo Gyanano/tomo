@@ -297,6 +297,9 @@ pub enum ChatSystemEvent {
         reason: String,
         detail: String,
         message_ids: Vec<u64>,
+        /// Engine of the Bot at that time.
+        #[serde(default)]
+        driver: String,
     },
     ScheduleStarted {
         name: String,

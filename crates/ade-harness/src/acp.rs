@@ -11,8 +11,35 @@ use crate::driver::{classify_error_event, GenericStreamParser, TurnStreamParser}
 const INITIALIZE: u64 = 1;
 const SESSION: u64 = 2;
 const PROMPT: u64 = 3;
+const SIGN_IN: u64 = 4;
 /// Choices of model and effort count up from here.
 const CHOICE: u64 = 10;
+/// The engine wants a sign-in first.
+const NOT_SIGNED_IN: i64 = -32000;
+
+/// What an engine gets besides the prompt.
+#[derive(Default)]
+pub(crate) struct Extras {
+    /// Ways to sign in that need no browser, best first.
+    pub(crate) auth: &'static [String],
+    /// Command with which the user signs in.
+    pub(crate) login: &'static str,
+    /// MCP servers, as Claude Code reads them from a file.
+    pub(crate) servers: Value,
+}
+
+/// The servers of a file of Claude Code in the form of this protocol.
+fn servers_of(config: &Value, takes_http: bool) -> Value {
+    let pairs = |v: &Value| -> Value {
+        v.as_object().into_iter().flatten().map(|(name, value)| json!({ "name": name, "value": value })).collect()
+    };
+    let all = config["mcpServers"].as_object().into_iter().flatten();
+    all.filter_map(|(name, s)| match s["url"].as_str() {
+        Some(url) => takes_http.then(|| json!({ "type": "http", "name": name, "url": url, "headers": pairs(&s["headers"]) })),
+        None => Some(json!({ "name": name, "command": s["command"], "args": s["args"], "env": pairs(&s["env"]) })),
+    })
+    .collect()
+}
 
 pub(crate) struct AcpTurn {
     work_dir: String,
@@ -32,6 +59,12 @@ pub(crate) struct AcpTurn {
     live: bool,
     done: bool,
     lines: GenericStreamParser,
+    extras: Extras,
+    /// Answer to `initialize`.
+    about: Value,
+    signing_in: bool,
+    /// The engine did or said something.
+    active: bool,
 }
 
 impl AcpTurn {
@@ -41,6 +74,7 @@ impl AcpTurn {
         resume: Option<String>,
         model: Option<String>,
         effort: Option<String>,
+        extras: Extras,
     ) -> Self {
         let model = model.map(|m| ("model", m));
         let effort = effort.map(|e| ("thought_level", e));
@@ -58,6 +92,10 @@ impl AcpTurn {
             live: false,
             done: false,
             lines: GenericStreamParser::default(),
+            extras,
+            about: Value::Null,
+            signing_in: false,
+            active: false,
         };
         turn.request(INITIALIZE, "initialize", initialize());
         turn
@@ -93,22 +131,17 @@ impl AcpTurn {
     fn answered(&mut self, id: u64, result: &Value, events: &mut Vec<ActorEvent>) {
         match id {
             INITIALIZE => {
-                let abilities = &result["agentCapabilities"];
-                let mut params = json!({ "cwd": self.work_dir, "mcpServers": [] });
-                let method = match self.resume.clone() {
-                    None => "session/new",
-                    Some(session) => {
-                        params["sessionId"] = json!(session);
-                        self.session = session;
-                        let resumes = abilities["sessionCapabilities"]["resume"].is_object();
-                        if resumes { "session/resume" } else { "session/load" }
-                    }
-                };
-                self.request(SESSION, method, params);
+                self.about = result.clone();
+                self.open_session();
             }
+            SIGN_IN => self.open_session(),
             PROMPT => {
                 let reason = result["stopReason"].as_str().unwrap_or("end_turn");
                 let fine = matches!(reason, "end_turn" | "max_tokens" | "max_turn_requests");
+                // Some engines stay silent instead of saying that nobody is signed in.
+                if fine && !self.active {
+                    return self.needs_sign_in("The engine gave an empty answer", events);
+                }
                 self.end(if fine { 0 } else { 1 }, format!("the turn ended: {reason}"), events);
             }
             _ => {
@@ -123,6 +156,44 @@ impl AcpTurn {
                 self.choose_or_prompt();
             }
         }
+    }
+
+    fn open_session(&mut self) {
+        let abilities = &self.about["agentCapabilities"];
+        let servers = servers_of(&self.extras.servers, abilities["mcpCapabilities"]["http"] == true);
+        let resumes = abilities["sessionCapabilities"]["resume"].is_object();
+        let mut params = json!({ "cwd": self.work_dir, "mcpServers": servers });
+        let method = match self.resume.clone() {
+            None => "session/new",
+            Some(session) => {
+                params["sessionId"] = json!(session);
+                self.session = session;
+                if resumes { "session/resume" } else { "session/load" }
+            }
+        };
+        self.request(SESSION, method, params);
+    }
+
+    /// Uses a sign-in that the engine has kept. One that opens a browser would wait for nobody.
+    fn sign_in(&mut self) -> bool {
+        let offered: Vec<&str> = self.about["authMethods"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
+        let way = self.extras.auth.iter().find(|a| offered.contains(&a.as_str()));
+        let Some(way) = way.filter(|_| !self.signing_in) else { return false };
+        self.signing_in = true;
+        self.request(SIGN_IN, "authenticate", json!({ "methodId": way }));
+        true
+    }
+
+    fn needs_sign_in(&mut self, why: &str, events: &mut Vec<ActorEvent>) {
+        // A plan without access is refused in the same way, so the words of the engine come first.
+        let why = why.trim_end_matches('.');
+        let words = match self.extras.login {
+            "" => format!("{why}."),
+            login => format!("{why}. If you are not signed in, run `{login}` in a terminal."),
+        };
+        self.flush(events);
+        events.push(ActorEvent::RateLimitedOrOffline { reason: words.clone(), retry_after_ms: None, auth_expired: true });
+        self.end(1, words, events);
     }
 
     /// Sets the next wanted option, and sends the prompt after the last one.
@@ -149,6 +220,10 @@ impl AcpTurn {
 
     fn updated(&mut self, update: &Value, events: &mut Vec<ActorEvent>) {
         let piece = update["content"]["text"].as_str().unwrap_or_default();
+        self.active |= matches!(
+            update["sessionUpdate"].as_str(),
+            Some("agent_message_chunk" | "agent_thought_chunk" | "tool_call" | "tool_call_update" | "plan")
+        );
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" => {
                 if !self.thinking.is_empty() {
@@ -285,6 +360,11 @@ impl TurnStreamParser for AcpTurn {
                 // A refused model or effort is no reason to do nothing.
                 if error.is_object() && id >= CHOICE {
                     self.choose_or_prompt();
+                } else if error["code"] == NOT_SIGNED_IN && self.sign_in() {
+                    // The session is opened again after that.
+                } else if error["code"] == NOT_SIGNED_IN {
+                    let said = error["message"].as_str().unwrap_or("The engine asks for a sign-in").to_string();
+                    self.needs_sign_in(&said, &mut events);
                 } else if error.is_object() {
                     let detail = error["data"].as_str().or(error["data"]["message"].as_str());
                     let said = error["message"].as_str().unwrap_or("unknown error");
@@ -334,7 +414,7 @@ mod tests {
 
     fn turn(resume: Option<&str>, model: Option<&str>, effort: Option<&str>) -> AcpTurn {
         let own = |s: Option<&str>| s.map(str::to_string);
-        AcpTurn::new("/w".into(), "do it".into(), own(resume), own(model), own(effort))
+        AcpTurn::new("/w".into(), "do it".into(), own(resume), own(model), own(effort), Extras::default())
     }
 
     fn sent(turn: &mut AcpTurn) -> Vec<Value> {
@@ -403,6 +483,64 @@ mod tests {
         let (_, events) = t.push_line(r#"{"id":3,"error":{"message":"Internal error","data":"usage limit reached, resets in 2h"}}"#);
         assert!(matches!(&events[0], ActorEvent::RateLimitedOrOffline { retry_after_ms: Some(ms), .. } if *ms > 7_000_000), "{events:?}");
         assert!(matches!(events.last(), Some(ActorEvent::TurnTerminated { exit_code: Some(1), .. })));
+    }
+
+    fn engine(servers: Value) -> AcpTurn {
+        static WAYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        let auth = WAYS.get_or_init(|| vec!["cached_token".to_string()]);
+        AcpTurn::new("/w".into(), "do it".into(), None, None, None, Extras { auth, login: "x login", servers })
+    }
+
+    fn wants_sign_in(events: &[ActorEvent]) -> bool {
+        let told = events.iter().any(|e| matches!(e, ActorEvent::RateLimitedOrOffline { auth_expired: true, reason, .. } if reason.contains("x login")));
+        told && matches!(events.last(), Some(ActorEvent::TurnTerminated { exit_code: Some(1), .. }))
+    }
+
+    #[test]
+    fn a_kept_sign_in_is_used_and_a_browser_is_never_waited_for() {
+        let refused = r#"{"id":2,"error":{"code":-32000,"message":"Authentication required"}}"#;
+        let ready = |way: &str| json!({ "id": 1, "result": { "authMethods": [{ "id": "browser" }, { "id": way }] } }).to_string();
+        let mut t = engine(Value::Null);
+        t.push_line(&ready("cached_token"));
+        sent(&mut t);
+        assert!(t.push_line(refused).1.is_empty());
+        let ask = &sent(&mut t)[0];
+        assert_eq!((&ask["method"], &ask["params"]["methodId"]), (&json!("authenticate"), &json!("cached_token")));
+        t.push_line(r#"{"id":4,"result":{}}"#);
+        assert_eq!(sent(&mut t)[0]["method"], "session/new");
+        assert!(wants_sign_in(&t.push_line(refused).1), "once is enough");
+
+        let mut t = engine(Value::Null);
+        t.push_line(&ready("other"));
+        assert!(wants_sign_in(&t.push_line(refused).1));
+    }
+
+    #[test]
+    fn an_empty_answer_is_no_answer() {
+        let mut t = engine(Value::Null);
+        for line in [READY, r#"{"id":2,"result":{"sessionId":"s"}}"#] {
+            t.push_line(line);
+        }
+        t.push_line(r#"{"method":"session/update","params":{"update":{"sessionUpdate":"session_info_update"}}}"#);
+        assert!(wants_sign_in(&t.push_line(r#"{"id":3,"result":{"stopReason":"end_turn"}}"#).1));
+    }
+
+    #[test]
+    fn servers_go_along_as_far_as_the_engine_takes_them() {
+        let servers = json!({ "mcpServers": {
+            "local": { "command": "node", "args": ["a.js"], "env": { "K": "v" } },
+            "web": { "type": "http", "url": "https://x/mcp", "headers": { "A": "b" } },
+        } });
+        for http in [true, false] {
+            let mut t = engine(servers.clone());
+            t.push_line(&json!({ "id": 1, "result": { "agentCapabilities": { "mcpCapabilities": { "http": http } } } }).to_string());
+            let given = sent(&mut t)[1]["params"]["mcpServers"].clone();
+            let mut want = vec![json!({ "name": "local", "command": "node", "args": ["a.js"], "env": [{ "name": "K", "value": "v" }] })];
+            if http {
+                want.push(json!({ "type": "http", "name": "web", "url": "https://x/mcp", "headers": [{ "name": "A", "value": "b" }] }));
+            }
+            assert_eq!(given, json!(want));
+        }
     }
 
     #[test]

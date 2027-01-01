@@ -1,3 +1,4 @@
+import { acpEngine } from "./engines";
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
 
@@ -176,12 +177,12 @@ export function driverLabel(driver: string): string {
   if (d === "pi") return "Pi";
   if (d === "dsh") return "DeepSeek Harness";
   if (d === "mock") return "Mock";
-  return driver || "Unknown";
+  return acpEngine(d)?.name ?? (driver || "Unknown");
 }
 
 export function extractAttemptDriverFromLogs(logs: string[]): string | null {
   for (const line of logs) {
-    const m = line.match(/driver[=:\s]+(claude|codex|agy|opencode|pi|dsh|mock)/i);
+    const m = line.match(/driver[=:\s]+([a-z_]+)/i);
     if (m) return m[1].toLowerCase();
   }
   return null;

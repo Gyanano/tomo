@@ -210,7 +210,7 @@ pub(super) fn engine_name(driver: &str) -> &str {
         "anthropic_api" => "Anthropic API",
         "gemini_api" => "Gemini API",
         "deepseek_api" => "DeepSeek API",
-        other => other,
+        other => ade_harness::acp_engine(other).map_or(other, |e| &e.name),
     }
 }
 
@@ -316,6 +316,7 @@ async fn store_answer(
                 reason: "failed".to_string(),
                 detail: String::new(),
                 message_ids: message_ids.to_vec(),
+                driver: canonical_driver_id(&bot.driver).to_string(),
             },
             String::new(),
             now_ms(),
@@ -328,6 +329,7 @@ async fn store_answer(
                 reason: e.reason.to_string(),
                 detail: e.detail,
                 message_ids: message_ids.to_vec(),
+                driver: canonical_driver_id(&bot.driver).to_string(),
             },
             String::new(),
             now_ms(),
@@ -695,7 +697,8 @@ impl Run<'_> {
             "TOMO_BOT_HOME".to_string(),
             context.dir.to_string_lossy().into_owned(),
         );
-        let uses_mcp = is_api || driver == "claude";
+        // Codex keeps to the helper, with which it was tried out.
+        let uses_mcp = is_api || (driver != "codex" && ade_harness::takes_mcp_servers(&driver));
         if uses_mcp {
             specs.push(McpServerSpec {
                 id: ade_harness::TEAM_SERVER_ID.to_string(),
@@ -715,7 +718,7 @@ impl Run<'_> {
         }
         let mut mcp_config_path = None;
         let mut _mcp_guard = None;
-        if driver == "claude" || (driver == "codex" && !specs.is_empty()) {
+        if ade_harness::takes_mcp_servers(&driver) && !specs.is_empty() {
             let path = std::env::temp_dir().join(format!(
                 "tomo-mcp-{}-main-{}.json",
                 std::process::id(),

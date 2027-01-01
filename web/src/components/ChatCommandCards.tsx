@@ -23,6 +23,7 @@ import type {
   ReasoningEffort,
   UserSettings,
 } from "@/lib/types";
+import { loginCommand } from "@/lib/engines";
 import { translateDriver, useI18n, type TranslationKey } from "@/lib/i18n";
 import { formatMoment, formatScheduleKind } from "@/lib/humanize";
 import {
@@ -222,6 +223,8 @@ export const SystemEventCard = memo(function SystemEventCard({
       );
     case "turn_failed": {
       const reason = TURN_FAILED_LABELS[event.reason] ?? "chat.turnFailed";
+      const driver = event.driver ?? "";
+      const command = event.reason === "auth_expired" ? loginCommand(driver) : undefined;
       return (
         <Card
           data-testid={`system-event-${message.id}`}
@@ -229,7 +232,10 @@ export const SystemEventCard = memo(function SystemEventCard({
         >
           <div className="flex flex-wrap items-center gap-2">
             <WarningCircle className="h-3.5 w-3.5 shrink-0 text-status-warn" weight="fill" />
-            <span className="min-w-0 flex-1 text-fg">{t(reason)}</span>
+            <span className="min-w-0 flex-1 text-fg">
+              {t(reason, { engine: driver ? translateDriver(t, driver) : t("chat.theEngine") })}
+              {command && ` ${t("chat.turnSignIn", { command })}`}
+            </span>
             {onRetry && (
               <Button
                 variant="outline"

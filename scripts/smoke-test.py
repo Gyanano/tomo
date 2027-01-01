@@ -111,6 +111,35 @@ async function tool(name, args_) {
 })().catch((e) => { console.error(e); process.exit(3); });
 """
 
+# An engine that speaks the Agent Client Protocol. Under the name of Grok nobody is signed in.
+ACP = r"""#!/usr/bin/env node
+const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\n");
+let servers = [];
+async function ask(text) {
+  const { url, headers } = servers.find((s) => s.name === "tomo-worker-bridge");
+  const answer = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream", ...Object.fromEntries(headers.map((h) => [h.name, h.value])) },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "list_projects", arguments: {} } }),
+  });
+  return `${text.trim().split("\n").pop()}，${(await answer.text()).includes("演示") ? "看到了项目" : "没看到项目"}`;
+}
+require("readline").createInterface({ input: process.stdin }).on("line", async (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") return send({ id, result: { protocolVersion: 1, authMethods: [{ id: "browser" }], agentCapabilities: { mcpCapabilities: { http: true } } } });
+  if (method === "session/new") {
+    if (process.argv.includes("stdio")) return send({ id, error: { code: -32000, message: "Authentication required" } });
+    servers = params.mcpServers;
+    return send({ id, result: { sessionId: "acp-1" } });
+  }
+  if (method === "session/prompt") {
+    const text = await ask(params.prompt[0].text);
+    send({ method: "session/update", params: { sessionId: "acp-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+    send({ id, result: { stopReason: "end_turn" } });
+  }
+});
+"""
+
 failures = []
 
 
@@ -223,7 +252,7 @@ git("checkout", "--", ".")
 
 package = ROOT / "engine"
 package.mkdir()
-(package / "package.json").write_text(json.dumps({"name": "smoke-engine", "version": "1.0.0", "bin": {"claude": "cli.js"}}))
+(package / "package.json").write_text(json.dumps({"name": "smoke-engine", "version": "1.0.0", "bin": {"claude": "cli.js", "omp": "acp.js", "grok": "acp.js"}}))
 PIXEL = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 PLUGIN = ROOT / "插件 drinks"
 for name, text in {
@@ -237,6 +266,7 @@ for name, text in {
     (PLUGIN / name).write_text(text, "utf-8", newline="\n")
 code = ENGINE.replace('"PIXEL"', json.dumps(base64.b64encode(PIXEL).decode())).replace("PROJECT", json.dumps(str(REPO))).replace("STRAY", json.dumps(str(STRAY)))
 (package / "cli.js").write_text(code, "utf-8", newline="\n")
+(package / "acp.js").write_text(ACP, "utf-8", newline="\n")
 prefix = ROOT / "npm"
 prefix.mkdir()
 subprocess.run([shutil.which("npm"), "install", "-g", "--offline", "--prefix", str(prefix), str(package)], check=True, stdout=subprocess.DEVNULL)
@@ -279,6 +309,19 @@ try:
     check("an installed plugin reaches the Bot with its skill and its server", "没有" in before and "技能 greet 可读，连接器 drinks-bar 答：好茶" in after, before[-80:] + " / " + after[-200:])
     server("PUT", "/api/v1/plugins/drinks", {"enabled": False})
     check("a plugin that is off is gone", "没有" in server.say("看插件"))
+
+    def use(driver):
+        now = server("GET", "/api/v1/query/settings")["settings"]
+        now["bots"][0]["driver"] = driver
+        return server("PUT", "/api/v1/arbiter/settings", now).get("error")
+    check("an engine from the table can be chosen", use("omp") is None)
+    answer = server.say("你是谁")
+    check("it answers over ACP and uses the tools of TOMO", answer.endswith("你是谁，看到了项目"), answer[-200:])
+    use("grok")
+    server.say("在吗")
+    told = server.state()["messages"][CHANNEL][-1].get("system_event") or {}
+    check("without a sign-in it says what to run", told.get("reason") == "auth_expired" and "grok login" in told["detail"] and told.get("driver") == "grok", str(told))
+    use("claude")
 
     print("      ", server.say("审一审")[-120:])
     reviews = server("GET", "/api/v1/reviews")["reviews"]

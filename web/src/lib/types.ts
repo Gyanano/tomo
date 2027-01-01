@@ -940,6 +940,8 @@ export type ChatSystemEvent =
         | string;
       detail: string;
       message_ids: number[];
+      /** Engine of the Bot at that time. */
+      driver?: string;
     }
   | { kind: "plan_started"; title: string }
   | { kind: "engine_switched"; from: string; to: string; until_ms: number; exact: boolean }
@@ -1361,6 +1363,9 @@ export interface EngineDefault {
   reasoning_effort: "" | ReasoningEffort;
 }
 
+/** An engine of `crates/ade-harness/engines.json`. */
+export type AcpDriverId = string & { readonly acp?: never };
+
 export type DriverChoice =
   | "claude"
   | "codex"
@@ -1368,6 +1373,7 @@ export type DriverChoice =
   | "opencode"
   | "pi"
   | "dsh"
+  | AcpDriverId
   | DirectApiDriverId
   | "compare"
   | "mock";
@@ -1379,6 +1385,7 @@ export type ReviewDriverChoice =
   | "opencode"
   | "pi"
   | "dsh"
+  | AcpDriverId
   | DirectApiDriverId
   | "mock";
 export type SandboxChoice = "native" | "local";
@@ -1796,6 +1803,8 @@ export interface UserSettings {
   opencode_bin?: string;
   pi_bin?: string;
   dsh_bin?: string;
+  /** Programs of the engines in `engines.json`, where the user set one. */
+  engine_bins?: Record<string, string>;
   /** Model and thinking of an engine for Bots that choose none. */
   engine_defaults?: Record<string, EngineDefault>;
   /** Folders of the projects that are pushed to `origin` after a merge. */
