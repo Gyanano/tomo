@@ -1809,6 +1809,7 @@ export const en = {
   "phone.tasks": "Tasks",
   "phone.computers": "Computers: {on} of {all} connected",
   "phone.needsYou": "Needs you · {count}",
+  "phone.allNeeds": "Show all {count}",
   "phone.working": "In progress",
   "phone.planned": "Planned",
   "phone.ended": "Recently ended",

@@ -710,7 +710,7 @@ export function Sidebar({
               }
               className={cn(
                 "group/ch relative flex select-none items-center gap-2 border transition-colors",
-                pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-md px-2 py-1.5",
+                pinnedCard ? "rounded-lg px-2.5 py-2" : "rounded-lg px-2.5 py-1.5",
                 isDragging && "opacity-45",
                 selected
                   ? "border-transparent bg-sidebar-accent text-fg"
@@ -725,53 +725,53 @@ export function Sidebar({
                   onSelectChannel?.(cid);
                 }}
                 className={cn(
-                  "h-auto min-w-0 flex-1 items-center justify-start whitespace-normal p-0 text-left flex pr-7",
-                  pinnedCard ? "gap-2.5" : "gap-2",
+                  "flex h-auto min-w-0 flex-1 items-center justify-start gap-2.5 whitespace-normal p-0 text-left",
                 )}
               >
                 <div className="relative flex shrink-0">
-                  {row.renderAvatar(pinnedCard ? 26 : 24)}
-                  {badgeCount > 0 && (
-                    <span
-                      data-testid={row.badgeTestId}
-                      className="absolute -right-1 -top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-status-warn px-1 font-mono text-[9px] font-semibold leading-none text-black ring-2 ring-bg-surface tabular-nums"
-                    >
-                      {badgeCount > 99 ? "99+" : badgeCount}
-                    </span>
-                  )}
+                  {row.renderAvatar(32)}
                   <span
                     role="img"
                     aria-label={dotLabel}
                     title={dotLabel}
                     className={cn(
-                      "absolute bottom-0 right-0 h-1.5 w-1.5 rounded-full ring-[1.5px] ring-bg-surface",
+                      "absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-bg-surface",
                       dotClass,
                     )}
                   />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5">
                     <span
                       className={cn(
-                        "truncate text-xs text-fg",
+                        "truncate text-[13px] text-fg",
                         pinnedCard ? "font-semibold" : "font-medium",
                       )}
                     >
                       {row.name}
                     </span>
-                    {!pinnedCard && last ? (
-                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle transition-opacity group-hover/ch:opacity-0">
+                    {isPinned && <PushPin weight="fill" aria-hidden className="h-2.5 w-2.5 shrink-0 text-fg-subtle" />}
+                    {last ? (
+                      <span className="ml-auto shrink-0 text-[10px] tabular-nums text-fg-subtle transition-opacity group-hover/ch:opacity-0">
                         {formatRelativeTime(last.created_at_ms, t)}
                       </span>
                     ) : null}
                   </div>
-                  <div className="truncate text-[10px] text-fg-subtle">
-                    {row.subtitle}
+                  <div className="mt-0.5 flex h-4 items-center gap-1.5">
+                    <span className="min-w-0 flex-1 truncate text-[11px] font-normal text-fg-subtle">{row.subtitle}</span>
+                    {badgeCount > 0 && (
+                      <span
+                        data-testid={row.badgeTestId}
+                        className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-status-warn px-1 text-[10px] font-semibold leading-none tabular-nums text-black"
+                      >
+                        {badgeCount > 99 ? "99+" : badgeCount}
+                      </span>
+                    )}
                   </div>
                 </div>
               </Button>
 
-              <div className="pointer-events-none absolute inset-y-0 right-1.5 flex shrink-0 items-center">
+              <div className="pointer-events-none absolute right-1.5 top-1 flex shrink-0 items-center">
                 <Tip label={pinLabel} side="right">
                   <Button
                     data-no-dnd
@@ -786,9 +786,7 @@ export function Sidebar({
                     }}
                     className={cn(
                       "pointer-events-auto h-6 w-6 shrink-0 text-fg-subtle transition-opacity hover:text-fg",
-                      isPinned
-                        ? "opacity-80 group-hover/ch:opacity-100"
-                        : "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
+                      "opacity-0 group-hover/ch:opacity-100 focus-visible:opacity-100",
                     )}
                     aria-label={pinLabel}
                   >

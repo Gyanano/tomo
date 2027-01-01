@@ -74,7 +74,7 @@ export function DevicesSheet({ open, computers, onClose, onPair }: {
               <AlertDialogTitle className="text-lg">{t("devices.unpairTitle", { name: leaving?.name ?? "" })}</AlertDialogTitle>
               <AlertDialogDescription className="text-[15px]">{t("phone.unpairHint")}</AlertDialogDescription>
             </AlertDialogHeader>
-            <AlertDialogFooter className="gap-2">
+            <AlertDialogFooter className="flex-row gap-2.5">
               <AlertDialogCancel className="h-12 flex-1 rounded-xl text-[15px]">{t("common.cancel")}</AlertDialogCancel>
               <AlertDialogAction
                 className="h-12 flex-1 rounded-xl text-[15px]"

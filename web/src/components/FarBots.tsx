@@ -70,7 +70,7 @@ export function FarBots({ chatState, query, activeChannelId, onSelect }: {
                 data-testid={`far-bot-${bot.id}`}
                 onClick={() => onSelect(channel)}
                 className={cn(
-                  "flex h-auto w-full items-center justify-start gap-2 rounded-md px-2 py-1.5 text-left font-normal",
+                  "flex h-auto w-full items-center justify-start gap-2.5 rounded-lg px-2.5 py-1.5 text-left font-normal",
                   channel === activeChannelId
                     ? "bg-sidebar-accent text-fg"
                     : "text-fg-muted hover:bg-bg-hover hover:text-fg",
@@ -78,11 +78,11 @@ export function FarBots({ chatState, query, activeChannelId, onSelect }: {
                 )}
               >
                 <span className="relative flex shrink-0">
-                  <BotAvatar avatar={bot.avatar} size={24} />
+                  <BotAvatar avatar={bot.avatar} size={32} />
                   {online && (
                     <span
                       className={cn(
-                        "absolute bottom-0 right-0 h-1.5 w-1.5 rounded-full ring-[1.5px] ring-bg-surface",
+                        "absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full ring-2 ring-bg-surface",
                         live ? "bg-status-ok" : "bg-fg-subtle/50",
                       )}
                     />
@@ -90,14 +90,14 @@ export function FarBots({ chatState, query, activeChannelId, onSelect }: {
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center justify-between gap-1.5">
-                    <span className="truncate text-xs font-medium text-fg">{bot.name}</span>
+                    <span className="truncate text-[13px] font-medium text-fg">{bot.name}</span>
                     {last && (
-                      <span className="shrink-0 font-mono text-[10px] tabular-nums text-fg-subtle">
+                      <span className="shrink-0 text-[10px] tabular-nums text-fg-subtle">
                         {formatRelativeTime(last.created_at_ms, t)}
                       </span>
                     )}
                   </span>
-                  <span className="block truncate text-[10px] text-fg-subtle">
+                  <span className="mt-0.5 block h-4 truncate text-[11px] text-fg-subtle">
                     {last ? stripMarkdown(last.content.slice(0, 200)) : bot.role}
                   </span>
                 </span>

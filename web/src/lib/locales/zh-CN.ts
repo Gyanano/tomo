@@ -1786,6 +1786,7 @@ export const zhCN: Messages = {
   "phone.tasks": "任务",
   "phone.computers": "电脑：{all} 台里连着 {on} 台",
   "phone.needsYou": "需要你 · {count}",
+  "phone.allNeeds": "查看全部 {count} 件",
   "phone.working": "进行中",
   "phone.planned": "计划中",
   "phone.ended": "最近结束",

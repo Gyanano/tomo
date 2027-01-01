@@ -233,7 +233,7 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
         {question && <Asked question={question} disabled={disabled} sandboxed={look?.sandboxed ?? true} onDecide={act} />}
         {stopped && (
           <Note tone="warn" title={humanizeInterruptionReason(t, stopped.reason)}>
-            {t(stopped.unclear ? "phone.unclear" : stopped.dirty ? "phone.keptChanges" : "phone.noChanges")}
+            {t(stopped.unclear ? "phone.unclear" : stopped.dirty || result?.changed.length ? "phone.keptChanges" : "phone.noChanges")}
           </Note>
         )}
         {waits && <Note tone="warn" title={t("phone.waitsTitle")}>{t(run.reason === "untrusted" ? "phone.waitsUntrusted" : run.reason === "checks" ? "phone.waitsChecks" : run.reason === "conflict" ? "phone.waitsConflict" : "phone.waitsReview")}</Note>}
@@ -346,7 +346,7 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
             <AlertDialogTitle className="text-lg">{sure?.title}</AlertDialogTitle>
             <AlertDialogDescription className="text-[15px] leading-relaxed">{sure?.words}</AlertDialogDescription>
           </AlertDialogHeader>
-          <AlertDialogFooter className="gap-2">
+          <AlertDialogFooter className="flex-row gap-2.5">
             <AlertDialogCancel className="h-12 flex-1 rounded-xl text-[15px]">{t("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction className="h-12 flex-1 rounded-xl text-[15px]" onClick={() => sure && void act(sure.decision)}>
               {sure?.yes}

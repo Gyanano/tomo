@@ -27,6 +27,9 @@ interface Task {
   run: OpenRun;
 }
 
+/** More than these would push the Bots out of sight. All of them are under the tasks. */
+const SHOWN_NEEDS = 3;
+
 /** What needs the user: tasks that wait for an answer. One without quota goes on by itself. */
 const needsUser = ({ run }: Task) => run.status === "needs_you" && !run.reason?.startsWith("quota:");
 
@@ -99,9 +102,16 @@ export function HomePage({ computers, tab, onTab, onChat, onRun, onDevices }: {
         {needs.length > 0 && (
           <Group title={t("phone.needsYou", { count: needs.length })}>
             <ul className="mx-4 overflow-hidden rounded-2xl bg-bg-elevated">
-              {needs.map((task) => (
+              {(tab === "tasks" ? needs : needs.slice(0, SHOWN_NEEDS)).map((task) => (
                 <NeedRow key={chatKey(task.computer.id, String(task.run.id))} task={task} onOpen={onRun} />
               ))}
+              {tab === "chats" && needs.length > SHOWN_NEEDS && (
+                <li>
+                  <Button variant="ghost" onClick={() => onTab("tasks")} className="h-12 w-full rounded-none text-[15px]">
+                    {t("phone.allNeeds", { count: needs.length })}
+                  </Button>
+                </li>
+              )}
             </ul>
           </Group>
         )}
@@ -110,10 +120,10 @@ export function HomePage({ computers, tab, onTab, onChat, onRun, onDevices }: {
             {rows.map((row) => (
               <ChatRow key={chatKey(row.computer.id, row.channel)} row={row} several={several} onOpen={onChat} />
             ))}
-            {rows.length === 0 && <Empty>{t("phone.noBots")}</Empty>}
+            {rows.length === 0 && !allAway && <Empty>{t(online > 0 ? "phone.noBots" : "phone.connectingShort")}</Empty>}
           </ul>
         ) : (
-          <TaskList tasks={tasks.filter((task) => !needsUser(task))} computers={computers} empty={needs.length === 0} onOpen={onRun} />
+          <TaskList connected={online > 0} tasks={tasks.filter((task) => !needsUser(task))} computers={computers} empty={needs.length === 0} onOpen={onRun} />
         )}
       </main>
       <nav className="flex shrink-0 gap-2 border-t border-border/70 bg-bg-base px-6 py-1.5">
@@ -248,7 +258,8 @@ function ChatRow({ row, several, onOpen }: { row: Row; several: boolean; onOpen:
   );
 }
 
-function TaskList({ tasks, computers, empty, onOpen }: {
+function TaskList({ connected, tasks, computers, empty, onOpen }: {
+  connected: boolean;
   tasks: Task[];
   computers: Computer[];
   empty: boolean;
@@ -265,7 +276,7 @@ function TaskList({ tasks, computers, empty, onOpen }: {
     )
     .sort((a, b) => b.run.updated_at_ms - a.run.updated_at_ms)
     .slice(0, 20);
-  if (empty && tasks.length + plans.length + done.length === 0) return <Empty>{t("phone.noTasks")}</Empty>;
+  if (empty && tasks.length + plans.length + done.length === 0) return connected ? <Empty>{t("phone.noTasks")}</Empty> : null;
   const list = (all: Task[]) => (
     <ul>
       {all.map((task) => (

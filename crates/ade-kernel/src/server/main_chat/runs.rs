@@ -304,6 +304,7 @@ async fn state_of(pool: &RepoPool, run: &TaskRun) -> Option<Snapshot> {
     }
     let entry = pool.get_mounted(&run.repo_path).await?;
     let mut snap = snapshot(&entry.state, run.attempt_id).await?;
+    remember_reason(&mut snap, &run.told);
     let kept = crate::server::parcels_of(&pool.settings_path);
     let key = run.result_key();
     snap.files = kept.list(&key).iter().map(|i| FileView::new(&kept, &key, i)).collect();
@@ -311,6 +312,19 @@ async fn state_of(pool: &RepoPool, run: &TaskRun) -> Option<Snapshot> {
         snap.checked = results::mark(&kept, &key).checked;
     }
     Some(snap)
+}
+
+/// A project forgets on a restart why it did not take a result. What the user was told still says
+/// it, unless the task went on since then.
+fn remember_reason(snap: &mut Snapshot, told: &str) {
+    let Some(revision) = snap.news.strip_prefix("review").filter(|_| snap.reason.as_deref() == Some("review")) else {
+        return;
+    };
+    let known = ["checks", "conflict", "merge", "untrusted"];
+    if let Some(why) = told.strip_suffix(revision).and_then(|why| known.iter().find(|k| **k == why)) {
+        snap.reason = Some(why.to_string());
+        snap.news = told.to_string();
+    }
 }
 
 /// Closing words of a task, wherever it ran.
@@ -336,6 +350,14 @@ pub(super) async fn abort(pool: &RepoPool, run: &TaskRun, reason: &str) -> Resul
 
 /// A longer wait for quota is told to the user.
 const LONG_WAIT_MS: u64 = 20 * 60 * 1000;
+
+/// A due task is taken up within seconds. One that still lies there after this stays there.
+const OVERDUE_MS: u64 = 60_000;
+
+/// Whether an interrupted task waits for the user, because TOMO does not go on with it by itself.
+fn needs_a_push(reason: InterruptionReason, tries_left: u32, due_ms: u64, now: u64) -> bool {
+    !resumes_on_its_own(reason) || (tries_left == 0 && reason != InterruptionReason::RateLimited) || now > due_ms + OVERDUE_MS
+}
 
 pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapshot> {
     let aid = AttemptId(attempt_id);
@@ -374,7 +396,7 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
         RunStatus::Working
     } else if let Some(f) = interruption {
         let wait = f.not_before_ms.saturating_sub(now_ms());
-        if !resumes_on_its_own(f.observed.normalized_reason) {
+        if needs_a_push(f.observed.normalized_reason, k.automatic_resumes_left(aid), f.not_before_ms, now_ms()) {
             reason = Some("interrupted".to_string());
             news = format!("i{}", f.interruption_id.0);
             RunStatus::NeedsYou
@@ -1083,4 +1105,34 @@ pub(crate) async fn start_scheduled_task(
     drop(data);
     main.changed();
     Ok((work_item, message.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_task_that_nobody_takes_up_needs_the_user() {
+        use InterruptionReason::{AuthExpired, DriverExited, RateLimited};
+        assert!(!needs_a_push(DriverExited, 2, 1_000, 2_000));
+        assert!(needs_a_push(DriverExited, 0, 9_000, 2_000), "it was tried often enough");
+        assert!(needs_a_push(DriverExited, 2, 1_000, 90_000), "TOMO does not do it");
+        assert!(needs_a_push(AuthExpired, 2, 9_000, 2_000));
+        // The quota comes back, however often that took.
+        assert!(!needs_a_push(RateLimited, 0, 9_000, 2_000));
+    }
+
+    #[test]
+    fn a_restart_does_not_change_why_a_task_waits() {
+        let after = |told: &str| {
+            let mut snap = Snapshot { status: RunStatus::NeedsYou, reason: Some("review".into()), news: "review12".into(), ..Snapshot::working() };
+            remember_reason(&mut snap, told);
+            (snap.reason.unwrap(), snap.news)
+        };
+        assert_eq!(after("conflict12"), ("conflict".into(), "conflict12".into()));
+        // It went on since then, or there was nothing to remember.
+        assert_eq!(after("conflict2"), ("review".into(), "review12".into()));
+        assert_eq!(after("conflict9"), ("review".into(), "review12".into()));
+        assert_eq!(after(""), ("review".into(), "review12".into()));
+    }
 }

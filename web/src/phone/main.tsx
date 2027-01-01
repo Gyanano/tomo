@@ -16,9 +16,9 @@ const paint = () => {
 paint();
 dark.addEventListener("change", paint);
 
-document.addEventListener("visibilitychange", () => {
-  void grant({ do: "wake", awake: document.visibilityState === "visible" }).catch(() => undefined);
-});
+const wake = () => void grant({ do: "wake", awake: document.visibilityState === "visible" }).catch(() => undefined);
+wake();
+document.addEventListener("visibilitychange", wake);
 void follow();
 
 // The bars of the system lie over the page. The keyboard takes the place of the lower one.
