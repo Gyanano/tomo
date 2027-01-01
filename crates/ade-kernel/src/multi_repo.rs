@@ -25,7 +25,7 @@ use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
 use crate::server::main_chat::{self, MainChats};
 use crate::server::{
-    plugins, results, reviews,
+    connect, plugins, results, reviews,
     build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
 use crate::settings::{
@@ -1912,6 +1912,11 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             "/api/v1/messengers/{kind}/{bot_id}/login/code",
             post(main_chat::im::send_code),
         )
+        .route("/api/v1/connections", get(connect::list).post(connect::start))
+        .route("/api/v1/connections/{id}", put(connect::change).delete(connect::remove))
+        .route("/api/v1/connections/{id}/sign-in", post(connect::open_again).delete(connect::give_up))
+        .route("/api/v1/internal/connect/{token}/{id}", axum::routing::any(connect::pass_on))
+        .route("/api/v1/internal/services/{token}/service", post(connect::service))
         .route(
             "/api/v1/internal/main/{token}/mcp",
             post(main_chat::main_chat_mcp_route),

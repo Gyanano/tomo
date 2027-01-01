@@ -3581,6 +3581,7 @@ export function App() {
                 hasToken={hasToken}
                 bots={getEnabledBots(settings)}
                 onOpenReview={openReview}
+                onOpenConnectors={() => openSettings("connectors")}
                 onChanged={() => void refreshChatState()}
               />
             )}

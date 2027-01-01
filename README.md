@@ -69,6 +69,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Cards in the chat**: When you have to choose, compare or see how several things stand, a Bot shows a card. Pick, then send. It works on the phone and on another computer too; in Feishu and WeChat you answer with a number.
 - **Keeps improving**: Say that something is too slow, and a Bot measures it first and proposes a goal in numbers for you to confirm. Then it tries one idea after the other while Tomo measures: what helps stays, the rest is put back. The task card shows the curve and every try.
 - **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
+- **Connectors**: Sign in to services such as Notion, Linear, Jira, Sentry or Supabase in the settings. One sign-in serves the Bots of every engine, or only the Bots you choose. It stays on your computer, and the AI engines never see it. Bots look things up freely. They publish, share or delete only when you asked for it, and ask you first otherwise.
 - **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
 - **Schedules**: Let a Bot work daily, weekly or at an interval.
 - **Plugins**: The format is that of Claude Code. Add one from a folder, a Git address or the plugins you already have in Claude Code. Its skills work with every engine, its MCP servers with Claude Code, Codex and direct APIs, for all Bots or only some. You see what it would run before it is installed.

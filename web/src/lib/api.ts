@@ -1,4 +1,5 @@
 import type {
+  ConnectionsView,
   DevicesView,
   EngineLimit,
   EngineModel,
@@ -1679,6 +1680,38 @@ export function changePlugin(
 
 export function removePlugin(token: string | null, name: string): Promise<{ ok: boolean }> {
   return deleteJson(`/api/v1/plugins/${encodeURIComponent(name)}`, token, null);
+}
+
+export function fetchConnections(token: string | null): Promise<ConnectionsView> {
+  return getJson("/api/v1/connections", undefined, token, null);
+}
+
+/** Connects a service. Without a key the user signs in to it in the browser. */
+export function startConnection(
+  token: string | null,
+  service: { name: string; url: string; key?: string },
+): Promise<ConnectionsView> {
+  return postJson("/api/v1/connections", token, service, null);
+}
+
+export function changeConnection(
+  token: string | null,
+  id: string,
+  change: { enabled?: boolean; bots?: string[] },
+): Promise<ConnectionsView> {
+  return putJson(`/api/v1/connections/${encodeURIComponent(id)}`, token, change, null);
+}
+
+export function removeConnection(token: string | null, id: string): Promise<ConnectionsView> {
+  return deleteJson(`/api/v1/connections/${encodeURIComponent(id)}`, token, null);
+}
+
+export function reopenSignIn(token: string | null, id: string): Promise<ConnectionsView> {
+  return postJson(`/api/v1/connections/${encodeURIComponent(id)}/sign-in`, token, {}, null);
+}
+
+export function giveUpSignIn(token: string | null, id: string): Promise<ConnectionsView> {
+  return deleteJson(`/api/v1/connections/${encodeURIComponent(id)}/sign-in`, token, null);
 }
 
 export function fetchReviews(token: string | null): Promise<{ reviews: Review[] }> {

@@ -1057,7 +1057,7 @@ export interface PluginContent {
     runs: string;
     /** Environment variables that are not set. */
     needs: string[];
-    /** It wants the user to sign in, which Tomo cannot do. */
+    /** It wants the user to sign in, which a connector of the same address does. */
     signs_in: boolean;
   }>;
   /** Parts that have no effect in Tomo. */
@@ -1071,6 +1071,50 @@ export interface InstalledPlugin extends PluginContent {
   /** Bots that have it. Empty means all. */
   bots: string[];
   from: string;
+}
+
+/** A service that the user signed in to, for the Bots. */
+export interface Connection {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  /** Bots that may use it. Empty means all. */
+  bots: string[];
+  connected_at_ms: number;
+  tools: number;
+  access: "open" | "key" | "sign_in";
+  sign_in_again: boolean;
+}
+
+export type ConnectProblem =
+  | "unreachable"
+  | "no_registration"
+  | "untrusted"
+  | "denied"
+  | "expired"
+  | "refused";
+
+export type SignInStep = { name: string; url: string } & (
+  | { step: "asking" }
+  | { step: "waiting"; page: string }
+  | { step: "failed"; problem: ConnectProblem }
+);
+
+/** A service that Tomo offers to connect. */
+export interface Service {
+  id: string;
+  name: string;
+  url: string;
+  group: "work" | "code" | "host";
+  /** It takes no new apps by itself, so the user makes a key there. */
+  key?: boolean;
+}
+
+export interface ConnectionsView {
+  services: Service[];
+  connections: Connection[];
+  sign_ins: Record<string, SignInStep>;
 }
 
 export interface PluginOffer {

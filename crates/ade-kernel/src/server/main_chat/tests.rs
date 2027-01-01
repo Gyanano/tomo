@@ -6,8 +6,8 @@ use tower::ServiceExt;
 
 const PORT: u16 = crate::server::tests::TEST_PORT;
 
-pub(super) struct Fixture {
-    pub(super) pool: RepoPool,
+pub(in crate::server) struct Fixture {
+    pub(in crate::server) pool: RepoPool,
     app: Router,
     pub(super) projects: Vec<PathBuf>,
     _tmp: tempfile::TempDir,
@@ -35,7 +35,7 @@ fn mock_bot(id: &str, name: &str) -> BotProfile {
 }
 
 /// Two open projects that share their folder name, and two Bots without a real engine.
-pub(super) async fn fixture() -> Fixture {
+pub(in crate::server) async fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let settings = UserSettings {
         bots: vec![mock_bot("bot-a", "Ann"), mock_bot("bot-b", "Ben")],
@@ -78,7 +78,7 @@ pub(super) async fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    pub(super) async fn call(&self, method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+    pub(in crate::server) async fn call(&self, method: &str, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
         let req = axum::http::Request::builder()
             .method(method)
             .uri(uri)

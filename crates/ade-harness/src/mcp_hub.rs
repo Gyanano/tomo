@@ -465,7 +465,12 @@ async fn http_jsonrpc(
     auto_system_proxy: bool,
     proxy_overrides: &BTreeMap<String, String>,
 ) -> Result<(Value, Option<String>), String> {
-    let client = build_http_client(timeout, auto_system_proxy, proxy_overrides)?;
+    // A proxy of the user has no way to this computer.
+    let here = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"].iter().any(|h| spec.url.trim().starts_with(h));
+    let client = match here {
+        true => build_http_client(timeout, false, &BTreeMap::new())?,
+        false => build_http_client(timeout, auto_system_proxy, proxy_overrides)?,
+    };
     let mut req = client
         .post(spec.url.trim())
         .header("content-type", "application/json")
@@ -479,7 +484,7 @@ async fn http_jsonrpc(
     for (k, v) in headers(&spec.env) {
         req = req.header(k, v);
     }
-    let resp = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format!("MCP HTTP request failed: {e}"))?;
@@ -489,10 +494,23 @@ async fn http_jsonrpc(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| format!("MCP HTTP read failed: {e}"))?;
+    let streams = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("text/event-stream"));
+    let mut raw = Vec::new();
+    while let Some(part) = resp.chunk().await.map_err(|e| format!("MCP HTTP read failed: {e}"))? {
+        raw.extend_from_slice(&part);
+        // Some servers keep the stream open after the answer.
+        if streams && raw.ends_with(b"\n") {
+            let answer = parse_json_or_sse_response(&String::from_utf8_lossy(&raw), expected_id);
+            if let Ok(answer) = answer {
+                return Ok((answer, next_sid));
+            }
+        }
+    }
+    let body = String::from_utf8_lossy(&raw);
     if !status.is_success() {
         return Err(format!(
             "MCP HTTP {status}: {}",
@@ -572,6 +590,16 @@ pub async fn probe_mcp_server(
                 proxy_overrides,
             )
             .await?;
+            let _ = http_jsonrpc(
+                spec,
+                &initialized_notification(),
+                0,
+                sid.as_deref(),
+                timeout,
+                auto_system_proxy,
+                proxy_overrides,
+            )
+            .await;
             let (tools_res, _) = http_jsonrpc(
                 spec,
                 &tools_list_payload(),
@@ -653,6 +681,16 @@ pub async fn call_mcp_tool(
             )
             .await
             .map_err(|e| redact_env_values(&e, &spec.env))?;
+            let _ = http_jsonrpc(
+                spec,
+                &initialized_notification(),
+                0,
+                sid.as_deref(),
+                timeout,
+                auto_system_proxy,
+                proxy_overrides,
+            )
+            .await;
             let (out, _) = http_jsonrpc(
                 spec,
                 &call_payload,

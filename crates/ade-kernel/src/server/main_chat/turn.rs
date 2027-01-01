@@ -770,11 +770,15 @@ impl Run<'_> {
         let base = format!("http://127.0.0.1:{port}/api/v1/internal/main/{token}");
         let mut specs = self.settings.mcp_specs_for_bot(Some(&self.bot.id));
         specs.extend(super::super::plugins::servers(&self.pool.settings_path, Some(&self.bot.id)));
+        let (connectors, connected) =
+            super::super::connect::servers(&self.pool.settings_path, Some(&self.bot.id), port, &specs);
+        specs.extend(connectors);
         let mut extra_env = BTreeMap::new();
         extra_env.insert(
             "TOMO_BOT_HOME".to_string(),
             context.dir.to_string_lossy().into_owned(),
         );
+        super::super::connect::by_shell(connected.as_ref(), &driver, &mut extra_env);
         // Codex keeps to the helper, with which it was tried out.
         let uses_mcp = is_api || (driver != "codex" && ade_harness::takes_mcp_servers(&driver));
         if uses_mcp {
@@ -821,6 +825,7 @@ impl Run<'_> {
             bot_model_for_driver(self.settings, Some(&self.bot.id), &driver);
         let mut guide = tools::guide(!uses_mcp, self.channel_id.starts_with("group:"));
         guide.extend(first_run::guide(&context.dir));
+        guide.push_str(&super::super::connect::prompt(&self.pool.settings_path, Some(&self.bot.id), &driver));
         if !is_api {
             guide.push_str(&super::super::plugins::prompt(&self.pool.settings_path, Some(&self.bot.id)));
         }

@@ -99,6 +99,7 @@ import { BotModelPicker, BotReasoningSelect } from "./BotModelPicker";
 import { BotAvatar } from "./BotAvatar";
 import { ApiEngineRow, CliEngineRow, EngineRows, MoreEngines } from "./EngineRows";
 import { ACP_ENGINES, type AcpEngine } from "@/lib/engines";
+import { ConnectorsPane } from "./ConnectorsPane";
 import { DevicesPane } from "./DevicesPane";
 import { FallbackChain } from "./FallbackChain";
 import { LinearSync } from "./LinearSync";
@@ -573,7 +574,7 @@ type SettingsPane =
   | "devices"
   | "runtime";
 
-type IntegrationsTab = "mcp" | "trackers";
+type IntegrationsTab = "connectors" | "mcp" | "trackers";
 
 /** Panes plus the former tab IDs, which open the pane that absorbed them. */
 export type SettingsTab =
@@ -583,13 +584,13 @@ export type SettingsTab =
   | "sandbox";
 
 function resolveSettingsPane(tab: SettingsTab): SettingsPane {
-  if (tab === "mcp" || tab === "trackers") return "integrations";
+  if (tab === "connectors" || tab === "mcp" || tab === "trackers") return "integrations";
   if (tab === "network" || tab === "sandbox") return "runtime";
   return tab;
 }
 
 function resolveIntegrationsTab(tab: SettingsTab): IntegrationsTab {
-  return tab === "trackers" ? "trackers" : "mcp";
+  return tab === "trackers" || tab === "mcp" ? tab : "connectors";
 }
 
 const CUSTOM_EDITOR_VALUE = "__custom__";
@@ -1965,6 +1966,9 @@ export function SettingsDialog({
                 className="flex flex-col gap-4"
               >
                 <TabsList className="self-start">
+                  <TabsTrigger value="connectors" data-testid="tab-integrations-connectors">
+                    {t("connect.title")}
+                  </TabsTrigger>
                   <TabsTrigger value="mcp" data-testid="tab-integrations-mcp">
                     {t("settings.tabMcp")}
                   </TabsTrigger>
@@ -1975,6 +1979,13 @@ export function SettingsDialog({
                     {t("settings.tabTrackers")}
                   </TabsTrigger>
                 </TabsList>
+              <TabsContent value="connectors" className="mt-0 data-[state=inactive]:hidden">
+                <ConnectorsPane
+                  token={token}
+                  bots={(draft.bots ?? []).filter((b) => b.enabled)}
+                  disabled={!canEditServerFields}
+                />
+              </TabsContent>
               <TabsContent
                 value="mcp"
                 className="mt-0 flex flex-col gap-4 data-[state=inactive]:hidden"

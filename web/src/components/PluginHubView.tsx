@@ -17,11 +17,14 @@ import {
   installPlugin,
   lookAtPlugin,
   removePlugin,
+  startConnection,
 } from "@/lib/api";
+import { sameService } from "@/lib/connectors";
 import { isTauriRuntime, pickRepositoryFolder } from "@/lib/desktop";
 import { useI18n } from "@/lib/i18n";
-import type { BotProfile, InstalledPlugin, PluginContent, PluginOffer } from "@/lib/types";
+import type { BotProfile, Connection, InstalledPlugin, PluginContent, PluginOffer } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useConnections } from "@/components/ConnectorsPane";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
   AlertDialog,
@@ -48,7 +51,13 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 const words = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
 /** Skills, programs and parts without effect. Shown before and after installing. */
-function Contents({ plugin, strict }: { plugin: PluginContent; strict?: boolean }) {
+function Contents({ plugin, strict, connections, onSignIn }: {
+  plugin: PluginContent;
+  strict?: boolean;
+  connections?: Connection[];
+  /** Signs in to a service of the plugin. Without it the plugin is not installed yet. */
+  onSignIn?: (service: { name: string; url: string }) => void;
+}) {
   const { t } = useI18n();
   return (
     <div className="flex min-w-0 flex-col gap-3 text-[11px]">
@@ -59,7 +68,17 @@ function Contents({ plugin, strict }: { plugin: PluginContent; strict?: boolean 
             <div key={server.name} className="min-w-0 rounded-md border border-border bg-bg-base px-2.5 py-1.5">
               <p className="font-medium text-fg">{server.name}</p>
               <p className="font-mono text-[10px] text-fg-muted [overflow-wrap:anywhere]">{server.runs}</p>
-              {server.signs_in && <p className="mt-0.5 text-status-warn">{t("plugins.signsIn")}</p>}
+              {server.signs_in && !onSignIn && <p className="mt-0.5 text-fg-muted">{t("plugins.signsInLater")}</p>}
+              {server.signs_in && onSignIn && (connections?.some((c) => !c.sign_in_again && sameService(c.url, server.runs)) ? (
+                <p className="mt-0.5 text-status-ok">{t("plugins.signedIn")}</p>
+              ) : (
+                <div className="mt-1 flex items-center justify-between gap-2">
+                  <p className="text-status-warn">{t("plugins.signsIn")}</p>
+                  <Button variant="outline" size="sm" type="button" onClick={() => onSignIn({ name: server.name, url: server.runs })}>
+                    {t("plugins.signIn")}
+                  </Button>
+                </div>
+              ))}
               {server.needs.length > 0 && (
                 <p className="mt-0.5 text-status-warn">{t("plugins.needs", { list: server.needs.join(", ") })}</p>
               )}
@@ -237,13 +256,15 @@ function AddPluginDialog({ open, token, elsewhere, onOpenChange, onInstalled }: 
   );
 }
 
-function PluginCard({ plugin, bots, disabled, onChange, onRemove, onOpen }: {
+function PluginCard({ plugin, bots, connections, disabled, onChange, onRemove, onOpen, onSignIn }: {
   plugin: InstalledPlugin;
   bots: BotProfile[];
+  connections: Connection[];
   disabled: boolean;
   onChange: (change: { enabled?: boolean; bots?: string[] }) => void;
   onRemove: () => void;
   onOpen?: () => void;
+  onSignIn: (service: { name: string; url: string }) => void;
 }) {
   const { t } = useI18n();
   const [more, setMore] = useState(false);
@@ -298,7 +319,7 @@ function PluginCard({ plugin, bots, disabled, onChange, onRemove, onOpen }: {
                 </ToggleGroup>
               </div>
             </section>
-            <Contents plugin={plugin} />
+            <Contents plugin={plugin} connections={connections} onSignIn={onSignIn} />
             {!plugin.builtin && (
               <div className="flex items-center justify-between gap-3">
                 <p className="min-w-0 truncate font-mono text-[10px] text-fg-subtle" title={plugin.from}>{plugin.from}</p>
@@ -316,14 +337,17 @@ function PluginCard({ plugin, bots, disabled, onChange, onRemove, onOpen }: {
 }
 
 /** Installed plugins, and a way to add more. */
-export function PluginHubView({ token, hasToken, bots, onOpenReview, onChanged }: {
+export function PluginHubView({ token, hasToken, bots, onOpenReview, onOpenConnectors, onChanged }: {
   token: string | null;
   hasToken: boolean;
   bots: BotProfile[];
   onOpenReview: () => void;
+  /** Shows how a sign-in goes on. */
+  onOpenConnectors: () => void;
   onChanged: () => void;
 }) {
   const { t } = useI18n();
+  const { view } = useConnections(token);
   const [plugins, setPlugins] = useState<InstalledPlugin[] | null>(null);
   const [elsewhere, setElsewhere] = useState<PluginOffer[]>([]);
   const [adding, setAdding] = useState(false);
@@ -379,6 +403,8 @@ export function PluginHubView({ token, hasToken, bots, onOpenReview, onChanged }
                   void act(() => changePlugin(token, plugin.name, change));
                 }}
                 onRemove={() => setRemoving(plugin.name)}
+                connections={view?.connections ?? []}
+                onSignIn={(service) => void startConnection(token, service).then(onOpenConnectors, (err) => toast.error(t("connect.failed"), { description: words(err) }))}
               />
             ))}
           </div>

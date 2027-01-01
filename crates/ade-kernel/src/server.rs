@@ -2,6 +2,7 @@ mod attempt_log;
 mod authorization;
 mod autonomy;
 mod code;
+pub(crate) mod connect;
 #[doc(hidden)]
 pub mod delegation;
 mod finish;
@@ -5307,6 +5308,11 @@ async fn run_child_turn(child: ChildTurn) {
     let mut mcp_guard: Option<TempMcpConfigGuard> = None;
     let mut mcp_specs = settings_snap.mcp_specs_for_bot(bot_id.as_deref());
     mcp_specs.extend(plugins::servers(&state.settings_path, bot_id.as_deref()));
+    let (connectors, connected) =
+        connect::servers(&state.settings_path, bot_id.as_deref(), bridge_port(&state), &mcp_specs);
+    mcp_specs.extend(connectors);
+    connect::by_shell(connected.as_ref(), &child_driver, &mut spec.extra_env);
+    spec.prompt.insert_str(0, &connect::prompt(&state.settings_path, bot_id.as_deref(), &child_driver));
     let is_api = ApiVendor::from_driver_id(&child_driver).is_some();
     if ade_harness::takes_mcp_servers(&child_driver) && !mcp_specs.is_empty() {
         let path = std::env::temp_dir().join(format!(
@@ -6235,6 +6241,7 @@ fn spawn_attempt_driver_task(
                         || !builtin_skills_are_readable(disabled);
                     prompt_preamble
                         .push_str(&build_tomo_skills_prompt_block(disabled, inline_bodies));
+                    prompt_preamble.push_str(&connect::prompt(&state.settings_path, Some(bid), &launch.driver_kind));
                     if ApiVendor::from_driver_id(&launch.driver_kind).is_none() {
                         prompt_preamble.push_str(&plugins::prompt(&state.settings_path, Some(bid)));
                     }
@@ -6322,6 +6329,10 @@ fn spawn_attempt_driver_task(
             }
             let mut bot_mcp_specs = settings_snap.mcp_specs_for_bot(launch.bot_id.as_deref());
             bot_mcp_specs.extend(plugins::servers(&state.settings_path, launch.bot_id.as_deref()));
+            let (connectors, connected) =
+                connect::servers(&state.settings_path, launch.bot_id.as_deref(), bridge_port(&state), &bot_mcp_specs);
+            bot_mcp_specs.extend(connectors);
+            connect::by_shell(connected.as_ref(), &launch.driver_kind, &mut extra_env);
             let mut mcp_cfg_guard: Option<TempMcpConfigGuard> = None;
             let mut _worker_bridge_guard: Option<WorkerBridgeSessionGuard> = None;
             let mut bridge_yield_rx: Option<oneshot::Receiver<()>> = None;

@@ -9,6 +9,8 @@ is part of the test. Written for the Windows build; it runs on any system.
 """
 import base64, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
+from stand_in_service import Service
+
 WINDOWS = os.name == "nt"
 SERVER = os.path.abspath(sys.argv[1])
 ROOT = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="tomo smoke ")))
@@ -53,6 +55,20 @@ async function tool(name, args_) {
     if (!skill && !bar) return end("没有插件");
     const said = execFileSync(bar.command, bar.args, { env: { ...process.env, ...bar.env } }).toString().trim();
     return end(`技能 greet ${fs.readFileSync(skill, "utf8").includes("say hello") ? "可读" : "不对"}，连接器 drinks-bar 答：${said}`);
+  }
+  if (prompt.endsWith("看笔记")) {
+    const notes = JSON.parse(fs.readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")).mcpServers.notes;
+    if (!notes) return end("没有笔记");
+    const headers = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+    const ask = async (method, params, id) => {
+      const answer = await fetch(notes.url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) });
+      if (answer.headers.get("mcp-session-id")) headers["mcp-session-id"] = answer.headers.get("mcp-session-id");
+      return await answer.text();
+    };
+    await ask("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x", version: "1" } }, 1);
+    await ask("notifications/initialized");
+    const said = await ask("tools/call", { name: "search_notes", arguments: { query: "发布" } }, 2);
+    return end(`${prompt.includes("Notes (`notes`)") ? "知道笔记" : "不知道笔记"}：${said}${notes.headers ? "有钥匙" : ""}`);
   }
   if (prompt.endsWith("出卡片")) {
     const wrong = await tool("show_card", { blocks: [{ kind: "chart" }] });
@@ -169,6 +185,7 @@ def check(what, ok, detail=""):
     print(("ok    " if ok else "FAIL  ") + what + (f"  {detail}" if detail or not ok else ""), flush=True)
     if not ok:
         failures.append(what)
+    return ok
 
 
 def git(*args):
@@ -196,7 +213,7 @@ def until(test, limit=60):
 
 class Server:
     def __init__(self):
-        env = dict(os.environ, TOMO_HOME=str(HOME), ADE_DISABLE_SYSTEM_PROXY="1")
+        env = dict(os.environ, TOMO_HOME=str(HOME), ADE_DISABLE_SYSTEM_PROXY="1", TOMO_NO_BROWSER="1")
         if "--engines" not in sys.argv:
             env["PATH"] = str(BIN) + os.pathsep + env["PATH"]
         self.log = ROOT / f"server-{time.time():.0f}.log"
@@ -331,6 +348,21 @@ try:
     check("an installed plugin reaches the Bot with its skill and its server", "没有" in before and "技能 greet 可读，连接器 drinks-bar 答：好茶" in after, before[-80:] + " / " + after[-200:])
     server("PUT", "/api/v1/plugins/drinks", {"enabled": False})
     check("a plugin that is off is gone", "没有" in server.say("看插件"))
+
+    # Its tokens last so short that every call needs a new one.
+    notes = Service(lasts=30)
+    before = server.say("看笔记")
+    began = server("POST", "/api/v1/connections", {"name": "Notes", "url": notes.root + "/mcp"})
+    waits = until(lambda: (w := server("GET", "/api/v1/connections")["sign_ins"].get("notes")) and w["step"] != "asking" and w, 20) or {}
+    if check("a service wants the user to sign in", waits.get("step") == "waiting", str(waits or began)):
+        page = OPENER.open(waits["page"]).read().decode()
+        seen = OPENER.open(notes.root + re.search(r"href='([^']+)'", page)[1]).read().decode()
+        mine = until(lambda: server("GET", "/api/v1/connections")["connections"], 20) or [{}]
+        check("it is connected after that", "Tomo" in seen and mine[0].get("tools") == 2 and not any(t in str(mine) for t in notes.access), str(mine))
+        after = server.say("看笔记")
+        check("a Bot uses it without seeing the sign-in", "没有笔记" in before and "知道笔记" in after and "3 月 18 日" in after and "有钥匙" not in after and notes.renewed > 0, after[-300:])
+        server("DELETE", "/api/v1/connections/notes")
+        check("it is gone when the user disconnects it", "没有笔记" in server.say("看笔记") and bool(until(lambda: not notes.access, 10)))
 
     def use(driver):
         now = server("GET", "/api/v1/query/settings")["settings"]

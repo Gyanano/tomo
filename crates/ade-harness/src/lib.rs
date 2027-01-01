@@ -14,7 +14,7 @@ pub mod trackers;
 pub use api_tools::{bridge_tool_specs, run_workspace_command, KernelToolBridge, TurnOutcome, BRIDGE_TOOLS};
 pub use models::{list_cli_models, ModelInfo, ModelQuery};
 pub use api_driver::{
-    list_api_models, test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
+    build_http_client, list_api_models, test_api_provider_connection, ApiConnectionTestResult, ApiTurnConfig, ApiVendor,
     DirectApiDriver,
 };
 pub use mcp_hub::{

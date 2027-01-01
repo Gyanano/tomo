@@ -775,4 +775,4 @@ pub(crate) async fn run(pool: RepoPool) {
 #[cfg(test)]
 mod plugin_tests;
 #[cfg(test)]
-mod tests;
+pub(in crate::server) mod tests;

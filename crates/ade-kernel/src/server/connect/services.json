@@ -1,0 +1,19 @@
+[
+  {"id": "notion", "name": "Notion", "url": "https://mcp.notion.com/mcp", "group": "work"},
+  {"id": "atlassian", "name": "Jira / Confluence", "url": "https://mcp.atlassian.com/v2/mcp", "group": "work"},
+  {"id": "todoist", "name": "Todoist", "url": "https://ai.todoist.net/mcp", "group": "work"},
+  {"id": "airtable", "name": "Airtable", "url": "https://mcp.airtable.com/mcp", "group": "work"},
+  {"id": "granola", "name": "Granola", "url": "https://mcp.granola.ai/mcp", "group": "work"},
+  {"id": "zapier", "name": "Zapier", "url": "https://mcp.zapier.com/api/v1/connect", "group": "work"},
+  {"id": "github", "name": "GitHub", "url": "https://api.githubcopilot.com/mcp/", "group": "code", "key": true},
+  {"id": "linear", "name": "Linear", "url": "https://mcp.linear.app/mcp", "group": "code"},
+  {"id": "sentry", "name": "Sentry", "url": "https://mcp.sentry.dev/mcp", "group": "code"},
+  {"id": "posthog", "name": "PostHog", "url": "https://mcp.posthog.com/mcp", "group": "code"},
+  {"id": "datadog", "name": "Datadog", "url": "https://mcp.datadoghq.com/v1/mcp", "group": "code"},
+  {"id": "vercel", "name": "Vercel", "url": "https://mcp.vercel.com", "group": "host"},
+  {"id": "cloudflare", "name": "Cloudflare", "url": "https://mcp.cloudflare.com/mcp", "group": "host"},
+  {"id": "netlify", "name": "Netlify", "url": "https://mcp.netlify.com/mcp", "group": "host"},
+  {"id": "supabase", "name": "Supabase", "url": "https://mcp.supabase.com/mcp", "group": "host"},
+  {"id": "neon", "name": "Neon", "url": "https://mcp.neon.tech/mcp", "group": "host"},
+  {"id": "stripe", "name": "Stripe", "url": "https://mcp.stripe.com", "group": "host"}
+]

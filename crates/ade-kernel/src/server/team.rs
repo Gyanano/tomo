@@ -545,6 +545,10 @@ case "$2" in
   file:*) body="$(sed '1s/^\xEF\xBB\xBF//' "${2#file:}")" ;;
   *) body="$2" ;;
 esac
+# Connected services have an address of their own.
+if [ "$tool" = service ] && [ -n "$TOMO_SERVICES_URL" ]; then
+  TOMO_TEAM_URL="$TOMO_SERVICES_URL"
+fi
 printf '%s' "$body" | exec curl -sS --noproxy '*' -H 'content-type: application/json' \
   --data-binary @- "$TOMO_TEAM_URL/$tool?repo=$TOMO_TEAM_REPO"
 echo
