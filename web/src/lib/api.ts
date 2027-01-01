@@ -1,4 +1,5 @@
 import type {
+  MailFinal,
   ConnectionsView,
   DevicesView,
   EngineLimit,
@@ -1692,6 +1693,22 @@ export function startConnection(
   service: { name: string; url: string; key?: string },
 ): Promise<ConnectionsView> {
   return postJson("/api/v1/connections", token, service, null);
+}
+
+/** Connects a mailbox. Servers are needed only if they have unusual names. */
+export function startMailbox(
+  token: string | null,
+  mailbox: { address: string; secret: string; imap?: string; smtp?: string },
+): Promise<ConnectionsView> {
+  return postJson("/api/v1/mailboxes", token, mailbox, null);
+}
+
+export function sendMailDraft(token: string | null, id: number, last: MailFinal): Promise<{ ok: boolean }> {
+  return postJson(`/api/v1/mail-drafts/${id}/send`, token, last, null);
+}
+
+export function dropMailDraft(token: string | null, id: number): Promise<{ ok: boolean }> {
+  return deleteJson(`/api/v1/mail-drafts/${id}`, token, null);
 }
 
 export function changeConnection(

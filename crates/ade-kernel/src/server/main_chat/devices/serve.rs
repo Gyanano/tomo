@@ -287,6 +287,7 @@ async fn news(pool: &RepoPool, device: &str, has: &BTreeMap<String, String>, tai
             let mut tasks = phone::tasks(pool, &all_runs, &state["plans"]).await;
             if groups {
                 tasks["reviews"] = state["reviews"].take();
+                tasks["mails"] = state["mail_drafts"].take();
             }
             let mark = digest(&tasks);
             (has.get("tasks") != Some(&mark)).then_some((mark, tasks))
@@ -525,6 +526,8 @@ fn may_ask(kind: DeviceKind, method: &axum::http::Method, path: &str) -> Option<
         // The user judges the suggestions of a Bot on the phone as they do here.
         ("GET", ["api", "v1", "reviews"] | ["api", "v1", "reviews", _, "picture"]) if kind == DeviceKind::Phone => Some(false),
         ("PUT", ["api", "v1", "reviews", _]) if kind == DeviceKind::Phone => Some(false),
+        // The phone is in the hand of the user, so they may send a mail of a Bot there too.
+        ("POST", ["api", "v1", "mail-drafts", _, "send"]) | ("DELETE", ["api", "v1", "mail-drafts", _]) if kind == DeviceKind::Phone => Some(false),
         ("POST", ["api", "v1", "reviews", _, "send"]) if kind == DeviceKind::Phone => Some(false),
         _ => None,
     }
@@ -613,6 +616,10 @@ mod tests {
         assert!(!may(Method::POST, "/api/v1/chat/channels/group:x/messages"), "a computer has its own groups");
         assert!(phone(Method::PUT, "/api/v1/reviews/3") && !may(Method::PUT, "/api/v1/reviews/3"));
         assert!(!phone(Method::DELETE, "/api/v1/reviews/3"));
+        for (method, path) in [(Method::POST, "/api/v1/mail-drafts/3/send"), (Method::DELETE, "/api/v1/mail-drafts/3")] {
+            assert!(phone(method.clone(), path) && !may(method, path), "only the user sends a mail of a Bot");
+        }
+        assert!(!phone(Method::POST, "/api/v1/mailboxes") && !phone(Method::POST, "/api/v1/connections"));
         assert!(!phone(Method::POST, "/api/v1/chat/reset"));
         assert!(!phone(Method::GET, "/api/v1/chat/channels/bot:x/context"));
     }

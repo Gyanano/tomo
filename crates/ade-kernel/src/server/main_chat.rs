@@ -248,6 +248,21 @@ impl MainChats {
             .ok_or_else(|| "the chat is not available".to_string())
     }
 
+    /// Writes a line into the chat of a Bot that needs no turn.
+    pub(in crate::server) async fn note(&self, pool: &RepoPool, bot_id: &str, text: &str) {
+        let known = pool.settings.read().await.bots.iter().find(|b| b.id == bot_id).map(|b| b.name.clone());
+        let Some(name) = known else { return };
+        let channel = format!("bot:{bot_id}");
+        let mut data = self.data.lock().await;
+        let stored = self.chat(&mut data, &channel).and_then(|store| {
+            store.append_message(channel.clone(), ChatRole::Bot, Some(bot_id.to_string()), name, text.to_string(), now_ms(), None, Vec::new(), Vec::new(), false);
+            store.save()
+        });
+        if let Err(e) = stored {
+            tracing::warn!(error = %e, "cannot write into the chat");
+        }
+    }
+
     /// Messages of all chats, for the search.
     pub(crate) async fn all_messages(&self) -> Vec<ChatMessage> {
         let data = self.data.lock().await;
@@ -326,6 +341,8 @@ struct MainChatState {
     /// Suggestions of Bots that wait for the user.
     reviews: Vec<super::reviews::Open>,
     bot_drafts: Vec<first_run::BotDraft>,
+    /// Mails that Bots wrote and that only the user sends.
+    mail_drafts: Vec<super::connect::MailDraft>,
 }
 
 async fn state_of(pool: &RepoPool) -> MainChatState {
@@ -418,7 +435,7 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
         true => super::reviews::open(&pool.settings_path),
         false => Vec::new(),
     };
-    MainChatState { chat, live, queued, runs, plans: data.index.plans.clone(), reviews, bot_drafts: data.index.bot_drafts.clone() }
+    MainChatState { chat, live, queued, runs, plans: data.index.plans.clone(), reviews, bot_drafts: data.index.bot_drafts.clone(), mail_drafts: super::connect::open_drafts(&pool.settings_path) }
 }
 
 /// What the app shows: the chats here and those of the paired devices.

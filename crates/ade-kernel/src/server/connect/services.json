@@ -1,4 +1,11 @@
 [
+  {"id": "qq", "name": "QQ 邮箱", "url": "", "group": "mail", "mail": {"domains": ["qq.com", "foxmail.com", "vip.qq.com"], "imap": "imap.qq.com:993", "smtp": "smtp.qq.com:465"}},
+  {"id": "163", "name": "网易 163 邮箱", "url": "", "group": "mail", "mail": {"domains": ["163.com"], "imap": "imap.163.com:993", "smtp": "smtp.163.com:465"}},
+  {"id": "126", "name": "网易 126 邮箱", "url": "", "group": "mail", "mail": {"domains": ["126.com"], "imap": "imap.126.com:993", "smtp": "smtp.126.com:465"}},
+  {"id": "gmail", "name": "Gmail", "url": "", "group": "mail", "mail": {"domains": ["gmail.com", "googlemail.com"], "imap": "imap.gmail.com:993", "smtp": "smtp.gmail.com:465"}},
+  {"id": "icloud", "name": "iCloud", "url": "", "group": "mail", "mail": {"domains": ["icloud.com", "me.com", "mac.com"], "imap": "imap.mail.me.com:993", "smtp": "smtp.mail.me.com:587"}},
+  {"id": "mailbox", "name": "", "url": "", "group": "mail", "mail": {"domains": [], "imap": "", "smtp": ""}},
+  {"id": "agentmail", "name": "AgentMail", "url": "https://mcp.agentmail.to/mcp", "group": "bot_mail", "tools": ["list_inboxes", "get_inbox", "create_inbox", "update_inbox", "list_threads", "get_thread", "update_thread", "list_messages", "get_message", "send_message", "reply_to_message", "forward_message", "update_message", "create_draft", "list_drafts", "get_draft", "update_draft", "send_draft", "delete_draft", "get_attachment", "list_organizations", "select_organization"]},
   {"id": "notion", "name": "Notion", "url": "https://mcp.notion.com/mcp", "group": "work"},
   {"id": "atlassian", "name": "Jira / Confluence", "url": "https://mcp.atlassian.com/v2/mcp", "group": "work"},
   {"id": "todoist", "name": "Todoist", "url": "https://ai.todoist.net/mcp", "group": "work"},

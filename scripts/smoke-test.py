@@ -9,6 +9,7 @@ is part of the test. Written for the Windows build; it runs on any system.
 """
 import base64, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
+from stand_in_mail import Mailbox, plain
 from stand_in_service import Service
 
 WINDOWS = os.name == "nt"
@@ -69,6 +70,16 @@ async function tool(name, args_) {
     await ask("notifications/initialized");
     const said = await ask("tools/call", { name: "search_notes", arguments: { query: "发布" } }, 2);
     return end(`${prompt.includes("Notes (`notes`)") ? "知道笔记" : "不知道笔记"}：${said}${notes.headers ? "有钥匙" : ""}`);
+  }
+  const mail = prompt.match(/用邮箱〔(\w+)\|([^〕]*)〕$/);
+  if (mail && prompt.includes("<tomo_main_chat>")) {
+    const box = JSON.parse(fs.readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")).mcpServers["me-example-com"];
+    if (!box) return end("没有邮箱");
+    const given = JSON.parse(mail[2]);
+    if (given.files) fs.writeFileSync(path.join(process.env.TOMO_BOT_HOME, "报价.txt"), "报价 100");
+    const answer = await fetch(box.url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: mail[1], arguments: given } }) });
+    const result = (await answer.json()).result;
+    return end(`${prompt.includes("was sent by the user") ? "知道发了" : ""}邮箱答：${result.content[0].text}`);
   }
   if (prompt.endsWith("出卡片")) {
     const wrong = await tool("show_card", { blocks: [{ kind: "chart" }] });
@@ -363,6 +374,52 @@ try:
         check("a Bot uses it without seeing the sign-in", "没有笔记" in before and "知道笔记" in after and "3 月 18 日" in after and "有钥匙" not in after and notes.renewed > 0, after[-300:])
         server("DELETE", "/api/v1/connections/notes")
         check("it is gone when the user disconnects it", "没有笔记" in server.say("看笔记") and bool(until(lambda: not notes.access, 10)))
+
+    box = Mailbox()
+    def join(code):
+        where = {"imap": f"127.0.0.1:{box.imap}", "smtp": f"127.0.0.1:{box.smtp}"}
+        server("POST", "/api/v1/mailboxes", {"address": "me@example.com", "secret": code, **where})
+        return until(lambda: (v := server("GET", "/api/v1/connections")) and v["sign_ins"].get("me-example-com", {"step": "done"})["step"] != "asking" and v, 20) or {}
+    def use_mail(tool, **args):
+        said = server.say(f"用邮箱〔{tool}|{json.dumps(args, ensure_ascii=False)}〕").split("邮箱答：", 1)[-1]
+        try:
+            return json.loads(said)
+        except ValueError:
+            return said
+    refused = join("wrong")
+    check("a wrong code of a mailbox is refused", refused["sign_ins"]["me-example-com"].get("problem") == "mail_refused" and not refused["connections"], str(refused["sign_ins"]))
+    joined = join("code-1234")
+    if check("a mailbox is connected without showing its code", bool(joined["connections"]) and "code-1234" not in str(joined), str(joined["connections"])[:300] + str(joined["sign_ins"])):
+        newest = use_mail("search_mail")
+        check("a Bot sees the newest mails first", [m["subject"] for m in newest["mails"]] == ["12 月发票", "This week in tools", "合同修改意见"] and newest["mails"][0]["unread"], str(newest)[:400])
+        found = use_mail("search_mail", words="合同")
+        check("Chinese words are found although the server cannot search for them", [m["id"] for m in found["mails"]] == [1], str(found)[:300])
+        check("words in the text are found by the server", [m["id"] for m in use_mail("search_mail", words="evil")["mails"]] == [2])
+        check("folders have their real names", use_mail("mail_folders")["folders"] == ["INBOX", "已发送"])
+        read = use_mail("read_mail", id=3)
+        check("a mail is read with the names of its files", "1280 元" in read["text"] and read["attachments"][0]["name"] == "发票 12月.txt", str(read)[:300])
+        saved = use_mail("save_attachments", id=3)["saved"]
+        check("its files land only in the folder of the Bot", [pathlib.Path(p).name for p in saved] == ["发票 12月.txt", "escape.txt"] and all(str(HOME) in p and pathlib.Path(p).exists() for p in saved), str(saved))
+        made = use_mail("draft_mail", reply_to=1, body="小林你好：\n\n付款期限改为 30 天，没有问题。\n.\n谢谢", files=["报价.txt"])
+        draft = (server.state()["mail_drafts"] or [{}])[0]
+        check("a Bot writes a draft and nothing leaves", made.get("state") == "waiting for the user" and draft.get("to") == ["lin@example.com"] and draft["subject"] == "Re: 合同修改意见" and not box.sent, f"{made} {draft}"[:600])
+        outside = use_mail("draft_mail", to=["a@b.cn"], subject="x", body="y", files=["../../../演示 项目/README.md", "/etc/hosts"])
+        check("a file from elsewhere cannot be attached", "own folder" in str(outside) and len(server.state()["mail_drafts"]) == 1, str(outside)[:200])
+        send = lambda d, **change: server("POST", f"/api/v1/mail-drafts/{d['id']}/send", {**{k: d[k] for k in ("version", "to", "cc", "subject", "body")}, **change})
+        old = send(draft, version=1)
+        box.refuse = {"lin@example.com"}
+        send(draft)
+        failed = until(lambda: (d := server.state()["mail_drafts"]) and d[0]["state"] == "failed" and d[0], 15) or {}
+        check("an address that does not exist stops the mail", failed.get("problem") == "mail_rejected" and "no such user" in failed["words"] and not box.sent and old.get("error") == 409, f"{old} {failed}"[:400])
+        box.refuse = set()
+        first, second = send(draft, body=draft["body"] + "\n\n我"), send(draft)
+        gone = until(lambda: not server.state()["mail_drafts"], 15)
+        got = plain(box.sent[0][1]) if box.sent else {}
+        wanted = [got.get("to"), got.get("subject"), got.get("files")] == ["lin@example.com", "Re: 合同修改意见", {"报价.txt": 10}] and got["text"].replace("\r", "").strip().endswith("\n.\n谢谢\n\n我")
+        check("the user sends what they see, once", bool(gone) and len(box.sent) == 1 and wanted and "@example.com" in str(got["answers"]) and second.get("error") == 409, f"{first} {second} {got}"[:700])
+        check("the chat and the Bot know of it", "邮件已发送" in str(server.state()["messages"][CHANNEL][-1]["content"]) and "知道发了" in server.say("用邮箱〔mail_folders|{}〕"))
+        check("reading changed nothing in the mailbox", not box.seen)
+        server("DELETE", "/api/v1/connections/me-example-com")
 
     def use(driver):
         now = server("GET", "/api/v1/query/settings")["settings"]

@@ -28,6 +28,12 @@ pub(super) enum Problem {
     Expired,
     /// The service refused the sign-in or the key.
     Refused,
+    /// The mailbox refused the code.
+    MailRefused,
+    /// The mail server did not take this mail. Nobody got it.
+    MailRejected,
+    /// The line broke at the end, so the mail may have left.
+    MailUnsure,
 }
 
 /// Who signs people in, and where.
@@ -407,7 +413,7 @@ mod tests {
     async fn the_services_in_the_list_sign_people_in() {
         let list: Vec<Value> = serde_json::from_str(super::super::SERVICES).unwrap();
         let http = ade_harness::build_http_client(std::time::Duration::from_secs(25), true, &Default::default()).unwrap();
-        let asked = list.iter().filter(|s| s["key"] != true).map(|s| async {
+        let asked = list.iter().filter(|s| s["key"] != true && s["mail"].is_null()).map(|s| async {
             let found = look(&http, s["url"].as_str().unwrap()).await;
             let fits = matches!(&found, Ok(Need::SignIn(i)) if i.register.is_some());
             println!("{} {}", s["name"], if fits { "ok".to_string() } else { format!("{:?}", found.err()) });

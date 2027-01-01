@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isTauriRuntime } from "@/lib/desktop";
-import type { BotProfile, ChatMessage, ChatRun, OpenReview, Review, ReviewVerdict, SendChatMessageBody, TaskResult } from "@/lib/types";
+import type { BotProfile, ChatMessage, ChatRun, MailDraft, MailFinal, OpenReview, Review, ReviewVerdict, SendChatMessageBody, TaskResult } from "@/lib/types";
 
 /** A task that is not over, with what it asks. */
 export interface OpenRun extends ChatRun {
@@ -42,7 +42,7 @@ export interface Computer {
   since_ms: number;
   route: "lan" | "tailscale" | "other" | null;
   bots: Bot[];
-  tasks: { open: OpenRun[]; plans: Plan[]; reviews?: OpenReview[] };
+  tasks: { open: OpenRun[]; plans: Plan[]; reviews?: OpenReview[]; mails?: MailDraft[] };
   chats: Record<string, Chat>;
 }
 
@@ -189,6 +189,12 @@ export const judge = (computer: string, review: number, item: number, verdict: R
   ask(computer, "PUT", `/api/v1/reviews/${review}`, { item, verdict });
 
 /** Makes one task of what the user accepted. */
+/** Sends a mail of a Bot as the user sees it here. */
+export const sendMail = (computer: string, id: number, last: MailFinal) =>
+  ask(computer, "POST", `/api/v1/mail-drafts/${id}/send`, last);
+
+export const dropMail = (computer: string, id: number) => ask(computer, "DELETE", `/api/v1/mail-drafts/${id}`);
+
 export const handOn = (computer: string, review: number, title: string) =>
   ask<{ task: number; started: boolean }>(computer, "POST", `/api/v1/reviews/${review}/send`, { start: true, title });
 

@@ -236,7 +236,7 @@ async fn only_the_right_answer_of_the_browser_connects() {
     let (_, seen) = f.call("DELETE", "/api/v1/connections/notes/sign-in", Value::Null).await;
     assert_eq!((&seen["connections"], &seen["sign_ins"]), (&json!([]), &json!({})));
     let urls: Vec<&str> = seen["services"].as_array().unwrap().iter().map(|s| s["url"].as_str().unwrap()).collect();
-    assert!(urls.len() > 10 && urls.iter().all(|u| oauth::is_safe(u)));
+    assert!(urls.len() > 10 && urls.iter().filter(|u| !u.is_empty()).all(|u| oauth::is_safe(u)));
 
     s.false_issuer.store(true, Ordering::SeqCst);
     f.call("POST", "/api/v1/connections", wanted.clone()).await;
@@ -297,5 +297,16 @@ async fn an_engine_without_mcp_uses_the_helper() {
         assert!(run(r#"{"service":"other"}"#).await.contains("You have: notes"));
         drop(pass);
         assert!(run(r#"{"service":"notes"}"#).await.contains("this turn is over"));
+    }
+}
+
+#[test]
+fn a_service_offers_only_what_it_is_here_for() {
+    let list = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": [{ "name": "get_message" }, { "name": "create_browser" }] } });
+    let may = |name: &str| name == "get_message";
+    for raw in [list.to_string(), format!("event: message\ndata: {list}\n\n")] {
+        let fewer = fewer_tools(&raw, &may);
+        assert!(fewer.contains("get_message") && !fewer.contains("create_browser"), "{fewer}");
+        assert_eq!(fewer.starts_with("event: message\ndata: "), raw.starts_with("event"));
     }
 }

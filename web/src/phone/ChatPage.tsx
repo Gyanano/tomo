@@ -5,11 +5,12 @@ import { stepOf } from "@/lib/activity";
 import { cn } from "@/lib/utils";
 import type { ChatMessage, ChatRun } from "@/lib/types";
 import { BotCard } from "@/components/BotCard";
+import { MailDraftCard } from "@/components/MailDraftCard";
 import { SafeMarkdown } from "@/components/ai/message";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
-import { ask, channelOf, fileOf, pick, say, type Bot, type Chat, type Computer, type Draft } from "./link";
+import { ask, channelOf, dropMail, fileOf, pick, say, sendMail, type Bot, type Chat, type Computer, type Draft } from "./link";
 import { chatKey, draftOf, keepDraft, markRead } from "./store";
 import { Face, GroupFace, RunMark, awayWords, explain, shortTime, useRunWords } from "./parts";
 
@@ -167,6 +168,18 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
               )}
             </div>
           ))}
+          {!away &&
+            (computer.tasks.mails ?? [])
+              .filter((d) => `bot:${d.bot_id}` === channel)
+              .map((draft) => (
+                <MailDraftCard
+                  key={`${draft.id}-${draft.version}`}
+                  draft={draft}
+                  touch
+                  onSend={(last) => sendMail(computer.id, draft.id, last).then(() => undefined, (err) => void toast.error(explain(t, err)))}
+                  onDrop={() => dropMail(computer.id, draft.id).then(() => undefined, (err) => void toast.error(explain(t, err)))}
+                />
+              ))}
           {live && <Thinking activity={live.activity} />}
           {messages.length + waiting.length === 0 && bot && (
             <p className="px-6 pt-16 text-center text-[15px] leading-relaxed text-fg-muted">{t("phone.emptyChat", { name: bot.name })}</p>

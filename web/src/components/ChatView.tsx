@@ -49,7 +49,7 @@ import type {
   UserSettings,
   CardPicks,
 } from "@/lib/types";
-import { ApiError, sendChatMessage } from "@/lib/api";
+import { ApiError, dropMailDraft, sendChatMessage, sendMailDraft } from "@/lib/api";
 import { toast } from "@/components/ui/sonner";
 import { translateDriver, useI18n } from "@/lib/i18n";
 import {
@@ -103,6 +103,7 @@ import {
 import { AttachmentPreview } from "./AttachmentPreview";
 import { useIsShown, useTypedText } from "@/lib/typed";
 import { BotDraftCard, EngineCard } from "./FirstRun";
+import { MailDraftCard } from "./MailDraftCard";
 import { ReviewNotice } from "./ReviewWorkbench";
 import { RichUserMessage, stripAttachmentMarkers } from "./RichUserMessage";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -592,6 +593,11 @@ export function ChatView({
   const lastMessage = messages[messages.length - 1];
   const lastIsShown = useIsShown(lastMessage);
   const openReviews = (chatState?.reviews ?? []).filter((r) => r.channel_id === channelId);
+  const mailFault = (err: unknown) => {
+    const words = err instanceof Error ? err.message : String(err);
+    toast.error(t("mail.failed"), { description: words.includes("changed") ? t("mail.changed") : words });
+  };
+  const mailDrafts = (chatState?.mail_drafts ?? []).filter((d) => `bot:${d.bot_id}` === channelId);
   const botDrafts = (chatState?.bot_drafts ?? []).filter((d) => d.channel_id === channelId);
 
   // The first words of Tomo ask for its engine.
@@ -1622,6 +1628,18 @@ export function ChatView({
                     token={token}
                     disabled={!hasToken}
                     onCreate={onCreateBotFromDraft}
+                  />
+                ))}
+
+              {lastIsShown &&
+                mailDrafts.map((draft) => (
+                  <MailDraftCard
+                    key={`${draft.id}-${draft.version}`}
+                    draft={draft}
+                    disabled={!hasToken}
+                    className="ml-[34px] w-[calc(100%-34px)] max-w-xl"
+                    onSend={(last) => sendMailDraft(token, draft.id, last).then(() => undefined, mailFault)}
+                    onDrop={() => dropMailDraft(token, draft.id).then(() => undefined, mailFault)}
                   />
                 ))}
 

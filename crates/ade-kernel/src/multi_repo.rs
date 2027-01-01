@@ -1913,6 +1913,9 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             post(main_chat::im::send_code),
         )
         .route("/api/v1/connections", get(connect::list).post(connect::start))
+        .route("/api/v1/mailboxes", post(connect::start_mailbox))
+        .route("/api/v1/mail-drafts/{id}", delete(connect::drop_draft))
+        .route("/api/v1/mail-drafts/{id}/send", post(connect::send_draft))
         .route("/api/v1/connections/{id}", put(connect::change).delete(connect::remove))
         .route("/api/v1/connections/{id}/sign-in", post(connect::open_again).delete(connect::give_up))
         .route("/api/v1/internal/connect/{token}/{id}", axum::routing::any(connect::pass_on))

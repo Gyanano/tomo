@@ -1083,7 +1083,7 @@ export interface Connection {
   bots: string[];
   connected_at_ms: number;
   tools: number;
-  access: "open" | "key" | "sign_in";
+  access: "open" | "key" | "sign_in" | "mail";
   sign_in_again: boolean;
 }
 
@@ -1093,7 +1093,33 @@ export type ConnectProblem =
   | "untrusted"
   | "denied"
   | "expired"
-  | "refused";
+  | "refused"
+  | "mail_refused"
+  | "mail_rejected"
+  | "mail_unsure";
+
+/** A mail that a Bot wrote and that waits for the user. */
+export type MailDraft = {
+  id: number;
+  /** Changes when the Bot writes it anew. */
+  version: number;
+  from: string;
+  bot_id: string;
+  to: string[];
+  cc: string[];
+  subject: string;
+  body: string;
+  files: Array<{ name: string; size: number }>;
+} & ({ state: "waiting" | "sending" } | { state: "failed"; problem: ConnectProblem; words: string });
+
+/** A mail as the user saw it when they sent it. */
+export interface MailFinal {
+  version: number;
+  to: string[];
+  cc: string[];
+  subject: string;
+  body: string;
+}
 
 export type SignInStep = { name: string; url: string } & (
   | { step: "asking" }
@@ -1106,7 +1132,9 @@ export interface Service {
   id: string;
   name: string;
   url: string;
-  group: "work" | "code" | "host";
+  group: "mail" | "bot_mail" | "work" | "code" | "host";
+  /** An ordinary mailbox, which wants an address and a code. */
+  mail?: { domains: string[] };
   /** It takes no new apps by itself, so the user makes a key there. */
   key?: boolean;
 }
@@ -1337,6 +1365,7 @@ export interface ChatStateResponse {
   messages: Record<string, ChatMessage[]>;
   channel_budgets?: Record<string, ContextBudgetSnapshot>;
   bot_drafts?: BotDraft[];
+  mail_drafts?: MailDraft[];
   reviews?: OpenReview[];
   bot_proposals?: BotProposalRecord[];
   /** Last message ID excluded from each channel's context by `/new` or `/clear`. */
