@@ -1,5 +1,5 @@
 //! One binary WAV per utterance. Text controls are {"type":"interrupt","played_ms":...}
-//! or {"type":"hang_up"}. Replies are state, subtitle (Bot text is incremental), approval,
+//! {"type":"hang_up"} or dismiss_merge (call only). Replies are state, subtitle, approval,
 //! error, and binary 24 kHz mono PCM16. Interrupt drops the entire in-flight pipeline.
 
 mod deepseek;
@@ -23,7 +23,7 @@ use tokio::time::{sleep_until, Instant};
 
 use super::{HttpError, RepoPool};
 use crate::chat::ChatRole;
-use crate::server::main_chat::calls;
+use crate::server::main_chat::calls::{self, Approval};
 
 const MAX_PCM: usize = 120 * 16_000 * 2;
 const IDLE: Duration = Duration::from_secs(300);
@@ -50,7 +50,6 @@ enum Output {
     Heard(String),
     Words(String),
     Audio(Bytes),
-    Approval(Value),
 }
 trait Synthesizer: Sync {
     fn speak<'a>(&'a self, text: Feed<'a, String>) -> Feed<'a, Output>;
@@ -148,7 +147,7 @@ struct Call<'a, R, M, S> {
 }
 
 impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
-    fn turn(&self, input: Input) -> Feed<'_, Output> {
+    fn turn(&self, input: Input, last_result: &'static str) -> Feed<'_, Output> {
         Box::pin(async_stream::try_stream! {
             let (pool, channel) = (self.pool, self.channel);
             let (text, before, report) = match input {
@@ -166,18 +165,23 @@ impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
             let last_ask = history.last().is_some_and(|m| m["role"] == "assistant"
                 && m["content"].as_str().is_some_and(calls::sensitive));
             let click = if let Some(m) = &report {
-                // An unrelated pending request must not silence a different task's result.
-                tasks.approval.as_ref().and_then(|v| v["run"].as_u64()).is_some_and(|id| m.runs.contains(&id))
+                // A matching card already has its own spoken prompt.
+                if tasks.approvals.iter().any(|r| match r {
+                    Approval::Command { run, .. } | Approval::Merge { run, .. } => m.runs.contains(run),
+                    Approval::Mail { .. } => false,
+                }) {
+                    return;
+                }
+                tasks.blocked.iter().any(|id| m.runs.contains(id))
                     || calls::sensitive(&text) && text.contains(['?', '？'])
             } else {
-                (consent(&text) && (last_ask || tasks.approval.is_some())) || calls::sensitive(&text) && !text.ends_with(['?', '？', '吗'])
+                (consent(&text) && (last_ask || tasks.needs_click)) || calls::sensitive(&text) && !text.ends_with(['?', '？', '吗'])
             };
             let words: Feed<'_, String> = if click {
-                yield Output::Approval(tasks.approval.unwrap_or_else(|| json!({"kind":"chat"})));
                 Box::pin(futures_util::stream::once(async { Ok(CLICK.into()) }))
             } else {
                 let context = json!({"name":bot.name,"role":bot.role,"persona":bot.persona_prompt,
-                    "tasks":tasks.open,"pending_click":tasks.approval});
+                    "tasks":tasks.open,"pending_click":tasks.approvals,"last_decision":last_result});
                 let mut messages = vec![json!({"role":"system","content":format!("{RULES}\n{context}")})];
                 messages.append(&mut history);
                 let request = if report.is_none() { text } else {
@@ -212,6 +216,12 @@ impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
         let mut shutdown = tokio::time::interval(Duration::from_secs(1));
         let mut turn: Option<Feed<'_, Output>> = None;
         let mut playing = Playback::default();
+        let mut watch = std::pin::pin!(approvals(self.pool, self.channel));
+        let mut dismissed = Vec::new();
+        let mut shown = None;
+        let mut announce = false;
+        let mut results = std::collections::VecDeque::new();
+        let mut last_result = "";
         socket.send(state("listening")).await?;
         loop {
             let mut next = None;
@@ -238,18 +248,54 @@ impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
                         match v["type"].as_str().unwrap_or(&raw) {
                             "interrupt" => (),
                             "hang_up" => stop = true,
+                            // Hiding one revision never changes a task or grants permission.
+                            "dismiss_merge" => {
+                                if let Some(card @ Approval::Merge { .. }) = shown {
+                                    if json!(card) == v["request"] {
+                                        shown = None;
+                                        socket.send(frame(json!({"type":"approval","request":null}))).await?;
+                                        dismissed.push(card);
+                                        results.push_back("好，这次不合入，改动还在任务里。");
+                                        announce = false;
+                                    }
+                                }
+                                continue;
+                            }
                             _ => { socket.send(error("invalid_control")).await?; continue; }
                         }
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     _ => stop = true,
                 },
+                Some((queue, done)) = watch.next() => {
+                    results.extend(done);
+                    dismissed.retain(|r| queue.contains(r));
+                    let head = queue.into_iter().find(|r| !dismissed.contains(r));
+                    if head != shown {
+                        shown = head;
+                        announce = head.is_some();
+                        socket.send(frame(json!({"type":"approval","request":head}))).await?;
+                    }
+                    continue;
+                }
+                // Cards arrive immediately. Their speech waits for the current utterance to finish.
+                _ = std::future::ready(()), if turn.is_none() && playing.duration.is_zero() && (announce || !results.is_empty()) => {
+                    let words = if let Some(result) = results.pop_front() {
+                        last_result = result;
+                        result
+                    } else {
+                        announce = false;
+                        "有个操作要你点一下"
+                    };
+                    socket.send(state("thinking")).await?;
+                    turn = Some(self.voice.speak(Box::pin(futures_util::stream::once(async move { Ok(words.to_string()) }))));
+                    continue;
+                }
                 piece = async { turn.as_mut().unwrap().next().await }, if turn.is_some() => {
                     match piece {
                         Some(Ok(out)) => {
                             let msg = match out {
                                 Output::Heard(text) => frame(json!({"type":"subtitle","role":"user","text":text})),
-                                Output::Approval(request) => frame(json!({"type":"approval","request":request})),
                                 Output::Words(text) => {
                                     playing.text.push_str(&text);
                                     frame(json!({"type":"subtitle","role":"bot","text":text}))
@@ -265,6 +311,7 @@ impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
                             stop = true;
                         }
                         Some(Err(code)) => failure = Some(code),
+                        None if playing.duration.is_zero() => (),
                         None => { turn = None; continue; }
                     }
                 }
@@ -288,10 +335,45 @@ impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
             if let Some(code) = failure {
                 socket.send(error(code)).await?;
             }
-            turn = next.map(|input| self.turn(input));
+            turn = next.map(|input| self.turn(input, last_result));
             socket.send(state(if turn.is_some() { "thinking" } else { "listening" })).await?;
         }
         Ok(())
+    }
+}
+
+// Keep arrival order across snapshots. Watching is a separate future so reading a busy
+// project never holds up audio or the hang-up control.
+fn approvals<'a>(pool: &'a RepoPool, channel: &'a str) -> impl futures_util::Stream<Item = (Vec<Approval>, Vec<&'static str>)> + 'a {
+    async_stream::stream! {
+        let mut changes = pool.main_chats.events.subscribe();
+        let mut queue = Vec::new();
+        let mut finishing = Vec::new();
+        loop {
+            let pending = calls::tasks(pool, channel).await.approvals;
+            queue.retain(|r| {
+                if pending.contains(r) { return true; }
+                finishing.push(*r);
+                false
+            });
+            for card in pending {
+                if !queue.contains(&card) { queue.push(card); }
+            }
+            let mut done = Vec::new();
+            for card in std::mem::take(&mut finishing) {
+                if queue.contains(&card) { continue; }
+                match card.result(pool, channel).await {
+                    Some("") => {}
+                    Some(words) => done.push(words),
+                    None => finishing.push(card),
+                }
+            }
+            yield (queue.clone(), done);
+            // A project can change before its chat gets a report.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = tokio::time::timeout(Duration::from_millis(650), changes.recv()).await;
+            while changes.try_recv().is_ok() {}
+        }
     }
 }
 

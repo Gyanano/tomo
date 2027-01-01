@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import { quiet, stepSpeech, utterances } from "../src/lib/utterance.ts";
+import { decide, loadApproval } from "../src/lib/callApproval.ts";
 import { connectCall } from "../src/lib/voiceCall.ts";
 
 const samples = (ms, level = 0) => new Float32Array(ms * 16).fill(level);
@@ -103,7 +104,7 @@ function fakeCall(t, permission = Promise.resolve()) {
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => old ? Object.defineProperty(globalThis, key, old) : Reflect.deleteProperty(globalThis, key));
   }
-  const call = connectCall("local", { state() {}, subtitle() {}, error: code => log.push(code) });
+  const call = connectCall("local", { state() {}, subtitle() {}, approval: r => log.push(r), error: code => log.push(code) });
   const message = data => socket.onmessage({ data: data instanceof ArrayBuffer ? data : JSON.stringify(data) });
   const feed = (ms, level) => processor.onaudioprocess({ inputBuffer: { getChannelData: () => samples(ms, level) } });
   return { log, message, feed, context, call, track };
@@ -159,4 +160,93 @@ test("hanging up while awaiting permission releases a late stream", async t => {
   call.hangUp();
   await tick();
   assert.equal(log.at(-1), "released");
+});
+
+test("cards can change during playback and interruption without muting or stopping the call", async t => {
+  const { log, message, feed, call, track } = fakeCall(t);
+  message({ type: "state", state: "listening" });
+  await tick();
+  log.length = 0;
+  const first = { kind: "merge", run: 7, attempt: 10, revision: 5, untrusted: true };
+  const next = { kind: "mail", draft: 5, version: 1 };
+  message({ type: "state", state: "speaking" });
+  message(new ArrayBuffer(48000));
+  message({ type: "approval", request: first });
+  call.dismissMerge(first);
+  message({ type: "approval", request: next });
+  message({ type: "state", state: "thinking" });
+  message({ type: "state", state: "speaking" });
+  message(new ArrayBuffer(48000));
+  assert.deepEqual(log, ["play", first, { type: "dismiss_merge", request: first }, next, "play"]);
+  assert(track.enabled);
+  feed(400, .15);
+  message({ type: "approval", request: null });
+  assert.equal(log.at(-1), null);
+  message({ type: "state", state: "listening" });
+  feed(700);
+  assert.equal(log.at(-1), "wav");
+  call.hangUp();
+});
+
+test("a prompt arriving before microphone permission is played once", async t => {
+  const { log, message, call } = fakeCall(t);
+  message({ type: "state", state: "listening" });
+  message({ type: "state", state: "speaking" });
+  message(new ArrayBuffer(48000));
+  message({ type: "state", state: "listening" });
+  await tick();
+  assert.deepEqual(log.slice(1), ["play"]);
+  call.hangUp();
+});
+
+test("use the full original command, repository and question, never a replacement", async () => {
+  const run = { channel_id: "bot:a", attempt_id: 8, repo_path: "/shop/app" };
+  const host_command = "echo " + "long".repeat(900) + " END";
+  const ref = { kind: "command", run: 1, attempt: 8, ask: 32 };
+  const calls = [];
+  const client = {
+    getChatState: async () => ({ runs: { 1: run } }),
+    getQuestionCard: async (...args) => {
+      assert.deepEqual(args.slice(0, 3), ["token", 8, "/shop/app"]);
+      return { attempt_id: 8, ask_id: 32, host_command };
+    },
+    sendCommand: async (...args) => calls.push(args),
+  };
+  const load = r => loadApproval(client, "token", "a", r, new AbortController().signal);
+  await assert.rejects(load({ ...ref, ask: 31 }));
+  await assert.rejects(load({ ...ref, attempt: 9 }));
+  const card = await load(ref);
+  assert.equal(card.question.host_command, host_command);
+  assert.equal(calls.length, 0);
+  for (const approve of [true, false]) {
+    await decide(client, "token", card, approve);
+    assert.deepEqual(calls.pop(), ["token", {
+      kind: "AnswerQuestion", attempt_id: 8, ask_id: 32, choice: { Option: approve ? "approve" : "deny" },
+    }, "/shop/app"]);
+  }
+});
+
+test("only verify the shown merge revision and only send the displayed draft version", async () => {
+  const run = { channel_id: "bot:a", attempt_id: 8, repo_path: "/blog/app" };
+  const last = { version: 3, to: ["a@example.test"], cc: ["b@example.test"], subject: "Test", body: "Hi" };
+  const draft = { ...last, bot_id: "a", id: 5, state: "waiting" };
+  const calls = [];
+  const capture = async (...args) => { calls.push(args); return { ok: true, outcome: "Passed" }; };
+  const client = {
+    getChatState: async () => ({ runs: { 1: run }, mail_drafts: [draft] }),
+    verifyAndMerge: capture, sendMailDraft: capture, dropMailDraft: capture,
+  };
+  const load = ref => loadApproval(client, "token", "a", ref, new AbortController().signal);
+  const merge = await load({ kind: "merge", run: 1, attempt: 8, revision: 4 });
+  await decide(client, "token", merge, false);
+  assert.equal(calls.length, 0);
+  await decide(client, "token", merge, true);
+  assert.deepEqual(calls.pop(), ["token", 8, { expected_revision: 4 }, "/blog/app"]);
+  const ref = { kind: "mail", draft: 5, version: 3 };
+  await assert.rejects(load({ ...ref, version: 2 }));
+  const mail = await load(ref);
+  await decide(client, "token", mail, true);
+  assert.deepEqual(calls.pop(), ["token", 5, last]);
+  await decide(client, "token", mail, false);
+  assert.deepEqual(calls.pop(), ["token", 5]);
 });

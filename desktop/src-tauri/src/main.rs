@@ -1443,6 +1443,33 @@ fn open_external_link(target: String) -> Result<(), String> {
     }
 }
 
+// Only a click on this notification should navigate, not a later ordinary window focus.
+#[tauri::command]
+async fn notify_call(app: AppHandle, title: String, body: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        use notify_rust::{Notification, NotificationResponse};
+        let mut note = Notification::new();
+        note.summary(&title).body(&body);
+        #[cfg(target_os = "macos")]
+        let _ = notify_rust::set_application(&app.config().identifier);
+        #[cfg(windows)]
+        note.app_id(&app.config().identifier);
+        #[cfg(target_os = "linux")]
+        note.action("default", &title);
+        let Ok(handle) = note.show() else { return false };
+        let mut clicked = false;
+        let _ = handle.wait_for_response(|response: &NotificationResponse| {
+            clicked = matches!(response, NotificationResponse::Default | NotificationResponse::Action(_));
+        });
+        if clicked {
+            show_window(&app);
+        }
+        clicked
+    })
+    .await
+    .unwrap_or(false)
+}
+
 #[tauri::command]
 fn send_desktop_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
     notify(&app, title, body)
@@ -1655,6 +1682,7 @@ fn main() {
             set_titlebar_theme,
             set_webview_zoom,
             open_external_link,
+            notify_call,
             send_desktop_notification
         ])
         .build(tauri::generate_context!())

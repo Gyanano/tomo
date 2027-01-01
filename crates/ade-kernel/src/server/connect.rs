@@ -664,6 +664,10 @@ async fn mail_tool(pool: &RepoPool, shelf: &Shelf, id: &str, mailbox: &Mailbox, 
     }
 }
 
+pub(super) fn call_mail(settings_path: &Path, bot: &str) -> Vec<(u64, u64, &'static str)> {
+    shelf(settings_path).drafts.for_call(bot)
+}
+
 /// Mails that wait for the user.
 pub(super) fn open_drafts(settings_path: &Path) -> Vec<Draft> {
     shelf(settings_path).drafts.open_ones()

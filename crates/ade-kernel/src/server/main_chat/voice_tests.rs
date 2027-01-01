@@ -318,6 +318,11 @@ async fn ask(a: &Fixture, tool: &str, args: Value) {
     let state = &entry.state;
     let (item, attempts) = seed_work_item(state, 1).await;
     let (_, folder) = state.kernel.lock().await.start_attempt(attempts[0], now_ms()).unwrap();
+    if tool == "complete_turn" {
+        std::fs::write(folder.join("change.txt"), "proposal").unwrap();
+        let recipe = VerificationRecipe::new("git", vec!["hash-object".into(), "change.txt".into()], LIMIT, None);
+        state.kernel.lock().await.set_work_item_recipe(ade_proto::WorkItemId(item), recipe).unwrap();
+    }
     let meta = serde_json::from_value(json!({
         "attempt_id": attempts[0].0, "work_item_id": item, "title": "Set it up", "prompt": "Do it.", "driver": "mock",
         "sandbox_tier": "native", "workspace_path": folder, "turns_used": 1, "started_at_ms": now_ms(), "elapsed_ms": 0,
@@ -360,13 +365,113 @@ async fn oral_yes_cannot_approve_a_real_pending_command() {
     let (a, s, url) = setup().await;
     ask(&a, "request_host_command", json!({"command":"echo hi","reason":"It needs a tool."})).await;
     let mut page = connect(&url).await;
+    let card = read(&mut page).await;
+    assert_eq!(card["type"], "approval");
+    assert_eq!(card["request"]["kind"], "command");
+    assert_eq!(card["request"]["run"], 1);
+    assert_eq!(spoken(&mut page).await, "有个操作要你点一下");
     say(&mut page, 4).await;
     assert_eq!(read(&mut page).await["text"], "可以");
-    assert_eq!(read(&mut page).await["request"], json!({"kind":"command","run":1}));
     assert_eq!(spoken(&mut page).await, "我把它放到屏幕上了，你点一下");
     assert!(s.requests.lock().await.is_empty());
     assert_eq!(devices::phone::question(&a.pool, 1).await.unwrap()["host_command"], "echo hi");
-    assert_eq!(a.messages(CHAT).await.len(), 2);
+    assert_eq!(a.messages(CHAT).await.len(), 3);
+    page.send(Frame::text("hang_up")).await.unwrap();
+    assert_eq!(read(&mut page).await["type"], "close");
+    assert_eq!(devices::phone::question(&a.pool, 1).await.unwrap()["host_command"], "echo hi");
+}
+
+#[tokio::test]
+async fn a_card_during_speech_does_not_cut_the_stream() {
+    let (a, s, url) = setup().await;
+    let mut page = connect(&url).await;
+    say(&mut page, 3).await;
+    while read(&mut page).await["type"] != "audio" {}
+    ask(&a, "request_host_command", json!({"command":"echo hi","reason":"Check the shell."})).await;
+    assert_eq!(read(&mut page).await["type"], "approval");
+    assert!(timeout(Duration::from_millis(100), s.tts_closed.notified()).await.is_err());
+    page.send(Frame::text("interrupt")).await.unwrap();
+    assert_eq!(read(&mut page).await["state"], "listening");
+    assert_eq!(spoken(&mut page).await, "有个操作要你点一下");
+}
+
+#[tokio::test]
+async fn decisions_use_existing_question_api_and_call_continues() {
+    for (option, words) in [("approve", "命令已批准。"), ("deny", "好，这条命令不执行。")] {
+        let (a, s, url) = setup().await;
+        let mut page = connect(&url).await;
+        ask(&a, "request_host_command", json!({"command":"echo hi","reason":"Check the shell."})).await;
+        let card = read(&mut page).await;
+        assert_eq!(card["type"], "approval");
+        let r = &card["request"];
+        assert_eq!(r["kind"], "command");
+        assert_eq!(spoken(&mut page).await, "有个操作要你点一下");
+        let repo = a.pool.get_mounted(&a.projects[0].to_string_lossy()).await.unwrap();
+        let body = json!({"kind":"AnswerQuestion","attempt_id":r["attempt"],"ask_id":r["ask"],"choice":{"Option":option}});
+        a.pool.command(&repo, &body).await.unwrap();
+        assert_eq!(read(&mut page).await, json!({"type":"approval","request":null}));
+        assert_eq!(spoken(&mut page).await, words);
+        assert!(devices::phone::question(&a.pool, 1).await.is_none());
+        say(&mut page, 1).await;
+        assert_eq!(spoken(&mut page).await, "你好！");
+        assert!(s.requests.lock().await.last().unwrap()["messages"][0]["content"].as_str().unwrap().contains(words));
+    }
+}
+
+#[tokio::test]
+async fn drafts_queue_by_bot_and_hang_up_preserves_the_rest() {
+    let (a, _, url) = setup().await;
+    let file = a.pool.settings_path.with_file_name("mail-drafts.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let draft = |id, bot| json!({"id":id, "version":1, "mailbox":"work", "bot_id":bot, "state":"waiting",
+        "from":"a@example.test","to":["b@example.test"],"cc":[],"subject":"Hi","body":KEY,"files":[]});
+    let book = json!({"last":3,"drafts":[draft(1,"bot-b"),draft(2,"bot-a"),draft(3,"bot-a")]});
+    std::fs::write(file, book.to_string()).unwrap();
+    let mut page = connect(&url).await;
+    let card = |id| json!({"type":"approval","request":{"kind":"mail","draft":id,"version":1}});
+    assert_eq!(read(&mut page).await, card(2));
+    assert_eq!(spoken(&mut page).await, "有个操作要你点一下");
+    say(&mut page, 1).await;
+    assert_eq!(spoken(&mut page).await, "你好！");
+    assert_eq!(a.call("DELETE", "/api/v1/mail-drafts/2", Value::Null).await.0, StatusCode::OK);
+    assert_eq!(read(&mut page).await, card(3));
+    assert_eq!(spoken(&mut page).await, "好，这封邮件不发了。");
+    assert_eq!(spoken(&mut page).await, "有个操作要你点一下");
+    page.send(Frame::text("hang_up")).await.unwrap();
+    assert_eq!(read(&mut page).await["type"], "close");
+    let mut again = connect(&url).await;
+    assert_eq!(read(&mut again).await, card(3));
+    assert_eq!(spoken(&mut again).await, "有个操作要你点一下");
+    // No mailbox in this fixture. Accepting a send request does not imply delivery.
+    let send = json!({"version":1,"to":["b@example.test"],"subject":"Hi","body":"Test"});
+    assert_eq!(a.call("POST", "/api/v1/mail-drafts/3/send", send).await.0, StatusCode::OK);
+    assert_eq!(read(&mut again).await, json!({"type":"approval","request":null}));
+    assert_eq!(spoken(&mut again).await, "邮件发送没能确认，请到聊天里查看。");
+}
+
+#[tokio::test]
+async fn refusing_a_merge_keeps_the_revision_for_the_task_page() {
+    let (a, _, url) = setup().await;
+    ask(&a, "complete_turn", json!({"kind":"code_candidate"})).await;
+    let mut page = connect(&url).await;
+    let card = read(&mut page).await;
+    assert_eq!(card["request"]["kind"], "merge");
+    assert!(card["request"]["revision"].is_u64());
+    assert_eq!(spoken(&mut page).await, "有个操作要你点一下");
+    let dismiss = json!({"type":"dismiss_merge","request":card["request"]});
+    page.send(Frame::text(dismiss.to_string())).await.unwrap();
+    assert_eq!(read(&mut page).await, json!({"type":"approval","request":null}));
+    assert_eq!(spoken(&mut page).await, "好，这次不合入，改动还在任务里。");
+    let mut again = connect(&url).await;
+    assert_eq!(read(&mut again).await, card);
+    assert_eq!(spoken(&mut again).await, "有个操作要你点一下");
+    let repo = a.pool.get_mounted(&a.projects[0].to_string_lossy()).await.unwrap();
+    let uri = format!("/api/v1/arbiter/attempts/{}/verify-merge", card["request"]["attempt"]);
+    let body = json!({"expected_revision":card["request"]["revision"]});
+    let result = a.pool.ask_repo(&repo, axum::http::Method::POST, &uri, &body).await.unwrap();
+    assert_eq!(result["outcome"], "Passed", "{result}");
+    assert_eq!(read(&mut again).await, json!({"type":"approval","request":null}));
+    assert_eq!(spoken(&mut again).await, "改动已合入。");
 }
 
 #[tokio::test]

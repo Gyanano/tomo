@@ -3557,10 +3557,22 @@ export function App() {
               </header>
             )}
             {calling && (
-              <CallBar bot={calling} onEnd={(missing) => {
-                setCalling(null);
-                if (missing) openSettings("calls");
-              }} />
+              <CallBar
+                bot={calling}
+                token={token}
+                away={activeView !== "chat" || activeChannelId !== `bot:${calling.id}` || !!activeRunId || settingsOpen}
+                onReturn={() => {
+                  setSettingsOpen(false);
+                  setPaletteOpen(false);
+                  setResult(null);
+                  handleSelectChannel(`bot:${calling.id}`);
+                }}
+                onHandled={() => { void refreshChatState(); scheduleRefresh(); }}
+                onEnd={(missing) => {
+                  setCalling(null);
+                  if (missing) openSettings("calls");
+                }}
+              />
             )}
             <div className="flex min-h-0 flex-1 overflow-hidden">
             <IconRail

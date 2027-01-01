@@ -1,3 +1,4 @@
+import type { Approval } from "./callApproval";
 import { sampleRate, utterances } from "./utterance.ts";
 
 export type CallState = "listening" | "thinking" | "speaking";
@@ -5,6 +6,7 @@ export type CallState = "listening" | "thinking" | "speaking";
 type Events = {
   state: (value: CallState) => void;
   subtitle: (role: "user" | "bot", text: string) => void;
+  approval: (request: Approval | null) => void;
   error: (code: string) => void;
 };
 
@@ -51,9 +53,12 @@ export function connectCall(url: string, events: Events) {
   let context: AudioContext | undefined;
   let processor: ScriptProcessorNode | undefined;
   let audio: ReturnType<typeof player> | undefined;
+  // An existing request can be announced while the OS is still asking for the microphone.
+  const early: ArrayBuffer[] = [];
 
   function interrupt() {
     if (interrupted || socket.readyState !== WebSocket.OPEN) return;
+    early.length = 0;
     const played_ms = audio?.stop() ?? 0;
     interrupted = true;
     socket.send(JSON.stringify({ type: "interrupt", played_ms }));
@@ -90,7 +95,10 @@ export function connectCall(url: string, events: Events) {
     // WebKit needs an output connection. Leave its output buffer silent.
     processor.connect(context.destination);
     await context.resume();
-    if (!closed && state) events.state(state);
+    if (!closed && state) {
+      for (const chunk of early.splice(0)) audio.play(chunk);
+      events.state(state);
+    }
   }
 
   function close(error?: string) {
@@ -114,7 +122,10 @@ export function connectCall(url: string, events: Events) {
     if (closed) return;
     try {
       if (data instanceof ArrayBuffer) {
-        if (!interrupted && state === "speaking") audio?.play(data);
+        if (!interrupted && state === "speaking") {
+          if (audio) audio.play(data);
+          else early.push(data);
+        }
         return;
       }
       const msg = JSON.parse(data);
@@ -123,13 +134,17 @@ export function connectCall(url: string, events: Events) {
         else close(msg.code || "service_error");
         return;
       }
+      if (msg.type === "approval") {
+        events.approval(msg.request);
+        return;
+      }
       // Discard old audio and text until the kernel acknowledges the interruption.
       if (interrupted && !(msg.type === "state" && msg.state === "listening")) return;
       if (msg.type === "state") {
         if (!state) void listen().catch(() => close("microphone"));
         state = msg.state as CallState;
         interrupted = false;
-        if (state === "thinking") audio?.stop();
+        if (state === "thinking" && !audio?.pending) audio?.stop();
         if (talking && state === "speaking") interrupt();
         else if (stream) events.state(state);
       } else if (msg.type === "subtitle") {
@@ -140,6 +155,9 @@ export function connectCall(url: string, events: Events) {
     }
   };
   return {
+    dismissMerge(request: Extract<Approval, { kind: "merge" }>) {
+      if (!closed && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "dismiss_merge", request }));
+    },
     hangUp: () => close(),
     mute(muted: boolean) {
       stream?.getAudioTracks().forEach((track) => { track.enabled = !muted; });

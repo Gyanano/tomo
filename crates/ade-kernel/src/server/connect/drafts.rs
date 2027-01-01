@@ -174,6 +174,20 @@ impl Drafts {
         self.dir.join("mail").join(id.to_string())
     }
 
+    // The call only needs references and delivery status, never the body or addresses.
+    pub(super) fn for_call(&self, bot: &str) -> Vec<(u64, u64, &'static str)> {
+        lock(&self.book).drafts.iter().filter(|d| d.bot_id == bot).map(|d| {
+            let state = match d.fate {
+                Fate::Waiting => "waiting",
+                Fate::Sending => "sending",
+                Fate::Failed { .. } => "failed",
+                Fate::Dropped { .. } => "dropped",
+                Fate::Sent { .. } => "sent",
+            };
+            (d.id, d.version, state)
+        }).collect()
+    }
+
     pub(super) fn open_ones(&self) -> Vec<Draft> {
         let book = lock(&self.book);
         book.drafts.iter().filter(|d| !matches!(d.fate, Fate::Sent { .. } | Fate::Dropped { .. })).cloned().collect()

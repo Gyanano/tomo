@@ -64,13 +64,25 @@ pub(in crate::server) async fn history(pool: &RepoPool, channel: &str, before: u
     recent
 }
 
+// The call socket has no arbiter token. Details and decisions stay on the authenticated APIs.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(in crate::server) enum Approval {
+    Command { run: u64, attempt: u64, ask: u64 },
+    Merge { run: u64, attempt: u64, revision: u64, untrusted: bool },
+    Mail { draft: u64, version: u64 },
+}
+
 #[derive(Default)]
 pub(in crate::server) struct Tasks {
     pub(in crate::server) open: Vec<Value>,
-    pub(in crate::server) approval: Option<Value>,
+    pub(in crate::server) approvals: Vec<Approval>,
+    pub(in crate::server) needs_click: bool,
+    pub(in crate::server) blocked: Vec<u64>,
 }
 
 pub(in crate::server) async fn tasks(pool: &RepoPool, channel: &str) -> Tasks {
+    let bot = channel.strip_prefix("bot:").unwrap_or_default();
     let mine: Vec<_> = pool
         .main_chats
         .data
@@ -79,40 +91,106 @@ pub(in crate::server) async fn tasks(pool: &RepoPool, channel: &str) -> Tasks {
         .index
         .runs
         .values()
-        .filter(|r| r.channel_id == channel && !r.is_over())
+        .filter(|r| !r.is_over() && (r.channel_id == channel || r.lead_bot_id == bot || r.bot_id == bot))
         .cloned()
         .collect();
     let mut tasks = Tasks::default();
-    for run in mine {
-        let Some(snap) = runs::current(pool, &run).await else { continue };
-        let reason = snap.reason.as_deref();
-        let command = reason == Some("question")
-            && devices::phone::question(pool, run.id).await.is_none_or(|q| q["host_command"].is_string());
-        let kind = if command {
-            Some("command")
-        } else if matches!(reason, Some("review" | "merge" | "untrusted")) {
-            Some("merge")
-        } else if snap.question.as_deref().is_some_and(sensitive) {
-            Some("question")
-        } else {
-            None
+    for task in mine {
+        let Some(snap) = runs::current(pool, &task).await else {
+            continue;
         };
-        if let Some(kind) = kind {
-            tasks.approval.get_or_insert(json!({"run":run.id,"kind":kind}));
-        }
-        tasks.open.push(json!({"title":run.title,"project":run.project,"status":snap.status,
-            "reason":reason,"question":snap.question,"needs_click":kind.is_some()}));
-    }
-    if tasks.approval.is_none() {
-        for draft in super::super::connect::open_drafts(&pool.settings_path) {
-            let d = serde_json::to_value(draft).unwrap_or_default();
-            if d["bot_id"].as_str() == channel.strip_prefix("bot:") && d["state"] != "sending" {
-                tasks.approval = Some(json!({"kind":"mail","draft":d["id"]}));
-                break;
+        let (run, attempt) = (task.id, task.attempt_id);
+        let reason = snap.reason.as_deref();
+        let mut click = snap.question.as_deref().is_some_and(sensitive);
+        if reason == Some("question") {
+            if let Some(q) = devices::phone::question(pool, run).await {
+                if q["host_command"].is_string() {
+                    click = true;
+                    if let Some(ask) = q["ask_id"].as_u64().filter(|_| q["attempt_id"] == attempt) {
+                        tasks.approvals.push(Approval::Command { run, attempt, ask });
+                    }
+                }
+            } else {
+                click = true;
+            }
+        } else if let Some(why @ ("review" | "merge" | "untrusted")) = reason {
+            click = true;
+            if task.far.is_none() {
+                tasks.approvals.push(Approval::Merge {
+                    run,
+                    attempt,
+                    revision: snap.revision,
+                    untrusted: snap.tainted || why == "untrusted",
+                });
             }
         }
+        if click {
+            tasks.blocked.push(run);
+        }
+        tasks
+            .open
+            .push(json!({"title":task.title,"project":task.project,"status":snap.status,
+            "reason":reason,"question":snap.question,"needs_click":click}));
     }
+    for (draft, version, state) in super::super::connect::call_mail(&pool.settings_path, bot) {
+        if state == "waiting" {
+            tasks.approvals.push(Approval::Mail { draft, version });
+        }
+        tasks.needs_click |= state == "failed";
+    }
+    tasks.needs_click |= !tasks.blocked.is_empty() || !tasks.approvals.is_empty();
     tasks
+}
+
+impl Approval {
+    // Read the actual outcome even if another page handled the card. None means still in flight.
+    pub(in crate::server) async fn result(self, pool: &RepoPool, channel: &str) -> Option<&'static str> {
+        let (id, attempt) = match self {
+            Self::Mail { draft, version } => {
+                let bot = channel.strip_prefix("bot:")?;
+                let mail = super::super::connect::call_mail(&pool.settings_path, bot);
+                return match mail.iter().find(|d| d.0 == draft && d.1 == version).map(|d| d.2) {
+                    Some("sending") => None,
+                    Some("sent") => Some("邮件发出去了。"),
+                    Some("dropped") => Some("好，这封邮件不发了。"),
+                    Some("failed") => Some("邮件发送没能确认，请到聊天里查看。"),
+                    _ => Some(""),
+                };
+            }
+            Self::Command { run, attempt, .. } | Self::Merge { run, attempt, .. } => (run, attempt),
+        };
+        let run = pool.main_chats.data.lock().await.index.runs.get(&id).cloned();
+        let Some(run) = run.filter(|r| r.attempt_id == attempt) else {
+            return Some("");
+        };
+        let Some(entry) = pool.get_mounted(&run.repo_path).await else {
+            return Some("");
+        };
+        let aid = AttemptId(attempt);
+        if let Self::Command { ask, .. } = self {
+            let k = entry.state.kernel.lock().await;
+            let ask = ade_proto::AskId(ask);
+            if k.is_clarification_open(aid, ask) {
+                return None;
+            }
+            return Some(match k.answer_to(ask) {
+                Some(ade_proto::AnswerChoice::Option(o)) if o.0 == team::APPROVE_OPTION => "命令已批准。",
+                Some(_) => "好，这条命令不执行。",
+                None => "",
+            });
+        }
+        if entry.state.attempt_ops.lock().ok()?.get(&aid) == Some(&AttemptOpState::Verifying) {
+            return None;
+        }
+        let k = entry.state.kernel.lock().await;
+        Some(match k.attempts.get(&aid).map(|a| a.state) {
+            Some(ade_proto::AttemptState::Integrated) => "改动已合入。",
+            Some(ade_proto::AttemptState::WaitingHuman | ade_proto::AttemptState::Failed) => {
+                "改动还没合入，请到任务里查看。"
+            }
+            _ => "",
+        })
+    }
 }
 
 // A Bot can also ask about a destructive action in an ordinary text question.

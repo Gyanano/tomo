@@ -67,7 +67,8 @@
 1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
 2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
    - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
-3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 40 处组合实现：
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 41 处组合实现：
+   - **电脑通话授权卡 `CallApproval`（命令、合入、邮件草稿，逐个显示）**：由官方 `Card` + `ScrollArea` + `Button` + `Skeleton` 组合实现。只有点击才走已有授权接口；
    - **电脑通话小窗 `CallBar`（Bot 头像、通话状态、时长、静音、挂断、字幕）**：由官方 `Card` + `Avatar` + `Button` + `Tooltip` + `Collapsible` 组合实现；
    - **语音通话设置 `CallSettings`（平台、共用模型密钥、音色、测试）**：由官方 `Select` + `Label` + `Input` + `Button` + `Alert` 组合实现，试听复用朗读的 Web Audio 播放器；
    - **朗读 `ReadAloud`（电脑和手机的消息按钮、音色选择、试听、自动朗读）**：由官方 `Button` + `Select` + `Label` + `Switch` 组合实现，播放使用 Web Audio；
