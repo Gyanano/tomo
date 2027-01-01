@@ -246,6 +246,9 @@ pub(super) struct WatchRequest {
     /// How long a phone is ready to wait for news.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) idle_s: Option<u64>,
+    /// A phone that shows groups and reviews. An older one would take a group for a Bot.
+    #[serde(default)]
+    pub(super) groups: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -274,14 +277,17 @@ pub(super) fn digest(value: &Value) -> String {
 }
 
 /// `tail` is set for a phone.
-async fn news(pool: &RepoPool, device: &str, has: &BTreeMap<String, String>, tail: Option<usize>) -> News {
+async fn news(pool: &RepoPool, device: &str, has: &BTreeMap<String, String>, tail: Option<usize>, groups: bool) -> News {
     let bots: Vec<BotProfile> =
         pool.settings.read().await.bots.iter().filter(|b| b.enabled).cloned().collect();
     let mut state = serde_json::to_value(state_of(pool).await).unwrap_or_default();
     let all_runs = state["runs"].take();
     let tasks = match tail {
         Some(_) => {
-            let tasks = phone::tasks(pool, &all_runs, &state["plans"]).await;
+            let mut tasks = phone::tasks(pool, &all_runs, &state["plans"]).await;
+            if groups {
+                tasks["reviews"] = state["reviews"].take();
+            }
             let mark = digest(&tasks);
             (has.get("tasks") != Some(&mark)).then_some((mark, tasks))
         }
@@ -289,8 +295,12 @@ async fn news(pool: &RepoPool, device: &str, has: &BTreeMap<String, String>, tai
     };
     let mut chats = BTreeMap::new();
     let mut all = Vec::new();
-    for bot in &bots {
-        let channel = format!("bot:{}", bot.id);
+    let groups: Vec<_> = match groups {
+        true => pool.settings.read().await.chat_groups.clone(),
+        false => Vec::new(),
+    };
+    let channels = bots.iter().map(|b| format!("bot:{}", b.id)).chain(groups.iter().map(|g| format!("group:{}", g.id)));
+    for channel in channels {
         let mut messages = state["messages"][&channel].take();
         let mut more = false;
         if let (Some(tail), Some(all)) = (tail, messages.as_array_mut()) {
@@ -332,6 +342,7 @@ async fn news(pool: &RepoPool, device: &str, has: &BTreeMap<String, String>, tai
             json!({ "id": b.id, "name": b.name, "role": b.role, "avatar": b.avatar,
                 "driver": b.driver, "persona_prompt": about })
         })
+        .chain(groups.iter().map(|g| json!({ "id": g.id, "kind": "group", "name": g.name, "role": "", "members": g.member_bot_ids })))
         .collect();
     let mark = digest(&json!(cards));
     let bots = (has.get("bots") != Some(&mark)).then_some((mark, cards));
@@ -370,7 +381,7 @@ async fn watch(
     let mut events = pool.main_chats.events.subscribe();
     let end = Instant::now() + if req.wait { idle } else { Duration::ZERO };
     loop {
-        let news = news(pool, &id, &req.has, tail).await;
+        let news = news(pool, &id, &req.has, tail, req.groups && tail.is_some()).await;
         let gone = |c: &String| c.starts_with("bot:") && !news.all.contains(c);
         let same = news.bots.is_none()
             && news.orders.is_none()
@@ -499,15 +510,22 @@ async fn give_piece(
 fn may_ask(kind: DeviceKind, method: &axum::http::Method, path: &str) -> Option<bool> {
     let own_chat = |channel: &str| channel.starts_with("bot%3A") || channel.starts_with("bot:");
     let near = |channel: &str| own_chat(channel) && !channel.contains('@') && !channel.contains("%40");
+    let group = |channel: &str| {
+        kind == DeviceKind::Phone && (channel.starts_with("group%3A") || channel.starts_with("group:"))
+    };
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method.as_str(), parts.as_slice()) {
-        ("POST", ["api", "v1", "chat", "channels", c, "messages" | "retry"]) if near(c) => Some(false),
-        ("POST", ["api", "v1", "chat", "channels", c, "messages", "cancel"]) if near(c) => Some(false),
+        ("POST", ["api", "v1", "chat", "channels", c, "messages" | "retry"]) if near(c) || group(c) => Some(false),
+        ("POST", ["api", "v1", "chat", "channels", c, "messages", "cancel"]) if near(c) || group(c) => Some(false),
         ("GET", ["api", "v1", "chat", "channels", c, "context"]) if near(c) && kind == DeviceKind::Computer => Some(false),
         ("POST", ["api", "v1", "chat", "compact" | "reset" | "restore-context"]) if kind == DeviceKind::Computer => Some(true),
         ("POST", ["api", "v1", "chat", "attachments"]) => Some(false),
         ("GET", ["api", "v1", "chat", "attachments", _]) => Some(false),
         ("GET", ["api", "v1", "avatars", _]) => Some(false),
+        // The user judges the suggestions of a Bot on the phone as they do here.
+        ("GET", ["api", "v1", "reviews"] | ["api", "v1", "reviews", _, "picture"]) if kind == DeviceKind::Phone => Some(false),
+        ("PUT", ["api", "v1", "reviews", _]) if kind == DeviceKind::Phone => Some(false),
+        ("POST", ["api", "v1", "reviews", _, "send"]) if kind == DeviceKind::Phone => Some(false),
         _ => None,
     }
 }
@@ -543,7 +561,7 @@ async fn ask_app(
     }
     let mut on = Request::builder()
         .method(parts.method)
-        .uri(path)
+        .uri(parts.uri.path_and_query().map_or(path.as_str(), |p| p.as_str()))
         .header(header::HOST, format!("127.0.0.1:{}", serving.pool.bound_port))
         .header("x-ade-arbiter-token", serving.pool.session_token.as_str());
     for name in [header::CONTENT_TYPE.as_str(), "x-tomo-filename"] {
@@ -579,7 +597,6 @@ mod tests {
         assert!(may(Method::GET, "/api/v1/chat/attachments/a.png"));
         for (method, path) in [
             (Method::POST, "/api/v1/chat/channels/bot:x@abc/messages"),
-            (Method::POST, "/api/v1/chat/channels/group:x/messages"),
             (Method::GET, "/api/v1/chat/state"),
             (Method::PUT, "/api/v1/arbiter/settings"),
             (Method::GET, "/api/v1/devices"),
@@ -592,6 +609,10 @@ mod tests {
         }
         let phone = |m: Method, p: &str| may_ask(DeviceKind::Phone, &m, p).is_some();
         assert!(phone(Method::POST, "/api/v1/chat/channels/bot:x/messages"));
+        assert!(phone(Method::POST, "/api/v1/chat/channels/group:x/messages"));
+        assert!(!may(Method::POST, "/api/v1/chat/channels/group:x/messages"), "a computer has its own groups");
+        assert!(phone(Method::PUT, "/api/v1/reviews/3") && !may(Method::PUT, "/api/v1/reviews/3"));
+        assert!(!phone(Method::DELETE, "/api/v1/reviews/3"));
         assert!(!phone(Method::POST, "/api/v1/chat/reset"));
         assert!(!phone(Method::GET, "/api/v1/chat/channels/bot:x/context"));
     }

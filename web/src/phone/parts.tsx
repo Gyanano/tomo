@@ -52,6 +52,30 @@ export function shortTime(atMs: number, locale: string): string {
 /** The words of a message in one line. */
 export const oneLine = (text: string) => text.replace(/[*`#>]/g, "").replace(/\s+/g, " ").trim();
 
+/** Up to four of its Bots stand for a group. */
+export function GroupFace({ computer, group, bots, size, faded, badge }: {
+  computer: string;
+  group: Bot;
+  bots: Bot[];
+  size: number;
+  faded?: boolean;
+  badge?: ReactNode;
+}) {
+  const members = (group.members ?? []).flatMap((id) => bots.find((b) => b.kind !== "group" && b.id === id) ?? []).slice(0, 4);
+  const tile = Math.floor((size - 8) / 2);
+  return (
+    <span className="relative shrink-0">
+      <span
+        style={{ width: size, height: size }}
+        className={cn("grid grid-cols-2 place-content-center place-items-center gap-0.5 rounded-[28%] bg-bg-elevated p-0.5", faded && "opacity-45 grayscale")}
+      >
+        {members.map((bot) => <Face key={bot.id} computer={computer} bot={bot} size={tile} />)}
+      </span>
+      {badge && <span className="absolute -bottom-1 -right-1 flex h-5 w-5 items-center justify-center rounded-full bg-bg-base">{badge}</span>}
+    </span>
+  );
+}
+
 /** Picture of a Bot, which may be a file on its computer. `badge` sits at its corner. */
 export function Face({ computer, bot, size, faded, badge }: {
   computer: string;

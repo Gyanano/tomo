@@ -83,7 +83,7 @@ async fn older(
     Query(wanted): Query<Older>,
 ) -> Result<Json<Value>, HttpError> {
     phone(&serving, &caller)?;
-    if !wanted.channel.starts_with("bot:") {
+    if !wanted.channel.starts_with("bot:") && !wanted.channel.starts_with("group:") {
         return Err(gone());
     }
     let pool = &serving.pool;

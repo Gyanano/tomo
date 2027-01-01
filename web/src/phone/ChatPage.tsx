@@ -9,9 +9,9 @@ import { SafeMarkdown } from "@/components/ai/message";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
-import { ask, fileOf, pick, say, type Chat, type Computer, type Draft } from "./link";
+import { ask, channelOf, fileOf, pick, say, type Bot, type Chat, type Computer, type Draft } from "./link";
 import { chatKey, draftOf, keepDraft, markRead } from "./store";
-import { Face, RunMark, awayWords, explain, shortTime, useRunWords } from "./parts";
+import { Face, GroupFace, RunMark, awayWords, explain, shortTime, useRunWords } from "./parts";
 
 const EMPTY: Chat = { messages: [], live: null, queued: null, runs: [] };
 const MAX_FILES = 6;
@@ -36,7 +36,10 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
   const { t, locale } = useI18n();
   const key = chatKey(computer.id, channel);
   const chat = computer.chats[channel] ?? EMPTY;
-  const bot = computer.bots.find((b) => `bot:${b.id}` === channel);
+  const bot = computer.bots.find((b) => channelOf(b) === channel);
+  const group = bot?.kind === "group" ? bot : undefined;
+  const members = (group?.members ?? []).flatMap((id) => computer.bots.find((b) => b.kind !== "group" && b.id === id) ?? []);
+  const speaker = chat.live && computer.bots.find((b) => b.kind !== "group" && b.id === chat.live?.bot_id);
   const away = awayWords(t, computer, locale);
   const [sending, setSending] = useState<Sending[]>([]);
   const { messages, runs, more, older, loading } = useHistory(computer.id, channel, chat);
@@ -94,11 +97,17 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
         <Button variant="ghost" aria-label={t("phone.back")} onClick={onBack} className="h-11 w-11 rounded-full p-0">
           <ArrowLeft className="h-6 w-6 text-fg" />
         </Button>
-        <Face computer={computer.id} bot={bot} size={38} faded={computer.state === "offline"} />
+        {group ? (
+          <GroupFace computer={computer.id} group={group} bots={computer.bots} size={38} faded={computer.state === "offline"} />
+        ) : (
+          <Face computer={computer.id} bot={bot} size={38} faded={computer.state === "offline"} />
+        )}
         <div className="min-w-0 flex-1">
           <div className="truncate text-[17px] font-semibold leading-tight text-fg">{bot?.name ?? t("phone.goneBot")}</div>
           <div className={cn("truncate text-[13px]", live ? "text-status-info" : "text-fg-muted")}>
-            {live ? stepOf(live.activity) || t("phone.thinking") : [bot?.role, several && computer.name].filter(Boolean).join(" · ")}
+            {live
+              ? `${group && speaker ? `${speaker.name}: ` : ""}${stepOf(live.activity) || t("phone.thinking")}`
+              : [group ? t("phone.members", { count: members.length }) : bot?.role, several && computer.name].filter(Boolean).join(" · ")}
           </div>
         </div>
       </header>
@@ -122,6 +131,7 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
               )}
               <Message
                 message={message}
+                author={group && message.role !== "user" ? (members.find((b) => b.id === message.bot_id) ?? null) : undefined}
                 computer={computer.id}
                 runs={runs}
                 open={computer.tasks.open}
@@ -178,7 +188,7 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
         {away ? (
           <p className="rounded-2xl bg-bg-elevated px-4 py-3 text-sm leading-relaxed text-fg-muted">{away}</p>
         ) : (
-          bot && <Writer draftKey={key} busy={!!live} onSend={(draft) => void send(draft, crypto.randomUUID())} onStop={() => act("messages/cancel")} />
+          bot && <Writer draftKey={key} members={members} busy={!!live} onSend={(draft) => void send(draft, crypto.randomUUID())} onStop={() => act("messages/cancel")} />
         )}
       </div>
     </div>
@@ -243,8 +253,10 @@ function Mine({ text, faded }: { text: string; faded?: boolean }) {
   );
 }
 
-function Message({ message, computer, runs, open, away, queued, onRun, onRetry }: {
+function Message({ message, author, computer, runs, open, away, queued, onRun, onRetry }: {
   message: ChatMessage;
+  /** Who says it, in a group. `null` for a Bot that left. */
+  author?: Bot | null;
   open: ChatRun[];
   away: boolean;
   computer: string;
@@ -294,6 +306,12 @@ function Message({ message, computer, runs, open, away, queued, onRun, onRetry }
   }
   return (
     <div className="flex flex-col gap-3">
+      {author !== undefined && (
+        <p className="-mb-1.5 flex items-center gap-2 text-[13px] font-medium text-fg-muted">
+          <Face computer={computer} bot={author ?? undefined} size={22} />
+          {message.author_name}
+        </p>
+      )}
       <div className="phone-words text-fg">
         <div className="phone-markdown">
           <SafeMarkdown text={message.content} />
@@ -416,8 +434,10 @@ async function shrink(file: File): Promise<Draft["files"][number]> {
   return { name: `${file.name.replace(/\.[^.]*$/, "") || "photo"}.jpg`, kind: "image/jpeg", content: data.slice(data.indexOf(",") + 1) };
 }
 
-function Writer({ draftKey, busy, onSend, onStop }: {
+function Writer({ draftKey, members, busy, onSend, onStop }: {
   draftKey: string;
+  /** Whom the user can speak to by name, in a group. */
+  members: Bot[];
   busy: boolean;
   onSend: (draft: Draft) => void;
   onStop: () => void;
@@ -454,6 +474,24 @@ function Writer({ draftKey, busy, onSend, onStop }: {
   };
   return (
     <div className="rounded-[26px] border border-border bg-bg-surface p-1.5 focus-within:border-border-strong">
+      {members.length > 1 && (
+        <div className="flex gap-1.5 overflow-x-auto px-1 pb-1.5 pt-0.5" role="group" aria-label={t("phone.speakTo")}>
+          {members.map((bot) => (
+            <Button
+              key={bot.id}
+              variant="secondary"
+              disabled={text.includes(`@${bot.name}`)}
+              onClick={() => {
+                setText((now) => `@${bot.name} ${now}`);
+                area.current?.focus();
+              }}
+              className="h-9 shrink-0 rounded-full px-3.5 text-sm font-normal"
+            >
+              @{bot.name}
+            </Button>
+          ))}
+        </div>
+      )}
       {files.length > 0 && (
         <div className="flex gap-3 overflow-x-auto px-1.5 pb-2 pt-3">
           {files.map((file, n) => (

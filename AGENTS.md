@@ -67,7 +67,7 @@
 1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
 2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
    - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
-3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 34 处组合实现：
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 35 处组合实现：
    - **界面审阅工作台 `ReviewWorkbench`（建议列表、前后并排、拖动分界线对比、采纳和忽略、聊天里的提示卡）**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `ScrollArea` + `DropdownMenu` + `Button` + `Skeleton` + `Tooltip` 组合实现，放在主界面共用的 `Resizable` 左栏和主区域里；
    - **插件中心 `PluginHubView`（插件列表、开关、给谁用、内容明细、添加插件）**：由官方 `Card` + `Collapsible` + `Switch` + `ToggleGroup` + `Dialog` + `AlertDialog` + `Alert` + `Input` + `Badge` + `Button` + `Skeleton` 组合实现；
    - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
@@ -98,6 +98,7 @@
    - **网页和影音预览 `PagePreview`、`MediaPreview`（电脑或手机宽度、重新加载、放大、播放）**：由官方 `ToggleGroup` + `Dialog` + `Button` + `Skeleton` + `Tooltip` 组合实现。网页放在沙箱 `iframe` 里，地址是内核为每次预览单开的本机端口，和 Tomo 的页面不同源；
    - **手机首页 `HomePage`（需要你、Bot 列表、任务列表、底部两个标签、权限提示）**：由官方 `Button` + `Avatar` 组合实现；
    - **手机聊天页 `ChatPage`（消息、图片、任务卡、进行中的任务、输入区）**：由官方 `Button` + `Textarea` 组合实现，Markdown 复用桌面端的 `SafeMarkdown`；
+   - **手机界面审阅页 `ReviewPage` 和群头像 `GroupFace`（逐条采纳或忽略、前后截图、交给 Bot 做；四格头像）**：由官方 `Button` + `Skeleton` + `Avatar` 组合实现；
    - **手机任务面板 `TaskSheet` 和电脑面板 `DevicesSheet`（提问、批准命令、中断、结果、差异）**：由官方 `Drawer` + `AlertDialog` + `Collapsible` + `Textarea` + `Skeleton` + `Button` 组合实现；
    - **首次运行的聊天卡片 `EngineCard`、`BotDraftCard` 和强调色 `AccentPicker`（选引擎、登录状态、强调色、建议的 Bot）**：由官方 `ToggleGroup` + `Badge` + `Alert` + `Button` + `Skeleton` + `Tooltip` 组合实现，标志复用已报备的内联 SVG；
    - **按项目的推送开关 `PushProjects`**：由官方 `Switch` + `Label` 组合实现；

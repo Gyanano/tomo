@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isTauriRuntime } from "@/lib/desktop";
-import type { BotProfile, ChatMessage, ChatRun, SendChatMessageBody, TaskResult } from "@/lib/types";
+import type { BotProfile, ChatMessage, ChatRun, OpenReview, Review, ReviewVerdict, SendChatMessageBody, TaskResult } from "@/lib/types";
 
 /** A task that is not over, with what it asks. */
 export interface OpenRun extends ChatRun {
@@ -26,7 +26,13 @@ export interface Chat {
   runs: ChatRun[];
 }
 
-export type Bot = Pick<BotProfile, "id" | "name" | "role" | "avatar" | "driver" | "persona_prompt">;
+export type Bot = Pick<BotProfile, "id" | "name" | "role" | "avatar" | "driver" | "persona_prompt"> & {
+  /** A group has Bots as members. */
+  kind?: "group";
+  members?: string[];
+};
+
+export const channelOf = (bot: Bot) => `${bot.kind === "group" ? "group" : "bot"}:${bot.id}`;
 
 export interface Computer {
   id: string;
@@ -36,7 +42,7 @@ export interface Computer {
   since_ms: number;
   route: "lan" | "tailscale" | "other" | null;
   bots: Bot[];
-  tasks: { open: OpenRun[]; plans: Plan[] };
+  tasks: { open: OpenRun[]; plans: Plan[]; reviews?: OpenReview[] };
   chats: Record<string, Chat>;
 }
 
@@ -170,6 +176,21 @@ export const lookAt = (computer: string, run: number, diff = false) =>
 
 export const decide = (computer: string, run: number, decision: Record<string, unknown>) =>
   ask<{ running?: boolean }>(computer, "POST", `/v1/phone/runs/${run}`, decision);
+
+/** The suggestions of a Bot, all of them. */
+export const reviewOf = async (computer: string, id: number) => {
+  const all = await ask<{ reviews: Review[] }>(computer, "GET", "/api/v1/reviews");
+  const found = all.reviews.find((r) => r.id === id);
+  if (!found) throw new Error("gone");
+  return found;
+};
+
+export const judge = (computer: string, review: number, item: number, verdict: ReviewVerdict) =>
+  ask(computer, "PUT", `/api/v1/reviews/${review}`, { item, verdict });
+
+/** Makes one task of what the user accepted. */
+export const handOn = (computer: string, review: number, title: string) =>
+  ask<{ task: number; started: boolean }>(computer, "POST", `/api/v1/reviews/${review}/send`, { start: true, title });
 
 const pictures = new Map<string, Promise<string>>();
 

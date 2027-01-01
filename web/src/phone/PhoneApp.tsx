@@ -3,6 +3,7 @@ import { ChatPage } from "./ChatPage";
 import { DevicesSheet } from "./DevicesSheet";
 import { HomePage, type Tab } from "./HomePage";
 import { PairPage } from "./PairPage";
+import { ReviewPage } from "./ReviewPage";
 import { TaskSheet, type Inside } from "./TaskSheet";
 import { askPhone, useComputers } from "./link";
 import { meetChats } from "./store";
@@ -12,6 +13,7 @@ export interface Place {
   tab: Tab;
   chat?: { computer: string; channel: string };
   run?: { computer: string; id: number; inside?: Inside };
+  review?: { computer: string; id: number };
   devices?: boolean;
   pairing?: boolean;
   /** The camera is open. */
@@ -53,10 +55,10 @@ export function PhoneApp() {
       if (!found) return;
       const [, computer, channel, run] = found;
       // One step each, so that the way back leads through the chat.
-      const chat = channel.startsWith("bot:") ? { computer, channel } : undefined;
+      const chat = /^(bot|group):/.test(channel) ? { computer, channel } : undefined;
       const here = placeNow();
-      if (chat && (here.chat?.channel !== channel || here.chat.computer !== computer || here.run || here.devices || here.pairing)) {
-        go({ chat, run: undefined, devices: false, pairing: false });
+      if (chat && (here.chat?.channel !== channel || here.chat.computer !== computer || here.run || here.review || here.devices || here.pairing)) {
+        go({ chat, run: undefined, review: undefined, devices: false, pairing: false });
       }
       if (run) go({ run: { computer, id: Number(run) }, devices: false, pairing: false });
     };
@@ -84,6 +86,7 @@ export function PhoneApp() {
   const of = (id: string | undefined) => computers.find((c) => c.id === id);
   const chatting = of(place.chat?.computer);
   const working = of(place.run?.computer);
+  const reviewing = of(place.review?.computer);
   return (
     <>
       <HomePage
@@ -92,6 +95,7 @@ export function PhoneApp() {
         onTab={turn}
         onChat={(computer, channel) => go({ chat: { computer, channel } })}
         onRun={(computer, id) => go({ run: { computer, id } })}
+        onReview={(computer, id) => go({ review: { computer, id } })}
         onDevices={() => go({ devices: true })}
       />
       {chatting && place.chat && (
@@ -103,6 +107,9 @@ export function PhoneApp() {
           onBack={back}
           onRun={(id) => go({ run: { computer: chatting.id, id } })}
         />
+      )}
+      {reviewing && place.review && (
+        <ReviewPage key={`${reviewing.id}/${place.review.id}`} computer={reviewing} id={place.review.id} onBack={back} onDone={back} />
       )}
       <TaskSheet
         computer={working}

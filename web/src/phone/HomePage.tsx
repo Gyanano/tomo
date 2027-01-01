@@ -7,9 +7,10 @@ import { stepOf } from "@/lib/activity";
 import { Button } from "@/components/ui/button";
 import { runStatusText } from "@/components/RunCard";
 import { Allowances } from "./Allowances";
-import type { Bot, Chat, Computer, OpenRun, Plan } from "./link";
+import { channelOf, type Bot, type Chat, type Computer, type OpenRun, type Plan } from "./link";
+import type { OpenReview } from "@/lib/types";
 import { chatKey, useRead } from "./store";
-import { Face, RunMark, isAway, oneLine, shortTime, useRunWords } from "./parts";
+import { Face, GroupFace, RunMark, isAway, oneLine, shortTime, useRunWords } from "./parts";
 
 export type Tab = "chats" | "tasks";
 
@@ -33,12 +34,13 @@ const SHOWN_NEEDS = 3;
 /** What needs the user: tasks that wait for an answer. One without quota goes on by itself. */
 const needsUser = ({ run }: Task) => run.status === "needs_you" && !run.reason?.startsWith("quota:");
 
-export function HomePage({ computers, tab, onTab, onChat, onRun, onDevices }: {
+export function HomePage({ computers, tab, onTab, onChat, onRun, onReview, onDevices }: {
   computers: Computer[];
   tab: Tab;
   onTab: (tab: Tab) => void;
   onChat: (computer: string, channel: string) => void;
   onRun: (computer: string, id: number) => void;
+  onReview: (computer: string, id: number) => void;
   onDevices: () => void;
 }) {
   const { t } = useI18n();
@@ -46,7 +48,7 @@ export function HomePage({ computers, tab, onTab, onChat, onRun, onDevices }: {
   const rows = useMemo(() => {
     const all = computers.flatMap((computer) =>
       computer.bots.map((bot): Row => {
-        const channel = `bot:${bot.id}`;
+        const channel = channelOf(bot);
         const chat = computer.chats[channel];
         const seen = read[chatKey(computer.id, channel)] ?? Infinity;
         return {
@@ -70,6 +72,10 @@ export function HomePage({ computers, tab, onTab, onChat, onRun, onDevices }: {
     [computers],
   );
   const needs = tasks.filter(needsUser);
+  const reviews = useMemo(
+    () => computers.filter((c) => !isAway(c)).flatMap((computer) => (computer.tasks.reviews ?? []).map((review) => ({ computer, review }))),
+    [computers],
+  );
   const unread = rows.reduce((sum, row) => sum + row.unread, 0);
   const several = computers.length > 1;
   const online = computers.filter((c) => c.state === "online").length;
@@ -99,11 +105,14 @@ export function HomePage({ computers, tab, onTab, onChat, onRun, onDevices }: {
             {computers.every((c) => c.state === "unpaired") ? t("phone.allUnpaired") : t("phone.allAway")}
           </p>
         )}
-        {needs.length > 0 && (
-          <Group title={t("phone.needsYou", { count: needs.length })}>
+        {needs.length + reviews.length > 0 && (
+          <Group title={t("phone.needsYou", { count: needs.length + reviews.length })}>
             <ul className="mx-4 overflow-hidden rounded-2xl bg-bg-elevated">
               {(tab === "tasks" ? needs : needs.slice(0, SHOWN_NEEDS)).map((task) => (
                 <NeedRow key={chatKey(task.computer.id, String(task.run.id))} task={task} onOpen={onRun} />
+              ))}
+              {reviews.map(({ computer, review }) => (
+                <ReviewRow key={chatKey(computer.id, `r${review.id}`)} computer={computer} review={review} onOpen={onReview} />
               ))}
               {tab === "chats" && needs.length > SHOWN_NEEDS && (
                 <li>
@@ -123,14 +132,14 @@ export function HomePage({ computers, tab, onTab, onChat, onRun, onDevices }: {
             {rows.length === 0 && !allAway && <Empty>{t(online > 0 ? "phone.noBots" : "phone.connectingShort")}</Empty>}
           </ul>
         ) : (
-          <TaskList connected={online > 0} tasks={tasks.filter((task) => !needsUser(task))} computers={computers} empty={needs.length === 0} onOpen={onRun} />
+          <TaskList connected={online > 0} tasks={tasks.filter((task) => !needsUser(task))} computers={computers} empty={needs.length + reviews.length === 0} onOpen={onRun} />
         )}
       </main>
       <nav className="flex shrink-0 gap-2 border-t border-border/70 bg-bg-base px-6 py-1.5">
         <TabButton active={tab === "chats"} count={unread} onClick={() => onTab("chats")} label={t("phone.chats")}>
           <ChatCircleDots weight={tab === "chats" ? "fill" : "regular"} className="h-6 w-6" />
         </TabButton>
-        <TabButton active={tab === "tasks"} count={needs.length} onClick={() => onTab("tasks")} label={t("phone.tasks")}>
+        <TabButton active={tab === "tasks"} count={needs.length + reviews.length} onClick={() => onTab("tasks")} label={t("phone.tasks")}>
           <ListChecks weight={tab === "tasks" ? "bold" : "regular"} className="h-6 w-6" />
         </TabButton>
       </nav>
@@ -206,20 +215,53 @@ function NeedRow({ task, onOpen }: { task: Task; onOpen: (computer: string, id: 
   );
 }
 
+/** Suggestions of a Bot that wait to be judged. */
+function ReviewRow({ computer, review, onOpen }: {
+  computer: Computer;
+  review: OpenReview;
+  onOpen: (computer: string, id: number) => void;
+}) {
+  const { t } = useI18n();
+  const bot = computer.bots.find((b) => b.id === review.bot_id);
+  return (
+    <li className="border-b border-border/60 last:border-0">
+      <Button
+        variant="ghost"
+        onClick={() => onOpen(computer.id, review.id)}
+        className="h-auto w-full justify-start gap-3 whitespace-normal rounded-none px-4 py-3.5 text-left"
+      >
+        <Face computer={computer.id} bot={bot} size={40} />
+        <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+          <span className="truncate text-[13px] font-normal text-fg-muted">{[bot?.name, t("review.name")].filter(Boolean).join(" · ")}</span>
+          <span className="line-clamp-2 text-[15px] font-medium leading-snug text-fg">{review.title}</span>
+          <span className="truncate text-[13px] font-normal text-fg-muted">
+            {review.pending > 0 ? t("review.waiting", { count: review.pending }) : t("review.unsent", { count: review.accepted })}
+          </span>
+        </span>
+        <CaretRight className="h-4 w-4 shrink-0 text-fg-subtle" />
+      </Button>
+    </li>
+  );
+}
+
 function ChatRow({ row, several, onOpen }: { row: Row; several: boolean; onOpen: (computer: string, channel: string) => void }) {
   const { t, locale } = useI18n();
   const { computer, bot, chat, unread } = row;
   const away = isAway(computer);
+  const group = bot.kind === "group";
   const last = chat?.messages.at(-1);
   const live = !away && chat?.live;
-  const waits = !away && computer.tasks.open.some((run) => run.bot_id === bot.id && needsUser({ computer, run }));
+  const waits = !away && computer.tasks.open.some((run) => run.channel_id === row.channel && needsUser({ computer, run }));
   const words = live
     ? stepOf(live.activity) || t("phone.thinking")
     : last
       ? last.system_event && !last.content
         ? t("phone.event")
-        : `${last.role === "user" ? `${t("phone.you")}: ` : ""}${oneLine(last.content) || t("phone.file")}`
-      : bot.role;
+        : `${last.role === "user" ? `${t("phone.you")}: ` : group ? `${last.author_name}: ` : ""}${oneLine(last.content) || t("phone.file")}`
+      : group
+        ? t("phone.members", { count: bot.members?.length ?? 0 })
+        : bot.role;
+  const badge = waits && <WarningCircle weight="fill" className="h-[18px] w-[18px] text-status-warn" />;
   return (
     <li>
       <Button
@@ -227,13 +269,11 @@ function ChatRow({ row, several, onOpen }: { row: Row; several: boolean; onOpen:
         onClick={() => onOpen(computer.id, row.channel)}
         className="h-auto w-full justify-start gap-3.5 whitespace-normal rounded-none px-5 py-3 text-left"
       >
-        <Face
-          computer={computer.id}
-          bot={bot}
-          size={52}
-          faded={away}
-          badge={waits && <WarningCircle weight="fill" className="h-[18px] w-[18px] text-status-warn" />}
-        />
+        {group ? (
+          <GroupFace computer={computer.id} group={bot} bots={computer.bots} size={52} faded={away} badge={badge} />
+        ) : (
+          <Face computer={computer.id} bot={bot} size={52} faded={away} badge={badge} />
+        )}
         <span className="flex min-w-0 flex-1 flex-col gap-1">
           <span className="flex min-w-0 items-baseline gap-2">
             <span className={cn("truncate text-[17px] font-semibold", away ? "text-fg-muted" : "text-fg")}>{bot.name}</span>

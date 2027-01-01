@@ -582,7 +582,7 @@ impl Link {
             chats.chain([("bots".to_string(), seen.bots.mark.clone()), ("tasks".to_string(), seen.tasks.mark.clone())]).collect()
         };
         let idle = if self.awake.load(Ordering::SeqCst) { 5 } else { 50 };
-        let ask = json!({ "card": self.card(), "has": has, "wait": !first, "route": route.kind(), "tail": TAIL, "idle_s": idle });
+        let ask = json!({ "card": self.card(), "has": has, "wait": !first, "route": route.kind(), "tail": TAIL, "idle_s": idle, "groups": true });
         let limit = if first { FAR_LIMIT } else { Duration::from_secs(idle + 5) };
         let answer = client.post(format!("{}/v1/watch", route.base)).json(&ask).timeout(limit).send().await.map_err(|_| 0u16)?;
         if !answer.status().is_success() {

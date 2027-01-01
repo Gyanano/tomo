@@ -95,6 +95,9 @@ impl Rings {
             let bots = scene.bots.as_array().into_iter().flatten();
             bots.clone().find(|b| text(b, "id") == bot).map(|b| text(b, "name").to_string())
         };
+        // A Bot also says in its chat what a task needs. That is one thing, not two.
+        let waiting: Vec<u64> = scene.tasks["open"].as_array().into_iter().flatten()
+            .filter(|t| text(t, "status") == "needs_you").filter_map(|t| t["id"].as_u64()).collect();
         for (chat, shown) in &scene.chats {
             let key = format!("{}/{chat}", scene.computer);
             let messages = shown["messages"].as_array();
@@ -112,7 +115,8 @@ impl Rings {
             // A chat that is seen for the first time has nothing new, and one with the user's own
             // words last was read.
             let (Some(before), Some(newest)) = (before, newest) else { continue };
-            if id > before && !seen && !scene.at_desk {
+            let of_task = newest["runs"].as_array().into_iter().flatten().filter_map(Value::as_u64).any(|r| waiting.contains(&r));
+            if id > before && !seen && !scene.at_desk && !of_task {
                 // A failed answer names no Bot.
                 let title = name_of(text(newest, "bot_id")).or_else(|| name_of(chat.trim_start_matches("bot:")))
                     .unwrap_or_else(|| scene.name.to_string());
@@ -128,7 +132,11 @@ impl Rings {
         let open = scene.tasks["open"].as_array().into_iter().flatten();
         let mut needs: BTreeMap<String, (String, &Value)> = BTreeMap::new();
         for task in open.filter(|t| text(t, "status") == "needs_you" && !text(t, "reason").starts_with("quota")) {
-            let what = format!("{}|{}|{}", text(task, "reason"), text(&task["ask"], "question"), task["updated_at_ms"]);
+            // Its question comes a moment after its state.
+            if text(task, "reason") == "question" && task["ask"].is_null() {
+                continue;
+            }
+            let what = format!("{}|{}", text(task, "reason"), text(&task["ask"], "question"));
             needs.insert(format!("{}/{}", scene.computer, task["id"]), (what, task));
         }
         let of_here = format!("{}/", scene.computer);
@@ -200,6 +208,22 @@ mod tests {
             Ring::Show { title, text, .. } => format!("{title}: {text}"),
             Ring::Clear { key } => format!("clear {key}"),
         }).collect()
+    }
+
+    #[test]
+    fn a_question_rings_once_although_the_bot_says_it_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rings = Rings::open(dir.path(), true);
+        let mut world = World::new();
+        world.look(&mut rings, false);
+        let task = |ask: Value| json!({ "open": [{ "id": 7, "title": "改标题", "status": "needs_you", "reason": "question", "bot_id": "a", "channel_id": "bot:a", "updated_at_ms": 1, "ask": ask }] });
+        world.tasks = task(Value::Null);
+        assert!(world.look(&mut rings, false).is_empty(), "the question is not there yet");
+        world.tasks = task(json!({ "question": "用红色吗？" }));
+        assert_eq!(words(&world.look(&mut rings, false)), ["阿克需要你: 用红色吗？"]);
+        world.tasks["open"][0]["updated_at_ms"] = json!(2);
+        world.chat["messages"].as_array_mut().unwrap().push(json!({ "id": 9, "role": "bot", "bot_id": "a", "content": "有个问题等你", "runs": [7] }));
+        assert!(world.look(&mut rings, false).is_empty());
     }
 
     #[test]
