@@ -33,6 +33,7 @@ struct Service {
     requests: Mutex<Vec<Value>>,
     model_closed: Notify,
     tts_closed: Notify,
+    voices: Mutex<Vec<String>>,
 }
 
 fn authorized(headers: &HeaderMap) {
@@ -100,8 +101,26 @@ async fn synth(
     uri: axum::http::Uri,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if headers["authorization"] == "Bearer split-echo" {
+        return ws.on_upgrade(|mut socket| async move {
+            let _ = socket.recv().await;
+            let _ = socket.recv().await;
+            for bytes in [b"split-".as_slice(), b"echo"] {
+                socket.send(Message::Binary(Bytes::from_static(bytes))).await.unwrap();
+            }
+            socket.send(Message::text(r#"{"event":"finish","code":"success"}"#)).await.unwrap();
+        });
+    }
+    if headers["authorization"] == "Bearer rejected" {
+        return (StatusCode::UNAUTHORIZED, KEY).into_response();
+    }
     authorized(&headers);
-    assert_eq!(uri.query(), Some("voice_id=stella&format=pcm"));
+    let voice = match uri.query() {
+        Some("voice_id=stella&format=pcm") => "stella",
+        Some("voice_id=tide&format=pcm") => "tide",
+        _ => panic!("unexpected voice"),
+    };
+    s.voices.lock().await.push(voice.into());
     ws.on_upgrade(move |mut socket| async move {
         while let Some(Ok(Message::Text(raw))) = socket.recv().await {
             let v: Value = serde_json::from_str(&raw).unwrap();
@@ -381,4 +400,85 @@ async fn checks_origin_audio_and_safe_errors() {
     say(&mut offline, 1).await;
     assert_eq!(read(&mut offline).await["code"], "network");
     assert!(f.messages(CHAT).await.iter().all(|m| !m.content.contains(KEY)));
+}
+
+#[tokio::test]
+async fn settings_share_the_model_key_and_never_return_it() {
+    let f = fixture().await;
+    let uri = "/api/v1/arbiter/settings";
+    let (status, original) = f.call("GET", uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(original["settings"]["call_provider"], "deepseek");
+    assert_eq!(original["settings"]["call_voice"], "stella");
+    let vendors = original["api_provider_status"].as_object().unwrap();
+    assert_eq!(vendors.values().filter(|v| v["call_voices"].is_array()).count(), 1);
+    assert_eq!(vendors["deepseek"]["call_voices"], json!(["stella", "tide", "microsoft_female", "microsoft_male"]));
+
+    let mut draft = original["settings"].clone();
+    draft["api_providers"]["deepseek"]["api_key"] = json!(KEY);
+    for voice in ["tide", "microsoft_male"] {
+        draft["call_voice"] = json!(voice);
+        let (status, saved) = f.call("PUT", uri, draft).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!saved.to_string().contains(KEY));
+        assert_eq!(saved["api_provider_status"]["deepseek"]["configured"], true);
+        draft = saved["settings"].clone();
+        assert_eq!(draft["api_providers"]["deepseek"]["api_key"], "");
+        let disk = crate::settings::load_settings(&f.pool.settings_path);
+        assert!(disk.api_providers.deepseek.api_key == KEY);
+        assert_eq!(json!(disk.call_voice), voice);
+        assert_eq!(json!(disk.reading_voice), "default");
+    }
+    for path in [uri, "/api/v1/query/settings"] {
+        let (status, data) = f.call("GET", path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!data.to_string().contains(KEY));
+        assert_eq!(data["settings"]["call_voice"], "microsoft_male");
+        assert_eq!(data["api_provider_status"]["deepseek"]["key_hint"], if path == uri { "sk-v•••turn" } else { "" });
+    }
+    for field in ["call_voice", "call_provider"] {
+        let mut invalid = draft.clone();
+        invalid[field] = json!("unsupported");
+        assert_eq!(f.call("PUT", uri, invalid).await.0, StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn preview_uses_draft_or_saved_key_and_calls_follow_the_saved_voice() {
+    let (f, service, url) = setup().await;
+    let endpoint = url.replace("ws://", "http://").replace("call?bot=bot-a", "test");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = |token: &str, key: &str| {
+        client
+            .post(&endpoint)
+            .header("host", format!("127.0.0.1:{}", crate::server::tests::TEST_PORT))
+            .header("x-ade-arbiter-token", token)
+            .json(&json!({"voice":"tide","chinese":true,"api_key":key}))
+    };
+    let token = "token-0123456789";
+    assert_eq!(request("", "").send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    let failure = request(token, "rejected").send().await.unwrap();
+    assert_eq!(failure.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(failure.text().await.unwrap(), "invalid_key");
+    let echo = request(token, "split-echo").send().await.unwrap();
+    assert_eq!(echo.text().await.unwrap(), "service_error");
+    for key in ["", KEY] {
+        let result = request(token, key).send().await.unwrap();
+        assert_eq!(result.headers()["content-type"], "audio/wav");
+        let wav = result.bytes().await.unwrap();
+        assert!(wav.starts_with(b"RIFF") && wav.len() == 44 + 480);
+        assert_eq!(&wav[24..28], &24000u32.to_le_bytes());
+        assert!(!wav.windows(KEY.len()).any(|s| s == KEY.as_bytes()));
+        f.pool.settings.write().await.api_providers.deepseek.api_key.clear();
+    }
+    let mut cfg = f.pool.settings.write().await;
+    assert!(cfg.api_providers.deepseek.api_key.is_empty());
+    assert_eq!(json!(cfg.call_voice), "stella");
+    cfg.api_providers.deepseek.api_key = KEY.into();
+    cfg.call_voice = crate::settings::CallVoice::Tide;
+    drop(cfg);
+    let mut page = connect(&url).await;
+    say(&mut page, 1).await;
+    assert_eq!(spoken(&mut page).await, "你好！");
+    assert_eq!(*service.voices.lock().await, ["tide"; 3]);
 }

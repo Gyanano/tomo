@@ -3,6 +3,10 @@
 //! error, and binary 24 kHz mono PCM16. Interrupt drops the entire in-flight pipeline.
 
 mod deepseek;
+mod speaker;
+
+pub(crate) use speaker::preview;
+use speaker::Speaker;
 
 use std::{sync::atomic::Ordering, time::Duration};
 
@@ -73,10 +77,13 @@ pub(crate) async fn upgrade(
     calls::bot(&pool, &channel).await?;
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &()).await.map_err(|e| (e.status(), e.body_text()))?;
     Ok(ws.max_message_size(MAX_PCM + 65536).on_upgrade(move |mut socket| async move {
-        let provider = deepseek::DeepSeek::new(&pool.settings.read().await.api_providers.deepseek);
-        match provider {
-            Ok(p) => {
-                let call = Call { pool: &pool, channel: &channel, ear: &p, model: &p, voice: &p };
+        let devices = {
+            let settings = pool.settings.read().await;
+            Speaker::for_call(&settings)
+        };
+        match devices {
+            Ok((p, voice)) => {
+                let call = Call { pool: &pool, channel: &channel, ear: &p, model: &p, voice: &voice };
                 let _ = call.run(&mut socket).await;
             }
             Err(code) => {

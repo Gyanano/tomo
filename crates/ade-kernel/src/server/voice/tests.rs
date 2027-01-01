@@ -204,3 +204,47 @@ fn reading_preferences_and_sentence_boundaries() {
     assert_eq!(parts.len(), 2);
     assert_eq!(parts.concat(), long);
 }
+
+#[tokio::test]
+async fn free_call_preview_needs_no_key_and_decodes_edge_as_mono_pcm() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let settings = UserSettings {
+        https_proxy: format!("http://{}", listener.local_addr().unwrap()),
+        auto_system_proxy: false,
+        ..UserSettings::default()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let pool = RepoPool::new(
+        "local-token".into(),
+        49390,
+        "code".into(),
+        "local-human".into(),
+        settings,
+        tmp.path().join("config/settings.json"),
+    );
+    let service = tokio::spawn(async move {
+        let mut ws = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+        let _config = ws.next().await.unwrap().unwrap();
+        let xml = ws.next().await.unwrap().unwrap().into_text().unwrap();
+        assert!(xml.contains("YunxiNeural"));
+        // Three silent MPEG-2 Layer III frames, 48 kbps, 24 kHz, mono.
+        let mut silence = [0; 144];
+        silence[..4].copy_from_slice(&[0xff, 0xf3, 0x64, 0xc0]);
+        let mp3 = silence.repeat(3);
+        ws.send(frame(&mp3[..75])).await.unwrap();
+        ws.send(frame(&mp3[75..])).await.unwrap();
+        ws.send(Message::text("Path:turn.end\r\n\r\n")).await.unwrap();
+    });
+    let req = axum::http::Request::post("/api/v1/voice/test")
+        .header("host", "127.0.0.1:49390")
+        .header("x-ade-arbiter-token", "local-token")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"voice":"microsoft_male","chinese":true}"#))
+        .unwrap();
+    let resp = build_pool_router(pool).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    service.await.unwrap();
+    let wav = to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert_eq!(wav.len(), 44 + 3 * 576 * 2);
+    assert!(wav[44..].iter().all(|&byte| byte == 0));
+}

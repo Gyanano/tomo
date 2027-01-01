@@ -1471,6 +1471,8 @@ export interface ApiProvidersSettings {
 }
 
 export interface ApiProviderStatus {
+  display_name: string;
+  call_voices?: string[];
   enabled: boolean;
   configured: boolean;
   ready: boolean;
@@ -1930,6 +1932,8 @@ export interface GlobalSearchResponse {
 export interface UserSettings {
   language: LanguageSetting;
   reading_voice?: "default" | "male" | "system";
+  call_provider?: ApiVendorId;
+  call_voice?: string;
   auto_read?: boolean;
   theme: ThemeMode;
   editor: string;

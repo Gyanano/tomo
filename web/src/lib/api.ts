@@ -1783,3 +1783,14 @@ export const desktopSpeech = {
     return response.arrayBuffer();
   },
 };
+
+export async function testCallVoice(voice: string, apiKey: string, chinese: boolean, signal: AbortSignal) {
+  const response = await fetch(resolveApiUrl("/api/v1/voice/test"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-ADE-Arbiter-Token": readArbiterToken() ?? "" },
+    body: JSON.stringify({ voice, api_key: apiKey, chinese }),
+    signal,
+  }).catch(() => { throw new Error("network"); });
+  if (!response.ok) throw new Error(await response.text());
+  return response.arrayBuffer();
+}

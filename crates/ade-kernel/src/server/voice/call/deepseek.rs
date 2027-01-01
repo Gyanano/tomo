@@ -1,9 +1,10 @@
 use super::*;
-use crate::settings::ApiProviderConfig;
+use crate::settings::{UserSettings, API_KEY_CLEAR_SENTINEL};
 use futures_util::SinkExt;
 use reqwest::{header, Client};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error, Message as Ws};
 
+#[derive(Clone)]
 pub(super) struct DeepSeek {
     http: Client,
     base: String,
@@ -25,15 +26,23 @@ fn parse(raw: &[u8]) -> ResultOf<Value> {
 }
 
 impl DeepSeek {
-    pub(super) fn new(cfg: &ApiProviderConfig) -> ResultOf<Self> {
-        let key = cfg.api_key.trim().to_owned();
-        if key.is_empty() {
-            return Err("missing_key");
+    pub(super) fn new(settings: &UserSettings, draft: &str) -> ResultOf<Self> {
+        let key = match draft.trim() {
+            API_KEY_CLEAR_SENTINEL => return Err("missing_key"),
+            // Local stand-ins must never receive a key from the test runner's environment.
+            #[cfg(test)]
+            "" if settings.api_providers.deepseek.api_key.trim().is_empty() => return Err("missing_key"),
+            "" => settings.resolve_api_key(ade_harness::ApiVendor::DeepSeek).ok_or("missing_key")?.1,
+            s => s.to_owned(),
+        };
+        if key.len() > 512 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid_key");
         }
         #[cfg(not(test))]
         let base = "https://api.deepseek.com";
         #[cfg(test)]
         let base = {
+            let cfg = &settings.api_providers.deepseek;
             assert!(cfg.base_url.starts_with("http://127.0.0.1:"));
             &cfg.base_url
         };
@@ -142,11 +151,15 @@ fn text_frame(s: &str) -> Ws {
     Ws::Text(json!({"event":"text","text":s}).to_string().into())
 }
 
-impl Synthesizer for DeepSeek {
-    fn speak<'a>(&'a self, mut text: Feed<'a, String>) -> Feed<'a, Output> {
+impl DeepSeek {
+    pub(super) fn contains_key(&self, bytes: &[u8]) -> bool {
+        bytes.windows(self.key.len()).any(|w| w == self.key.as_bytes())
+    }
+
+    pub(super) fn speak<'a>(&'a self, voice: &'static str, mut text: Feed<'a, String>) -> Feed<'a, Output> {
         Box::pin(async_stream::try_stream! {
             let first = text.next().await.ok_or(SERVICE)??;
-            let url = format!("{}/v1/tools/tts?voice_id=stella&format=pcm", self.base.replacen("http","ws",1));
+            let url = format!("{}/v1/tools/tts?voice_id={voice}&format=pcm", self.base.replacen("http","ws",1));
             let mut req = url.into_client_request().map_err(|_| SERVICE)?;
             let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", self.key)).map_err(|_| "invalid_key")?;
             auth.set_sensitive(true);
@@ -174,7 +187,7 @@ impl Synthesizer for DeepSeek {
                         finished = true;
                     }
                     Err(Some(Ok(Ws::Binary(pcm)))) => {
-                        if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.windows(self.key.len()).any(|w| w == self.key.as_bytes()) {
+                        if pcm.is_empty() || pcm.len() % 2 != 0 || self.contains_key(&pcm) {
                             Err(SERVICE)?;
                         }
                         heard = true;
@@ -185,6 +198,7 @@ impl Synthesizer for DeepSeek {
                         if result["event"] != "finish" { Err(SERVICE)?; }
                         match result["code"].as_str() {
                             Some("success") if finished && heard => break,
+                            Some("invalid_key" | "invalid_api_key") => Err("invalid_key")?,
                             Some("insufficient_balance") => Err("insufficient_balance")?,
                             Some("rate_limit" | "rate_limited") => Err("rate_limited")?,
                             _ => Err(SERVICE)?,

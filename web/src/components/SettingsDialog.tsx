@@ -29,6 +29,7 @@ import {
   LockKey,
   MagnifyingGlass,
   PencilSimple,
+  Phone,
   Plus,
   Plug,
   Robot,
@@ -151,6 +152,7 @@ import {
 import { DriverOptions } from "./BotCreateDialogs";
 import { Tip } from "@/components/ui/tooltip";
 import { Label } from "@/components/ui/label";
+import { CallSettings } from "./CallSettings";
 import { ReadAloud } from "@/components/ReadAloud";
 import { stopReading } from "@/lib/readAloud";
 import {
@@ -572,6 +574,7 @@ type SettingsPane =
   | "general"
   | "team"
   | "models"
+  | "calls"
   | "workflows"
   | "rules"
   | "integrations"
@@ -1600,6 +1603,7 @@ export function SettingsDialog({
       items: [
         { id: "team", label: t("settings.tabTeam"), icon: Robot },
         { id: "models", label: t("settings.tabModels"), icon: Brain },
+        { id: "calls", label: t("call.title"), icon: Phone },
         { id: "workflows", label: t("settings.tabWorkflows"), icon: TreeStructure },
         { id: "rules", label: t("settings.tabRules"), icon: Scales },
       ],
@@ -2653,6 +2657,19 @@ export function SettingsDialog({
                 </Tabs>
               </TabsContent>
               </Tabs>
+            )}
+
+            {tab === "calls" && (
+              <CallSettings
+                status={apiProviderStatus}
+                providers={apiProviders}
+                provider={draft.call_provider}
+                voice={draft.call_voice}
+                disabled={!hasToken || saving}
+                onProvider={(id) => updateDraft("call_provider", id)}
+                onVoice={(voice) => updateDraft("call_voice", voice)}
+                onKey={(id, api_key) => updateApiVendor(id, { api_key })}
+              />
             )}
 
             {tab === "models" && (

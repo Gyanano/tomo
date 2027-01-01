@@ -406,12 +406,16 @@ pub struct TrackerStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiProviderStatus {
+    #[serde(default)]
+    pub display_name: String,
     pub enabled: bool,
     pub configured: bool,
     pub ready: bool,
     pub source: String,
     pub key_hint: String,
     pub env_var: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_voices: Vec<CallVoice>,
     pub default_base_url: String,
     pub default_model: String,
 }
@@ -550,6 +554,23 @@ fn default_projects_root() -> String {
     "~/TomoProjects".to_string()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallProvider {
+    #[default]
+    DeepSeek,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallVoice {
+    #[default]
+    Stella,
+    Tide,
+    MicrosoftFemale,
+    MicrosoftMale,
+}
+
 pub const ALLOWED_UI_SCALES: &[u16] = &[90, 100, 110, 125];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,6 +587,8 @@ pub enum ReadingVoice {
 pub struct UserSettings {
     pub language: String,
     pub reading_voice: ReadingVoice,
+    pub call_provider: CallProvider,
+    pub call_voice: CallVoice,
     pub auto_read: bool,
     pub theme: String,
     pub editor: String,
@@ -983,6 +1006,8 @@ impl Default for UserSettings {
         Self {
             language: "auto".to_string(),
             reading_voice: ReadingVoice::default(),
+            call_provider: CallProvider::default(),
+            call_voice: CallVoice::default(),
             auto_read: false,
             theme: "dark".to_string(),
             editor: default_editor_command(),
@@ -1467,12 +1492,19 @@ impl UserSettings {
             out.insert(
                 vendor.vendor_key().to_string(),
                 ApiProviderStatus {
+                    display_name: vendor.display_name().to_string(),
                     enabled: cfg.enabled,
                     configured,
                     ready: cfg.enabled && configured,
                     source,
                     key_hint,
                     env_var: vendor.primary_env_var().to_string(),
+                    call_voices: match vendor {
+                        ApiVendor::DeepSeek => vec![
+                            CallVoice::Stella, CallVoice::Tide, CallVoice::MicrosoftFemale, CallVoice::MicrosoftMale,
+                        ],
+                        _ => vec![],
+                    },
                     default_base_url: vendor.default_base_url().to_string(),
                     default_model: vendor.default_model().to_string(),
                 },

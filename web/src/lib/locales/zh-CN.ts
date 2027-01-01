@@ -1,6 +1,26 @@
 import type { Messages } from "./en";
 
 export const zhCN: Messages = {
+  "call.title": "语音通话",
+  "call.platform": "通话平台",
+  "call.price": "DeepSeek 按量收费，通话 10 分钟约 0.4 到 0.8 元，以 DeepSeek 官方价格为准。",
+  "call.reuse": "使用模型设置里的 DeepSeek 密钥",
+  "call.shared": "保存后，模型设置和语音通话会共用这把 DeepSeek 密钥。",
+  "call.female": "微软女声（免费）",
+  "call.male": "微软男声（免费）",
+  "call.microsoft": "微软免费合成声音，待朗读的文字会发给微软。DeepSeek 仍按量收费。",
+  "call.privacy": "通话时，录音和文字会发给 DeepSeek。测试只合成一句示例，不会录音。",
+  "call.test": "测试",
+  "call.cancel": "取消测试",
+  "call.unavailable": "暂时无法读取通话平台，请重新打开设置。",
+  "call.missing": "请先填写 DeepSeek 密钥。",
+  "call.invalid": "DeepSeek 密钥无效，请检查密钥是否完整，已保存的密钥可在模型设置里更换。",
+  "call.balance": "DeepSeek 余额不足，请充值后再试。",
+  "call.limit": "请求过于频繁，请稍后再试。",
+  "call.network": "连不上语音服务，请检查网络后重试。",
+  "call.service": "语音服务没有返回可用的声音，请稍后重试或换个音色。",
+  "call.playback": "无法播放测试声音，请检查设备的声音设置。",
+
   "voice.read": "朗读",
   "voice.choice": "音色",
   "voice.default": "女声（默认）",
