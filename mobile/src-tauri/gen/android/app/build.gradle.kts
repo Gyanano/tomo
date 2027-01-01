@@ -54,15 +54,10 @@ android {
         }
         getByName("release") {
             signingConfig = signingConfigs.findByName("release")
+            // The scanner finds its parts by their names, and shrinking the code removes them.
             optimization {
-               enable = true
+                enable = false
             }
-            proguardFiles(
-                *fileTree(".") {
-                  include("**/*.pro")
-                  exclude("build/**")
-                }.files.toTypedArray()
-            )
         }
     }
     compileOptions {
@@ -85,6 +80,9 @@ rust {
 }
 
 dependencies {
+    // Brings the model for scanning along. Without it the services of Google would have to fetch it,
+    // which many phones cannot.
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.appcompat:appcompat:1.7.1")
     implementation("androidx.activity:activity-ktx:1.10.1")

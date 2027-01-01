@@ -1864,6 +1864,7 @@ export const en = {
   "phone.pairMore": "Add a computer",
   "phone.pairHow": "On the computer, open Settings, then Devices, and choose Add phone. Scan the code that it shows.",
   "phone.scan": "Scan the code",
+  "phone.aim": "Point the camera at the code on the computer",
   "phone.typeCode": "Enter the code instead",
   "phone.code": "Pairing code",
   "phone.pairing": "Connecting…",

@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { ArrowLeft, QrCode, SpinnerGap } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { ArrowLeft, QrCode, SpinnerGap, X } from "@phosphor-icons/react";
 import { useI18n } from "@/lib/i18n";
 import { isTauriRuntime } from "@/lib/desktop";
 import { TomoLogo } from "@/components/TomoLogo";
@@ -9,7 +9,13 @@ import { askPhone, grant, type PhoneState } from "./link";
 import { explain } from "./parts";
 
 /** Connects a computer with the code that it shows. */
-export function PairPage({ first, onBack, onPaired }: { first: boolean; onBack: () => void; onPaired: () => void }) {
+export function PairPage({ first, scanning, onScan, onBack, onPaired }: {
+  first: boolean;
+  scanning: boolean;
+  onScan: () => void;
+  onBack: () => void;
+  onPaired: () => void;
+}) {
   const { t } = useI18n();
   const [typing, setTyping] = useState(!isTauriRuntime());
   const [code, setCode] = useState("");
@@ -40,12 +46,26 @@ export function PairPage({ first, onBack, onPaired }: { first: boolean; onBack: 
         setProblem(t("phone.noCamera"));
         return;
       }
-      const found = await scanner.scan({ formats: [scanner.Format.QRCode] });
-      await pair(found.content);
+      onScan();
     } catch {
-      // The user went back.
+      setProblem(t("phone.noCamera"));
     }
   };
+  if (scanning) {
+    return (
+      <Scanner
+        onFound={(content) => {
+          onBack();
+          void pair(content);
+        }}
+        onType={() => {
+          setTyping(true);
+          onBack();
+        }}
+        onClose={onBack}
+      />
+    );
+  }
 
   return (
     <div className="phone-top phone-bottom flex h-full flex-col bg-bg-base px-6">
@@ -90,6 +110,57 @@ export function PairPage({ first, onBack, onPaired }: { first: boolean; onBack: 
             {t(typing ? "phone.scan" : "phone.typeCode")}
           </Button>
         )}
+      </div>
+    </div>
+  );
+}
+
+/** The page over the picture of the camera. The back gesture closes it too. */
+function Scanner({ onFound, onType, onClose }: { onFound: (content: string) => void; onType: () => void; onClose: () => void }) {
+  const { t } = useI18n();
+  const found = useRef(onFound);
+  found.current = onFound;
+  useEffect(() => {
+    const scanner = import("@tauri-apps/plugin-barcode-scanner");
+    let gone = false;
+    // The camera lies below the page, so the page lets it show through.
+    document.documentElement.classList.add("phone-camera");
+    void scanner
+      .then((s) => s.scan({ windowed: true, formats: [s.Format.QRCode] }))
+      .then(
+        (code) => {
+          if (!gone) found.current(code.content);
+        },
+        () => undefined,
+      );
+    return () => {
+      gone = true;
+      document.documentElement.classList.remove("phone-camera");
+      void scanner.then((s) => s.cancel()).catch(() => undefined);
+    };
+  }, []);
+  const corner = "absolute h-9 w-9 border-white";
+  return (
+    <div className="phone-top phone-bottom flex h-full flex-col text-white">
+      <div className="z-10 flex h-16 items-center px-3">
+        <Button variant="ghost" aria-label={t("phone.back")} onClick={onClose} className="h-11 w-11 rounded-full bg-black/45 p-0 hover:bg-black/60">
+          <X className="h-6 w-6 text-white" />
+        </Button>
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-7 px-8">
+        {/* The rest of the picture is darker, so that the eye goes to the frame. */}
+        <div className="relative aspect-square w-full max-w-[280px] rounded-3xl shadow-[0_0_0_100vmax_rgba(0,0,0,0.5)]">
+          <span className={`${corner} left-0 top-0 rounded-tl-3xl border-l-4 border-t-4`} />
+          <span className={`${corner} right-0 top-0 rounded-tr-3xl border-r-4 border-t-4`} />
+          <span className={`${corner} bottom-0 left-0 rounded-bl-3xl border-b-4 border-l-4`} />
+          <span className={`${corner} bottom-0 right-0 rounded-br-3xl border-b-4 border-r-4`} />
+        </div>
+        <p className="z-10 text-center text-[15px] leading-relaxed text-white">{t("phone.aim")}</p>
+      </div>
+      <div className="z-10 px-6 pb-6">
+        <Button variant="ghost" onClick={onType} className="h-[52px] w-full rounded-2xl bg-white/15 text-base text-white hover:bg-white/25 hover:text-white">
+          {t("phone.typeCode")}
+        </Button>
       </div>
     </div>
   );

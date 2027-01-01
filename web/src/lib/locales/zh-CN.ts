@@ -1841,6 +1841,7 @@ export const zhCN: Messages = {
   "phone.pairMore": "添加电脑",
   "phone.pairHow": "在电脑上打开「设置 → 设备」，点「添加手机」，然后扫那里的二维码。",
   "phone.scan": "扫二维码",
+  "phone.aim": "把电脑上的二维码放进框里",
   "phone.typeCode": "手动输入配对码",
   "phone.code": "配对码",
   "phone.pairing": "正在配对…",

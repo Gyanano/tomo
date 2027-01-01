@@ -14,6 +14,8 @@ export interface Place {
   run?: { computer: string; id: number; inside?: Inside };
   devices?: boolean;
   pairing?: boolean;
+  /** The camera is open. */
+  scanning?: boolean;
 }
 
 const placeNow = (): Place => (window.history.state as Place | null) ?? { tab: "chats" };
@@ -69,7 +71,15 @@ export function PhoneApp() {
 
   if (!computers) return null;
   if (computers.length === 0 || place.pairing) {
-    return <PairPage first={computers.length === 0} onBack={back} onPaired={() => turn("chats")} />;
+    return (
+      <PairPage
+        first={computers.length === 0}
+        scanning={!!place.scanning}
+        onScan={() => go({ scanning: true })}
+        onBack={back}
+        onPaired={() => turn("chats")}
+      />
+    );
   }
   const of = (id: string | undefined) => computers.find((c) => c.id === id);
   const chatting = of(place.chat?.computer);

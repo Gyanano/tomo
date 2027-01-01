@@ -15,6 +15,10 @@ body,
   overflow: hidden;
   overscroll-behavior: none;
 }
+html.phone-camera,
+html.phone-camera body {
+  background: transparent;
+}
 body {
   -webkit-tap-highlight-color: transparent;
   -webkit-touch-callout: none;
