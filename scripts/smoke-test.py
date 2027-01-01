@@ -54,6 +54,11 @@ async function tool(name, args_) {
     const said = execFileSync(bar.command, bar.args, { env: { ...process.env, ...bar.env } }).toString().trim();
     return end(`技能 greet ${fs.readFileSync(skill, "utf8").includes("say hello") ? "可读" : "不对"}，连接器 drinks-bar 答：${said}`);
   }
+  if (prompt.endsWith("出卡片")) {
+    const wrong = await tool("show_card", { blocks: [{ kind: "chart" }] });
+    const card = { title: "选颜色", blocks: [{ kind: "choices", id: "color", options: [{ label: "红", color: "#cc0000" }, "蓝"] }, { kind: "bars", unit: "%", items: [{ label: "进度", value: 40 }] }] };
+    return end(`看卡片，${wrong.includes("blocks[0]") ? "错的退回" : "错的没退回"}：` + (await tool("show_card", card)));
+  }
   if (prompt.endsWith("审一审")) {
     const picture = path.join(process.env.TOMO_BOT_HOME, "artifacts", "旧.png");
     fs.writeFileSync(picture, Buffer.from("PIXEL", "base64"));
@@ -339,6 +344,16 @@ try:
         took = until(lambda: (r := server.last_run()) and r["id"] > old and r["status"] != "working" and r, 90)
         kept = [i["verdict"] for i in server("GET", "/api/v1/reviews")["reviews"][0]["items"]]
         check("the accepted ones become a task of the Bot", sent.get("started") is True and bool(took) and took["status"] == "done" and kept == ["sent", "ignored"], f"{sent} {kept} {took}"[:500])
+
+    said = server.say("出卡片")
+    asked = [m for m in server.state()["messages"][CHANNEL] if m.get("cards")]
+    check("a Bot shows a card, and a wrong one comes back to it", bool(asked) and "错的退回" in said, said[:300])
+    if asked:
+        pick = {"message": asked[-1]["id"], "card": 0, "picks": {"color": ["蓝"]}}
+        to = f"/api/v1/chat/channels/{urllib.parse.quote(CHANNEL)}/messages"
+        sent, again = server("POST", to, {"card": pick}), server("POST", to, {"card": pick})
+        check("a click on it is a message, once", sent["user_message"]["content"] == "蓝" and again.get("error") == 409, f"{sent} {again}"[:300])
+        until(lambda: CHANNEL not in server.state()["live"], 20)
 
     run = server.order("写一个文件", "写文件，长背景。")
     check("the task got the words of the user", "没有用户原话" not in server.text())

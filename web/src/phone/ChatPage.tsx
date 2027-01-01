@@ -4,11 +4,12 @@ import { useI18n } from "@/lib/i18n";
 import { stepOf } from "@/lib/activity";
 import { cn } from "@/lib/utils";
 import type { ChatMessage, ChatRun } from "@/lib/types";
+import { BotCard } from "@/components/BotCard";
 import { SafeMarkdown } from "@/components/ai/message";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
-import { ask, fileOf, say, type Chat, type Computer, type Draft } from "./link";
+import { ask, fileOf, pick, say, type Chat, type Computer, type Draft } from "./link";
 import { chatKey, draftOf, keepDraft, markRead } from "./store";
 import { Face, RunMark, awayWords, explain, shortTime, useRunWords } from "./parts";
 
@@ -123,6 +124,8 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
                 message={message}
                 computer={computer.id}
                 runs={runs}
+                open={computer.tasks.open}
+                away={!!away}
                 onRun={onRun}
                 queued={!!chat.queued?.includes(message.id)}
                 onRetry={!away && n === messages.length - 1 && !live ? () => act("retry") : undefined}
@@ -240,8 +243,10 @@ function Mine({ text, faded }: { text: string; faded?: boolean }) {
   );
 }
 
-function Message({ message, computer, runs, queued, onRun, onRetry }: {
+function Message({ message, computer, runs, open, away, queued, onRun, onRetry }: {
   message: ChatMessage;
+  open: ChatRun[];
+  away: boolean;
   computer: string;
   runs: Map<number, ChatRun>;
   queued: boolean;
@@ -295,6 +300,24 @@ function Message({ message, computer, runs, queued, onRun, onRetry }: {
         </div>
       </div>
       {files}
+      {message.cards?.map((card, n) => (
+        <BotCard
+          key={n}
+          card={card}
+          from={message.author_name}
+          roomy
+          disabled={away}
+          hasTask={(id) => runs.has(id) || open.some((run) => run.id === id)}
+          onTask={onRun}
+          onAnswer={async (picks) => {
+            try {
+              await pick(computer, message.channel_id, { message: message.id, card: n, picks });
+            } catch (err) {
+              toast.error(explain(t, err));
+            }
+          }}
+        />
+      ))}
       {cards.map((run) => <RunTile key={run.id} run={run} onOpen={() => onRun(run.id)} />)}
     </div>
   );

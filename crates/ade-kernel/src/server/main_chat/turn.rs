@@ -120,14 +120,14 @@ async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
             runs::put_back(pool, channel_id, reports).await;
             return;
         }
-        let (text, touched, failure) = match outcome {
-            Ok((text, touched)) => (text, touched, None),
-            Err((e, touched)) => (String::new(), touched, Some(e)),
+        let (text, made, failure) = match outcome {
+            Ok((text, made)) => (text, made, None),
+            Err((e, made)) => (String::new(), Made { cards: Vec::new(), ..made }, Some(e)),
         };
         if !places.is_empty() {
             let asked: Vec<&str> = work.messages.iter().map(|m| m.content.as_str()).collect();
             let words = im::Words::pick(&settings, &asked.join("\n"));
-            let mut answer = spoken_answer(words, &text, reports, !message_ids.is_empty(), !touched.is_empty(), &failure);
+            let mut answer = spoken_answer(words, &text, reports, !message_ids.is_empty(), &made, &failure);
             if let Some(ChatSystemEvent::EngineSwitched { from, to, until_ms, exact }) = &switched {
                 let note = words.switched(engine_name(from), engine_name(to), *until_ms, *exact);
                 answer = format!("{note}\n\n{answer}");
@@ -142,7 +142,7 @@ async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
                 store.append_system_event(channel_id.to_string(), event, String::new(), now_ms());
             }
         }
-        store_answer(pool, channel_id, bot, &message_ids, reports, text, touched, failure).await;
+        store_answer(pool, channel_id, bot, &message_ids, reports, text, made, failure).await;
     }
     finish(pool, channel_id, &message_ids).await;
 }
@@ -174,10 +174,10 @@ async fn run_with_stand_ins(
         let outcome =
             run_turn(pool, &with, channel_id, speaker, messages, reports, places, cut_off).await;
         match &outcome {
-            Err((e, touched)) if e.reason == "rate_limited" => {
+            Err((e, made)) if e.reason == "rate_limited" => {
                 let noted = limits.note(&driver, &e.detail, e.wait_ms, now_ms());
                 // Tasks that the turn started must not be started again.
-                let again = noted.is_some() && touched.is_empty();
+                let again = noted.is_some() && made.runs.is_empty();
                 if again && limits::stand_in(settings, installed, &limits, bot, now_ms()).is_some() {
                     cut_off |= e.acted;
                     continue;
@@ -224,13 +224,19 @@ fn spoken_answer(
     text: &str,
     reports: &[runs::Report],
     asked: bool,
-    started: bool,
+    made: &Made,
     failure: &Option<TurnError>,
 ) -> String {
-    let text = strip_turn_trailer(text);
+    let mut text = strip_turn_trailer(text).trim().to_string();
+    for card in &made.cards {
+        text = format!("{text}\n\n{}", card.text).trim().to_string();
+        if cards::asks(card) {
+            text = format!("{text}\n\n{}", words.choose());
+        }
+    }
     match failure {
-        None if !text.trim().is_empty() => text,
-        None if started => words.started().to_string(),
+        None if !text.is_empty() => text,
+        None if !made.runs.is_empty() => words.started().to_string(),
         None => words.failure("failed").to_string(),
         Some(e) => {
             let mut parts = Vec::new();
@@ -268,7 +274,7 @@ async fn store_answer(
     message_ids: &[u64],
     reports: &[runs::Report],
     text: String,
-    mut touched: Vec<u64>,
+    Made { runs: mut touched, cards }: Made,
     failure: Option<TurnError>,
 ) {
     let main = &pool.main_chats;
@@ -291,7 +297,7 @@ async fn store_answer(
             return;
         }
     };
-    if !text.trim().is_empty() || !touched.is_empty() {
+    if !text.trim().is_empty() || !touched.is_empty() || !cards.is_empty() {
         let message = store.append_message(
             channel_id.to_string(),
             ChatRole::Bot,
@@ -306,6 +312,7 @@ async fn store_answer(
         );
         if let Some(m) = store.get_message_mut(message.id) {
             m.runs = touched;
+            m.cards = cards;
             m.typed = first_run::shows_around(&pool.settings_path, &bot.id);
         }
     } else if failure.is_none() {
@@ -348,7 +355,15 @@ fn strip_turn_trailer(text: &str) -> String {
     }
 }
 
-type Outcome = Result<(String, Vec<u64>), (TurnError, Vec<u64>)>;
+/// What a turn leaves behind besides its words.
+#[derive(Default)]
+struct Made {
+    /// Tasks that it started or continued.
+    runs: Vec<u64>,
+    cards: Vec<ChatCard>,
+}
+
+type Outcome = Result<(String, Made), (TurnError, Made)>;
 
 #[allow(clippy::too_many_arguments)]
 async fn run_turn(
@@ -398,7 +413,11 @@ async fn run_turn(
     previous.tainted |= reports.iter().any(|r| r.tainted);
     let outside = Arc::new(AtomicBool::new(false));
     let touched = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let taken = || std::mem::take(&mut *touched.lock().unwrap_or_else(|e| e.into_inner()));
+    let cards = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let taken = || Made {
+        runs: std::mem::take(&mut *touched.lock().unwrap_or_else(|e| e.into_inner())),
+        cards: std::mem::take(&mut *cards.lock().unwrap_or_else(|e| e.into_inner())),
+    };
 
     let mut result = Err(TurnError {
         reason: "failed",
@@ -426,6 +445,7 @@ async fn run_turn(
             touched: touched.clone(),
             outside: outside.clone(),
             asked: messages.iter().map(|m| m.id).collect(),
+            cards: cards.clone(),
         };
         let resume = if fresh { None } else { previous.session.clone() };
         let show_context = fresh || previous.context != context.digest;
@@ -618,7 +638,7 @@ fn build_prompt(
             } else {
                 ""
             };
-            let line = format!("{who}: {}{note}\n", clip(&m.content, HISTORY_MESSAGE_CHARS));
+            let line = format!("{who}: {}{note}\n", clip(&m.words(), HISTORY_MESSAGE_CHARS));
             used += line.chars().count();
             if used > HISTORY_CHARS {
                 break;
@@ -877,5 +897,19 @@ impl Run<'_> {
             drop(live);
             main.changed();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_messenger_gets_a_card_in_words() {
+        let card = serde_json::json!({ "title": "颜色", "blocks": [{ "kind": "choices", "options": ["红", "蓝"] }] });
+        let made = Made { runs: Vec::new(), cards: vec![cards::read(card, &|_| false).unwrap()] };
+        let words = im::Words::pick(&UserSettings::default(), "你好");
+        let said = spoken_answer(words, "选一个。", &[], true, &made, &None);
+        assert_eq!(said, "选一个。\n\n**颜色**\n\n1. 红\n2. 蓝\n\n回复序号，或者直接说你的想法。");
     }
 }

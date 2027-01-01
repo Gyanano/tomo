@@ -843,7 +843,38 @@ export interface ChatMessage {
   device?: { id: string; name: string };
   /** It appears word by word while it is new. */
   typed?: boolean;
+  cards?: ChatCard[];
 }
+
+/** What was chosen, by the ID of the block. */
+export type CardPicks = Record<string, string[]>;
+
+/** A card that a Bot shows below a message (`main_chat/cards.rs`). */
+export interface ChatCard {
+  v: number;
+  title?: string;
+  blocks: CardBlock[];
+  /** The card in words, for what this version cannot draw. */
+  text: string;
+  answer?: { picks: CardPicks; message: number; at_ms: number };
+}
+
+export type CardBlock =
+  | { kind: "text"; text: string }
+  | {
+      kind: "choices";
+      id: string;
+      title?: string;
+      options: Array<{ label: string; note?: string; badge?: string; color?: string; disabled?: boolean }>;
+      multi: boolean;
+      other: boolean;
+    }
+  | { kind: "facts"; columns?: string[]; items: Array<{ label: string; values: string[] }> }
+  | {
+      kind: "steps";
+      items: Array<{ label: string; state: "todo" | "running" | "done" | "blocked"; note?: string; task?: number }>;
+    }
+  | { kind: "bars"; max: number; unit?: string; items: Array<{ label: string; value: number }> };
 
 /** Another device of the user that is paired with this one. */
 export interface PairedDevice {
@@ -1294,8 +1325,10 @@ export interface RunPage {
 }
 
 export interface SendChatMessageBody {
-  content: string;
+  content?: string;
   attachments?: ChatAttachmentRef[];
+  /** Answers a card. */
+  card?: { message: number; card: number; picks: CardPicks };
 }
 
 export interface UpdateChatOrganizationBody {

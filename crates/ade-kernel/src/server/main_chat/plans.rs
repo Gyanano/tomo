@@ -203,6 +203,7 @@ pub(in crate::server) async fn start_planned(pool: &RepoPool, id: u64) -> Result
             touched: Arc::default(),
             outside: Arc::default(),
             asked: Vec::new(),
+                cards: Arc::default(),
         },
     };
     let task = serde_json::json!({ "task": format!("t{id}") });

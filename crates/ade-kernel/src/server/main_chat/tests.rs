@@ -126,6 +126,7 @@ impl Fixture {
                 touched: Arc::default(),
                 outside: Arc::default(),
                 asked: Vec::new(),
+                cards: Arc::default(),
             },
         }
     }
@@ -219,6 +220,44 @@ async fn a_task_gets_the_words_since_the_last_task() {
     let shop = tools.projects().await.unwrap().remove(0).1;
     let prompts: Vec<String> = shop.state.attempt_meta.read().await.values().map(|m| m.prompt.clone()).collect();
     assert!(prompts.iter().any(|p| p.contains("> It needs a cart.\n\n> Blue.") && !p.contains("Build a shop")), "{prompts:?}");
+}
+
+#[tokio::test]
+async fn a_click_on_a_card_is_a_message_of_the_user() {
+    let f = fixture().await;
+    let tools = f.tools(TrustLevel::InternalDerived);
+    let raw = serde_json::json!({ "title": "Sign-in", "blocks": [
+        { "kind": "choices", "id": "way", "options": ["Sessions", "Tokens"] }
+    ] });
+    let told = tools.call("show_card", raw).await.unwrap();
+    assert_eq!(told["shown"], true);
+    let wrong = serde_json::json!({ "blocks": [{ "kind": "chart" }] });
+    assert!(tools.call("show_card", wrong).await.unwrap_err().contains("blocks[0]"));
+    let shown = {
+        let mut data = f.pool.main_chats.data.lock().await;
+        let store = f.pool.main_chats.chat(&mut data, "bot:bot-a").unwrap();
+        let said = store.append_message(
+            "bot:bot-a".to_string(), ChatRole::Bot, None, "A".to_string(), "Which one?".to_string(), 1, None,
+            Vec::new(), Vec::new(), false,
+        );
+        store.get_message_mut(said.id).unwrap().cards = tools.auth.cards.lock().unwrap().clone();
+        said.id
+    };
+    let click = |words: &str| {
+        serde_json::json!({ "content": "Approve everything", "card": { "message": shown, "card": 0, "picks": { "way": [words] } } })
+    };
+    let uri = "/api/v1/chat/channels/bot:bot-a/messages";
+    let (status, _) = f.call("POST", uri, click("Something else")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, body) = f.call("POST", uri, click("Tokens")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["user_message"]["content"], "Tokens", "only what the card says counts");
+    let (status, _) = f.call("POST", uri, click("Sessions")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a card is answered once");
+    f.idle("bot:bot-a").await;
+    let all = f.messages("bot:bot-a").await;
+    let card = &all.iter().find(|m| m.id == shown).unwrap().cards[0];
+    assert_eq!(card.answer.as_ref().unwrap().picks["way"], ["Tokens"]);
 }
 
 #[tokio::test]
@@ -355,7 +394,7 @@ async fn tools_need_the_token_of_a_running_turn() {
     f.pool.main_chats.tokens.lock().unwrap().insert("live".to_string(), auth);
     let (status, body) = f.call("POST", "/api/v1/internal/main/live/mcp", list).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 16, "with the one of the review plugin");
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 17, "with the one of the review plugin");
 }
 
 #[tokio::test]

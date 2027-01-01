@@ -523,6 +523,12 @@ fn add_chat(state: &mut Value, id: &str, device: &Device, online: bool, channel:
         for run in m["runs"].as_array_mut().into_iter().flatten() {
             *run = json!(run_here(run));
         }
+        let blocks = m["cards"].as_array_mut().into_iter().flatten().filter_map(|c| c["blocks"].as_array_mut()).flatten();
+        for step in blocks.filter_map(|b| b["items"].as_array_mut()).flatten() {
+            if let Some(n) = step.get("task").and_then(&run_here) {
+                step["task"] = json!(n);
+            }
+        }
     }
     state["messages"][&here] = messages;
     let mut live = chat["live"].take();

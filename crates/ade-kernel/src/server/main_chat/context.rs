@@ -256,6 +256,7 @@ async fn ask_claude(
             touched: Arc::default(),
             outside: Arc::default(),
             asked: Vec::new(),
+                cards: Arc::default(),
         },
         cancel: &AtomicBool::new(false),
         channel_id,

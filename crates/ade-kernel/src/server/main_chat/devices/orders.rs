@@ -807,6 +807,7 @@ fn tools(pool: &RepoPool, bot: &str, trust: TrustLevel) -> Tools {
             touched: Arc::default(),
             outside: Arc::default(),
             asked: Vec::new(),
+                cards: Arc::default(),
         },
     }
 }

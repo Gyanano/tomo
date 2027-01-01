@@ -575,7 +575,7 @@ impl Running {
         let channel = self.channel();
         let hold = if text.is_empty() { HOLD_PICTURE } else { HOLD_WORDS };
         lock(&self.pool.main_chats.holds).insert(channel.clone(), Instant::now() + hold);
-        match super::accept(&self.pool, &channel, &content, attachments, Some(origin), None).await {
+        match super::accept(&self.pool, &channel, &content, attachments, Some(origin), None, None).await {
             Ok(Some(taken)) => {
                 let this = self.clone();
                 tokio::spawn(async move {
@@ -795,6 +795,10 @@ impl Words {
             "现在收不了消息。请在电脑上检查 Tomo 里这个 Bot 是否已启用。",
             "I cannot take messages now. Please check on the computer that this Bot is enabled in Tomo.",
         )
+    }
+
+    pub(super) fn choose(self) -> &'static str {
+        self.say("回复序号，或者直接说你的想法。", "Answer with the number, or in your own words.")
     }
 
     fn nothing_runs(self) -> &'static str {

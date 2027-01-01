@@ -47,7 +47,9 @@ import type {
   ContextResetCommand,
   DiscoveredSkill,
   UserSettings,
+  CardPicks,
 } from "@/lib/types";
+import { ApiError, sendChatMessage } from "@/lib/api";
 import { toast } from "@/components/ui/sonner";
 import { translateDriver, useI18n } from "@/lib/i18n";
 import {
@@ -77,6 +79,7 @@ import { deviceState, DeviceIcon } from "./DevicesPane";
 import { MESSENGER_NAMES } from "./MessengerLinks";
 import { ModelPicker, type UpdateBotModel } from "./ModelPicker";
 import { isTaskTab, type RightSidebarTab } from "./RightSidebar";
+import { BotCard } from "./BotCard";
 import { RunCard, RunIcon } from "./RunCard";
 import { classifyAssistantChatContent } from "@/lib/noise";
 import {
@@ -247,6 +250,9 @@ const SLASH_GROUP_LABELS = {
 
 /** Row callbacks with a stable identity, so memoized rows skip re-renders while the user types. */
 interface ChatRowHandlers {
+  onAnswerCard: (message: ChatMessage, card: number, picks: CardPicks) => Promise<void>;
+  hasTask: (id: number) => boolean;
+  onOpenTask: (id: number) => void;
   onOpenRun: (run: ChatRun) => void;
   onAnswered: () => void;
   onPreviewImage: (src: string, filename: string, bytes: number) => void;
@@ -526,6 +532,20 @@ export function ChatView({
   );
 
   const latestHandlers: ChatRowHandlers = {
+    onAnswerCard: async (message, card, picks) => {
+      try {
+        await sendChatMessage(token, message.channel_id, { card: { message: message.id, card, picks } });
+      } catch (err) {
+        const known = err instanceof ApiError && err.body === "answered";
+        toast.error(t(known ? "card.already" : "card.failed"));
+      }
+      onAnswered();
+    },
+    hasTask: (id) => !!chatState?.runs[id],
+    onOpenTask: (id) => {
+      const run = chatState?.runs[id];
+      if (run) onOpenRun(run);
+    },
     onOpenRun,
     onAnswered,
     onPreviewImage: (src, filename, bytes) =>
@@ -542,6 +562,9 @@ export function ChatView({
   const rowHandlers = useMemo<ChatRowHandlers>(() => {
     const latest = () => latestHandlersRef.current;
     return {
+      onAnswerCard: (message, card, picks) => latest().onAnswerCard(message, card, picks),
+      hasTask: (id) => latest().hasTask(id),
+      onOpenTask: (id) => latest().onOpenTask(id),
       onOpenRun: (run) => latest().onOpenRun(run),
       onAnswered: () => latest().onAnswered(),
       onPreviewImage: (src, filename, bytes) =>
@@ -2350,8 +2373,9 @@ const ChatMessageRow = memo(function ChatMessageRow({
   hasToken,
   handlers,
 }: ChatMessageRowProps) {
-  const { onOpenRun, onAnswered, onPreviewImage } = handlers;
+  const { onOpenRun, onAnswered, onPreviewImage, onAnswerCard, onOpenTask, hasTask } = handlers;
   const typedText = useTypedText(message);
+  const isShown = useIsShown(message);
   const { t } = useI18n();
   const { id: selfId } = useDevices();
   const isUser = message.role === "user";
@@ -2480,6 +2504,17 @@ const ChatMessageRow = memo(function ChatMessageRow({
           </MessageActions>
         )}
 
+        {isShown && message.cards?.map((card, n) => (
+          <BotCard
+            key={n}
+            card={card}
+            from={message.author_name || senderBot?.name || "Bot"}
+            disabled={!hasToken}
+            hasTask={hasTask}
+            onTask={onOpenTask}
+            onAnswer={(picks) => onAnswerCard(message, n, picks)}
+          />
+        ))}
         {runs.map((run) =>
           ownsCard(run) ? (
             <RunCard

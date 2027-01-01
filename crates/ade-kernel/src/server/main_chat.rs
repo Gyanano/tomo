@@ -4,6 +4,7 @@
 //! Work on a project runs as a task in that project's kernel. This module starts such tasks for the
 //! Bot, watches them, and wakes the Bot with a report when one finishes or needs the user.
 
+mod cards;
 pub(crate) mod context;
 pub(crate) mod devices;
 pub(crate) mod first_run;
@@ -27,7 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex, MutexGuard};
 
 use super::*;
-use crate::chat::{validate_channel_id, ChatStore, FromDevice, MessageOrigin};
+use crate::chat::{validate_channel_id, CardPick, ChatCard, ChatStore, FromDevice, MessageOrigin};
 use crate::limits::{self, Limits};
 use crate::multi_repo::RepoPool;
 
@@ -126,6 +127,8 @@ struct TurnAuth {
     outside: Arc<AtomicBool>,
     /// Messages of the user that the turn answers.
     asked: Vec<u64>,
+    /// Cards that the answer of the turn shows.
+    cards: Arc<std::sync::Mutex<Vec<ChatCard>>>,
 }
 
 impl TurnAuth {
@@ -440,7 +443,7 @@ pub(crate) async fn post_message(
 ) -> Result<Json<serde_json::Value>, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
     let message =
-        accept(&pool, &channel_id, &req.content, req.attachments, None, req.device).await?;
+        accept(&pool, &channel_id, &req.content, req.attachments, None, req.device, req.card).await?;
     turn::wake(&pool, &channel_id);
     Ok(Json(serde_json::json!({ "ok": true, "user_message": message })))
 }
@@ -453,6 +456,7 @@ async fn accept(
     attachments: Vec<ChatAttachmentRef>,
     origin: Option<MessageOrigin>,
     device: Option<FromDevice>,
+    pick: Option<CardPick>,
 ) -> Result<Option<ChatMessage>, HttpError> {
     if pool.shutting_down.load(Ordering::SeqCst) {
         return Err((StatusCode::SERVICE_UNAVAILABLE, "server is shutting down".to_string()));
@@ -462,7 +466,7 @@ async fn accept(
         return Err((StatusCode::CONFLICT, "no enabled Bot is in this chat".to_string()));
     }
     let content = content.trim();
-    if content.is_empty() && attachments.is_empty() {
+    if content.is_empty() && attachments.is_empty() && pick.is_none() {
         return Err((StatusCode::BAD_REQUEST, "content must not be empty".to_string()));
     }
     if content.len() > MAX_CHAT_MESSAGE_BYTES || content.contains('\0') {
@@ -493,12 +497,29 @@ async fn accept(
         if known.into_iter().any(again) {
             return Ok(None);
         }
+        let all = store.messages().get(channel_id).map(Vec::as_slice).unwrap_or_default();
+        let pick = pick.or_else(|| origin.as_ref().and_then(|_| cards::by_number(all, content)));
+        let mut content = content.to_string();
+        if let Some(pick) = &pick {
+            let asked = all.iter().find(|m| m.id == pick.message);
+            let card = asked.and_then(|m| m.cards.get(pick.card));
+            let card = card.ok_or_else(|| (StatusCode::NOT_FOUND, "gone".to_string()))?;
+            if card.answer.is_some() {
+                return Err((StatusCode::CONFLICT, "answered".to_string()));
+            }
+            content = cards::words_of(card, &pick.picks).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            // In a group the answer is for the Bot that asked.
+            let name = asked.map(|m| m.author_name.as_str()).unwrap_or_default();
+            if channel_id.starts_with("group:") && !name.is_empty() {
+                content = format!("@{name} {content}");
+            }
+        }
         let mut message = store.append_message_with_attachments(
             channel_id.to_string(),
             ChatRole::User,
             None,
             pool.human_principal.clone(),
-            content.to_string(),
+            content,
             now_ms(),
             None,
             Vec::new(),
@@ -510,6 +531,12 @@ async fn accept(
         message.device = device;
         if let Some(kept) = store.get_message_mut(message.id) {
             kept.clone_from(&message);
+        }
+        if let Some(pick) = pick {
+            let card = store.get_message_mut(pick.message).and_then(|m| m.cards.get_mut(pick.card));
+            if let Some(card) = card {
+                card.answer = Some(cards::answered(&pick, message.id, now_ms()));
+            }
         }
         store.save().map_err(internal)?;
         let waiting = data.index.waiting.entry(channel_id.to_string()).or_default();

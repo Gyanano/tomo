@@ -25,6 +25,8 @@ export function explain(t: TranslateFn, err: unknown): string {
       return t("phone.errorLost");
     case "changed":
       return t("phone.errorChanged");
+    case "answered":
+      return t("card.already");
     case "gone":
       return t("phone.errorGone");
     case "large":

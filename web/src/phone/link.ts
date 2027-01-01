@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { isTauriRuntime } from "@/lib/desktop";
-import type { BotProfile, ChatMessage, ChatRun, TaskResult } from "@/lib/types";
+import type { BotProfile, ChatMessage, ChatRun, SendChatMessageBody, TaskResult } from "@/lib/types";
 
 /** A task that is not over, with what it asks. */
 export interface OpenRun extends ChatRun {
@@ -182,6 +182,11 @@ export function fileOf(computer: string, path: string, keep: boolean): Promise<s
   pictures.set(key, file);
   file.catch(() => pictures.delete(key));
   return file;
+}
+
+/** Answers a card of a Bot. */
+export async function pick(computer: string, channel: string, card: NonNullable<SendChatMessageBody["card"]>): Promise<void> {
+  await ask(computer, "POST", `/api/v1/chat/channels/${encodeURIComponent(channel)}/messages`, { card, device: { request: crypto.randomUUID() } });
 }
 
 export interface Draft {

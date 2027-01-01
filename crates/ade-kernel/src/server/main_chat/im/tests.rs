@@ -343,6 +343,21 @@ async fn a_feishu_message_is_confirmed_marked_and_answered_with_a_card() {
     assert_eq!(chat.len(), 5, "{chat:?}");
     assert!(chat[2].attachments[0].is_image);
 
+    // A card is only text there, so a number chooses.
+    {
+        let mut data = w.f.pool.main_chats.data.lock().await;
+        let store = w.f.pool.main_chats.chat(&mut data, "bot:bot-a").unwrap();
+        let said = store.append_message(
+            "bot:bot-a".to_string(), ChatRole::Bot, None, "Ann".to_string(), "哪个？".to_string(), 1, None,
+            Vec::new(), Vec::new(), false,
+        );
+        let card = json!({ "blocks": [{ "kind": "choices", "options": ["红", "蓝"] }] });
+        store.get_message_mut(said.id).unwrap().cards = vec![super::super::cards::read(card, &|_| false).unwrap()];
+    }
+    w.service.events.lock().unwrap().push(event("om_4", "text", json!({ "text": "2" })));
+    until("the choice", async || w.f.messages("bot:bot-a").await.iter().any(|m| m.content == "蓝")).await;
+    w.f.idle("bot:bot-a").await;
+
     let (status, _) = w.f.call("DELETE", "/api/v1/messengers/feishu/bot-a", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(w.links().await, json!([]));

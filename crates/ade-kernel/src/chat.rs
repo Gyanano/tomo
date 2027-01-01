@@ -217,6 +217,39 @@ pub struct FromDevice {
     pub request: String,
 }
 
+/// A card that a Bot shows below a message. Only `main_chat/cards.rs` makes them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatCard {
+    pub v: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Kept as they are, so that a card of a newer version does not make a chat unreadable.
+    pub blocks: Vec<serde_json::Value>,
+    /// The card in words, for messengers, for the Bot and for apps that cannot draw it.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<CardAnswer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardAnswer {
+    /// What was chosen, by the ID of the block.
+    pub picks: BTreeMap<String, Vec<String>>,
+    /// Message that says it.
+    pub message: u64,
+    pub at_ms: u64,
+}
+
+/// What the user chose on a card.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardPick {
+    pub message: u64,
+    /// Position of the card in the message.
+    #[serde(default)]
+    pub card: usize,
+    pub picks: BTreeMap<String, Vec<String>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: u64,
@@ -258,6 +291,16 @@ pub struct ChatMessage {
     /// The page shows it word by word when it is new.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub typed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<ChatCard>,
+}
+
+impl ChatMessage {
+    /// The message with its cards in words.
+    pub fn words(&self) -> String {
+        let cards = self.cards.iter().map(|c| c.text.as_str());
+        std::iter::once(self.content.as_str()).chain(cards).filter(|t| !t.trim().is_empty()).collect::<Vec<_>>().join("\n\n")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1088,6 +1131,7 @@ impl ChatStore {
             origin: None,
             device: None,
             typed: false,
+            cards: Vec::new(),
         };
         self.data
             .messages

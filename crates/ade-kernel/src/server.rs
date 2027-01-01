@@ -10670,12 +10670,16 @@ async fn open_editor(
 
 #[derive(Debug, Deserialize)]
 pub struct PostChatMessageRequest {
+    #[serde(default)]
     pub content: String,
     #[serde(default)]
     pub attachments: Vec<ChatAttachmentRef>,
     /// Set by a paired device that passes the message on.
     #[serde(default)]
     pub device: Option<crate::chat::FromDevice>,
+    /// The user answers a card. Its words replace `content`.
+    #[serde(default)]
+    pub card: Option<crate::chat::CardPick>,
 }
 
 pub(crate) const MAX_CHAT_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;

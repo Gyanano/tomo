@@ -173,7 +173,7 @@ pub fn build_deterministic_summary(
     }
     for msg in messages.iter().filter(|m| m.system_event.is_none()) {
         let single_line = msg
-            .content
+            .words()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -373,6 +373,7 @@ mod tests {
             origin: None,
             device: None,
             typed: false,
+            cards: Vec::new(),
         }
     }
 

@@ -67,7 +67,7 @@
 1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
 2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
    - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
-3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 31 处组合实现：
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 32 处组合实现：
    - **界面审阅工作台 `ReviewWorkbench`（建议列表、前后并排、拖动分界线对比、采纳和忽略、聊天里的提示卡）**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `ScrollArea` + `DropdownMenu` + `Button` + `Skeleton` + `Tooltip` 组合实现，放在主界面共用的 `Resizable` 左栏和主区域里；
    - **插件中心 `PluginHubView`（插件列表、开关、给谁用、内容明细、添加插件）**：由官方 `Card` + `Collapsible` + `Switch` + `ToggleGroup` + `Dialog` + `AlertDialog` + `Alert` + `Input` + `Badge` + `Button` + `Skeleton` 组合实现；
    - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
@@ -82,6 +82,7 @@
    - **规则页「偏好」分区（按 Bot 的软偏好、Bot 提议、只读投影路径）**：由官方 `Card` + `Badge` + `Alert` + `Button` + `Select` + `Textarea` + `Label` + `Separator` + `Skeleton` 组合实现；
    - **交付卡 `HandoffCard`（完成卡、拍板卡、卡壳卡、同步卡、自检状态）**：由官方 `Card` + `Badge` + `Button` + `Avatar` 组合实现；
    - **主聊天任务卡 `RunCard`（任务状态、所属项目、提问、查看任务）**：由官方 `Card` + `Badge` + `Button` + `Avatar` 组合实现，提问部分复用提问卡；
+   - **Bot 的聊天卡片 `BotCard`（选项、并排对比、步骤状态、数字横条，电脑和手机共用）**：由官方 `Card` + `Button` + `Badge` + `Progress` + `Textarea` 组合实现。Bot 只提供数据；点击只能替用户发一条看得见的消息或打开任务，不能授权、合入或删除；
    - **手机聊天连接 `MessengerLinks`（飞书和微信的扫码连接、连接状态、断开）**：由官方 `Dialog` + `AlertDialog` + `Button` + `Badge` + `Alert` + `Input` + `Label` + `Switch` + `Skeleton` 组合实现，二维码为内核生成的 `data:` 图片；
    - **输入框模型选择 `ModelPicker`（按引擎分组搜索、思考深度）**：由官方 `Popover` + `Command` + `ToggleGroup` + `Button` 组合实现；
    - **上下文圆圈 `ContextRing`（占用百分比、悬浮概览、分类明细）**：由官方 `Tooltip` + `Popover` + `Accordion` + `Button` + `Skeleton` 组合实现，圆圈为不可交互的内联 SVG，分段条为纯展示元素；
