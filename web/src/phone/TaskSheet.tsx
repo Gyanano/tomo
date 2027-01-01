@@ -26,7 +26,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/sonner";
 import { Textarea } from "@/components/ui/textarea";
 import { ask, askPhone, decide, fileOf, lookAt, say, type Computer, type PhoneState, type Plan, type Question, type RunLook } from "./link";
-import { Face, RunMark, awayWords, explain, useRunWords } from "./parts";
+import { Face, Fading, RunMark, awayWords, explain, useRunWords } from "./parts";
 
 const WIDE = "h-[52px] w-full rounded-2xl text-base";
 
@@ -135,6 +135,8 @@ interface Sure {
   title: string;
   words: string;
   yes: string;
+  /** Shown whole. A long one can be scrolled, and the buttons stay in place. */
+  command?: string;
   decision: Record<string, unknown>;
 }
 
@@ -153,6 +155,7 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
   const [busy, setBusy] = useState(false);
   const [sure, setSure] = useState<Sure | null>(null);
   const [engines, setEngines] = useState(false);
+  const [chosen, setChosen] = useState<Choice>({ ask: null, option: null, text: null });
   const away = awayWords(t, computer, locale);
 
   // It is asked again whenever the computer tells that something about the task changed.
@@ -173,7 +176,7 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
       const phone = await askPhone<PhoneState>("state");
       if (phone?.secure === false) {
         // There is nothing that could tell the owner from somebody else, so it is asked once more.
-        setSure({ title: owner, words: [decision.command, t("phone.noLock")].filter(Boolean).join("\n\n"), yes: t("phone.yes"), decision });
+        setSure({ title: owner, words: t("phone.noLock"), yes: t("phone.yes"), command: typeof decision.command === "string" ? decision.command : undefined, decision });
         return;
       }
       if (!(await isOwner(owner, t("common.cancel")))) {
@@ -214,6 +217,10 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
   const disabled = busy || !!away;
   const needs = run.status === "needs_you";
   const question = needs ? look?.question : null;
+  // What was chosen for an earlier question does not count for the next one.
+  const choice: Choice = question && chosen.ask === question.ask_id ? chosen : { ask: null, option: null, text: null };
+  const answer = (rest: Record<string, unknown>, owner?: string) => void act({ do: "answer", ask_id: question?.ask_id, ...rest }, owner);
+  const own = choice.text?.trim();
   const stopped = needs ? look?.interruption : undefined;
   const result = look?.result;
   // A result that TOMO did not take by itself. The user may take it after having seen it.
@@ -237,9 +244,11 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
   return (
     <>
       <Head computer={computer} botId={run.bot_id} title={run.title} about={[run.project, run.device].filter(Boolean).join(" · ")} />
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-5">
+      <Fading className="min-h-0 flex-1" inner="px-5 pb-5">
         {!question && <StatusLine run={run} />}
-        {question && <Asked question={question} disabled={disabled} sandboxed={look?.sandboxed ?? true} onDecide={act} />}
+        {question && (
+          <Asked question={question} disabled={disabled} sandboxed={look?.sandboxed ?? true} choice={choice} onChoose={(next) => setChosen({ ...choice, ...next, ask: question.ask_id })} />
+        )}
         {stopped && (
           <Note tone="warn" title={humanizeInterruptionReason(t, stopped.reason)}>
             {t(stopped.unclear ? "phone.unclear" : stopped.dirty || result?.changed.length ? "phone.keptChanges" : "phone.noChanges")}
@@ -249,9 +258,32 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
         {needs && run.device && <Note tone="warn" title={t("phone.elsewhereTitle")}>{t("phone.elsewhere", { name: run.device })}</Note>}
         {result?.undo?.why && <Note tone="danger" title={t("phone.undoFailed")}>{result.undo.detail || t("phone.undoFailedWhy")}</Note>}
         {result && <Result result={result} onOpen={onInside} />}
-      </div>
-      {(run.status === "working" || (needs && !question) || result?.undo || canTalk) && (
+      </Fading>
+      {(run.status === "working" || needs || result?.undo || canTalk) && (
         <Bottom away={away}>
+          {question?.host_command ? (
+              <Button
+                variant="default"
+                disabled={disabled}
+                onClick={() => answer({ option: "approve", command: question.host_command }, t("phone.confirmCommand"))}
+                className={WIDE}
+              >
+                {busy && <SpinnerGap className="h-5 w-5 animate-spin" />}
+                {t("question.commandApprove")}
+              </Button>
+          ) : (
+            question && (
+              <Button
+                variant="default"
+                disabled={disabled || !(choice.option || own)}
+                onClick={() => answer(choice.option ? { option: choice.option } : { text: own })}
+                className={WIDE}
+              >
+                {busy && <SpinnerGap className="h-5 w-5 animate-spin" />}
+                {t("question.submit")}
+              </Button>
+            )
+          )}
           {stopped && !engines && (
             <>
               <Button
@@ -322,7 +354,12 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
               {t(fixes ? "phone.mergeAgain" : "phone.merge")}
             </Button>
           )}
-          <div className="flex gap-2.5">
+          <div className="flex gap-2.5 empty:hidden">
+            {question?.host_command && (
+              <Button variant="secondary" disabled={disabled} onClick={() => answer({ option: "deny" })} className="h-12 flex-1 rounded-2xl text-[15px]">
+                {t("question.commandDeny")}
+              </Button>
+            )}
             {canTalk && (
               <Button variant="secondary" onClick={() => onChat(run.channel_id)} className="h-12 flex-1 gap-2 rounded-2xl text-[15px]">
                 <ChatCircleDots className="h-5 w-5" />
@@ -358,8 +395,9 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
         <AlertDialogContent className="max-w-[calc(100vw-48px)] rounded-3xl">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-lg">{sure?.title}</AlertDialogTitle>
-            <AlertDialogDescription className="whitespace-pre-wrap text-[15px] leading-relaxed [overflow-wrap:anywhere]">{sure?.words}</AlertDialogDescription>
+            <AlertDialogDescription className="text-[15px] leading-relaxed">{sure?.words}</AlertDialogDescription>
           </AlertDialogHeader>
+          {sure?.command && <WholeCommand command={sure.command} />}
           <AlertDialogFooter className="flex-row gap-2.5">
             <AlertDialogCancel className="h-12 flex-1 rounded-xl text-[15px]">{t("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction className="h-12 flex-1 rounded-xl text-[15px]" onClick={() => sure && void act(sure.decision)}>
@@ -391,19 +429,34 @@ function Note({ tone, title, children }: { tone: "warn" | "danger"; title: strin
   );
 }
 
-/** The question of a Bot. Choosing and sending are two steps, since a finger easily slips. A command is shown whole, and the fingerprint comes before it runs. */
-function Asked({ question, disabled, sandboxed, onDecide }: {
+/** A command in a box of its own. */
+function WholeCommand({ command }: { command: string }) {
+  return (
+    <Fading className="max-h-[38vh] rounded-xl bg-bg-elevated">
+      <pre className="whitespace-pre-wrap p-3.5 font-mono text-[13px] leading-relaxed text-fg [overflow-wrap:anywhere]">{command}</pre>
+    </Fading>
+  );
+}
+
+/** What the user is about to answer. Choosing and sending are two steps, since a finger easily slips. */
+interface Choice {
+  ask: number | null;
+  option: string | null;
+  /** Set when the user writes an answer of their own. */
+  text: string | null;
+}
+
+/** The question of a Bot. What sends the answer is below it, where it is always in sight. */
+function Asked({ question, disabled, sandboxed, choice, onChoose }: {
   question: Question;
   disabled: boolean;
   sandboxed: boolean;
-  onDecide: (decision: Record<string, unknown>, owner?: string) => Promise<void>;
+  choice: Choice;
+  onChoose: (next: Partial<Choice>) => void;
 }) {
   const { t } = useI18n();
-  const [own, setOwn] = useState("");
-  const [picked, setPicked] = useState<string | null>(null);
-  const [writing, setWriting] = useState(question.options.length === 0);
   const words = questionText(t, question.question).text;
-  const answer = (choice: Record<string, unknown>, owner?: string) => void onDecide({ do: "answer", ask_id: question.ask_id, ...choice }, owner);
+  const writing = choice.text !== null;
   const tainted = question.tainted && (
     <p className="mb-3 flex items-start gap-2 text-sm leading-relaxed text-status-warn">
       <Warning weight="fill" className="mt-0.5 h-4 w-4 shrink-0" />
@@ -412,35 +465,22 @@ function Asked({ question, disabled, sandboxed, onDecide }: {
   );
   if (question.host_command) {
     return (
-      <div className="pb-4">
+      <>
         <p className="pb-3 text-lg font-semibold leading-snug text-fg">{t("phone.runCommand")}</p>
         {words && <p className="phone-words pb-3 text-[15px] leading-relaxed text-fg-muted [overflow-wrap:anywhere]">{words}</p>}
-        <pre className="phone-words mb-3 whitespace-pre-wrap rounded-2xl bg-bg-elevated p-4 font-mono text-sm leading-relaxed text-fg [overflow-wrap:anywhere]">
-          {question.host_command}
-        </pre>
         {tainted}
-        <p className="pb-4 text-sm leading-relaxed text-fg-muted">
+        <p className="pb-3 text-sm leading-relaxed text-fg-muted">
           {t("phone.commandHint")}
           {!sandboxed && ` ${t("phone.noSandbox")}`}
         </p>
-        <div className="flex flex-col gap-2.5">
-          <Button
-            variant="default"
-            disabled={disabled}
-            onClick={() => answer({ option: "approve", command: question.host_command }, t("phone.confirmCommand"))}
-            className={WIDE}
-          >
-            {t("question.commandApprove")}
-          </Button>
-          <Button variant="secondary" disabled={disabled} onClick={() => answer({ option: "deny" })} className={WIDE}>
-            {t("question.commandDeny")}
-          </Button>
-        </div>
-      </div>
+        <pre className="phone-words whitespace-pre-wrap rounded-2xl bg-bg-elevated p-4 font-mono text-sm leading-relaxed text-fg [overflow-wrap:anywhere]">
+          {question.host_command}
+        </pre>
+      </>
     );
   }
   return (
-    <div className="pb-4">
+    <>
       <div className="phone-words pb-4 pt-1 text-[15px] font-medium text-fg">
         <div className="phone-markdown">
           <SafeMarkdown text={words} />
@@ -448,73 +488,62 @@ function Asked({ question, disabled, sandboxed, onDecide }: {
       </div>
       {tainted}
       <div className="flex flex-col gap-2.5">
-        {question.options.map((option) => (
-          <Button
-            key={option.id}
-            variant="secondary"
-            role="radio"
-            aria-checked={picked === option.id}
-            disabled={disabled}
-            onClick={() => {
-              setPicked(option.id);
-              setWriting(false);
-            }}
-            className={cn(
-              "h-auto w-full flex-col items-start gap-1 whitespace-normal rounded-2xl bg-bg-base px-4 py-3.5 text-left",
-              picked === option.id && "border-accent bg-accent-soft ring-1 ring-accent hover:border-accent",
-            )}
-          >
-            <span className="flex w-full items-center gap-2 text-base font-semibold leading-snug text-fg">
-              {picked === option.id ? (
-                <CheckCircle weight="fill" className="h-5 w-5 shrink-0 text-accent" />
-              ) : (
-                <span className="h-5 w-5 shrink-0 rounded-full border-2 border-border-strong" />
+        {question.options.map((option) => {
+          const picked = choice.option === option.id;
+          return (
+            <Button
+              key={option.id}
+              variant="secondary"
+              role="radio"
+              aria-checked={picked}
+              disabled={disabled}
+              onClick={() => onChoose({ option: option.id, text: null })}
+              className={cn(
+                "h-auto w-full flex-col items-start gap-1 whitespace-normal rounded-2xl bg-bg-base px-4 py-3.5 text-left",
+                picked && "border-accent bg-accent-soft ring-1 ring-accent hover:border-accent",
               )}
-              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{option.label}</span>
-              {question.recommended === option.id && (
-                <span className="shrink-0 rounded-full bg-status-ok-soft px-2 py-0.5 text-xs font-medium text-status-ok">{t("question.recommended")}</span>
-              )}
-            </span>
-            {option.effect && <span className="pl-7 text-sm font-normal leading-relaxed text-fg-muted [overflow-wrap:anywhere]">{option.effect}</span>}
-            {option.future_tradeoff && (
-              <span className="pl-7 text-sm font-normal leading-relaxed text-fg-muted [overflow-wrap:anywhere]">
-                {t("phone.later")}{option.future_tradeoff}
+            >
+              <span className="flex w-full items-center gap-2 text-base font-semibold leading-snug text-fg">
+                {picked ? (
+                  <CheckCircle weight="fill" className="h-5 w-5 shrink-0 text-accent" />
+                ) : (
+                  <span className="h-5 w-5 shrink-0 rounded-full border-2 border-border-strong" />
+                )}
+                <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{option.label}</span>
+                {question.recommended === option.id && (
+                  <span className="shrink-0 rounded-full bg-status-ok-soft px-2 py-0.5 text-xs font-medium text-status-ok">{t("question.recommended")}</span>
+                )}
               </span>
-            )}
-          </Button>
-        ))}
-        {writing ? (
-            <Textarea
-              autoFocus={question.options.length > 0}
-              value={own}
-              onChange={(e) => setOwn(e.target.value)}
-              placeholder={t("question.freeTextPlaceholder")}
-              aria-label={t("phone.ownAnswer")}
-              className="h-28 resize-none rounded-2xl p-4 text-base"
-            />
+              {option.effect && <span className="pl-7 text-sm font-normal leading-relaxed text-fg-muted [overflow-wrap:anywhere]">{option.effect}</span>}
+              {option.future_tradeoff && (
+                <span className="pl-7 text-sm font-normal leading-relaxed text-fg-muted [overflow-wrap:anywhere]">
+                  {t("phone.later")}{option.future_tradeoff}
+                </span>
+              )}
+            </Button>
+          );
+        })}
+        {writing || question.options.length === 0 ? (
+          <Textarea
+            autoFocus={question.options.length > 0}
+            value={choice.text ?? ""}
+            onChange={(e) => onChoose({ text: e.target.value, option: null })}
+            placeholder={t("question.freeTextPlaceholder")}
+            aria-label={t("phone.ownAnswer")}
+            className="h-28 resize-none rounded-2xl p-4 text-base"
+          />
         ) : (
           <Button
             variant="ghost"
             disabled={disabled}
-            onClick={() => {
-              setPicked(null);
-              setWriting(true);
-            }} className="h-12 rounded-2xl border border-dashed border-border-strong text-[15px]">
+            onClick={() => onChoose({ option: null, text: "" })}
+            className="h-12 rounded-2xl border border-dashed border-border-strong text-[15px]"
+          >
             {t("phone.ownAnswer")}
           </Button>
         )}
       </div>
-      <div className="sticky -bottom-5 -mx-5 mt-3 bg-bg-surface px-5 pb-1 pt-2">
-        <Button
-          variant="default"
-          disabled={disabled || (writing ? !own.trim() : picked === null)}
-          onClick={() => answer(writing ? { text: own.trim() } : { option: picked })}
-          className={WIDE}
-        >
-          {t("question.submit")}
-        </Button>
-      </div>
-    </div>
+    </>
   );
 }
 

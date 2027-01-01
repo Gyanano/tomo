@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   CheckCircle,
   CircleNotch,
@@ -129,4 +129,31 @@ export function awayWords(t: TranslateFn, computer: Computer, locale: string): s
     return t("phone.away", { name: computer.name, time: shortTime(computer.since_ms, locale) });
   }
   return computer.state === "connecting" ? t("phone.connecting", { name: computer.name }) : null;
+}
+
+/** Scrolls what does not fit. Where more follows, the last lines fade out. */
+export function Fading({ className, inner, children }: { className?: string; inner?: string; children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  const content = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState(false);
+  const look = () => {
+    const el = box.current;
+    if (el) setMore(el.scrollHeight - el.scrollTop - el.clientHeight > 4);
+  };
+  useEffect(() => {
+    const watch = new ResizeObserver(look);
+    if (box.current) watch.observe(box.current);
+    if (content.current) watch.observe(content.current);
+    return () => watch.disconnect();
+  }, []);
+  return (
+    // The box keeps its color, and only what is in it fades.
+    <div className={cn("flex flex-col overflow-hidden", className)}>
+      <div ref={box} onScroll={look} className={cn("phone-fade min-h-0 flex-1 overflow-y-auto overscroll-contain", more && "phone-more")}>
+        <div ref={content} className={inner}>
+          {children}
+        </div>
+      </div>
+    </div>
+  );
 }

@@ -39,7 +39,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 
 **Yes, if** you have a few coding subscriptions (Claude, ChatGPT, Gemini and others) and want to hand them work the way you message a colleague, and only deal with what needs your decision.
 
-**Not yet, if** you need a desktop app for Linux, a phone app, team accounts, or the stability of commercial software. None of that exists yet; see the [roadmap](#roadmap).
+**Not yet, if** you need a desktop app for Linux, an iPhone app, team accounts, or the stability of commercial software. None of that exists yet; see the [roadmap](#roadmap).
 
 ## What works today
 
@@ -51,6 +51,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode`, `Pi` and `DeepSeek Harness` (`dsh`), or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. 21 more engines that speak the Agent Client Protocol appear once they are installed, such as `Grok Build`, `Kimi Code`, `Qwen Code`, `CodeBuddy`, `Qoder`, `MiniMax Code`, `GitHub Copilot` and `Cursor CLI`. `Grok Build` and `OMP` were fully tried out so far; the settings mark the others. Change the model or the whole engine from the message box, and the chat goes on. When a quota is used up, the engines you listed can stand in until it is back (off by default). Otherwise TOMO says how long the wait is, and you can let another engine go on at once.
 - **A context you can see**: A ring next to the message box shows how full the context is. With Claude Code it also shows how much the system prompt, skills, MCP and the conversation take.
 - **On your phone**: Link a Bot to Feishu or WeChat by scanning a QR code. It is the same main chat. TOMO connects out from your Mac, needs no public address and listens only to the person who scanned. Private chats only for now.
+- **A phone app (Android, early)**: Choose Add phone under Settings, Devices, and scan the code. The phone connects to your computer directly, in the local network or over Tailscale, without a server. Chat, send pictures, answer questions, approve commands, confirm or undo merges, and see where every task stands. It rings on the lock screen too, and stays quiet while you are at the computer. Build it yourself with `bash scripts/build-apk.sh`.
 - **Bots on another computer**: Pair two Macs with a code under Settings, Devices. They are equals. The Bots of the other one appear in your list. Chat with them, or let your Bots give them tasks: the code comes from the remote or is sent directly and is merged back here, and other work such as a video returns only the finished file. When a quota is used up, the other computer can go on. The connection prefers the local network and falls back to Tailscale. Off by default.
 - **In step with Linear**: Turn it on per project. New tasks and plans become Linear issues, and their state and results follow, signed by the Bot. Every Bot has a label of its own, such as `bot:Ann`, and an open issue with it becomes a planned task of that Bot; TOMO looks once a minute. Bots can search, read and comment on issues, so another computer or a new member can see where a project stands.
 - **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
@@ -166,11 +167,11 @@ bash scripts/lint-all.sh --strict  # Full pre-push verification including dist f
 
 The goal: TOMO feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order. There are no promised dates.
 
-1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two Macs. Next comes a phone that connects to each device by itself.
+1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two Macs. A phone can connect to each of them too.
 2. **Windows**: The desktop app builds and runs, and is still in testing. Next it goes on in the background after its window is closed.
 3. **More channels**: Email, Feishu groups, task cards with buttons in Feishu, and files sent to the phone.
 4. **Voice**: Voice input and calls with a Bot.
-5. **Phone app**: Last. Until then, use Feishu and WeChat.
+5. **Phone app**: The one for Android works and is still in testing. Next comes the iPhone.
 
 ## Status & Contributing
 

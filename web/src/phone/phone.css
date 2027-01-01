@@ -33,6 +33,21 @@ body {
 .phone-words .phone-markdown {
   zoom: 1.15;
 }
+/* The fade comes and goes softly, so the length of it is what changes. */
+@property --fade {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+.phone-fade {
+  --fade: 0px;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - var(--fade)), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - var(--fade)), transparent);
+  transition: --fade 180ms var(--ease-out);
+}
+.phone-more {
+  --fade: 72px;
+}
 /* A page moves in from the side it came from. */
 @keyframes phone-push {
   from {
