@@ -1094,7 +1094,11 @@ impl UserSettings {
             cfg.api_key = cfg.api_key.trim().to_string();
             cfg.base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
             cfg.model = cfg.model.trim().to_string();
-            if cfg.model.is_empty() {
+            // Old names, which DeepSeek now answers with its flash model. Another server may mean its own.
+            let retired = *vendor == ApiVendor::DeepSeek
+                && (cfg.base_url.is_empty() || cfg.base_url.starts_with("https://api.deepseek.com"))
+                && matches!(cfg.model.as_str(), "deepseek-reasoner" | "deepseek-chat");
+            if cfg.model.is_empty() || retired {
                 cfg.model = vendor.default_model().to_string();
             }
             cfg.reasoning_effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
@@ -3517,6 +3521,18 @@ mod tests {
         let mut dup_case = UserSettings::default();
         dup_case.bots[1].id = dup_case.bots[0].id.to_ascii_uppercase();
         assert!(validate_settings(&dup_case, validate_verify_program).is_err());
+    }
+
+    #[test]
+    fn old_names_of_deepseek_become_the_current_one() {
+        let named = |base: &str, model: &str| {
+            let mut settings = UserSettings::default();
+            (settings.api_providers.deepseek.base_url, settings.api_providers.deepseek.model) = (base.into(), model.into());
+            settings.normalized().api_providers.deepseek.model
+        };
+        assert_eq!(named("", "deepseek-reasoner"), "deepseek-flash");
+        assert_eq!(named("", "deepseek-v4-pro"), "deepseek-v4-pro");
+        assert_eq!(named("https://own.example/v1", "deepseek-chat"), "deepseek-chat");
     }
 
     #[test]

@@ -457,7 +457,7 @@ const API_VENDORS: ReadonlyArray<{
     driverId: "deepseek_api",
     name: "DeepSeek",
     envVar: "DEEPSEEK_API_KEY",
-    defaultModel: "deepseek-reasoner",
+    defaultModel: "deepseek-flash",
   },
 ];
 
@@ -488,7 +488,7 @@ function defaultApiProviders(): ApiProvidersSettings {
       enabled: false,
       api_key: "",
       base_url: "",
-      model: "deepseek-reasoner",
+      model: "deepseek-flash",
       reasoning_effort: "medium",
     },
   };
