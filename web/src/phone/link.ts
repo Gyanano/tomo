@@ -102,6 +102,10 @@ export async function grant<T>(wish: Record<string, unknown>): Promise<T> {
 export interface PhoneState {
   notifications: boolean;
   unrestricted: boolean;
+  /** It has a screen lock. */
+  secure: boolean;
+  /** It starts an app by itself only when the user allows that in its settings. */
+  asks_autostart: boolean;
   name: string;
 }
 

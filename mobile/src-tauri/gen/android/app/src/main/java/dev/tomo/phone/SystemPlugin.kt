@@ -3,6 +3,7 @@ package dev.tomo.phone
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -30,6 +31,8 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
       "state" -> {
         answer.put("notifications", NotificationManagerCompat.from(activity).areNotificationsEnabled())
         answer.put("unrestricted", activity.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(activity.packageName))
+        answer.put("secure", activity.getSystemService(KeyguardManager::class.java).isDeviceSecure)
+        answer.put("asks_autostart", activity.packageManager.resolveActivity(AUTOSTART, 0) != null)
         answer.put("name", Settings.Global.getString(activity.contentResolver, "device_name") ?: Build.MODEL)
       }
       "bars" -> {
@@ -38,6 +41,7 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
       }
       "notifications" -> allowRing()
       "battery" -> allowBackground()
+      "autostart" -> runCatching { activity.startActivity(AUTOSTART) }
       "serve" -> LinkService.start(activity, seen = true)
       "opened" -> {
         answer.put("open", opened)
@@ -69,5 +73,7 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
     /** Height of the bars of the system above and below the page. */
     @Volatile var bars = Pair(0f, 0f)
     private var refused = false
+    /** Page of the system on phones of Xiaomi. */
+    private val AUTOSTART = Intent().setClassName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity")
   }
 }

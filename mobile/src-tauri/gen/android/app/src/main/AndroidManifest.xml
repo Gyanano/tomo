@@ -11,6 +11,11 @@
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
+    <!-- To find out whether the phone has its page about starting by itself. -->
+    <queries>
+        <package android:name="com.miui.securitycenter" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:fullBackupContent="false"

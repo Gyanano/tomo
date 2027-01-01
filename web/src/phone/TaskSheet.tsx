@@ -21,11 +21,11 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from "@/components/ui/drawer";
 import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/sonner";
 import { Textarea } from "@/components/ui/textarea";
-import { ask, decide, fileOf, lookAt, say, type Computer, type Plan, type Question, type RunLook } from "./link";
+import { ask, askPhone, decide, fileOf, lookAt, say, type Computer, type PhoneState, type Plan, type Question, type RunLook } from "./link";
 import { Face, RunMark, awayWords, explain, useRunWords } from "./parts";
 
 const WIDE = "h-[52px] w-full rounded-2xl text-base";
@@ -53,10 +53,9 @@ export function TaskSheet({ computer, id, inside, chatOpen, onInside, onClose, o
   }, [computer, id]);
   const open = computer !== undefined && id !== undefined;
   return (
-    <Sheet open={open} onOpenChange={(next) => !next && onClose()}>
-      <SheetContent side="bottom" className="phone-bottom max-h-[90%] rounded-t-3xl pt-2.5" onOpenAutoFocus={(e) => e.preventDefault()}>
-        <span className="mx-auto mb-1 h-1 w-9 shrink-0 rounded-full bg-border-strong" />
-        <SheetDescription className="sr-only">{t("run.open")}</SheetDescription>
+    <Drawer open={open} onOpenChange={(next) => !next && onClose()} repositionInputs={false}>
+      <DrawerContent className="phone-bottom" onOpenAutoFocus={(e) => e.preventDefault()}>
+        <DrawerDescription className="sr-only">{t("run.open")}</DrawerDescription>
         {computer && plan ? (
           <PlanView computer={computer} plan={plan} onClose={onClose} />
         ) : computer && id !== undefined ? (
@@ -64,18 +63,18 @@ export function TaskSheet({ computer, id, inside, chatOpen, onInside, onClose, o
         ) : (
           shown && <div className="h-40" />
         )}
-      </SheetContent>
-    </Sheet>
+      </DrawerContent>
+    </Drawer>
   );
 }
 
 function Head({ computer, botId, title, about }: { computer: Computer; botId: string; title: string; about: string }) {
   const bot = computer.bots.find((b) => b.id === botId);
   return (
-    <div className="flex items-start gap-3 px-5 pb-3 pt-3">
+    <div className="flex items-start gap-3 px-5 pb-3 pt-1">
       <Face computer={computer.id} bot={bot} size={40} />
       <div className="min-w-0 flex-1">
-        <SheetTitle className="text-lg font-bold leading-snug text-fg">{title}</SheetTitle>
+        <DrawerTitle className="text-lg font-bold leading-snug text-fg">{title}</DrawerTitle>
         <p className="truncate text-sm text-fg-muted">{[bot?.name, about].filter(Boolean).join(" · ")}</p>
       </div>
     </div>
@@ -125,7 +124,6 @@ const Bottom = ({ away, children }: { away: string | null; children: ReactNode }
 
 /** Asks for the fingerprint, or the code of the phone. Returns whether it was the owner. */
 async function isOwner(reason: string, cancel: string): Promise<boolean> {
-  if (!isTauriRuntime()) return true;
   const { authenticate } = await import("@tauri-apps/plugin-biometric");
   return authenticate(reason, { allowDeviceCredential: true, title: reason, cancelTitle: cancel, confirmationRequired: false }).then(
     () => true,
@@ -171,7 +169,18 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
   useEffect(() => void load(), [load, mark, computer.state]);
 
   const act = async (decision: Record<string, unknown>, owner?: string) => {
-    if (owner && !(await isOwner(owner, t("common.cancel")))) return;
+    if (owner && isTauriRuntime()) {
+      const phone = await askPhone<PhoneState>("state");
+      if (phone?.secure === false) {
+        // There is nothing that could tell the owner from somebody else, so it is asked once more.
+        setSure({ title: owner, words: [decision.command, t("phone.noLock")].filter(Boolean).join("\n\n"), yes: t("phone.yes"), decision });
+        return;
+      }
+      if (!(await isOwner(owner, t("common.cancel")))) {
+        toast.error(t("phone.notVerified"));
+        return;
+      }
+    }
     setBusy(true);
     try {
       await decide(computer.id, id, decision);
@@ -287,7 +296,12 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
                   disabled={disabled}
                   onClick={() => {
                     setEngines(false);
-                    void act({ do: "switch", driver });
+                    setSure({
+                      title: t("phone.switchTitle", { engine: driverLabel(driver) }),
+                      words: t("phone.switchWords"),
+                      yes: t("phone.switch"),
+                      decision: { do: "switch", driver },
+                    });
                   }}
                   className="h-12 rounded-2xl px-4 text-[15px]"
                 >
@@ -344,7 +358,7 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
         <AlertDialogContent className="max-w-[calc(100vw-48px)] rounded-3xl">
           <AlertDialogHeader>
             <AlertDialogTitle className="text-lg">{sure?.title}</AlertDialogTitle>
-            <AlertDialogDescription className="text-[15px] leading-relaxed">{sure?.words}</AlertDialogDescription>
+            <AlertDialogDescription className="whitespace-pre-wrap text-[15px] leading-relaxed [overflow-wrap:anywhere]">{sure?.words}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter className="flex-row gap-2.5">
             <AlertDialogCancel className="h-12 flex-1 rounded-xl text-[15px]">{t("common.cancel")}</AlertDialogCancel>
@@ -377,7 +391,7 @@ function Note({ tone, title, children }: { tone: "warn" | "danger"; title: strin
   );
 }
 
-/** The question of a Bot. A command is shown whole, and the fingerprint comes before it runs. */
+/** The question of a Bot. Choosing and sending are two steps, since a finger easily slips. A command is shown whole, and the fingerprint comes before it runs. */
 function Asked({ question, disabled, sandboxed, onDecide }: {
   question: Question;
   disabled: boolean;
@@ -386,6 +400,7 @@ function Asked({ question, disabled, sandboxed, onDecide }: {
 }) {
   const { t } = useI18n();
   const [own, setOwn] = useState("");
+  const [picked, setPicked] = useState<string | null>(null);
   const [writing, setWriting] = useState(question.options.length === 0);
   const words = questionText(t, question.question).text;
   const answer = (choice: Record<string, unknown>, owner?: string) => void onDecide({ do: "answer", ask_id: question.ask_id, ...choice }, owner);
@@ -437,26 +452,38 @@ function Asked({ question, disabled, sandboxed, onDecide }: {
           <Button
             key={option.id}
             variant="secondary"
+            role="radio"
+            aria-checked={picked === option.id}
             disabled={disabled}
-            onClick={() => answer({ option: option.id })}
-            className="h-auto w-full flex-col items-start gap-1 whitespace-normal rounded-2xl bg-bg-base px-4 py-3.5 text-left"
+            onClick={() => {
+              setPicked(option.id);
+              setWriting(false);
+            }}
+            className={cn(
+              "h-auto w-full flex-col items-start gap-1 whitespace-normal rounded-2xl bg-bg-base px-4 py-3.5 text-left",
+              picked === option.id && "border-accent bg-accent-soft ring-1 ring-accent hover:border-accent",
+            )}
           >
             <span className="flex w-full items-center gap-2 text-base font-semibold leading-snug text-fg">
+              {picked === option.id ? (
+                <CheckCircle weight="fill" className="h-5 w-5 shrink-0 text-accent" />
+              ) : (
+                <span className="h-5 w-5 shrink-0 rounded-full border-2 border-border-strong" />
+              )}
               <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{option.label}</span>
               {question.recommended === option.id && (
                 <span className="shrink-0 rounded-full bg-status-ok-soft px-2 py-0.5 text-xs font-medium text-status-ok">{t("question.recommended")}</span>
               )}
             </span>
-            {option.effect && <span className="text-sm font-normal leading-relaxed text-fg-muted [overflow-wrap:anywhere]">{option.effect}</span>}
+            {option.effect && <span className="pl-7 text-sm font-normal leading-relaxed text-fg-muted [overflow-wrap:anywhere]">{option.effect}</span>}
             {option.future_tradeoff && (
-              <span className="text-sm font-normal leading-relaxed text-fg-muted [overflow-wrap:anywhere]">
+              <span className="pl-7 text-sm font-normal leading-relaxed text-fg-muted [overflow-wrap:anywhere]">
                 {t("phone.later")}{option.future_tradeoff}
               </span>
             )}
           </Button>
         ))}
         {writing ? (
-          <div className="flex flex-col gap-2.5">
             <Textarea
               autoFocus={question.options.length > 0}
               value={own}
@@ -465,15 +492,27 @@ function Asked({ question, disabled, sandboxed, onDecide }: {
               aria-label={t("phone.ownAnswer")}
               className="h-28 resize-none rounded-2xl p-4 text-base"
             />
-            <Button variant="default" disabled={disabled || !own.trim()} onClick={() => answer({ text: own.trim() })} className={WIDE}>
-              {t("question.submit")}
-            </Button>
-          </div>
         ) : (
-          <Button variant="ghost" disabled={disabled} onClick={() => setWriting(true)} className="h-12 rounded-2xl border border-dashed border-border-strong text-[15px]">
+          <Button
+            variant="ghost"
+            disabled={disabled}
+            onClick={() => {
+              setPicked(null);
+              setWriting(true);
+            }} className="h-12 rounded-2xl border border-dashed border-border-strong text-[15px]">
             {t("phone.ownAnswer")}
           </Button>
         )}
+      </div>
+      <div className="sticky -bottom-5 -mx-5 mt-3 bg-bg-surface px-5 pb-1 pt-2">
+        <Button
+          variant="default"
+          disabled={disabled || (writing ? !own.trim() : picked === null)}
+          onClick={() => answer(writing ? { text: own.trim() } : { option: picked })}
+          className={WIDE}
+        >
+          {t("question.submit")}
+        </Button>
       </div>
     </div>
   );
@@ -575,7 +614,7 @@ function InsideHead({ title, onBack }: { title: string; onBack: () => void }) {
       <Button variant="ghost" aria-label={t("phone.back")} onClick={onBack} className="h-11 w-11 rounded-full p-0">
         <ArrowLeft className="h-6 w-6 text-fg" />
       </Button>
-      <SheetTitle className="min-w-0 flex-1 truncate text-base font-semibold text-fg">{title}</SheetTitle>
+      <DrawerTitle className="min-w-0 flex-1 truncate text-base font-semibold text-fg">{title}</DrawerTitle>
     </div>
   );
 }

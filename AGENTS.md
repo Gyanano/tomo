@@ -95,7 +95,7 @@
    - **成果面板 `ResultPanel` 和成果标记 `ResultBadge`（交付的文件和预览、检查结果、说明、改动）**：由官方 `Button` + `Collapsible` + `Dialog` + `Table` + `Skeleton` + `Tooltip` 组合实现，放在可调宽度的 `Resizable` 侧栏或 `Sheet` 里，代码差异复用 `DiffViewer`；
    - **手机首页 `HomePage`（需要你、Bot 列表、任务列表、底部两个标签、权限提示）**：由官方 `Button` + `Avatar` 组合实现；
    - **手机聊天页 `ChatPage`（消息、图片、任务卡、进行中的任务、输入区）**：由官方 `Button` + `Textarea` 组合实现，Markdown 复用桌面端的 `SafeMarkdown`；
-   - **手机任务面板 `TaskSheet` 和电脑面板 `DevicesSheet`（提问、批准命令、中断、结果、差异）**：由官方 `Sheet`（`side="bottom"`）+ `AlertDialog` + `Collapsible` + `Textarea` + `Skeleton` + `Button` 组合实现；
+   - **手机任务面板 `TaskSheet` 和电脑面板 `DevicesSheet`（提问、批准命令、中断、结果、差异）**：由官方 `Drawer` + `AlertDialog` + `Collapsible` + `Textarea` + `Skeleton` + `Button` 组合实现；
    - **首次运行的聊天卡片 `EngineCard`、`BotDraftCard` 和强调色 `AccentPicker`（选引擎、登录状态、强调色、建议的 Bot）**：由官方 `ToggleGroup` + `Badge` + `Alert` + `Button` + `Skeleton` + `Tooltip` 组合实现，标志复用已报备的内联 SVG；
    - **按项目的推送开关 `PushProjects`**：由官方 `Switch` + `Label` 组合实现；
    - **头像上传蒙版 `AvatarVeil`（毛玻璃、进度圆圈、从中间消融）**：覆盖在已报备的头像上，由纯展示元素和不可交互的内联 SVG 组成。

@@ -13,7 +13,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet";
+import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from "@/components/ui/drawer";
 import { Allowances } from "./Allowances";
 import { grant, type Computer } from "./link";
 import { shortTime } from "./parts";
@@ -42,11 +42,10 @@ export function DevicesSheet({ open, computers, onClose, onPair }: {
   };
 
   return (
-    <Sheet open={open} onOpenChange={(next) => !next && onClose()}>
-      <SheetContent side="bottom" className="phone-bottom max-h-[88%] rounded-t-3xl px-5 pt-2.5">
-        <span className="mx-auto mb-4 h-1 w-9 shrink-0 rounded-full bg-border-strong" />
-        <SheetTitle className="text-xl font-bold text-fg">{t("phone.yourComputers")}</SheetTitle>
-        <SheetDescription className="sr-only">{t("phone.yourComputers")}</SheetDescription>
+    <Drawer open={open} onOpenChange={(next) => !next && onClose()}>
+      <DrawerContent className="phone-bottom px-5">
+        <DrawerTitle className="text-xl font-bold text-fg">{t("phone.yourComputers")}</DrawerTitle>
+        <DrawerDescription className="sr-only">{t("phone.yourComputers")}</DrawerDescription>
         <ul className="my-3 min-h-0 overflow-y-auto">
           {computers.map((computer) => (
             <li key={computer.id} className="flex items-center gap-3.5 py-3">
@@ -85,7 +84,7 @@ export function DevicesSheet({ open, computers, onClose, onPair }: {
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
-      </SheetContent>
-    </Sheet>
+      </DrawerContent>
+    </Drawer>
   );
 }
