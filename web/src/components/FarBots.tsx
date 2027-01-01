@@ -23,7 +23,7 @@ export function FarBots({ chatState, query, activeChannelId, onSelect }: {
   const { on, devices } = useDevices();
   const [closed, setClosed] = useState<readonly string[]>([]);
   if (!on) return null;
-  return devices.map((device) => {
+  return devices.filter((d) => d.kind !== "phone").map((device) => {
     const online = device.state === "online";
     const bots = device.bots.filter((b) => `${b.name} ${b.role}`.toLowerCase().includes(query));
     const words = deviceState(t, device);

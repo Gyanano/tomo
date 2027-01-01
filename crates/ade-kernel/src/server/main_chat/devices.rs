@@ -7,6 +7,7 @@
 
 mod link;
 pub(super) mod orders;
+mod phone;
 mod serve;
 mod tls;
 
@@ -28,10 +29,25 @@ const CODE_LIVES_MS: u64 = 10 * 60_000;
 /// Tasks of other devices get IDs of their own here, apart by this much.
 const RUNS_APART: u64 = 1_000_000_000;
 
+/// A phone that did not come by for this long is forgotten. It may be lost.
+const PHONE_FORGOTTEN_MS: u64 = 30 * 24 * 60 * 60_000;
+
+/// A phone has no Bots of its own and is never called. It may decide what the user can decide at
+/// the computer, which no other computer may.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeviceKind {
+    #[default]
+    Computer,
+    Phone,
+}
+
 /// What a device tells about itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Card {
+    /// Settled when the device is paired.
+    kind: DeviceKind,
     name: String,
     os: String,
     version: String,
@@ -47,6 +63,15 @@ struct Device {
     /// Sets the IDs of its tasks apart. Never used again for another device.
     slot: u64,
     paired_at_ms: u64,
+    /// When a phone was last here, to the hour.
+    #[serde(default)]
+    seen_at_ms: u64,
+}
+
+impl Device {
+    fn is_phone(&self) -> bool {
+        self.card.kind == DeviceKind::Phone
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -115,10 +140,13 @@ struct Condition {
     route: Option<link::Route>,
     /// How that device gets here. A firewall may close one way and leave the other open.
     their_route: Option<&'static str>,
+    /// Until when a phone that says nothing more counts as connected.
+    until_ms: u64,
 }
 
 struct Code {
     secret: String,
+    kind: DeviceKind,
     until_ms: u64,
 }
 
@@ -294,6 +322,7 @@ impl Devices {
     fn card(&self) -> Card {
         let book = lock(&self.book);
         Card {
+            kind: DeviceKind::Computer,
             name: book.name.clone(),
             os: std::env::consts::OS.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -314,7 +343,7 @@ impl Devices {
                 book.slots += 1;
                 book.slots
             });
-            let device = Device { print: print.to_string(), card, slot, paired_at_ms: now_ms() };
+            let device = Device { print: print.to_string(), card, slot, paired_at_ms: now_ms(), seen_at_ms: now_ms() };
             book.devices.insert(id.clone(), device);
         });
         tracing::info!(device = %id, "a device was paired");
@@ -330,13 +359,34 @@ impl Devices {
         gone
     }
 
-    /// Keeps the name and addresses that a device tells.
+    /// Keeps the name and addresses that a device tells. What kind it is does not change.
     fn learn(&self, id: &str, card: &Card) {
-        let known = self.device(id).map(|d| d.card);
-        if known.is_some_and(|k| k != *card) {
+        let Some(known) = self.device(id) else { return };
+        let card = Card { kind: known.card.kind, ..card.clone() };
+        if known.card != card {
             self.change(|book| {
                 if let Some(device) = book.devices.get_mut(id) {
-                    device.card = card.clone();
+                    device.card = card;
+                }
+            });
+        }
+    }
+
+    /// A phone waits here for news for at most `wait`.
+    fn phone_is_here(&self, id: &str, wait: Duration) {
+        let now = now_ms();
+        {
+            let mut all = lock(&self.conditions);
+            let known = all.entry(id.to_string()).or_default();
+            if known.until_ms < now {
+                known.since_ms = now;
+            }
+            known.until_ms = now + wait.as_millis() as u64 + 10_000;
+        }
+        if self.device(id).is_some_and(|d| d.seen_at_ms + 60 * 60_000 < now) {
+            self.change(|book| {
+                if let Some(device) = book.devices.get_mut(id) {
+                    device.seen_at_ms = now;
                 }
             });
         }
@@ -431,13 +481,20 @@ impl Devices {
         let book = lock(&self.book);
         let seen = lock(&self.seen);
         let devices: Vec<Value> = book.devices.iter().map(|(id, device)| {
-            let Condition { state, since_ms, route, their_route } = self.condition(id);
+            let Condition { mut state, mut since_ms, route, their_route, until_ms } = self.condition(id);
+            if device.is_phone() {
+                let here = until_ms > now_ms();
+                state = if here { LinkState::Online } else { LinkState::Offline };
+                if !here {
+                    since_ms = until_ms.max(device.seen_at_ms);
+                }
+            }
             let mut bots = seen.get(id).map(|s| s.bots.clone()).unwrap_or_default();
             for bot in &mut bots {
                 far(&mut bot["id"], id);
             }
             json!({
-                "id": id, "name": device.card.name, "os": device.card.os, "bots": bots,
+                "id": id, "kind": device.card.kind, "name": device.card.name, "os": device.card.os, "bots": bots,
                 "state": state, "since_ms": since_ms, "paired_at_ms": device.paired_at_ms,
                 "route": route.map(|r| r.kind()), "their_route": their_route,
             })
@@ -498,10 +555,22 @@ pub(super) async fn run(pool: RepoPool) {
     let mut server: Option<(tokio::task::JoinHandle<()>, tokio::sync::watch::Sender<()>)> = None;
     let mut links: BTreeMap<String, (u64, tokio::task::JoinHandle<()>)> = BTreeMap::new();
     while !pool.shutting_down.load(Ordering::SeqCst) {
-        let (on, known) = {
+        let (on, known, lost) = {
             let book = lock(&devices.book);
-            (book.on, book.devices.iter().map(|(id, d)| (id.clone(), d.paired_at_ms)).collect::<BTreeMap<_, _>>())
+            let computers = book.devices.iter().filter(|(_, d)| !d.is_phone());
+            let long_ago = now_ms().saturating_sub(PHONE_FORGOTTEN_MS);
+            let lost = book.devices.iter().filter(|(_, d)| d.is_phone() && d.seen_at_ms < long_ago);
+            (
+                book.on,
+                computers.map(|(id, d)| (id.clone(), d.paired_at_ms)).collect::<BTreeMap<_, _>>(),
+                lost.map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            )
         };
+        for id in lost {
+            tracing::info!(device = %id, "forgot a phone that has not been here for a month");
+            devices.forget(&id);
+            pool.main_chats.changed();
+        }
         server = server.filter(|(task, _)| on && !task.is_finished());
         if on && server.is_none() {
             match serve::start(&pool).await {
@@ -578,10 +647,18 @@ pub(crate) async fn change_devices(
     Ok(Json(devices.view()))
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct InviteDevice {
+    /// The code is for a phone. A computer cannot use it, and a phone no other.
+    phone: bool,
+}
+
 /// Makes a code with which one other device can be paired.
 pub(crate) async fn invite_device(
     State(pool): State<RepoPool>,
     headers: HeaderMap,
+    Json(req): Json<InviteDevice>,
 ) -> Result<Json<Value>, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
     let devices = &pool.main_chats.devices;
@@ -600,9 +677,11 @@ pub(crate) async fn invite_device(
     }
     let secret = random_hex(16).map_err(internal)?;
     let until_ms = now_ms() + CODE_LIVES_MS;
-    *lock(&devices.code) = Some(Code { secret: secret.clone(), until_ms });
+    let kind = if req.phone { DeviceKind::Phone } else { DeviceKind::Computer };
+    *lock(&devices.code) = Some(Code { secret: secret.clone(), kind, until_ms });
     let code = Invitation { print, secret, addresses }.write().map_err(internal)?;
-    Ok(Json(json!({ "code": code, "until_ms": until_ms })))
+    let qr = req.phone.then(|| super::im::qr_picture(&code));
+    Ok(Json(json!({ "code": code, "qr": qr, "until_ms": until_ms })))
 }
 
 #[derive(Deserialize)]

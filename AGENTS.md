@@ -11,6 +11,7 @@
 - TOMO 不替模型规定过程。正常的读取、推理和长程执行不设短上限。
 - 只在两种情况下熔断：驱动连续无输出超过空闲阈值，或者驱动反复发出同一个调用。阈值在设置里可调，默认空闲 30 分钟，单回合总上限 8 小时。
 - 每个 Bot 有一个主聊天，不属于任何项目。主聊天只负责对话、派任务和汇报；改动项目文件的工作都在任务的隔离工作区里进行。没有凌驾于其他 Bot 的总控。
+- 手机 App 是用户的遥控器，在设备协议里是一台没有 Bot 的设备（`crates/ade-kernel/src/server/main_chat/devices/phone.rs`）。它能替用户聊天、回答提问、批准或拒绝命令、处理中断的任务、确认和撤销合入、停止任务。它不能改设置、规则和密钥，也不能替电脑邀请新设备。另一台电脑拿不到这些权限：配对码分电脑用和手机用两种。
 - 交付前自检、自愈循环、无进展硬锁和回合结论 JSON 都是可选项，默认关闭或不强制。
 
 ### 2. 人只处理需要人的事
@@ -45,6 +46,9 @@
 │   └── synthesis.md                 # （收敛产出）v2.0 裁决与修订清单
 ├── specs/
 │   └── README.md                    # Phase 0 形式化规约目录说明（Quint / TLA+ / Trace）
+├── desktop/                         # 桌面端（Tauri）
+├── mobile/                          # 手机端（Tauri），界面在 web/src/phone/
+├── web/                             # 界面（React）
 └── crates/
     └── README.md                    # Phase 0+ Rust Workspace 规划说明（暂不含源码）
 ```
@@ -63,7 +67,7 @@
 1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
 2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
    - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
-3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 28 处组合实现：
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 31 处组合实现：
    - **界面审阅工作台 `ReviewWorkbench`（建议列表、前后并排、拖动分界线对比、采纳和忽略、聊天里的提示卡）**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `ScrollArea` + `DropdownMenu` + `Button` + `Skeleton` + `Tooltip` 组合实现，放在主界面共用的 `Resizable` 左栏和主区域里；
    - **插件中心 `PluginHubView`（插件列表、开关、给谁用、内容明细、添加插件）**：由官方 `Card` + `Collapsible` + `Switch` + `ToggleGroup` + `Dialog` + `AlertDialog` + `Alert` + `Input` + `Badge` + `Button` + `Skeleton` 组合实现；
    - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
@@ -89,6 +93,9 @@
    - **设备配对 `DevicesPane` 和侧栏的远程 Bot `FarBots`（开关、配对码、连接状态、按设备分组）**：由官方 `Switch` + `Input` + `Dialog` + `Textarea` + `AlertDialog` + `Alert` + `Badge` + `Collapsible` + `Button` + `Label` + `Tooltip` 组合实现，头像复用已报备实现；
    - **任务交回的文件 `RunFiles`（文件名、大小、打开、在访达中显示、从另一台设备取回）**：由官方 `Button` + `Tooltip` 组合实现；
    - **成果面板 `ResultPanel` 和成果标记 `ResultBadge`（交付的文件和预览、检查结果、说明、改动）**：由官方 `Button` + `Collapsible` + `Dialog` + `Table` + `Skeleton` + `Tooltip` 组合实现，放在可调宽度的 `Resizable` 侧栏或 `Sheet` 里，代码差异复用 `DiffViewer`；
+   - **手机首页 `HomePage`（需要你、Bot 列表、任务列表、底部两个标签、权限提示）**：由官方 `Button` + `Avatar` 组合实现；
+   - **手机聊天页 `ChatPage`（消息、图片、任务卡、进行中的任务、输入区）**：由官方 `Button` + `Textarea` 组合实现，Markdown 复用桌面端的 `SafeMarkdown`；
+   - **手机任务面板 `TaskSheet` 和电脑面板 `DevicesSheet`（提问、批准命令、中断、结果、差异）**：由官方 `Sheet`（`side="bottom"`）+ `AlertDialog` + `Collapsible` + `Textarea` + `Skeleton` + `Button` 组合实现；
    - **首次运行的聊天卡片 `EngineCard`、`BotDraftCard` 和强调色 `AccentPicker`（选引擎、登录状态、强调色、建议的 Bot）**：由官方 `ToggleGroup` + `Badge` + `Alert` + `Button` + `Skeleton` + `Tooltip` 组合实现，标志复用已报备的内联 SVG；
    - **按项目的推送开关 `PushProjects`**：由官方 `Switch` + `Label` 组合实现；
    - **头像上传蒙版 `AvatarVeil`（毛玻璃、进度圆圈、从中间消融）**：覆盖在已报备的头像上，由纯展示元素和不可交互的内联 SVG 组成。
@@ -113,7 +120,7 @@
 
 ## 六、版本发布与语义化版本铁律
 
-本仓库所有清单文件（`Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`desktop/package.json`、`web/package.json`）当前统一锁定为初始发布版本 **`0.1.0`**，并严格遵守以下规则：
+本仓库所有清单文件（`Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`desktop/package.json`、`web/package.json`，以及 `mobile/` 下的 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）当前统一锁定为初始发布版本 **`0.1.0`**，并严格遵守以下规则：
 
 1. **严禁擅自升级版本号**：除非人类维护者明确指示升级版本，否则任何提交、构建或打包都不得改动任何清单文件中的 `version` 字段。
 2. **默认仅允许最小补丁位 +1**：当维护者要求升级但未指明升级位时，**只能**升级 `PATCH` 位（例如 `0.1.0` → `0.1.1`）。

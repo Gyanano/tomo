@@ -1,0 +1,7 @@
+<resources>
+    <!-- The colors of the page, so that nothing flashes before it is there. -->
+    <style name="Theme.tomo_phone" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/page</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

@@ -1503,10 +1503,12 @@ export function changeDevices(
 }
 
 /** Makes a code that pairs one other device within ten minutes. */
+/** Makes a pairing code. One for a phone comes with its picture. */
 export function inviteDevice(
   token: string | null,
-): Promise<{ code: string; until_ms: number }> {
-  return postJson("/api/v1/devices/code", token, {}, null);
+  phone = false,
+): Promise<{ code: string; qr?: string | null; until_ms: number }> {
+  return postJson("/api/v1/devices/code", token, { phone }, null);
 }
 
 export function joinDevice(

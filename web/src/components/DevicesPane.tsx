@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   Desktop,
+  DeviceMobile,
   LinuxLogo,
   SpinnerGap,
   WindowsLogo,
@@ -36,6 +37,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
@@ -61,11 +63,15 @@ export function DeviceIcon({ os, className }: { os: string; className?: string }
   if (os === "macos") return <AppleLogo weight="fill" className={className} />;
   if (os === "windows") return <WindowsLogo weight="fill" className={className} />;
   if (os === "linux") return <LinuxLogo weight="fill" className={className} />;
+  if (os === "android" || os === "ios") return <DeviceMobile className={className} />;
   return <Desktop className={className} />;
 }
 
 /** What the user should know about the connection, in a few words. */
 export function deviceState(t: TranslateFn, device: PairedDevice): string {
+  if (device.kind === "phone") {
+    return device.state === "online" ? t("devices.phoneHere") : t("devices.phoneAway", { time: formatMoment(device.since_ms) });
+  }
   switch (device.state) {
     case "online":
       if (device.their_route && device.route && device.their_route !== device.route) return t("devices.online");
@@ -90,7 +96,7 @@ export function DevicesPane({ token, disabled }: { token: string | null; disable
   const { t } = useI18n();
   const view = useDevices();
   const [name, setName] = useState<string | null>(null);
-  const [open, setOpen] = useState<"invite" | "join" | null>(null);
+  const [open, setOpen] = useState<"invite" | "phone" | "join" | null>(null);
   const [leaving, setLeaving] = useState<PairedDevice | null>(null);
   useEffect(() => {
     void refreshDevices(token);
@@ -156,8 +162,12 @@ export function DevicesPane({ token, disabled }: { token: string | null; disable
             <Button variant="outline" size="sm" className="h-7 text-[11px]" disabled={disabled} onClick={() => setOpen("join")}>
               {t("devices.join")}
             </Button>
-            <Button size="sm" className="h-7 text-[11px]" disabled={disabled} onClick={() => setOpen("invite")}>
+            <Button variant="outline" size="sm" className="h-7 text-[11px]" disabled={disabled} onClick={() => setOpen("invite")}>
               {t("devices.invite")}
+            </Button>
+            <Button size="sm" className="h-7 text-[11px]" disabled={disabled} onClick={() => setOpen("phone")}>
+              <DeviceMobile className="h-3.5 w-3.5" />
+              {t("devices.addPhone")}
             </Button>
           </div>
         </div>
@@ -173,16 +183,16 @@ export function DevicesPane({ token, disabled }: { token: string | null; disable
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-xs font-medium text-fg">{device.name}</div>
                   <div className="truncate text-[11px] text-fg-muted">
-                    {t("devices.bots", { count: device.bots.length })}
+                    {device.kind === "phone" ? t("devices.phone") : t("devices.bots", { count: device.bots.length })}
                   </div>
-                  {device.state === "online" && device.route !== device.their_route && (
+                  {device.kind !== "phone" && device.state === "online" && device.route !== device.their_route && (
                     <div className="mt-0.5 text-[11px] leading-relaxed text-fg-muted">
                       {device.route === "tailscale" && device.their_route === "lan" && t("devices.theirWall")}
                       {device.route === "lan" && device.their_route === "tailscale" && t("devices.ownWall")}
                     </div>
                   )}
                 </div>
-                <Badge variant={device.state === "online" ? "ok" : device.state === "connecting" ? "neutral" : "warn"}>
+                <Badge variant={device.state === "online" ? "ok" : device.state === "connecting" || device.kind === "phone" ? "neutral" : "warn"}>
                   {deviceState(t, device)}
                 </Badge>
                 <Button
@@ -200,7 +210,7 @@ export function DevicesPane({ token, disabled }: { token: string | null; disable
         )}
       </section>
 
-      <InviteDialog open={open === "invite"} onClose={() => setOpen(null)} token={token} view={view} />
+      <InviteDialog open={open === "invite" || open === "phone"} phone={open === "phone"} onClose={() => setOpen(null)} token={token} view={view} />
       <JoinDialog open={open === "join"} onClose={() => setOpen(null)} token={token} />
       <AlertDialog open={leaving !== null} onOpenChange={(next) => !next && setLeaving(null)}>
         <AlertDialogContent>
@@ -227,40 +237,49 @@ export function DevicesPane({ token, disabled }: { token: string | null; disable
   );
 }
 
-function InviteDialog({ open, onClose, token, view }: {
+function InviteDialog({ open, phone, onClose, token, view }: {
   open: boolean;
+  phone: boolean;
   onClose: () => void;
   token: string | null;
   view: DevicesView;
 }) {
   const { t } = useI18n();
   const [code, setCode] = useState("");
+  const [qr, setQr] = useState("");
+  const [asText, setAsText] = useState(false);
   const [problem, setProblem] = useState("");
   const [copied, setCopied] = useState(false);
   const [before, setBefore] = useState<number | null>(null);
   useEffect(() => {
     if (!open) return;
     setCode("");
+    setQr("");
+    setAsText(false);
     setProblem("");
     setCopied(false);
     setBefore(Date.now());
     let gone = false;
-    inviteDevice(token).then(
-      (made) => !gone && setCode(made.code),
+    inviteDevice(token, phone).then(
+      (made) => {
+        if (gone) return;
+        setCode(made.code);
+        setQr(made.qr ?? "");
+      },
       (err) => !gone && setProblem(problemOf(t, err)),
     );
     return () => {
       gone = true;
     };
-  }, [open, token, t]);
+  }, [open, phone, token, t]);
   const joined = before === null ? undefined : view.devices.find((d) => d.paired_at_ms >= before);
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
       <DialogContent className="max-w-md">
         <DialogHeader>
-          <DialogTitle>{t(joined ? "devices.joinedTitle" : "devices.inviteTitle")}</DialogTitle>
+          <DialogTitle>{t(joined ? "devices.joinedTitle" : phone ? "devices.phoneTitle" : "devices.inviteTitle")}</DialogTitle>
           <DialogDescription>
-            {joined ? t("devices.joined", { name: joined.name }) : t("devices.inviteHint")}
+            {joined ? t("devices.joined", { name: joined.name }) : t(phone ? "devices.phoneHint" : "devices.inviteHint")}
           </DialogDescription>
         </DialogHeader>
         {!joined && (
@@ -271,7 +290,17 @@ function InviteDialog({ open, onClose, token, view }: {
               </Alert>
             ) : (
               <>
-                <Textarea
+                {phone && !asText && (
+                  <>
+                    {qr ? (
+                      <img src={qr} alt={t("devices.phoneTitle")} data-testid="device-qr" className="mx-auto h-64 w-64 rounded-lg bg-white" />
+                    ) : (
+                      <Skeleton className="mx-auto h-64 w-64 rounded-lg" />
+                    )}
+                    <p className="pt-1 text-[11px] leading-relaxed text-fg-muted">{t("devices.phoneRights")}</p>
+                  </>
+                )}
+                {(!phone || asText) && <Textarea
                   readOnly
                   value={code}
                   aria-label={t("devices.inviteTitle")}
@@ -279,7 +308,7 @@ function InviteDialog({ open, onClose, token, view }: {
                   placeholder={t("devices.making")}
                   onFocus={(e) => e.currentTarget.select()}
                   className="h-28 resize-none break-all font-mono text-[11px]"
-                />
+                />}
                 <p className="flex items-center gap-1.5 text-[11px] text-fg-muted">
                   <SpinnerGap className="h-3 w-3 animate-spin" />
                   {t("devices.waiting")}
@@ -290,7 +319,10 @@ function InviteDialog({ open, onClose, token, view }: {
         )}
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>{t("common.close")}</Button>
-          {!joined && !problem && (
+          {!joined && !problem && phone && !asText && (
+            <Button variant="outline" onClick={() => setAsText(true)}>{t("devices.showCode")}</Button>
+          )}
+          {!joined && !problem && (!phone || asText) && (
             <Button
               disabled={!code}
               onClick={() => {

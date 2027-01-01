@@ -4,7 +4,7 @@ use crate::multi_repo::build_pool_router;
 use axum::body::{to_bytes, Body};
 use tower::ServiceExt;
 
-const PORT: u16 = 43_211;
+const PORT: u16 = crate::server::tests::TEST_PORT;
 
 pub(super) struct Fixture {
     pub(super) pool: RepoPool,

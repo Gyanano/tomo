@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">TOMO</string>
+    <string name="main_activity_title">TOMO</string>
+    <string name="channel_state">Connection</string>
+    <string name="channel_needs">A Bot needs you</string>
+    <string name="channel_news">Messages of Bots</string>
+    <string name="connecting">Connecting to your computer</string>
+    <string name="connected">Connected to your computer</string>
+    <string name="connected_some">Connected to %1$d of %2$d computers</string>
+    <string name="away">Your computer cannot be reached</string>
+</resources>

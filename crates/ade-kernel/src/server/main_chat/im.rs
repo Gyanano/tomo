@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use super::*;
 use crate::chat::MessageOrigin;
 pub(super) use crate::chat::MessengerKind;
+pub(super) use login::qr_picture;
 pub(crate) use login::{cancel_login, login_state, send_code, start_login};
 
 const FILE: &str = "messengers.json";

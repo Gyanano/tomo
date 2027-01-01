@@ -27,7 +27,7 @@ SheetOverlay.displayName = DialogPrimitive.Overlay.displayName;
 export const SheetContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
-    side?: "left" | "right";
+    side?: "left" | "right" | "bottom";
     hideClose?: boolean;
   }
 >(({ className, children, side = "right", hideClose = true, ...props }, ref) => {
@@ -38,10 +38,11 @@ export const SheetContent = React.forwardRef<
       <DialogPrimitive.Content
         ref={ref}
         className={cn(
-          "fixed bottom-0 top-[var(--titlebar-height)] z-50 flex max-w-[100vw] flex-col bg-bg-surface text-fg shadow-xl outline-none",
-          side === "left"
-            ? "tomo-sheet-left left-0 border-r border-border"
-            : "tomo-sheet-right right-0 border-l border-border",
+          "fixed bottom-0 z-50 flex max-w-[100vw] flex-col bg-bg-surface text-fg shadow-xl outline-none",
+          side !== "bottom" && "top-[var(--titlebar-height)]",
+          side === "left" && "tomo-sheet-left left-0 border-r border-border",
+          side === "right" && "tomo-sheet-right right-0 border-l border-border",
+          side === "bottom" && "tomo-sheet-bottom inset-x-0 border-t border-border",
           className,
         )}
         {...props}

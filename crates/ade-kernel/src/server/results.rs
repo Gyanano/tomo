@@ -333,7 +333,11 @@ pub(crate) async fn show(
     Query(target): Query<Target>,
 ) -> Result<Json<ResultView>, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
-    let source = source(&pool, &target).await?;
+    view(&pool, source(&pool, &target).await?).await.map(Json)
+}
+
+/// Everything there is to see of a result.
+pub(super) async fn view(pool: &RepoPool, source: Source) -> Result<ResultView, HttpError> {
     let kept = parcels_of(&pool.settings_path);
     let view = tokio::task::spawn_blocking(move || {
         let outcome = read(&kept, &source.key);
@@ -369,7 +373,7 @@ pub(crate) async fn show(
             diff_cut,
         }
     });
-    view.await.map(Json).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    view.await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 /// A file that the task handed over, by number, or one that it changed, by path.
@@ -378,6 +382,9 @@ pub(crate) struct Which {
     file: Option<usize>,
     path: Option<String>,
 }
+
+/// The largest file that a phone gets.
+pub(super) const PHONE_PREVIEW: u64 = 8 * 1024 * 1024;
 
 /// Bytes of a file for a preview. The page puts them together itself, so nothing is opened by its
 /// address and no type that a browser would run is named.
@@ -388,7 +395,10 @@ pub(crate) async fn content(
     Query(which): Query<Which>,
 ) -> Result<Response, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
-    let source = source(&pool, &target).await?;
+    bytes(&pool, source(&pool, &target).await?, which, MAX_PREVIEW).await
+}
+
+pub(super) async fn bytes(pool: &RepoPool, source: Source, which: Which, limit: u64) -> Result<Response, HttpError> {
     let kept = parcels_of(&pool.settings_path);
     let missing = || (StatusCode::NOT_FOUND, "the file is not here".to_string());
     let large = || (StatusCode::PAYLOAD_TOO_LARGE, "the file is too large for a preview".to_string());
@@ -396,7 +406,7 @@ pub(crate) async fn content(
         if let Some(n) = which.file {
             let item = kept.list(&source.key).into_iter().nth(n).ok_or_else(missing)?;
             let path = kept.result(&source.key, &item).ok_or_else(missing)?;
-            if item.size > MAX_PREVIEW {
+            if item.size > limit {
                 return Err(large());
             }
             return Ok((item.name, std::fs::read(path).map_err(|_| missing())?));
@@ -408,7 +418,7 @@ pub(crate) async fn content(
         }
         let blob = format!("{head}:{path}");
         let size = git_stdout(&repo, GitOpClass::ReadOnly, &["cat-file", "-s", &blob]).map_err(|_| missing())?;
-        if size.trim().parse::<u64>().map_or(true, |size| size > MAX_PREVIEW) {
+        if size.trim().parse::<u64>().map_or(true, |size| size > limit) {
             return Err(large());
         }
         let out = run_safe_git(&repo, GitOpClass::ReadOnly, &["cat-file", "blob", &blob]).map_err(|_| missing())?;
@@ -484,9 +494,16 @@ pub(crate) async fn undo(
 ) -> Result<Json<serde_json::Value>, HttpError> {
     crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
     let source = source(&pool, &req.target).await?;
+    reverse(&pool, source, req.redo, req.force)?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+/// Takes the work out of the default branch, or brings it back (`redo`).
+pub(super) fn reverse(pool: &RepoPool, source: Source, redo: bool, force: bool) -> Result<(), HttpError> {
+    let pool = pool.clone();
     let kept = parcels_of(&pool.settings_path);
     let outcome = read(&kept, &source.key);
-    let ranges = match (&outcome.undone, req.redo) {
+    let ranges = match (&outcome.undone, redo) {
         (Some(range), true) => vec![range.clone()],
         (None, false) => landed(&source, &outcome),
         _ => Vec::new(),
@@ -504,16 +521,16 @@ pub(crate) async fn undo(
     tokio::spawn(async move {
         let repo = source.repos[0].clone();
         let denied = super::canonical_settings_deny_paths(&pool.settings_path);
-        let message = match req.redo {
+        let message = match redo {
             true => format!("tomo: bring back \"{}\"", source.title),
             false => format!("tomo: undo \"{}\"", source.title),
         };
         let files = |files: Vec<String>| files.join("\n");
-        let (why, detail) = match code::reverse(&repo, &ranges, &message, req.force, &denied).await {
+        let (why, detail) = match code::reverse(&repo, &ranges, &message, force, &denied).await {
             Ok(Reversed::Done(range)) => {
                 note(&kept, &source.key, |o| {
                     o.unpushed = None;
-                    match req.redo {
+                    match redo {
                         true => (o.landed, o.undone) = (vec![range], None),
                         false => o.undone = Some(range),
                     }
@@ -536,7 +553,7 @@ pub(crate) async fn undo(
         };
         undoing().insert(source.key, UndoView { why: Some(why), detail, ..UndoView::default() });
     });
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]

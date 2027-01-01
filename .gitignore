@@ -11,6 +11,10 @@ node_modules/
 dist/
 desktop/src-tauri/target/
 desktop/dist/
+mobile/src-tauri/gen/schemas/
+# Generated for the Android project at each build
+mobile/src-tauri/gen/android/app/src/main/java/dev/tomo/phone/generated/
+*.jks
 desktop/node_modules/
 .vite/
 .turbo/

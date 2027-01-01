@@ -848,8 +848,10 @@ export interface ChatMessage {
 /** Another device of the user that is paired with this one. */
 export interface PairedDevice {
   id: string;
+  /** A phone has no Bots and decides about tasks as the user does here. */
+  kind?: "computer" | "phone";
   name: string;
-  /** `macos`, `windows` or `linux` */
+  /** `macos`, `windows`, `linux`, `android` or `ios` */
   os: string;
   bots: Array<
     Pick<BotProfile, "id" | "name" | "role" | "avatar" | "driver" | "persona_prompt">

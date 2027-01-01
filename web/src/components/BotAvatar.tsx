@@ -54,6 +54,8 @@ export function resolveBotAvatarUrl(avatar?: string | null): string {
       return resolveApiUrl(`/api/v1/avatars/${file}`);
     }
   }
+  // The phone has fetched it already.
+  if (raw.startsWith("data:image/")) return raw;
   const kit = parseAvatarKit(raw);
   if (kit) {
     return renderAvatarKitDataUrl(kit);

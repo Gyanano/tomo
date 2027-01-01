@@ -143,6 +143,46 @@ pub fn set_home() {
     }
 }
 
+/// Whoever touched the keyboard or the mouse this recently sits at the computer.
+const AT_DESK_MS: u64 = 2 * 60_000;
+
+/// Whether somebody uses this computer right now.
+pub fn at_desk() -> bool {
+    // Tests decide it themselves.
+    if let Ok(set) = std::env::var("TOMO_AT_DESK") {
+        return set == "1";
+    }
+    untouched_ms().is_some_and(|ms| ms < AT_DESK_MS)
+}
+
+#[cfg(target_os = "macos")]
+fn untouched_ms() -> Option<u64> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event: u32) -> f64;
+    }
+    const HARDWARE: i32 = 1;
+    const ANY_INPUT: u32 = u32::MAX;
+    // SAFETY: the call takes two numbers and returns one.
+    let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, ANY_INPUT) };
+    (seconds >= 0.0).then_some((seconds * 1000.0) as u64)
+}
+
+#[cfg(windows)]
+fn untouched_ms() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: `last` has the type the call fills and names its own size.
+    let now = unsafe { (GetLastInputInfo(&mut last) != 0).then(|| GetTickCount())? };
+    Some(u64::from(now.wrapping_sub(last.dwTime)))
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn untouched_ms() -> Option<u64> {
+    None
+}
+
 /// The disk of a file or folder and its number there. It stays the same when the entry is moved, and
 /// a new entry at the same path gets another one. Links are not followed.
 #[cfg(unix)]

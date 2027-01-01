@@ -2,7 +2,9 @@ import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";
 
-const isDesktopBuild = process.env.VITE_TARGET === "desktop";
+const isPhoneBuild = process.env.VITE_TARGET === "phone";
+/** The page is served by the app itself, without a server that adds a nonce. */
+const isDesktopBuild = process.env.VITE_TARGET === "desktop" || isPhoneBuild;
 
 function adeHtmlPlugin(desktop: boolean): Plugin {
   return {
@@ -12,10 +14,10 @@ function adeHtmlPlugin(desktop: boolean): Plugin {
     transformIndexHtml() {
       if (desktop) {
         return `<!doctype html>
-<html lang="en" class="dark">
+<html lang="en"${isPhoneBuild ? "" : ' class="dark"'}>
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0${isPhoneBuild ? ", viewport-fit=cover, interactive-widget=resizes-content" : ""}" />
     <title>TOMO</title>
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
@@ -54,13 +56,14 @@ export default defineConfig({
   build: {
     outDir: path.resolve(
       __dirname,
-      isDesktopBuild ? "../desktop/dist" : "../crates/ade-kernel/assets/dist",
+      isPhoneBuild ? "../mobile/dist" : isDesktopBuild ? "../desktop/dist" : "../crates/ade-kernel/assets/dist",
     ),
     emptyOutDir: true,
     cssCodeSplit: false,
     assetsInlineLimit: 0,
     sourcemap: false,
     rollupOptions: {
+      input: path.resolve(__dirname, isPhoneBuild ? "phone.html" : "index.html"),
       output: {
         inlineDynamicImports: true,
         entryFileNames: isDesktopBuild ? "assets/app.js" : "app.js",

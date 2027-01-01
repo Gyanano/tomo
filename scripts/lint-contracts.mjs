@@ -280,38 +280,41 @@ function checkModelContextPrefixes() {
   return rust.length;
 }
 
+/** Both apps show a local page only. */
 function checkTauriCsp() {
-  const confPath = path.join(repoRoot, "desktop/src-tauri/tauri.conf.json");
-  if (!fs.existsSync(confPath)) {
-    errors.push("[csp] missing desktop/src-tauri/tauri.conf.json");
-    return;
+  for (const rel of ["desktop/src-tauri/tauri.conf.json", "mobile/src-tauri/tauri.conf.json"]) {
+    const problem = (words) => errors.push(`[csp] ${rel}: ${words}`);
+    let conf;
+    try {
+      conf = JSON.parse(fs.readFileSync(path.join(repoRoot, rel), "utf8"));
+    } catch (err) {
+      problem(`missing or invalid JSON: ${err.message}`);
+      continue;
+    }
+    const csp = conf?.app?.security?.csp;
+    if (typeof csp !== "string" || csp.trim().length === 0) {
+      problem("app.security.csp is missing or empty");
+      continue;
+    }
+    if (!csp.includes("default-src 'none'")) problem("app.security.csp must include \"default-src 'none'\"");
+    if (!csp.includes("frame-ancestors 'none'")) problem("app.security.csp must include \"frame-ancestors 'none'\"");
+    if (csp.includes("'unsafe-eval'")) problem("app.security.csp must NOT include 'unsafe-eval'");
+    if (/\bblob:/.test(csp)) problem("app.security.csp must NOT include blob:");
+    if (/https:\/\//i.test(csp)) problem("app.security.csp must NOT include https:// origins");
   }
-  let conf;
-  try {
-    conf = JSON.parse(fs.readFileSync(confPath, "utf8"));
-  } catch (err) {
-    errors.push(`[csp] invalid JSON in desktop/src-tauri/tauri.conf.json: ${err.message}`);
-    return;
-  }
-  const csp = conf?.app?.security?.csp;
-  if (typeof csp !== "string" || csp.trim().length === 0) {
-    errors.push("[csp] app.security.csp is missing or empty in desktop/src-tauri/tauri.conf.json");
-    return;
-  }
-  if (!csp.includes("default-src 'none'")) {
-    errors.push("[csp] app.security.csp must include \"default-src 'none'\"");
-  }
-  if (!csp.includes("frame-ancestors 'none'")) {
-    errors.push("[csp] app.security.csp must include \"frame-ancestors 'none'\"");
-  }
-  if (csp.includes("'unsafe-eval'")) {
-    errors.push("[csp] app.security.csp must NOT include 'unsafe-eval'");
-  }
-  if (/\bblob:/.test(csp)) {
-    errors.push("[csp] app.security.csp must NOT include blob:");
-  }
-  if (/https:\/\//i.test(csp)) {
-    errors.push("[csp] app.security.csp must NOT include https:// origins");
+}
+
+/** The phone app is released together with the rest. */
+function checkPhoneVersion() {
+  const read = (rel) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const wanted = /\[workspace\.package\]\s*\nversion = "([^"]+)"/.exec(read("Cargo.toml"))?.[1];
+  const found = {
+    "mobile/package.json": JSON.parse(read("mobile/package.json")).version,
+    "mobile/src-tauri/tauri.conf.json": JSON.parse(read("mobile/src-tauri/tauri.conf.json")).version,
+    "mobile/src-tauri/Cargo.toml": /\nversion = "([^"]+)"/.exec(read("mobile/src-tauri/Cargo.toml"))?.[1],
+  };
+  for (const [rel, version] of Object.entries(found)) {
+    if (version !== wanted) errors.push(`[version] ${rel} has ${version}, Cargo.toml has ${wanted}`);
   }
 }
 
@@ -370,6 +373,7 @@ checkCrateBoundaries();
 const checkedVariants = checkProtocolContracts();
 const checkedPrefixes = checkModelContextPrefixes();
 checkTauriCsp();
+checkPhoneVersion();
 checkEmbeddedAssets();
 
 if (errors.length > 0) {

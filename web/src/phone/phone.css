@@ -1,0 +1,56 @@
+:root {
+  --bar-top: env(safe-area-inset-top, 0px);
+  --bar-bottom: env(safe-area-inset-bottom, 0px);
+}
+.phone-top {
+  padding-top: var(--bar-top);
+}
+.phone-bottom {
+  padding-bottom: var(--bar-bottom);
+}
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+body {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+/* What the user may want to copy. */
+.phone-words {
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+/* The words of the Bots are set for the computer; a phone is held further from a mouse. */
+.phone-words .phone-markdown {
+  zoom: 1.15;
+}
+/* A page moves in from the side it came from. */
+@keyframes phone-push {
+  from {
+    transform: translateX(22%);
+    opacity: 0;
+  }
+}
+.phone-push {
+  animation: phone-push 260ms var(--ease-drawer) both;
+}
+@keyframes phone-up {
+  from {
+    transform: translateY(8px);
+    opacity: 0;
+  }
+}
+.phone-up {
+  animation: phone-up 220ms var(--ease-out) both;
+}
+@media (prefers-reduced-motion: reduce) {
+  .phone-push,
+  .phone-up {
+    animation: none;
+  }
+}

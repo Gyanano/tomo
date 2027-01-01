@@ -53,7 +53,7 @@ fn port(fx: &Fixture) -> u16 {
 fn code(fx: &Fixture) -> String {
     let devices = &fx.pool.main_chats.devices;
     let secret = random_hex(16).unwrap();
-    *lock(&devices.code) = Some(Code { secret: secret.clone(), until_ms: now_ms() + 60_000 });
+    *lock(&devices.code) = Some(Code { secret: secret.clone(), kind: DeviceKind::Computer, until_ms: now_ms() + 60_000 });
     let print = devices.identity().unwrap().print();
     let addresses = vec!["127.0.0.1:1".to_string(), format!("127.0.0.1:{}", port(fx))];
     Invitation { print, secret, addresses }.write().unwrap()
@@ -312,6 +312,186 @@ async fn files_go_along_and_come_back_and_a_dead_device_is_waited_for() {
     let (_, result) = ask(&a, "GET", "/api/v1/results?run=1", json!({})).await;
     let film = &result["files"][0];
     assert_eq!((&film["name"], &film["here"], &film["kind"]), (&json!("成片.mp4"), &json!(true), &json!("video")), "{result}");
+}
+
+/// A phone: a certificate, and requests to one computer.
+struct Phone {
+    http: reqwest::Client,
+    base: String,
+    id: String,
+}
+
+impl Phone {
+    fn new(fx: &Fixture) -> Self {
+        let me = tls::Identity::new().unwrap();
+        let print = fx.pool.main_chats.devices.identity().unwrap().print();
+        let config = tls::client(&me, &print).unwrap();
+        let http = reqwest::Client::builder().use_preconfigured_tls(config).no_proxy().build().unwrap();
+        Self { http, base: format!("https://127.0.0.1:{}", port(fx)), id: id_of(&me.print()) }
+    }
+
+    async fn ask(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let ask = self.http.request(method.parse().unwrap(), format!("{}{path}", self.base));
+        let answer = if method == "GET" { ask } else { ask.json(&body) }.send().await.unwrap();
+        let status = answer.status();
+        let raw = answer.bytes().await.unwrap();
+        (status, serde_json::from_slice(&raw).unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw))))
+    }
+
+    async fn pair(&self, fx: &Fixture, for_phone: bool, kind: &str) -> StatusCode {
+        // Without a network there is nothing to put into the code.
+        let secret = random_hex(16).unwrap();
+        let wanted = if for_phone { DeviceKind::Phone } else { DeviceKind::Computer };
+        *lock(&fx.pool.main_chats.devices.code) = Some(Code { secret: secret.clone(), kind: wanted, until_ms: now_ms() + 60_000 });
+        let card = json!({ "kind": kind, "name": "K60", "os": "android" });
+        self.ask("POST", "/v1/pair", json!({ "secret": secret, "card": card })).await.0
+    }
+
+    async fn news(&self, has: Value, tail: usize) -> Value {
+        // It says now that it is a computer, which changes nothing.
+        let ask = json!({ "card": { "name": "K60", "os": "android" }, "has": has, "wait": false, "tail": tail });
+        let (status, news) = self.ask("POST", "/v1/watch", ask).await;
+        assert_eq!(status, StatusCode::OK, "{news}");
+        news
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sees_what_happens_and_reaches_nothing_else() {
+    let (a, _b) = two().await;
+    let phone = Phone::new(&a);
+    // A code is for one kind of device, so that no computer gets the rights of a phone.
+    assert_eq!(phone.pair(&a, false, "phone").await, StatusCode::FORBIDDEN);
+    assert_eq!(phone.pair(&a, true, "computer").await, StatusCode::FORBIDDEN);
+    assert_eq!(phone.pair(&a, true, "phone").await, StatusCode::OK);
+    tokio::spawn(runs::watch(a.pool.clone()));
+
+    let to = "/api/v1/chat/channels/bot:bot-a/messages";
+    for n in 0..3 {
+        let (status, words) = phone.ask("POST", to, json!({ "content": format!("hello {n}"), "device": { "request": n.to_string() } })).await;
+        assert_eq!(status, StatusCode::OK, "{words}");
+        until("the answer", || async { a.messages("bot:bot-a").await.len() == 2 * (n + 1) }).await;
+    }
+    let news = phone.news(json!({}), 3).await;
+    let chat = &news["chats"]["bot:bot-a"][1];
+    assert_eq!((chat["messages"].as_array().unwrap().len(), &chat["more"]), (3, &json!(true)));
+    assert_eq!(chat["messages"][1]["device"]["name"], "K60");
+    let first = chat["messages"][0]["id"].as_u64().unwrap();
+    let (_, page) = phone.ask("GET", &format!("/v1/phone/older?channel=bot:bot-a&before={first}"), json!({})).await;
+    assert_eq!((page["messages"].as_array().unwrap().len(), &page["more"]), (3, &json!(false)), "{page}");
+
+    // The computer shows it as a phone that is here, and does not look for it.
+    let (_, view) = ask(&a, "GET", "/api/v1/devices", json!({})).await;
+    let shown = &view["devices"][0];
+    assert_eq!((&shown["kind"], &shown["state"], &shown["id"]), (&json!("phone"), &json!("online"), &json!(phone.id)));
+    assert!(a.pool.main_chats.devices.far_bots().is_empty());
+
+    for (method, path) in [
+        ("PUT", "/api/v1/arbiter/settings"),
+        ("POST", "/api/v1/arbiter/command"),
+        ("GET", "/api/v1/devices"),
+        ("POST", "/api/v1/devices/code"),
+        ("POST", "/api/v1/chat/reset"),
+        ("POST", "/api/v1/results/undo"),
+        ("PUT", "/v1/parcels/abc?at=0&size=1"),
+        ("POST", "/v1/orders/1/stop"),
+    ] {
+        let (status, _) = phone.ask(method, path, json!({ "channel_id": "bot:bot-a" })).await;
+        assert!(status == StatusCode::FORBIDDEN || status == StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}: {status}");
+    }
+
+    // A task ends, and its result can be seen and taken out again.
+    let wanted = json!({ "title": "Add a cart", "prompt": "Do it.", "project": "shop/app" });
+    a.tools(TrustLevel::InternalDerived).call("start_task", wanted).await.unwrap();
+    until("the merged result", || async { run_of(&a, 1).await["merged"] == true }).await;
+    let (status, seen) = phone.ask("GET", "/v1/phone/runs/1", json!({})).await;
+    assert_eq!((status, &seen["run"]["status"]), (StatusCode::OK, &json!("done")), "{seen}");
+    assert_eq!((&seen["result"]["diff"], seen["result"]["added"].as_u64() > Some(0)), (&json!(""), true), "{seen}");
+    let (_, whole) = phone.ask("GET", "/v1/phone/runs/1?diff=true", json!({})).await;
+    assert!(!whole["result"]["diff"].as_str().unwrap().is_empty());
+    let path = seen["result"]["changed"][0]["path"].as_str().unwrap();
+    let (status, _) = phone.ask("GET", &format!("/v1/phone/runs/1/content?path={path}"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, words) = phone.ask("POST", "/v1/phone/runs/1", json!({ "do": "undo" })).await;
+    assert_eq!(status, StatusCode::OK, "{words}");
+    until("the undo", || async { run_of(&a, 1).await["undone"] == true }).await;
+    let (status, _) = phone.ask("GET", "/v1/phone/runs/77", json!({})).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Unpaired, it gets nothing more.
+    ask(&a, "DELETE", &format!("/api/v1/devices/{}", phone.id), json!({})).await;
+    assert_eq!(phone.ask("GET", "/v1/phone/runs/1", json!({})).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computer_does_not_decide_as_a_phone_does() {
+    let (a, b, b_id) = paired().await;
+    let answer = link::call(&a.pool.main_chats.devices, &b_id, |http, base| {
+        http.post(format!("{base}/v1/phone/runs/1")).json(&json!({ "do": "stop" }))
+    })
+    .await
+    .unwrap();
+    assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+    drop(b);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_answers_what_it_saw_and_nothing_newer() {
+    use crate::server::tests::{register_bridge, seed_work_item, tool_ok};
+    let (a, _b) = two().await;
+    let phone = Phone::new(&a);
+    assert_eq!(phone.pair(&a, true, "phone").await, StatusCode::OK);
+    let repo = a.projects[0].to_string_lossy().into_owned();
+    let entry = a.pool.get_mounted(&repo).await.unwrap();
+    let state = &entry.state;
+    let (item, attempts) = seed_work_item(state, 1).await;
+    let (_, folder) = state.kernel.lock().await.start_attempt(attempts[0], now_ms()).unwrap();
+    let meta = serde_json::from_value(json!({
+        "attempt_id": attempts[0].0, "work_item_id": item, "title": "Set it up", "prompt": "Do it.", "driver": "mock",
+        "sandbox_tier": "native", "workspace_path": folder, "turns_used": 1, "started_at_ms": now_ms(), "elapsed_ms": 0,
+        "verify_args": [],
+    }));
+    state.attempt_meta.write().await.insert(attempts[0].0, meta.unwrap());
+    let run: runs::TaskRun = serde_json::from_value(json!({
+        "id": 1, "channel_id": "bot:bot-a", "bot_id": "bot-a", "lead_bot_id": "bot-a", "repo_path": repo,
+        "project": "app", "title": "Set it up", "work_item_id": item, "attempt_id": attempts[0].0, "created_at_ms": now_ms(),
+    }))
+    .unwrap();
+    a.pool.main_chats.data.lock().await.index.runs.insert(1, run);
+    let (token, _guard) = register_bridge(state, attempts[0], None).await;
+    let command = json!({ "command": "echo hi", "reason": "It needs a tool." });
+    tool_ok(state, &token, "request_host_command", command).await;
+    let said = crate::server::outcome::take_declared_outcome(state, attempts[0], crate::server::TurnId(1)).unwrap();
+    let mut k = state.kernel.lock().await;
+    k.resolve_turn_outcome(attempts[0], crate::server::TurnId(1), Some(said), now_ms()).unwrap();
+    drop(k);
+    tokio::spawn(runs::watch(a.pool.clone()));
+
+    until("the question", || async { run_of(&a, 1).await["reason"] == "question" }).await;
+    let news = phone.news(json!({}), 50).await;
+    let asked = &news["tasks"][1]["open"][0]["ask"];
+    assert_eq!((&asked["question"], &asked["command"]), (&json!("It needs a tool."), &json!("echo hi")), "{news}");
+    // The same again is no news.
+    let again = phone.news(json!({ "tasks": news["tasks"][0] }), 50).await;
+    assert!(again["tasks"].is_null());
+
+    let (_, seen) = phone.ask("GET", "/v1/phone/runs/1", json!({})).await;
+    let ask_id = seen["question"]["ask_id"].as_u64().unwrap();
+    let to = "/v1/phone/runs/1";
+    for wrong in [
+        json!({ "do": "answer", "ask_id": ask_id + 1, "option": "deny" }),
+        // It saw another command, or none.
+        json!({ "do": "answer", "ask_id": ask_id, "option": "approve", "command": "echo ho" }),
+        json!({ "do": "answer", "ask_id": ask_id, "option": "approve" }),
+    ] {
+        let (status, words) = phone.ask("POST", to, wrong.clone()).await;
+        assert_eq!((status, words.as_str()), (StatusCode::CONFLICT, Some("changed")), "{wrong}");
+    }
+    let right = json!({ "do": "answer", "ask_id": ask_id, "option": "approve", "command": "echo hi" });
+    let (status, words) = phone.ask("POST", to, right.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{words}");
+    let (status, _) = phone.ask("POST", to, right).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }
 
 fn there_file(fx: &Fixture, name: &str, content: &[u8]) -> PathBuf {

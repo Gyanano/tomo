@@ -1,0 +1,9 @@
+<resources>
+    <string name="channel_state">连接状态</string>
+    <string name="channel_needs">Bot 需要你</string>
+    <string name="channel_news">Bot 的消息</string>
+    <string name="connecting">正在连接电脑</string>
+    <string name="connected">已连接电脑</string>
+    <string name="connected_some">已连接 %1$d 台电脑，共 %2$d 台</string>
+    <string name="away">连不上电脑</string>
+</resources>

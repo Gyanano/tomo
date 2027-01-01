@@ -11,7 +11,8 @@ import { toast } from "sonner";
 import type { AnswerChoice, QuestionCardData } from "@/lib/types";
 import { getQuestionCard, sendCommand } from "@/lib/api";
 import { SafeMarkdown } from "@/components/ai/message";
-import { useI18n, type TranslationKey } from "@/lib/i18n";
+import { questionText } from "@/lib/question";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -32,18 +33,6 @@ export interface QuestionCardProps {
   onAnswered?: () => void | Promise<void>;
   className?: string;
 }
-
-/** Start of each kernel notice (`default_question` in `turn_ops.rs`) and its text for the user. */
-const SYSTEM_NOTICES: [string, TranslationKey][] = [
-  ["The turn ended without declaring an outcome", "question.downgradeUndeclared"],
-  ["The declared turn outcome was invalid", "question.downgradeMalformed"],
-  ["Changes touched a protected path", "question.downgradeProtected"],
-  ["This attempt read untrusted external content", "question.downgradeTainted"],
-  ["Budget is exhausted", "question.downgradeBudget"],
-  ["An external effect has an unknown outcome", "question.downgradeEffect"],
-  ["Multiple candidate attempts exist", "question.downgradeCandidates"],
-  ["The declared turn outcome did not satisfy", "question.downgradeGuard"],
-];
 
 function isStaleError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
@@ -157,28 +146,7 @@ export function QuestionCard({
     await submitChoice(choice);
   };
 
-  // TOMO itself stopped the task; the kernel text is English and must not look like a Bot's words.
-  const systemNotice = SYSTEM_NOTICES.find(([start]) =>
-    (card?.question ?? "").trim().startsWith(start),
-  );
-  const localizedQuestion = (() => {
-    const raw = (card?.question ?? "").trim();
-    if (systemNotice) return t(systemNotice[1]);
-    const exhaustedMatch = raw.match(
-      /^\[TOMO_PREFLIGHT_EXHAUSTED:(verify|review):(\d+)\](?:\r?\n([\s\S]*))?$/,
-    );
-    if (exhaustedMatch) {
-      const [, sourceKey, rounds, tail] = exhaustedMatch;
-      const head =
-        sourceKey === "review"
-          ? t("handoff.reviewExhaustedQuestion", { rounds })
-          : rounds === "0"
-            ? t("handoff.verifyFailedAsk")
-            : t("handoff.verifyExhaustedQuestion", { rounds });
-      return tail?.trim() ? `${head}\n\n${tail.trim()}` : head;
-    }
-    return raw;
-  })();
+  const { text: localizedQuestion, system: systemNotice } = questionText(t, card?.question ?? "");
 
   if (loading && !card) {
     return (

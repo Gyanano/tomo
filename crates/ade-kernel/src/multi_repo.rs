@@ -264,30 +264,44 @@ impl RepoPool {
         entry: &RepoEntry,
         command: &serde_json::Value,
     ) -> Result<(), String> {
+        let done = self.ask_repo(entry, Method::POST, "/api/v1/arbiter/command", command).await;
+        done.map(|_| ()).map_err(|(_, words)| words)
+    }
+
+    /// Asks an open project as the app does for the user.
+    pub(crate) async fn ask_repo(
+        &self,
+        entry: &RepoEntry,
+        method: Method,
+        uri: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, (StatusCode, String)> {
         let (instance, generation) = {
             let k = entry.state.kernel.lock().await;
             let (i, g) = k.repo_binding();
             (i.as_str().to_string(), g.to_string())
         };
+        let body = if method == Method::GET { Body::empty() } else { Body::from(body.to_string()) };
         let req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/v1/arbiter/command")
+            .method(method)
+            .uri(uri)
             .header(header::HOST, format!("127.0.0.1:{}", self.bound_port))
             .header(header::CONTENT_TYPE, "application/json")
             .header("x-ade-arbiter-token", self.session_token.as_str())
             .header("x-tomo-repo-instance", instance)
             .header("x-tomo-mount-gen", generation)
-            .body(Body::from(command.to_string()))
-            .map_err(|e| e.to_string())?;
+            .body(body)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
         let resp = match entry.router.clone().oneshot(req).await {
             Ok(resp) => resp,
             Err(never) => match never {},
         };
-        if resp.status().is_success() {
-            return Ok(());
+        let status = resp.status();
+        let body = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap_or_default();
+        if status.is_success() {
+            return Ok(serde_json::from_slice(&body).unwrap_or_default());
         }
-        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap_or_default();
-        Err(String::from_utf8_lossy(&body).into_owned())
+        Err((status, String::from_utf8_lossy(&body).into_owned()))
     }
 
     pub async fn mounted_repo_paths(&self) -> Vec<PathBuf> {

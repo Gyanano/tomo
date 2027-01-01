@@ -25,7 +25,7 @@ interface ParsedFileDiff {
   rows: DiffRow[];
 }
 
-function parseUnifiedDiff(raw: string): ParsedFileDiff[] {
+export function parseUnifiedDiff(raw: string): ParsedFileDiff[] {
   if (!raw || !raw.trim()) return [];
   const lines = raw.replace(/\r\n/g, "\n").split("\n");
   const files: ParsedFileDiff[] = [];

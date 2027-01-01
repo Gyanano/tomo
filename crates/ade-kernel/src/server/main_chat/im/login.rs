@@ -74,7 +74,7 @@ impl Login {
     }
 }
 
-fn qr_picture(url: &str) -> String {
+pub(in crate::server::main_chat) fn qr_picture(url: &str) -> String {
     let Ok(code) = qrcode::QrCode::with_error_correction_level(url, qrcode::EcLevel::L) else {
         return String::new();
     };

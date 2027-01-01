@@ -455,6 +455,24 @@ html[data-accent="violet"].light {
   }
 }
 
+@keyframes tomo-sheet-bottom-in {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes tomo-sheet-bottom-out {
+  from {
+    transform: translateY(0);
+  }
+  to {
+    transform: translateY(100%);
+  }
+}
+
 @keyframes tomo-accordion-down {
   from {
     height: 0;
@@ -534,6 +552,13 @@ html[data-accent="violet"].light {
 }
 .tomo-sheet-right[data-state="closed"] {
   animation: tomo-sheet-right-out 200ms var(--ease-drawer) both;
+}
+
+.tomo-sheet-bottom[data-state="open"] {
+  animation: tomo-sheet-bottom-in 280ms var(--ease-drawer) both;
+}
+.tomo-sheet-bottom[data-state="closed"] {
+  animation: tomo-sheet-bottom-out 200ms var(--ease-drawer) both;
 }
 
 .tomo-accordion-content {
@@ -739,6 +764,7 @@ textarea.thin-scroll::-webkit-scrollbar:horizontal {
   .tomo-popover[data-state="open"],
   .tomo-tooltip[data-state="delayed-open"],
   .tomo-sheet-left[data-state="open"],
+  .tomo-sheet-bottom[data-state="open"],
   .tomo-sheet-right[data-state="open"] {
     animation: tomo-fade-in 140ms ease both !important;
   }

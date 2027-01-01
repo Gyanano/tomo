@@ -205,7 +205,7 @@ async fn watch(pool: &RepoPool, client: &reqwest::Client, id: &str, route: &Rout
     };
     // On a new way, any answer shows that the device is there.
     let wait = devices.condition(id).route.as_ref() == Some(route);
-    let ask = WatchRequest { card: devices.card(), has, wait, route: Some(route.kind().to_string()) };
+    let ask = WatchRequest { card: devices.card(), has, wait, route: Some(route.kind().to_string()), tail: None, idle_s: None };
     let sent = client.post(format!("{}/v1/watch", route.base)).json(&ask).timeout(IDLE + Duration::from_secs(4));
     let answer = sent.send().await.map_err(|_| Lost::Network)?;
     if answer.status() == StatusCode::FORBIDDEN {
