@@ -236,3 +236,14 @@ export async function say(computer: string, channel: string, draft: Draft, reque
   );
   return answer.user_message?.id ?? null;
 }
+
+export function phoneSpeech(computer: string) {
+  const path = "/api/v1/voice/speech";
+  return {
+    sentences: (text: string) => ask<string[]>(computer, "POST", path, { text, split: true }),
+    async audio(text: string) {
+      const encoded = await ask<string>(computer, "POST", path, { text });
+      return Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)).buffer;
+    },
+  };
+}

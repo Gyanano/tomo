@@ -1766,3 +1766,20 @@ export function sendReview(
 export function deleteReview(token: string | null, id: number): Promise<{ ok: boolean }> {
   return deleteJson(`/api/v1/reviews/${id}`, token, null);
 }
+
+const speechPath = "/api/v1/voice/speech";
+
+export const desktopSpeech = {
+  sentences: (text: string, signal: AbortSignal) =>
+    postJson<string[]>(speechPath, readArbiterToken(), { text, split: true }, null, signal),
+  async audio(text: string, signal: AbortSignal) {
+    const response = await fetch(resolveApiUrl(speechPath), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ADE-Arbiter-Token": readArbiterToken() ?? "" },
+      body: JSON.stringify({ text }),
+      signal,
+    });
+    if (!response.ok) throw new Error("speech");
+    return response.arrayBuffer();
+  },
+};

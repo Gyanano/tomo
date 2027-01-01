@@ -426,8 +426,14 @@ impl Link {
         });
         let answer = answer.await?;
         let status = answer.status().as_u16();
+        let audio = matches!(answer.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("audio/mpeg" | "audio/wav"));
         let raw = answer.bytes().await.map_err(|_| "lost")?;
-        let body = serde_json::from_slice(&raw).unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw)));
+        // The page bridge carries JSON. Decoding speech as UTF-8 would lose samples.
+        let body = if audio {
+            json!(base64::engine::general_purpose::STANDARD.encode(&raw))
+        } else {
+            serde_json::from_slice(&raw).unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw)))
+        };
         Ok(Answer { status, body })
     }
 

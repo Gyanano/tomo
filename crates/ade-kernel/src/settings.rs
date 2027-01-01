@@ -552,10 +552,21 @@ fn default_projects_root() -> String {
 
 pub const ALLOWED_UI_SCALES: &[u16] = &[90, 100, 110, 125];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingVoice {
+    #[default]
+    Default,
+    Male,
+    System,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
     pub language: String,
+    pub reading_voice: ReadingVoice,
+    pub auto_read: bool,
     pub theme: String,
     pub editor: String,
     pub auto_open_diff: bool,
@@ -971,6 +982,8 @@ impl Default for UserSettings {
     fn default() -> Self {
         Self {
             language: "auto".to_string(),
+            reading_voice: ReadingVoice::default(),
+            auto_read: false,
             theme: "dark".to_string(),
             editor: default_editor_command(),
             auto_open_diff: true,

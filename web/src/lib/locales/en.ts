@@ -1,4 +1,18 @@
 export const en = {
+  "voice.read": "Read aloud",
+  "voice.choice": "Voice",
+  "voice.default": "Female (default)",
+  "voice.male": "Male",
+  "voice.system": "System (offline)",
+  "voice.privacy": "The default female voice and the male voice send text to Microsoft for online speech synthesis. The system voice works entirely offline.",
+  "voice.auto": "Read new replies aloud",
+  "voice.preview": "Preview",
+  "voice.sample": "Hello, this is how I’ll read your replies.",
+  "voice.loading": "Loading audio",
+  "voice.playing": "Reading aloud",
+  "voice.stop": "Stop reading",
+  "voice.failed": "Couldn’t read this aloud. Try another voice or check your audio settings.",
+
   // Common
   "common.none": "None",
   "common.unknown": "Unknown",

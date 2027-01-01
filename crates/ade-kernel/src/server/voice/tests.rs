@@ -11,7 +11,7 @@ use tower::ServiceExt;
 use crate::{multi_repo::build_pool_router, settings::UserSettings};
 
 fn request(text: &str) -> Request {
-    Request { text: text.into(), voice: None }
+    Request { text: text.into(), voice: None, split: false }
 }
 
 #[test]
@@ -21,23 +21,23 @@ fn cleans_what_would_be_spoken() {
     assert_eq!(clean(text, true), "标题 说明 和 Tomo 见 ，继续 这里有一段代码 结束");
     assert_eq!(clean("```js\nsecret\n```\n\n<https://a.test> www.test.com", false), "Here is a code block.");
     assert_eq!(clean("    indented code\n", true), "这里有一段代码");
-    assert!(prepare(request("https://example.org"), true).is_err());
+    assert!(prepare(request("https://example.org"), true, ReadingVoice::Default).is_err());
 }
 
 #[test]
 fn voice_and_size_follow_the_text() {
-    let read = |text| prepare(request(text), true).unwrap().voice;
+    let read = |text| prepare(request(text), true, ReadingVoice::Default).unwrap().voice;
     assert_eq!(read("Only English"), EN);
     assert_eq!(read("中"), ZH);
     assert_eq!(read("English with one 汉"), ZH);
     assert_eq!(read(&"中".repeat(10_000)), ZH);
-    assert!(prepare(request(&"a".repeat(10_001)), true).is_err());
+    assert!(prepare(request(&"a".repeat(10_001)), true, ReadingVoice::Default).is_err());
     let mut r = request("Hello");
     r.voice = Some("en-US-GuyNeural".into());
-    assert_eq!(prepare(r, false).unwrap().voice, "en-US-GuyNeural");
+    assert_eq!(prepare(r, false, ReadingVoice::Default).unwrap().voice, "en-US-GuyNeural");
     let mut r = request("Hello");
     r.voice = Some("bad'/>".into());
-    assert!(prepare(r, false).is_err());
+    assert!(prepare(r, false, ReadingVoice::Default).is_err());
 }
 
 fn frame(data: &[u8]) -> Message {
@@ -63,7 +63,7 @@ async fn mock(text: &str) -> (Audio, tokio::task::JoinHandle<WebSocketStream<Tcp
         ws.send(frame(b"")).await.unwrap();
         ws
     });
-    let speech = prepare(request(text), true).unwrap();
+    let speech = prepare(request(text), true, ReadingVoice::Default).unwrap();
     (edge::speak(speech, edge::proxy(&settings), "http://127.0.0.1:1/voice"), service)
 }
 
@@ -187,4 +187,20 @@ async fn no_audio_from_either_source_is_an_error() {
     let (status, message) = synthesize(fail(), fail()).await.unwrap_err();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(!message.contains("private details"));
+}
+
+#[test]
+fn reading_preferences_and_sentence_boundaries() {
+    let settings: UserSettings = serde_json::from_str("{}").unwrap();
+    assert!(!settings.auto_read);
+    assert_eq!(settings.reading_voice, ReadingVoice::Default);
+    let male = |text| prepare(request(text), false, ReadingVoice::Male).unwrap().voice;
+    assert_eq!(male("Hello"), "en-US-GuyNeural");
+    assert_eq!(male("你好"), "zh-CN-YunxiNeural");
+    let words = clean("一。3.14 is pi. Next!\n\nA | B\n---|---\nPrivate. | Data", false);
+    assert_eq!(sentences(&words), ["一。", "3.14 is pi.", "Next!"]);
+    let long = "甲😊".repeat(101);
+    let parts = sentences(&long);
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts.concat(), long);
 }

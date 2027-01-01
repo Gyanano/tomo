@@ -20,6 +20,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::Deserialize;
 
 use crate::multi_repo::{verify_pool_arbiter_request, RepoPool};
+use crate::settings::ReadingVoice;
 
 type Audio = BoxStream<'static, io::Result<Bytes>>;
 type HttpError = (StatusCode, String);
@@ -32,6 +33,8 @@ const EN: &str = "en-US-AriaNeural";
 pub(crate) struct Request {
     text: String,
     voice: Option<String>,
+    #[serde(default)]
+    split: bool,
 }
 
 #[derive(Clone)]
@@ -68,7 +71,29 @@ fn clean(text: &str, chinese: bool) -> String {
     url.replace_all(&words, " ").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn prepare(req: Request, chinese: bool) -> Result<Speech, HttpError> {
+// Split after Markdown removal so a boundary cannot expose part of a code block or table.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut count = 0;
+    for (i, c) in text.char_indices() {
+        count += 1;
+        let end = i + c.len_utf8();
+        if matches!(c, '。' | '？' | '！' | '!' | '?')
+            || (c == '.' && text[end..].starts_with(' '))
+            || (count >= 100 && matches!(c, ' ' | '，' | '；'))
+            || count >= 180
+        {
+            parts.push(&text[start..end]);
+            start = end;
+            count = 0;
+        }
+    }
+    parts.push(&text[start..]);
+    parts.into_iter().map(str::trim).filter(|s| !s.is_empty()).collect()
+}
+
+fn prepare(req: Request, chinese: bool, choice: ReadingVoice) -> Result<Speech, HttpError> {
     let bad = |msg: &str| (StatusCode::BAD_REQUEST, msg.to_string());
     if req.text.chars().count() > 10_000 {
         return Err(bad("text exceeds 10000 characters"));
@@ -81,7 +106,13 @@ fn prepare(req: Request, chinese: bool) -> Result<Speech, HttpError> {
     let han = text
         .chars()
         .any(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}'));
-    let voice = req.voice.unwrap_or_else(|| if han { ZH } else { EN }.to_owned());
+    let default = match (choice, han) {
+        (ReadingVoice::Male, true) => "zh-CN-YunxiNeural",
+        (ReadingVoice::Male, false) => "en-US-GuyNeural",
+        (_, true) => ZH,
+        (_, false) => EN,
+    };
+    let voice = req.voice.unwrap_or_else(|| default.to_owned());
     if voice.is_empty() || voice.len() > 100 || !voice.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
         return Err(bad("invalid voice"));
     }
@@ -103,10 +134,18 @@ pub(crate) async fn speech(
             .and_then(|v| v.to_str().ok())
             .is_some_and(|s| s.to_ascii_lowercase().starts_with("zh")),
     };
-    let speech = prepare(req, chinese)?;
-    let proxy = edge::proxy(&settings);
+    if req.split {
+        return Ok(Json(sentences(&clean(&req.text, chinese))).into_response());
+    }
+    let choice = settings.reading_voice;
+    let speech = prepare(req, chinese, choice)?;
+    let online = if choice == ReadingVoice::System {
+        stream::empty().boxed()
+    } else {
+        edge::speak(speech.clone(), edge::proxy(&settings), edge::SERVICE)
+    };
     drop(settings);
-    synthesize(edge::speak(speech.clone(), proxy, edge::SERVICE), system::speak(speech)).await
+    synthesize(online, system::speak(speech)).await
 }
 
 async fn synthesize(mut edge: Audio, mut system: Audio) -> Result<Response, HttpError> {

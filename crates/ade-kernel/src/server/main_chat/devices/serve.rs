@@ -523,6 +523,7 @@ fn may_ask(kind: DeviceKind, method: &axum::http::Method, path: &str) -> Option<
         ("POST", ["api", "v1", "chat", "attachments"]) => Some(false),
         ("GET", ["api", "v1", "chat", "attachments", _]) => Some(false),
         ("GET", ["api", "v1", "avatars", _]) => Some(false),
+        ("POST", ["api", "v1", "voice", "speech"]) if kind == DeviceKind::Phone => Some(false),
         // The user judges the suggestions of a Bot on the phone as they do here.
         ("GET", ["api", "v1", "reviews"] | ["api", "v1", "reviews", _, "picture"]) if kind == DeviceKind::Phone => Some(false),
         ("PUT", ["api", "v1", "reviews", _]) if kind == DeviceKind::Phone => Some(false),
@@ -611,6 +612,10 @@ mod tests {
             assert!(may_ask(DeviceKind::Phone, &method, path).is_none(), "{path}");
         }
         let phone = |m: Method, p: &str| may_ask(DeviceKind::Phone, &m, p).is_some();
+        let speech = "/api/v1/voice/speech";
+        assert!(phone(Method::POST, speech) && !may(Method::POST, speech));
+        assert!(!phone(Method::GET, speech) && !phone(Method::PUT, speech));
+        assert!(!phone(Method::POST, "/api/v1/voice/settings"));
         assert!(phone(Method::POST, "/api/v1/chat/channels/bot:x/messages"));
         assert!(phone(Method::POST, "/api/v1/chat/channels/group:x/messages"));
         assert!(!may(Method::POST, "/api/v1/chat/channels/group:x/messages"), "a computer has its own groups");

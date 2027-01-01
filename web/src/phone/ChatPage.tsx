@@ -4,13 +4,15 @@ import { useI18n } from "@/lib/i18n";
 import { stepOf } from "@/lib/activity";
 import { cn } from "@/lib/utils";
 import type { ChatMessage, ChatRun } from "@/lib/types";
+import { ReadAloud } from "@/components/ReadAloud";
+import { replyWords, stopReading } from "@/lib/readAloud";
 import { BotCard } from "@/components/BotCard";
 import { MailDraftCard } from "@/components/MailDraftCard";
 import { SafeMarkdown } from "@/components/ai/message";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
-import { ask, channelOf, dropMail, fileOf, pick, say, sendMail, type Bot, type Chat, type Computer, type Draft } from "./link";
+import { ask, channelOf, dropMail, fileOf, phoneSpeech, pick, say, sendMail, type Bot, type Chat, type Computer, type Draft } from "./link";
 import { chatKey, draftOf, keepDraft, markRead } from "./store";
 import { Face, GroupFace, RunMark, awayWords, explain, shortTime, useRunWords } from "./parts";
 
@@ -36,6 +38,7 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
 }) {
   const { t, locale } = useI18n();
   const key = chatKey(computer.id, channel);
+  useEffect(() => stopReading, [key]);
   const chat = computer.chats[channel] ?? EMPTY;
   const bot = computer.bots.find((b) => channelOf(b) === channel);
   const group = bot?.kind === "group" ? bot : undefined;
@@ -72,6 +75,7 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
 
   const send = useCallback(
     async (draft: Draft, request: string) => {
+      stopReading();
       atEnd.current = true;
       const mine = (next: Partial<Sending>) => (all: Sending[]) => all.map((s) => (s.request === request ? { ...s, ...next } : s));
       setSending((all) => (all.some((s) => s.request === request) ? mine({ failed: false })(all) : [...all, { request, draft, failed: false, id: null }]));
@@ -330,6 +334,7 @@ function Message({ message, author, computer, runs, open, away, queued, onRun, o
           <SafeMarkdown text={message.content} />
         </div>
       </div>
+      <ReadAloud id={`chat-${message.id}`} text={replyWords(message)} phone={phoneSpeech(computer)} disabled={away} />
       {files}
       {message.cards?.map((card, n) => (
         <BotCard
@@ -342,6 +347,7 @@ function Message({ message, author, computer, runs, open, away, queued, onRun, o
           onTask={onRun}
           onAnswer={async (picks) => {
             try {
+              stopReading();
               await pick(computer, message.channel_id, { message: message.id, card: n, picks });
             } catch (err) {
               toast.error(explain(t, err));

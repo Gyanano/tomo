@@ -49,6 +49,8 @@ import type {
   UserSettings,
   CardPicks,
 } from "@/lib/types";
+import { ReadAloud, useReadReplies } from "@/components/ReadAloud";
+import { replyWords, stopReading } from "@/lib/readAloud";
 import { ApiError, dropMailDraft, sendChatMessage, sendMailDraft } from "@/lib/api";
 import { toast } from "@/components/ui/sonner";
 import { translateDriver, useI18n } from "@/lib/i18n";
@@ -535,6 +537,7 @@ export function ChatView({
   const latestHandlers: ChatRowHandlers = {
     onAnswerCard: async (message, card, picks) => {
       try {
+        stopReading();
         await sendChatMessage(token, message.channel_id, { card: { message: message.id, card, picks } });
       } catch (err) {
         const known = err instanceof ApiError && err.body === "answered";
@@ -552,7 +555,10 @@ export function ChatView({
     onPreviewImage: (src, filename, bytes) =>
       setPreviewModal({ label: filename, filename, bytes, kind: "image", src }),
     onRestoreContext,
-    onRetry: onRetryTurn,
+    onRetry: (channel) => {
+      stopReading();
+      onRetryTurn(channel);
+    },
   };
   const latestHandlersRef = useRef(latestHandlers);
   useLayoutEffect(() => {
@@ -591,6 +597,13 @@ export function ChatView({
     [chatState?.queued, channelId],
   );
   const lastMessage = messages[messages.length - 1];
+  useReadReplies(
+    `${channelId}:${activeRun?.id ?? ""}`,
+    !!settings?.auto_read && hasToken && !activeRun,
+    chatState ? `chat-${lastMessage?.id ?? "empty"}` : undefined,
+    lastMessage && lastMessage.role !== "user" && !lastMessage.system_event &&
+      classifyAssistantChatContent(lastMessage.content).kind === "normal" ? replyWords(lastMessage) : undefined,
+  );
   const lastIsShown = useIsShown(lastMessage);
   const openReviews = (chatState?.reviews ?? []).filter((r) => r.channel_id === channelId);
   const mailFault = (err: unknown) => {
@@ -940,6 +953,7 @@ export function ChatView({
     // Checked before the busy guards below, because `/stop` has to work during a reply.
     const native = attachments.length === 0 ? matchSlashCommand(rawDraft) : null;
     if (native) {
+      stopReading();
       runSlashCommand(native.command, native.argument);
       return;
     }
@@ -992,6 +1006,7 @@ export function ChatView({
       (max, m) => Math.max(max, m.id),
       0,
     );
+    stopReading();
     inFlightSendsRef.current.add(scopeKey);
     setOptimisticSends((prev) => ({
       ...prev,
@@ -2519,6 +2534,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 isUser ? stripAttachmentMarkers(message.content) : message.content
               }
             />
+            {!isUser && <ReadAloud id={`chat-${message.id}`} text={replyWords(message)} disabled={!hasToken} />}
           </MessageActions>
         )}
 

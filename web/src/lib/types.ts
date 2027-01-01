@@ -1929,6 +1929,8 @@ export interface GlobalSearchResponse {
 
 export interface UserSettings {
   language: LanguageSetting;
+  reading_voice?: "default" | "male" | "system";
+  auto_read?: boolean;
   theme: ThemeMode;
   editor: string;
   auto_open_diff: boolean;

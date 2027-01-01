@@ -150,9 +150,13 @@ import {
 } from "@/components/ui/alert-dialog";
 import { DriverOptions } from "./BotCreateDialogs";
 import { Tip } from "@/components/ui/tooltip";
+import { Label } from "@/components/ui/label";
+import { ReadAloud } from "@/components/ReadAloud";
+import { stopReading } from "@/lib/readAloud";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectTrigger,
   SelectValue,
@@ -1489,7 +1493,10 @@ export function SettingsDialog({
     if (!hasToken) return;
     setInstantKeys((prev) => [...prev, key]);
     try {
-      await onSave({ ...effectiveBaseline, [key]: value });
+      const saved = await onSave({ ...effectiveBaseline, [key]: value });
+      if (saved === false && (key === "reading_voice" || key === "auto_read")) {
+        setDraft((prev) => ({ ...prev, [key]: effectiveBaseline[key] }));
+      }
     } finally {
       setInstantKeys((prev) => {
         const at = prev.indexOf(key);
@@ -1811,6 +1818,42 @@ export function SettingsDialog({
                       </ToggleGroupItem>
                     ))}
                   </ToggleGroup>
+                </SettingRow>
+
+                <SettingRow label={t("voice.read")} description={t("voice.privacy")}>
+                  <div className="flex flex-col gap-3">
+                    <div className="flex items-center gap-2">
+                      <Select
+                        value={draft.reading_voice ?? "default"}
+                        disabled={!canEditServerFields || saving}
+                        onValueChange={(value) => {
+                          stopReading();
+                          void patchInstant("reading_voice", value as UserSettings["reading_voice"]);
+                        }}
+                      >
+                        <SelectTrigger aria-label={t("voice.choice")} className="min-w-36">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectGroup>
+                            <SelectItem value="default">{t("voice.default")}</SelectItem>
+                            <SelectItem value="male">{t("voice.male")}</SelectItem>
+                            <SelectItem value="system">{t("voice.system")}</SelectItem>
+                          </SelectGroup>
+                        </SelectContent>
+                      </Select>
+                      <ReadAloud id="preview" preview text={t("voice.sample")} disabled={!hasToken || saving} />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <Label htmlFor="auto-read">{t("voice.auto")}</Label>
+                      <Switch
+                        id="auto-read"
+                        disabled={!canEditServerFields || saving}
+                        checked={draft.auto_read ?? false}
+                        onCheckedChange={(value) => void patchInstant("auto_read", value)}
+                      />
+                    </div>
+                  </div>
                 </SettingRow>
 
                 <SettingRow

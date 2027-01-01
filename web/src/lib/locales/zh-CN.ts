@@ -1,6 +1,20 @@
 import type { Messages } from "./en";
 
 export const zhCN: Messages = {
+  "voice.read": "朗读",
+  "voice.choice": "音色",
+  "voice.default": "女声（默认）",
+  "voice.male": "男声",
+  "voice.system": "系统声音（离线）",
+  "voice.privacy": "默认女声和男声由微软在线合成，朗读的文字会发给微软。也可以选择系统自带的声音，完全离线。",
+  "voice.auto": "自动朗读新回答",
+  "voice.preview": "试听",
+  "voice.sample": "你好，我会用这个声音为你朗读回答。",
+  "voice.loading": "正在加载",
+  "voice.playing": "正在朗读",
+  "voice.stop": "停止朗读",
+  "voice.failed": "暂时无法朗读，请换个音色或检查声音设置。",
+
   // Common
   "common.none": "无",
   "common.unknown": "未知",
