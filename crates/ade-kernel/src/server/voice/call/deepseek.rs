@@ -158,16 +158,19 @@ impl DeepSeek {
 
     pub(super) fn speak<'a>(&'a self, voice: &'static str, mut text: Feed<'a, String>) -> Feed<'a, Output> {
         Box::pin(async_stream::try_stream! {
-            let first = text.next().await.ok_or(SERVICE)??;
             let url = format!("{}/v1/tools/tts?voice_id={voice}&format=pcm", self.base.replacen("http","ws",1));
             let mut req = url.into_client_request().map_err(|_| SERVICE)?;
             let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", self.key)).map_err(|_| "invalid_key")?;
             auth.set_sensitive(true);
             req.headers_mut().insert(header::AUTHORIZATION, auth);
-            let dial = tokio_tungstenite::connect_async(req);
-            let (mut ws, _) = tokio::time::timeout(Duration::from_secs(30), dial).await.map_err(|_| NETWORK)?.map_err(|e| match e {
-                Error::Http(r) => status(r.status().as_u16()), _ => NETWORK,
-            })?;
+            // Overlap the handshake with model startup. Interrupt still drops both futures.
+            let dial = async {
+                tokio::time::timeout(Duration::from_secs(30), tokio_tungstenite::connect_async(req))
+                    .await.map_err(|_| NETWORK)?.map_err(|e| match e {
+                        Error::Http(r) => status(r.status().as_u16()), _ => NETWORK,
+                    })
+            };
+            let (first, (mut ws, _)) = tokio::try_join!(async { text.next().await.ok_or(SERVICE)? }, dial)?;
             ws.send(text_frame(&first)).await.map_err(|_| NETWORK)?;
             yield Output::Words(first);
             let (mut finished, mut heard) = (false, false);

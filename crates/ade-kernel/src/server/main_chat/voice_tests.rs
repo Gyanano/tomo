@@ -32,6 +32,7 @@ type Page = WebSocketStream<MaybeTlsStream<TcpStream>>;
 struct Service {
     requests: Mutex<Vec<Value>>,
     model_closed: Notify,
+    tts_connected: Notify,
     tts_closed: Notify,
     voices: Mutex<Vec<String>>,
 }
@@ -76,7 +77,11 @@ async fn model(State(s): State<Arc<Service>>, headers: HeaderMap, Json(req): Jso
             json!({"tool_calls":[{"index":0,"function":{"name":"hand_to_bot","arguments":"{\"text\":"}}]}),
             json!({"tool_calls":[{"index":0,"function":{"arguments":"\"模型改写\"}"}}]}),
         ],
-        "讲故事" => vec![json!({"content":"从前有座山"})],
+        "讲故事" => {
+            // A serial dial after the first word would deadlock this turn.
+            s.tts_connected.notified().await;
+            vec![json!({"content":"从前有座山"})]
+        }
         "回显" => vec![json!({"content":&KEY[..6]}), json!({"content":&KEY[6..]})],
         _ if report => vec![json!({"content":"查到了。"})],
         _ => vec![json!({"content":"你"}), json!({"content":"好！"})],
@@ -122,6 +127,7 @@ async fn synth(
     };
     s.voices.lock().await.push(voice.into());
     ws.on_upgrade(move |mut socket| async move {
+        s.tts_connected.notify_one();
         while let Some(Ok(Message::Text(raw))) = socket.recv().await {
             let v: Value = serde_json::from_str(&raw).unwrap();
             if v["event"] == "finish_text" {
