@@ -263,14 +263,16 @@ async fn supervised_process_tree_kills_child_and_grandchild() {
         proxy_env_overrides: BTreeMap::new(),
     };
     let mut proc = SupervisedProcess::spawn(&sb.prepare(&spec).unwrap()).unwrap();
-    // Wait briefly until grandchild writes its PID
-    for _ in 0..25 {
-        if pid_file.exists() {
+    // The file is there a moment before the PID is in it.
+    let mut found = None;
+    for _ in 0..250 {
+        found = std::fs::read_to_string(&pid_file).ok().and_then(|text| text.trim().parse::<i32>().ok());
+        if found.is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let gc_pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    let gc_pid = found.expect("the grandchild starts");
     let state = proc.terminate_and_confirm(Duration::from_millis(200)).await;
     assert_eq!(state, ProcessState::Stopped);
 

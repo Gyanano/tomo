@@ -63,6 +63,8 @@ pub(crate) struct AcpTurn {
     /// Answer to `initialize`.
     about: Value,
     signing_in: bool,
+    /// Number of the request that has no answer yet. They go out one at a time.
+    waiting: u64,
     /// The engine did or said something.
     active: bool,
 }
@@ -95,6 +97,7 @@ impl AcpTurn {
             extras,
             about: Value::Null,
             signing_in: false,
+            waiting: 0,
             active: false,
         };
         turn.request(INITIALIZE, "initialize", initialize());
@@ -102,6 +105,7 @@ impl AcpTurn {
     }
 
     fn request(&mut self, id: u64, method: &str, params: Value) {
+        self.waiting = id;
         self.out.push(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string());
     }
 
@@ -354,8 +358,10 @@ impl TurnStreamParser for AcpTurn {
                 self.updated(&message["params"]["update"], &mut events);
             }
             (Some(_), None) => {}
+            // Grok Build also sends answers to requests of its own.
+            (None, id) if id.and_then(Value::as_u64) != Some(self.waiting) || self.done => {}
             (None, _) => {
-                let id = message["id"].as_u64().unwrap_or(0);
+                let id = self.waiting;
                 let error = &message["error"];
                 // A refused model or effort is no reason to do nothing.
                 if error.is_object() && id >= CHOICE {
@@ -513,6 +519,20 @@ mod tests {
         let mut t = engine(Value::Null);
         t.push_line(&ready("other"));
         assert!(wants_sign_in(&t.push_line(refused).1));
+    }
+
+    #[test]
+    fn answers_to_others_are_left_alone() {
+        let mut t = engine(Value::Null);
+        for line in [READY, r#"{"id":2,"result":{"sessionId":"s"}}"#] {
+            t.push_line(line);
+        }
+        assert_eq!(sent(&mut t).last().unwrap()["method"], "session/prompt");
+        for stranger in [r#"{"id":"skills-reload","result":{}}"#, r#"{"id":2,"result":{}}"#, r#"{"id":99,"error":{"message":"no"}}"#] {
+            assert!(t.push_line(stranger).1.is_empty());
+        }
+        assert!(sent(&mut t).is_empty(), "the prompt goes out once");
+        assert!(t.keeps_stdin());
     }
 
     #[test]

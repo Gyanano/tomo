@@ -133,6 +133,7 @@ require("readline").createInterface({ input: process.stdin }).on("line", async (
     return send({ id, result: { sessionId: "acp-1" } });
   }
   if (method === "session/prompt") {
+    send({ id: "skills-reload", result: {} });
     const text = await ask(params.prompt[0].text);
     send({ method: "session/update", params: { sessionId: "acp-1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
     send({ id, result: { stopReason: "end_turn" } });

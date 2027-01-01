@@ -1,5 +1,5 @@
 [
-  { "id": "grok", "name": "Grok Build", "vendor": "xAI", "bins": ["grok"], "args": ["agent", "stdio"], "folders": ["grok"], "login": "grok login", "auth": ["cached_token", "xai.api_key"] },
+  { "id": "grok", "name": "Grok Build", "vendor": "xAI", "bins": ["grok"], "args": ["agent", "stdio"], "folders": ["grok"], "login": "grok login", "auth": ["cached_token", "xai.api_key"], "tested": true },
   { "id": "kimi", "name": "Kimi Code", "vendor": "Moonshot", "bins": ["kimi"], "args": ["acp"], "folders": ["kimi-code", "kimi"], "login": "kimi login" },
   { "id": "qwen", "name": "Qwen Code", "vendor": "Alibaba", "bins": ["qwen"], "args": ["--acp"], "folders": ["qwen"], "login": "qwen" },
   { "id": "codebuddy", "name": "CodeBuddy", "vendor": "Tencent", "bins": ["codebuddy", "cbc"], "args": ["--acp"], "folders": ["codebuddy"], "login": "codebuddy" },
