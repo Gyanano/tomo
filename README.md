@@ -21,6 +21,7 @@
   <img alt="React 19" src="https://img.shields.io/badge/React-19-black?style=flat-square&logo=react" />
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-strict-black?style=flat-square&logo=typescript" />
   <img alt="Formal Verification" src="https://img.shields.io/badge/verified-Lean%204%20%C2%B7%20TLA%2B%20%C2%B7%20Quint%20%C2%B7%20Kani-black?style=flat-square" />
+  <a href="https://m8ven.ai/mcp/gyanano-tomo-ehcfxe?s=readme"><img alt="M8ven Score" src="https://m8ven.ai/badge/mcp/gyanano-tomo-ehcfxe?v=7442a7311a541051b5a49a3ab32684b7" /></a>
 </p>
 
 <p align="center">
