@@ -300,6 +300,8 @@ function checkTauriCsp() {
     if (!csp.includes("frame-ancestors 'none'")) problem("app.security.csp must include \"frame-ancestors 'none'\"");
     if (csp.includes("'unsafe-eval'")) problem("app.security.csp must NOT include 'unsafe-eval'");
     if (/\bblob:/.test(csp)) problem("app.security.csp must NOT include blob:");
+    const frames = /frame-src ([^;]*)/.exec(csp)?.[1].trim();
+    if (frames !== undefined && frames !== "http://127.0.0.1:*") problem("app.security.csp may only frame pages of this computer");
     if (/https:\/\//i.test(csp)) problem("app.security.csp must NOT include https:// origins");
   }
 }

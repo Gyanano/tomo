@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::main_chat::{self, results_of_run};
 use super::code::{self, Range, Reversed};
 use super::improve;
+use super::preview::{self, Site};
 use super::parcels::{Item, Parcels};
 use super::{now_ms, parcels_of, result_key, AppState};
 use crate::multi_repo::RepoPool;
@@ -459,6 +460,51 @@ pub(super) async fn bytes(pool: &RepoPool, source: Source, which: Which, limit: 
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(bytes))
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Preview {
+    #[serde(flatten)]
+    target: Target,
+    #[serde(flatten)]
+    which: Which,
+}
+
+/// Opens a page or a film of a result so that the app can show it in place.
+pub(crate) async fn preview(
+    State(pool): State<RepoPool>,
+    headers: HeaderMap,
+    Json(req): Json<Preview>,
+) -> Result<Json<serde_json::Value>, HttpError> {
+    crate::multi_repo::verify_pool_arbiter_request(&headers, &pool)?;
+    let source = source(&pool, &req.target).await?;
+    let kept = parcels_of(&pool.settings_path);
+    let missing = || (StatusCode::NOT_FOUND, "the file is not here".to_string());
+    let found = tokio::task::spawn_blocking(move || -> Result<(Site, Option<String>), HttpError> {
+        if let Some(n) = req.which.file {
+            let all = kept.list(&source.key);
+            let start = all.get(n).ok_or_else(missing)?.name.clone();
+            let files: Vec<(String, PathBuf)> =
+                all.iter().filter_map(|i| Some((i.name.clone(), kept.result(&source.key, i)?))).collect();
+            let path = files.iter().find(|(name, _)| *name == start).ok_or_else(missing)?.1.clone();
+            let page = (kind(&start) == "html").then(|| std::fs::read(path).ok()).flatten();
+            return Ok((Site::Files { files, start }, page.map(|p| String::from_utf8_lossy(&p).into_owned())));
+        }
+        let start = req.which.path.ok_or_else(missing)?;
+        let (repo, base, head) = commits(&source, &read(&kept, &source.key)).ok_or_else(missing)?;
+        if !changed(&repo, &base, &head).iter().any(|c| c.path == start && c.change != "deleted") {
+            return Err(missing());
+        }
+        let text = || git_stdout(&repo, GitOpClass::ReadOnly, &["cat-file", "blob", &format!("{head}:{start}")]).ok();
+        let page = (kind(&start) == "html").then(text).flatten();
+        Ok((Site::Tree { repo, commit: head, start }, page))
+    });
+    let (site, page) = found.await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+    if page.is_some_and(|p| preview::needs_build(&p)) {
+        return Ok(Json(serde_json::json!({ "needs_build": true })));
+    }
+    let url = preview::open(site).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    Ok(Json(serde_json::json!({ "url": url })))
 }
 
 /// How far taking the work of a task out of the default branch is.

@@ -51,7 +51,7 @@ async fn question(pool: &RepoPool, run: u64) -> Option<Value> {
 }
 
 /// Open tasks, with what they ask, and planned ones.
-pub(super) async fn tasks(pool: &RepoPool, all: &Value, plans: &Value) -> Value {
+pub(in crate::server::main_chat) async fn tasks(pool: &RepoPool, all: &Value, plans: &Value) -> Value {
     let mut open = Vec::new();
     for run in all.as_object().into_iter().flat_map(|runs| runs.values()) {
         let status = run["status"].as_str().unwrap_or_default();

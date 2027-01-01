@@ -223,6 +223,28 @@ async fn a_task_gets_the_words_since_the_last_task() {
 }
 
 #[tokio::test]
+async fn the_computer_tells_what_a_bot_said_until_the_user_answers() {
+    let f = fixture().await;
+    let add = async |role: ChatRole, text: &str, runs: Vec<u64>| {
+        let mut data = f.pool.main_chats.data.lock().await;
+        let store = f.pool.main_chats.chat(&mut data, "bot:bot-a").unwrap();
+        let bot = (role == ChatRole::Bot).then(|| "bot-a".to_string());
+        let said = store.append_message(
+            "bot:bot-a".to_string(), role, bot, "x".to_string(), text.to_string(), 1, None, Vec::new(), Vec::new(), false,
+        );
+        store.get_message_mut(said.id).unwrap().runs = runs;
+    };
+    add(ChatRole::Bot, "**做好了**，看一下。\n\n细节很多。", Vec::new()).await;
+    let rings = desk::rings(&f.pool).await;
+    assert_eq!(rings.len(), 1, "{rings:?}");
+    assert_eq!((rings[0].about, rings[0].text.as_str()), (desk::About::Said, "做好了，看一下。"));
+    add(ChatRole::User, "好", Vec::new()).await;
+    assert!(desk::rings(&f.pool).await.is_empty());
+    add(ChatRole::Bot, "开始做了。", vec![7]).await;
+    assert!(desk::rings(&f.pool).await.is_empty(), "the task itself is told about");
+}
+
+#[tokio::test]
 async fn a_click_on_a_card_is_a_message_of_the_user() {
     let f = fixture().await;
     let tools = f.tools(TrustLevel::InternalDerived);

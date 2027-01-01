@@ -197,7 +197,6 @@ import { PanoramaView } from "@/components/PanoramaView";
 import { TimelineView } from "@/components/TimelineView";
 import { RunFiles } from "@/components/RunFiles";
 import { ItemResult, RunResult } from "@/components/ResultBadge";
-import { runStatusText } from "@/components/RunCard";
 import { ResultPanel } from "@/components/ResultPanel";
 import { ResultsContext, runTarget, sameTask, type ResultTarget } from "@/lib/results";
 import { CommandPalette } from "@/components/CommandPalette";
@@ -1303,43 +1302,6 @@ export function App() {
   );
   const blockingAttentionCount = blockingAttentionItems.length;
 
-  // Tells about a task that ended while the user looked elsewhere. The one above only knows the
-  // open project, so a task of another project that needs the user is told here as well.
-  const runStatusRef = useRef<Map<number, string> | null>(null);
-  useEffect(() => {
-    if (!nearState) return;
-    const runs = Object.values(nearState.runs ?? {});
-    const before = runStatusRef.current;
-    runStatusRef.current = new Map(runs.map((run) => [run.id, run.status]));
-    if (!before || !isTauri || document.hasFocus()) return;
-    for (const run of runs) {
-      if (before.get(run.id) !== "working" || run.status === "working") continue;
-      // The device that gave the task tells about it.
-      if (run.status === "stopped" || run.ordered_by) continue;
-      if (run.status === "needs_you" && run.repo_path === views?.repo_path) continue;
-      void sendDesktopNotification(runStatusText(run, t), run.title);
-    }
-  }, [isTauri, nearState, t, views?.repo_path]);
-  // While the window is put away, an answer would go unnoticed.
-  const lastMessageRef = useRef<Map<string, number> | null>(null);
-  useEffect(() => {
-    if (!nearState) return;
-    const last = Object.entries(nearState.messages ?? {}).flatMap(([channel, all]) => {
-      const message = all.at(-1);
-      return message ? [[channel, message] as const] : [];
-    });
-    const before = lastMessageRef.current;
-    lastMessageRef.current = new Map(last.map(([channel, message]) => [channel, message.id]));
-    if (!before || !isTauri || document.visibilityState === "visible") return;
-    for (const [channel, message] of last) {
-      if (message.role === "user" || message.system_event || message.id <= (before.get(channel) ?? 0)) continue;
-      // A task that ended was told about already.
-      if (message.runs?.length) continue;
-      const text = stripMarkdown(message.content.trim().split("\n\n")[0] ?? "");
-      if (text) void sendDesktopNotification(message.author_name, text);
-    }
-  }, [isTauri, nearState]);
-
   // Counts tasks, like the member badges do, plus requests that belong to no listed task.
   const pendingHumanCount = useMemo(() => {
     const workItemIds = new Set(threads.map((th) => th.workItemId));
@@ -1379,8 +1341,12 @@ export function App() {
       seenBlockingKeysRef.current = currentKeys;
       return;
     }
+    // The app itself tells about the tasks of the chats, also while this page sleeps.
+    const ofChats = new Set(Object.values(nearState?.runs ?? {}).map((run) => run.attempt_id));
     const newlyAdded = blockingAttentionItems.filter(
-      (item) => !seenBlockingKeysRef.current.has(item.attention.dedupe_key),
+      ({ attention }) =>
+        !seenBlockingKeysRef.current.has(attention.dedupe_key) &&
+        !(attention.attempt_id !== undefined && ofChats.has(attention.attempt_id)),
     );
     for (const k of currentKeys) seenBlockingKeysRef.current.add(k);
     if (isTauri && newlyAdded.length > 0 && !document.hasFocus()) {
@@ -1394,7 +1360,7 @@ export function App() {
             });
       void sendDesktopNotification(t("desktop.blockingNotificationTitle"), body);
     }
-  }, [isTauri, views, blockingAttentionItems, t]);
+  }, [isTauri, views, nearState, blockingAttentionItems, t]);
 
   const handleSaveSettings = useCallback(
     async (next: UserSettings): Promise<boolean> => {

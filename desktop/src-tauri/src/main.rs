@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -1442,11 +1443,45 @@ fn open_external_link(target: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn send_desktop_notification(
-    #[allow(unused_variables)] app: AppHandle,
-    title: String,
-    body: String,
-) -> Result<(), String> {
+fn send_desktop_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    notify(&app, title, body)
+}
+
+/// Tells the user what needs them, what ended and, while the window is away, what a Bot said.
+async fn watch_for_news(app: AppHandle, pool: RepoPool) {
+    use ade_kernel::server::desk::{self, About};
+    let mut changes = desk::changes(&pool);
+    let mut seen: BTreeSet<String> = desk::rings(&pool).await.into_iter().map(|r| r.key).collect();
+    loop {
+        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = changes.recv().await {
+            return;
+        }
+        // Several changes often come at once.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        while changes.try_recv().is_ok() {}
+        let mut rings = desk::rings(&pool).await;
+        if rings.iter().any(|r| !seen.contains(&r.key)) {
+            // Between its last turn and the merge, a task looks for a moment as if it waited.
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let still: BTreeSet<String> = desk::rings(&pool).await.into_iter().map(|r| r.key).collect();
+            rings.retain(|r| still.contains(&r.key));
+        }
+        let window = app.get_webview_window("main");
+        let focused = window.as_ref().is_some_and(|w| w.is_focused().unwrap_or(false));
+        let away = window.as_ref().is_none_or(|w| !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false));
+        let now: BTreeSet<String> = rings.iter().map(|r| r.key.clone()).collect();
+        for ring in rings.into_iter().filter(|r| !seen.contains(&r.key)) {
+            if !focused && (away || ring.about != About::Said) {
+                if let Err(e) = notify(&app, ring.title, ring.text) {
+                    tracing::warn!("a notification was not shown: {e}");
+                }
+            }
+        }
+        seen = now;
+    }
+}
+
+fn notify(#[allow(unused_variables)] app: &AppHandle, title: String, body: String) -> Result<(), String> {
     let safe_title: String = title.chars().take(120).collect();
     let safe_body: String = body.chars().take(320).collect();
     #[cfg(target_os = "macos")]
@@ -1549,6 +1584,7 @@ fn main() {
             let recent_lock = recent_lock.clone();
             let is_exiting = is_exiting.clone();
             move |_app| {
+                let app = _app.handle().clone();
                 #[cfg(windows)]
                 tray::add(_app.handle())?;
                 let server_state = server_state.clone();
@@ -1565,6 +1601,14 @@ fn main() {
                     .await
                     {
                         tracing::warn!("eager global workbench daemon boot skipped: {err}");
+                    }
+                    // Opening a project may also be what starts it.
+                    loop {
+                        let pool = server_state.lock().await.as_ref().map(|d| d.pool.clone());
+                        if let Some(pool) = pool {
+                            return watch_for_news(app, pool).await;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     }
                 });
                 Ok(())

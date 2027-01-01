@@ -22,6 +22,7 @@ import {
   fetchResult,
   fetchResultContent,
   openResultFile,
+  previewResult,
   runFileAction,
   undoResult,
 } from "@/lib/api";
@@ -36,6 +37,7 @@ import {
   type ResultTarget,
 } from "@/lib/results";
 import { cn } from "@/lib/utils";
+import { MediaPreview, PagePreview } from "@/components/PagePreview";
 import { GoalTries, RunProgress } from "@/components/RunProgress";
 import { DiffViewer } from "@/components/DiffViewer";
 import { SafeMarkdown } from "@/components/ai/message";
@@ -52,7 +54,9 @@ const MAX_TEXT = 200_000;
 const MAX_ROWS = 201;
 
 /** Kinds that can be shown here. The others open in the program for their type. */
-const VIEWABLE: ReadonlySet<ResultFileKind> = new Set(["image", "markdown", "table", "text"]);
+const VIEWABLE: ReadonlySet<ResultFileKind> = new Set(["image", "markdown", "table", "text", "html", "video", "audio"]);
+/** These come in parts, so their size does not matter. */
+const STREAMED: ReadonlySet<ResultFileKind> = new Set(["video", "audio"]);
 
 type Which = { file: number } | { path: string };
 
@@ -211,7 +215,7 @@ function FileRow({ target, which, name, note, kind, preview, here, first, token,
   disabled: boolean;
 }) {
   const { t } = useI18n();
-  const viewable = here && preview && VIEWABLE.has(kind);
+  const viewable = here && (preview || STREAMED.has(kind)) && VIEWABLE.has(kind);
   const [open, setOpen] = useState(first);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -306,7 +310,13 @@ function FileRow({ target, which, name, note, kind, preview, here, first, token,
       </div>
       {viewable && open && (
         <div className="border-t border-border/60">
-          <Preview target={target} which={which} name={name} kind={kind} token={token} />
+          {kind === "html" ? (
+            <PagePreview key={target.version} name={name} load={() => previewResult(token, target, which)} />
+          ) : STREAMED.has(kind) ? (
+            <MediaPreview key={target.version} name={name} sound={kind === "audio"} load={() => previewResult(token, target, which)} />
+          ) : (
+            <Preview target={target} which={which} name={name} kind={kind} token={token} />
+          )}
         </div>
       )}
     </li>

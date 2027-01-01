@@ -1243,7 +1243,7 @@ fn percent_decode_strict(input: &str, plus_as_space: bool) -> Result<String, Str
     String::from_utf8(out).map_err(|_| "invalid UTF-8 in percent-encoded value".to_string())
 }
 
-fn percent_decode(input: &str) -> Result<String, String> {
+pub(crate) fn percent_decode(input: &str) -> Result<String, String> {
     percent_decode_strict(input, true)
 }
 
@@ -1867,6 +1867,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route("/api/v1/chat/runs/{id}/files/{n}", post(main_chat::use_file))
         .route("/api/v1/results", get(results::show).post(results::open))
         .route("/api/v1/results/content", get(results::content))
+        .route("/api/v1/results/preview", post(results::preview))
         .route("/api/v1/results/undo", post(results::undo))
         .route("/api/v1/plugins", get(plugins::list))
         .route("/api/v1/plugins/look", post(plugins::look))

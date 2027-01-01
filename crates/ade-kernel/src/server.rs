@@ -11,11 +11,13 @@ mod integration_sync;
 mod interruption;
 #[doc(hidden)]
 pub(crate) mod main_chat;
+pub use main_chat::desk;
 pub mod merge_api;
 mod outcome;
 mod panorama;
 mod parcels;
 pub(crate) mod plugins;
+mod preview;
 mod presets;
 pub(crate) mod results;
 pub(crate) mod reviews;
@@ -1868,7 +1870,7 @@ async fn serve_index(State(state): State<AppState>) -> Response {
     let nonce = generate_csp_nonce();
     let html = INDEX_HTML.replace("__ADE_NONCE__", &nonce);
     let csp = format!(
-        "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{0} ws://localhost:{0}; img-src 'self' data:; font-src 'none'; frame-ancestors 'none'",
+        "default-src 'none'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{0} ws://localhost:{0}; img-src 'self' data:; media-src http://127.0.0.1:*; frame-src http://127.0.0.1:*; font-src 'none'; frame-ancestors 'none'",
         state.bound_port
     );
     let mut resp = Html(html).into_response();

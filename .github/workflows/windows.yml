@@ -131,6 +131,7 @@ jobs:
           [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
           [DllImport("user32.dll")] public static extern void mouse_event(int f, int x, int y, int d, int e);
           [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr w, int how);
+          [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr w);
           "@ -Name Win -Namespace Test
           function Click($x, $y) {
             [Test.Win]::SetCursorPos($x, $y) | Out-Null
@@ -156,18 +157,19 @@ jobs:
           Get-Content "$HOME\.tomo\logs\tomo.log" -Tail 20
           if ($all.Count -ne 1) { throw "$($all.Count) copies of Tomo run" }
           # A closed window only goes away. The Bots and the phone go on.
+          $window = $all[0].MainWindowHandle
           $all[0].CloseMainWindow() | Out-Null
           Start-Sleep 6
           Shot away
           $left = @(Get-Process Tomo -ErrorAction SilentlyContinue)
           if ($left.Count -ne 1 -or $left[0].Id -ne $all[0].Id) { throw "Tomo ended with its window" }
-          if ($left[0].MainWindowHandle -ne 0) { throw "the window is still there" }
+          if ([Test.Win]::IsWindowVisible($window)) { throw "the window is still there" }
           if (-not (Get-NetTCPConnection -State Listen | ? { $_.OwningProcess -eq $left[0].Id })) { throw "the server of Tomo is gone" }
           Start-Process $exe
           Start-Sleep 5
           Shot back
           $left = @(Get-Process Tomo)
-          if ($left.Count -ne 1 -or $left[0].MainWindowHandle -eq 0) { throw "the window did not come back" }
+          if ($left.Count -ne 1 -or -not [Test.Win]::IsWindowVisible($window)) { throw "the window did not come back" }
           Stop-Process -Id $left[0].Id
           Start-Sleep 5
           # A computer without Git.

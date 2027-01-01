@@ -7,7 +7,7 @@
 
 mod link;
 pub(super) mod orders;
-mod phone;
+pub(super) mod phone;
 mod serve;
 mod tls;
 

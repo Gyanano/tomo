@@ -1588,6 +1588,16 @@ export async function fetchResultContent(
   return getBytes(`/api/v1/results/content?${query}`, token, signal);
 }
 
+/** Opens a page or a film of a result at an address of its own, to show it here. */
+export function previewResult(
+  token: string | null,
+  of: ResultOf,
+  which: { file: number } | { path: string },
+): Promise<{ url?: string; needs_build?: boolean }> {
+  const { run, repo, item } = of;
+  return postJson("/api/v1/results/preview", token, { ...(run !== undefined ? { run } : { repo, item }), ...which }, null);
+}
+
 /** Opens a file of a result with the program for its type, or shows it in its folder. */
 export function openResultFile(
   token: string | null,

@@ -6,6 +6,7 @@
 
 mod cards;
 pub(crate) mod context;
+pub mod desk;
 pub(crate) mod devices;
 pub(crate) mod first_run;
 pub(crate) mod history;
