@@ -124,7 +124,7 @@ fn parse_claude(text: &str) -> Option<ClaudeReport> {
     (out.window > 0 && out.messages + out.rows.len() as u64 > 0).then_some(out)
 }
 
-/// Tokens of what is visible in the chat, and of what TOMO adds to it.
+/// Tokens of what is visible in the chat, and of what Tomo adds to it.
 struct Known {
     tomo: u64,
     mine: u64,
@@ -255,6 +255,7 @@ async fn ask_claude(
             via: None,
             touched: Arc::default(),
             outside: Arc::default(),
+            asked: Vec::new(),
         },
         cancel: &AtomicBool::new(false),
         channel_id,

@@ -18,7 +18,7 @@ if [ ! -f "$TOMO_PHONE_KEYS" ]; then
   mkdir -p "$dir" && chmod 700 "$dir"
   word="$(openssl rand -hex 24)"
   keytool -genkeypair -keystore "$dir/tomo.jks" -storepass "$word" -keypass "$word" -alias tomo \
-    -keyalg RSA -keysize 3072 -validity 20000 -dname "CN=TOMO" >/dev/null 2>&1
+    -keyalg RSA -keysize 3072 -validity 20000 -dname "CN=Tomo" >/dev/null 2>&1
   (umask 077 && printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=tomo\nkeyPassword=%s\n' "$dir/tomo.jks" "$word" "$word" > "$TOMO_PHONE_KEYS")
   echo "made a new key in $dir"
 fi
@@ -26,5 +26,5 @@ pnpm --dir web run build:phone
 (cd mobile && pnpm install --frozen-lockfile && pnpm tauri android build --apk --target aarch64)
 version="$(sed -n 's/^version = "\(.*\)"/\1/p' mobile/src-tauri/Cargo.toml | head -1)"
 mkdir -p "$OUT"
-cp mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "$OUT/TOMO-$version-android.apk"
-(cd "$OUT" && shasum -a 256 "TOMO-$version-android.apk")
+cp mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "$OUT/Tomo-$version-android.apk"
+(cd "$OUT" && shasum -a 256 "Tomo-$version-android.apk")

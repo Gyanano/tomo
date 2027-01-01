@@ -2,5 +2,5 @@
   "name": "ui-review",
   "version": "1.0.0",
   "description": "Bots look at an interface and hand in suggestions with a before, an after and a reason. You accept or ignore each one, and a task carries out what you accepted.",
-  "author": { "name": "TOMO" }
+  "author": { "name": "Tomo" }
 }

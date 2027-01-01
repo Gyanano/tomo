@@ -107,7 +107,7 @@ jobs:
       - run: pnpm --dir desktop install && pnpm --dir desktop exec tauri build
       - uses: actions/upload-artifact@v4
         with:
-          name: TOMO-windows-x64
+          name: Tomo-windows-x64
           path: desktop/src-tauri/target/release/bundle/nsis/*.exe
           if-no-files-found: error
       - name: Install and start the app
@@ -115,7 +115,7 @@ jobs:
         run: |
           $setup = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis/*.exe
           Start-Process $setup /S -Wait
-          $exe = "$env:LOCALAPPDATA\TOMO\TOMO.exe"
+          $exe = "$env:LOCALAPPDATA\Tomo\Tomo.exe"
           Get-ChildItem (Split-Path $exe) | Format-Table Name, Length
           Start-Process $exe
           Start-Sleep 20
@@ -138,7 +138,7 @@ jobs:
             Start-Sleep 2
           }
           function Press($keys) { [Windows.Forms.SendKeys]::SendWait($keys); Start-Sleep 2 }
-          [Test.Win]::ShowWindow((Get-Process TOMO)[0].MainWindowHandle, 3) | Out-Null
+          [Test.Win]::ShowWindow((Get-Process Tomo)[0].MainWindowHandle, 3) | Out-Null
           Start-Sleep 2
           Shot maximized
           Click 985 48
@@ -150,20 +150,20 @@ jobs:
           Shot settings
           Start-Process $exe
           Start-Sleep 4
-          $all = @(Get-Process TOMO)
+          $all = @(Get-Process Tomo)
           "windows: " + ($all | % { $_.MainWindowTitle + " " + $_.MainWindowHandle })
           "ports: " + ((Get-NetTCPConnection -State Listen | ? { $all.Id -contains $_.OwningProcess } | % { $_.LocalAddress + ":" + $_.LocalPort }) -join " ")
           Get-Content "$HOME\.tomo\logs\tomo.log" -Tail 20
-          if ($all.Count -ne 1) { throw "$($all.Count) copies of TOMO run" }
+          if ($all.Count -ne 1) { throw "$($all.Count) copies of Tomo run" }
           $all[0].CloseMainWindow() | Out-Null
           Start-Sleep 10
-          if (Get-Process TOMO -ErrorAction SilentlyContinue) { throw "TOMO still runs after its window was closed" }
+          if (Get-Process Tomo -ErrorAction SilentlyContinue) { throw "Tomo still runs after its window was closed" }
           # A computer without Git.
           Rename-Item "$env:ProgramFiles\Git" Git-away
           Start-Process $exe
           Start-Sleep 12
           Shot no-git
-          Stop-Process -Name TOMO
+          Stop-Process -Name Tomo
           Rename-Item "$env:ProgramFiles\Git-away" Git
       - uses: actions/upload-artifact@v4
         if: always()

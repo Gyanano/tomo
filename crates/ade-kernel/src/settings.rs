@@ -252,7 +252,7 @@ pub struct BotProfile {
     pub reasoning_effort: String,
     #[serde(default)]
     pub soft_context_budget: Option<u64>,
-    /// Built-in TOMO platform skills switched off for this bot. Empty means all are on.
+    /// Built-in Tomo platform skills switched off for this bot. Empty means all are on.
     #[serde(default)]
     pub disabled_builtin_skills: Vec<String>,
 }
@@ -573,7 +573,7 @@ pub struct UserSettings {
     /// Programs of the engines that speak the Agent Client Protocol, where the user set one.
     #[serde(default)]
     pub engine_bins: BTreeMap<String, String>,
-    /// Folders of the projects whose default branch TOMO pushes to `origin` after a merge.
+    /// Folders of the projects whose default branch Tomo pushes to `origin` after a merge.
     #[serde(default)]
     pub push_projects: Vec<String>,
     /// Model and effort of an engine for Bots that choose none. Empty leaves it to the engine.
@@ -684,7 +684,7 @@ fn validate_fallback(fallback: &FallbackSettings) -> Result<(), String> {
     Ok(())
 }
 
-/// How much TOMO steers a turn. By default the harness runs the task on its own; TOMO stops it
+/// How much Tomo steers a turn. By default the harness runs the task on its own; Tomo stops it
 /// only when it is stuck, then checks and merges the result.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -920,7 +920,7 @@ pub fn first_bot(chinese: bool) -> BotProfile {
     let (role, persona) = if chinese { ("总管", FIRST_PERSONA_ZH) } else { ("Steward", FIRST_PERSONA_EN) };
     BotProfile {
         id: FIRST_BOT.to_string(),
-        name: "TOMO".to_string(),
+        name: "Tomo".to_string(),
         role: role.to_string(),
         avatar: "kit:chalk:none:none:none:none".to_string(),
         driver: "claude".to_string(),
@@ -1648,13 +1648,13 @@ fn reject_symlinked_dedicated_base(parent: &Path) -> Result<(), String> {
                 if let Ok(meta) = std::fs::symlink_metadata(base) {
                     if meta.file_type().is_symlink() {
                         return Err(format!(
-                            "refusing to use symbolic link as TOMO home directory '{}'",
+                            "refusing to use symbolic link as Tomo home directory '{}'",
                             base.display()
                         ));
                     }
                     if !meta.is_dir() {
                         return Err(format!(
-                            "TOMO home path '{}' is not a directory",
+                            "Tomo home path '{}' is not a directory",
                             base.display()
                         ));
                     }
@@ -2878,19 +2878,19 @@ pub(crate) fn open_verified_dir_fd(dir: &Path) -> Result<std::os::fd::OwnedFd, S
                 )
                 .map_err(|e| {
                     format!(
-                        "refusing symlinked or invalid TOMO home directory '{}': {e}",
+                        "refusing symlinked or invalid Tomo home directory '{}': {e}",
                         base.display()
                     )
                 })?;
                 let base_stat = fstat(&base_fd).map_err(|e| {
                     format!(
-                        "failed to fstat TOMO home directory '{}': {e}",
+                        "failed to fstat Tomo home directory '{}': {e}",
                         base.display()
                     )
                 })?;
                 if !SFlag::from_bits_truncate(base_stat.st_mode).contains(SFlag::S_IFDIR) {
                     return Err(format!(
-                        "TOMO home path '{}' is not a directory",
+                        "Tomo home path '{}' is not a directory",
                         base.display()
                     ));
                 }

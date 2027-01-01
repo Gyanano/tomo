@@ -17,7 +17,7 @@ import { toast } from "@/components/ui/sonner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tip } from "@/components/ui/tooltip";
 
-/** In the first chat: the user chooses an engine for TOMO and a color. */
+/** In the first chat: the user chooses an engine for Tomo and a color. */
 export function EngineCard({ token, apiEngines, onChosen, onAddKey }: {
   token: string | null;
   /** Engines that work with a saved key. */
@@ -143,7 +143,7 @@ export function EngineCard({ token, apiEngines, onChosen, onAddKey }: {
   );
 }
 
-/** A Bot that TOMO suggests. The usual window creates it, filled in with this. */
+/** A Bot that Tomo suggests. The usual window creates it, filled in with this. */
 export function BotDraftCard({ draft, token, disabled, onCreate }: {
   draft: BotDraft;
   token: string | null;

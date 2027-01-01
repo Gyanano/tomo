@@ -19,7 +19,7 @@
       <feColorMatrix type="saturate" values="0" in="noise" result="gray"/>
     </filter>
 
-    <!-- Left cool-charcoal ambient glow behind TOMO.app (185, 188) -->
+    <!-- Left cool-charcoal ambient glow behind Tomo.app (185, 188) -->
     <radialGradient id="leftGlow" cx="185" cy="188" r="144" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#22252D" stop-opacity="0.90"/>
       <stop offset="48%" stop-color="#171920" stop-opacity="0.42"/>
@@ -177,7 +177,7 @@
   </g>
 
   <!-- 5. Symmetrical frosted silver-mist label pills behind Finder's black icon labels -->
-  <!-- Aligned to TOMO.app (x=185) and Applications (x=475), centered vertically at y=260 (below 108px icons ending at y=242) -->
+  <!-- Aligned to Tomo.app (x=185) and Applications (x=475), centered vertically at y=260 (below 108px icons ending at y=242) -->
   <g filter="url(#pillShadow)">
     <rect x="131" y="248" width="108" height="24" rx="12" fill="url(#labelPillFill)" stroke="rgba(255,255,255,0.45)" stroke-width="0.8"/>
     <rect x="421" y="248" width="108" height="24" rx="12" fill="url(#labelPillFill)" stroke="rgba(255,255,255,0.45)" stroke-width="0.8"/>

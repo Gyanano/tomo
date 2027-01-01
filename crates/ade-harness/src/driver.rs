@@ -1042,7 +1042,7 @@ fn build_claude_args_inner(
     let mut settings = serde_json::Map::new();
     if outer_tier >= SandboxTier::NativeLightweight {
         // Prevent nested macOS Seatbelt `Exit code 71 sandbox_apply: Operation not permitted`
-        // inside TOMO's outer sandbox.
+        // inside Tomo's outer sandbox.
         settings.insert("sandbox".to_string(), serde_json::json!({ "enabled": false }));
     }
     if only_context {
@@ -3168,7 +3168,7 @@ fn start_dsh_turn(
 ) -> Result<Box<dyn ActorHandler>, HarnessError> {
     let bin = resolve_driver_binary_with_override(spec.binary_override.as_deref(), "ADE_DSH_BIN", "dsh")?;
     let mut spec = spec.clone();
-    // Its own sandbox cannot start inside the one of TOMO, which sets the limits here.
+    // Its own sandbox cannot start inside the one of Tomo, which sets the limits here.
     spec.extra_env.insert("DSH_PERMISSION_MODE".to_string(), "danger-full-access".to_string());
     let args = DSH_ARGS.map(str::to_string).to_vec();
     start_acp_turn("dsh", ".dsh", bin, args, crate::acp::Extras::default(), &spec, sandbox)

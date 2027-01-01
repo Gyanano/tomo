@@ -12,7 +12,7 @@ const SYSTEM_NOTICES: [string, TranslationKey][] = [
   ["The declared turn outcome did not satisfy", "question.downgradeGuard"],
 ];
 
-/** The words of a question. TOMO itself asks some of them; the kernel text is English and must not
+/** The words of a question. Tomo itself asks some of them; the kernel text is English and must not
  * look like the words of a Bot. */
 export function questionText(t: TranslateFn, question: string): { text: string; system: boolean } {
   const raw = question.trim();

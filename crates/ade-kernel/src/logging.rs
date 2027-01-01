@@ -242,7 +242,7 @@ pub fn init_tomo_logging(log_dir: &Path) {
     };
     if tracing::subscriber::set_global_default(sub).is_ok() {
         let _ = GLOBAL_LOGGER_STATE.set(());
-        tracing::info!(log_dir = %log_dir.display(), "TOMO diagnostics logger initialized");
+        tracing::info!(log_dir = %log_dir.display(), "Tomo diagnostics logger initialized");
     }
 }
 

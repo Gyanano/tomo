@@ -1024,10 +1024,10 @@ export interface PluginContent {
     runs: string;
     /** Environment variables that are not set. */
     needs: string[];
-    /** It wants the user to sign in, which TOMO cannot do. */
+    /** It wants the user to sign in, which Tomo cannot do. */
     signs_in: boolean;
   }>;
-  /** Parts that have no effect in TOMO. */
+  /** Parts that have no effect in Tomo. */
   ignored: string[];
   view: "review" | string | null;
 }
@@ -1269,7 +1269,7 @@ export interface ChatTicket {
 
 export interface LinearSyncProject {
   repo_path: string;
-  /** Name of the project in TOMO. */
+  /** Name of the project in Tomo. */
   project: string;
   synced: boolean;
   team: string | null;

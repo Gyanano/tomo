@@ -4,7 +4,7 @@
     python scripts/smoke-test.py path/to/ade-server
     python scripts/smoke-test.py path/to/ade-server --engines    # start the installed engines
 
-The script is installed with npm like the real engines, so the way TOMO finds and starts programs
+The script is installed with npm like the real engines, so the way Tomo finds and starts programs
 is part of the test. Written for the Windows build; it runs on any system.
 """
 import base64, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, urllib.parse, urllib.request
@@ -90,6 +90,7 @@ async function tool(name, args_) {
     await tool("hand_over_files", { files: [own] });
     fs.rmSync("交付", { recursive: true });
     fs.writeFileSync("看板.html", "<p>看板</p>");
+    if (!prompt.includes("> 派任务〔")) say("没有用户原话");
     say("写好了，提示词 " + prompt.length + " 字，Git：" + execFileSync("git", ["status", "--short"]).toString().trim());
     // Some models never stop after they have said that they are done.
     for (;;) {
@@ -288,12 +289,12 @@ CHANNEL = f"bot:{bot['id']}"
 
 try:
     seen = server("GET", "/api/v1/first-run")
-    check("a new computer has one Bot and no group", [b["name"] for b in settings["bots"]] == ["TOMO"] and not settings["chat_groups"] and seen["fresh"], str(seen))
+    check("a new computer has one Bot and no group", [b["name"] for b in settings["bots"]] == ["Tomo"] and not settings["chat_groups"] and seen["fresh"], str(seen))
     check("it knows who is signed in", {"id": "claude", "signed_in": True} in seen["engines"])
     begun = [server("POST", "/api/v1/first-run", {"language": "zh-CN"}).get("begun") for _ in range(2)]
     said = lambda n: until(lambda: len(m := server.state()["messages"].get(CHANNEL, [])) >= n and not server.state()["live"].get(CHANNEL) and m, 20) or []
     greeting = said(1)
-    check("TOMO greets the user once", begun == [True, False] and len(greeting) == 1 and greeting[0].get("typed") is True, str(begun))
+    check("Tomo greets the user once", begun == [True, False] and len(greeting) == 1 and greeting[0].get("typed") is True, str(begun))
     server("POST", "/api/v1/first-run/engine", {"driver": "claude", "language": "zh-CN"})
     asked = said(2)
     check("with an engine chosen it asks who the user is", len(asked) == 2 and "怎么称呼你" in asked[1]["content"], str(asked)[-300:])
@@ -317,7 +318,7 @@ try:
         return server("PUT", "/api/v1/arbiter/settings", now).get("error")
     check("an engine from the table can be chosen", use("omp") is None)
     answer = server.say("你是谁")
-    check("it answers over ACP and uses the tools of TOMO", answer.endswith("你是谁，看到了项目"), answer[-200:])
+    check("it answers over ACP and uses the tools of Tomo", answer.endswith("你是谁，看到了项目"), answer[-200:])
     use("grok")
     server.say("在吗")
     told = server.state()["messages"][CHANNEL][-1].get("system_event") or {}
@@ -340,6 +341,7 @@ try:
         check("the accepted ones become a task of the Bot", sent.get("started") is True and bool(took) and took["status"] == "done" and kept == ["sent", "ignored"], f"{sent} {kept} {took}"[:500])
 
     run = server.order("写一个文件", "写文件，长背景。")
+    check("the task got the words of the user", "没有用户原话" not in server.text())
     check("a Bot starts a task", bool(run))
     if run:
         done = until(lambda: (r := server.last_run())["status"] != "working" and r, 120) or server.last_run()
@@ -384,7 +386,7 @@ try:
         git("checkout", "--", "index.js")
         check("Git sees no open changes", git("status", "--short") == "", git("status", "--short"))
 
-    for what in ("stopping a task", "killing TOMO"):
+    for what in ("stopping a task", "killing Tomo"):
         STRAY.unlink(missing_ok=True)
         run = server.order("等着", "一直等")
         pids = until(lambda: STRAY.exists() and len(STRAY.read_text().split()) == 2 and STRAY.read_text().split(), 60)
@@ -410,7 +412,7 @@ try:
     check("so is its card", card.get("checked") is True and len(card.get("files", [])) == 2, str(card)[:300])
     check("the result is still there after a restart", look(server("GET", RESULT)) == wanted)
     answer = server.say("你还在吗")
-    check("TOMO starts again after a hard end", "你还在吗" in answer, answer[-60:])
+    check("Tomo starts again after a hard end", "你还在吗" in answer, answer[-60:])
     server.say(f"停任务〔{server.last_run()['id']}〕")
     server.order("额度", "没额度")
     waits = until(lambda: (r := server.last_run()) and r["status"] != "working" and r, 40) or server.last_run()

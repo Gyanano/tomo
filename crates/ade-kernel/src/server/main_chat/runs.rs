@@ -354,7 +354,7 @@ const LONG_WAIT_MS: u64 = 20 * 60 * 1000;
 /// A due task is taken up within seconds. One that still lies there after this stays there.
 const OVERDUE_MS: u64 = 60_000;
 
-/// Whether an interrupted task waits for the user, because TOMO does not go on with it by itself.
+/// Whether an interrupted task waits for the user, because Tomo does not go on with it by itself.
 fn needs_a_push(reason: InterruptionReason, tries_left: u32, due_ms: u64, now: u64) -> bool {
     !resumes_on_its_own(reason) || (tries_left == 0 && reason != InterruptionReason::RateLimited) || now > due_ms + OVERDUE_MS
 }
@@ -679,7 +679,7 @@ pub(super) async fn open_tasks(pool: &RepoPool, channel_id: &str, skip: &[Report
     if out.is_empty() {
         return out;
     }
-    format!("<open_tasks>\nFrom TOMO: where your open tasks stand right now.\n{out}</open_tasks>\n\n")
+    format!("<open_tasks>\nFrom Tomo: where your open tasks stand right now.\n{out}</open_tasks>\n\n")
 }
 
 /// Queues news again whose turn did not run.
@@ -701,7 +701,7 @@ pub(super) fn describe(snap: &Snapshot) -> String {
     let mut out = match (snap.status, snap.reason.as_deref()) {
         (RunStatus::Working, _) => "It is still running.".to_string(),
         (RunStatus::Done, _) if snap.merged => {
-            "It is finished. TOMO ran the project's checks and merged the result into the main branch."
+            "It is finished. Tomo ran the project's checks and merged the result into the main branch."
                 .to_string()
         }
         (RunStatus::Done, _) => "It is finished. It changed no files in the project.".to_string(),
@@ -720,7 +720,7 @@ pub(super) fn describe(snap: &Snapshot) -> String {
                 .to_string()
         }
         (_, Some("merge")) => {
-            "It is not merged: TOMO refused the merge. `send_to_task` lets it fix the cause; it is told the reason."
+            "It is not merged: Tomo refused the merge. `send_to_task` lets it fix the cause; it is told the reason."
                 .to_string()
         }
         (_, Some("untrusted")) => {
@@ -732,10 +732,10 @@ pub(super) fn describe(snap: &Snapshot) -> String {
                 .to_string()
         }
         (_, Some(why)) if why.starts_with("quota:") => {
-            let at = why[6..].parse::<i64>().ok().and_then(|ms| chrono::DateTime::from_timestamp_millis(ms));
+            let at = why[6..].parse::<i64>().ok().and_then(chrono::DateTime::from_timestamp_millis);
             let at = at.map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
             format!(
-                "Its engine has no quota left until {}. TOMO goes on with it by itself then, and nothing is lost. If the user does not want to wait, they can let another engine go on with it: open the task and choose one on the card of the interruption. Do not start the same work a second time.",
+                "Its engine has no quota left until {}. Tomo goes on with it by itself then, and nothing is lost. If the user does not want to wait, they can let another engine go on with it: open the task and choose one on the card of the interruption. Do not start the same work a second time.",
                 at.unwrap_or_else(|| "later".to_string())
             )
         }
@@ -748,7 +748,7 @@ pub(super) fn describe(snap: &Snapshot) -> String {
         ));
     }
     match &snap.pushed {
-        Some(Ok(())) => out.push_str(" TOMO pushed it to the remote."),
+        Some(Ok(())) => out.push_str(" Tomo pushed it to the remote."),
         Some(Err(why)) => out.push_str(&format!(" It was not pushed to the remote: {why}")),
         None => {}
     }
@@ -777,7 +777,7 @@ fn human_size(bytes: u64) -> String {
 
 pub(super) fn report_prompt(reports: &[Report]) -> String {
     let mut out = String::from(
-        "<task_reports>\nFrom TOMO, not written by the user. Tell the user the result in one message in your own words.\n",
+        "<task_reports>\nFrom Tomo, not written by the user. Tell the user the result in one message in your own words.\n",
     );
     for r in reports {
         out.push_str(&format!(
@@ -1116,7 +1116,7 @@ mod tests {
         use InterruptionReason::{AuthExpired, DriverExited, RateLimited};
         assert!(!needs_a_push(DriverExited, 2, 1_000, 2_000));
         assert!(needs_a_push(DriverExited, 0, 9_000, 2_000), "it was tried often enough");
-        assert!(needs_a_push(DriverExited, 2, 1_000, 90_000), "TOMO does not do it");
+        assert!(needs_a_push(DriverExited, 2, 1_000, 90_000), "Tomo does not do it");
         assert!(needs_a_push(AuthExpired, 2, 9_000, 2_000));
         // The quota comes back, however often that took.
         assert!(!needs_a_push(RateLimited, 0, 9_000, 2_000));

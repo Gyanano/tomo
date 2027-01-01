@@ -592,7 +592,7 @@ impl ChatStore {
             channel_id,
             ChatRole::Superagent,
             None,
-            "TOMO".to_string(),
+            "Tomo".to_string(),
             content,
             now_ms,
             None,

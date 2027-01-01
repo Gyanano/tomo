@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>TOMO connects to your other devices that you paired with this Mac.</string>
+  <string>Tomo connects to your other devices that you paired with this Mac.</string>
 </dict>
 </plist>

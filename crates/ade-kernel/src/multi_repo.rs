@@ -345,7 +345,7 @@ impl RepoPool {
     }
 
     /// Validates that `candidate_repo` and (optionally) its resolved `state_dir`/`workspaces_dir`
-    /// do not overlap ANY shared TOMO storage roots or ANY already-mounted repository's roots (F-05).
+    /// do not overlap ANY shared Tomo storage roots or ANY already-mounted repository's roots (F-05).
     async fn check_storage_isolation(
         &self,
         candidate_repo: &Path,
@@ -357,7 +357,7 @@ impl RepoPool {
                 return Err((
                     StatusCode::CONFLICT,
                     format!(
-                        "refusing to mount repository '{}': overlaps shared TOMO storage root '{}'",
+                        "refusing to mount repository '{}': overlaps shared Tomo storage root '{}'",
                         candidate_repo.display(),
                         ext_root.display()
                     ),
@@ -605,7 +605,7 @@ impl RepoPool {
             .map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("failed to initialize TOMO kernel: {e}"),
+                    format!("failed to initialize Tomo kernel: {e}"),
                 )
             })
         })

@@ -32,7 +32,7 @@ pub fn acp_engine(driver: &str) -> Option<&'static AcpEngine> {
     acp_engines().iter().find(|e| e.id == driver)
 }
 
-/// Whether TOMO can hand MCP servers, such as its own tools, to an engine in its main chat.
+/// Whether Tomo can hand MCP servers, such as its own tools, to an engine in its main chat.
 pub fn takes_mcp_servers(driver: &str) -> bool {
     matches!(driver, "claude" | "codex" | "dsh") || acp_engine(driver).is_some()
 }

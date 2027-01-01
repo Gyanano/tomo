@@ -24,7 +24,7 @@ export function TomoLogo({ size = 28, className }: TomoLogoProps) {
   return (
     <span
       role="img"
-      aria-label="TOMO"
+      aria-label="Tomo"
       style={{ width: size, height: size }}
       className={cn(
         "inline-flex shrink-0 select-none items-center justify-center bg-[#0a0a0a] text-[#fafafa] ring-1 ring-inset ring-border-strong/80",

@@ -86,7 +86,7 @@ fn digest_hex(content: &[u8]) -> String {
     hex::encode(Sha256::digest(content))
 }
 
-/// Text without a record. It lies in the user's own TOMO folder, which no other task can write, so
+/// Text without a record. It lies in the user's own Tomo folder, which no other task can write, so
 /// the user or one of their Bots wrote it. Only recorded external content counts as untrusted.
 fn unknown_origin(content: &[u8]) -> MemoryEntry {
     MemoryEntry {

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="desktop/src-tauri/icons/icon.svg" width="88" height="88" alt="TOMO logo" />
+  <img src="desktop/src-tauri/icons/icon.svg" width="88" height="88" alt="Tomo logo" />
 </p>
 
-<h1 align="center">TOMO</h1>
+<h1 align="center">Tomo</h1>
 
 <p align="center">
   Local-first multi-agent collaboration workbench for macOS and Windows, with a phone app for Android.<br />
@@ -24,59 +24,59 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/workbench.png" alt="TOMO multi-agent workbench" width="100%" />
+  <img src="docs/assets/workbench.png" alt="Tomo multi-agent workbench" width="100%" />
 </p>
 
 ---
 
 ## Download
 
-[**Get TOMO 0.1.0**](https://github.com/Gyanano/tomo/releases/latest)
+[**Get Tomo 0.1.0**](https://github.com/Gyanano/tomo/releases/latest)
 
 | System | File | The first time |
 |---|---|---|
-| macOS 13 or newer, Apple Silicon | `TOMO-0.1.0-macos-arm64.dmg` | Drag it into Applications. It is not notarized, so run `xattr -dr com.apple.quarantine /Applications/TOMO.app` once if macOS will not open it. |
-| Windows 10 or 11, x64 (in testing) | `TOMO-0.1.0-windows-x64-setup.exe` | It is not signed: choose More info, then Run anyway. Needs [Git for Windows](https://git-scm.com/download/win). |
-| Android 8 or newer, arm64 (early) | `TOMO-0.1.0-android.apk` | Allow the install from your browser. Then, on the computer, open Settings, Devices, Add phone, and scan the code. |
+| macOS 13 or newer, Apple Silicon | `Tomo-0.1.0-macos-arm64.dmg` | Drag it into Applications. If macOS says it cannot be opened, run `xattr -dr com.apple.quarantine /Applications/Tomo.app` once in a terminal. |
+| Windows 10 or 11, x64 (preview) | `Tomo-0.1.0-windows-x64-setup.exe` | If Windows warns about an unknown publisher, choose More info, then Run anyway. Needs [Git for Windows](https://git-scm.com/download/win). |
+| Android 8 or newer, arm64 (preview) | `Tomo-0.1.0-android.apk` | Allow the install from your browser. Then, on the computer, open Settings, Devices, Add phone, and scan the code. |
 
 You also need at least one coding CLI that is signed in (`claude`, `codex`, `agy`, `opencode`, `pi`, `dsh` and others), or an API key for OpenAI, Anthropic, Gemini or DeepSeek.
 
-## Why TOMO?
+## Why Tomo?
 
 Running 3 to 10 coding agents in parallel usually means drowning in terminal tabs, manual worktrees, copy-pasted context, and constant babysitting.
 
-**TOMO turns that into a calm team chat.** You talk to specialist bots (Architect, UI Engineer, Backend Reviewer, etc.) in one desktop app. Behind the scenes, TOMO isolates every attempt in its own Git worktree, coordinates parallel or relay workers, enforces non-escalating permissions, runs verification before anything touches your main branch, and surfaces only the decisions that need you.
+**Tomo turns that into a calm team chat.** You talk to specialist bots (Architect, UI Engineer, Backend Reviewer, etc.) in one desktop app. Behind the scenes, Tomo isolates every attempt in its own Git worktree, coordinates parallel or relay workers, enforces non-escalating permissions, runs verification before anything touches your main branch, and surfaces only the decisions that need you.
 
 ## Is it for you?
 
 **Yes, if** you have a few coding subscriptions (Claude, ChatGPT, Gemini and others) and want to hand them work the way you message a colleague, and only deal with what needs your decision.
 
-**Not yet, if** you need a desktop app for Linux, an iPhone app, team accounts, or the stability of commercial software. None of that exists yet; see the [roadmap](#roadmap).
+**Where it runs**: macOS, Windows and Android, made for personal use. The [roadmap](#roadmap) shows what comes next.
 
 ## What works today
 
-- **It starts with one Bot**: The first time, there is only TOMO. Choose an engine, and it gets to know you first. Then it suggests other Bots if your work needs them.
+- **It starts with one Bot**: The first time, there is only Tomo. Choose an engine, and it gets to know you first. Then it suggests other Bots if your work needs them.
 - **Every Bot is a lasting colleague**: Each Bot has a role, a memory and one main chat for all projects. You say what you want; it answers, starts tasks and reports back. Ask it in the chat, also from your phone, to take another name or role or to work differently, and it does.
 - **Several projects at once**: Every task runs in its own Git worktree. When the project's checks pass, the result is merged into your local default branch and pushed only if you allow it for that project. You are asked only about conflicts and failed checks.
 - **All tasks in one place**: Next to the chat, tasks are listed as needing you, in progress, planned, scheduled and ended. Ended tasks are grouped by time, and you can search them or filter by project.
 - **See the result**: Every task card shows whether the checks passed and how many files were handed over. A click opens the files, the output of the checks, the summary and the changes at the right, with pictures and tables shown in place. A merge can be undone and brought back with one click.
-- **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode`, `Pi` and `DeepSeek Harness` (`dsh`), or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. 21 more engines that speak the Agent Client Protocol appear once they are installed, such as `Grok Build`, `Kimi Code`, `Qwen Code`, `CodeBuddy`, `Qoder`, `MiniMax Code`, `GitHub Copilot` and `Cursor CLI`. `Grok Build` and `OMP` were fully tried out so far; the settings mark the others. Change the model or the whole engine from the message box, and the chat goes on. When a quota is used up, the engines you listed can stand in until it is back (off by default). Otherwise TOMO says how long the wait is, and you can let another engine go on at once.
+- **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode`, `Pi` and `DeepSeek Harness` (`dsh`), or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. 21 more engines that speak the Agent Client Protocol appear once they are installed, such as `Grok Build`, `Kimi Code`, `Qwen Code`, `CodeBuddy`, `Qoder`, `MiniMax Code`, `GitHub Copilot` and `Cursor CLI`. `Grok Build` and `OMP` are fully supported. The others are experimental and marked so in the settings. Change the model or the whole engine from the message box, and the chat goes on. When a quota is used up, the engines you listed can stand in until it is back (off by default). Otherwise Tomo says how long the wait is, and you can let another engine go on at once.
 - **A context you can see**: A ring next to the message box shows how full the context is. With Claude Code it also shows how much the system prompt, skills, MCP and the conversation take.
-- **On your phone**: Link a Bot to Feishu or WeChat by scanning a QR code. It is the same main chat. TOMO connects out from your Mac, needs no public address and listens only to the person who scanned. Private chats only for now.
-- **A phone app (Android, early)**: Choose Add phone under Settings, Devices, and scan the code. The phone connects to your computer directly, in the local network or over Tailscale, without a server. Chat, send pictures, answer questions, approve commands, confirm or undo merges, and see where every task stands. It rings on the lock screen too, and stays quiet while you are at the computer.
+- **On your phone**: Link a Bot to Feishu or WeChat by scanning a QR code. It is the same main chat. Tomo connects out from your Mac, needs no public address and listens only to the person who scanned. Private chats only for now.
+- **A phone app (Android, preview)**: Choose Add phone under Settings, Devices, and scan the code. The phone connects to your computer directly, in the local network or over Tailscale, without a server. Chat, send pictures, answer questions, approve commands, confirm or undo merges, and see where every task stands. It rings on the lock screen too, and stays quiet while you are at the computer.
 - **Bots on another computer**: Pair two computers, Mac or Windows, with a code under Settings, Devices. They are equals. The Bots of the other one appear in your list. Chat with them, or let your Bots give them tasks: the code comes from the remote or is sent directly and is merged back here, and other work such as a video returns only the finished file. When a quota is used up, the other computer can go on. The connection prefers the local network and falls back to Tailscale. Off by default.
-- **In step with Linear**: Turn it on per project. New tasks and plans become Linear issues, and their state and results follow, signed by the Bot. Every Bot has a label of its own, such as `bot:Ann`, and an open issue with it becomes a planned task of that Bot; TOMO looks once a minute. Bots can search, read and comment on issues, so another computer or a new member can see where a project stands.
+- **In step with Linear**: Turn it on per project. New tasks and plans become Linear issues, and their state and results follow, signed by the Bot. Every Bot has a label of its own, such as `bot:Ann`, and an open issue with it becomes a planned task of that Bot; Tomo looks once a minute. Bots can search, read and comment on issues, so another computer or a new member can see where a project stands.
 - **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
 - **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
 - **Schedules**: Let a Bot work daily, weekly or at an interval.
 - **Plugins**: The format is that of Claude Code. Add one from a folder, a Git address or the plugins you already have in Claude Code. Its skills work with every engine, its MCP servers with Claude Code, Codex and direct APIs, for all Bots or only some. You see what it would run before it is installed.
 - **Interface review**: Ask a Bot to review an interface. It hands in suggestions with a before, an after and a reason. Accept or ignore each one, and the accepted ones go back to it as one task.
-- **Local first**: Chats, memories and tasks stay on your computer. Engines run inside the macOS sandbox. Windows has no system sandbox, only separate workspaces.
+- **Local first**: Chats, memories and tasks stay on your computer. Every task works in a workspace of its own, and on macOS also inside the system sandbox. The Windows version does not include a system sandbox at this time.
 
 ## Visual Tour
 
 <p align="center">
-  <img src="docs/assets/phone.png" alt="TOMO on the phone: chats, a question, a result" width="85%" />
+  <img src="docs/assets/phone.png" alt="Tomo on the phone: chats, a question, a result" width="85%" />
   <br />
   <sub><strong>On the phone</strong>: See what needs you, answer it, and read what came out of it.</sub>
 </p>
@@ -84,19 +84,19 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/plugins-hub.png" alt="TOMO Plugin Hub" />
+      <img src="docs/assets/plugins-hub.png" alt="Tomo Plugin Hub" />
       <br />
       <sub><strong>Plugin Hub</strong>: Switch plugins on or off, choose which Bots have them, and see their skills and servers.</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/ui-review-plugin.png" alt="TOMO Interface Review" />
+      <img src="docs/assets/ui-review-plugin.png" alt="Tomo Interface Review" />
       <br />
       <sub><strong>Interface Review</strong>: Suggestions of a Bot, side by side or with a divider to drag, each to accept or ignore.</sub>
     </td>
   </tr>
   <tr>
     <td colspan="2" align="center">
-      <img src="docs/assets/settings-models.png" alt="TOMO Models, CLIs, and Connectors settings" width="85%" />
+      <img src="docs/assets/settings-models.png" alt="Tomo Models, CLIs, and Connectors settings" width="85%" />
       <br />
       <sub><strong>Models, CLIs &amp; Connectors</strong>: Manage local coding agents, API providers, MCP connectors, and issue trackers in one place.</sub>
     </td>
@@ -123,7 +123,7 @@ pnpm --dir web install --frozen-lockfile
 pnpm --dir web run build
 pnpm --dir web run build:desktop
 
-# Install Tauri CLI and compile TOMO.app
+# Install Tauri CLI and compile Tomo.app
 pnpm --dir desktop install --frozen-lockfile
 MACOSX_DEPLOYMENT_TARGET=15.0 pnpm --dir desktop run build:app
 ```
@@ -131,7 +131,7 @@ MACOSX_DEPLOYMENT_TARGET=15.0 pnpm --dir desktop run build:app
 The built application bundle will be located at:
 
 ```text
-desktop/src-tauri/target/release/bundle/macos/TOMO.app
+desktop/src-tauri/target/release/bundle/macos/Tomo.app
 ```
 
 `bash scripts/build-dmg.sh` builds the app and packs it as a `.dmg` and a `.zip`.
@@ -154,7 +154,7 @@ pnpm --dir web install --frozen-lockfile && pnpm --dir web run build
 pnpm --dir desktop install --frozen-lockfile && pnpm --dir desktop exec tauri build
 ```
 
-The installer is in `desktop/src-tauri/target/release/bundle/nsis/`. It is not signed, so Windows warns about an unknown publisher the first time.
+The installer is in `desktop/src-tauri/target/release/bundle/nsis/`. An installer you build yourself is not signed, so Windows warns about an unknown publisher the first time.
 
 ### Run the Local Web Console (Headless Server)
 
@@ -193,20 +193,20 @@ bash scripts/lint-all.sh --strict  # Full pre-push verification including dist f
 
 ## Roadmap
 
-The goal: TOMO feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order. There are no promised dates.
+The goal: Tomo feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order.
 
 1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two computers. A phone can connect to each of them too.
-2. **Windows**: The desktop app builds and runs, and is still in testing. Next it goes on in the background after its window is closed.
+2. **Windows**: A preview is out. Next, it keeps running in the background after its window is closed.
 3. **Cards in the chat and tasks that keep improving**: A Bot offers choices, comparisons and progress as cards. Give it a goal you can measure, and it goes on trying and keeps what helps.
 4. **More channels**: Email, Feishu groups, and task cards with buttons in Feishu.
 5. **Voice**: Voice input and calls with a Bot.
-6. **Phone app**: The one for Android works and is still in testing. Next come group chats and interface reviews. An iPhone app may follow later.
+6. **Phone app**: A preview for Android is out. Next come group chats and interface reviews. An iPhone app may follow later.
 
 ## Status & Contributing
 
-TOMO is in **active early development** and evolving rapidly.
+Tomo is **actively developed**, and 0.1.0 is its first public version.
 
-Pull Requests are temporarily disabled while the core workflow UX, multi-plugin host architecture, and adapter contracts settle. Feel free to star the repo, follow progress, or explore the codebase locally. PRs will be opened once the first public milestone is ready.
+If something does not work or you miss a feature, tell us in the [issues](https://github.com/Gyanano/tomo/issues). Pull requests are not accepted until the core workflow and the plugin interface have settled.
 
 ## License
 

@@ -257,7 +257,7 @@ async fn a_task_becomes_a_ticket_and_its_result_follows() {
     assert_eq!(w.service.all()[0].state, "completed");
     let said = w.service.said();
     assert_eq!(said.len(), 1, "{said:?}");
-    assert!(said[0].starts_with("Done.") && said[0].ends_with("From Ann · TOMO"), "{}", said[0]);
+    assert!(said[0].starts_with("Done.") && said[0].ends_with("From Ann · Tomo"), "{}", said[0]);
 }
 
 #[tokio::test]
@@ -368,7 +368,7 @@ async fn words_of_others_lower_the_trust_of_a_turn() {
     let change = json!({ "ticket": "ENG-1", "state": "in_progress", "comment": "Started on it" });
     tools.call("update_ticket", change).await.unwrap();
     assert_eq!(w.service.all()[0].state, "started");
-    assert_eq!(w.service.said(), ["Started on it\n\nFrom Ann · TOMO"]);
+    assert_eq!(w.service.said(), ["Started on it\n\nFrom Ann · Tomo"]);
 }
 
 #[tokio::test]

@@ -34,7 +34,7 @@ fn init_repo(dir: &Path) -> String {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     };
     git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "TOMO Test"]);
+    git(&["config", "user.name", "Tomo Test"]);
     git(&["config", "user.email", "tomo@local"]);
     fs::write(dir.join("base.txt"), "v0\n").unwrap();
     git(&["add", "base.txt"]);

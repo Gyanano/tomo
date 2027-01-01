@@ -2353,7 +2353,7 @@ export function App() {
     [rail.autoHide],
   );
 
-  /** Leaves the welcome pages. On a new installation TOMO then introduces itself in the chat. */
+  /** Leaves the welcome pages. On a new installation Tomo then introduces itself in the chat. */
   const enterWorkbench = async () => {
     setOnboardingPrefs({ completed: true });
     try {
@@ -3547,7 +3547,7 @@ export function App() {
                           running: runningThreadCount,
                           waiting: blockingAttentionCount,
                         })
-                      : "TOMO"}
+                      : "Tomo"}
                   </span>
                 </div>
               </header>

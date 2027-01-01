@@ -56,4 +56,4 @@ case "$MODE" in
     ;;
 esac
 
-echo "TOMO global lint ($MODE): PASSED"
+echo "Tomo global lint ($MODE): PASSED"

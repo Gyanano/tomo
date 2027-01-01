@@ -1,4 +1,4 @@
-//! Asks an engine which models the account can use, so that TOMO needs no list of its own.
+//! Asks an engine which models the account can use, so that Tomo needs no list of its own.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,7 +15,7 @@ use crate::supervisor::SupervisedProcess;
 
 const TIME_LIMIT: Duration = Duration::from_secs(30);
 const MAX_MODELS: usize = 500;
-/// Levels of thinking that TOMO knows, from the lowest to the highest.
+/// Levels of thinking that Tomo knows, from the lowest to the highest.
 const LEVELS: [&str; 5] = ["off", "low", "medium", "high", "xhigh"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,7 +52,7 @@ pub async fn list_cli_models(query: &ModelQuery<'_>) -> Result<Vec<ModelInfo>, S
         }
         "codex" => {
             let hello = json!({ "id": 1, "method": "initialize", "params": {
-                "clientInfo": { "name": "tomo", "title": "TOMO", "version": env!("CARGO_PKG_VERSION") }
+                "clientInfo": { "name": "tomo", "title": "Tomo", "version": env!("CARGO_PKG_VERSION") }
             } });
             let lines = [
                 hello.to_string(),

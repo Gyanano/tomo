@@ -459,13 +459,13 @@ fn reject_symlinked_dedicated_base(parent: &Path) -> Result<(), String> {
                 if let Ok(meta) = std::fs::symlink_metadata(base) {
                     if meta.file_type().is_symlink() {
                         return Err(format!(
-                            "refusing to use symbolic link as TOMO home directory '{}'",
+                            "refusing to use symbolic link as Tomo home directory '{}'",
                             base.display()
                         ));
                     }
                     if !meta.is_dir() {
                         return Err(format!(
-                            "TOMO home path '{}' is not a directory",
+                            "Tomo home path '{}' is not a directory",
                             base.display()
                         ));
                     }

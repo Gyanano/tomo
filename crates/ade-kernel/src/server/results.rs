@@ -163,7 +163,7 @@ pub(super) fn marks(settings_path: &Path, repo: &str, items: Vec<(u64, bool)>) -
     all.filter(|(_, done, m)| *done || *m != ResultMark::default()).map(|(id, _, m)| (id, m)).collect()
 }
 
-/// Kind of a file, as far as TOMO can show it.
+/// Kind of a file, as far as Tomo can show it.
 fn kind(name: &str) -> &'static str {
     let ending = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     match ending.as_str() {

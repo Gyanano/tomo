@@ -204,7 +204,7 @@ export function OnboardingView({
               <div className="flex items-center gap-2.5">
                 <TomoLogo size={38} />
                 <Badge variant="neutral" className="font-mono text-[10px]">
-                  TOMO
+                  Tomo
                 </Badge>
               </div>
               <div className="flex flex-col gap-2.5">

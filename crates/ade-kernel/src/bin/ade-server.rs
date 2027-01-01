@@ -15,7 +15,7 @@ const HTTP_GRACEFUL_SHUTDOWN_BUDGET: Duration = Duration::from_secs(2);
 
 fn print_usage() {
     println!(
-        "TOMO Arbiter Console Server (ade-server)\n\
+        "Tomo Arbiter Console Server (ade-server)\n\
          \n\
          USAGE:\n\
            ade-server [OPTIONS]\n\
@@ -289,7 +289,7 @@ async fn main() {
     };
 
     println!("============================================================");
-    println!("  TOMO Arbiter Console (Multi-Repo Resident Daemon)");
+    println!("  Tomo Arbiter Console (Multi-Repo Resident Daemon)");
     println!("============================================================");
     for summary in &mounted_summaries {
         let marker = if summary.active { "*" } else { " " };

@@ -223,7 +223,7 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
   const own = choice.text?.trim();
   const stopped = needs ? look?.interruption : undefined;
   const result = look?.result;
-  // A result that TOMO did not take by itself. The user may take it after having seen it.
+  // A result that Tomo did not take by itself. The user may take it after having seen it.
   const waits = needs && !question && !stopped && !run.device && ["merge", "untrusted", "review", "checks", "conflict"].includes(run.reason ?? "");
   const fixes = waits && (run.reason === "checks" || run.reason === "conflict") && run.channel_id.startsWith("bot:");
   const fixer = computer.bots.find((b) => b.id === run.bot_id)?.name ?? "Bot";

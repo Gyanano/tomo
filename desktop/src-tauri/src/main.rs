@@ -158,7 +158,7 @@ fn ensure_global_workbench_repo() -> Result<PathBuf, String> {
     if let Some(parent) = dir.parent() {
         fs::create_dir_all(parent).map_err(|e| {
             format!(
-                "failed to create TOMO home directory '{}': {e}",
+                "failed to create Tomo home directory '{}': {e}",
                 parent.display()
             )
         })?;
@@ -218,13 +218,13 @@ fn reject_symlinked_dedicated_base(parent: &Path) -> Result<(), String> {
                 if let Ok(meta) = fs::symlink_metadata(base) {
                     if meta.file_type().is_symlink() {
                         return Err(format!(
-                            "refusing to use symlinked TOMO home directory '{}'",
+                            "refusing to use symlinked Tomo home directory '{}'",
                             base.display()
                         ));
                     }
                     if !meta.is_dir() {
                         return Err(format!(
-                            "TOMO home path '{}' is not a directory",
+                            "Tomo home path '{}' is not a directory",
                             base.display()
                         ));
                     }
@@ -254,16 +254,16 @@ fn open_verified_dir_fd(parent: &Path) -> Result<std::os::fd::OwnedFd, String> {
                 )
                 .map_err(|e| {
                     format!(
-                        "refusing symlinked or invalid TOMO home directory '{}': {e}",
+                        "refusing symlinked or invalid Tomo home directory '{}': {e}",
                         base.display()
                     )
                 })?;
                 let base_stat = fstat(&base_fd).map_err(|e| {
-                    format!("failed to fstat TOMO home directory '{}': {e}", base.display())
+                    format!("failed to fstat Tomo home directory '{}': {e}", base.display())
                 })?;
                 if !SFlag::from_bits_truncate(base_stat.st_mode).contains(SFlag::S_IFDIR) {
                     return Err(format!(
-                        "TOMO home path '{}' is not a directory",
+                        "Tomo home path '{}' is not a directory",
                         base.display()
                     ));
                 }
@@ -891,7 +891,7 @@ async fn ensure_daemon_booted_handles(
 
     let _boot_guard = boot_lock.lock().await;
     if is_exiting.load(Ordering::SeqCst) {
-        return Err("TOMO is shutting down".to_string());
+        return Err("Tomo is shutting down".to_string());
     }
     {
         let guard = server_state.lock().await;
@@ -943,7 +943,7 @@ async fn ensure_daemon_booted_handles(
             if let Some(active) = existing {
                 return Ok(active);
             }
-            return Err("TOMO is shutting down".to_string());
+            return Err("Tomo is shutting down".to_string());
         }
         let active = new_handle.to_active_backend().await;
         let pool_clone = new_handle.pool.clone();
@@ -1015,7 +1015,7 @@ async fn open_repository(
         return Err("Repository path cannot be empty".to_string());
     }
     if state.is_exiting.load(Ordering::SeqCst) {
-        return Err("TOMO is shutting down".to_string());
+        return Err("Tomo is shutting down".to_string());
     }
     let repo = PathBuf::from(&path);
 
@@ -1032,7 +1032,7 @@ async fn open_repository(
     .map_err(|e| format!("failed to canonicalize repository '{}': {e}", repo.display()))?;
 
     if state.is_exiting.load(Ordering::SeqCst) {
-        return Err("TOMO is shutting down".to_string());
+        return Err("Tomo is shutting down".to_string());
     }
 
     // Fast path: if daemon is already booted, clone its RepoPool and release `state.server`
@@ -1061,7 +1061,7 @@ async fn open_repository(
     // Serialize first-boot with `boot_lock` (NOT `state.server`) so exit can always inspect `server`.
     let _boot_guard = state.boot_lock.lock().await;
     if state.is_exiting.load(Ordering::SeqCst) {
-        return Err("TOMO is shutting down".to_string());
+        return Err("Tomo is shutting down".to_string());
     }
     let existing_after_boot_lock = {
         let guard = state.server.lock().await;
@@ -1092,7 +1092,7 @@ async fn open_repository(
         if state.is_exiting.load(Ordering::SeqCst) {
             drop(guard);
             new_handle.shutdown(KERNEL_SHUTDOWN_TIMEOUT).await;
-            return Err("TOMO is shutting down".to_string());
+            return Err("Tomo is shutting down".to_string());
         }
         let base_url = new_handle.base_url.clone();
         let token = new_handle.token.clone();
@@ -1157,10 +1157,10 @@ fn build_native_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> tauri::Result<Men
         MenuItem::with_id(app, "menu:settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
     let app_submenu = Submenu::with_items(
         app,
-        "TOMO",
+        "Tomo",
         true,
         &[
-            &PredefinedMenuItem::about(app, Some("About TOMO"), None)?,
+            &PredefinedMenuItem::about(app, Some("About Tomo"), None)?,
             &settings_item,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::services(app, None)?,
@@ -1480,7 +1480,7 @@ fn main() {
             send_desktop_notification
         ])
         .build(tauri::generate_context!())
-        .expect("error while building TOMO desktop application");
+        .expect("error while building Tomo desktop application");
 
     app.run(move |app_handle, event| match event {
         // F-06: Intercept first ExitRequested and run a single-shot bounded async shutdown

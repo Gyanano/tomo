@@ -75,7 +75,7 @@ pub(super) fn note_launch(k: &mut Kernel, attempt_id: AttemptId, note: &LaunchNo
     put_note(k, attempt_id, LAUNCH_NOTE, note);
 }
 
-/// Remembers the harness session of an attempt. Without it a Bot starts from nothing after TOMO
+/// Remembers the harness session of an attempt. Without it a Bot starts from nothing after Tomo
 /// was restarted.
 pub(super) fn bind_session(k: &mut Kernel, attempt_id: AttemptId, session: SessionRef) {
     let Some(a) = k.attempts.get_mut(&attempt_id) else {

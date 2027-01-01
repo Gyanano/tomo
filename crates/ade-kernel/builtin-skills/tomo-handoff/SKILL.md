@@ -4,7 +4,7 @@ description: Write the closing message of a task, and read shared contracts and 
 ---
 # Handoff
 
-Your closing message appears in the user's chat as the result of the task. TOMO also stores its start as the summary for later tasks.
+Your closing message appears in the user's chat as the result of the task. Tomo also stores its start as the summary for later tasks.
 
 ## Closing message
 Write in the user's language, for someone who did not watch you work:

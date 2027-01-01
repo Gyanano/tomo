@@ -18,7 +18,7 @@ function adeHtmlPlugin(desktop: boolean): Plugin {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0${isPhoneBuild ? ", viewport-fit=cover, interactive-widget=resizes-content" : ""}" />
-    <title>TOMO</title>
+    <title>Tomo</title>
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body>
@@ -33,7 +33,7 @@ function adeHtmlPlugin(desktop: boolean): Plugin {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>TOMO Arbiter Console</title>
+    <title>Tomo Arbiter Console</title>
     <link rel="stylesheet" href="/assets/app.css" />
   </head>
   <body>

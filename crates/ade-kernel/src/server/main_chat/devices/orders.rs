@@ -360,7 +360,7 @@ async fn ask<T: serde::de::DeserializeOwned>(
     }
     let words = answer.text().await.unwrap_or_default();
     match status {
-        StatusCode::NOT_FOUND if words.is_empty() => Err(Trouble::Refused("its TOMO is too old for this".to_string())),
+        StatusCode::NOT_FOUND if words.is_empty() => Err(Trouble::Refused("its Tomo is too old for this".to_string())),
         s if s.is_server_error() && s != StatusCode::INTERNAL_SERVER_ERROR => Err(Trouble::Later),
         _ => Err(Trouble::Refused(words)),
     }
@@ -806,6 +806,7 @@ fn tools(pool: &RepoPool, bot: &str, trust: TrustLevel) -> Tools {
             via: None,
             touched: Arc::default(),
             outside: Arc::default(),
+            asked: Vec::new(),
         },
     }
 }

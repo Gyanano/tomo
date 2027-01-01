@@ -483,7 +483,7 @@ pub fn discover_local_skills_in_roots(
     out
 }
 
-/// Discovers installed local Agent Skills in priority order. Built-in TOMO skills come first,
+/// Discovers installed local Agent Skills in priority order. Built-in Tomo skills come first,
 /// then the Bot's own `<bot_workspace>/skills/*/SKILL.md` directory (`"bot"` source) when given.
 pub fn discover_local_skills_for_bot(bot_workspace_dir: Option<&Path>) -> Vec<DiscoveredSkill> {
     let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {

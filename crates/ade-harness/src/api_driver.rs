@@ -289,7 +289,7 @@ pub fn build_http_client(
         || find_proxy_override(&effective_env, &["ALL_PROXY", "all_proxy"]).is_some();
 
     if !has_manual && auto_system_proxy {
-        // Fill from process env first, then macOS `scutil --proxy` (covers Finder-launched TOMO.app).
+        // Fill from process env first, then macOS `scutil --proxy` (covers Finder-launched Tomo.app).
         for k in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"] {
             if !effective_env.contains_key(k) {
                 if let Ok(val) = std::env::var(k) {

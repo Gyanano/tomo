@@ -2359,7 +2359,7 @@ impl Kernel {
             GitOpClass::WorktreeLocal,
             &[
                 "-c",
-                "user.name=TOMO Agent",
+                "user.name=Tomo Agent",
                 "-c",
                 "user.email=tomo-agent@local",
                 "commit",

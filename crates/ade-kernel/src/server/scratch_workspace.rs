@@ -120,7 +120,7 @@ pub fn create_managed_scratch_workspace(
         GitOpClass::WorktreeLocal,
         &[
             "-c",
-            "user.name=TOMO",
+            "user.name=Tomo",
             "-c",
             "user.email=tomo@local",
             "commit",

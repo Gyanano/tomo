@@ -6,7 +6,7 @@ use super::*;
 const OLD_FILE: &str = "chat.json";
 const BACKUP_FILE: &str = "chat.before-main-chat.json";
 
-/// Labels of the projects TOMO knows, by the name of their state folder.
+/// Labels of the projects Tomo knows, by the name of their state folder.
 async fn known_projects(pool: &RepoPool) -> BTreeMap<String, String> {
     let recent = pool.settings_path.with_file_name("recent-repos.json");
     let mut paths: Vec<String> = std::fs::read(recent)

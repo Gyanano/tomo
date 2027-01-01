@@ -239,17 +239,17 @@ pub fn ensure_git_repo_ready(repo: &std::path::Path, auto_init: bool) -> Result<
         ade_proto::GitOpClass::WorktreeLocal,
         &[
             "-c",
-            "user.name=TOMO",
+            "user.name=Tomo",
             "-c",
             "user.email=tomo@local",
             "commit",
             "--allow-empty",
             "-m",
-            "chore: init repo for TOMO",
+            "chore: init repo for Tomo",
         ],
     )
     .map_err(|e| format!("initial git commit failed: {e}"))?;
-    println!("  Created initial empty commit for TOMO workspace isolation");
+    println!("  Created initial empty commit for Tomo workspace isolation");
     Ok(())
 }
 

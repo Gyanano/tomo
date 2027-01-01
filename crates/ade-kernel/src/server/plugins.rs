@@ -1,4 +1,4 @@
-//! Plugins: folders with skills and MCP servers, in the format of Claude Code. TOMO copies them into
+//! Plugins: folders with skills and MCP servers, in the format of Claude Code. Tomo copies them into
 //! its own folder and tells every engine about them, so they work with all of them. Hooks and other
 //! parts that belong to one engine are named, but do nothing here.
 
@@ -58,7 +58,7 @@ pub(crate) struct Server {
     runs: String,
     /// Environment variables that it wants and that are not set.
     needs: Vec<String>,
-    /// It lets nobody in without signing in, which TOMO cannot do.
+    /// It lets nobody in without signing in, which Tomo cannot do.
     signs_in: bool,
     #[serde(skip)]
     spec: McpServerSpec,
@@ -72,9 +72,9 @@ pub(crate) struct Plugin {
     description: String,
     skills: Vec<Skill>,
     servers: Vec<Server>,
-    /// Parts that do nothing in TOMO.
+    /// Parts that do nothing in Tomo.
     ignored: Vec<String>,
-    /// Page of TOMO that belongs to it.
+    /// Page of Tomo that belongs to it.
     view: Option<String>,
 }
 
@@ -277,7 +277,7 @@ fn read(root: &Path, fallback: &str) -> Result<Plugin, String> {
     if skills.is_empty() && servers.is_empty() {
         return Err(match bare {
             true => "this is not a plugin: it has no `.claude-plugin/plugin.json` and no skills".to_string(),
-            false => "nothing in this plugin works in TOMO: it has no skills, commands or MCP servers".to_string(),
+            false => "nothing in this plugin works in Tomo: it has no skills, commands or MCP servers".to_string(),
         });
     }
     let line = |key: &str, max| one_line(manifest[key].as_str().unwrap_or_default(), max);
@@ -321,7 +321,7 @@ impl Shelf {
         (if builtin { self.builtin() } else { self.own() }.join(name), builtin)
     }
 
-    /// All plugins, those of TOMO first.
+    /// All plugins, those of Tomo first.
     fn all(&self) -> Vec<Installed> {
         let entries = self.entries();
         let builtin = BUILTIN.iter().map(|(n, _)| (*n).to_string());
@@ -349,7 +349,7 @@ impl Shelf {
     }
 }
 
-/// Writes the plugins that come with TOMO into its folder.
+/// Writes the plugins that come with Tomo into its folder.
 pub(crate) fn unpack_builtin(settings_path: &Path) {
     let shelf = Shelf::new(settings_path);
     for (name, files) in BUILTIN {
@@ -361,7 +361,7 @@ pub(crate) fn unpack_builtin(settings_path: &Path) {
             let (dir, file) = (path.parent().unwrap_or(&path), path.file_name().unwrap_or_default().to_string_lossy());
             let written = std::fs::create_dir_all(dir).map_err(|e| e.to_string()).and_then(|()| write_regular_atomic(dir, &file, body.as_bytes()));
             if let Err(e) = written {
-                tracing::warn!(name, error = %e, "cannot unpack a plugin of TOMO");
+                tracing::warn!(name, error = %e, "cannot unpack a plugin of Tomo");
             }
         }
     }
@@ -592,7 +592,7 @@ pub(crate) async fn install(
     let sign_in = plugin.servers.iter().filter(|s| s.signs_in).map(|s| s.name.clone()).collect();
     let (target, builtin) = shelf.dir(&plugin.name);
     if builtin {
-        return Err(bad(format!("TOMO has a plugin called '{}' already", plugin.name)));
+        return Err(bad(format!("Tomo has a plugin called '{}' already", plugin.name)));
     }
     let _write_guard = pool.settings_write_lock.lock().await;
     let new = shelf.own().join(format!(".new-{}", plugin.name));

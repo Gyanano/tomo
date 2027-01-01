@@ -751,9 +751,9 @@ impl Words {
 
     fn greeting(self, bot: &str) -> String {
         if self.english {
-            format!("This is {bot} from TOMO. Write to me here, and we go on with the same chat as in the app.\n\n{}", self.help())
+            format!("This is {bot} from Tomo. Write to me here, and we go on with the same chat as in the app.\n\n{}", self.help())
         } else {
-            format!("我是 TOMO 里的「{bot}」。直接在这里发消息，我们接着 App 里的同一个聊天继续。\n\n{}", self.help())
+            format!("我是 Tomo 里的「{bot}」。直接在这里发消息，我们接着 App 里的同一个聊天继续。\n\n{}", self.help())
         }
     }
 
@@ -792,8 +792,8 @@ impl Words {
 
     fn not_available(self) -> &'static str {
         self.say(
-            "现在收不了消息。请在电脑上检查 TOMO 里这个 Bot 是否已启用。",
-            "I cannot take messages now. Please check on the computer that this Bot is enabled in TOMO.",
+            "现在收不了消息。请在电脑上检查 Tomo 里这个 Bot 是否已启用。",
+            "I cannot take messages now. Please check on the computer that this Bot is enabled in Tomo.",
         )
     }
 
@@ -849,8 +849,8 @@ impl Words {
                 "The engine of this Bot is not signed in, or the account has no access, so this is not answered yet. Please sort that out on the computer, then send it again.",
             ),
             _ => self.say(
-                "这条没有回答成功。请再发一次；原因可以在电脑上的 TOMO 里看到。",
-                "I could not answer this. Please send it again; TOMO on the computer shows the reason.",
+                "这条没有回答成功。请再发一次；原因可以在电脑上的 Tomo 里看到。",
+                "I could not answer this. Please send it again; Tomo on the computer shows the reason.",
             ),
         }
     }
@@ -869,7 +869,7 @@ pub(super) fn place_note(places: &BTreeSet<MessengerKind>) -> String {
         return String::new();
     }
     format!(
-        "<reading_place>\nFrom TOMO: the user reads this answer in {} on the phone. Keep it short, without wide tables. They cannot open files or task cards of this computer there, so say in words what matters, and mention it when something can be done only in TOMO on the computer.\n</reading_place>\n\n",
+        "<reading_place>\nFrom Tomo: the user reads this answer in {} on the phone. Keep it short, without wide tables. They cannot open files or task cards of this computer there, so say in words what matters, and mention it when something can be done only in Tomo on the computer.\n</reading_place>\n\n",
         names.join(" and ")
     )
 }

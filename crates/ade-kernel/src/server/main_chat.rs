@@ -124,6 +124,8 @@ struct TurnAuth {
     touched: Arc<std::sync::Mutex<Vec<u64>>>,
     /// A tool returned words that somebody else wrote.
     outside: Arc<AtomicBool>,
+    /// Messages of the user that the turn answers.
+    asked: Vec<u64>,
 }
 
 impl TurnAuth {

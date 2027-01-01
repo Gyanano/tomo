@@ -176,7 +176,7 @@ pub(crate) async fn start_plan(
     Ok(Json(serde_json::json!({ "ok": true, "run": id })))
 }
 
-/// Writes down a task that comes from elsewhere in TOMO. Returns its number.
+/// Writes down a task that comes from elsewhere in Tomo. Returns its number.
 pub(in crate::server) async fn plan_for(
     pool: &RepoPool,
     channel_id: &str,
@@ -202,6 +202,7 @@ pub(in crate::server) async fn start_planned(pool: &RepoPool, id: u64) -> Result
             via: None,
             touched: Arc::default(),
             outside: Arc::default(),
+            asked: Vec::new(),
         },
     };
     let task = serde_json::json!({ "task": format!("t{id}") });

@@ -76,7 +76,7 @@ mod hello {
 
     pub struct WindowsHello;
 
-    /// Asks on top of the window of TOMO, which the human has just clicked in.
+    /// Asks on top of the window of Tomo, which the human has just clicked in.
     fn ask(reason: &HSTRING) -> windows::core::Result<IAsyncOperation<Answer>> {
         let mut owner = 0;
         // SAFETY: plain calls without pointers that outlive them; the window handle is only passed on.

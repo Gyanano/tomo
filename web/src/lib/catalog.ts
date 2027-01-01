@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { fetchEngineModels, fetchKnownModels } from "./api";
 import type { EngineModel } from "./types";
 
-/** What TOMO knows about the models of one engine. The engine itself names them. */
+/** What Tomo knows about the models of one engine. The engine itself names them. */
 export interface EngineCatalog {
   models: EngineModel[];
   loading: boolean;

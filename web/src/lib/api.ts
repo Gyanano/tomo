@@ -1483,7 +1483,7 @@ export function fetchEngineLimits(token: string | null): Promise<{ limits: Engin
   return getJson("/api/v1/limits", undefined, token, null);
 }
 
-/** Lets TOMO use an engine again before the time it noted. */
+/** Lets Tomo use an engine again before the time it noted. */
 export function clearEngineLimit(
   token: string | null,
   driver: string,

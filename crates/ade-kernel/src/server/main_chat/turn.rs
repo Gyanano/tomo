@@ -425,6 +425,7 @@ async fn run_turn(
             via: origins(messages).next().or(reports.iter().find_map(|r| r.via)),
             touched: touched.clone(),
             outside: outside.clone(),
+            asked: messages.iter().map(|m| m.id).collect(),
         };
         let resume = if fresh { None } else { previous.session.clone() };
         let show_context = fresh || previous.context != context.digest;
@@ -486,7 +487,7 @@ async fn run_turn(
     }
 }
 
-const CUT_OFF_NOTE: &str = "<taken_over>\nFrom TOMO: another engine began to answer this and was cut off when its quota ran out. It may have done a part already. Check that before you do something that must not happen twice.\n</taken_over>\n\n";
+const CUT_OFF_NOTE: &str = "<taken_over>\nFrom Tomo: another engine began to answer this and was cut off when its quota ran out. It may have done a part already. Check that before you do something that must not happen twice.\n</taken_over>\n\n";
 
 struct OnDrop<F: FnOnce()>(Option<F>);
 
@@ -702,7 +703,7 @@ impl Run<'_> {
         if uses_mcp {
             specs.push(McpServerSpec {
                 id: ade_harness::TEAM_SERVER_ID.to_string(),
-                name: "TOMO".to_string(),
+                name: "Tomo".to_string(),
                 transport: McpTransport::Http,
                 command: String::new(),
                 args: Vec::new(),
@@ -711,7 +712,7 @@ impl Run<'_> {
             });
         } else {
             let helper = team::materialize_helper()
-                .ok_or_else(|| fail("the TOMO tools are not available".to_string()))?;
+                .ok_or_else(|| fail("the Tomo tools are not available".to_string()))?;
             extra_env.insert("TOMO_TEAM".to_string(), helper.to_string_lossy().into_owned());
             extra_env.insert("TOMO_TEAM_URL".to_string(), format!("{base}/tool"));
             extra_env.insert("TOMO_TEAM_REPO".to_string(), String::new());

@@ -1102,7 +1102,7 @@ fn trim_oldest<T>(
 }
 
 async fn append_attempt_log(state: &AppState, attempt_id: u64, line: String) {
-    println!("[TOMO][Attempt #{attempt_id}] {line}");
+    println!("[Tomo][Attempt #{attempt_id}] {line}");
     let (kind, title, detail) = classify_log_line(&line);
     let seq = state.next_log_seq.fetch_add(1, Ordering::SeqCst);
     let ts_ms = now_ms();
@@ -2896,7 +2896,7 @@ async fn verify_and_discover_github(
         }
     };
     let mut headers = HeaderMap::new();
-    headers.insert(header::USER_AGENT, HeaderValue::from_static("TOMO-ADE"));
+    headers.insert(header::USER_AGENT, HeaderValue::from_static("Tomo-ADE"));
     headers.insert(
         header::ACCEPT,
         HeaderValue::from_static("application/vnd.github+json"),
@@ -5449,7 +5449,7 @@ async fn run_child_turn(child: ChildTurn) {
         if worker_ok {
             let note = match team::merge_child_into_lead(&state, child_id, &title).await {
                 Ok(note) => note,
-                Err(e) => format!("TOMO could not merge the files of this teammate: {e}"),
+                Err(e) => format!("Tomo could not merge the files of this teammate: {e}"),
             };
             append_attempt_log(&state, child_id.0, format!("[status] {note}")).await;
             worker_output = format!("{note}\n{worker_output}");
@@ -5920,7 +5920,7 @@ fn spawn_attempt_driver_task(
                 format!("tomo-attempt-{}-turn-{}.md", attempt_id.0, turn_num)
             };
             let content = format!(
-                "# TOMO Mock Task Summary\n\n- Attempt: {}\n- Turn: {}\n- Title: {}\n- Prompt: {}\n",
+                "# Tomo Mock Task Summary\n\n- Attempt: {}\n- Turn: {}\n- Title: {}\n- Prompt: {}\n",
                 attempt_id.0,
                 turn_num,
                 launch.title,
@@ -6379,7 +6379,7 @@ fn spawn_attempt_driver_task(
                     if launch.driver_kind == "claude" {
                         bot_mcp_specs.push(McpServerSpec {
                             id: ade_harness::TEAM_SERVER_ID.to_string(),
-                            name: "TOMO Worker Bridge".to_string(),
+                            name: "Tomo Worker Bridge".to_string(),
                             transport: McpTransport::Http,
                             command: String::new(),
                             args: Vec::new(),
@@ -6455,7 +6455,7 @@ fn spawn_attempt_driver_task(
                 } else {
                     prompt_preamble.push_str(
                         "\n[Turn Outcome Protocol]\n\
-                         TOMO bridge tools are not available in this CLI session. \
+                         Tomo bridge tools are not available in this CLI session. \
                          End your final reply with a single fenced `tomo-turn-outcome` JSON block containing exactly one outcome:\n\
                          - Code changes ready for verification/merge:\n\
                          ```tomo-turn-outcome\n\
@@ -6607,7 +6607,7 @@ fn spawn_attempt_driver_task(
 
             loop {
                 if watch.is_over() {
-                    let line = "[status] The Bot declared its turn finished again and again, so TOMO ended it";
+                    let line = "[status] The Bot declared its turn finished again and again, so Tomo ended it";
                     append_attempt_log(&state, attempt_id.0, line.to_string()).await;
                     let _ = handler.cancel_turn();
                     (saw_terminated, final_exit_code) = (true, Some(0));
@@ -7718,7 +7718,7 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
                     "Blocked auto-dispatch of unblocked WorkItem #{} ({:?}): {err}",
                     launch.work_item_id.0, launch.title
                 );
-                eprintln!("[TOMO] {msg}");
+                eprintln!("[Tomo] {msg}");
                 let mut k = state.kernel.lock().await;
                 let _ = k.raise_work_item_attention(
                     launch.work_item_id,
@@ -7822,7 +7822,7 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
                     }
                 }
                 println!(
-                    "[TOMO] DAG unblocked WorkItem #{} ({:?}) -> attempts {:?}",
+                    "[Tomo] DAG unblocked WorkItem #{} ({:?}) -> attempts {:?}",
                     launch.work_item_id.0, launch.title, ids
                 );
             }
@@ -7831,7 +7831,7 @@ async fn dispatch_unblocked_dag_launches(state: &AppState) {
                     "Failed to auto-dispatch unblocked WorkItem #{} ({:?}): {err}",
                     launch.work_item_id.0, launch.title
                 );
-                eprintln!("[TOMO] {msg}");
+                eprintln!("[Tomo] {msg}");
                 // F-12: Surface auto-dispatch failure as blocking AttentionRequired in Inbox!
                 let mut k = state.kernel.lock().await;
                 let _ = k.raise_work_item_attention(
@@ -8068,7 +8068,7 @@ async fn create_task_internal(
     if external_source.is_some() && !admitted_iso.denies_credential_read {
         return Err((
             StatusCode::BAD_REQUEST,
-            "a task written by someone else needs a system sandbox, and TOMO has none on this system".to_string(),
+            "a task written by someone else needs a system sandbox, and Tomo has none on this system".to_string(),
         ));
     }
 
@@ -8255,7 +8255,7 @@ async fn create_task_internal(
 
     if was_blocked {
         println!(
-            "[TOMO] Task #{} queued as DAG-blocked: {:?} | drivers={:?} | sandbox={:?}",
+            "[Tomo] Task #{} queued as DAG-blocked: {:?} | drivers={:?} | sandbox={:?}",
             wid.0, title, driver_list, admitted_tier
         );
         return Ok(CreateTaskOutcome {
@@ -8307,7 +8307,7 @@ async fn create_task_internal(
     }
 
     println!(
-        "[TOMO] Task #{} created: {:?} | drivers={:?} | sandbox={:?} | attempts={:?}",
+        "[Tomo] Task #{} created: {:?} | drivers={:?} | sandbox={:?} | attempts={:?}",
         wid.0, title, driver_list, admitted_tier, attempt_ids
     );
 
@@ -14055,7 +14055,7 @@ mod tests {
             &repo,
             &[
                 "-c",
-                "user.name=TOMO Test",
+                "user.name=Tomo Test",
                 "-c",
                 "user.email=test@tomo.local",
                 "commit",

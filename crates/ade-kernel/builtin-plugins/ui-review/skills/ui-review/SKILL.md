@@ -5,10 +5,10 @@ description: Review an interface, a page or a text that the user wants to improv
 
 # Review and suggest
 
-The user decides about every suggestion in the review workbench of TOMO. You only look and suggest. Do not change the project in the same task.
+The user decides about every suggestion in the review workbench of Tomo. You only look and suggest. Do not change the project in the same task.
 
 1. Look at the real thing. Start the app or open the page, and take screenshots of the states that matter: narrow and wide, light and dark, empty and full. A review from the code alone misses what the user sees. If you cannot run it, say so in the reason.
-   Work in the folder `artifacts` of your Bot folder, not in the project. Chrome, Edge and Chromium only take pictures inside the sandbox of TOMO with a profile of their own: `<browser> --headless=new --no-sandbox --disable-breakpad --disable-crash-reporter --user-data-dir=<work folder>/profile --hide-scrollbars --force-device-scale-factor=2 --window-size=1280,800 --screenshot=<file.png> <address>`. On macOS the program is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. Windows narrower than 500 pixels need an `iframe` of that width in a page of your own.
+   Work in the folder `artifacts` of your Bot folder, not in the project. Chrome, Edge and Chromium only take pictures inside the sandbox of Tomo with a profile of their own: `<browser> --headless=new --no-sandbox --disable-breakpad --disable-crash-reporter --user-data-dir=<work folder>/profile --hide-scrollbars --force-device-scale-factor=2 --window-size=1280,800 --screenshot=<file.png> <address>`. On macOS the program is `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`. Windows narrower than 500 pixels need an `iframe` of that width in a page of your own.
 2. Pick what matters. Three to eight suggestions that a user of the product would notice are worth more than twenty details. Leave out matters of taste.
 3. For each suggestion prepare:
    - `title`: the change in a few words, in the user's language.

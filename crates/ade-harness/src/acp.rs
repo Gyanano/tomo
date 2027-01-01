@@ -264,7 +264,7 @@ impl AcpTurn {
         self.emit(line, events);
     }
 
-    /// Answers a question of the engine. TOMO's own sandbox sets the limits, so it may do what it asks.
+    /// Answers a question of the engine. Tomo's own sandbox sets the limits, so it may do what it asks.
     fn asked(&mut self, id: &Value, method: &str, params: &Value) {
         let options = params["options"].as_array().cloned().unwrap_or_default();
         let kind = |k: &str| options.iter().find(|o| o["kind"] == k);

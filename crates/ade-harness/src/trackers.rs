@@ -388,7 +388,7 @@ pub async fn fetch_github_issues(
     .map_err(|e| sanitize_err(&e, tok))?;
 
     let mut headers = HeaderMap::new();
-    headers.insert(USER_AGENT, HeaderValue::from_static("TOMO-ADE"));
+    headers.insert(USER_AGENT, HeaderValue::from_static("Tomo-ADE"));
     headers.insert(
         ACCEPT,
         HeaderValue::from_static("application/vnd.github+json"),

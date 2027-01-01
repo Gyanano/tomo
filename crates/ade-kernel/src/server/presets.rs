@@ -83,7 +83,7 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 }
 
 /// Validates that `raw` is an existing real directory that neither equals, sits inside, nor
-/// encloses any sensitive credential, OS keychain, browser/mail, `.git`, or TOMO state directory.
+/// encloses any sensitive credential, OS keychain, browser/mail, `.git`, or Tomo state directory.
 pub fn validate_extra_writable_dir(
     raw: &str,
     state_dir: &Path,

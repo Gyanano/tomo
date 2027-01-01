@@ -29,7 +29,7 @@ import { Tip } from "@/components/ui/tooltip";
 
 interface InterruptionCardProps {
   fact: InterruptionFact;
-  /** Whether the user lets TOMO continue interrupted tasks. */
+  /** Whether the user lets Tomo continue interrupted tasks. */
   autoResume: boolean;
   hasToken: boolean;
   busyKeys: ReadonlySet<string>;
@@ -58,7 +58,7 @@ export function InterruptionCard({
   const number = new Intl.NumberFormat(locale);
   const unresolved = [...fact.effects.dispatching, ...fact.effects.unknown];
   const blocked = unresolved.length > 0;
-  // TOMO retries by itself only for causes that can pass, and only a few times without progress.
+  // Tomo retries by itself only for causes that can pass, and only a few times without progress.
   const resumesItself =
     autoResume &&
     !blocked &&

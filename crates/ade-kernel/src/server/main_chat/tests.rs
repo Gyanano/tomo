@@ -125,6 +125,7 @@ impl Fixture {
                 via: None,
                 touched: Arc::default(),
                 outside: Arc::default(),
+                asked: Vec::new(),
             },
         }
     }
@@ -192,6 +193,32 @@ async fn a_group_is_answered_by_the_mentioned_bot_or_its_first_member() {
         .call("POST", "/api/v1/chat/channels/superagent/messages", serde_json::json!({ "content": "x" }))
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "the former main Bot is gone");
+}
+
+#[tokio::test]
+async fn a_task_gets_the_words_since_the_last_task() {
+    let f = fixture().await;
+    let mut tools = f.tools(TrustLevel::InternalDerived);
+    let say = async |role: ChatRole, text: &str, runs: Vec<u64>| {
+        let mut data = f.pool.main_chats.data.lock().await;
+        let store = f.pool.main_chats.chat(&mut data, "bot:bot-a").unwrap();
+        let said = store.append_message_with_attachments(
+            "bot:bot-a".to_string(), role, None, "x".to_string(), text.to_string(), 1, None,
+            Vec::new(), Vec::new(), false, Vec::new(),
+        );
+        store.get_message_mut(said.id).unwrap().runs = runs;
+        said.id
+    };
+    say(ChatRole::User, "Build a shop.", Vec::new()).await;
+    say(ChatRole::Bot, "Started.", vec![9]).await;
+    say(ChatRole::User, "It needs a cart.", Vec::new()).await;
+    say(ChatRole::Bot, "What color?", Vec::new()).await;
+    tools.auth.asked = vec![say(ChatRole::User, "Blue.", Vec::new()).await];
+    let args = serde_json::json!({ "title": "Cart", "prompt": "Add a cart.", "project": "shop/app" });
+    tools.call("start_task", args).await.unwrap();
+    let shop = tools.projects().await.unwrap().remove(0).1;
+    let prompts: Vec<String> = shop.state.attempt_meta.read().await.values().map(|m| m.prompt.clone()).collect();
+    assert!(prompts.iter().any(|p| p.contains("> It needs a cart.\n\n> Blue.") && !p.contains("Build a shop")), "{prompts:?}");
 }
 
 #[tokio::test]

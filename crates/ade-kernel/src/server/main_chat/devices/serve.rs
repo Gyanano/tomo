@@ -163,7 +163,7 @@ pub(super) fn known(serving: &Serving, caller: &Caller) -> Result<(String, Devic
     device.map(|d| (id, d)).ok_or((StatusCode::FORBIDDEN, "unpaired".to_string()))
 }
 
-/// The paired computer that calls. A phone does not work with the Bots here as another TOMO does.
+/// The paired computer that calls. A phone does not work with the Bots here as another Tomo does.
 fn computer(serving: &Serving, caller: &Caller) -> Result<(String, Device), HttpError> {
     known(serving, caller).and_then(|(id, device)| match device.is_phone() {
         true => Err((StatusCode::FORBIDDEN, "not for phones".to_string())),
@@ -213,7 +213,7 @@ pub(super) fn clean(card: Card) -> Card {
     let addresses = card.addresses.into_iter().filter(|a| a.parse::<std::net::SocketAddr>().is_ok());
     Card {
         kind: card.kind,
-        name: clean_name(&card.name).unwrap_or_else(|| "TOMO".to_string()),
+        name: clean_name(&card.name).unwrap_or_else(|| "Tomo".to_string()),
         os: short(card.os),
         version: short(card.version),
         addresses: addresses.take(16).collect(),

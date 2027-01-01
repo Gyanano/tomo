@@ -106,7 +106,7 @@ pub(super) async fn merge_child_into_lead(
     let message = format!("tomo: merge {child_title}");
     let merged = git(&[
         "-c",
-        "user.name=TOMO Agent",
+        "user.name=Tomo Agent",
         "-c",
         "user.email=tomo-agent@local",
         "merge",
@@ -395,7 +395,7 @@ pub(super) async fn request_host_command(
     let ask = serde_json::json!({
         "question": request.reason,
         "options": [
-            { "id": APPROVE_OPTION, "label": "Run it", "effect": format!("TOMO runs the command on this {}{}.", ade_proto::os::COMPUTER, if cfg!(windows) { ", in PowerShell" } else { "" }) },
+            { "id": APPROVE_OPTION, "label": "Run it", "effect": format!("Tomo runs the command on this {}{}.", ade_proto::os::COMPUTER, if cfg!(windows) { ", in PowerShell" } else { "" }) },
             { "id": "deny", "label": "Do not run it", "effect": "The Bot looks for another way." }
         ],
     });
@@ -458,6 +458,9 @@ pub(super) async fn run_host_command(state: &AppState, attempt_id: AttemptId, cm
     text
 }
 
+/// What belongs to the user. A Bot that asks about everything costs more attention than it saves.
+pub(super) const WHAT_TO_ASK: &str = "what shapes the product or its later features, money, publishing, deleting data, or two sound ways of which the chosen one is expensive to change later. Decide everything else yourself (details, names, libraries, whatever can be undone) and mention it in one sentence of your summary. When you ask, recommend one answer and say what each one leads to later";
+
 /// Explains the team tools and the hand-off to a lead.
 pub(super) fn lead_guide(uses_helper: bool) -> String {
     let how = if uses_helper {
@@ -472,7 +475,7 @@ pub(super) fn lead_guide(uses_helper: bool) -> String {
     };
     format!(
         "<tomo_team>\n\
-         You lead this task inside TOMO. Decide yourself how to work: do small work directly, and \
+         You lead this task inside Tomo. Decide yourself how to work: do small work directly, and \
          build a team when the task has separable parts or needs skills you lack.\n\
          {how}\n\
          - list_team: the Bots you can assign.\n\
@@ -485,16 +488,18 @@ pub(super) fn lead_guide(uses_helper: bool) -> String {
          - request_host_command: ask the user to approve one command {where_it_runs}, such as an \
          install with {installer}. First try an install that needs no approval (npm, \
          pnpm, uv, pip in a virtual environment, cargo).\n\
-         - ask_human: only for a decision that is really the user's.\n\
+         - ask_human: only for {WHAT_TO_ASK}.\n\
          - hand_over_files: give back results that are no code of the project, such as a video or \
          a document. They are not merged. They may lie in your workspace or in `artifacts/` of your \
          own folder. The user sees and opens them only when they are handed over, so do not give \
          paths instead. Keep intermediate files out of the project. If you took \
          screenshots to check your work, hand over the ones that show the result before you clean \
          up; a small change needs none.\n\
-         TOMO commits, checks and merges your workspace after your last turn. Do not run git \
-         commit, push or merge. Finish everything the user asked for before you end your turn, \
-         check the result yourself, and close with a short summary in the user's language.\n\
+         Tomo commits, checks and merges your workspace after your last turn. Do not run git \
+         commit, push or merge. Finish everything the user asked for before you end your turn. \
+         Check the result yourself against the user's own words, one point after the other, if the \
+         task has them, and close with a short summary in the user's language. Where the brief and \
+         the user's words differ, the user's words count; say so.\n\
          </tomo_team>\n\n"
     )
 }
@@ -525,7 +530,7 @@ pub(super) const HELPER_USE: &str = if cfg!(windows) {
 };
 
 const HELPER: &str = r#"#!/bin/sh
-# Calls a TOMO team tool: tomo-team <tool> [json | - | file:path]
+# Calls a Tomo team tool: tomo-team <tool> [json | - | file:path]
 tool="${1:-help}"
 case "$2" in
   "") body='{}' ;;

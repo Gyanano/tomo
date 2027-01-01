@@ -332,7 +332,7 @@ fn parse_windows_proxy(output: &str) -> BTreeMap<String, String> {
     out
 }
 
-/// The proxy may change while TOMO runs, for example when the user switches it on, so the answer
+/// The proxy may change while Tomo runs, for example when the user switches it on, so the answer
 /// is kept for a short time only.
 #[cfg(windows)]
 fn detect_windows_system_proxy() -> BTreeMap<String, String> {
@@ -429,7 +429,7 @@ fn is_bot_writable_path(dir: &Path, home: Option<&Path>) -> bool {
         .any(|dir| matches_target(&dir))
 }
 
-/// Folders of tools that an installer may have added to `PATH` after TOMO was started.
+/// Folders of tools that an installer may have added to `PATH` after Tomo was started.
 fn windows_tool_dirs(var: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
     [
         ("APPDATA", "npm"),
@@ -576,7 +576,7 @@ fn build_sanitized_env_inner(
             env.insert((*key).to_string(), val);
         }
     }
-    // GUI launches (macOS TOMO.app) start with a minimal PATH. Only online agent commands include
+    // GUI launches (macOS Tomo.app) start with a minimal PATH. Only online agent commands include
     // agent-writable CLI directories; offline verification excludes them so verify_program matches
     // trusted toolchain binaries only (F-09 / R1-03).
     if let Some(augmented) = augment_path_with_user_bins(

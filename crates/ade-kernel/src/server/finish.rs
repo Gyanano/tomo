@@ -124,7 +124,7 @@ async fn hand_to_user(state: &AppState, attempt_id: AttemptId, why: &str, detail
     append_attempt_log(state, attempt_id.0, format!("[verify] {detail}")).await;
     // The Bot does not see this log, so its next turn starts with the reason.
     if let Ok(mut notes) = state.queued_notes.lock() {
-        let note = format!("TOMO did not merge your last result. Reason:\n{detail}");
+        let note = format!("Tomo did not merge your last result. Reason:\n{detail}");
         notes.insert(attempt_id, vec![note]);
     }
     update_handoff(state, attempt_id.0, |h| {
@@ -159,7 +159,7 @@ fn sync_with_target(c: &Candidate) -> Result<Vec<String>, String> {
     }
     let merged = git(&[
         "-c",
-        "user.name=TOMO Agent",
+        "user.name=Tomo Agent",
         "-c",
         "user.email=tomo-agent@local",
         "merge",

@@ -257,7 +257,7 @@ pub(super) enum Reversed {
 
 /// A commit with the files of `tree`. It is not on any branch yet.
 fn commit_of(repo: &Path, tree: &str, parent: &str, message: &str) -> Result<String, String> {
-    let who = ["-c", "user.name=TOMO Agent", "-c", "user.email=tomo-agent@local"];
+    let who = ["-c", "user.name=Tomo Agent", "-c", "user.email=tomo-agent@local"];
     let args = [&who[..], &["commit-tree", tree, "-p", parent, "-m", message]].concat();
     git_stdout(repo, GitOpClass::WorktreeLocal, &args).map_err(|e| e.to_string())
 }

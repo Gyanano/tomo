@@ -1,4 +1,4 @@
-//! What differs between the operating systems TOMO runs on.
+//! What differs between the operating systems Tomo runs on.
 
 use std::ffi::OsStr;
 use std::io;
@@ -12,7 +12,7 @@ pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     dunce::canonicalize(path)
 }
 
-/// Keeps a console window from flashing up for each program that TOMO starts on Windows.
+/// Keeps a console window from flashing up for each program that Tomo starts on Windows.
 pub fn quiet(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
@@ -58,7 +58,7 @@ fn recent<T: Clone>(kept: &Recent<T>, ask: impl FnOnce() -> T) -> T {
 }
 
 /// Folders of another owner that the user told Git to trust, as on disks from an older Windows.
-/// TOMO runs Git without the other settings of the user.
+/// Tomo runs Git without the other settings of the user.
 fn safe_folders() -> Vec<String> {
     static KEPT: Recent<Vec<String>> = Recent::new(None);
     recent(&KEPT, || {
@@ -114,7 +114,7 @@ fn path_in_registry(output: &str, var: impl Fn(&str) -> Option<String>) -> Optio
     Some(out)
 }
 
-/// The line-ending setting for Git, which TOMO otherwise runs without the settings of the user. Git
+/// The line-ending setting for Git, which Tomo otherwise runs without the settings of the user. Git
 /// for Windows turns the conversion on, and checkouts of the user would look changed without it.
 pub fn git_autocrlf() -> &'static str {
     static SETTING: OnceLock<String> = OnceLock::new();
@@ -344,7 +344,7 @@ fn behind_batch_file(text: &str) -> Option<String> {
 }
 
 /// The shell that runs the commands of checks and Bots. Windows has none; Git for Windows, which
-/// TOMO needs anyway, brings one along. `bash.exe` of Windows itself is a Linux and does not count.
+/// Tomo needs anyway, brings one along. `bash.exe` of Windows itself is a Linux and does not count.
 pub fn shell() -> String {
     static SHELL: OnceLock<String> = OnceLock::new();
     if !cfg!(windows) {

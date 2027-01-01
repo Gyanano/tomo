@@ -131,7 +131,7 @@ pub fn validate_mcp_server_spec(spec: &McpServerSpec) -> Result<(), String> {
     Ok(())
 }
 
-/// Id of the MCP server TOMO offers to a lead.
+/// Id of the MCP server Tomo offers to a lead.
 pub const TEAM_SERVER_ID: &str = "tomo-worker-bridge";
 /// A question to a teammate or an approval by the user can take hours. Claude Code would give up
 /// after 60 seconds.

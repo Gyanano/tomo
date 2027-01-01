@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Minimal capability for TOMO desktop main window","local":true,"windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging","core:window:allow-internal-toggle-maximize"]}}
+{"default":{"identifier":"default","description":"Minimal capability for Tomo desktop main window","local":true,"windows":["main"],"permissions":["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging","core:window:allow-internal-toggle-maximize"]}}

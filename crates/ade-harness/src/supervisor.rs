@@ -53,7 +53,7 @@ impl ProcessIdentity {
             i32::try_from(self.pid)
                 .is_ok_and(|pid| killpg(Pid::from_raw(pid), None) == Err(Errno::ESRCH))
         }
-        // The job of a turn ends all its processes at the latest when TOMO itself ends.
+        // The job of a turn ends all its processes at the latest when Tomo itself ends.
         #[cfg(not(unix))]
         {
             true
@@ -397,7 +397,7 @@ const MACOS_APP_EDITORS: &[(&str, &str)] = &[
     ("orca", "Orca"),
 ];
 
-/// Editors that a command starts. A terminal editor shows nothing without a terminal, which TOMO
+/// Editors that a command starts. A terminal editor shows nothing without a terminal, which Tomo
 /// does not open on Windows.
 const CLI_EDITORS: &[(&str, &str, &str)] = if cfg!(windows) {
     &[

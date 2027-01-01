@@ -98,7 +98,7 @@ export function BotAvatar({
         className,
       )}
     >
-      <AvatarImage src={src} alt={label || "TOMO Bot"} className="object-cover" />
+      <AvatarImage src={src} alt={label || "Tomo Bot"} className="object-cover" />
       <AvatarFallback
         className={cn(
           radius,

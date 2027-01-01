@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       echo "Unknown argument: $1" >&2
-      echo "Usage: $0 [--app <TOMO.app>] [--out-dir <dir>] [--version <semver>]" >&2
+      echo "Usage: $0 [--app <Tomo.app>] [--out-dir <dir>] [--version <semver>]" >&2
       exit 1
       ;;
   esac
@@ -39,8 +39,8 @@ done
 
 # Without an app of its own, it builds one, so that a package never holds an older program.
 if [[ -z "$APP_PATH" ]]; then
-  APP_PATH="$REPO_ROOT/desktop/src-tauri/target/release/bundle/macos/TOMO.app"
-  echo "Building TOMO.app..."
+  APP_PATH="$REPO_ROOT/desktop/src-tauri/target/release/bundle/macos/Tomo.app"
+  echo "Building Tomo.app..."
   pnpm --dir "$REPO_ROOT/web" run build
   pnpm --dir "$REPO_ROOT/web" run build:desktop
   pnpm --dir "$REPO_ROOT/desktop" run build:app
@@ -60,12 +60,12 @@ fi
 codesign --force --sign - "$APP_PATH"
 codesign --verify --deep --strict "$APP_PATH"
 
-VOL_NAME="TOMO $VERSION"
+VOL_NAME="Tomo $VERSION"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tomo-dmg-build.XXXXXX")"
 STAGE_DIR="$WORK_DIR/stage"
 RW_DMG="$WORK_DIR/rw.dmg"
-OUT_DMG="$OUT_DIR/TOMO-$VERSION-macos-arm64.dmg"
-OUT_ZIP="$OUT_DIR/TOMO-$VERSION-macos-arm64.zip"
+OUT_DMG="$OUT_DIR/Tomo-$VERSION-macos-arm64.dmg"
+OUT_ZIP="$OUT_DIR/Tomo-$VERSION-macos-arm64.zip"
 MOUNT_DEV=""
 MOUNT_DIR=""
 
@@ -86,8 +86,8 @@ rsvg-convert -w 660 -h 400 "$BG_SVG" -o "$WORK_DIR/background.png"
 rsvg-convert -w 1320 -h 800 "$BG_SVG" -o "$WORK_DIR/background@2x.png"
 tiffutil -cathidpicheck "$WORK_DIR/background.png" "$WORK_DIR/background@2x.png" -out "$STAGE_DIR/.background/background.tiff"
 
-echo "Staging TOMO.app and Applications symlink..."
-ditto "$APP_PATH" "$STAGE_DIR/TOMO.app"
+echo "Staging Tomo.app and Applications symlink..."
+ditto "$APP_PATH" "$STAGE_DIR/Tomo.app"
 ln -s /Applications "$STAGE_DIR/Applications"
 
 echo "Creating temporary read-write DMG..."
@@ -145,7 +145,7 @@ tell application "Finder"
     set text size of viewOptions to 13
     set background color of viewOptions to {3341, 3598, 4369}
     set background picture of viewOptions to file ".background:background.tiff"
-    set position of item "TOMO.app" to {185, 188}
+    set position of item "Tomo.app" to {185, 188}
     set position of item "Applications" to {475, 188}
     set bounds of w to {200, 140, 860, 568}
     update without registering applications
@@ -174,7 +174,7 @@ ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$OUT_ZIP"
 
 (
   cd "$OUT_DIR"
-  shasum -a 256 "TOMO-$VERSION-macos-arm64.dmg" "TOMO-$VERSION-macos-arm64.zip" > SHA256SUMS.txt
+  shasum -a 256 "Tomo-$VERSION-macos-arm64.dmg" "Tomo-$VERSION-macos-arm64.zip" > SHA256SUMS.txt
 )
 
 echo "Done:"

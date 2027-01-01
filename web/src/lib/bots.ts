@@ -117,7 +117,7 @@ export const FIRST_BOT_ID = "bot-tomo";
 export const FIRST_BOTS: BotProfile[] = [
   {
     id: FIRST_BOT_ID,
-    name: "TOMO",
+    name: "Tomo",
     role: "",
     avatar: "kit:chalk:none:none:none:none",
     driver: "claude",
@@ -220,7 +220,7 @@ export function getAvailableBots(settings: UserSettings | null): BotProfile[] {
   return FIRST_BOTS;
 }
 
-/** `DiscoveredSkill.source` of the skills that ship with TOMO. */
+/** `DiscoveredSkill.source` of the skills that ship with Tomo. */
 export const BUILTIN_SKILL_SOURCE = "builtin";
 
 /** User skills are opt-in per Bot. Built-in skills are on unless the Bot disables them. */

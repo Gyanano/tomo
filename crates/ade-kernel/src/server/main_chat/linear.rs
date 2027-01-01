@@ -3,7 +3,7 @@
 //!
 //! A project is synced only after the user turned it on. Its tasks and plans become tickets, and
 //! their state and results follow. A ticket that is still open and carries the label `bot:<name>`
-//! becomes a planned task of that Bot. TOMO has no public address, so it asks Linear regularly
+//! becomes a planned task of that Bot. Tomo has no public address, so it asks Linear regularly
 //! instead of being told.
 
 mod api;
@@ -364,7 +364,7 @@ fn run_mark(run: &TaskRun) -> Option<String> {
 
 fn bot_name(settings: &UserSettings, id: &str) -> String {
     let bot = settings.bots.iter().find(|b| b.id == id);
-    bot.map_or_else(|| "TOMO".to_string(), |b| b.name.clone())
+    bot.map_or_else(|| "Tomo".to_string(), |b| b.name.clone())
 }
 
 struct Say(bool);
@@ -380,7 +380,7 @@ impl Say {
 
     fn signed(&self, body: &str, bot: &str) -> String {
         let from = self.pick("来自", "From");
-        format!("{}\n\n{from} {bot} · TOMO", scrub(body).trim())
+        format!("{}\n\n{from} {bot} · Tomo", scrub(body).trim())
     }
 }
 
@@ -590,7 +590,7 @@ async fn push_run(
             Some(match question {
                 Some(q) => format!("{}\n\n{q}", say.pick("需要用户决定：", "This needs a decision of the user:")),
                 None => say
-                    .pick("需要用户在 TOMO 里处理，任务才能继续。", "This waits for the user in TOMO.")
+                    .pick("需要用户在 Tomo 里处理，任务才能继续。", "This waits for the user in Tomo.")
                     .to_string(),
             })
         }
@@ -803,7 +803,7 @@ pub(super) async fn run(pool: RepoPool) {
 // Tools of a Bot.
 
 async fn tool_api(pool: &RepoPool) -> Result<Api, String> {
-    connect(pool).await.ok_or_else(|| "Linear is not connected in the settings of TOMO".to_string())
+    connect(pool).await.ok_or_else(|| "Linear is not connected in the settings of Tomo".to_string())
 }
 
 fn synced_teams(pool: &RepoPool) -> Result<BTreeSet<String>, String> {

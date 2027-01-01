@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="desktop/src-tauri/icons/icon.svg" width="88" height="88" alt="TOMO logo" />
+  <img src="desktop/src-tauri/icons/icon.svg" width="88" height="88" alt="Tomo logo" />
 </p>
 
-<h1 align="center">TOMO</h1>
+<h1 align="center">Tomo</h1>
 
 <p align="center">
   本地优先的多 Agent 协作工作台，支持 macOS 和 Windows，另有 Android 手机 App。<br />
@@ -24,59 +24,59 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/workbench.png" alt="TOMO 多 Agent 协作工作台" width="100%" />
+  <img src="docs/assets/workbench.png" alt="Tomo 多 Agent 协作工作台" width="100%" />
 </p>
 
 ---
 
 ## 下载
 
-[**下载 TOMO 0.1.0**](https://github.com/Gyanano/tomo/releases/latest)
+[**下载 Tomo 0.1.0**](https://github.com/Gyanano/tomo/releases/latest)
 
 | 系统 | 文件 | 第一次打开 |
 |---|---|---|
-| macOS 13 以上，Apple 芯片 | `TOMO-0.1.0-macos-arm64.dmg` | 拖进「应用程序」。App 没有经过 Apple 公证，如果打不开，运行一次 `xattr -dr com.apple.quarantine /Applications/TOMO.app` |
-| Windows 10 或 11，x64（测试版） | `TOMO-0.1.0-windows-x64-setup.exe` | 安装包没有签名，点「更多信息 → 仍要运行」。需要先装 [Git for Windows](https://git-scm.com/download/win) |
-| Android 8 以上，arm64（早期版本） | `TOMO-0.1.0-android.apk` | 允许浏览器安装应用。装好后在电脑上打开「设置 → 设备 → 添加手机」，用手机扫码 |
+| macOS 13 以上，Apple 芯片 | `Tomo-0.1.0-macos-arm64.dmg` | 拖进「应用程序」。如果 macOS 提示无法打开，在终端运行一次 `xattr -dr com.apple.quarantine /Applications/Tomo.app` |
+| Windows 10 或 11，x64（预览版） | `Tomo-0.1.0-windows-x64-setup.exe` | Windows 提示来源未知时，点「更多信息 → 仍要运行」。需要先安装 [Git for Windows](https://git-scm.com/download/win) |
+| Android 8 以上，arm64（预览版） | `Tomo-0.1.0-android.apk` | 允许浏览器安装应用。装好后在电脑上打开「设置 → 设备 → 添加手机」，用手机扫码 |
 
 还需要至少一个已登录的编程 CLI（`claude`、`codex`、`agy`、`opencode`、`pi`、`dsh` 等），或者 OpenAI、Anthropic、Gemini、DeepSeek 的 API Key。
 
-## 为什么做 TOMO？
+## 为什么做 Tomo？
 
 同时让 3 到 10 个编程 Agent 干活，很快就会演变成一堆终端标签页、手动管理的 Git Worktree、复制粘贴的上下文，以及不停地人工盯盘。
 
-**TOMO 把它变成一个安静、清晰的团队聊天工作台。** 你只需要像跟同事沟通一样找对应的专业 Bot（架构师、界面工程师、后端审阅官等）对话。底层由 TOMO 自动为每次尝试创建隔离的 Git Worktree、调度并行或接力 Worker、执行只降不升的权限约束、完成验证与跨模型审阅，并只把真正需要你拍板的事项推送到收件箱。
+**Tomo 把它变成一个安静、清晰的团队聊天工作台。** 你只需要像跟同事沟通一样找对应的专业 Bot（架构师、界面工程师、后端审阅官等）对话。底层由 Tomo 自动为每次尝试创建隔离的 Git Worktree、调度并行或接力 Worker、执行只降不升的权限约束、完成验证与跨模型审阅，并只把真正需要你拍板的事项推送到收件箱。
 
 ## 适合你吗？
 
 **适合**：你手上有几份编程订阅（Claude、ChatGPT、Gemini 等），想像发微信一样把活派给它们，自己只处理需要拿主意的事。
 
-**暂时不适合**：你需要 Linux 桌面版、iPhone App、多人团队账号，或者商业软件级别的稳定性。这些还没有做，见[规划](#规划)。
+**目前支持的平台**：macOS、Windows 和 Android，面向个人使用。后续方向见[规划](#规划)。
 
 ## 现在能做什么
 
-- **一个 Bot 起步**：第一次打开只有 TOMO。选好引擎，它会先认识你，再按你做的事建议要不要添加别的 Bot。
+- **一个 Bot 起步**：第一次打开只有 Tomo。选好引擎，它会先认识你，再按你做的事建议要不要添加别的 Bot。
 - **每个 Bot 是一位长期同事**：每个 Bot 有自己的角色、记忆和一个主聊天，主聊天不分项目。你说要做什么，它回答、派任务、汇报结果。在聊天里（包括手机上）让它改名字、角色或做事方式，它就会改。
 - **同时推进多个项目**：每个任务在自己的 Git Worktree 里运行。项目检查通过后，结果自动合入本地默认分支。默认不推送，可以按项目打开「合入后自动推送」。冲突或检查失败时才找你。
 - **一处看全任务**：聊天右侧按「需要你、进行中、计划中、定时、已结束」列出这个 Bot 的任务。已结束的任务按时间分组，可以搜索，也可以按项目筛选。
 - **结果直接看**：每张任务卡上有检查是否通过和交付文件数。点开就在右侧看到文件、检查输出、说明和代码差异，图片和表格直接显示。合入的改动可以一键撤销，也可以恢复。
-- **用你已有的订阅**：支持 `Claude Code`、`OpenAI Codex`、`Antigravity`（`agy`）、`OpenCode`、`Pi` 和 `DeepSeek Harness`（`dsh`），也支持 OpenAI、Anthropic、Gemini、DeepSeek 的 API。另外 21 个支持 ACP 协议的引擎装好就会自动出现，例如 `Grok Build`、`Kimi Code`、`Qwen Code`、`CodeBuddy`、`Qoder`、`MiniMax Code`、`GitHub Copilot` 和 `Cursor CLI`；其中 `Grok Build` 和 `OMP` 完整实测过，其余会在设置里标明。在输入框里就能换模型或换引擎，聊天接着继续。额度用完时，可以按你设定的顺序自动换用其他引擎，恢复后再换回来（默认关闭）。没有打开时，TOMO 会说明要等到几点，你也可以当场让另一个引擎接着做。
+- **用你已有的订阅**：支持 `Claude Code`、`OpenAI Codex`、`Antigravity`（`agy`）、`OpenCode`、`Pi` 和 `DeepSeek Harness`（`dsh`），也支持 OpenAI、Anthropic、Gemini、DeepSeek 的 API。另外 21 个支持 ACP 协议的引擎装好就会自动出现，例如 `Grok Build`、`Kimi Code`、`Qwen Code`、`CodeBuddy`、`Qoder`、`MiniMax Code`、`GitHub Copilot` 和 `Cursor CLI`；其中 `Grok Build` 和 `OMP` 已完成适配，其余为实验性支持，设置里有标注。在输入框里就能换模型或换引擎，聊天接着继续。额度用完时，可以按你设定的顺序自动换用其他引擎，恢复后再换回来（默认关闭）。没有打开时，Tomo 会说明要等到几点，你也可以当场让另一个引擎接着做。
 - **看得见的上下文**：输入框旁的圆圈显示上下文占用。使用 Claude Code 时，还能看到系统提示、技能、MCP 和对话各占多少。
-- **在手机上继续聊**：扫码把 Bot 连接到飞书或微信，用的是同一个主聊天。TOMO 从你的 Mac 主动连出，不需要公网地址，只听扫码人的消息。目前只支持私聊。
-- **手机 App（Android，早期版本）**：在「设置 → 设备」里点「添加手机」，用手机扫码。手机直接连你的电脑，走局域网或 Tailscale，不经过服务器。可以聊天、发图片、回答提问、批准命令、确认或撤销合入，随时看任务状态；锁屏时也会提醒你，你在用电脑时不响。
+- **在手机上继续聊**：扫码把 Bot 连接到飞书或微信，用的是同一个主聊天。Tomo 从你的 Mac 主动连出，不需要公网地址，只听扫码人的消息。目前只支持私聊。
+- **手机 App（Android，预览版）**：在「设置 → 设备」里点「添加手机」，用手机扫码。手机直接连你的电脑，走局域网或 Tailscale，不经过服务器。可以聊天、发图片、回答提问、批准命令、确认或撤销合入，随时看任务状态；锁屏时也会提醒你，你在用电脑时不响。
 - **和另一台电脑上的 Bot 聊**：在「设置 → 设备」里用配对码连接两台电脑（Mac 或 Windows），没有主从之分。对方的 Bot 会出现在左侧列表里，可以直接聊，也可以让你的 Bot 给它们派任务。代码从远程仓库拉取或直接传过去，做完合回本机；剪视频这类任务只交回成品。一台的额度用完时，可以由另一台接着做。优先走局域网，不通时走 Tailscale。默认关闭。
-- **和 Linear 同步**：按项目打开。新任务和计划会成为 Linear 工单，状态和结果随后更新，并署上 Bot 的名字。每个 Bot 有自己的标签，例如 `bot:阿克`。带这个标签的未开始工单会进入该 Bot 的「计划中」，TOMO 每分钟查一次。Bot 能搜索、阅读和评论工单，所以换一台电脑或加入新成员时，看 Linear 就能了解项目进展。
+- **和 Linear 同步**：按项目打开。新任务和计划会成为 Linear 工单，状态和结果随后更新，并署上 Bot 的名字。每个 Bot 有自己的标签，例如 `bot:阿克`。带这个标签的未开始工单会进入该 Bot 的「计划中」，Tomo 每分钟查一次。Bot 能搜索、阅读和评论工单，所以换一台电脑或加入新成员时，看 Linear 就能了解项目进展。
 - **团队协作**：Bot 可以拉其他 Bot 一起做，也可以互相审阅。你可以建群聊，用 `@` 点名。
 - **技能、MCP 和工单**：可以按 Bot 开关技能，接入 MCP 服务，查看 Linear 和 GitHub 的工单。
 - **定时任务**：让 Bot 按天、按周或按间隔运行。
 - **插件**：格式和 Claude Code 的插件相同。从文件夹、Git 地址或你在 Claude Code 里装过的插件中添加，里面的技能和 MCP 连接器对所有引擎的 Bot 生效（连接器目前支持 Claude Code、Codex 和直连 API），也可以只给某几个 Bot。安装前先列出它会运行什么。
 - **界面审阅**：让 Bot 审一遍界面，它交回带前后截图和理由的建议。你逐条采纳或忽略，采纳的合成一个任务交回给它做。
-- **本地优先**：聊天、记忆和任务记录都存在你的电脑上。引擎在 macOS 沙箱里运行；Windows 上没有系统沙箱，只有独立的工作区。
+- **本地优先**：聊天、记忆和任务记录都存在你的电脑上。每个任务都在独立的工作区里进行，macOS 上还会启用系统沙箱。Windows 版目前不含系统沙箱。
 
 ## 界面预览
 
 <p align="center">
-  <img src="docs/assets/phone.png" alt="手机上的 TOMO：聊天列表、提问、结果" width="85%" />
+  <img src="docs/assets/phone.png" alt="手机上的 Tomo：聊天列表、提问、结果" width="85%" />
   <br />
   <sub><strong>手机上</strong>：看哪些事需要你，当场回答，再看做成了什么。</sub>
 </p>
@@ -84,19 +84,19 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/plugins-hub.png" alt="TOMO 插件中心" />
+      <img src="docs/assets/plugins-hub.png" alt="Tomo 插件中心" />
       <br />
       <sub><strong>插件中心</strong>：开关插件、决定给哪些 Bot 用、查看它带来的技能和连接器。</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/ui-review-plugin.png" alt="TOMO 界面审阅" />
+      <img src="docs/assets/ui-review-plugin.png" alt="Tomo 界面审阅" />
       <br />
       <sub><strong>界面审阅</strong>：Bot 交来的建议，并排或拖动分界线对比，逐条采纳或忽略。</sub>
     </td>
   </tr>
   <tr>
     <td colspan="2" align="center">
-      <img src="docs/assets/settings-models.png" alt="TOMO 模型、CLI 与连接器设置" width="85%" />
+      <img src="docs/assets/settings-models.png" alt="Tomo 模型、CLI 与连接器设置" width="85%" />
       <br />
       <sub><strong>模型、CLI 与连接器</strong>：一站式管理本地编程 Agent、API 供应商、MCP 连接器与外部工单平台。</sub>
     </td>
@@ -123,7 +123,7 @@ pnpm --dir web install --frozen-lockfile
 pnpm --dir web run build
 pnpm --dir web run build:desktop
 
-# 安装 Tauri CLI 并打包 TOMO.app
+# 安装 Tauri CLI 并打包 Tomo.app
 pnpm --dir desktop install --frozen-lockfile
 MACOSX_DEPLOYMENT_TARGET=15.0 pnpm --dir desktop run build:app
 ```
@@ -131,7 +131,7 @@ MACOSX_DEPLOYMENT_TARGET=15.0 pnpm --dir desktop run build:app
 打包产物位于：
 
 ```text
-desktop/src-tauri/target/release/bundle/macos/TOMO.app
+desktop/src-tauri/target/release/bundle/macos/Tomo.app
 ```
 
 `bash scripts/build-dmg.sh` 会先构建 App，再打成 `.dmg` 和 `.zip`。
@@ -154,7 +154,7 @@ pnpm --dir web install --frozen-lockfile && pnpm --dir web run build
 pnpm --dir desktop install --frozen-lockfile && pnpm --dir desktop exec tauri build
 ```
 
-安装包位于 `desktop/src-tauri/target/release/bundle/nsis/`。安装包没有签名，第一次运行时 Windows 会提示来源未知。
+安装包位于 `desktop/src-tauri/target/release/bundle/nsis/`。自己构建的安装包不带签名，第一次运行时 Windows 会提示来源未知。
 
 ### 运行本地 Web 控制台（无桌面壳模式）
 
@@ -193,20 +193,20 @@ bash scripts/lint-all.sh --strict  # 推送前完整严格检查（含构建产�
 
 ## 规划
 
-目标：TOMO 用起来像微信或飞书，每个好友都是有自己记忆的数字员工。下面按打算做的顺序排列，还没有承诺日期。
+目标：Tomo 用起来像微信或飞书，每个好友都是有自己记忆的数字员工。下面按计划的先后顺序排列。
 
 1. **多设备协作**：两台电脑之间的聊天、派任务和额度接力已经能用。手机也可以分别连接每台设备。
-2. **Windows 支持**：桌面版已能构建和运行，还在测试。接下来是关闭窗口后在后台继续运行。
+2. **Windows 支持**：预览版已经发布。接下来支持关闭窗口后在后台继续运行。
 3. **聊天卡片和持续改进任务**：Bot 用卡片给出选项、对比和进度。你给一个能量化的目标，它反复尝试，把变好的留下。
 4. **更多消息通道**：邮箱、飞书群聊、飞书里的任务卡片和按钮。
 5. **语音**：语音输入，以及和 Bot 通话。
-6. **手机 App**：Android 版已能用，还在测试。接下来支持群聊和界面审阅。iPhone 版以后再看。
+6. **手机 App**：Android 预览版已经发布。接下来支持群聊和界面审阅，之后再考虑 iPhone 版。
 
 ## 项目状态与贡献说明
 
-TOMO 目前处于**快速早期迭代阶段**。
+Tomo 正在**持续更新**，0.1.0 是首个公开版本。
 
-在核心交互、多插件宿主架构与适配器契约稳定之前，仓库暂时关闭 Pull Request 通道。欢迎 Star 关注或克隆到本地体验，待首个公开里程碑稳定后再开放 PR 协作。
+使用中遇到问题，或者有想要的功能，欢迎到 [Issues](https://github.com/Gyanano/tomo/issues) 告诉我们。核心交互和插件接口定型之前，暂不接收 Pull Request。
 
 ## 开源协议
 

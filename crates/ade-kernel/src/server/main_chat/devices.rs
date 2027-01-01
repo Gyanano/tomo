@@ -1,4 +1,4 @@
-//! Links the TOMO of this computer with those on the user's other devices, as equals.
+//! Links the Tomo of this computer with those on the user's other devices, as equals.
 //!
 //! Each device keeps its own Bots, chats and memory. A paired device shows the chats of the others
 //! and passes on what the user writes there; nothing is copied, apart from what it showed last. In
@@ -218,7 +218,7 @@ fn computer_name() -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
     #[cfg(not(target_os = "macos"))]
     let named = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).ok();
-    clean_name(&named.unwrap_or_default()).unwrap_or_else(|| "TOMO".to_string())
+    clean_name(&named.unwrap_or_default()).unwrap_or_else(|| "Tomo".to_string())
 }
 
 fn clean_name(name: &str) -> Option<String> {
@@ -596,7 +596,7 @@ pub(super) async fn run(pool: RepoPool) {
     for id in links.keys() {
         devices.save_seen(id);
     }
-    // TOMO ends: nobody waits for open requests any more.
+    // Tomo ends: nobody waits for open requests any more.
     if let Some((task, _)) = &server {
         task.abort();
     }

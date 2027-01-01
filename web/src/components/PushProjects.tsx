@@ -6,7 +6,7 @@ import { useI18n } from "@/lib/i18n";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 
-/** Chooses the projects that TOMO pushes to their remote after a merge. */
+/** Chooses the projects that Tomo pushes to their remote after a merge. */
 export function PushProjects({ token, chosen, disabled, onChange }: {
   token: string | null;
   chosen: readonly string[];

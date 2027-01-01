@@ -37,7 +37,7 @@ fn init_temp_repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBu
     };
     run(&["init", "-b", "main"]);
     run(&["config", "user.email", "test@tomo.local"]);
-    run(&["config", "user.name", "TOMO Test"]);
+    run(&["config", "user.name", "Tomo Test"]);
     std::fs::write(repo.join("README.md"), "hello tomo\n").unwrap();
     run(&["add", "."]);
     run(&["commit", "-m", "initial commit"]);

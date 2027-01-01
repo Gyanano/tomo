@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checks TOMO runs before it merges a task of this repository. It works inside the TOMO sandbox:
+# Checks Tomo runs before it merges a task of this repository. It works inside the Tomo sandbox:
 # tests that start a sandbox or bind to the host themselves cannot run there and are skipped.
 # `cargo test --workspace --all-features` in a normal shell runs all of them.
 set -euo pipefail

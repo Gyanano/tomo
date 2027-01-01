@@ -571,7 +571,7 @@ export function ChatView({
   const openReviews = (chatState?.reviews ?? []).filter((r) => r.channel_id === channelId);
   const botDrafts = (chatState?.bot_drafts ?? []).filter((d) => d.channel_id === channelId);
 
-  // The first words of TOMO ask for its engine.
+  // The first words of Tomo ask for its engine.
   const choosesEngine =
     channelId === `bot:${FIRST_BOT_ID}` &&
     messages.length === 1 &&

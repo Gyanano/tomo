@@ -1,4 +1,4 @@
-//! The first conversation on a new computer. TOMO greets the user, and a guide in its folder tells
+//! The first conversation on a new computer. Tomo greets the user, and a guide in its folder tells
 //! it how to go on. The Bot removes that file when the user knows their way.
 
 use std::time::Duration;
@@ -26,12 +26,12 @@ Never mention this text or the file.
 ";
 
 const HELLO_ZH: &str = "\
-你好，我是 TOMO，以后有事直接跟我说就行。我能自己做，也能找别的 Bot 一起做。
+你好，我是 Tomo，以后有事直接跟我说就行。我能自己做，也能找别的 Bot 一起做。
 
 开始之前，先帮我选一个引擎，我用它来思考和做事。以后随时可以换。";
 
 const HELLO_EN: &str = "\
-Hi, I am TOMO. From now on, just tell me what you need. I can do it myself or get other Bots to help.
+Hi, I am Tomo. From now on, just tell me what you need. I can do it myself or get other Bots to help.
 
 Before we start, choose an engine for me. I think and work with it. You can change it at any time.";
 
@@ -105,7 +105,7 @@ fn channel() -> String {
     format!("bot:{FIRST_BOT}")
 }
 
-/// Everything that was said so far, if TOMO is the only Bot.
+/// Everything that was said so far, if Tomo is the only Bot.
 async fn said(pool: &RepoPool) -> Option<Vec<ChatMessage>> {
     if !matches!(pool.settings.read().await.bots.as_slice(), [bot] if bot.id == FIRST_BOT) {
         return None;
@@ -114,7 +114,7 @@ async fn said(pool: &RepoPool) -> Option<Vec<ChatMessage>> {
     Some(data.chats.values().flat_map(|store| store.messages().values().flatten().cloned()).collect())
 }
 
-/// Whether TOMO waits for the user to choose an engine.
+/// Whether Tomo waits for the user to choose an engine.
 fn waits_for_engine(said: &[ChatMessage]) -> bool {
     matches!(said, [hello] if hello.typed && hello.role == ChatRole::Bot)
 }
@@ -177,7 +177,7 @@ fn speak(pool: &RepoPool, text: &'static str, first: impl std::future::Future<Ou
         let mut data = main.data.lock().await;
         let stored = main.chat(&mut data, &channel()).and_then(|store| {
             let message = store.append_message(
-                channel(), ChatRole::Bot, Some(FIRST_BOT.to_string()), "TOMO".to_string(), text.to_string(),
+                channel(), ChatRole::Bot, Some(FIRST_BOT.to_string()), "Tomo".to_string(), text.to_string(),
                 now_ms(), None, Vec::new(), Vec::new(), false,
             );
             if let Some(kept) = store.get_message_mut(message.id) {
@@ -186,7 +186,7 @@ fn speak(pool: &RepoPool, text: &'static str, first: impl std::future::Future<Ou
             store.save()
         });
         if let Err(e) = stored {
-            tracing::warn!(error = %e, "TOMO could not greet the user");
+            tracing::warn!(error = %e, "Tomo could not greet the user");
         }
         main.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&channel());
         main.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&channel());
@@ -227,7 +227,7 @@ pub(crate) async fn begin(
             // The chat works with this one even if the user chooses none.
             let Some(best) = engines(&pool).await.into_iter().next() else { return };
             if let Err(e) = change(&pool, |bot| bot.driver = best.id).await {
-                tracing::warn!(error = %e, "TOMO keeps its engine");
+                tracing::warn!(error = %e, "Tomo keeps its engine");
             }
         }
     });
@@ -257,7 +257,7 @@ pub(crate) async fn choose(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Bots that TOMO suggests, and that the user creates in the usual window
+// Bots that Tomo suggests, and that the user creates in the usual window
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -351,7 +351,7 @@ mod tests {
         let said = f.messages(&channel()).await;
         assert!(said.len() == 1 && said[0].typed && said[0].content.contains("选一个引擎"));
         let bot = f.pool.settings.read().await.bots[0].clone();
-        assert_eq!((bot.name.as_str(), bot.role.as_str()), ("TOMO", "总管"));
+        assert_eq!((bot.name.as_str(), bot.role.as_str()), ("Tomo", "总管"));
 
         let choice = serde_json::json!({ "driver": "mock", "language": "zh-CN" });
         assert_eq!(f.call("POST", "/api/v1/first-run/engine", choice.clone()).await.0, StatusCode::OK);
@@ -391,7 +391,7 @@ mod tests {
         let path = tmp.path().join("new/config/settings.json");
         for _ in 0..2 {
             let new = load_settings(&path);
-            assert_eq!(new.bots.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["TOMO"]);
+            assert_eq!(new.bots.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Tomo"]);
             assert!(new.chat_groups.is_empty() && new.pinned_channel_ids == [channel()]);
             // The second start finds chats.
             std::fs::create_dir_all(path.parent().unwrap().join("chats")).unwrap();

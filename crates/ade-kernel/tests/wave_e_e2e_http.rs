@@ -29,7 +29,7 @@ fn init_repo(dir: &std::path::Path) {
     fs::create_dir_all(dir).unwrap();
     for args in [
         vec!["init", "-b", "main"],
-        vec!["config", "user.name", "TOMO Test"],
+        vec!["config", "user.name", "Tomo Test"],
         vec!["config", "user.email", "test@tomo.local"],
     ] {
         assert!(Command::new("git")

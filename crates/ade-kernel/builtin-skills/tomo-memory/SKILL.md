@@ -15,7 +15,7 @@ Put it in your final reply, one fact per tag:
 
 <tomo_memory>Run web tests with `pnpm --dir web test`.</tomo_memory>
 
-TOMO appends the text to `MEMORY.md` after a successful turn. When you need to correct or remove a fact, edit `MEMORY.md` directly instead.
+Tomo appends the text to `MEMORY.md` after a successful turn. When you need to correct or remove a fact, edit `MEMORY.md` directly instead.
 
 ## What to save
 Save user preferences, project conventions, decisions with their reason, and pitfalls that cost time. Skip anything the code or git history already shows, and progress on the current task.

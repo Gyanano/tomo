@@ -136,12 +136,12 @@ pub(super) async fn run(
                             let output =
                                 super::team::run_host_command(&state, attempt_id, &cmd.command).await;
                             format!(
-                                "The user approved your command and TOMO ran it on the computer of the user.\nCommand: {}\nResult: {output}\nContinue the task.",
+                                "The user approved your command and Tomo ran it on the computer of the user.\nCommand: {}\nResult: {output}\nContinue the task.",
                                 cmd.command
                             )
                         } else {
                             format!(
-                                "{prompt_text}\nTOMO did not run this command: {}\nFind another way or explain what cannot be done.",
+                                "{prompt_text}\nTomo did not run this command: {}\nFind another way or explain what cannot be done.",
                                 cmd.command
                             )
                         };

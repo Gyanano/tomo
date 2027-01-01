@@ -55,7 +55,7 @@ export interface CliEngine {
   keepMcp?: boolean;
   /** Command with which the user signs in, for an engine that cannot say whether that was done. */
   login?: string;
-  /** Nobody tried it out with TOMO yet. */
+  /** Nobody tried it out with Tomo yet. */
   untested?: boolean;
 }
 

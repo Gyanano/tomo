@@ -8,7 +8,7 @@ export interface AcpEngine {
   bins: string[];
   /** Command with which the user signs in. */
   login: string;
-  /** It was tried out with TOMO. */
+  /** It was tried out with Tomo. */
   tested?: boolean;
 }
 

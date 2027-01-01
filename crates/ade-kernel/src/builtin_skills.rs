@@ -1,4 +1,4 @@
-//! Built-in TOMO platform skills. They are compiled into the binary, copied to
+//! Built-in Tomo platform skills. They are compiled into the binary, copied to
 //! `~/.tomo/builtin-skills` at startup, and advertised to every Bot unless switched off.
 
 use std::io::Write;
@@ -89,7 +89,7 @@ pub fn materialize_builtin_skills() -> Result<PathBuf, String> {
 /// Startup wrapper: a failure is logged and never stops the server.
 pub fn materialize_builtin_skills_or_warn() {
     if let Err(err) = materialize_builtin_skills() {
-        tracing::warn!(error = %err, "failed to materialize built-in TOMO skills");
+        tracing::warn!(error = %err, "failed to materialize built-in Tomo skills");
     }
 }
 
@@ -180,7 +180,7 @@ pub fn build_tomo_skills_prompt_block(disabled: &[String], inline_bodies: bool) 
     }
     let root = builtin_skills_dir();
     let mut out = String::from(
-        "<tomo_skills>\nTOMO platform skills. The tools they name work only if they are in your tool list for this turn.\n",
+        "<tomo_skills>\nTomo platform skills. The tools they name work only if they are in your tool list for this turn.\n",
     );
     if !inline_bodies {
         out.push_str("Read the SKILL.md at the given path before using a skill.\n");
@@ -268,7 +268,7 @@ mod tests {
         let user = home.join("user");
         for (dir, name) in [
             ("a", "tomo-teamwork"),
-            ("b", "TOMO-custom"),
+            ("b", "Tomo-custom"),
             ("c", "my-skill"),
         ] {
             std::fs::create_dir_all(user.join(dir)).unwrap();
@@ -294,7 +294,7 @@ mod tests {
             assert_eq!(found.len(), 8);
             let teamwork = found.iter().find(|s| s.name == "tomo-teamwork").unwrap();
             assert_eq!(teamwork.source, BUILTIN_SKILL_SOURCE);
-            assert!(found.iter().all(|s| s.name != "TOMO-custom"));
+            assert!(found.iter().all(|s| s.name != "Tomo-custom"));
             assert!(found.iter().any(|s| s.name == "my-skill"));
         }
     }
