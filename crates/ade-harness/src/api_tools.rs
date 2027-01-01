@@ -71,7 +71,7 @@ pub trait KernelToolBridge: Send + Sync + std::fmt::Debug {
 }
 
 /// Bridge tools offered to API turns next to `spawn_worker`.
-pub const BRIDGE_TOOLS: [&str; 13] = [
+pub const BRIDGE_TOOLS: [&str; 15] = [
     "read_interruptions",
     "resume_interrupted",
     "abandon_interrupted",
@@ -85,6 +85,8 @@ pub const BRIDGE_TOOLS: [&str; 13] = [
     "create_bot",
     "request_host_command",
     "hand_over_files",
+    "set_goal",
+    "measure",
 ];
 
 /// Specifications shared by the in-process bridge and the MCP bridge.
@@ -255,6 +257,35 @@ pub fn bridge_tool_specs() -> Vec<(&'static str, &'static str, serde_json::Value
                     "files": { "type": "array", "items": { "type": "string" }, "description": "Paths in your workspace" }
                 },
                 "required": ["files"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[13],
+            "For a task that improves something measurable, such as speed, size, a pass rate or a score: fix once what is measured. Tomo runs the command now and after each of your tries. It cannot be changed later. If the command fails, nothing is set, so repair it and call this again.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "What is measured, a few plain words in the user's language, such as: time of a search" },
+                    "command": { "type": "string", "description": "Shell command, run in your workspace. Its last line ends with the number. It includes a build if one is needed" },
+                    "better": { "type": "string", "enum": ["lower", "higher"] },
+                    "unit": { "type": "string", "description": "Such as ms, KB or %" },
+                    "target": { "type": "number", "description": "The value that was agreed with the user, if any" },
+                    "least": { "type": "number", "description": "Smallest change that counts. Default: how much the first runs differ" },
+                    "runs": { "type": "integer", "description": "How often the command runs each time, 1 to 9; the middle value counts. Use 3 or more for times" },
+                    "locked": { "type": "array", "items": { "type": "string" }, "description": "Files and folders that measure: the script, its data, tests. They stay as they are now" }
+                },
+                "required": ["name", "command", "better"]
+            }),
+        ),
+        (
+            BRIDGE_TOOLS[14],
+            "Measure what you changed since the best state. Better: it stays and becomes the best state. Not better: your files go back to the best state, so never undo a try yourself. Put one idea into each try. Without arguments, it waits for a measurement that is still running.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string", "description": "One sentence for the user, in their language: what you changed and why it should help" },
+                    "drop": { "type": "boolean", "description": "Give this try up without measuring, for example because it cannot work" }
+                }
             }),
         ),
     ]

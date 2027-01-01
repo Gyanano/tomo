@@ -67,7 +67,7 @@
 1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
 2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
    - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
-3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 32 处组合实现：
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 33 处组合实现：
    - **界面审阅工作台 `ReviewWorkbench`（建议列表、前后并排、拖动分界线对比、采纳和忽略、聊天里的提示卡）**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `ScrollArea` + `DropdownMenu` + `Button` + `Skeleton` + `Tooltip` 组合实现，放在主界面共用的 `Resizable` 左栏和主区域里；
    - **插件中心 `PluginHubView`（插件列表、开关、给谁用、内容明细、添加插件）**：由官方 `Card` + `Collapsible` + `Switch` + `ToggleGroup` + `Dialog` + `AlertDialog` + `Alert` + `Input` + `Badge` + `Button` + `Skeleton` 组合实现；
    - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
@@ -93,6 +93,7 @@
    - **引擎设置列表 `EngineRows`（CLI 和直连 API 各占一行，点开设置密钥、默认模型、思考深度、高级选项；没装的引擎收在 `MoreEngines` 里）**：由官方 `Accordion` + `Select` + `Input` + `Switch` + `Collapsible` + `Badge` + `Button` + `Label` + `Tooltip` 组合实现，标志为内置的内联 SVG 或 `data:` 小图；
    - **设备配对 `DevicesPane` 和侧栏的远程 Bot `FarBots`（开关、配对码、连接状态、按设备分组）**：由官方 `Switch` + `Input` + `Dialog` + `Textarea` + `AlertDialog` + `Alert` + `Badge` + `Collapsible` + `Button` + `Label` + `Tooltip` 组合实现，头像复用已报备实现；
    - **任务交回的文件 `RunFiles`（文件名、大小、打开、在访达中显示、从另一台设备取回）**：由官方 `Button` + `Tooltip` 组合实现；
+   - **改进进度 `RunProgress` 和每次尝试的明细 `GoalTries`（起点、最好值、目标、曲线、留下或退回、退回的改动）**：由官方 `Collapsible` + `Button` + `Skeleton` 组合实现，曲线为不可交互的内联 SVG，代码差异复用 `DiffViewer`；
    - **成果面板 `ResultPanel` 和成果标记 `ResultBadge`（交付的文件和预览、检查结果、说明、改动）**：由官方 `Button` + `Collapsible` + `Dialog` + `Table` + `Skeleton` + `Tooltip` 组合实现，放在可调宽度的 `Resizable` 侧栏或 `Sheet` 里，代码差异复用 `DiffViewer`；
    - **手机首页 `HomePage`（需要你、Bot 列表、任务列表、底部两个标签、权限提示）**：由官方 `Button` + `Avatar` 组合实现；
    - **手机聊天页 `ChatPage`（消息、图片、任务卡、进行中的任务、输入区）**：由官方 `Button` + `Textarea` 组合实现，Markdown 复用桌面端的 `SafeMarkdown`；
@@ -119,10 +120,11 @@
    - 平台差异集中在 `crates/ade-proto/src/os.rs`：解析路径用 `os::canonicalize`，启动 Git 用 `os::git`，启动其他程序用 `os::command` 或 `os::launch`。业务代码不得直接写 `std::fs::canonicalize` 或 `Command::new("git")`。
    - Windows 上没有系统沙箱。维护者已同意任务在无沙箱的情况下运行：工作区仍然隔离，停止任务时结束整个进程树，界面必须写明没有系统沙箱。来自外部系统的任务（`external_source`）在 Windows 上一律拒绝。
 
-## 六、版本发布与语义化版本铁律
+## 六、版本发布规则
 
-本仓库所有清单文件（`Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`desktop/package.json`、`web/package.json`，以及 `mobile/` 下的 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`）当前统一锁定为初始发布版本 **`0.1.0`**，并严格遵守以下规则：
+所有清单文件的版本号必须一致：`Cargo.toml`、`desktop/src-tauri/Cargo.toml`、`desktop/src-tauri/tauri.conf.json`、`desktop/package.json`、`web/package.json`，以及 `mobile/` 下的 `package.json`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`。
 
-1. **严禁擅自升级版本号**：除非人类维护者明确指示升级版本，否则任何提交、构建或打包都不得改动任何清单文件中的 `version` 字段。
-2. **默认仅允许最小补丁位 +1**：当维护者要求升级但未指明升级位时，**只能**升级 `PATCH` 位（例如 `0.1.0` → `0.1.1`）。
-3. **升级 Minor / Major 必须先提案**：若判断某次迭代适合升级 `MINOR` 或 `MAJOR` 位，必须先向人类维护者说明理由并取得明确同意后再修改版本号。
+1. **不得擅自发版**：只有人类维护者明确要求发版时，才修改版本号、打标签、上传安装包。平时的提交、构建和打包都不改版本号。
+2. **默认补丁位加 1**：维护者要求发版但没有指定版本时，升级 `PATCH` 位（例如 `0.1.0` → `0.1.1`）。
+3. **指定了版本就按指定的**：`MINOR` 和 `MAJOR` 位只在维护者指定时才升级。认为该升时可以提出来，由维护者决定。
+4. **每次发版用新的标签**，不覆盖已经发布的版本，除非维护者明确要求。

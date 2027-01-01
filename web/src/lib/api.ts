@@ -1578,11 +1578,12 @@ async function getBytes(
 export async function fetchResultContent(
   token: string | null,
   of: ResultOf,
-  which: { file: number } | { path: string },
+  which: { file: number } | { path: string } | { try: number },
   signal?: AbortSignal,
 ): Promise<{ bytes: ArrayBuffer; type: string }> {
   const query = resultQuery(of);
   if ("file" in which) query.set("file", String(which.file));
+  else if ("try" in which) query.set("try", String(which.try));
   else query.set("path", which.path);
   return getBytes(`/api/v1/results/content?${query}`, token, signal);
 }

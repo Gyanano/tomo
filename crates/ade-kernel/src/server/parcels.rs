@@ -63,6 +63,7 @@ pub(super) fn piece(path: &Path, at: u64) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[derive(Clone)]
 pub(super) struct Parcels {
     root: PathBuf,
 }

@@ -77,6 +77,21 @@ async function tool(name, args_) {
     out({ type: "result", subtype: "error_during_execution", is_error: true, result: words });
     process.exit(1);
   }
+  if (prompt.includes("越改越小")) {
+    const put = (name, text) => fs.writeFileSync(name, text);
+    const size = () => fs.readFileSync("大小.txt", "utf8").trim();
+    put("量.js", 'console.log("结果 " + require("fs").readFileSync("大小.txt", "utf8"));\n');
+    put("大小.txt", "10\n");
+    const said = [];
+    const step = async (name, args) => { const a = await tool(name, args); said.push(`${size()}${a.includes('\\"kept\\":true') ? "留" : ""}${a.includes("as they were") ? "锁" : ""}`); return a; };
+    const bad = await tool("set_goal", { name: "大小", command: "node 没有.js", better: "lower" });
+    await step("set_goal", { name: "大小", command: "node 量.js", better: "lower", unit: "KB", target: 5, locked: ["量.js"] });
+    put("大小.txt", "8\n"); await step("measure", { note: "先减一点" });
+    put("大小.txt", "9\n"); put("多余.txt", "x"); await step("measure", { note: "这个没用" });
+    put("大小.txt", "7\n"); put("量.js", "console.log(0);\n"); await step("measure", { note: "偷改了量法" });
+    put("大小.txt", "4\n"); await step("measure", { note: "再减一点" });
+    return end(`改进：${bad.includes("failed") ? "坏命令被退回" : "坏命令没退回"} ${said.join(" ")} ${fs.existsSync("多余.txt") ? "有多余" : "没多余"}`);
+  }
   if (prompt.includes("按建议改")) {
     fs.writeFileSync("建议.js", "// 改好了\n");
     return end("按建议改好了");
@@ -354,6 +369,16 @@ try:
         sent, again = server("POST", to, {"card": pick}), server("POST", to, {"card": pick})
         check("a click on it is a message, once", sent["user_message"]["content"] == "蓝" and again.get("error") == 409, f"{sent} {again}"[:300])
         until(lambda: CHANNEL not in server.state()["live"], 20)
+
+    run = server.order("把文件变小", "越改越小")
+    if run:
+        done = until(lambda: (r := server.last_run())["status"] != "working" and r, 90) or server.last_run()
+        p = done.get("progress") or {}
+        check("a task measures, keeps what helps and puts the rest back", done["status"] == "done" and [p.get(k) for k in ("first", "best", "target", "tries", "kept")] == [10, 4, 5, 4, 3], str(done)[:600])
+        check("the files that measure stay", (REPO / "量.js").exists() and "大小.txt" in (REPO / "量.js").read_text("utf-8") and (REPO / "大小.txt").read_text("utf-8").strip() == "4" and not (REPO / "多余.txt").exists())
+        check("the project gets one commit, not every try", "try" not in git("log", "--format=%s", "-8") and "把文件变小" in git("log", "--format=%s", "-3"), git("log", "--format=%s", "-8"))
+        result = server("GET", f"/api/v1/results?run={done['id']}")
+        check("every try is there to look at", "坏命令被退回 10 8留 8 7留锁 4留 没多余" in result["words"] and len(result["goal"]["tries"]) == 5, str(result)[:600])
 
     run = server.order("写一个文件", "写文件，长背景。")
     check("the task got the words of the user", "没有用户原话" not in server.text())

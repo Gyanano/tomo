@@ -85,6 +85,6 @@ export function RunResult({ run, compact, className }: {
   const checked = run.checked ?? null;
   // The files of a chat of another device are over there.
   if (deviceOfChannel(run.channel_id)) return null;
-  if (run.status !== "done" && checked === null && files === 0) return null;
+  if (run.status !== "done" && checked === null && files === 0 && !run.progress) return null;
   return <Mark target={runTarget(run)} mark={{ checked, files, undone: run.undone }} compact={compact} className={className} />;
 }

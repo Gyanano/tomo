@@ -67,7 +67,7 @@ pub(super) struct TaskRun {
 }
 
 /// State of a task for the chat card.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub(super) struct RunView {
     pub(super) id: u64,
     pub(super) channel_id: String,
@@ -103,6 +103,9 @@ pub(super) struct RunView {
     pub(super) undone: bool,
     /// `None` when nothing was to be pushed, else the reason why it failed, or an empty text.
     pub(super) push: Option<String>,
+    /// How a task goes on that improves something measurable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) progress: Option<improve::Progress>,
 }
 
 /// A file that a task handed over.
@@ -155,6 +158,7 @@ impl Snapshot {
             undone: false,
             pushed: None,
             note: String::new(),
+        progress: None,
             only_note: false,
             news: String::new(),
         }
@@ -192,6 +196,7 @@ impl TaskRun {
             checked: None,
             undone: false,
             push: None,
+            progress: None,
         }
     }
 
@@ -211,6 +216,7 @@ impl TaskRun {
             files: kept.list(&key).iter().map(|i| FileView::new(kept, &key, i)).collect(),
             checked: results::mark(kept, &key).checked.or(far),
             undone: results::mark(kept, &key).undone,
+            progress: improve::progress(kept, &key),
             ..self.last_known_view()
         }
     }
@@ -280,6 +286,7 @@ pub(super) struct Snapshot {
     pub(super) pushed: Option<Result<(), String>>,
     /// What else there is to say about where it stands.
     pub(super) note: String,
+    pub(super) progress: Option<improve::Progress>,
     /// `note` says it all, and what usually helps does not.
     pub(super) only_note: bool,
     /// Changes when there is something new to tell.
@@ -308,6 +315,7 @@ async fn state_of(pool: &RepoPool, run: &TaskRun) -> Option<Snapshot> {
     let kept = crate::server::parcels_of(&pool.settings_path);
     let key = run.result_key();
     snap.files = kept.list(&key).iter().map(|i| FileView::new(&kept, &key, i)).collect();
+    snap.progress = improve::progress(&kept, &key);
     if snap.status != RunStatus::Working {
         snap.checked = results::mark(&kept, &key).checked;
     }
@@ -464,6 +472,7 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
             Some(why) => Some(Err(why.to_string())),
         },
         note: String::new(),
+        progress: None,
         only_note: false,
         news,
     })
@@ -560,6 +569,7 @@ async fn look(pool: &RepoPool, seen_once: &mut BTreeMap<u64, String>) {
         view.files.clone_from(&snap.files);
         view.checked = snap.checked;
         view.undone = snap.undone;
+        view.progress.clone_from(&snap.progress);
         view.push = snap.pushed.as_ref().map(|p| p.clone().err().unwrap_or_default());
         {
             let mut views = main.views.lock().unwrap_or_else(|e| e.into_inner());
@@ -746,6 +756,9 @@ pub(super) fn describe(snap: &Snapshot) -> String {
         out.push_str(&format!(
             " The last check by {who} did not pass, and nobody checked again after the last fix."
         ));
+    }
+    if let Some(progress) = &snap.progress {
+        out.push_str(&format!(" {}", progress.words()));
     }
     match &snap.pushed {
         Some(Ok(())) => out.push_str(" Tomo pushed it to the remote."),

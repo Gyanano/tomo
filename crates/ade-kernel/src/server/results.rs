@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::main_chat::{self, results_of_run};
 use super::code::{self, Range, Reversed};
+use super::improve;
 use super::parcels::{Item, Parcels};
 use super::{now_ms, parcels_of, result_key, AppState};
 use crate::multi_repo::RepoPool;
@@ -292,6 +293,20 @@ pub(crate) struct ResultView {
     diff_cut: bool,
     /// `None` when there is nothing in the default branch that could be taken out.
     undo: Option<UndoView>,
+    goal: Option<GoalView>,
+}
+
+/// How a task went on that improved something measurable.
+#[derive(Serialize)]
+struct GoalView {
+    name: String,
+    command: String,
+    unit: String,
+    lower: bool,
+    target: Option<f64>,
+    best: f64,
+    locked: Vec<String>,
+    tries: Vec<improve::Try>,
 }
 
 fn has(repo: &Path, commit: &str) -> bool {
@@ -361,8 +376,13 @@ pub(super) async fn view(pool: &RepoPool, source: Source) -> Result<ResultView, 
             diff.truncate(end);
         }
         let undo = undo_view(&source, &kept);
+        let goal = improve::read(&kept, &source.key).map(|g| GoalView {
+            name: g.name, command: g.command, unit: g.unit, lower: g.lower, target: g.target, best: g.best,
+            locked: g.locked, tries: g.tries,
+        });
         ResultView {
             undo,
+            goal,
             title: source.title,
             run: source.run,
             words: if outcome.words.is_empty() { source.words } else { outcome.words },
@@ -381,6 +401,9 @@ pub(super) async fn view(pool: &RepoPool, source: Source) -> Result<ResultView, 
 pub(crate) struct Which {
     file: Option<usize>,
     path: Option<String>,
+    /// What a try changed that was put back, by its number.
+    #[serde(rename = "try")]
+    tried: Option<usize>,
 }
 
 /// The largest file that a phone gets.
@@ -410,6 +433,10 @@ pub(super) async fn bytes(pool: &RepoPool, source: Source, which: Which, limit: 
                 return Err(large());
             }
             return Ok((item.name, std::fs::read(path).map_err(|_| missing())?));
+        }
+        if let Some(n) = which.tried {
+            let patch = improve::patch(&kept, &source.key, n).ok_or_else(missing)?;
+            return Ok((format!("{n}.diff"), patch.into_bytes()));
         }
         let path = which.path.ok_or_else(missing)?;
         let (repo, base, head) = commits(&source, &read(&kept, &source.key)).ok_or_else(missing)?;

@@ -6,6 +6,7 @@ mod code;
 pub mod delegation;
 mod finish;
 mod handoff_gate;
+mod improve;
 mod integration_sync;
 mod interruption;
 #[doc(hidden)]
@@ -4394,6 +4395,8 @@ async fn execute_worker_bridge_aux_tool(
         "create_bot" => team::create_bot(bridge, args).await,
         "request_host_command" => team::request_host_command(bridge, args).await,
         "hand_over_files" => bridge_hand_over(bridge, parse_tool_args(args)?).await,
+        "set_goal" => improve::set_goal(bridge, parse_tool_args(args)?).await,
+        "measure" => improve::measure(bridge, parse_tool_args(args)?).await,
         "submit_review" => bridge_submit_review(bridge, args).await,
         "ask_teammate" => {
             let call_id = format!(
@@ -5051,6 +5054,8 @@ impl KernelToolBridge for ServerKernelToolBridge {
                     "create_bot" => team::create_bot(self, arguments).await,
                     "request_host_command" => team::request_host_command(self, arguments).await,
                     "hand_over_files" => bridge_hand_over(self, parse_tool_args(arguments)?).await,
+                    "set_goal" => improve::set_goal(self, parse_tool_args(arguments)?).await,
+                    "measure" => improve::measure(self, parse_tool_args(arguments)?).await,
                     "propose_rule_from_action" => {
                         authorization::bridge_propose_rule(self, arguments).await
                     }

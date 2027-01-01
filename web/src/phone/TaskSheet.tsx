@@ -26,6 +26,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { toast } from "@/components/ui/sonner";
 import { Textarea } from "@/components/ui/textarea";
 import { ask, askPhone, decide, fileOf, lookAt, say, type Computer, type PhoneState, type Plan, type Question, type RunLook } from "./link";
+import { RunProgress } from "@/components/RunProgress";
 import { Face, Fading, RunMark, awayWords, explain, useRunWords } from "./parts";
 
 const WIDE = "h-[52px] w-full rounded-2xl text-base";
@@ -257,6 +258,7 @@ function RunView({ computer, id, inside, chatOpen, onInside, onClose, onChat }: 
         {waits && <Note tone="warn" title={t("phone.waitsTitle")}>{t(run.reason === "untrusted" ? "phone.waitsUntrusted" : run.reason === "checks" ? "phone.waitsChecks" : run.reason === "conflict" ? "phone.waitsConflict" : "phone.waitsReview")}</Note>}
         {needs && run.device && <Note tone="warn" title={t("phone.elsewhereTitle")}>{t("phone.elsewhere", { name: run.device })}</Note>}
         {result?.undo?.why && <Note tone="danger" title={t("phone.undoFailed")}>{result.undo.detail || t("phone.undoFailedWhy")}</Note>}
+        {run.progress && <div className="pb-4"><RunProgress progress={run.progress} roomy /></div>}
         {result && <Result result={result} onOpen={onInside} />}
       </Fading>
       {(run.status === "working" || needs || result?.undo || canTalk) && (

@@ -67,6 +67,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Bots on another computer**: Pair two computers, Mac or Windows, with a code under Settings, Devices. They are equals. The Bots of the other one appear in your list. Chat with them, or let your Bots give them tasks: the code comes from the remote or is sent directly and is merged back here, and other work such as a video returns only the finished file. When a quota is used up, the other computer can go on. The connection prefers the local network and falls back to Tailscale. Off by default.
 - **In step with Linear**: Turn it on per project. New tasks and plans become Linear issues, and their state and results follow, signed by the Bot. Every Bot has a label of its own, such as `bot:Ann`, and an open issue with it becomes a planned task of that Bot; Tomo looks once a minute. Bots can search, read and comment on issues, so another computer or a new member can see where a project stands.
 - **Cards in the chat**: When you have to choose, compare or see how several things stand, a Bot shows a card. Pick, then send. It works on the phone and on another computer too; in Feishu and WeChat you answer with a number.
+- **Keeps improving**: Say that something is too slow, and a Bot measures it first and proposes a goal in numbers for you to confirm. Then it tries one idea after the other while Tomo measures: what helps stays, the rest is put back. The task card shows the curve and every try.
 - **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
 - **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
 - **Schedules**: Let a Bot work daily, weekly or at an interval.
@@ -198,10 +199,9 @@ The goal: Tomo feels like WeChat or Feishu, and every contact is a digital colle
 
 1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two computers. A phone can connect to each of them too.
 2. **Windows**: A preview is out. Next, it keeps running in the background after its window is closed.
-3. **Tasks that keep improving**: Give a Bot a goal you can measure, and it goes on trying and keeps what helps.
-4. **More channels**: Email, Feishu groups, and task cards with buttons in Feishu.
-5. **Voice**: Voice input and calls with a Bot.
-6. **Phone app**: A preview for Android is out. Next come group chats and interface reviews. An iPhone app may follow later.
+3. **More channels**: Email, Feishu groups, and task cards with buttons in Feishu.
+4. **Voice**: Voice input and calls with a Bot.
+5. **Phone app**: A preview for Android is out. Next come group chats and interface reviews. An iPhone app may follow later.
 
 ## Status & Contributing
 

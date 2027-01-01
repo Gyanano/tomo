@@ -5,8 +5,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_PATH=""
 BG_SVG="$REPO_ROOT/desktop/dmg/background.svg"
 VOLUME_ICON="$REPO_ROOT/desktop/src-tauri/icons/icon.icns"
-OUT_DIR="/tmp/tomo-release-0.1.0"
-VERSION="0.1.0"
+OUT_DIR="/tmp/tomo-release"
+VERSION="$(sed -n 's/^  "version": "\(.*\)",/\1/p' "$(dirname "$0")/../desktop/src-tauri/tauri.conf.json")"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

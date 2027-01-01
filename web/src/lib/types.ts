@@ -1171,7 +1171,35 @@ export type ResultFileKind =
   | "other";
 
 /** What a task left to look at. */
+/** How a task goes on that improves something measurable. */
+export interface RunProgress {
+  name: string;
+  unit: string;
+  /** Whether a smaller value is better. */
+  lower: boolean;
+  target: number | null;
+  first: number;
+  best: number;
+  tries: number;
+  kept: number;
+  /** Each measured value, and whether it was kept. */
+  line: Array<[number, boolean]>;
+}
+
+export interface TaskGoal {
+  name: string;
+  command: string;
+  unit: string;
+  lower: boolean;
+  target: number | null;
+  best: number;
+  locked: string[];
+  /** The first one is the state before any change. */
+  tries: Array<{ value: number | null; kept: boolean; note: string; at_ms: number }>;
+}
+
 export interface TaskResult {
+  goal?: TaskGoal | null;
   title: string;
   /** Its number in the chats. */
   run: number | null;
@@ -1209,6 +1237,7 @@ export interface ChatRun {
   undone?: boolean;
   /** `null` when nothing was to be pushed, empty when it worked, else why it did not. */
   push?: string | null;
+  progress?: RunProgress;
   channel_id: string;
   /** Bot that reports about the task. */
   bot_id: string;

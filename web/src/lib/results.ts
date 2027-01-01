@@ -38,7 +38,7 @@ export function runTarget(run: ChatRun, file?: number): ResultTarget {
     repo: run.device ? undefined : run.repo_path,
     item: run.device ? undefined : run.work_item_id,
     title: run.title,
-    version: `${run.status} ${run.updated_at_ms} ${run.checked} ${run.undone} ${files}`,
+    version: `${run.status} ${run.updated_at_ms} ${run.checked} ${run.undone} ${run.progress?.line.length} ${files}`,
     file,
   };
 }

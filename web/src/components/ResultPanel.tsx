@@ -25,7 +25,7 @@ import {
   runFileAction,
   undoResult,
 } from "@/lib/api";
-import type { ResultFileKind, ResultUndo, TaskResult } from "@/lib/types";
+import type { ResultFileKind, ResultUndo, RunProgress as Progress, TaskGoal, TaskResult } from "@/lib/types";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import {
   decodeText,
@@ -36,6 +36,7 @@ import {
   type ResultTarget,
 } from "@/lib/results";
 import { cn } from "@/lib/utils";
+import { GoalTries, RunProgress } from "@/components/RunProgress";
 import { DiffViewer } from "@/components/DiffViewer";
 import { SafeMarkdown } from "@/components/ai/message";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -418,6 +419,17 @@ function UndoBar({ undo, disabled, onUndo, onAskBot }: {
   );
 }
 
+function progressOf(goal: TaskGoal): Progress {
+  const { name, unit, lower, target, best, tries } = goal;
+  return {
+    name, unit, lower, target, best,
+    first: tries[0]?.value ?? best,
+    tries: tries.slice(1).filter((t) => t.note).length,
+    kept: tries.slice(1).filter((t) => t.kept && t.note).length,
+    line: tries.flatMap((t): Array<[number, boolean]> => (t.value === null ? [] : [[t.value, t.kept]])),
+  };
+}
+
 /** What a task left: closing words, files, changes and its check. */
 export function ResultPanel({ target, token, hasToken, onOpenTask, onAskBot, onChanged, onClose }: {
   target: ResultTarget;
@@ -481,7 +493,7 @@ export function ResultPanel({ target, token, hasToken, onOpenTask, onAskBot, onC
   const firstFile = target.file ?? 0;
   const disabled = !hasToken;
   const empty =
-    result && !result.words && !result.check && result.files.length + result.changed.length === 0;
+    result && !result.words && !result.check && !result.goal && result.files.length + result.changed.length === 0;
   const changes = { added: "results.added", changed: "results.changed", deleted: "results.changed" } as const;
 
   return (
@@ -514,6 +526,15 @@ export function ResultPanel({ target, token, hasToken, onOpenTask, onAskBot, onC
           <p className="py-8 text-center text-xs text-fg-muted">{t("results.empty")}</p>
         ) : (
           <div className="flex min-w-0 flex-col gap-5">
+            {result.goal && (
+              <Section title={t("improve.title")}>
+                <RunProgress progress={progressOf(result.goal)} />
+                <GoalTries
+                  goal={result.goal}
+                  load={async (n) => decodeText((await fetchResultContent(token, { run, repo, item }, { try: n })).bytes)}
+                />
+              </Section>
+            )}
             {result.files.length > 0 && (
               <Section title={t("results.files")} count={result.files.length}>
                 <ul className="flex min-w-0 flex-col gap-1.5">

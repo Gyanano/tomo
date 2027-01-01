@@ -14,6 +14,7 @@ import { useI18n, type TranslateFn, type TranslationKey } from "@/lib/i18n";
 import { BotAvatar } from "@/components/BotAvatar";
 import { FailedCheckHint } from "@/components/HandoffCard";
 import { QuestionCard } from "@/components/QuestionCard";
+import { RunProgress } from "@/components/RunProgress";
 import { RunFiles } from "@/components/RunFiles";
 import { RunResult } from "@/components/ResultBadge";
 import { TicketLink } from "@/components/TicketLink";
@@ -135,6 +136,7 @@ export const RunCard = memo(function RunCard({
           )}
         </span>
       </div>
+      {run.progress && <RunProgress progress={run.progress} />}
       {run.ordered_by && (
         <p className="text-[11px] text-fg-muted">{t("devices.orderedBy", { who: run.ordered_by })}</p>
       )}

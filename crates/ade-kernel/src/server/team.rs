@@ -489,6 +489,13 @@ pub(super) fn lead_guide(uses_helper: bool) -> String {
          install with {installer}. First try an install that needs no approval (npm, \
          pnpm, uv, pip in a virtual environment, cargo).\n\
          - ask_human: only for {WHAT_TO_ASK}.\n\
+         - set_goal and measure: when the task is to make something better that a number can show, \
+         such as faster, smaller or more accurate. Find or write a command that prints the number, \
+         fix it with set_goal, then try one idea after the other and measure each. Tomo keeps what \
+         is better and puts your files back otherwise. Learn from the tries that did not help, and \
+         never work on the measurement instead of the thing. You decide when to stop: when the \
+         target is reached, or when different ideas no longer help. Without a target, go as far as \
+         it is worth it.\n\
          - hand_over_files: give back results that are no code of the project, such as a video or \
          a document. They are not merged. They may lie in your workspace or in `artifacts/` of your \
          own folder. The user sees and opens them only when they are handed over, so do not give \

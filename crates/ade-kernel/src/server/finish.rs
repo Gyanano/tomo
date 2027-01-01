@@ -295,6 +295,7 @@ pub(super) async fn finish_attempt(state: &AppState, attempt_id: AttemptId) {
             h.blocked_by = None;
         })
         .await;
+        improve::settle(state, attempt_id, &c.ws, &c.base).await;
         let result = match sync_with_target(&c) {
             Err(e) => Err(("conflict", format!("Could not update from {}: {e}", c.target))),
             Ok(files) if !files.is_empty() => Err((
