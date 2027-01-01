@@ -73,6 +73,16 @@ fn init_repo(dir: &std::path::Path) {
     assert!(Command::new("git").current_dir(dir).args(["commit", "-m", "init"]).status().unwrap().success());
 }
 
+/// Previews of results have ports of their own on this computer. Nothing else comes from outside.
+fn only_previews_come_from_elsewhere(csp: &str) {
+    for part in csp.split(';').map(str::trim) {
+        match part.split_once(' ') {
+            Some(("media-src" | "frame-src", from)) => assert_eq!(from, "http://127.0.0.1:*"),
+            _ => assert!(!part.contains("http") && !part.contains(" *"), "{part}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn arbiter_channel_enforces_host_origin_token_and_csp() {
     let tmp = TempDir::new().unwrap();
@@ -144,7 +154,7 @@ async fn arbiter_channel_enforces_host_origin_token_and_csp() {
         .unwrap();
     assert!(csp.contains("default-src 'none'"));
     assert!(csp.contains("img-src 'self' data:"));
-    assert!(!csp.contains("img-src *") && !csp.contains("http:"));
+    only_previews_come_from_elsewhere(&csp);
     assert!(csp.contains("font-src 'none'"));
 
     let body = serde_json::to_string(&KernelCommand::Approve {
@@ -751,7 +761,7 @@ async fn static_dist_assets_and_csp_headers() {
         "connect-src 'self' ws://127.0.0.1:{port} ws://localhost:{port}"
     )));
     assert!(csp.contains("img-src 'self' data:"));
-    assert!(!csp.contains("img-src *") && !csp.contains("http:"));
+    only_previews_come_from_elsewhere(&csp);
     assert!(csp.contains("font-src 'none'"));
     assert!(csp.contains("frame-ancestors 'none'"));
     assert_eq!(
