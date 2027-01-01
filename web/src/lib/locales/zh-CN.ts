@@ -1,6 +1,12 @@
 import type { Messages } from "./en";
 
 export const zhCN: Messages = {
+  "phone.callConfirm": "确认{action}？",
+  "phone.speaker": "免提",
+  "phone.routeFailed": "无法切换声音输出，请检查耳机或扬声器。",
+  "phone.microphone": "无法使用麦克风。请在系统设置中打开「应用 → Tomo → 权限 → 麦克风」，选择使用时允许。",
+  "phone.callSettings": "请先在电脑上的 Tomo 设置中检查语音通话配置。",
+  "phone.audioService": "无法启动通话服务，请在打开 Tomo 时重试。",
   "call.start": "通话",
   "call.listening": "正在听",
   "call.thinking": "正在想",

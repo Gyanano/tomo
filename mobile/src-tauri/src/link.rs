@@ -19,6 +19,8 @@ use tokio::sync::Notify;
 
 use crate::tls;
 
+mod call;
+
 const BOOK: &str = "link.json";
 const NEAR_LIMIT: Duration = Duration::from_millis(1500);
 const FAR_LIMIT: Duration = Duration::from_secs(5);
@@ -162,6 +164,7 @@ pub struct Link {
     page: bool,
     book: Mutex<Book>,
     seen: Mutex<BTreeMap<String, Seen>>,
+    call: Mutex<Option<call::Call>>,
     clients: Mutex<BTreeMap<String, reqwest::Client>>,
     /// Counts the changes of what is seen.
     at: AtomicU64,
@@ -233,6 +236,7 @@ impl Link {
             page,
             book: Mutex::default(),
             seen: Mutex::default(),
+            call: Mutex::default(),
             clients: Mutex::default(),
             at: AtomicU64::new(1),
             awake: AtomicBool::new(page),
@@ -341,6 +345,7 @@ impl Link {
 
     /// Ends the connection to a computer and removes what was kept of it.
     pub async fn unpair(&self, id: &str) -> Result<(), String> {
+        lock(&self.call).take_if(|call| call.computer == id);
         let _ = self.ask(id, "POST", "/v1/unpair", json!({})).await;
         self.change(|book| book.computers.remove(id))?;
         lock(&self.seen).remove(id);

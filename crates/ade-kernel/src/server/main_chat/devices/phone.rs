@@ -197,6 +197,8 @@ async fn engines(pool: &RepoPool, entry: &Entry, attempt: u64) -> Vec<String> {
 #[serde(tag = "do", rename_all = "snake_case")]
 enum Decision {
     Answer {
+        // Calls show the attempt as well as the question. Older phones send only the question.
+        attempt_id: Option<u64>,
         ask_id: u64,
         option: Option<String>,
         text: Option<String>,
@@ -208,7 +210,7 @@ enum Decision {
     Switch { driver: String },
     Abandon { interruption_id: u64, attempt_epoch: u64 },
     /// Merges what the phone showed.
-    Merge { revision: u64 },
+    Merge { revision: u64, attempt_id: Option<u64> },
     Stop,
     Undo,
     Redo,
@@ -238,7 +240,7 @@ async fn decide(
 /// Answers a question of a task from a messenger. Commands are approved in the apps only, because
 /// there the user sees the whole command first.
 pub(in crate::server::main_chat) async fn answer(pool: &RepoPool, run: u64, ask_id: u64, option: String) -> Result<(), HttpError> {
-    let done = carry_out(pool, run, Decision::Answer { ask_id, option: Some(option), text: None, command: None }).await;
+    let done = carry_out(pool, run, Decision::Answer { attempt_id: None, ask_id, option: Some(option), text: None, command: None }).await;
     pool.main_chats.changed();
     done
 }
@@ -263,11 +265,16 @@ async fn carry_out(pool: &RepoPool, id: u64, decision: Decision) -> Result<(), H
         return results::reverse(pool, source, matches!(decision, Decision::Redo), false);
     }
     let (entry, attempt) = attempt(pool, id).await.ok_or_else(gone)?;
+    if let Decision::Answer { attempt_id: Some(seen), .. } | Decision::Merge { attempt_id: Some(seen), .. } = &decision {
+        if *seen != attempt {
+            return Err(stale());
+        }
+    }
     let post = axum::http::Method::POST;
     let resumes = matches!(decision, Decision::Resume { .. });
     let mut uri = "/api/v1/arbiter/command".to_string();
     let body = match decision {
-        Decision::Answer { ask_id, option, text, command } => {
+        Decision::Answer { ask_id, option, text, command, .. } => {
             let asked = question(pool, id).await.ok_or_else(stale)?;
             let runs_it = option.as_deref() == Some(team::APPROVE_OPTION);
             let wanted = asked["host_command"].as_str();
@@ -295,7 +302,7 @@ async fn carry_out(pool: &RepoPool, id: u64, decision: Decision) -> Result<(), H
             uri = format!("/api/v1/arbiter/attempts/{attempt}/followup");
             json!({ "prompt": "Go on with the task.", "driver": driver })
         }
-        Decision::Merge { revision: seen } => {
+        Decision::Merge { revision: seen, .. } => {
             if revision(&entry, attempt).await != Some(seen) {
                 return Err(stale());
             }

@@ -3,7 +3,15 @@ import { sampleRate, utterances } from "./utterance.ts";
 
 export type CallState = "listening" | "thinking" | "speaking";
 
+export type CallSocket = Pick<WebSocket, "readyState" | "close"> & {
+  onmessage: ((event: MessageEvent) => void) | null;
+  onerror: ((event: Event) => void) | null;
+  onclose: (() => void) | null;
+  send(data: string | ArrayBuffer): void;
+};
+
 type Events = {
+  microphoneReady?: () => Promise<boolean>;
   state: (value: CallState) => void;
   subtitle: (role: "user" | "bot", text: string) => void;
   approval: (request: Approval | null) => void;
@@ -42,9 +50,9 @@ function player(context: AudioContext) {
   };
 }
 
-export function connectCall(url: string, events: Events) {
-  const socket = new WebSocket(url);
-  socket.binaryType = "arraybuffer";
+export function connectCall(url: string | CallSocket, events: Events) {
+  const socket = typeof url === "string" ? new WebSocket(url) : url;
+  if ("binaryType" in socket) socket.binaryType = "arraybuffer";
   let closed = false;
   let interrupted = false;
   let talking = false;
@@ -85,6 +93,8 @@ export function connectCall(url: string, events: Events) {
     }
     stream = input;
     for (const track of input.getAudioTracks()) track.onended = () => close("microphone");
+    if (events.microphoneReady && !await events.microphoneReady()) return close("audio_service");
+    if (closed) return;
     context = new AudioContext({ sampleRate });
     audio = player(context);
     processor = context.createScriptProcessor(512, 1, 1);
@@ -118,7 +128,7 @@ export function connectCall(url: string, events: Events) {
 
   socket.onclose = () => close("ended");
   socket.onerror = () => close("network");
-  socket.onmessage = ({ data }) => {
+  socket.onmessage = ({ data }: MessageEvent) => {
     if (closed) return;
     try {
       if (data instanceof ArrayBuffer) {
@@ -146,7 +156,7 @@ export function connectCall(url: string, events: Events) {
         interrupted = false;
         if (state === "thinking" && !audio?.pending) audio?.stop();
         if (talking && state === "speaking") interrupt();
-        else if (stream) events.state(state);
+        else if (audio) events.state(state);
       } else if (msg.type === "subtitle") {
         events.subtitle(msg.role, msg.text);
       }

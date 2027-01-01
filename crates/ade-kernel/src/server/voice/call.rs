@@ -72,8 +72,18 @@ pub(crate) async fn upgrade(
     Query(target): Query<Target>,
     req: Request,
 ) -> Result<Response, HttpError> {
+    crate::multi_repo::verify_pool_ws_request(req.headers(), &pool)?;
+    start(pool, target, req, || true).await
+}
+
+/// The device listener authenticates a phone by certificate, the local listener by its own token.
+pub(in crate::server) async fn start(
+    pool: RepoPool,
+    target: Target,
+    req: Request,
+    allowed: impl Fn() -> bool + Send + Sync + 'static,
+) -> Result<Response, HttpError> {
     let (mut parts, _) = req.into_parts();
-    crate::multi_repo::verify_pool_ws_request(&parts.headers, &pool)?;
     let channel = format!("bot:{}", target.bot);
     calls::bot(&pool, &channel).await?;
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &()).await.map_err(|e| (e.status(), e.body_text()))?;
@@ -86,7 +96,7 @@ pub(crate) async fn upgrade(
             Ok(((p, voice), choice)) => {
                 let ear = Ear { cloud: &p, local: pool.recognition.for_call(choice) };
                 let call = Call { pool: &pool, channel: &channel, ear: &ear, model: &p, voice: &voice };
-                let _ = call.run(&mut socket).await;
+                let _ = call.run(&mut socket, &allowed).await;
             }
             Err(code) => {
                 let _ = socket.send(error(code)).await;
@@ -225,7 +235,7 @@ impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
         })
     }
 
-    async fn run(&self, socket: &mut WebSocket) -> Result<(), axum::Error> {
+    async fn run(&self, socket: &mut WebSocket, allowed: &(dyn Fn() -> bool + Sync)) -> Result<(), axum::Error> {
         let mut replies = self.pool.main_chats.replies.subscribe();
         let end = Instant::now() + LIMIT;
         let mut idle = Instant::now() + IDLE;
@@ -249,7 +259,7 @@ impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
                 biased;
                 _ = sleep_until(idle.min(end)) => stop = true,
                 _ = shutdown.tick() => {
-                    if !self.pool.shutting_down.load(Ordering::SeqCst) { continue; }
+                    if allowed() && !self.pool.shutting_down.load(Ordering::SeqCst) { continue; }
                     stop = true;
                 }
                 msg = socket.recv() => match msg {

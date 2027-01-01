@@ -6,4 +6,5 @@
     <string name="connected">已连接电脑</string>
     <string name="connected_some">已连接 %1$d 台电脑，共 %2$d 台</string>
     <string name="away">连不上电脑</string>
+    <string name="calling">正在语音通话</string>
 </resources>

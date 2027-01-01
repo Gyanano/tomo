@@ -1,4 +1,8 @@
 import { useEffect, useState } from "react";
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -8,33 +12,41 @@ import { decide, loadApproval, type Approval, type CardData } from "@/lib/callAp
 import { useI18n } from "@/lib/i18n";
 import type { BotProfile } from "@/lib/types";
 
-export function CallApproval({ bot, token, request, onHandled }: {
-  bot: BotProfile;
-  token: string;
+type Phone = {
+  load: (ref: Approval) => Promise<CardData>;
+  submit: (card: CardData, approve: boolean) => Promise<void>;
+};
+
+export function CallApproval({ bot, token, phone, request, onHandled }: {
+  bot: Pick<BotProfile, "id" | "name">;
   request: Approval;
   onHandled: (approved: boolean) => void;
-}) {
+} & ({ token: string; phone?: never } | { phone: Phone; token?: never })) {
   const { t } = useI18n();
   const [card, setCard] = useState<CardData>();
   const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
+  const [confirm, setConfirm] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     setFailed(false);
     setCard(undefined);
-    void loadApproval(api, token, bot.id, request, controller.signal).then(
+    setConfirm(null);
+    const load = phone ? phone.load(request) : loadApproval(api, token, bot.id, request, controller.signal);
+    void load.then(
       data => { if (!controller.signal.aborted) setCard(data); },
       () => { if (!controller.signal.aborted) setFailed(true); },
     );
     return () => controller.abort();
-  }, [token, bot.id, request, attempt]);
+  }, [phone, token, bot.id, request, attempt]);
 
   async function submit(approve: boolean) {
     if (!card || busy) return;
     setBusy(true);
     try {
-      await decide(api, token, card, approve);
+      if (phone) await phone.submit(card, approve);
+      else await decide(api, token, card, approve);
       onHandled(approve);
     } catch {
       setFailed(true);
@@ -43,7 +55,10 @@ export function CallApproval({ bot, token, request, onHandled }: {
   }
 
   const mail = request.kind === "mail";
-  const title = mail ? t("call.sendMail") : request.kind === "merge" ? t("call.merge") : t("call.command");
+  const choose = (approve: boolean) => phone ? setConfirm(approve) : void submit(approve);
+  const label = (approve: boolean) => approve ? (mail ? t("mail.send") : t("call.approve")) : (mail ? t("call.drop") : t("thread.reject"));
+  const title = mail ? t("call.sendMail") : request.kind === "merge" ? t("call.merge")
+    : phone ? t("phone.confirmCommand") : t("call.command");
   return (
     <Card data-testid="call-approval" className="shrink-0 rounded-2xl shadow-panel">
       <CardHeader className="px-3 py-2 text-xs font-medium">
@@ -57,7 +72,7 @@ export function CallApproval({ bot, token, request, onHandled }: {
               <>
                 <p>{card.question.question}</p>
                 <pre dir="ltr" className="select-text whitespace-pre-wrap rounded-md bg-bg-base p-2 font-mono">{card.question.host_command}</pre>
-                <p className="text-fg-muted">{t("question.commandHint")}</p>
+                <p className="text-fg-muted">{phone ? t("phone.commandHint") : t("question.commandHint")}</p>
                 {card.question.tainted && <p>{t("question.taintedHint")}</p>}
               </>
             )}
@@ -88,15 +103,29 @@ export function CallApproval({ bot, token, request, onHandled }: {
           </>
         ) : (
           <>
-            <Button size="sm" variant="outline" disabled={!card || busy} onClick={() => void submit(false)}>
-              {mail ? t("call.drop") : t("thread.reject")}
-            </Button>
-            <Button variant="default" size="sm" disabled={!card || busy} onClick={() => void submit(true)}>
-              {mail ? t("mail.send") : t("call.approve")}
-            </Button>
+            {[false, true].map(approve => (
+              <Button key={String(approve)} size={phone ? "lg" : "sm"} className={phone ? "h-11 flex-1" : undefined}
+                variant={approve ? "default" : "outline"} disabled={!card || busy} onClick={() => choose(approve)}>
+                {label(approve)}
+              </Button>
+            ))}
           </>
         )}
       </CardContent>
+      {phone && confirm !== null && (
+        <AlertDialog open onOpenChange={open => { if (!open) setConfirm(null); }}>
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>{t("phone.callConfirm", { action: label(confirm) })}</AlertDialogTitle>
+              <AlertDialogDescription>{bot.name} · {title}</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel className="h-11">{t("common.cancel")}</AlertDialogCancel>
+              <AlertDialogAction className="h-11" onClick={() => void submit(confirm)}>{label(confirm)}</AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
+      )}
     </Card>
   );
 }

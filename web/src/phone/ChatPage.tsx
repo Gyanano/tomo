@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, ArrowUp, CaretRight, FileText, Plus, SpinnerGap, Square, X } from "@phosphor-icons/react";
+import { ArrowDown, ArrowLeft, ArrowUp, CaretRight, FileText, Phone, Plus, SpinnerGap, Square, X } from "@phosphor-icons/react";
 import { useI18n } from "@/lib/i18n";
 import { stepOf } from "@/lib/activity";
 import { cn } from "@/lib/utils";
@@ -29,11 +29,12 @@ interface Sending {
   id: number | null;
 }
 
-export function ChatPage({ computer, channel, several, onBack, onRun }: {
+export function ChatPage({ computer, channel, several, onBack, onCall, onRun }: {
   computer: Computer;
   channel: string;
   several: boolean;
   onBack: () => void;
+  onCall: () => void;
   onRun: (id: number) => void;
 }) {
   const { t, locale } = useI18n();
@@ -115,6 +116,12 @@ export function ChatPage({ computer, channel, several, onBack, onRun }: {
               : [group ? t("phone.members", { count: members.length }) : bot?.role, several && computer.name].filter(Boolean).join(" · ")}
           </div>
         </div>
+        {bot && !group && (
+          <Button variant="ghost" size="icon" className="size-11 rounded-full" disabled={!!away}
+            aria-label={t("call.start")} onClick={onCall}>
+            <Phone data-icon="inline-start" size={23} />
+          </Button>
+        )}
       </header>
       <div
         ref={box}

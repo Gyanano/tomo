@@ -47,7 +47,7 @@ class LinkService : Service() {
       val seen = it.getBooleanExtra("seen", false)
       Link.seen(seen)
       // In the app the user sees all of it.
-      if (seen) manager.activeNotifications.filter { n -> n.id != STATE }.forEach { n -> manager.cancel(n.tag, n.id) }
+      if (seen) manager.activeNotifications.filter { n -> n.id == 2 }.forEach { n -> manager.cancel(n.tag, n.id) }
     }
     if (!running) {
       running = true

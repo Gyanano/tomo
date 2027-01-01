@@ -56,6 +56,7 @@ export interface Interruption {
 }
 
 export interface Question {
+  attempt_id: number;
   ask_id: number;
   question: string;
   options: Array<{ id: string; label: string; effect?: string | null; future_tradeoff?: string | null }>;

@@ -1,4 +1,10 @@
 export const en = {
+  "phone.callConfirm": "Confirm “{action}”?",
+  "phone.speaker": "Speaker",
+  "phone.routeFailed": "Could not switch audio output. Check your headset or speaker.",
+  "phone.microphone": "Microphone unavailable. In system settings, open Apps → Tomo → Permissions → Microphone and allow access while using the app.",
+  "phone.callSettings": "Check voice call settings in Tomo on your computer.",
+  "phone.audioService": "Could not start the call service. Try again with Tomo open.",
   "call.start": "Call",
   "call.listening": "Listening",
   "call.thinking": "Thinking",

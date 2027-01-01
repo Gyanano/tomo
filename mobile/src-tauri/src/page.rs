@@ -15,6 +15,10 @@ use crate::link::Link;
 pub enum Wish {
     /// What changed after `since`; waits for it.
     Wait { since: u64 },
+    Dial { computer: String, bot: String, session: String },
+    Listen { session: String },
+    Speak { session: String, text: Option<String>, audio: Option<String> },
+    HangUp { session: String },
     Pair { code: String },
     Unpair { computer: String },
     Ask { computer: String, method: String, path: String, #[serde(default)] body: Value },
@@ -31,6 +35,10 @@ pub enum Wish {
 pub async fn grant(link: &Link, wish: Wish) -> Result<Value, String> {
     Ok(match wish {
         Wish::Wait { since } => link.wait(since).await,
+        Wish::Dial { computer, bot, session } => json!(link.dial(computer, bot, session).await?),
+        Wish::Listen { session } => link.listen(&session).await?,
+        Wish::Speak { session, text, audio } => json!(link.speak(&session, text, audio)?),
+        Wish::HangUp { session } => json!(link.hang_up(&session)),
         Wish::Pair { code } => json!(link.pair(&code).await?),
         Wish::Unpair { computer } => json!(link.unpair(&computer).await?),
         Wish::Ask { computer, method, path, body } => json!(link.ask(&computer, &method, &path, body).await?),
