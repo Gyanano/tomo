@@ -24,6 +24,7 @@ pub(crate) mod results;
 pub(crate) mod reviews;
 pub mod scratch_workspace;
 mod team;
+mod tool_hints;
 mod turn_watch;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -4304,7 +4305,7 @@ fn worker_bridge_tools(state: &AppState) -> serde_json::Value {
     if let (true, Some(list)) = (plugins::is_on(&state.settings_path, plugins::REVIEW), tools.as_array_mut()) {
         list.push(reviews::spec());
     }
-    tools
+    tool_hints::attach(tools)
 }
 
 /// Bridge tools other than `spawn_worker` and `spawn_workers`. None of them yields the turn or
