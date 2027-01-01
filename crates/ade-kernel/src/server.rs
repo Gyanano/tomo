@@ -25,6 +25,7 @@ pub(crate) mod reviews;
 pub mod scratch_workspace;
 mod team;
 mod turn_watch;
+pub(crate) mod voice;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;

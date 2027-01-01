@@ -25,7 +25,7 @@ use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
 use crate::server::main_chat::{self, MainChats};
 use crate::server::{
-    connect, plugins, results, reviews,
+    connect, plugins, results, reviews, voice,
     build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
 use crate::settings::{
@@ -1912,6 +1912,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             "/api/v1/messengers/{kind}/{bot_id}/login/code",
             post(main_chat::im::send_code),
         )
+        .route("/api/v1/voice/speech", post(voice::speech))
         .route("/api/v1/connections", get(connect::list).post(connect::start))
         .route("/api/v1/mailboxes", post(connect::start_mailbox))
         .route("/api/v1/mail-drafts/{id}", delete(connect::drop_draft))
