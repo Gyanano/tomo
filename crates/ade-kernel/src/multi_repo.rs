@@ -1913,6 +1913,7 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             post(main_chat::im::send_code),
         )
         .route("/api/v1/voice/speech", post(voice::speech))
+        .route("/api/v1/voice/call", get(voice::call::upgrade))
         .route("/api/v1/connections", get(connect::list).post(connect::start))
         .route("/api/v1/mailboxes", post(connect::start_mailbox))
         .route("/api/v1/mail-drafts/{id}", delete(connect::drop_draft))

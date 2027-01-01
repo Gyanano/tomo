@@ -4,7 +4,10 @@
 //! Work on a project runs as a task in that project's kernel. This module starts such tasks for the
 //! Bot, watches them, and wakes the Bot with a report when one finishes or needs the user.
 
+pub(super) mod calls;
 mod cards;
+#[cfg(test)]
+mod voice_tests;
 pub(crate) mod context;
 pub mod desk;
 pub(crate) mod devices;
@@ -159,6 +162,8 @@ pub struct MainChats {
     devices: devices::Devices,
     linear: linear::Linear,
     pub(crate) events: broadcast::Sender<String>,
+    // Only completed Bot turns. Playing a call transcript must never feed it back.
+    pub(super) replies: broadcast::Sender<Arc<ChatMessage>>,
 }
 
 type HttpError = (StatusCode, String);
@@ -209,6 +214,7 @@ impl MainChats {
             holds: std::sync::Mutex::default(),
             contexts: std::sync::Mutex::default(),
             events: broadcast::channel(256).0,
+            replies: broadcast::channel(64).0,
         }
     }
 
@@ -557,13 +563,17 @@ async fn accept(
             }
         }
         store.save().map_err(internal)?;
-        let waiting = data.index.waiting.entry(channel_id.to_string()).or_default();
-        waiting.push(message.id);
-        main.save_index(&mut data).map_err(internal)?;
+        queue(&main, &mut data, channel_id, message.id)?;
         message
     };
     main.changed();
     Ok(Some(message))
+}
+
+fn queue(main: &MainChats, data: &mut MutexGuard<'_, Data>, channel: &str, id: u64) -> Result<(), HttpError> {
+    let waiting = data.index.waiting.entry(channel.to_string()).or_default();
+    waiting.push(id);
+    main.save_index(data).map_err(internal)
 }
 
 /// Stops the running turn of a chat.

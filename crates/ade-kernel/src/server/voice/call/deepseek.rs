@@ -1,0 +1,199 @@
+use super::*;
+use crate::settings::ApiProviderConfig;
+use futures_util::SinkExt;
+use reqwest::{header, Client};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Error, Message as Ws};
+
+pub(super) struct DeepSeek {
+    http: Client,
+    base: String,
+    key: String,
+}
+
+fn status(code: u16) -> &'static str {
+    match code {
+        401 | 403 => "invalid_key",
+        402 => "insufficient_balance",
+        429 => "rate_limited",
+        408 | 504 => NETWORK,
+        _ => SERVICE,
+    }
+}
+
+fn parse(raw: &[u8]) -> ResultOf<Value> {
+    serde_json::from_slice(raw).map_err(|_| SERVICE)
+}
+
+impl DeepSeek {
+    pub(super) fn new(cfg: &ApiProviderConfig) -> ResultOf<Self> {
+        let key = cfg.api_key.trim().to_owned();
+        if key.is_empty() {
+            return Err("missing_key");
+        }
+        #[cfg(not(test))]
+        let base = "https://api.deepseek.com";
+        #[cfg(test)]
+        let base = {
+            assert!(cfg.base_url.starts_with("http://127.0.0.1:"));
+            &cfg.base_url
+        };
+        let http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|_| NETWORK)?;
+        Ok(Self { key, base: base.into(), http })
+    }
+
+    fn post(&self, path: &str) -> reqwest::RequestBuilder {
+        self.http.post(format!("{}{path}", self.base)).bearer_auth(&self.key)
+    }
+
+    async fn send(req: reqwest::RequestBuilder) -> ResultOf<reqwest::Response> {
+        let response = req.send().await.map_err(|_| NETWORK)?;
+        if !response.status().is_success() {
+            return Err(status(response.status().as_u16()));
+        }
+        Ok(response)
+    }
+}
+
+impl Recognizer for DeepSeek {
+    async fn hear(&self, wav: Bytes) -> ResultOf<String> {
+        let boundary = crate::server::generate_session_token();
+        let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.wav\"\r\nContent-Type: audio/wav\r\n\r\n").into_bytes();
+        body.extend_from_slice(&wav);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let request = self
+            .post("/v1/tools/asr")
+            .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+            .body(body);
+        let response = Self::send(request).await?.bytes().await.map_err(|_| NETWORK)?;
+        let result = parse(&response)?;
+        let text = result["text"].as_str().ok_or(SERVICE)?.trim();
+        if text.is_empty() {
+            return Err("no_speech");
+        }
+        if text.contains(&self.key) {
+            return Err(SERVICE);
+        }
+        Ok(text.to_owned())
+    }
+}
+
+impl Model for DeepSeek {
+    fn answer(&self, messages: Vec<Value>, can_hand: bool) -> Feed<'_, Delta> {
+        Box::pin(async_stream::try_stream! {
+            let mut body = json!({"model":"deepseek-flash","stream":true,"thinking":{"type":"disabled"},"messages":messages});
+            if can_hand {
+                body["tools"] = json!([{"type":"function","function":{"name":"hand_to_bot","description":"把用户原话交给 Bot 办理",
+                    "parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}]);
+            }
+            let mut response = Self::send(self.post("/chat/completions").json(&body)).await?;
+            let mut buf = Vec::new();
+            let mut name = String::new();
+            let mut args = String::new();
+            let mut pending = String::new();
+            let mut done = false;
+            'read: while let Some(bytes) = response.chunk().await.map_err(|_| NETWORK)? {
+                buf.extend_from_slice(&bytes);
+                while let Some(end) = buf.iter().position(|b| *b == b'\n') {
+                    let line: Vec<_> = buf.drain(..=end).collect();
+                    let Some(data) = line.strip_prefix(b"data:") else { continue };
+                    if data.trim_ascii() == b"[DONE]" { done = true; break 'read; }
+                    let event = parse(data)?;
+                    if !event["error"].is_null() { Err(SERVICE)?; }
+                    let choice = &event["choices"][0];
+                    let delta = &choice["delta"];
+                    for tool in delta["tool_calls"].as_array().into_iter().flatten() {
+                        if !can_hand || tool["index"].as_u64().unwrap_or_default() != 0 { Err(SERVICE)?; }
+                        let function = &tool["function"];
+                        name.push_str(function["name"].as_str().unwrap_or_default());
+                        args.push_str(function["arguments"].as_str().unwrap_or_default());
+                    }
+                    if let Some(text) = delta["content"].as_str() {
+                        pending.push_str(text);
+                        // Even an echoed key split across several SSE events must not reach a subtitle.
+                        if pending.contains(&self.key) { Err(SERVICE)?; }
+                        let cut = pending.char_indices().find(|(i, _)| self.key.starts_with(&pending[*i..]))
+                            .map_or(pending.len(), |(i, _)| i);
+                        if cut > 0 { yield Delta::Text(pending.drain(..cut).collect()); }
+                    }
+                    if let Some(reason) = choice["finish_reason"].as_str() {
+                        if !matches!(reason, "stop" | "tool_calls") { Err(SERVICE)?; }
+                        done = true;
+                        break 'read;
+                    }
+                }
+                if buf.len() > 1024 * 1024 { Err(SERVICE)?; }
+            }
+            if !done { Err(NETWORK)?; }
+            if !pending.is_empty() { yield Delta::Text(pending); }
+            if !name.is_empty() {
+                if name != "hand_to_bot" || !parse(args.as_bytes())?["text"].is_string() { Err(SERVICE)?; }
+                yield Delta::Hand;
+            }
+        })
+    }
+}
+
+fn text_frame(s: &str) -> Ws {
+    Ws::Text(json!({"event":"text","text":s}).to_string().into())
+}
+
+impl Synthesizer for DeepSeek {
+    fn speak<'a>(&'a self, mut text: Feed<'a, String>) -> Feed<'a, Output> {
+        Box::pin(async_stream::try_stream! {
+            let first = text.next().await.ok_or(SERVICE)??;
+            let url = format!("{}/v1/tools/tts?voice_id=stella&format=pcm", self.base.replacen("http","ws",1));
+            let mut req = url.into_client_request().map_err(|_| SERVICE)?;
+            let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", self.key)).map_err(|_| "invalid_key")?;
+            auth.set_sensitive(true);
+            req.headers_mut().insert(header::AUTHORIZATION, auth);
+            let dial = tokio_tungstenite::connect_async(req);
+            let (mut ws, _) = tokio::time::timeout(Duration::from_secs(30), dial).await.map_err(|_| NETWORK)?.map_err(|e| match e {
+                Error::Http(r) => status(r.status().as_u16()), _ => NETWORK,
+            })?;
+            ws.send(text_frame(&first)).await.map_err(|_| NETWORK)?;
+            yield Output::Words(first);
+            let (mut finished, mut heard) = (false, false);
+            loop {
+                let incoming = tokio::select! {
+                    part = text.next(), if !finished => Ok(part),
+                    frame = ws.next() => Err(frame),
+                };
+                match incoming {
+                    Ok(Some(part)) => {
+                        let words = part?;
+                        ws.send(text_frame(&words)).await.map_err(|_| NETWORK)?;
+                        yield Output::Words(words);
+                    }
+                    Ok(None) => {
+                        ws.send(Ws::Text(r#"{"event":"finish_text"}"#.into())).await.map_err(|_| NETWORK)?;
+                        finished = true;
+                    }
+                    Err(Some(Ok(Ws::Binary(pcm)))) => {
+                        if pcm.is_empty() || pcm.len() % 2 != 0 || pcm.windows(self.key.len()).any(|w| w == self.key.as_bytes()) {
+                            Err(SERVICE)?;
+                        }
+                        heard = true;
+                        yield Output::Audio(pcm);
+                    }
+                    Err(Some(Ok(Ws::Text(raw)))) => {
+                        let result = parse(raw.as_bytes())?;
+                        if result["event"] != "finish" { Err(SERVICE)?; }
+                        match result["code"].as_str() {
+                            Some("success") if finished && heard => break,
+                            Some("insufficient_balance") => Err("insufficient_balance")?,
+                            Some("rate_limit" | "rate_limited") => Err("rate_limited")?,
+                            _ => Err(SERVICE)?,
+                        }
+                    }
+                    Err(Some(Ok(Ws::Ping(_) | Ws::Pong(_)))) => {}
+                    _ => Err(NETWORK)?,
+                }
+            }
+        })
+    }
+}

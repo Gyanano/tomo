@@ -44,7 +44,7 @@ async fn attempt(pool: &RepoPool, run: u64) -> Option<(Arc<Entry>, u64)> {
     Some((pool.get_mounted(&run.repo_path).await?, run.attempt_id))
 }
 
-async fn question(pool: &RepoPool, run: u64) -> Option<Value> {
+pub(in crate::server::main_chat) async fn question(pool: &RepoPool, run: u64) -> Option<Value> {
     let (entry, attempt) = attempt(pool, run).await?;
     let uri = format!("/api/v1/arbiter/attempts/{attempt}/question");
     pool.ask_repo(&entry, axum::http::Method::GET, &uri, &Value::Null).await.ok()

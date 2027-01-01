@@ -1,5 +1,6 @@
 //! Read aloud. The response owns the stream, so disconnecting also stops synthesis.
 
+pub(crate) mod call;
 mod edge;
 mod system;
 #[cfg(test)]

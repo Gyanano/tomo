@@ -398,6 +398,10 @@ async fn store_answer(
     }
     if let Err(e) = store.save() {
         tracing::error!(error = %e, "failed to save a main chat");
+    } else if main.replies.receiver_count() > 0 {
+        if let Some(reply) = stored.and_then(|id| store.get_message(id)) {
+            let _ = main.replies.send(Arc::new(reply.clone()));
+        }
     }
     stored
 }
