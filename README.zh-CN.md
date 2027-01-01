@@ -5,7 +5,7 @@
 <h1 align="center">TOMO</h1>
 
 <p align="center">
-  面向 macOS 的本地优先多 Agent 协作工作台。<br />
+  本地优先的多 Agent 协作工作台，支持 macOS 和 Windows，另有 Android 手机 App。<br />
   像带一个专业 AI 团队一样沟通协作，而不再是在终端会话里来回切换。
 </p>
 
@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-black?style=flat-square" /></a>
-  <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-black?style=flat-square&logo=apple" />
+  <a href="https://github.com/Gyanano/tomo/releases/latest"><img alt="Platforms: macOS, Windows, Android" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows%20%C2%B7%20Android-black?style=flat-square" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-microkernel-black?style=flat-square&logo=rust" />
   <img alt="Tauri v2" src="https://img.shields.io/badge/Tauri-v2-black?style=flat-square&logo=tauri" />
   <img alt="React 19" src="https://img.shields.io/badge/React-19-black?style=flat-square&logo=react" />
@@ -28,6 +28,18 @@
 </p>
 
 ---
+
+## 下载
+
+[**下载 TOMO 0.1.0**](https://github.com/Gyanano/tomo/releases/latest)
+
+| 系统 | 文件 | 第一次打开 |
+|---|---|---|
+| macOS 13 以上，Apple 芯片 | `TOMO-0.1.0-macos-arm64.dmg` | 拖进「应用程序」。App 没有经过 Apple 公证，如果打不开，运行一次 `xattr -dr com.apple.quarantine /Applications/TOMO.app` |
+| Windows 10 或 11，x64（测试版） | `TOMO-0.1.0-windows-x64-setup.exe` | 安装包没有签名，点「更多信息 → 仍要运行」。需要先装 [Git for Windows](https://git-scm.com/download/win) |
+| Android 8 以上，arm64（早期版本） | `TOMO-0.1.0-android.apk` | 允许浏览器安装应用。装好后在电脑上打开「设置 → 设备 → 添加手机」，用手机扫码 |
+
+还需要至少一个已登录的编程 CLI（`claude`、`codex`、`agy`、`opencode`、`pi`、`dsh` 等），或者 OpenAI、Anthropic、Gemini、DeepSeek 的 API Key。
 
 ## 为什么做 TOMO？
 
@@ -51,8 +63,8 @@
 - **用你已有的订阅**：支持 `Claude Code`、`OpenAI Codex`、`Antigravity`（`agy`）、`OpenCode`、`Pi` 和 `DeepSeek Harness`（`dsh`），也支持 OpenAI、Anthropic、Gemini、DeepSeek 的 API。另外 21 个支持 ACP 协议的引擎装好就会自动出现，例如 `Grok Build`、`Kimi Code`、`Qwen Code`、`CodeBuddy`、`Qoder`、`MiniMax Code`、`GitHub Copilot` 和 `Cursor CLI`；其中 `Grok Build` 和 `OMP` 完整实测过，其余会在设置里标明。在输入框里就能换模型或换引擎，聊天接着继续。额度用完时，可以按你设定的顺序自动换用其他引擎，恢复后再换回来（默认关闭）。没有打开时，TOMO 会说明要等到几点，你也可以当场让另一个引擎接着做。
 - **看得见的上下文**：输入框旁的圆圈显示上下文占用。使用 Claude Code 时，还能看到系统提示、技能、MCP 和对话各占多少。
 - **在手机上继续聊**：扫码把 Bot 连接到飞书或微信，用的是同一个主聊天。TOMO 从你的 Mac 主动连出，不需要公网地址，只听扫码人的消息。目前只支持私聊。
-- **手机 App（Android，早期版本）**：在「设置 → 设备」里点「添加手机」，用手机扫码。手机直接连你的电脑，走局域网或 Tailscale，不经过服务器。可以聊天、发图片、回答提问、批准命令、确认或撤销合入，随时看任务状态；锁屏时也会提醒你，你在用电脑时不响。安装包要自己构建：`bash scripts/build-apk.sh`。
-- **和另一台电脑上的 Bot 聊**：在「设置 → 设备」里用配对码连接两台 Mac，没有主从之分。对方的 Bot 会出现在左侧列表里，可以直接聊，也可以让你的 Bot 给它们派任务。代码从远程仓库拉取或直接传过去，做完合回本机；剪视频这类任务只交回成品。一台的额度用完时，可以由另一台接着做。优先走局域网，不通时走 Tailscale。默认关闭。
+- **手机 App（Android，早期版本）**：在「设置 → 设备」里点「添加手机」，用手机扫码。手机直接连你的电脑，走局域网或 Tailscale，不经过服务器。可以聊天、发图片、回答提问、批准命令、确认或撤销合入，随时看任务状态；锁屏时也会提醒你，你在用电脑时不响。
+- **和另一台电脑上的 Bot 聊**：在「设置 → 设备」里用配对码连接两台电脑（Mac 或 Windows），没有主从之分。对方的 Bot 会出现在左侧列表里，可以直接聊，也可以让你的 Bot 给它们派任务。代码从远程仓库拉取或直接传过去，做完合回本机；剪视频这类任务只交回成品。一台的额度用完时，可以由另一台接着做。优先走局域网，不通时走 Tailscale。默认关闭。
 - **和 Linear 同步**：按项目打开。新任务和计划会成为 Linear 工单，状态和结果随后更新，并署上 Bot 的名字。每个 Bot 有自己的标签，例如 `bot:阿克`。带这个标签的未开始工单会进入该 Bot 的「计划中」，TOMO 每分钟查一次。Bot 能搜索、阅读和评论工单，所以换一台电脑或加入新成员时，看 Linear 就能了解项目进展。
 - **团队协作**：Bot 可以拉其他 Bot 一起做，也可以互相审阅。你可以建群聊，用 `@` 点名。
 - **技能、MCP 和工单**：可以按 Bot 开关技能，接入 MCP 服务，查看 Linear 和 GitHub 的工单。
@@ -62,6 +74,12 @@
 - **本地优先**：聊天、记忆和任务记录都存在你的电脑上。引擎在 macOS 沙箱里运行；Windows 上没有系统沙箱，只有独立的工作区。
 
 ## 界面预览
+
+<p align="center">
+  <img src="docs/assets/phone.png" alt="手机上的 TOMO：聊天列表、提问、结果" width="85%" />
+  <br />
+  <sub><strong>手机上</strong>：看哪些事需要你，当场回答，再看做成了什么。</sub>
+</p>
 
 <table>
   <tr>
@@ -85,11 +103,11 @@
   </tr>
 </table>
 
-## 快速开始
+## 自己构建
 
 ### 环境要求
 
-- **macOS** 13.0+（推荐 Apple Silicon），或 **Windows** 10/11 x64（测试版，需要 [Git for Windows](https://git-scm.com/download/win)）
+- **macOS** 13.0+（Apple 芯片），或 **Windows** 10/11 x64，并装好 [Git for Windows](https://git-scm.com/download/win)
 - **Rust**（通过 `rustup` 安装 stable 工具链）
 - **Node.js** 20+ 与 **pnpm**
 - 至少一个本地编程 CLI（`claude`、`codex`、`agy`、`opencode`、`pi`、`dsh`），或 OpenAI / Anthropic / Gemini / DeepSeek 的 API Key
@@ -114,6 +132,16 @@ MACOSX_DEPLOYMENT_TARGET=15.0 pnpm --dir desktop run build:app
 
 ```text
 desktop/src-tauri/target/release/bundle/macos/TOMO.app
+```
+
+`bash scripts/build-dmg.sh` 会先构建 App，再打成 `.dmg` 和 `.zip`。
+
+### 构建手机 App
+
+需要 Android SDK（含 NDK）、JDK 和 Rust 目标 `aarch64-linux-android`：
+
+```bash
+bash scripts/build-apk.sh
 ```
 
 ### 构建 Windows 安装包
@@ -167,11 +195,12 @@ bash scripts/lint-all.sh --strict  # 推送前完整严格检查（含构建产�
 
 目标：TOMO 用起来像微信或飞书，每个好友都是有自己记忆的数字员工。下面按打算做的顺序排列，还没有承诺日期。
 
-1. **多设备协作**：两台 Mac 之间的聊天、派任务和额度接力已经能用。手机也可以分别连接每台设备。
+1. **多设备协作**：两台电脑之间的聊天、派任务和额度接力已经能用。手机也可以分别连接每台设备。
 2. **Windows 支持**：桌面版已能构建和运行，还在测试。接下来是关闭窗口后在后台继续运行。
-3. **更多消息通道**：邮箱、飞书群聊、飞书里的任务卡片和按钮、往手机发文件。
-4. **语音**：语音输入，以及和 Bot 通话。
-5. **手机 App**：Android 版已能用，还在测试。接下来是 iPhone 版。
+3. **聊天卡片和持续改进任务**：Bot 用卡片给出选项、对比和进度。你给一个能量化的目标，它反复尝试，把变好的留下。
+4. **更多消息通道**：邮箱、飞书群聊、飞书里的任务卡片和按钮。
+5. **语音**：语音输入，以及和 Bot 通话。
+6. **手机 App**：Android 版已能用，还在测试。接下来支持群聊和界面审阅。iPhone 版以后再看。
 
 ## 项目状态与贡献说明
 

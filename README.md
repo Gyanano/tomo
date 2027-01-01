@@ -5,7 +5,7 @@
 <h1 align="center">TOMO</h1>
 
 <p align="center">
-  Local-first multi-agent collaboration workbench for macOS.<br />
+  Local-first multi-agent collaboration workbench for macOS and Windows, with a phone app for Android.<br />
   Work with a team of specialist AI bots instead of juggling terminal sessions.
 </p>
 
@@ -15,7 +15,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-black?style=flat-square" /></a>
-  <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-black?style=flat-square&logo=apple" />
+  <a href="https://github.com/Gyanano/tomo/releases/latest"><img alt="Platforms: macOS, Windows, Android" src="https://img.shields.io/badge/platform-macOS%20%C2%B7%20Windows%20%C2%B7%20Android-black?style=flat-square" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-microkernel-black?style=flat-square&logo=rust" />
   <img alt="Tauri v2" src="https://img.shields.io/badge/Tauri-v2-black?style=flat-square&logo=tauri" />
   <img alt="React 19" src="https://img.shields.io/badge/React-19-black?style=flat-square&logo=react" />
@@ -28,6 +28,18 @@
 </p>
 
 ---
+
+## Download
+
+[**Get TOMO 0.1.0**](https://github.com/Gyanano/tomo/releases/latest)
+
+| System | File | The first time |
+|---|---|---|
+| macOS 13 or newer, Apple Silicon | `TOMO-0.1.0-macos-arm64.dmg` | Drag it into Applications. It is not notarized, so run `xattr -dr com.apple.quarantine /Applications/TOMO.app` once if macOS will not open it. |
+| Windows 10 or 11, x64 (in testing) | `TOMO-0.1.0-windows-x64-setup.exe` | It is not signed: choose More info, then Run anyway. Needs [Git for Windows](https://git-scm.com/download/win). |
+| Android 8 or newer, arm64 (early) | `TOMO-0.1.0-android.apk` | Allow the install from your browser. Then, on the computer, open Settings, Devices, Add phone, and scan the code. |
+
+You also need at least one coding CLI that is signed in (`claude`, `codex`, `agy`, `opencode`, `pi`, `dsh` and others), or an API key for OpenAI, Anthropic, Gemini or DeepSeek.
 
 ## Why TOMO?
 
@@ -51,8 +63,8 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Your own subscriptions**: `Claude Code`, `OpenAI Codex`, `Antigravity` (`agy`), `OpenCode`, `Pi` and `DeepSeek Harness` (`dsh`), or the APIs of OpenAI, Anthropic, Gemini and DeepSeek. 21 more engines that speak the Agent Client Protocol appear once they are installed, such as `Grok Build`, `Kimi Code`, `Qwen Code`, `CodeBuddy`, `Qoder`, `MiniMax Code`, `GitHub Copilot` and `Cursor CLI`. `Grok Build` and `OMP` were fully tried out so far; the settings mark the others. Change the model or the whole engine from the message box, and the chat goes on. When a quota is used up, the engines you listed can stand in until it is back (off by default). Otherwise TOMO says how long the wait is, and you can let another engine go on at once.
 - **A context you can see**: A ring next to the message box shows how full the context is. With Claude Code it also shows how much the system prompt, skills, MCP and the conversation take.
 - **On your phone**: Link a Bot to Feishu or WeChat by scanning a QR code. It is the same main chat. TOMO connects out from your Mac, needs no public address and listens only to the person who scanned. Private chats only for now.
-- **A phone app (Android, early)**: Choose Add phone under Settings, Devices, and scan the code. The phone connects to your computer directly, in the local network or over Tailscale, without a server. Chat, send pictures, answer questions, approve commands, confirm or undo merges, and see where every task stands. It rings on the lock screen too, and stays quiet while you are at the computer. Build it yourself with `bash scripts/build-apk.sh`.
-- **Bots on another computer**: Pair two Macs with a code under Settings, Devices. They are equals. The Bots of the other one appear in your list. Chat with them, or let your Bots give them tasks: the code comes from the remote or is sent directly and is merged back here, and other work such as a video returns only the finished file. When a quota is used up, the other computer can go on. The connection prefers the local network and falls back to Tailscale. Off by default.
+- **A phone app (Android, early)**: Choose Add phone under Settings, Devices, and scan the code. The phone connects to your computer directly, in the local network or over Tailscale, without a server. Chat, send pictures, answer questions, approve commands, confirm or undo merges, and see where every task stands. It rings on the lock screen too, and stays quiet while you are at the computer.
+- **Bots on another computer**: Pair two computers, Mac or Windows, with a code under Settings, Devices. They are equals. The Bots of the other one appear in your list. Chat with them, or let your Bots give them tasks: the code comes from the remote or is sent directly and is merged back here, and other work such as a video returns only the finished file. When a quota is used up, the other computer can go on. The connection prefers the local network and falls back to Tailscale. Off by default.
 - **In step with Linear**: Turn it on per project. New tasks and plans become Linear issues, and their state and results follow, signed by the Bot. Every Bot has a label of its own, such as `bot:Ann`, and an open issue with it becomes a planned task of that Bot; TOMO looks once a minute. Bots can search, read and comment on issues, so another computer or a new member can see where a project stands.
 - **Teamwork**: Bots can bring in other Bots and review each other. You can make group chats and `@mention` members.
 - **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
@@ -62,6 +74,12 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Local first**: Chats, memories and tasks stay on your computer. Engines run inside the macOS sandbox. Windows has no system sandbox, only separate workspaces.
 
 ## Visual Tour
+
+<p align="center">
+  <img src="docs/assets/phone.png" alt="TOMO on the phone: chats, a question, a result" width="85%" />
+  <br />
+  <sub><strong>On the phone</strong>: See what needs you, answer it, and read what came out of it.</sub>
+</p>
 
 <table>
   <tr>
@@ -85,11 +103,11 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
   </tr>
 </table>
 
-## Quick Start
+## Build It Yourself
 
 ### Prerequisites
 
-- **macOS** 13.0+ (Apple Silicon recommended), or **Windows** 10/11 x64 (in testing, needs [Git for Windows](https://git-scm.com/download/win))
+- **macOS** 13.0+ on Apple Silicon, or **Windows** 10/11 x64 with [Git for Windows](https://git-scm.com/download/win)
 - **Rust** (stable toolchain via `rustup`)
 - **Node.js** 20+ and **pnpm**
 - At least one coding CLI (`claude`, `codex`, `agy`, `opencode`, `pi` or `dsh`) or an API key for OpenAI, Anthropic, Gemini, or DeepSeek
@@ -114,6 +132,16 @@ The built application bundle will be located at:
 
 ```text
 desktop/src-tauri/target/release/bundle/macos/TOMO.app
+```
+
+`bash scripts/build-dmg.sh` builds the app and packs it as a `.dmg` and a `.zip`.
+
+### Build the Phone App
+
+Needs the Android SDK with an NDK, a JDK and the Rust target `aarch64-linux-android`:
+
+```bash
+bash scripts/build-apk.sh
 ```
 
 ### Build the Windows Installer
@@ -167,11 +195,12 @@ bash scripts/lint-all.sh --strict  # Full pre-push verification including dist f
 
 The goal: TOMO feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order. There are no promised dates.
 
-1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two Macs. A phone can connect to each of them too.
+1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two computers. A phone can connect to each of them too.
 2. **Windows**: The desktop app builds and runs, and is still in testing. Next it goes on in the background after its window is closed.
-3. **More channels**: Email, Feishu groups, task cards with buttons in Feishu, and files sent to the phone.
-4. **Voice**: Voice input and calls with a Bot.
-5. **Phone app**: The one for Android works and is still in testing. Next comes the iPhone.
+3. **Cards in the chat and tasks that keep improving**: A Bot offers choices, comparisons and progress as cards. Give it a goal you can measure, and it goes on trying and keeps what helps.
+4. **More channels**: Email, Feishu groups, and task cards with buttons in Feishu.
+5. **Voice**: Voice input and calls with a Bot.
+6. **Phone app**: The one for Android works and is still in testing. Next come group chats and interface reviews. An iPhone app may follow later.
 
 ## Status & Contributing
 

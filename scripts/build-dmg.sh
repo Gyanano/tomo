@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_PATH="$REPO_ROOT/desktop/src-tauri/target/release/bundle/macos/TOMO.app"
+APP_PATH=""
 BG_SVG="$REPO_ROOT/desktop/dmg/background.svg"
 VOLUME_ICON="$REPO_ROOT/desktop/src-tauri/icons/icon.icns"
 OUT_DIR="/tmp/tomo-release-0.1.0"
@@ -37,6 +37,15 @@ for cmd in rsvg-convert tiffutil hdiutil osascript ditto shasum; do
   fi
 done
 
+# Without an app of its own, it builds one, so that a package never holds an older program.
+if [[ -z "$APP_PATH" ]]; then
+  APP_PATH="$REPO_ROOT/desktop/src-tauri/target/release/bundle/macos/TOMO.app"
+  echo "Building TOMO.app..."
+  pnpm --dir "$REPO_ROOT/web" run build
+  pnpm --dir "$REPO_ROOT/web" run build:desktop
+  pnpm --dir "$REPO_ROOT/desktop" run build:app
+fi
+
 if [[ ! -d "$APP_PATH" ]]; then
   echo "App bundle not found: $APP_PATH" >&2
   exit 1
@@ -45,6 +54,11 @@ if [[ ! -f "$BG_SVG" ]]; then
   echo "DMG background SVG not found: $BG_SVG" >&2
   exit 1
 fi
+
+# Signed for nobody in particular. The linker signs the program alone, and macOS calls an app broken
+# whose other files are not covered.
+codesign --force --sign - "$APP_PATH"
+codesign --verify --deep --strict "$APP_PATH"
 
 VOL_NAME="TOMO $VERSION"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/tomo-dmg-build.XXXXXX")"
