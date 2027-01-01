@@ -31,13 +31,13 @@
 
 ## Download
 
-[**Get Tomo 0.1.0**](https://github.com/Gyanano/tomo/releases/latest)
+[**Get Tomo 0.1.1**](https://github.com/Gyanano/tomo/releases/latest)
 
 | System | File | The first time |
 |---|---|---|
-| macOS 13 or newer, Apple Silicon | `Tomo-0.1.0-macos-arm64.dmg` | Drag it into Applications. If macOS says it cannot be opened, run `xattr -dr com.apple.quarantine /Applications/Tomo.app` once in a terminal. |
-| Windows 10 or 11, x64 (preview) | `Tomo-0.1.0-windows-x64-setup.exe` | If Windows warns about an unknown publisher, choose More info, then Run anyway. Needs [Git for Windows](https://git-scm.com/download/win). |
-| Android 8 or newer, arm64 (preview) | `Tomo-0.1.0-android.apk` | Allow the install from your browser. Then, on the computer, open Settings, Devices, Add phone, and scan the code. |
+| macOS 13 or newer, Apple Silicon | `Tomo-0.1.1-macos-arm64.dmg` | Drag it into Applications. If macOS says it cannot be opened, run `xattr -dr com.apple.quarantine /Applications/Tomo.app` once in a terminal. |
+| Windows 10 or 11, x64 (preview) | `Tomo-0.1.1-windows-x64-setup.exe` | If Windows warns about an unknown publisher, choose More info, then Run anyway. Needs [Git for Windows](https://git-scm.com/download/win). |
+| Android 8 or newer, arm64 (preview) | `Tomo-0.1.1-android.apk` | Allow the install from your browser. Then, on the computer, open Settings, Devices, Add phone, and scan the code. |
 
 You also need at least one coding CLI that is signed in (`claude`, `codex`, `agy`, `opencode`, `pi`, `dsh` and others), or an API key for OpenAI, Anthropic, Gemini or DeepSeek.
 
@@ -208,7 +208,7 @@ The goal: Tomo feels like WeChat or Feishu, and every contact is a digital colle
 
 ## Status & Contributing
 
-Tomo is **actively developed**, and 0.1.0 is its first public version.
+Tomo is **actively developed**. The current version is 0.1.1.
 
 If something does not work or you miss a feature, tell us in the [issues](https://github.com/Gyanano/tomo/issues). Pull requests are not accepted until the core workflow and the plugin interface have settled.
 

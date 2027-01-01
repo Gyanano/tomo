@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ade-harness"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-proto",
  "chrono",
@@ -20,7 +20,7 @@ dependencies = [
 
 [[package]]
 name = "ade-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-harness",
  "ade-policy",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "ade-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-proto",
  "serde",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "ade-projector"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-proto",
  "serde",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "ade-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dunce",
  "hex",
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "ade-workspace"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-proto",
  "hex",
@@ -4689,7 +4689,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tomo-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ade-harness",
  "ade-kernel",

@@ -31,13 +31,13 @@
 
 ## 下载
 
-[**下载 Tomo 0.1.0**](https://github.com/Gyanano/tomo/releases/latest)
+[**下载 Tomo 0.1.1**](https://github.com/Gyanano/tomo/releases/latest)
 
 | 系统 | 文件 | 第一次打开 |
 |---|---|---|
-| macOS 13 以上，Apple 芯片 | `Tomo-0.1.0-macos-arm64.dmg` | 拖进「应用程序」。如果 macOS 提示无法打开，在终端运行一次 `xattr -dr com.apple.quarantine /Applications/Tomo.app` |
-| Windows 10 或 11，x64（预览版） | `Tomo-0.1.0-windows-x64-setup.exe` | Windows 提示来源未知时，点「更多信息 → 仍要运行」。需要先安装 [Git for Windows](https://git-scm.com/download/win) |
-| Android 8 以上，arm64（预览版） | `Tomo-0.1.0-android.apk` | 允许浏览器安装应用。装好后在电脑上打开「设置 → 设备 → 添加手机」，用手机扫码 |
+| macOS 13 以上，Apple 芯片 | `Tomo-0.1.1-macos-arm64.dmg` | 拖进「应用程序」。如果 macOS 提示无法打开，在终端运行一次 `xattr -dr com.apple.quarantine /Applications/Tomo.app` |
+| Windows 10 或 11，x64（预览版） | `Tomo-0.1.1-windows-x64-setup.exe` | Windows 提示来源未知时，点「更多信息 → 仍要运行」。需要先安装 [Git for Windows](https://git-scm.com/download/win) |
+| Android 8 以上，arm64（预览版） | `Tomo-0.1.1-android.apk` | 允许浏览器安装应用。装好后在电脑上打开「设置 → 设备 → 添加手机」，用手机扫码 |
 
 还需要至少一个已登录的编程 CLI（`claude`、`codex`、`agy`、`opencode`、`pi`、`dsh` 等），或者 OpenAI、Anthropic、Gemini、DeepSeek 的 API Key。
 
@@ -208,7 +208,7 @@ bash scripts/lint-all.sh --strict  # 推送前完整严格检查（含构建产�
 
 ## 项目状态与贡献说明
 
-Tomo 正在**持续更新**，0.1.0 是首个公开版本。
+Tomo 正在**持续更新**，当前版本是 0.1.1。
 
 使用中遇到问题，或者有想要的功能，欢迎到 [Issues](https://github.com/Gyanano/tomo/issues) 告诉我们。核心交互和插件接口定型之前，暂不接收 Pull Request。
 

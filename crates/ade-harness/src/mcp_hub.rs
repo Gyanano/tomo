@@ -529,7 +529,7 @@ fn initialize_payload() -> Value {
         "params": {
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": { "name": "tomo", "version": "0.1.0" }
+            "clientInfo": { "name": "tomo", "version": env!("CARGO_PKG_VERSION") }
         }
     })
 }
