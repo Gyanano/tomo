@@ -918,6 +918,8 @@ export interface MessengerLink {
   problem: "refused" | "needs_message" | null;
   unsent: number;
   app_id: string | null;
+  /** Buttons on cards and groups work. A Feishu app from before lacks the rights. */
+  buttons: boolean;
 }
 
 export type MessengerLoginStep =

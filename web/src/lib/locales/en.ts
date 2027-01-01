@@ -1531,6 +1531,8 @@ export const en = {
   "phone.speakTo": "Choose who answers",
   "phone.reviewGiven": "The Bot is on it and tells you when it is done.",
   "phone.noPicture": "The picture did not arrive.",
+  "messenger.groups": "You can answer with the buttons on its cards. Add the Bot to a Feishu group and mention it, and it answers there. It listens only to you.",
+  "messenger.noButtons": "Scan again to use buttons on cards and to mention the Bot in Feishu groups. Words still work as before.",
   "question.title": "Question from Bot",
   "question.now": "Impact now",
   "question.later": "Tradeoff later",

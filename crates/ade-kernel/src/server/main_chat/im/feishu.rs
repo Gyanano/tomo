@@ -1,6 +1,7 @@
 //! Feishu through its open platform: a long connection for messages, REST for the rest.
 //! It follows the official SDK (`larksuite/node-sdk`).
 
+use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -15,6 +16,8 @@ const PONG_WITHIN: Duration = Duration::from_secs(30);
 const LOOK_EVERY: Duration = Duration::from_secs(5);
 const DEFAULT_PING: Duration = Duration::from_secs(120);
 const MAX_PARTS: usize = 64;
+/// Feishu wants to hear about a press within three seconds.
+const PRESSED_WITHIN: Duration = Duration::from_millis(2_300);
 const TOKEN_EXPIRED: [i64; 3] = [99991661, 99991663, 99991664];
 const LOGIN_REFUSED: [i64; 6] = [10003, 10014, 20001, 99991660, 99991665, 1_000_040_345];
 /// Rate limits, and a message that is still being sent.
@@ -71,14 +74,33 @@ async fn read(response: reqwest::Response) -> Result<Value, ApiError> {
 }
 
 /// An answer as a card, because only cards show Markdown.
-fn card(markdown: &str) -> Value {
+pub(super) fn card(letter: &Letter) -> Value {
+    let markdown = letter.text.as_str();
     let first = markdown.lines().find(|l| !l.trim().is_empty()).unwrap_or_default();
     let summary: String = first.chars().filter(|c| !matches!(c, '*' | '#' | '`')).take(60).collect();
-    json!({
+    let text = json!({ "tag": "markdown", "content": markdown });
+    let buttons = letter.choices.iter().enumerate().map(|(n, choice)| {
+        let mut value = choice.value.clone();
+        value["label"] = json!(choice.label);
+        value["room"] = json!(letter.room);
+        json!({
+            "tag": "button", "width": "fill",
+            "type": if n == 0 { "primary" } else { "default" },
+            "text": { "tag": "plain_text", "content": choice.label },
+            "behaviors": [{ "type": "callback", "value": value }],
+        })
+    });
+    let elements: Vec<Value> = std::iter::once(text).chain(buttons).collect();
+    let mut card = json!({
         "schema": "2.0",
-        "config": { "summary": { "content": summary.trim() } },
-        "body": { "elements": [{ "tag": "markdown", "content": markdown }] },
-    })
+        // A card that changes after a click changes for everybody who sees it.
+        "config": { "summary": { "content": summary.trim() }, "update_multi": true },
+        "body": { "elements": elements },
+    });
+    if let Some(Headline { title, color }) = &letter.headline {
+        card["header"] = json!({ "template": color, "title": { "tag": "plain_text", "content": title } });
+    }
+    card
 }
 
 impl Client {
@@ -137,24 +159,28 @@ impl Client {
         Ok(info["bot"]["activate_status"].as_i64() == Some(2))
     }
 
-    async fn send_as(&self, to: &str, kind: &str, content: &Value, uuid: String) -> Result<String, ApiError> {
+    async fn send_as(&self, to: (&str, &str), kind: &str, content: &Value, uuid: String) -> Result<String, ApiError> {
         // Feishu sends a message with the same `uuid` only once within an hour.
         let body = json!({
-            "receive_id": to,
+            "receive_id": to.1,
             "msg_type": kind,
             "content": content.to_string(),
             "uuid": uuid,
         });
-        let path = "/im/v1/messages?receive_id_type=open_id";
-        let answer = self.call(reqwest::Method::POST, path, Some(&body)).await?;
+        let path = format!("/im/v1/messages?receive_id_type={}", to.0);
+        let answer = self.call(reqwest::Method::POST, &path, Some(&body)).await?;
         Ok(answer["data"]["message_id"].as_str().unwrap_or_default().to_string())
     }
 
     pub(super) async fn send(&self, to: &str, out: &Outgoing) -> Result<String, SendError> {
         let uuid = format!("tomo-{}-{}", out.created_at_ms, out.id);
-        let mut sent = self.send_as(to, "interactive", &card(&out.text), uuid.clone()).await;
+        let to = match &out.letter.room {
+            Some(room) => ("chat_id", room.as_str()),
+            None => ("open_id", to),
+        };
+        let mut sent = self.send_as(to, "interactive", &card(&out.letter), uuid.clone()).await;
         if sent.as_ref().is_err_and(|e| e.code == BAD_CARD) {
-            let plain = json!({ "text": out.text });
+            let plain = json!({ "text": out.letter.text });
             sent = self.send_as(to, "text", &plain, format!("{uuid}-t")).await;
         }
         sent.map_err(|e| {
@@ -248,24 +274,64 @@ fn read_content(kind: &str, content: &Value, out: &mut Inbound) {
     }
 }
 
-/// A private message to the Bot. Groups are not supported yet.
+/// A message to the Bot: a private one, or one in a group that mentions it.
 fn parse(event: &Value) -> Option<Inbound> {
     if event["header"]["event_type"].as_str() != Some("im.message.receive_v1") {
         return None;
     }
     let (sender, message) = (&event["event"]["sender"], &event["event"]["message"]);
-    if sender["sender_type"].as_str() != Some("user") || message["chat_type"].as_str() != Some("p2p") {
+    if sender["sender_type"].as_str() != Some("user") {
         return None;
     }
+    let room = match message["chat_type"].as_str() {
+        Some("p2p") => None,
+        // Feishu sends only those that mention the Bot.
+        Some("group") => Some(message["chat_id"].as_str()?.to_string()),
+        _ => return None,
+    };
     let mut out = Inbound {
         sender: sender["sender_id"]["open_id"].as_str()?.to_string(),
         message_id: message["message_id"].as_str()?.to_string(),
         quote: message["parent_id"].as_str().map(|id| Quote::Id(id.to_string())),
+        room,
         ..Inbound::default()
     };
     let content = serde_json::from_str(message["content"].as_str()?).ok()?;
     read_content(message["message_type"].as_str()?, &content, &mut out);
+    // Mentions are placeholders such as `@_user_1`. The first one is how the Bot was called.
+    for (n, mention) in message["mentions"].as_array().into_iter().flatten().enumerate() {
+        let Some(key) = mention["key"].as_str() else { continue };
+        let name = format!("@{}", mention["name"].as_str().unwrap_or_default());
+        out.text = out.text.replace(key, if n == 0 && out.room.is_some() { "" } else { &name });
+    }
+    out.text = out.text.trim().to_string();
     Some(out)
+}
+
+/// A press on a button of a card.
+fn press(event: &Value) -> Option<Click> {
+    if event["header"]["event_type"].as_str() != Some("card.action.trigger") {
+        return None;
+    }
+    let event = &event["event"];
+    let value = event["action"]["value"].clone();
+    Some(Click {
+        sender: event["operator"]["open_id"].as_str()?.to_string(),
+        message_id: event["context"]["open_message_id"].as_str().unwrap_or_default().to_string(),
+        room: value["room"].as_str().map(str::to_string),
+        value,
+    })
+}
+
+/// What Feishu shows after a press, in the form of the official SDK.
+fn pressed(done: Option<Pressed>) -> Vec<u8> {
+    let Some(Pressed { ok, words, card }) = done else { return br#"{"code":200}"#.to_vec() };
+    let mut answer = json!({ "toast": { "type": if ok { "success" } else { "warning" }, "content": words } });
+    if let Some(card) = card {
+        answer["card"] = json!({ "type": "raw", "data": card });
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(answer.to_string());
+    json!({ "code": 200, "data": data }).to_string().into_bytes()
 }
 
 /// Puts the parts of an event together. Returns the whole event with its last part.
@@ -297,7 +363,7 @@ impl Parts {
 
 /// Holds one connection until it breaks.
 async fn connection(
-    link: &Running,
+    link: &Arc<Running>,
     url: &str,
     mut ping_every: Duration,
     inbox: &mpsc::UnboundedSender<Inbound>,
@@ -365,8 +431,17 @@ async fn connection(
                 if let Some(message) = parse(&event) {
                     let _ = inbox.send(message);
                 }
+                let done = match press(&event) {
+                    Some(click) => {
+                        let link = link.clone();
+                        // It goes on even if Feishu cannot wait for it.
+                        let work = tokio::spawn(async move { link.click(click).await });
+                        tokio::time::timeout(PRESSED_WITHIN, work).await.ok().and_then(Result::ok)
+                    }
+                    None => None,
+                };
                 frame.headers.push(("biz_rt".to_string(), "0".to_string()));
-                frame.payload = br#"{"code":200}"#.to_vec();
+                frame.payload = pressed(done);
                 write.send(WsMessage::Binary(frame.encode().into())).await.map_err(|e| e.to_string())?;
             }
         }
@@ -443,10 +518,13 @@ mod tests {
     }
 
     #[test]
-    fn groups_and_other_bots_are_not_heard() {
-        let mut group = event("text", json!({ "text": "hi" }));
+    fn a_group_is_known_and_other_bots_are_not_heard() {
+        let mut group = event("text", json!({ "text": "@_user_1 问问 @_user_2" }));
         group["event"]["message"]["chat_type"] = json!("group");
-        assert!(parse(&group).is_none());
+        group["event"]["message"]["chat_id"] = json!("oc_1");
+        group["event"]["message"]["mentions"] = json!([{ "key": "@_user_1", "name": "阿克" }, { "key": "@_user_2", "name": "小李" }]);
+        let heard = parse(&group).unwrap();
+        assert_eq!((heard.room.as_deref(), heard.text.as_str()), (Some("oc_1"), "问问 @小李"));
         let mut bot = event("text", json!({ "text": "hi" }));
         bot["event"]["sender"]["sender_type"] = json!("app");
         assert!(parse(&bot).is_none());

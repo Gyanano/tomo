@@ -391,6 +391,20 @@ pub(super) fn asks(card: &ChatCard) -> bool {
     card.answer.is_none() && !choices(card).is_empty()
 }
 
+/// The options of a card that asks one thing with one answer, as buttons. `message` shows the card.
+pub(super) fn buttons(card: &ChatCard, message: u64, at: usize) -> Vec<super::im::Choice> {
+    let mut all = choices(card);
+    let Some(Block::Choices { id, options, multi: false, .. }) = all.pop().filter(|_| all.is_empty()) else {
+        return Vec::new();
+    };
+    let open = options.into_iter().filter(|o| !o.disabled);
+    open.map(|o| super::im::Choice {
+        label: o.label,
+        value: serde_json::json!({ "tomo": "card", "message": message, "card": at, "id": id }),
+    })
+    .collect()
+}
+
 /// What the user says by choosing `picks`. These words, and nothing else, go to the Bot.
 pub(super) fn words_of(card: &ChatCard, picks: &BTreeMap<String, Vec<String>>) -> Result<String, String> {
     let choices = choices(card);

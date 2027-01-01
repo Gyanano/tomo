@@ -206,6 +206,9 @@ pub struct MessageOrigin {
     pub via: MessengerKind,
     /// ID that the messenger gave it.
     pub message_id: String,
+    /// Group of the messenger in which it was written. The answer goes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
 }
 
 /// Paired device on which the user wrote a message, if not on this one.

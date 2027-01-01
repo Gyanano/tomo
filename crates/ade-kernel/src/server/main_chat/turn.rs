@@ -63,8 +63,8 @@ async fn next_work(pool: &RepoPool, channel_id: &str) -> Option<Work> {
         .get(channel_id)
         .map(|ids| ids.iter().copied().collect())
         .unwrap_or_default();
-    let reports = data.index.reports.get(channel_id).cloned().unwrap_or_default();
-    let messages: Vec<ChatMessage> = data
+    let mut reports = data.index.reports.get(channel_id).cloned().unwrap_or_default();
+    let mut messages: Vec<ChatMessage> = data
         .chats
         .get(channel_id)
         .and_then(|s| s.messages().get(channel_id))
@@ -73,6 +73,15 @@ async fn next_work(pool: &RepoPool, channel_id: &str) -> Option<Work> {
         .filter(|m| ids.contains(&m.id))
         .cloned()
         .collect();
+    // Other people read the answer in a group, so a turn for it takes up nothing else.
+    let room = |m: &ChatMessage| m.origin.as_ref().and_then(|o| o.room.clone());
+    if let Some(first) = messages.first().map(room) {
+        let same = messages.iter().take_while(|m| room(m) == first).count();
+        messages.truncate(same);
+        if first.is_some() {
+            reports.clear();
+        }
+    }
     let stop = pool.shutting_down.load(Ordering::SeqCst);
     if stop || (messages.is_empty() && reports.is_empty()) {
         if !stop && !ids.is_empty() {
@@ -107,7 +116,8 @@ async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
     }
     for (n, bot) in speakers.iter().enumerate() {
         let reports = if n == 0 { reports.as_slice() } else { &[] };
-        let mut places: BTreeSet<_> = origins(&work.messages).collect();
+        let mut places: BTreeSet<_> = origins(&work.messages).filter(|o| o.room.is_none()).map(|o| o.via).collect();
+        let rooms: BTreeSet<_> = origins(&work.messages).filter_map(|o| Some((o.via, o.room.clone()?))).collect();
         places.extend(reports.iter().filter_map(|r| r.via));
         if !reports.is_empty() {
             places.extend(pool.main_chats.im.wanting_reports(&bot.id));
@@ -124,25 +134,41 @@ async fn answer(pool: &RepoPool, channel_id: &str, work: Work) {
             Ok((text, made)) => (text, made, None),
             Err((e, made)) => (String::new(), Made { cards: Vec::new(), ..made }, Some(e)),
         };
-        if !places.is_empty() {
+        let said = (!places.is_empty() || !rooms.is_empty()).then(|| {
             let asked: Vec<&str> = work.messages.iter().map(|m| m.content.as_str()).collect();
             let words = im::Words::pick(&settings, &asked.join("\n"));
-            let mut answer = spoken_answer(words, &text, reports, !message_ids.is_empty(), &made, &failure);
-            if let Some(ChatSystemEvent::EngineSwitched { from, to, until_ms, exact }) = &switched {
-                let note = words.switched(engine_name(from), engine_name(to), *until_ms, *exact);
-                answer = format!("{note}\n\n{answer}");
-            }
-            for place in &places {
-                pool.main_chats.im.post(*place, &bot.id, &answer);
-            }
-        }
+            let note = match &switched {
+                Some(ChatSystemEvent::EngineSwitched { from, to, until_ms, exact }) => {
+                    format!("{}\n\n", words.switched(engine_name(from), engine_name(to), *until_ms, *exact))
+                }
+                _ => String::new(),
+            };
+            let speak = |numbers: bool| {
+                let answer = spoken_answer(words, &text, reports, !message_ids.is_empty(), &made, &failure, numbers);
+                format!("{note}{answer}")
+            };
+            (speak(true), speak(false), made.cards.clone())
+        });
         if let Some(event) = switched {
             let mut data = pool.main_chats.data.lock().await;
             if let Ok(store) = pool.main_chats.chat(&mut data, channel_id) {
                 store.append_system_event(channel_id.to_string(), event, String::new(), now_ms());
             }
         }
-        store_answer(pool, channel_id, bot, &message_ids, reports, text, made, failure).await;
+        let stored = store_answer(pool, channel_id, bot, &message_ids, reports, text, made, failure).await;
+        if let Some((numbered, plain, cards)) = said {
+            let choices = choices_of(pool, stored, &cards, reports).await;
+            let to = places.iter().map(|p| (*p, None)).chain(rooms.iter().map(|(p, room)| (*p, Some(room.clone()))));
+            for (place, room) in to {
+                // The result of a task goes to the user alone.
+                let letter = match pool.main_chats.im.has_buttons(place, &bot.id) && !choices.is_empty() {
+                    true => im::Letter { text: plain.clone(), choices: choices.clone(), room, ..Default::default() },
+                    false => im::Letter { text: numbered.clone(), room, ..Default::default() },
+                };
+                let headline = headline_of(reports).filter(|_| letter.room.is_none());
+                pool.main_chats.im.post(place, &bot.id, im::Letter { headline, ..letter });
+            }
+        }
     }
     finish(pool, channel_id, &message_ids).await;
 }
@@ -214,8 +240,32 @@ pub(super) fn engine_name(driver: &str) -> &str {
     }
 }
 
-fn origins(messages: &[ChatMessage]) -> impl Iterator<Item = im::MessengerKind> + '_ {
-    messages.iter().filter_map(|m| m.origin.as_ref()).map(|o| o.via)
+fn origins(messages: &[ChatMessage]) -> impl Iterator<Item = &MessageOrigin> + '_ {
+    messages.iter().filter_map(|m| m.origin.as_ref())
+}
+
+/// What the user can choose with a button: an option of a card, or an answer that a task waits for.
+async fn choices_of(pool: &RepoPool, stored: Option<u64>, cards: &[ChatCard], reports: &[runs::Report]) -> Vec<im::Choice> {
+    let asks = cards.iter().enumerate().find(|(_, c)| cards::asks(c));
+    if let (Some(message), Some((at, card))) = (stored, asks) {
+        return cards::buttons(card, message, at);
+    }
+    match reports {
+        [one] if one.status == runs::RunStatus::NeedsYou => devices::phone::choices(pool, one.run_id).await,
+        _ => Vec::new(),
+    }
+}
+
+/// The card about one task says at its top which one, and in which state it is.
+fn headline_of(reports: &[runs::Report]) -> Option<im::Headline> {
+    let [one] = reports else { return None };
+    let color = match one.status {
+        runs::RunStatus::Done => "green",
+        runs::RunStatus::NeedsYou => "orange",
+        runs::RunStatus::Failed => "red",
+        _ => "grey",
+    };
+    Some(im::Headline { title: one.title.clone(), color: color.to_string() })
 }
 
 /// What a messenger is sent for a turn. The app shows more, such as task cards and a retry button.
@@ -226,11 +276,13 @@ fn spoken_answer(
     asked: bool,
     made: &Made,
     failure: &Option<TurnError>,
+    // Without buttons, a number chooses.
+    numbers: bool,
 ) -> String {
     let mut text = strip_turn_trailer(text).trim().to_string();
     for card in &made.cards {
         text = format!("{text}\n\n{}", card.text).trim().to_string();
-        if cards::asks(card) {
+        if numbers && cards::asks(card) {
             text = format!("{text}\n\n{}", words.choose());
         }
     }
@@ -276,7 +328,7 @@ async fn store_answer(
     text: String,
     Made { runs: mut touched, cards }: Made,
     failure: Option<TurnError>,
-) {
+) -> Option<u64> {
     let main = &pool.main_chats;
     let text = strip_turn_trailer(&text);
     // The user hears about a task even when the Bot cannot answer.
@@ -294,9 +346,10 @@ async fn store_answer(
         Ok(store) => store,
         Err(e) => {
             tracing::error!(error = %e, "failed to store the answer of a Bot");
-            return;
+            return None;
         }
     };
+    let mut stored = None;
     if !text.trim().is_empty() || !touched.is_empty() || !cards.is_empty() {
         let message = store.append_message(
             channel_id.to_string(),
@@ -310,6 +363,7 @@ async fn store_answer(
             Vec::new(),
             false,
         );
+        stored = Some(message.id);
         if let Some(m) = store.get_message_mut(message.id) {
             m.runs = touched;
             m.cards = cards;
@@ -345,6 +399,7 @@ async fn store_answer(
     if let Err(e) = store.save() {
         tracing::error!(error = %e, "failed to save a main chat");
     }
+    stored
 }
 
 /// Removes the outcome block that some harnesses still add from habit.
@@ -426,6 +481,8 @@ async fn run_turn(
         wait_ms: None,
     });
     let mut home = None;
+    let in_group = origins(messages).any(|o| o.room.is_some());
+    let read_in: BTreeSet<_> = places.iter().copied().chain(origins(messages).map(|o| o.via)).collect();
     let open_tasks = runs::open_tasks(pool, channel_id, reports).await;
     // A session that the harness no longer knows is replaced by a new one, once.
     for fresh in [previous.session.is_none(), true] {
@@ -441,7 +498,7 @@ async fn run_turn(
             channel_id: channel_id.to_string(),
             bot_id: bot.id.clone(),
             trust,
-            via: origins(messages).next().or(reports.iter().find_map(|r| r.via)),
+            via: origins(messages).next().map(|o| o.via).or(reports.iter().find_map(|r| r.via)),
             touched: touched.clone(),
             outside: outside.clone(),
             asked: messages.iter().map(|m| m.id).collect(),
@@ -455,7 +512,7 @@ async fn run_turn(
             build_prompt(&main, store, channel_id, bot, &previous, fresh, messages, reports)
         };
         let taken_over = if cut_off { CUT_OFF_NOTE } else { "" };
-        let prompt = format!("{taken_over}{open_tasks}{}{prompt}", im::place_note(places));
+        let prompt = format!("{taken_over}{open_tasks}{}{prompt}", im::place_note(&read_in, in_group));
         let block = if show_context { context.block.as_str() } else { "" };
         previous.context = context.digest.clone();
         let run = Run { pool, settings, bot, auth, cancel: &cancel, channel_id, looks: false };
@@ -909,7 +966,7 @@ mod tests {
         let card = serde_json::json!({ "title": "颜色", "blocks": [{ "kind": "choices", "options": ["红", "蓝"] }] });
         let made = Made { runs: Vec::new(), cards: vec![cards::read(card, &|_| false).unwrap()] };
         let words = im::Words::pick(&UserSettings::default(), "你好");
-        let said = spoken_answer(words, "选一个。", &[], true, &made, &None);
+        let said = spoken_answer(words, "选一个。", &[], true, &made, &None, true);
         assert_eq!(said, "选一个。\n\n**颜色**\n\n1. 红\n2. 蓝\n\n回复序号，或者直接说你的想法。");
     }
 }

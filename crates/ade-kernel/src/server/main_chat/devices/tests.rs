@@ -487,6 +487,10 @@ async fn a_phone_answers_what_it_saw_and_nothing_newer() {
         let (status, words) = phone.ask("POST", to, wrong.clone()).await;
         assert_eq!((status, words.as_str()), (StatusCode::CONFLICT, Some("changed")), "{wrong}");
     }
+    // A messenger shows no buttons for a command, and a forged press does not approve one.
+    assert!(phone::choices(&a.pool, 1).await.is_empty());
+    let forged = phone::answer(&a.pool, 1, ask_id, "approve".to_string()).await;
+    assert_eq!(forged.unwrap_err().0, StatusCode::CONFLICT);
     let right = json!({ "do": "answer", "ask_id": ask_id, "option": "approve", "command": "echo hi" });
     let (status, words) = phone.ask("POST", to, right.clone()).await;
     assert_eq!(status, StatusCode::OK, "{words}");

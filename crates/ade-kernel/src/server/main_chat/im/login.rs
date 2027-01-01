@@ -7,10 +7,11 @@ use serde_json::{json, Value};
 use super::*;
 
 const FEISHU_PATH: &str = "/oauth/v1/app/registration";
-/// What the Bot's own app may do: private messages with its owner, nothing else.
-const FEISHU_SCOPES: [&str; 5] = [
+/// What the Bot's own app may do: private messages with its owner, and groups when it is mentioned.
+const FEISHU_SCOPES: [&str; 6] = [
     "im:message:send_as_bot",
     "im:message.p2p_msg:readonly",
+    "im:message.group_at_msg:readonly",
     "im:message:readonly",
     "im:message.reactions:write_only",
     "im:resource",
@@ -112,6 +113,7 @@ impl Attempt {
         let all_reports = im.link(&self.key).is_some_and(|l| l.all_reports);
         im.add_link(Link {
             bot_id: self.bot.id.clone(),
+            buttons: matches!(account, Account::Feishu { .. }),
             account,
             owner,
             linked_at_ms: now_ms(),
@@ -152,7 +154,7 @@ impl Attempt {
                 self.finish(owner.to_string(), account);
                 let words = Words::pick(&*self.pool.settings.read().await, "");
                 let im = &self.pool.main_chats.im;
-                im.post(MessengerKind::Feishu, &self.bot.id, &words.greeting(&self.bot.name));
+                im.post(MessengerKind::Feishu, &self.bot.id, Letter { text: words.greeting(&self.bot.name), ..Letter::default() });
                 return;
             }
             match answer["error"].as_str() {
@@ -297,7 +299,7 @@ fn feishu_page(raw: &str, bot: &BotProfile) -> Option<String> {
         "preset": false,
         "scopes": { "tenant": FEISHU_SCOPES },
         "events": { "items": { "tenant": ["im.message.receive_v1"] } },
-        "callbacks": { "items": [] },
+        "callbacks": { "items": ["card.action.trigger"] },
     });
     let addons = gzip(addons.to_string().as_bytes());
     url.query_pairs_mut()

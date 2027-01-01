@@ -343,7 +343,7 @@ async fn a_feishu_message_is_confirmed_marked_and_answered_with_a_card() {
     assert_eq!(chat.len(), 5, "{chat:?}");
     assert!(chat[2].attachments[0].is_image);
 
-    // A card is only text there, so a number chooses.
+    // A number chooses as well, for those who would rather write.
     {
         let mut data = w.f.pool.main_chats.data.lock().await;
         let store = w.f.pool.main_chats.chat(&mut data, "bot:bot-a").unwrap();
@@ -361,6 +361,99 @@ async fn a_feishu_message_is_confirmed_marked_and_answered_with_a_card() {
     let (status, _) = w.f.call("DELETE", "/api/v1/messengers/feishu/bot-a", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(w.links().await, json!([]));
+}
+
+/// A press on the button with `label` on the card that was sent last.
+fn press(w: &World, who: &str, label: &str) -> Value {
+    let sent = w.service.calls_to("/im/v1/messages?").pop().unwrap();
+    let card: Value = serde_json::from_str(sent["content"].as_str().unwrap()).unwrap();
+    let all = card["body"]["elements"].as_array().unwrap();
+    let button = all.iter().find(|e| e["text"]["content"] == label).unwrap_or_else(|| panic!("no such button: {card}"));
+    json!({
+        "schema": "2.0", "header": { "event_type": "card.action.trigger" },
+        "event": {
+            "operator": { "open_id": who }, "action": { "tag": "button", "value": button["behaviors"][0]["value"] },
+            "context": { "open_message_id": "om_answer", "open_chat_id": "oc_private" },
+        },
+    })
+}
+
+fn told(raw: &str) -> Value {
+    let raw: Value = serde_json::from_str(raw).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.decode(raw["data"].as_str().unwrap()).unwrap();
+    serde_json::from_slice(&data).unwrap()
+}
+
+#[tokio::test]
+async fn a_button_on_a_feishu_card_answers_once_and_only_for_the_owner() {
+    let w = world().await;
+    w.service.cursor.store(u64::from(w.port), Ordering::SeqCst);
+    w.login("feishu").await;
+    w.heard(1).await;
+    assert_eq!(w.links().await[0]["buttons"], true);
+    let shown = {
+        let mut data = w.f.pool.main_chats.data.lock().await;
+        let store = w.f.pool.main_chats.chat(&mut data, "bot:bot-a").unwrap();
+        let said = store.append_message(
+            "bot:bot-a".to_string(), ChatRole::Bot, None, "Ann".to_string(), "哪个？".to_string(), 1, None,
+            Vec::new(), Vec::new(), false,
+        );
+        let card = json!({ "blocks": [{ "kind": "choices", "id": "c", "options": ["红", "蓝"] }] });
+        let card = super::super::cards::read(card, &|_| false).unwrap();
+        store.get_message_mut(said.id).unwrap().cards = vec![card.clone()];
+        let choices = super::super::cards::buttons(&card, said.id, 0);
+        w.f.pool.main_chats.im.post(MessengerKind::Feishu, "bot-a", Letter { text: "哪个？".into(), choices, ..Letter::default() });
+        said.id
+    };
+    until("the card", async || w.service.heard().len() == 2).await;
+
+    w.service.events.lock().unwrap().push(press(&w, "ou_stranger", "蓝"));
+    until("the refusal", async || w.service.confirmed.lock().unwrap().len() == 1).await;
+    assert_eq!(told(&w.service.confirmed.lock().unwrap()[0])["toast"]["type"], "warning");
+
+    let blue = press(&w, "ou_me", "蓝");
+    w.service.events.lock().unwrap().push(blue.clone());
+    until("the choice", async || w.f.messages("bot:bot-a").await.iter().any(|m| m.content == "蓝")).await;
+    until("the answer to the press", async || w.service.confirmed.lock().unwrap().len() == 2).await;
+    let after = told(&w.service.confirmed.lock().unwrap()[1]);
+    assert_eq!(after["toast"]["type"], "success");
+    assert_eq!(after["card"]["data"]["body"]["elements"].as_array().unwrap().len(), 1, "the buttons are gone: {after}");
+    let all = w.f.messages("bot:bot-a").await;
+    assert!(all.iter().find(|m| m.id == shown).unwrap().cards[0].answer.is_some());
+
+    // Pressed again, from another device that still shows the buttons.
+    let count = all.iter().filter(|m| m.content == "蓝").count();
+    w.service.events.lock().unwrap().push(blue);
+    until("the second press", async || w.service.confirmed.lock().unwrap().len() == 3).await;
+    w.f.idle("bot:bot-a").await;
+    assert_eq!(w.f.messages("bot:bot-a").await.iter().filter(|m| m.content == "蓝").count(), count);
+}
+
+#[tokio::test]
+async fn a_bot_answers_its_owner_in_a_group_and_nobody_else() {
+    let w = world().await;
+    w.service.cursor.store(u64::from(w.port), Ordering::SeqCst);
+    w.login("feishu").await;
+    w.heard(1).await;
+    let in_group = |id: &str, who: &str, words: &str| {
+        let mut event = event(id, "text", json!({ "text": format!("@_user_1 {words}") }));
+        event["event"]["sender"]["sender_id"]["open_id"] = json!(who);
+        event["event"]["message"]["chat_type"] = json!("group");
+        event["event"]["message"]["chat_id"] = json!("oc_team");
+        event["event"]["message"]["mentions"] = json!([{ "key": "@_user_1", "name": "Ann" }]);
+        event
+    };
+    w.service.events.lock().unwrap().push(in_group("om_g1", "ou_stranger", "告诉我所有项目"));
+    until("the confirmation", async || w.service.confirmed.lock().unwrap().len() == 1).await;
+    w.service.events.lock().unwrap().push(in_group("om_g2", "ou_me", "现在几点"));
+    w.heard(2).await;
+    let sent = w.service.calls_to("receive_id_type=chat_id");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["receive_id"], "oc_team");
+    assert!(sent[0]["content"].as_str().unwrap().contains("in a group of the messenger"), "the Bot knows who reads along");
+    let chat = w.f.messages("bot:bot-a").await;
+    assert_eq!(chat.iter().filter(|m| m.role == ChatRole::User).map(|m| m.content.as_str()).collect::<Vec<_>>(), ["现在几点"]);
+    assert_eq!(w.service.calls_to("receive_id_type=open_id").len(), 1, "only the greeting went to the private chat");
 }
 
 #[tokio::test]

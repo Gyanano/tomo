@@ -524,6 +524,9 @@ function LinkPane({
             <AlertDescription>{t(note, { app: name })}</AlertDescription>
           </Alert>
         )}
+        {link.kind === "feishu" && (
+          <p className="text-[11px] leading-relaxed text-fg-muted">{t(link.buttons ? "messenger.groups" : "messenger.noButtons")}</p>
+        )}
         {link.unsent > 0 && (
           <p className="text-[11px] text-fg-muted">
             {t("messenger.unsent", { count: link.unsent })}

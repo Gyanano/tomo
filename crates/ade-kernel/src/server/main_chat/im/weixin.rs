@@ -93,7 +93,7 @@ impl Client {
                 "message_type": 2,
                 "message_state": 2,
                 "context_token": context,
-                "item_list": [{ "type": 1, "text_item": { "text": out.text } }],
+                "item_list": [{ "type": 1, "text_item": { "text": out.letter.text } }],
             } });
             let answer = self.post("sendmessage", message, Duration::from_secs(15)).await;
             let answer = answer.map_err(|e| SendError::Later(e.without_url().to_string()))?;

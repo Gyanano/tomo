@@ -235,6 +235,24 @@ async fn decide(
     Ok(Json(json!({ "ok": true })))
 }
 
+/// Answers a question of a task from a messenger. Commands are approved in the apps only, because
+/// there the user sees the whole command first.
+pub(in crate::server::main_chat) async fn answer(pool: &RepoPool, run: u64, ask_id: u64, option: String) -> Result<(), HttpError> {
+    let done = carry_out(pool, run, Decision::Answer { ask_id, option: Some(option), text: None, command: None }).await;
+    pool.main_chats.changed();
+    done
+}
+
+/// What a task asks, as choices for a card of a messenger.
+pub(in crate::server::main_chat) async fn choices(pool: &RepoPool, run: u64) -> Vec<im::Choice> {
+    let Some(asked) = question(pool, run).await.filter(|q| !q["host_command"].is_string()) else { return Vec::new() };
+    let options = asked["options"].as_array().into_iter().flatten().filter_map(|o| {
+        let label = o["label"].as_str()?.chars().take(60).collect();
+        Some(im::Choice { label, value: json!({ "tomo": "ask", "run": run, "ask": asked["ask_id"], "option": o["id"] }) })
+    });
+    options.take(8).collect()
+}
+
 async fn carry_out(pool: &RepoPool, id: u64, decision: Decision) -> Result<(), HttpError> {
     let run = run_of(pool, id).await.ok_or_else(gone)?;
     if matches!(decision, Decision::Stop) {

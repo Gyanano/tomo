@@ -99,13 +99,45 @@ struct Link {
     /// Latest messages of the Bot, to know what a quote means.
     #[serde(default)]
     sent: VecDeque<Sent>,
+    /// Feishu: its app hears clicks on cards and groups. Those from before do not.
+    #[serde(default)]
+    buttons: bool,
+}
+
+/// Something that the user can choose with a button on a card.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Choice {
+    pub(super) label: String,
+    pub(super) value: serde_json::Value,
+}
+
+/// Title of a card about a task, with the color of how it stands.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Headline {
+    pub(super) title: String,
+    /// `green`, `orange`, `red` or `grey`
+    pub(super) color: String,
+}
+
+/// An answer that goes out.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Letter {
+    pub(super) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) headline: Option<Headline>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) choices: Vec<Choice>,
+    /// A group instead of the private chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) room: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Outgoing {
     id: u64,
     link: String,
-    text: String,
+    #[serde(flatten)]
+    letter: Letter,
     created_at_ms: u64,
 }
 
@@ -159,6 +191,8 @@ struct LinkView {
     unsent: usize,
     /// Feishu: ID of the app, for its page in the developer console.
     app_id: Option<String>,
+    /// Buttons and groups work.
+    buttons: bool,
 }
 
 pub(super) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -255,6 +289,7 @@ impl Messengers {
                 bot_id: link.bot_id.clone(),
                 linked_at_ms: link.linked_at_ms,
                 all_reports: link.all_reports,
+                buttons: link.buttons,
                 state,
                 problem,
                 unsent: book.outbox.iter().filter(|o| o.link == *id).count(),
@@ -292,8 +327,10 @@ impl Messengers {
     }
 
     /// Queues an answer. It is sent as soon as the messenger can be reached.
-    pub(super) fn post(&self, kind: MessengerKind, bot_id: &str, words: &str) {
+    pub(super) fn post(&self, kind: MessengerKind, bot_id: &str, letter: Letter) {
         let link = link_id(kind, bot_id);
+        let Letter { text: words, headline, choices, room } = letter;
+        let words = words.as_str();
         let parts = match kind {
             // A card holds 30 KB.
             MessengerKind::Feishu => text::split(&text::without_images(words), 7_000),
@@ -303,13 +340,25 @@ impl Messengers {
             if !book.links.contains_key(&link) {
                 return;
             }
-            for text in parts {
+            let last = parts.len().saturating_sub(1);
+            for (n, text) in parts.into_iter().enumerate() {
                 book.next += 1;
                 let (id, link) = (book.next, link.clone());
-                book.outbox.push(Outgoing { id, link, text, created_at_ms: now_ms() });
+                let letter = Letter {
+                    text,
+                    headline: headline.clone().filter(|_| n == 0),
+                    choices: if n == last { choices.clone() } else { Vec::new() },
+                    room: room.clone(),
+                };
+                book.outbox.push(Outgoing { id, link, letter, created_at_ms: now_ms() });
             }
         });
         self.changed.notify_waiters();
+    }
+
+    /// Whether a click on a card of this Bot comes back.
+    pub(super) fn has_buttons(&self, kind: MessengerKind, bot_id: &str) -> bool {
+        self.link(&link_id(kind, bot_id)).is_some_and(|l| l.buttons)
     }
 
     /// Waits for a change, but not longer than `limit`, because a change in between can be missed.
@@ -364,6 +413,25 @@ struct Inbound {
     quote: Option<Quote>,
     files: Vec<InFile>,
     context_token: Option<String>,
+    /// Set when it was written in a group.
+    room: Option<String>,
+}
+
+/// A button that was pressed on a card.
+struct Click {
+    sender: String,
+    /// The message with the card.
+    message_id: String,
+    room: Option<String>,
+    value: serde_json::Value,
+}
+
+/// What the person sees after pressing a button.
+struct Pressed {
+    ok: bool,
+    words: String,
+    /// The card without its buttons.
+    card: Option<serde_json::Value>,
 }
 
 enum Client {
@@ -456,7 +524,7 @@ impl Running {
                     self.im().change(|book| {
                         book.outbox.retain(|o| o.id != out.id);
                         if let Some(link) = book.links.get_mut(&self.id) {
-                            let text = text::clip(&out.text, QUOTE_CHARS);
+                            let text = text::clip(&out.letter.text, QUOTE_CHARS);
                             link.sent.push_back(Sent { message_id, text });
                             if link.sent.len() > KEPT_SENT {
                                 link.sent.pop_front();
@@ -489,7 +557,7 @@ impl Running {
     }
 
     fn reply(&self, words: &str) {
-        self.im().post(self.kind(), &self.bot_id, words);
+        self.im().post(self.kind(), &self.bot_id, Letter { text: words.to_string(), ..Letter::default() });
     }
 
     /// Tells a stranger once an hour that the Bot does not answer them.
@@ -506,7 +574,7 @@ impl Running {
         let out = Outgoing {
             id: 0,
             link: message.message_id.clone(),
-            text: words.not_for_you().to_string(),
+            letter: Letter { text: words.not_for_you().to_string(), ..Letter::default() },
             created_at_ms: now_ms(),
         };
         let token = message.context_token.as_deref().unwrap_or_default();
@@ -523,7 +591,10 @@ impl Running {
             return;
         }
         if message.sender != link.owner {
-            self.decline(&message).await;
+            // Others in a group did not ask for an explanation.
+            if message.room.is_none() {
+                self.decline(&message).await;
+            }
             return;
         }
         if let Some(token) = message.context_token.clone().filter(|t| *t != link.context_token) {
@@ -571,7 +642,7 @@ impl Running {
             .filter(|p| !p.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        let origin = MessageOrigin { via: self.kind(), message_id: message.message_id.clone() };
+        let origin = MessageOrigin { via: self.kind(), message_id: message.message_id.clone(), room: message.room.clone() };
         let channel = self.channel();
         let hold = if text.is_empty() { HOLD_PICTURE } else { HOLD_WORDS };
         lock(&self.pool.main_chats.holds).insert(channel.clone(), Instant::now() + hold);
@@ -594,6 +665,53 @@ impl Running {
                     StatusCode::BAD_REQUEST => words.too_long(),
                     _ => words.not_available(),
                 });
+            }
+        }
+    }
+
+    /// Does what a button stands for. It can only answer what a Bot or a task asked.
+    async fn click(&self, click: Click) -> Pressed {
+        let words = Words::pick(&*self.pool.settings.read().await, "");
+        let no = |words: &str| Pressed { ok: false, words: words.to_string(), card: None };
+        let Some(link) = self.im().link(&self.id).filter(|l| l.owner == click.sender) else {
+            return no(words.only_the_owner());
+        };
+        let value = &click.value;
+        let label = value["label"].as_str().unwrap_or_default().to_string();
+        let number = |key: &str| value[key].as_u64().unwrap_or_default();
+        let done = match value["tomo"].as_str() {
+            Some("card") => {
+                let id = value["id"].as_str().unwrap_or_default().to_string();
+                let picks = BTreeMap::from([(id, vec![label.clone()])]);
+                let pick = CardPick { message: number("message"), card: number("card") as usize, picks };
+                let origin = MessageOrigin {
+                    via: self.kind(), message_id: format!("{}#click", click.message_id), room: click.room.clone(),
+                };
+                let channel = self.channel();
+                let taken = super::accept(&self.pool, &channel, "", Vec::new(), Some(origin), None, Some(pick)).await;
+                if taken.is_ok() {
+                    turn::wake(&self.pool, &channel);
+                }
+                taken.map(|_| ())
+            }
+            Some("ask") => {
+                let option = value["option"].as_str().unwrap_or_default().to_string();
+                devices::phone::answer(&self.pool, number("run"), number("ask"), option).await
+            }
+            _ => return no(words.button_gone()),
+        };
+        match done {
+            Ok(()) => {
+                let said = words.chosen(&label);
+                let asked = link.sent.iter().find(|s| s.message_id == click.message_id).map(|s| s.text.clone());
+                let text = [asked.unwrap_or_default(), format!("**{said}**")].into_iter().filter(|t| !t.is_empty());
+                let text = text.collect::<Vec<_>>().join("\n\n");
+                Pressed { ok: true, words: said, card: Some(feishu::card(&Letter { text, ..Letter::default() })) }
+            }
+            Err((StatusCode::CONFLICT, _)) => no(words.button_gone()),
+            Err((status, e)) => {
+                tracing::warn!(link = %self.id, %status, error = %e, "a click was not taken");
+                no(words.button_gone())
             }
         }
     }
@@ -797,6 +915,18 @@ impl Words {
         )
     }
 
+    fn only_the_owner(self) -> &'static str {
+        self.say("只有连接这个 Bot 的人可以点。", "Only the person who linked this Bot can choose.")
+    }
+
+    fn button_gone(self) -> &'static str {
+        self.say("这个问题已经处理过了，或者不再有效。", "This was answered already, or it is no longer open.")
+    }
+
+    fn chosen(self, label: &str) -> String {
+        if self.english { format!("You chose: {label}") } else { format!("你选了：{label}") }
+    }
+
     pub(super) fn choose(self) -> &'static str {
         self.say("回复序号，或者直接说你的想法。", "Answer with the number, or in your own words.")
     }
@@ -861,7 +991,7 @@ impl Words {
 }
 
 /// Tells the Bot that its answer is read on a phone.
-pub(super) fn place_note(places: &BTreeSet<MessengerKind>) -> String {
+pub(super) fn place_note(places: &BTreeSet<MessengerKind>, in_group: bool) -> String {
     let names: Vec<&str> = places
         .iter()
         .map(|p| match p {
@@ -872,8 +1002,12 @@ pub(super) fn place_note(places: &BTreeSet<MessengerKind>) -> String {
     if names.is_empty() {
         return String::new();
     }
+    let others = match in_group {
+        true => " The user wrote this in a group of the messenger, and your answer goes there, where other people read it. Say nothing private, and nothing about other projects, people or earlier talks that the user did not bring up there.",
+        false => "",
+    };
     format!(
-        "<reading_place>\nFrom Tomo: the user reads this answer in {} on the phone. Keep it short, without wide tables. They cannot open files or task cards of this computer there, so say in words what matters, and mention it when something can be done only in Tomo on the computer.\n</reading_place>\n\n",
+        "<reading_place>\nFrom Tomo: the user reads this answer in {} on the phone. Keep it short, without wide tables. They cannot open files or task cards of this computer there, so say in words what matters, and mention it when something can be done only in Tomo on the computer.{others}\n</reading_place>\n\n",
         names.join(" and ")
     )
 }

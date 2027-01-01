@@ -1508,6 +1508,8 @@ export const zhCN: Messages = {
   "phone.speakTo": "点名让谁回答",
   "phone.reviewGiven": "已交给 Bot，做完会告诉你。",
   "phone.noPicture": "图片没有取到。",
+  "messenger.groups": "可以点卡片上的按钮回答。把这个 Bot 拉进飞书群后，@ 它就会在群里回答，只听你的。",
+  "messenger.noButtons": "重新扫码连接后，可以点卡片上的按钮，也可以在飞书群里 @ 它。现在仍然可以用文字。",
   "question.title": "来自 Bot 的提问",
   "question.now": "当前影响",
   "question.later": "后续权衡",

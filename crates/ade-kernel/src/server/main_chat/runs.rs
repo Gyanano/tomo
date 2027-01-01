@@ -245,7 +245,8 @@ pub(super) struct Report {
     pub(super) run_id: u64,
     pub(super) tainted: bool,
     pub(super) via: Option<im::MessengerKind>,
-    title: String,
+    pub(super) status: RunStatus,
+    pub(super) title: String,
     project: String,
     outcome: String,
     words: String,
@@ -654,6 +655,7 @@ pub(super) async fn take_reports(pool: &RepoPool, channel_id: &str, ids: &[u64])
             run_id: run.id,
             tainted: snap.tainted,
             via: run.via,
+            status: snap.status,
             title: run.title.clone(),
             project: run.project.clone(),
             outcome: [
