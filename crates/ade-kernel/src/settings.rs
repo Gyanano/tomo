@@ -563,6 +563,15 @@ pub enum CallProvider {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum CallRecognition {
+    #[default]
+    Auto,
+    Local,
+    Cloud,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CallVoice {
     #[default]
     Stella,
@@ -589,6 +598,7 @@ pub struct UserSettings {
     pub reading_voice: ReadingVoice,
     pub call_provider: CallProvider,
     pub call_voice: CallVoice,
+    pub call_recognition: CallRecognition,
     pub auto_read: bool,
     pub theme: String,
     pub editor: String,
@@ -1008,6 +1018,7 @@ impl Default for UserSettings {
             reading_voice: ReadingVoice::default(),
             call_provider: CallProvider::default(),
             call_voice: CallVoice::default(),
+            call_recognition: CallRecognition::default(),
             auto_read: false,
             theme: "dark".to_string(),
             editor: default_editor_command(),

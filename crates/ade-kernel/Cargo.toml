@@ -16,6 +16,9 @@ server = [
     "dep:async-stream",
     "dep:edge-tts-rust",
     "dep:nanomp3",
+    "dep:sherpa-onnx",
+    "dep:bzip2",
+    "dep:tar",
     "dep:pulldown-cmark",
     "dep:regex-lite",
     "dep:aes",
@@ -68,6 +71,9 @@ tokio-tungstenite = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 async-stream = { workspace = true, optional = true }
 edge-tts-rust = { workspace = true, optional = true }
+sherpa-onnx = { version = "=2.0.4", optional = true }
+bzip2 = { version = "0.4", optional = true }
+tar = { version = "0.4", optional = true }
 nanomp3 = { workspace = true, optional = true }
 pulldown-cmark = { workspace = true, optional = true }
 regex-lite = { workspace = true, optional = true }

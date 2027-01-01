@@ -1797,3 +1797,20 @@ export async function testCallVoice(voice: string, apiKey: string, chinese: bool
   if (!response.ok) throw new Error(await response.text());
   return response.arrayBuffer();
 }
+
+export interface VoiceModel {
+  auto_local: boolean;
+  ready: boolean;
+  running: boolean;
+  failed: boolean;
+  bytes: number;
+  total: number;
+}
+
+const modelPath = "/api/v1/voice/model";
+export function voiceModel(action: "status" | "download" | "cancel" = "status") {
+  const token = readArbiterToken();
+  if (action === "download") return postJson<VoiceModel>(modelPath, token, {}, null);
+  if (action === "cancel") return deleteJson<VoiceModel>(modelPath, token, null);
+  return getJson<VoiceModel>(modelPath, undefined, token, null);
+}

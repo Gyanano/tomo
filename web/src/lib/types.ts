@@ -1934,6 +1934,7 @@ export interface UserSettings {
   reading_voice?: "default" | "male" | "system";
   call_provider?: ApiVendorId;
   call_voice?: string;
+  call_recognition?: "auto" | "local" | "cloud";
   auto_read?: boolean;
   theme: ThemeMode;
   editor: string;

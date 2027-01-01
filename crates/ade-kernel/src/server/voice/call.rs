@@ -26,6 +26,7 @@ use crate::chat::ChatRole;
 use crate::server::main_chat::calls::{self, Approval};
 
 const MAX_PCM: usize = 120 * 16_000 * 2;
+pub(crate) const MAX_WAV: usize = MAX_PCM + 65536;
 const IDLE: Duration = Duration::from_secs(300);
 const LIMIT: Duration = Duration::from_secs(3600);
 const CLICK: &str = "我把它放到屏幕上了，你点一下";
@@ -75,14 +76,15 @@ pub(crate) async fn upgrade(
     let channel = format!("bot:{}", target.bot);
     calls::bot(&pool, &channel).await?;
     let ws = WebSocketUpgrade::from_request_parts(&mut parts, &()).await.map_err(|e| (e.status(), e.body_text()))?;
-    Ok(ws.max_message_size(MAX_PCM + 65536).on_upgrade(move |mut socket| async move {
+    Ok(ws.max_message_size(MAX_WAV).on_upgrade(move |mut socket| async move {
         let devices = {
             let settings = pool.settings.read().await;
-            Speaker::for_call(&settings)
+            Speaker::for_call(&settings).map(|devices| (devices, settings.call_recognition))
         };
         match devices {
-            Ok((p, voice)) => {
-                let call = Call { pool: &pool, channel: &channel, ear: &p, model: &p, voice: &voice };
+            Ok(((p, voice), choice)) => {
+                let ear = Ear { cloud: &p, local: pool.recognition.for_call(choice) };
+                let call = Call { pool: &pool, channel: &channel, ear: &ear, model: &p, voice: &voice };
                 let _ = call.run(&mut socket).await;
             }
             Err(code) => {
@@ -93,32 +95,45 @@ pub(crate) async fn upgrade(
     }))
 }
 
-fn valid_wav(bytes: &[u8]) -> bool {
+struct Ear<'a> {
+    cloud: &'a deepseek::DeepSeek,
+    local: Option<&'a super::local::Local>,
+}
+
+impl Recognizer for Ear<'_> {
+    async fn hear(&self, wav: Bytes) -> ResultOf<String> {
+        match self.local {
+            Some(local) => local.hear(wav).await,
+            None => self.cloud.hear(wav).await,
+        }
+    }
+}
+
+pub(super) fn pcm(bytes: &[u8]) -> Option<&[u8]> {
     let size = |b: &[u8]| u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || size(bytes) != bytes.len() - 8 || &bytes[8..12] != b"WAVE" {
-        return false;
+        return None;
     }
     let mut rest = &bytes[12..];
-    let (mut format, mut data) = (false, false);
+    let (mut format, mut data) = (false, None);
     while rest.len() >= 8 {
         let n = size(rest);
-        let Some(chunk) = rest[8..].get(..n) else { return false };
+        let chunk = rest[8..].get(..n)?;
         match &rest[..4] {
             b"fmt " if !format => {
                 // PCM, mono, 16000 Hz, 32000 bytes/sec, block align 2, 16 bits.
                 if !chunk.starts_with(&[1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0]) {
-                    return false;
+                    return None;
                 }
                 format = true;
             }
-            b"data" if format && !data && n > 0 && n <= MAX_PCM && n % 2 == 0 => data = true,
-            b"data" | b"fmt " => return false,
+            b"data" if format && data.is_none() && n > 0 && n <= MAX_PCM && n % 2 == 0 => data = Some(chunk),
+            b"data" | b"fmt " => return None,
             _ => {}
         }
-        let Some(tail) = rest.get(8 + n + n % 2..) else { return false };
-        rest = tail;
+        rest = rest.get(8 + n + n % 2..)?;
     }
-    data && rest.is_empty()
+    data.filter(|_| rest.is_empty())
 }
 
 fn frame(v: Value) -> Message {
@@ -237,7 +252,7 @@ impl<R: Recognizer, M: Model, S: Synthesizer> Call<'_, R, M, S> {
                     stop = true;
                 }
                 msg = socket.recv() => match msg {
-                    Some(Ok(Message::Binary(wav))) if valid_wav(&wav) => {
+                    Some(Ok(Message::Binary(wav))) if pcm(&wav).is_some() => {
                         idle = Instant::now() + IDLE;
                         next = Some(Input::Wav(wav));
                     }

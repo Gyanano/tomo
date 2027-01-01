@@ -2665,6 +2665,8 @@ export function SettingsDialog({
                 providers={apiProviders}
                 provider={draft.call_provider}
                 voice={draft.call_voice}
+                recognition={draft.call_recognition}
+                onRecognition={(value) => updateDraft("call_recognition", value)}
                 disabled={!hasToken || saving}
                 onProvider={(id) => updateDraft("call_provider", id)}
                 onVoice={(voice) => updateDraft("call_voice", voice)}

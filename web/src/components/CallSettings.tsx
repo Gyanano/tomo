@@ -5,15 +5,18 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { testCallVoice } from "@/lib/api";
+import { Progress } from "@/components/ui/progress";
+import { Skeleton } from "@/components/ui/skeleton";
+import { testCallVoice, voiceModel, type VoiceModel } from "@/lib/api";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { followReading, readAloud, readingState, stopReading } from "@/lib/readAloud";
-import { API_KEY_CLEAR_SENTINEL, type ApiProvidersSettings, type ApiProviderStatus, type ApiVendorId } from "@/lib/types";
+import { API_KEY_CLEAR_SENTINEL, type ApiProvidersSettings, type ApiProviderStatus, type ApiVendorId, type UserSettings } from "@/lib/types";
 
 const preview = "call-preview";
 
 export function callError(code: string, fallback: TranslationKey): TranslationKey {
   switch (code) {
+    case "local_unavailable": return "call.localUnavailable";
     case "missing_key": return "call.missing";
     case "invalid_key": return "call.invalid";
     case "insufficient_balance": return "call.balance";
@@ -24,12 +27,88 @@ export function callError(code: string, fallback: TranslationKey): TranslationKe
   }
 }
 
-export function CallSettings({ status, providers, provider, voice, disabled, onProvider, onVoice, onKey }: {
+type RecognitionProps = {
+  recognition?: UserSettings["call_recognition"];
+  onRecognition: (value: NonNullable<UserSettings["call_recognition"]>) => void;
+  disabled: boolean;
+};
+
+function CallRecognition({ recognition, onRecognition, disabled, cloud }: RecognitionProps & { cloud: string }) {
+  const { t } = useI18n();
+  const [model, setModel] = useState<VoiceModel>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (busy || disabled || failed || (model && !model.running)) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      void voiceModel().then((next) => {
+        if (active) setModel(next);
+      }).catch(() => { if (active) { setModel(undefined); setFailed(true); } });
+    }, model ? 500 : 0);
+    return () => { active = false; clearTimeout(timer); };
+  }, [model, disabled, busy, failed]);
+
+  async function change() {
+    setBusy(true);
+    setFailed(false);
+    try {
+      setModel(await voiceModel(!model ? "status" : model.running ? "cancel" : "download"));
+    } catch {
+      setFailed(true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const local = recognition === "local" || (recognition !== "cloud" && model?.auto_local);
+  const percent = model ? Math.floor(100 * model.bytes / model.total) : 0;
+  return (
+    <div className="flex flex-col gap-2">
+      <Label htmlFor="call-recognition">{t("call.recognition")}</Label>
+      {!model && !failed && <Skeleton className="h-8 w-full" />}
+      {model && (
+        <Select value={local ? "local" : "cloud"} disabled={disabled}
+          onValueChange={(value) => onRecognition(value === "cloud" ? "cloud" : "local")}>
+          <SelectTrigger id="call-recognition"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="local" disabled={!model.ready}>{t("call.local")}</SelectItem>
+              <SelectItem value="cloud">{cloud}</SelectItem>
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      )}
+      {(!model?.ready && (model || failed)) && (
+        <div className="flex items-center gap-3">
+          <div className="flex flex-1 flex-col gap-1.5 text-xs text-fg-muted">
+            {model && t("call.model", { size: Math.round(model.total / 1e6) })}
+            {model && (model.running || model.bytes > 0) && (
+              <>
+                <Progress aria-label={t("call.download")} value={percent} />
+                {model.running && percent === 100 ? t("call.verifying") : `${percent}%`}
+              </>
+            )}
+          </div>
+          <Button type="button" variant="outline" size="sm" disabled={disabled || busy} onClick={change}>
+            {!model ? t("common.retry") : model.running ? t("common.cancel") :
+              model.bytes ? t("call.resume") : t("call.download")}
+          </Button>
+        </div>
+      )}
+      {local && model && !model.ready && !model.running && <Alert><AlertDescription>{t("call.localUnavailable")}</AlertDescription></Alert>}
+      {(failed || model?.failed) && <Alert variant="danger"><AlertDescription>{t("call.downloadFailed")}</AlertDescription></Alert>}
+      {model && <p className="text-xs leading-relaxed text-fg-muted">{local ? t("call.localPrivacy") : t("call.privacy")}</p>}
+    </div>
+  );
+}
+
+export function CallSettings({ status, providers, provider, voice, recognition, disabled, onRecognition, onProvider, onVoice, onKey }: RecognitionProps & {
   status: Record<string, ApiProviderStatus>;
   providers: ApiProvidersSettings;
   provider?: ApiVendorId;
   voice?: string;
-  disabled: boolean;
   onProvider: (id: ApiVendorId) => void;
   onVoice: (voice: string) => void;
   onKey: (id: ApiVendorId, key: string) => void;
@@ -91,6 +170,8 @@ export function CallSettings({ status, providers, provider, voice, disabled, onP
           </>
         )}
       </div>
+      <CallRecognition recognition={recognition} onRecognition={onRecognition} disabled={disabled}
+        cloud={status[id].display_name} />
       <div className="flex flex-col gap-1.5">
         <Label htmlFor="call-voice">{t("voice.choice")}</Label>
         <div className="flex items-center gap-2">
@@ -110,7 +191,6 @@ export function CallSettings({ status, providers, provider, voice, disabled, onP
         {free && <p className="text-xs leading-relaxed text-fg-muted">{t("call.microsoft")}</p>}
         {error && <Alert variant="danger"><AlertDescription>{t(error)}</AlertDescription></Alert>}
       </div>
-      <p className="text-xs leading-relaxed text-fg-muted">{t("call.privacy")}</p>
     </div>
   );
 }

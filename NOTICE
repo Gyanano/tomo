@@ -1,2 +1,14 @@
 Tomo
 Copyright 2026 Gyanano
+
+Offline speech recognition
+sherpa-onnx by the k2-fsa project (Apache License 2.0)
+https://github.com/k2-fsa/sherpa-onnx
+
+SenseVoiceSmall by FunAudioLLM / FunASR, Alibaba Group
+Copyright (C) 2023 Alibaba Group. All rights reserved.
+Original model: https://huggingface.co/FunAudioLLM/SenseVoiceSmall
+FunASR Model Open Source License Agreement v1.1 and model clarification:
+https://github.com/QwenAudio/SenseVoice/blob/main/MODEL_LICENSE.md
+Optional ONNX INT8 conversion and vocabulary by k2-fsa / sherpa-onnx:
+https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2

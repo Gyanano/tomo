@@ -547,7 +547,13 @@ async fn settings_share_the_model_key_and_never_return_it() {
         assert_eq!(data["settings"]["call_voice"], "microsoft_male");
         assert_eq!(data["api_provider_status"]["deepseek"]["key_hint"], if path == uri { "sk-v•••turn" } else { "" });
     }
-    for field in ["call_voice", "call_provider"] {
+    assert_eq!(draft["call_recognition"], "auto");
+    for choice in ["local", "cloud"] {
+        draft["call_recognition"] = json!(choice);
+        assert_eq!(f.call("PUT", uri, draft.clone()).await.0, StatusCode::OK);
+        assert_eq!(json!(crate::settings::load_settings(&f.pool.settings_path).call_recognition), choice);
+    }
+    for field in ["call_voice", "call_provider", "call_recognition"] {
         let mut invalid = draft.clone();
         invalid[field] = json!("unsupported");
         assert_eq!(f.call("PUT", uri, invalid).await.0, StatusCode::BAD_REQUEST);
@@ -592,4 +598,38 @@ async fn preview_uses_draft_or_saved_key_and_calls_follow_the_saved_voice() {
     say(&mut page, 1).await;
     assert_eq!(spoken(&mut page).await, "你好！");
     assert_eq!(*service.voices.lock().await, ["tide"; 3]);
+}
+
+#[tokio::test]
+async fn missing_local_model_does_not_send_audio_to_deepseek() {
+    let (f, _service, url) = setup().await;
+    f.pool.settings.write().await.call_recognition = crate::settings::CallRecognition::Local;
+    let mut page = connect(&url).await;
+    say(&mut page, 1).await;
+    assert_eq!(read(&mut page).await["code"], "local_unavailable");
+}
+
+#[tokio::test]
+async fn downloaded_model_transcribes_offline_and_becomes_the_call_default() {
+    let Some(dir) = std::env::var_os("TOMO_VOICE_TEST_DIR").map(PathBuf::from) else { return };
+    if !dir.join("model.int8.onnx").is_file() || !dir.join("test_wavs/zh.wav").is_file() { return; }
+    let (f, _service, url) = setup().await;
+    let dest = f.pool.settings_path.with_file_name("sensevoice-small-int8-2024-07-17");
+    std::fs::create_dir(&dest).unwrap();
+    for name in ["model.int8.onnx", "tokens.txt"] {
+        std::fs::copy(dir.join(name), dest.join(name)).unwrap();
+    }
+    let wav = std::fs::read(dir.join("test_wavs/zh.wav")).unwrap();
+    let endpoint = url.replace("ws://", "http://").replace("call?bot=bot-a", "transcribe");
+    let response = reqwest::Client::builder().no_proxy().build().unwrap().post(endpoint)
+        .header("host", format!("127.0.0.1:{}", crate::server::tests::TEST_PORT))
+        .header("x-ade-arbiter-token", f.pool.session_token.as_str())
+        .body(wav.clone()).send().await.unwrap();
+    let heard: Value = response.error_for_status().unwrap().json().await.unwrap();
+    assert!(heard["text"].as_str().unwrap().contains("早上"));
+    let mut page = connect(&url).await;
+    page.send(Frame::binary(wav)).await.unwrap();
+    assert_eq!(read(&mut page).await["state"], "thinking");
+    assert_eq!(read(&mut page).await["text"], heard["text"]);
+    assert_eq!(spoken(&mut page).await, "你好！");
 }
