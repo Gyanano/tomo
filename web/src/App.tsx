@@ -172,6 +172,8 @@ import { stripMarkdown } from "@/components/ai/message";
 import { Sidebar } from "@/components/Sidebar";
 import { OnboardingView, WelcomeView } from "@/components/WelcomeView";
 import { ExternalTicketsView } from "@/components/ExternalTicketsView";
+import { CallBar } from "@/components/CallBar";
+import { InCall } from "@/components/ReadAloud";
 import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
 import { Composer } from "@/components/Composer";
@@ -327,6 +329,7 @@ export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [, setUnifiedInbox] = useState<UnifiedInboxResponse | null>(null);
   const [kernelLocks, setKernelLocks] = useState<KernelLocks | null>(null);
+  const [calling, setCalling] = useState<BotProfile | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTab>("general");
@@ -3222,6 +3225,15 @@ export function App() {
           ) : activeView === "chat" ? (
             <ChatView
               channelId={activeChannelId}
+              onCall={calling ? undefined : (bot) => {
+                const provider = settings?.call_provider;
+                if (provider && apiProviderStatus[provider]?.configured === false) {
+                  toast.error(t("call.missing"));
+                  openSettings("calls");
+                } else {
+                  setCalling(bot);
+                }
+              }}
               drafts={drafts}
               setDrafts={setDrafts}
               chatState={chatState}
@@ -3470,6 +3482,7 @@ export function App() {
   return (
     <MotionConfig reducedMotion="user">
       <ResultsContext.Provider value={results}>
+      <InCall.Provider value={!!calling}>
       <TooltipProvider delayDuration={250} skipDelayDuration={300}>
         {isTauri && (!desktopReady || (activeRepoPath !== null && !settingsAsked)) ? (
           <div className="flex h-full w-full items-center justify-center bg-bg-base text-xs text-fg-muted">
@@ -3542,6 +3555,12 @@ export function App() {
                   </span>
                 </div>
               </header>
+            )}
+            {calling && (
+              <CallBar bot={calling} onEnd={(missing) => {
+                setCalling(null);
+                if (missing) openSettings("calls");
+              }} />
             )}
             <div className="flex min-h-0 flex-1 overflow-hidden">
             <IconRail
@@ -3919,6 +3938,7 @@ export function App() {
           </div>
         )}
       </TooltipProvider>
+      </InCall.Provider>
       </ResultsContext.Provider>
     </MotionConfig>
   );

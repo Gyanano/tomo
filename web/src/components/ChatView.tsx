@@ -19,6 +19,7 @@ import {
   DotsThree,
   ListChecks,
   PencilSimple,
+  Phone,
   Play,
   PlugCharging,
   Sparkle,
@@ -264,6 +265,7 @@ interface ChatRowHandlers {
 }
 
 interface ChatViewProps {
+  onCall?: (bot: BotProfile) => void;
   drafts: Record<string, string>;
   setDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   channelId: string;
@@ -324,6 +326,7 @@ interface ChatViewProps {
 }
 
 export function ChatView({
+  onCall,
   drafts,
   setDrafts,
   channelId,
@@ -1361,6 +1364,14 @@ export function ChatView({
           )}
         </div>
         <div className={cn("flex shrink-0 items-center gap-1", farDevice && "hidden")}>
+          {activeBot && !deviceOfChannel(channelId) && hasToken && (
+            <Tip label={t("call.start")} side="bottom">
+              <Button variant="ghost" size="icon" aria-label={t("call.start")}
+                disabled={!onCall} onClick={() => onCall?.(activeBot)}>
+                <Phone size={18} />
+              </Button>
+            </Tip>
+          )}
           <Tip label={t("rightSidebar.tasks")} side="bottom">
             <Button
               variant={rightPanel && isTaskTab(rightPanel) ? "secondary" : "ghost"}

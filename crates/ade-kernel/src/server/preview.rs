@@ -218,6 +218,7 @@ async fn serve(State(shown): State<Shown>, req: Request) -> Response {
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
+        .header("permissions-policy", "microphone=(), camera=()")
         // Like any page on the web, but it may not knock at other programs on this computer.
         .header(
             header::CONTENT_SECURITY_POLICY,
@@ -337,6 +338,9 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let get = async |path: &str| {
             let answer = http.get(format!("{root}{path}")).send().await.unwrap();
+            if answer.status().is_success() {
+                assert_eq!(answer.headers()["permissions-policy"], "microphone=(), camera=()");
+            }
             (answer.status().as_u16(), answer.text().await.unwrap())
         };
         assert_eq!(get("/web/index.html").await, (200, "<h1>page</h1>".into()));

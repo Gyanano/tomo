@@ -961,14 +961,17 @@ export function wsReadonlyUrl(repoPath?: string | null): string {
     effective && effective.trim().length > 0
       ? `?repo=${encodeURIComponent(effective.trim())}`
       : "";
-  if (runtimeBaseUrl) {
-    const wsBase = runtimeBaseUrl
-      .replace(/^https:/i, "wss:")
-      .replace(/^http:/i, "ws:");
-    return `${wsBase}/ws/readonly${query}`;
-  }
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/ws/readonly${query}`;
+  return socketUrl(`/ws/readonly${query}`);
+}
+
+export function callUrl(bot: string) {
+  return socketUrl(`/api/v1/voice/call?bot=${encodeURIComponent(bot)}`);
+}
+
+function socketUrl(path: string) {
+  const url = new URL(resolveApiUrl(path), window.location.href);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.href;
 }
 
 export function testMcpServer(

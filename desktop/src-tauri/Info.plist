@@ -4,6 +4,8 @@
 <dict>
   <key>LSAppNapIsDisabled</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Tomo uses your microphone when you start a voice call with a Bot.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Tomo connects to your other devices that you paired with this Mac.</string>
 </dict>

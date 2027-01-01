@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { createContext, useContext, useEffect, useRef, useSyncExternalStore } from "react";
 import { SpeakerHigh, SpinnerGap, Stop } from "@phosphor-icons/react";
 import { Button } from "@/components/ui/button";
 import { toast } from "@/components/ui/sonner";
@@ -41,9 +41,12 @@ export function ReadAloud({ id, text, phone, preview, disabled }: {
   );
 }
 
+export const InCall = createContext(false);
+
 // The first snapshot belongs to history, including after switching to another chat.
 export function useReadReplies(scope: string, enabled: boolean, id?: string, text?: string) {
   const { t } = useI18n();
+  const calling = useContext(InCall);
   const seen = useRef<string | undefined>(undefined);
   useEffect(() => {
     seen.current = undefined;
@@ -52,8 +55,8 @@ export function useReadReplies(scope: string, enabled: boolean, id?: string, tex
   useEffect(() => {
     const previous = seen.current;
     seen.current = id;
-    if (enabled && previous !== undefined && id && id !== previous && text?.trim()) {
+    if (enabled && !calling && previous !== undefined && id && id !== previous && text?.trim()) {
       void readAloud(id, text, desktopSpeech).catch(() => toast.error(t("voice.failed")));
     }
-  }, [scope, enabled, id, text, t]);
+  }, [scope, calling, enabled, id, text, t]);
 }

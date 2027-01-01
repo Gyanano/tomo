@@ -1,6 +1,20 @@
 import type { Messages } from "./en";
 
 export const zhCN: Messages = {
+  "call.start": "通话",
+  "call.listening": "正在听",
+  "call.thinking": "正在想",
+  "call.speaking": "正在说",
+  "call.mute": "静音",
+  "call.unmute": "取消静音",
+  "call.muted": "已静音",
+  "call.end": "挂断",
+  "call.captions": "字幕",
+  "call.waiting": "开口说话后，字幕会显示在这里。",
+  "call.you": "你 · {text}",
+  "call.again": "没听清，请再说一次。",
+  "call.microphone": "无法使用麦克风，请检查设备和麦克风权限。",
+  "call.ended": "通话已结束。可以重新拨打。",
   "call.title": "语音通话",
   "call.platform": "通话平台",
   "call.price": "DeepSeek 按量收费，通话 10 分钟约 0.4 到 0.8 元，以 DeepSeek 官方价格为准。",

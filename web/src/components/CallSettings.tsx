@@ -12,15 +12,15 @@ import { API_KEY_CLEAR_SENTINEL, type ApiProvidersSettings, type ApiProviderStat
 
 const preview = "call-preview";
 
-function testError(error: unknown): TranslationKey {
-  switch (error instanceof Error ? error.message : "") {
+export function callError(code: string, fallback: TranslationKey): TranslationKey {
+  switch (code) {
     case "missing_key": return "call.missing";
     case "invalid_key": return "call.invalid";
     case "insufficient_balance": return "call.balance";
     case "rate_limited": return "call.limit";
     case "network": return "call.network";
     case "service_error": return "call.service";
-    default: return "call.playback";
+    default: return fallback;
   }
 }
 
@@ -61,7 +61,7 @@ export function CallSettings({ status, providers, provider, voice, disabled, onP
     void readAloud(preview, selected, {
       sentences: async (value) => [value],
       audio: (value, signal) => testCallVoice(value, free ? "" : key, locale === "zh-CN", signal),
-    }).catch((e) => setError(testError(e)));
+    }).catch((e) => setError(callError(e instanceof Error ? e.message : "", "call.playback")));
   }
 
   return (
