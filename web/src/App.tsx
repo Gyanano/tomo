@@ -97,6 +97,7 @@ import {
   removeRecentRepo,
   sendDesktopNotification,
   setDockBadge,
+  setTrayWords,
   setWebviewZoom,
   isWindows,
   drawsTitlebar,
@@ -1319,6 +1320,26 @@ export function App() {
       void sendDesktopNotification(runStatusText(run, t), run.title);
     }
   }, [isTauri, nearState, t, views?.repo_path]);
+  // While the window is put away, an answer would go unnoticed.
+  const lastMessageRef = useRef<Map<string, number> | null>(null);
+  useEffect(() => {
+    if (!nearState) return;
+    const last = Object.entries(nearState.messages ?? {}).flatMap(([channel, all]) => {
+      const message = all.at(-1);
+      return message ? [[channel, message] as const] : [];
+    });
+    const before = lastMessageRef.current;
+    lastMessageRef.current = new Map(last.map(([channel, message]) => [channel, message.id]));
+    if (!before || !isTauri || document.visibilityState === "visible") return;
+    for (const [channel, message] of last) {
+      if (message.role === "user" || message.system_event || message.id <= (before.get(channel) ?? 0)) continue;
+      // A task that ended was told about already.
+      if (message.runs?.length) continue;
+      const text = stripMarkdown(message.content.trim().split("\n\n")[0] ?? "");
+      if (text) void sendDesktopNotification(message.author_name, text);
+    }
+  }, [isTauri, nearState]);
+
   // Counts tasks, like the member badges do, plus requests that belong to no listed task.
   const pendingHumanCount = useMemo(() => {
     const workItemIds = new Set(threads.map((th) => th.workItemId));
@@ -1339,6 +1360,10 @@ export function App() {
   );
 
   // Sync macOS Dock badge & fire one-shot notifications for NEW blocking items when unfocused.
+  useEffect(() => {
+    void setTrayWords({ open: t("tray.open"), quit: t("tray.quit"), still_here: t("tray.stillHere") });
+  }, [t]);
+
   useEffect(() => {
     if (!isTauri) return;
     void setDockBadge(blockingAttentionCount);

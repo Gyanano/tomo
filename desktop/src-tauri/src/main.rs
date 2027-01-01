@@ -1261,6 +1261,101 @@ fn set_webview_zoom(window: tauri::WebviewWindow, factor: f64) -> Result<(), Str
         .map_err(|e| format!("set_zoom failed: {e}"))
 }
 
+/// Brings the window back, wherever it was put away.
+fn show_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Puts the window away. The Bots go on with their work, and the phone still reaches them.
+fn put_away(window: &tauri::Window) {
+    // macOS leaves an empty black screen behind when a full one is hidden.
+    #[cfg(target_os = "macos")]
+    if window.is_fullscreen().unwrap_or(false) {
+        let _ = window.set_fullscreen(false);
+        let window = window.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            let _ = window.hide();
+        });
+        return;
+    }
+    let _ = window.hide();
+}
+
+/// Words of the tray icon, in the language of the page.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct TrayWords {
+    open: String,
+    quit: String,
+    /// Said once when the window is put away for the first time.
+    still_here: String,
+}
+
+/// Windows has no Dock, so an icon next to the clock leads back to a window that was put away.
+#[tauri::command]
+fn set_tray_words(app: AppHandle, words: TrayWords) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let menu = tray::menu(&app, &words.open, &words.quit).map_err(|e| e.to_string())?;
+        if let Some(icon) = app.tray_by_id(tray::ID) {
+            icon.set_menu(Some(menu)).map_err(|e| e.to_string())?;
+        }
+        *tray::STILL_HERE.lock().unwrap_or_else(|e| e.into_inner()) = Some(words.still_here);
+    }
+    #[cfg(not(windows))]
+    let _ = (app, words);
+    Ok(())
+}
+
+#[cfg(windows)]
+mod tray {
+    use super::*;
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    pub const ID: &str = "tomo";
+    pub static STILL_HERE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+    pub fn menu(app: &AppHandle, open: &str, quit: &str) -> tauri::Result<Menu<tauri::Wry>> {
+        let open = MenuItem::with_id(app, "tray:open", open, true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "tray:quit", quit, true, None::<&str>)?;
+        Menu::with_items(app, &[&open, &PredefinedMenuItem::separator(app)?, &quit])
+    }
+
+    pub fn add(app: &AppHandle) -> tauri::Result<()> {
+        let mut icon = TrayIconBuilder::with_id(ID)
+            .tooltip("Tomo")
+            .menu(&menu(app, "Open Tomo", "Quit")?)
+            .show_menu_on_left_click(false)
+            .on_tray_icon_event(|icon, event| {
+                let released = MouseButtonState::Up;
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state, .. } = event {
+                    if button_state == released {
+                        show_window(icon.app_handle());
+                    }
+                }
+            });
+        if let Some(picture) = app.default_window_icon() {
+            icon = icon.icon(picture.clone());
+        }
+        icon.build(app).map(|_| ())
+    }
+
+    /// Nobody should think that a closed window ended the app.
+    pub fn say_still_here(app: &AppHandle) {
+        use tauri_plugin_notification::NotificationExt;
+        let words = STILL_HERE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let said = default_settings_path().with_file_name("window-put-away");
+        let Some(words) = words.filter(|_| !said.exists()) else { return };
+        let _ = std::fs::write(&said, "");
+        let _ = app.notification().builder().title("Tomo").body(words).show();
+    }
+}
+
 const DOT: u32 = 16;
 
 /// Pixels of a red dot.
@@ -1408,10 +1503,7 @@ fn main() {
     #[cfg(windows)]
     let builder = builder
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            show_window(app);
         }))
         .plugin(tauri_plugin_notification::init());
     // The page handles the shortcuts itself, so Windows needs no menu bar.
@@ -1435,12 +1527,20 @@ fn main() {
                 | "menu:toggle-sidebar"
                 | "menu:toggle-inspector"
                 | "menu:command-palette" => {
-                    if let Some(window) = app.get_webview_window("main") {
-                        let _ = window.set_focus();
-                    }
+                    show_window(app);
                     let _ = app.emit(id, ());
                 }
+                "tray:open" => show_window(app),
+                "tray:quit" => app.exit(0),
                 _ => {}
+            }
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                put_away(window);
+                #[cfg(windows)]
+                tray::say_still_here(window.app_handle());
             }
         })
         .setup({
@@ -1449,6 +1549,8 @@ fn main() {
             let recent_lock = recent_lock.clone();
             let is_exiting = is_exiting.clone();
             move |_app| {
+                #[cfg(windows)]
+                tray::add(_app.handle())?;
                 let server_state = server_state.clone();
                 let boot_lock = boot_lock.clone();
                 let recent_lock = recent_lock.clone();
@@ -1474,6 +1576,7 @@ fn main() {
             pick_repository_folder,
             remove_recent_repo,
             set_dock_badge,
+            set_tray_words,
             set_titlebar_theme,
             set_webview_zoom,
             open_external_link,
@@ -1524,6 +1627,8 @@ fn main() {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_window(app_handle),
         RunEvent::Exit => {
             is_exiting.store(true, Ordering::SeqCst);
             if let Ok(mut guard) = server_state.try_lock() {

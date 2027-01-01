@@ -53,6 +53,13 @@ export async function setTitlebarTheme(theme: "dark" | "light" | "system"): Prom
   await invoke("set_titlebar_theme", { dark: theme === "system" ? null : theme === "dark" }).catch(() => {});
 }
 
+/** Gives the icon next to the clock of Windows its words. */
+export async function setTrayWords(words: { open: string; quit: string; still_here: string }): Promise<void> {
+  if (!isTauriRuntime() || !isWindows) return;
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("set_tray_words", { words }).catch(() => {});
+}
+
 export function isNeedsGitInitError(err: unknown): string | null {
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.startsWith("NEEDS_GIT_INIT:")) {

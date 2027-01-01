@@ -155,9 +155,21 @@ jobs:
           "ports: " + ((Get-NetTCPConnection -State Listen | ? { $all.Id -contains $_.OwningProcess } | % { $_.LocalAddress + ":" + $_.LocalPort }) -join " ")
           Get-Content "$HOME\.tomo\logs\tomo.log" -Tail 20
           if ($all.Count -ne 1) { throw "$($all.Count) copies of Tomo run" }
+          # A closed window only goes away. The Bots and the phone go on.
           $all[0].CloseMainWindow() | Out-Null
-          Start-Sleep 10
-          if (Get-Process Tomo -ErrorAction SilentlyContinue) { throw "Tomo still runs after its window was closed" }
+          Start-Sleep 6
+          Shot away
+          $left = @(Get-Process Tomo -ErrorAction SilentlyContinue)
+          if ($left.Count -ne 1 -or $left[0].Id -ne $all[0].Id) { throw "Tomo ended with its window" }
+          if ($left[0].MainWindowHandle -ne 0) { throw "the window is still there" }
+          if (-not (Get-NetTCPConnection -State Listen | ? { $_.OwningProcess -eq $left[0].Id })) { throw "the server of Tomo is gone" }
+          Start-Process $exe
+          Start-Sleep 5
+          Shot back
+          $left = @(Get-Process Tomo)
+          if ($left.Count -ne 1 -or $left[0].MainWindowHandle -eq 0) { throw "the window did not come back" }
+          Stop-Process -Id $left[0].Id
+          Start-Sleep 5
           # A computer without Git.
           Rename-Item "$env:ProgramFiles\Git" Git-away
           Start-Process $exe

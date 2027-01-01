@@ -73,6 +73,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Schedules**: Let a Bot work daily, weekly or at an interval.
 - **Plugins**: The format is that of Claude Code. Add one from a folder, a Git address or the plugins you already have in Claude Code. Its skills work with every engine, its MCP servers with Claude Code, Codex and direct APIs, for all Bots or only some. You see what it would run before it is installed.
 - **Interface review**: Ask a Bot to review an interface. It hands in suggestions with a before, an after and a reason. Accept or ignore each one, and the accepted ones go back to it as one task.
+- **Goes on without its window**: Closing the window only puts it away. Your Bots go on, the phone still connects, and a notification tells you when something needs you. On a Mac, the Dock icon brings it back and Cmd+Q quits; on Windows, use the icon next to the clock.
 - **Local first**: Chats, memories and tasks stay on your computer. Every task works in a workspace of its own, and on macOS also inside the system sandbox. The Windows version does not include a system sandbox at this time.
 
 ## Visual Tour
@@ -198,7 +199,7 @@ bash scripts/lint-all.sh --strict  # Full pre-push verification including dist f
 The goal: Tomo feels like WeChat or Feishu, and every contact is a digital colleague with a memory of its own. This is the planned order.
 
 1. **Several devices**: Chats, tasks and the hand-over at a used-up quota work between two computers. A phone can connect to each of them too.
-2. **Windows**: A preview is out. Next, it keeps running in the background after its window is closed.
+2. **Windows**: A preview is out and keeps getting better.
 3. **More channels**: Email, Feishu groups, and task cards with buttons in Feishu.
 4. **Voice**: Voice input and calls with a Bot.
 5. **Phone app**: A preview for Android is out. Next come group chats and interface reviews. An iPhone app may follow later.
