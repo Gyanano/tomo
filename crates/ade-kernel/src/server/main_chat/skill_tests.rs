@@ -92,8 +92,10 @@ async fn a_bot_gets_a_link_and_the_library_keeps_the_original() {
     assert!(os::is_link(&link("bot-a")) && !link("bot-b").exists());
     assert!(link("bot-a").join("skills/take-notes/../list/SKILL.md").is_file());
 
+    // The Bot reads the real path. A temporary folder can have another one, as `RUNNER~1` on Windows.
+    let commands = os::canonicalize(original.join("commands")).unwrap().display().to_string();
     let a = kit(&f, "bot-a").await;
-    assert!(a.prompt.contains("take-notes (notes): Take notes") && a.prompt.contains(&original.join("commands").display().to_string()), "{}", a.prompt);
+    assert!(a.prompt.contains("take-notes (notes): Take notes") && a.prompt.contains(&commands), "{}", a.prompt);
     assert!(!a.prompt.contains("tomo-artifacts") && a.readable.contains(&original));
     assert_eq!(a.servers.len(), 1, "one lacks its key, one wants a sign-in");
     let data = home.join("bots/bot-a/data/notes");
