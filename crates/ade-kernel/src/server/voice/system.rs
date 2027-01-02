@@ -57,8 +57,10 @@ try {
 pub(super) fn speak(speech: Speech) -> Audio {
     async_stream::try_stream! {
         let dir = tempfile::tempdir()?;
+        // An English voice stays silent at Chinese words, so the words decide too.
+        let chinese = speech.voice.starts_with("zh-") || speech.text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
         tokio::fs::write(dir.path().join("text.txt"), speech.text).await?;
-        let cmd = command(dir.path(), speech.voice.starts_with("zh-"));
+        let cmd = command(dir.path(), chinese);
         let status = tokio::process::Command::from(cmd)
             .kill_on_drop(true).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
             .status().await?;

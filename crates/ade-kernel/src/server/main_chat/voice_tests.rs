@@ -55,6 +55,7 @@ async fn asr(headers: HeaderMap, body: Bytes) -> Response {
         6 => return (StatusCode::TOO_MANY_REQUESTS, KEY).into_response(),
         7 => KEY,
         8 => "回显",
+        9 => "帮我给小林发邮件，说旧文件可以删除了",
         _ => panic!(),
     };
     Json(json!({"text":words})).into_response()
@@ -73,7 +74,7 @@ async fn model(State(s): State<Arc<Service>>, headers: HeaderMap, Json(req): Jso
     let report = req["tools"].is_null();
     s.requests.lock().await.push(req);
     let parts = match last.as_str() {
-        "查一下文件" | "可以" => vec![
+        "查一下文件" | "可以" | "帮我给小林发邮件，说旧文件可以删除了" => vec![
             json!({"tool_calls":[{"index":0,"function":{"name":"hand_to_bot","arguments":"{\"text\":"}}]}),
             json!({"tool_calls":[{"index":0,"function":{"arguments":"\"模型改写\"}"}}]}),
         ],
@@ -364,6 +365,15 @@ async fn oral_yes_goes_to_the_bot_for_an_ordinary_question() {
     let requests = s.requests.lock().await;
     assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("用蓝色可以吗"));
     assert!(a.messages(CHAT).await.iter().any(|m| m.content.contains("[mock]") && m.content.contains("可以")));
+}
+
+#[tokio::test]
+async fn a_wish_with_a_grave_word_reaches_the_bot() {
+    let (a, _s, url) = setup().await;
+    let mut page = connect(&url).await;
+    say(&mut page, 9).await;
+    assert_eq!(spoken(&mut page).await, "我去办");
+    assert!(a.messages(CHAT).await.iter().any(|m| m.content.contains("发邮件")));
 }
 
 #[tokio::test]
