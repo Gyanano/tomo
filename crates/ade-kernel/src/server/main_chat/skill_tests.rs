@@ -86,7 +86,7 @@ async fn a_bot_gets_a_link_and_the_library_keeps_the_original() {
     // It no longer needs the folder that it came from.
     std::fs::remove_dir_all(&source).unwrap();
     let home = home(&f);
-    let original = home.join("skills/notes");
+    let original = home.join("skills").join("notes");
     assert!(original.join("server.js").is_file() && !original.join("hosts").exists());
     let link = |bot: &str| home.join("bots").join(bot).join("skills/notes");
     assert!(os::is_link(&link("bot-a")) && !link("bot-b").exists());
