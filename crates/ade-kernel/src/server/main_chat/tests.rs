@@ -375,6 +375,31 @@ async fn limits_of_a_bot_hold_in_its_main_chat() {
 }
 
 #[tokio::test]
+async fn a_bot_sets_up_regular_work_for_itself_in_a_project() {
+    let f = fixture().await;
+    let wanted = |kind: serde_json::Value| {
+        serde_json::json!({ "name": "Links", "prompt": "Look for dead links.", "project": "blog", "schedule_kind": kind })
+    };
+    let hourly = serde_json::json!({ "kind": "interval_minutes", "every_minutes": 60 });
+    let tainted = f.tools(TrustLevel::UntrustedExternal);
+    assert!(tainted.call("create_schedule", wanted(hourly.clone())).await.is_err(), "outside text plans nothing");
+    let tools = f.tools(TrustLevel::InternalDerived);
+    assert!(tools.call("create_schedule", wanted(serde_json::json!({ "kind": "interval_minutes", "every_minutes": 0 }))).await.is_err());
+    let made = |jobs: Vec<crate::scheduler::ScheduledJob>| jobs.into_iter().filter(|j| j.name == "Links").collect::<Vec<_>>();
+    assert!(made(f.pool.schedules.lock().await.jobs.clone()).is_empty());
+
+    let before = now_ms();
+    let done = tools.call("create_schedule", wanted(hourly)).await.unwrap();
+    assert!(done["next_run_at_ms"].as_u64().unwrap() > before, "{done}");
+    let saved = crate::scheduler::ScheduleStore::load_or_default(&f.pool.schedules_path);
+    let jobs = made(saved.jobs);
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].enabled);
+    assert_eq!(jobs[0].bot_id, Some(f.pool.settings.read().await.bots[0].id.clone()));
+    assert_eq!(jobs[0].repo_path.as_deref(), f.projects[1].to_str());
+}
+
+#[tokio::test]
 async fn a_bot_changes_its_own_name_and_instructions() {
     let f = fixture().await;
     let tools = f.tools(TrustLevel::HumanAuthored);
