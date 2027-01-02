@@ -97,12 +97,14 @@ impl Model for DeepSeek {
             let mut body = json!({"model":"deepseek-flash","stream":true,"thinking":{"type":"disabled"},"messages":messages});
             if can_hand {
                 body["tools"] = json!([{"type":"function","function":{"name":"hand_to_bot","description":"把用户原话交给 Bot 办理",
-                    "parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}}]);
+                    "parameters":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}},
+                    {"type":"function","function":{"name":"hang_up","description":"用户明确要结束通话时，道别后挂断",
+                    "parameters":{"type":"object","properties":{}}}}]);
             }
             let mut response = Self::send(self.post("/chat/completions").json(&body)).await?;
             let mut buf = Vec::new();
-            let mut name = String::new();
-            let mut args = String::new();
+            // Somebody can ask for something and say goodbye in one breath.
+            let mut calls: [(String, String); 2] = Default::default();
             let mut pending = String::new();
             let mut done = false;
             'read: while let Some(bytes) = response.chunk().await.map_err(|_| NETWORK)? {
@@ -116,10 +118,11 @@ impl Model for DeepSeek {
                     let choice = &event["choices"][0];
                     let delta = &choice["delta"];
                     for tool in delta["tool_calls"].as_array().into_iter().flatten() {
-                        if !can_hand || tool["index"].as_u64().unwrap_or_default() != 0 { Err(SERVICE)?; }
+                        let at = tool["index"].as_u64().unwrap_or_default() as usize;
+                        if !can_hand || at >= calls.len() { Err(SERVICE)?; }
                         let function = &tool["function"];
-                        name.push_str(function["name"].as_str().unwrap_or_default());
-                        args.push_str(function["arguments"].as_str().unwrap_or_default());
+                        calls[at].0.push_str(function["name"].as_str().unwrap_or_default());
+                        calls[at].1.push_str(function["arguments"].as_str().unwrap_or_default());
                     }
                     if let Some(text) = delta["content"].as_str() {
                         pending.push_str(text);
@@ -139,9 +142,12 @@ impl Model for DeepSeek {
             }
             if !done { Err(NETWORK)?; }
             if !pending.is_empty() { yield Delta::Text(pending); }
-            if !name.is_empty() {
-                if name != "hand_to_bot" || !parse(args.as_bytes())?["text"].is_string() { Err(SERVICE)?; }
-                yield Delta::Hand;
+            for (name, args) in calls.iter().filter(|(name, _)| !name.is_empty()) {
+                match name.as_str() {
+                    "hand_to_bot" if parse(args.as_bytes())?["text"].is_string() => yield Delta::Hand,
+                    "hang_up" => yield Delta::HangUp,
+                    _ => Err(SERVICE)?,
+                }
             }
         })
     }

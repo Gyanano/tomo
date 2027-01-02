@@ -71,7 +71,7 @@
    - **手机通话页 `CallPage`（头像、状态、字幕、静音、免提、挂断和授权二次确认）**：由官方 `Avatar` + `Button` + `AlertDialog` 组合实现，复用通话授权卡 `CallApproval`；
    - **通话识别设置 `CallRecognition`（本机或云端、下载进度、取消和续传）**：由官方 `Select` + `Label` + `Button` + `Progress` + `Alert` + `Skeleton` 组合实现；
    - **电脑通话授权卡 `CallApproval`（命令、合入、邮件草稿，逐个显示）**：由官方 `Card` + `ScrollArea` + `Button` + `Skeleton` 组合实现。只有点击才走已有授权接口；
-   - **电脑通话小窗 `CallBar`（Bot 头像、通话状态、时长、静音、挂断、字幕）**：由官方 `Card` + `Avatar` + `Button` + `Tooltip` + `Collapsible` 组合实现；
+   - **电脑通话窗口 `CallPanel`（Bot 头像、通话状态、时长、字幕、静音、挂断）**：由官方 `Card` + `Avatar` + `Button` 组合实现。App 里是独立的置顶小窗 `CallWindow`，浏览器里悬浮在页面上；
    - **语音通话设置 `CallSettings`（平台、共用模型密钥、音色、测试）**：由官方 `Select` + `Label` + `Input` + `Button` + `Alert` 组合实现，试听复用朗读的 Web Audio 播放器；
    - **朗读 `ReadAloud`（电脑和手机的消息按钮、音色选择、试听、自动朗读）**：由官方 `Button` + `Select` + `Label` + `Switch` 组合实现，播放使用 Web Audio；
    - **界面审阅工作台 `ReviewWorkbench`（建议列表、前后并排、拖动分界线对比、采纳和忽略、聊天里的提示卡）**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `ScrollArea` + `DropdownMenu` + `Button` + `Skeleton` + `Tooltip` 组合实现，放在主界面共用的 `Resizable` 左栏和主区域里；

@@ -101,6 +101,22 @@ export async function setDockBadge(count: number): Promise<void> {
   }
 }
 
+/** Opens the window of a call, or brings the one that is open to the front. */
+export async function openCall(bot: string, title: string): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("open_call", { bot, title });
+}
+
+export async function endCall(): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("end_call").catch(() => {});
+}
+
+export async function onCallClosed(closed: () => void): Promise<() => void> {
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen("call:closed", closed);
+}
+
 export async function notifyCall(title: string, body: string, onClick: () => void) {
   if (isTauriRuntime()) {
     const { invoke } = await import("@tauri-apps/api/core");

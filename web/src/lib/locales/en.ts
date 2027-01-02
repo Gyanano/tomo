@@ -6,6 +6,8 @@ export const en = {
   "phone.callSettings": "Check voice call settings in Tomo on your computer.",
   "phone.audioService": "Could not start the call service. Try again with Tomo open.",
   "call.start": "Call",
+  "call.connecting": "Connecting…",
+  "call.over": "Call ended",
   "call.listening": "Listening",
   "call.thinking": "Thinking",
   "call.speaking": "Speaking",

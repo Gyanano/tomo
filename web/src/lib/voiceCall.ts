@@ -16,6 +16,8 @@ type Events = {
   subtitle: (role: "user" | "bot", text: string) => void;
   approval: (request: Approval | null) => void;
   error: (code: string) => void;
+  /** The Bot said goodbye and hung up. */
+  ended?: () => void;
 };
 
 // Count only sound that reached the audio clock, excluding gaps and queued samples.
@@ -55,6 +57,7 @@ export function connectCall(url: string | CallSocket, events: Events) {
   if ("binaryType" in socket) socket.binaryType = "arraybuffer";
   let closed = false;
   let interrupted = false;
+  let leaving = false;
   let talking = false;
   let state: CallState | undefined;
   let stream: MediaStream | undefined;
@@ -126,7 +129,17 @@ export function connectCall(url: string | CallSocket, events: Events) {
     if (error) events.error(error);
   }
 
-  socket.onclose = () => close("ended");
+  // The last words are still on their way to the speaker when the kernel hangs up.
+  function leave() {
+    if (closed) return;
+    if (audio?.pending) setTimeout(leave, 60);
+    else {
+      close();
+      events.ended?.();
+    }
+  }
+
+  socket.onclose = () => { if (!leaving) close("ended"); };
   socket.onerror = () => close("network");
   socket.onmessage = ({ data }: MessageEvent) => {
     if (closed) return;
@@ -142,6 +155,11 @@ export function connectCall(url: string | CallSocket, events: Events) {
       if (msg.type === "error") {
         if (msg.code === "no_speech") events.error(msg.code);
         else close(msg.code || "service_error");
+        return;
+      }
+      if (msg.type === "ended") {
+        leaving = true;
+        leave();
         return;
       }
       if (msg.type === "approval") {

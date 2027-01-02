@@ -67,6 +67,10 @@ export function CallPage({ computer, bot, onBack }: { computer: link.Computer; b
           else setReply(current => current + text);
         },
         approval: setRequest,
+        ended() {
+          release();
+          onBack();
+        },
         error(code) {
           if (code !== "no_speech") release();
           error(code);
@@ -91,7 +95,7 @@ export function CallPage({ computer, bot, onBack }: { computer: link.Computer; b
   }
 
   const status = state === "speaking" ? t("call.speaking") : state === "thinking" ? t("call.thinking")
-    : !state ? t("common.connecting") : muted ? t("call.muted") : t("call.listening");
+    : !state ? t("call.connecting") : muted ? t("call.muted") : t("call.listening");
   return (
     <main className="phone-top phone-bottom fixed inset-0 z-40 flex flex-col bg-bg-base">
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5">

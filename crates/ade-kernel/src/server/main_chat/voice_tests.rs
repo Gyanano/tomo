@@ -55,6 +55,8 @@ async fn asr(headers: HeaderMap, body: Bytes) -> Response {
         6 => return (StatusCode::TOO_MANY_REQUESTS, KEY).into_response(),
         7 => KEY,
         8 => "回显",
+        10 => "不聊了，拜拜",
+        11 => "查完告诉我，我先去忙了",
         9 => "帮我给小林发邮件，说旧文件可以删除了",
         _ => panic!(),
     };
@@ -77,6 +79,10 @@ async fn model(State(s): State<Arc<Service>>, headers: HeaderMap, Json(req): Jso
         "查一下文件" | "可以" | "帮我给小林发邮件，说旧文件可以删除了" => vec![
             json!({"tool_calls":[{"index":0,"function":{"name":"hand_to_bot","arguments":"{\"text\":"}}]}),
             json!({"tool_calls":[{"index":0,"function":{"arguments":"\"模型改写\"}"}}]}),
+        ],
+        "查完告诉我，我先去忙了" => vec![
+            json!({"tool_calls":[{"index":0,"function":{"name":"hand_to_bot","arguments":"{\"text\":\"x\"}"}}]}),
+            json!({"tool_calls":[{"index":1,"function":{"name":"hang_up","arguments":"{}"}}]}),
         ],
         "讲故事" => {
             // A serial dial after the first word would deadlock this turn.
@@ -246,7 +252,7 @@ async fn answers_once_with_recent_context_and_no_bot_turn() {
     assert_eq!(req["model"], "deepseek-flash");
     assert_eq!(req["thinking"]["type"], "disabled");
     assert_eq!(req["stream"], true);
-    assert_eq!(req["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(req["tools"].as_array().unwrap().len(), 2);
     let messages = req["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 18);
     assert_eq!(messages[1]["content"], "内容3");
@@ -365,6 +371,36 @@ async fn oral_yes_goes_to_the_bot_for_an_ordinary_question() {
     let requests = s.requests.lock().await;
     assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("用蓝色可以吗"));
     assert!(a.messages(CHAT).await.iter().any(|m| m.content.contains("[mock]") && m.content.contains("可以")));
+}
+
+#[tokio::test]
+async fn the_bot_hangs_up_after_a_goodbye() {
+    for (words, last) in [(10, "你好！"), (11, "我去办")] {
+        let (a, _s, url) = setup().await;
+        let mut page = connect(&url).await;
+        say(&mut page, words).await;
+        let mut said = String::new();
+        loop {
+            let msg = read(&mut page).await;
+            match msg["type"].as_str().unwrap() {
+                "ended" => break,
+                "subtitle" if msg["role"] == "bot" => said.push_str(msg["text"].as_str().unwrap()),
+                "state" => assert_ne!(msg["state"], "listening", "it waits for more words"),
+                _ => {}
+            }
+        }
+        assert_eq!(said, last);
+        assert_eq!(read(&mut page).await["type"], "close");
+        // What was asked for in the same breath still reaches the Bot.
+        let handed = timeout(LIMIT, async {
+            while !a.messages(CHAT).await.iter().any(|m| m.content.contains("[mock]")) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        if words == 11 {
+            handed.await.unwrap();
+        }
+    }
 }
 
 #[tokio::test]

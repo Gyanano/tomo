@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import "./index.css";
 import { I18nProvider } from "./lib/i18n";
 import { App } from "./App";
+import { CallWindow } from "./components/CallWindow";
 import { startAccent } from "./lib/accent";
 import { isWindows } from "./lib/desktop";
 
@@ -17,12 +18,15 @@ if (isWindows) {
   });
 }
 
+/** The desktop app opens a small window of its own for a call. */
+const calling = /^#call=(.+)$/.exec(window.location.hash)?.[1];
+
 const rootEl = document.getElementById("root");
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
       <I18nProvider>
-        <App />
+        {calling ? <CallWindow botId={decodeURIComponent(calling)} /> : <App />}
       </I18nProvider>
     </StrictMode>,
   );

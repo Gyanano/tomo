@@ -103,6 +103,8 @@ import {
   drawsTitlebar,
   setTitlebarTheme,
   shortcut,
+  onCallClosed,
+  openCall,
 } from "@/lib/desktop";
 import {
   LANG_STORAGE_KEY,
@@ -172,7 +174,7 @@ import { stripMarkdown } from "@/components/ai/message";
 import { Sidebar } from "@/components/Sidebar";
 import { OnboardingView, WelcomeView } from "@/components/WelcomeView";
 import { ExternalTicketsView } from "@/components/ExternalTicketsView";
-import { CallBar } from "@/components/CallBar";
+import { CallPanel } from "@/components/CallPanel";
 import { InCall } from "@/components/ReadAloud";
 import { ChatView } from "@/components/ChatView";
 import { CategoryDialog, GroupDialog } from "@/components/ChatOrgDialogs";
@@ -552,6 +554,15 @@ export function App() {
       // Ignore storage errors.
     }
   }, [resolvedTheme, themeMode]);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    const stop = onCallClosed(() => {
+      setCalling(null);
+      void refreshChatState();
+    });
+    return () => void stop.then((off) => off());
+  }, [isTauri]);
 
   // Listen for hash token changes in browser CLI mode.
   useEffect(() => {
@@ -3232,6 +3243,12 @@ export function App() {
                   openSettings("calls");
                 } else {
                   setCalling(bot);
+                  if (isTauri) {
+                    void openCall(bot.id, bot.name).catch((err) => {
+                      setCalling(null);
+                      toast.error(t("call.ended"), { description: String(err) });
+                    });
+                  }
                 }
               }}
               drafts={drafts}
@@ -3556,8 +3573,9 @@ export function App() {
                 </div>
               </header>
             )}
-            {calling && (
-              <CallBar
+            {calling && !isTauri && (
+              <CallPanel
+                floating
                 bot={calling}
                 token={token}
                 away={activeView !== "chat" || activeChannelId !== `bot:${calling.id}` || !!activeRunId || settingsOpen}
@@ -3568,10 +3586,7 @@ export function App() {
                   handleSelectChannel(`bot:${calling.id}`);
                 }}
                 onHandled={() => { void refreshChatState(); scheduleRefresh(); }}
-                onEnd={(missing) => {
-                  setCalling(null);
-                  if (missing) openSettings("calls");
-                }}
+                onEnd={() => setCalling(null)}
               />
             )}
             <div className="flex min-h-0 flex-1 overflow-hidden">

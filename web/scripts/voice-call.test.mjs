@@ -104,7 +104,7 @@ function fakeCall(t, permission = Promise.resolve()) {
     Object.defineProperty(globalThis, key, { value, configurable: true });
     t.after(() => old ? Object.defineProperty(globalThis, key, old) : Reflect.deleteProperty(globalThis, key));
   }
-  const call = connectCall("local", { state() {}, subtitle() {}, approval: r => log.push(r), error: code => log.push(code) });
+  const call = connectCall("local", { state() {}, subtitle() {}, approval: r => log.push(r), error: code => log.push(code), ended: () => log.push("bye") });
   const message = data => socket.onmessage({ data: data instanceof ArrayBuffer ? data : JSON.stringify(data) });
   const feed = (ms, level) => processor.onaudioprocess({ inputBuffer: { getChannelData: () => samples(ms, level) } });
   return { log, message, feed, context, call, track };
@@ -249,4 +249,19 @@ test("only verify the shown merge revision and only send the displayed draft ver
   assert.deepEqual(calls.pop(), ["token", 5, last]);
   await decide(client, "token", mail, false);
   assert.deepEqual(calls.pop(), ["token", 5]);
+});
+
+test("a goodbye of the Bot is heard to its end before the call closes", async t => {
+  const page = fakeCall(t);
+  const { log, message, context } = page;
+  message({ type: "state", state: "listening" });
+  for (let i = 0; i < 5; i++) await tick();
+  message({ type: "state", state: "speaking" });
+  message(new Int16Array(2400).buffer);
+  message({ type: "ended" });
+  assert.ok(!log.includes("bye"));
+  context.currentTime = 10;
+  await new Promise(done => setTimeout(done, 90));
+  assert.equal(log.at(-1), "bye");
+  assert.ok(!log.includes("ended"), "it is no failure");
 });

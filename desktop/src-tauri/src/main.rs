@@ -1443,9 +1443,41 @@ fn open_external_link(target: String) -> Result<(), String> {
     }
 }
 
+/// Opens a small window for a call, as messengers do. It stays above other windows and does not
+/// need the main one, which the system puts to sleep when it is hidden.
+#[tauri::command]
+async fn open_call(app: AppHandle, bot: String, title: String) -> Result<(), String> {
+    if let Some(open) = app.get_webview_window(CALL) {
+        let _ = open.unminimize();
+        return open.set_focus().map_err(|e| e.to_string());
+    }
+    if bot.is_empty() || !bot.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return Err("no such Bot".to_string());
+    }
+    let page = tauri::WebviewUrl::App(format!("index.html#call={bot}").into());
+    let window = tauri::WebviewWindowBuilder::new(&app, CALL, page)
+        .title(title)
+        .inner_size(300.0, 440.0)
+        .resizable(false)
+        .maximizable(false)
+        .always_on_top(true)
+        .visible_on_all_workspaces(true);
+    #[cfg(target_os = "macos")]
+    let window = window.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
+    window.build().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Closes the window of a call. Its page is gone then, and with it the microphone.
+#[tauri::command]
+fn end_call(app: AppHandle) {
+    if let Some(open) = app.get_webview_window(CALL) {
+        let _ = open.destroy();
+    }
+}
+
 // Only a click on this notification should navigate, not a later ordinary window focus.
 #[tauri::command]
-async fn notify_call(app: AppHandle, title: String, body: String) -> bool {
+async fn notify_call(app: AppHandle, window: tauri::WebviewWindow, title: String, body: String) -> bool {
     tauri::async_runtime::spawn_blocking(move || {
         use notify_rust::{Notification, NotificationResponse};
         let mut note = Notification::new();
@@ -1462,7 +1494,8 @@ async fn notify_call(app: AppHandle, title: String, body: String) -> bool {
             clicked = matches!(response, NotificationResponse::Default | NotificationResponse::Action(_));
         });
         if clicked {
-            show_window(&app);
+            let _ = window.unminimize();
+            let _ = window.set_focus();
         }
         clicked
     })
@@ -1549,6 +1582,9 @@ fn enrich_gui_path() {
 
 // wry 0.58.2 grants capture on macOS without a handler. Default with a handler
 // asks WebKit. This URL is the top page only, so PagePreview also denies capture.
+/// Label of the window of a call.
+const CALL: &str = "call";
+
 fn capture_permission(
     label: &str,
     url: Option<&tauri::Url>,
@@ -1564,7 +1600,7 @@ fn capture_permission(
                         ("tauri", Some("localhost")) | ("http", Some("tauri.localhost"))
                     )
             });
-            if label == "main" && local {
+            if matches!(label, "main" | CALL) && local {
                 PermissionResponse::Default
             } else {
                 PermissionResponse::Deny
@@ -1629,6 +1665,13 @@ fn main() {
             }
         })
         .on_window_event(|window, event| {
+            // The window of a call ends with its call. Only the main one is put away.
+            if window.label() == CALL {
+                if let tauri::WindowEvent::Destroyed = event {
+                    let _ = window.app_handle().emit_to("main", "call:closed", ());
+                }
+                return;
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 put_away(window);
@@ -1682,6 +1725,8 @@ fn main() {
             set_titlebar_theme,
             set_webview_zoom,
             open_external_link,
+            open_call,
+            end_call,
             notify_call,
             send_desktop_notification
         ])
@@ -1758,6 +1803,7 @@ mod tests {
         };
         for url in ["tauri://localhost/", "http://tauri.localhost/index.html"] {
             assert_eq!(check("main", url, Microphone), Default);
+            assert_eq!(check("call", url, Microphone), Default);
             assert_eq!(check("main", url, Camera), Deny);
             assert_eq!(check("preview", url, Microphone), Deny);
         }

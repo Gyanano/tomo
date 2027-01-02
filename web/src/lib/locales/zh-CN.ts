@@ -8,6 +8,8 @@ export const zhCN: Messages = {
   "phone.callSettings": "请先在电脑上的 Tomo 设置中检查语音通话配置。",
   "phone.audioService": "无法启动通话服务，请在打开 Tomo 时重试。",
   "call.start": "通话",
+  "call.connecting": "正在连接中…",
+  "call.over": "通话已结束",
   "call.listening": "正在听",
   "call.thinking": "正在想",
   "call.speaking": "正在说",
