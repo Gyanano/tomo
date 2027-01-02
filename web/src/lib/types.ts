@@ -1045,8 +1045,8 @@ export interface BotProposalRecord {
   repo_path?: string;
 }
 
-/** What a plugin brings along. */
-export interface PluginContent {
+/** What a source of skills brings along. */
+export interface SkillContent {
   name: string;
   version: string;
   description: string;
@@ -1059,18 +1059,50 @@ export interface PluginContent {
     needs: string[];
     /** It wants the user to sign in, which a connector of the same address does. */
     signs_in: boolean;
+    /** The user agreed to it as it is now. No other is started. */
+    approved: boolean;
   }>;
   /** Parts that have no effect in Tomo. */
   ignored: string[];
-  view: "review" | string | null;
+  /** Folder in which the user has to install packages first. */
+  lacks_packages: string | null;
 }
 
-export interface InstalledPlugin extends PluginContent {
-  builtin: boolean;
+/** A source in the library, or a skill of another tool. */
+export interface SkillUnit extends SkillContent {
+  id: string;
+  /** `library`, or the tool that it belongs to. */
+  origin: string;
+  source: string;
+  path: string;
+  /** All Bots have it. */
+  global: boolean;
+  bots: string[];
+  /** Bots with a copy of their own. */
+  copies: string[];
+  /** Bots for which it kept something. */
+  with_data: string[];
+}
+
+export interface SkillLook {
+  skill: SkillContent | null;
+  offers: SkillOffer[];
+  installed: boolean;
+  /** Nothing changed since it was added. */
+  same: boolean;
+  /** The user has not agreed to all of its programs yet. */
+  asks: boolean;
+  /** Whether this computer keeps programs in a sandbox. */
+  sandbox: boolean;
+}
+
+/** A plugin of Tomo itself. */
+export interface InstalledPlugin {
+  name: string;
+  view: "review" | string;
   enabled: boolean;
   /** Bots that have it. Empty means all. */
   bots: string[];
-  from: string;
 }
 
 /** A service that the user signed in to, for the Bots. */
@@ -1145,7 +1177,7 @@ export interface ConnectionsView {
   sign_ins: Record<string, SignInStep>;
 }
 
-export interface PluginOffer {
+export interface SkillOffer {
   name: string;
   description: string;
   source: string;
@@ -1565,13 +1597,18 @@ export interface KernelLocks {
 export interface DiscoveredSkill {
   name: string;
   description: string;
+  /** `builtin`, `bot` for those that the Bot wrote, `library`, or another tool. */
   source: string;
-  path: string;
-  runtime_writable_dirs: string[];
+  /** Whether the Bot that was asked about has it. */
+  enabled: boolean;
 }
 
 export interface SkillsResponse {
   skills: DiscoveredSkill[];
+  library: SkillUnit[];
+  in_claude_code: SkillOffer[];
+  /** The plugins of version 0.1.1 could not be moved. */
+  old_plugins_stuck: boolean;
 }
 
 export interface ProjectSummary {

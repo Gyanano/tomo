@@ -24,7 +24,7 @@ fn git_repo(dir: &FsPath) {
     git(&["-c", "user.name=T", "-c", "user.email=t@local", "commit", "-m", "init"]);
 }
 
-fn mock_bot(id: &str, name: &str) -> BotProfile {
+pub(super) fn mock_bot(id: &str, name: &str) -> BotProfile {
     let mut bot = crate::settings::default_bots().remove(0);
     bot.id = id.to_string();
     bot.name = name.to_string();

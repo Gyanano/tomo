@@ -60,7 +60,6 @@ import {
   getAvailableBots,
   getInstalledRealProviders,
   isBotProviderAvailable,
-  isBotSkillEnabled,
  FIRST_BOT_ID } from "@/lib/bots";
 import {
   filterSlashCommands,
@@ -1132,8 +1131,7 @@ export function ChatView({
     }
     for (const sk of skillsCatalog) {
       const builtin = sk.source === BUILTIN_SKILL_SOURCE;
-      const isEnabledOnBot =
-        activeBot !== null && isBotSkillEnabled(activeBot, sk.name, builtin);
+      const isEnabledOnBot = activeBot !== null && sk.enabled;
       if (builtin && activeBot && !isEnabledOnBot) continue;
       if (
         q &&

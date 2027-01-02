@@ -390,7 +390,7 @@ impl Tools {
             "stop_task" => self.stop_task(args(raw)?).await,
             "create_project" => self.create_project(args(raw)?).await,
             "list_team" => {
-                let mut roster = team::roster(&*self.pool.settings.read().await, Some(&self.auth.bot_id));
+                let mut roster = team::roster(&self.pool.settings_path, &*self.pool.settings.read().await, Some(&self.auth.bot_id));
                 let far = self.pool.main_chats.devices.far_bots();
                 if !far.is_empty() {
                     let far = far.iter().map(|b| serde_json::json!({

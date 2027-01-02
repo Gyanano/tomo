@@ -318,6 +318,8 @@ pub struct ToolExecutionContext {
     pub sandbox_tier: SandboxTier,
     pub kernel_port: Option<u16>,
     pub denied_read_paths: Vec<PathBuf>,
+    /// Folders outside of `work_dir` that may be read, as those of skills.
+    pub readable_paths: Vec<PathBuf>,
     pub auto_system_proxy: bool,
     pub proxy_env_overrides: BTreeMap<String, String>,
     pub kernel_bridge: Option<Arc<dyn KernelToolBridge>>,
@@ -334,6 +336,18 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     let mut out = s[..end].to_string();
     out.push_str("\n...[truncated]");
     out
+}
+
+/// A path to read: inside of `work_dir`, or inside of one of the folders that may be read besides.
+fn resolve_readable_path(ctx: &ToolExecutionContext, raw: &str) -> Result<PathBuf, String> {
+    let confined = resolve_confined_path(&ctx.work_dir, raw, &ctx.denied_read_paths, false);
+    let Err(refused) = confined else { return confined };
+    let real = |p: &Path| ade_proto::os::canonicalize(p).ok();
+    let found = real(&ctx.work_dir.join(raw.trim())).filter(|path| {
+        let within = |dirs: &[PathBuf]| dirs.iter().filter_map(|d| real(d)).any(|d| path.starts_with(d));
+        within(&ctx.readable_paths) && !within(&ctx.denied_read_paths)
+    });
+    found.ok_or(refused)
 }
 
 /// Resolves a relative path strictly inside canonical `work_dir`.
@@ -447,11 +461,11 @@ pub fn builtin_tool_definitions(role: DriverRole) -> Vec<ToolDefinition> {
     let mut tools = vec![
         ToolDefinition {
             name: "read_file".into(),
-            description: "Read a UTF-8 text file inside the workspace with optional 1-based line range.".into(),
+            description: "Read a UTF-8 text file inside the workspace, or in the folder of one of your skills, with optional 1-based line range.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Relative path inside workspace" },
+                    "path": { "type": "string", "description": "Relative path inside workspace, or the full path of a file of a skill" },
                     "start_line": { "type": "integer", "description": "Optional 1-based start line" },
                     "end_line": { "type": "integer", "description": "Optional 1-based end line (inclusive)" }
                 },
@@ -863,7 +877,7 @@ async fn execute_builtin_non_worker(
                 .get("end_line")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize);
-            match resolve_confined_path(&ctx.work_dir, rel, &ctx.denied_read_paths, false) {
+            match resolve_readable_path(ctx, rel) {
                 Ok(p) => match std::fs::read_to_string(&p) {
                     Ok(content) => {
                         let lines: Vec<&str> = content.lines().collect();
@@ -890,7 +904,7 @@ async fn execute_builtin_non_worker(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or(".");
-            match resolve_confined_path(&ctx.work_dir, rel, &ctx.denied_read_paths, false) {
+            match resolve_readable_path(ctx, rel) {
                 Ok(target) => {
                     let base = ctx
                         .work_dir
@@ -922,7 +936,7 @@ async fn execute_builtin_non_worker(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .unwrap_or(".");
-            match resolve_confined_path(&ctx.work_dir, rel, &ctx.denied_read_paths, false) {
+            match resolve_readable_path(ctx, rel) {
                 Ok(target) => {
                     let base = ctx
                         .work_dir
@@ -1163,6 +1177,7 @@ mod tests {
             sandbox_tier: SandboxTier::LocalTrusted,
             kernel_port: None,
             denied_read_paths: vec![],
+            readable_paths: vec![],
             auto_system_proxy: false,
             proxy_env_overrides: BTreeMap::new(),
             kernel_bridge: None,
@@ -1207,6 +1222,42 @@ mod tests {
 
         let ok = resolve_confined_path(tmp.path(), "ok.txt", &[], false).unwrap();
         assert!(ok.ends_with("ok.txt"));
+    }
+
+    #[tokio::test]
+    async fn skills_are_read_where_they_lie_and_never_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bot, library) = (tmp.path().join("bot"), tmp.path().join("library"));
+        for skill in ["drinks/skills/tea", "drinks/skills/milk", "other"] {
+            std::fs::create_dir_all(library.join(skill)).unwrap();
+            std::fs::write(library.join(skill).join("SKILL.md"), format!("how to make {skill}")).unwrap();
+        }
+        std::fs::create_dir_all(&bot).unwrap();
+        ade_proto::os::link_dir(&library.join("drinks"), &bot.join("drinks")).unwrap();
+        ade_proto::os::link_dir(&library.join("other"), &bot.join("other")).unwrap();
+        let mut ctx = mk_ctx(&bot, DriverRole::Coder);
+        ctx.readable_paths = vec![library.join("drinks")];
+        let defs = builtin_tool_definitions(DriverRole::Coder);
+        let call = |name: &str, arguments: serde_json::Value| ToolCallRequest { id: "1".into(), name: name.into(), arguments };
+        let tea = library.join("drinks/skills/tea/SKILL.md").to_string_lossy().into_owned();
+        for (path, holds) in [(tea.as_str(), "tea"), ("drinks/skills/tea/SKILL.md", "tea"), ("drinks/skills/tea/../milk/SKILL.md", "milk")] {
+            let said = execute_tool_call(&ctx, &defs, &call("read_file", serde_json::json!({ "path": path }))).await;
+            assert!(said.contains(&format!("how to make drinks/skills/{holds}")), "{path}: {said}");
+        }
+        let listed = execute_tool_call(&ctx, &defs, &call("list_files", serde_json::json!({ "path": "drinks/skills" }))).await;
+        assert!(listed.contains("SKILL.md"), "{listed}");
+        let found = execute_tool_call(&ctx, &defs, &call("search_text", serde_json::json!({ "query": "milk", "path": library.join("drinks") }))).await;
+        assert!(found.contains("how to make"), "{found}");
+        for path in ["other/SKILL.md", "../library/other/SKILL.md", "/etc/hosts"] {
+            let said = execute_tool_call(&ctx, &defs, &call("read_file", serde_json::json!({ "path": path }))).await;
+            assert!(said.starts_with("error"), "{path}: {said}");
+        }
+        for path in [tea.as_str(), "drinks/skills/tea/SKILL.md", "drinks/new.md"] {
+            let said = execute_tool_call(&ctx, &defs, &call("write_file", serde_json::json!({ "path": path, "content": "x" }))).await;
+            assert!(said.starts_with("error"), "{path}: {said}");
+        }
+        ctx.denied_read_paths = vec![library.clone()];
+        assert!(execute_tool_call(&ctx, &defs, &call("read_file", serde_json::json!({ "path": tea }))).await.starts_with("error"));
     }
 
     #[tokio::test]

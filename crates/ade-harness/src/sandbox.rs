@@ -1096,7 +1096,8 @@ impl SandboxProvider for MacOsSeatbeltSandbox {
     fn enforced_for(&self, spec: &CommandSpec) -> IsolationCapabilities {
         IsolationCapabilities {
             network_denied: !spec.network_allowed,
-            bot_home_readonly: !spec.read_only_paths.is_empty(),
+            // Shared skills are read-only in every turn, homes of the Bots only in some.
+            bot_home_readonly: spec.read_only_paths.iter().any(|p| p.components().any(|c| c.as_os_str() == "bots")),
             ..self.capabilities()
         }
     }

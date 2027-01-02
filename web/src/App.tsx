@@ -2890,6 +2890,7 @@ export function App() {
       hasToken={hasToken}
       onSaveSettings={handleSaveSettings}
       onToggleBotSkill={handleToggleBotSkill}
+      onSettingsChanged={() => void refreshSettings()}
       onClose={() => setInspectorOpen(false)}
       onSelectChannel={handleSelectChannel}
       onOpenWorkItem={handleOpenWorkItemFromChat}
@@ -3631,7 +3632,6 @@ export function App() {
                 hasToken={hasToken}
                 bots={getEnabledBots(settings)}
                 onOpenReview={openReview}
-                onOpenConnectors={() => openSettings("connectors")}
                 onChanged={() => { refreshPlugins(); void refreshChatState(); }}
               />
             )}

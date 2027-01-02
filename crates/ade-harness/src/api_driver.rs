@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -152,6 +153,8 @@ pub struct ApiTurnConfig {
     pub enable_tools: bool,
     pub max_tool_steps: usize,
     pub mcp_servers: Vec<McpServerSpec>,
+    /// Folders besides the workspace that the file tools may read, as those of skills.
+    pub readable_paths: Vec<PathBuf>,
     pub kernel_bridge: Option<Arc<dyn KernelToolBridge>>,
     pub driver_instance_id_override: Option<u64>,
 }
@@ -1094,6 +1097,7 @@ impl DirectApiDriver {
             sandbox_tier: spec.sandbox_tier,
             kernel_port: spec.kernel_port,
             denied_read_paths: spec.denied_read_paths.clone(),
+            readable_paths: cfg.readable_paths.clone(),
             auto_system_proxy: cfg.auto_system_proxy,
             proxy_env_overrides: cfg.proxy_env_overrides.clone(),
             kernel_bridge: cfg.kernel_bridge.clone(),

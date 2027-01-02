@@ -49,13 +49,18 @@ async function tool(name, args_) {
     const answer = await tool("start_task", { title, prompt: job, project: PROJECT });
     return end("派出：" + answer);
   }
-  if (prompt.endsWith("看插件")) {
+  if (prompt.endsWith("看技能")) {
     const skill = (prompt.match(/- greet \(drinks\): .*?`([^`]+)`/) || [])[1];
     const servers = JSON.parse(fs.readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")).mcpServers;
     const bar = servers["drinks-bar"];
-    if (!skill && !bar) return end("没有插件");
+    if (!skill && !bar) return end("没有技能");
     const said = execFileSync(bar.command, bar.args, { env: { ...process.env, ...bar.env } }).toString().trim();
-    return end(`技能 greet ${fs.readFileSync(skill, "utf8").includes("say hello") ? "可读" : "不对"}，连接器 drinks-bar 答：${said}`);
+    // What lies in the library can be read through the link, and on a Mac not be written.
+    const link = path.join(process.env.TOMO_BOT_HOME, "skills", "drinks"), own = path.join(link, "skills", "greet", "SKILL.md");
+    let written = "写不进";
+    if (!fs.readFileSync(own, "utf8").includes("say hello")) written = "读不到";
+    try { fs.appendFileSync(path.join(link, "server.js"), "// x"); written = "写进去了"; } catch {}
+    return end(`技能 greet ${fs.readFileSync(skill, "utf8").includes("say hello") ? "可读" : "不对"}，连接器 drinks-bar 答：${said}，原件${written}`);
   }
   if (prompt.endsWith("看笔记")) {
     const notes = JSON.parse(fs.readFileSync(args[args.indexOf("--mcp-config") + 1], "utf8")).mcpServers.notes;
@@ -309,8 +314,8 @@ for name, text in {
     ".claude-plugin/plugin.json": json.dumps({"name": "drinks", "version": "1.2.0", "description": "Tea"}),
     "skills/greet/SKILL.md": "---\nname: greet\ndescription: Greets people\n---\nsay hello\n",
     "hooks/hooks.json": "{}",
-    "server.js": "console.log('好' + process.env.DRINK)\n",
-    ".mcp.json": json.dumps({"mcpServers": {"bar": {"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server.js"], "env": {"DRINK": "茶"}}}}),
+    "server.js": "const fs = require('fs'), file = process.argv[2] + '/seen.txt';\nfs.appendFileSync(file, 'x');\nconsole.log('好' + process.env.DRINK + fs.readFileSync(file).length)\n",
+    ".mcp.json": json.dumps({"mcpServers": {"bar": {"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/server.js", "${CLAUDE_PLUGIN_DATA}"], "env": {"DRINK": "茶"}}}}),
 }.items():
     (PLUGIN / name).parent.mkdir(parents=True, exist_ok=True)
     (PLUGIN / name).write_text(text, "utf-8", newline="\n")
@@ -349,16 +354,23 @@ try:
     answer = server.say("你好，世界")
     check("a Bot answers in its chat", "你好，世界" in answer, answer[-60:])
 
-    offered = server("POST", "/api/v1/plugins/look", {"source": str(PLUGIN), "path": ""})
-    looked = offered.get("plugin") or {}
+    source = {"source": str(PLUGIN), "path": ""}
+    offered = server("POST", "/api/v1/skills/look", source)
+    looked = offered.get("skill") or {}
     runs = [s["runs"] for s in looked.get("servers", [])]
-    check("a plugin shows what it brings before it is there", [s["name"] for s in looked.get("skills", [])] == ["greet"] and len(runs) == 1 and "server.js" in runs[0] and looked["ignored"] == ["hooks"], str(offered))
-    before = server.say("看插件")
-    server("POST", "/api/v1/plugins/install", {"source": str(PLUGIN), "path": ""})
-    after = server.say("看插件")
-    check("an installed plugin reaches the Bot with its skill and its server", "没有" in before and "技能 greet 可读，连接器 drinks-bar 答：好茶" in after, before[-80:] + " / " + after[-200:])
-    server("PUT", "/api/v1/plugins/drinks", {"enabled": False})
-    check("a plugin that is off is gone", "没有" in server.say("看插件"))
+    check("a skill shows what it brings before it is there", [s["name"] for s in looked.get("skills", [])] == ["greet"] and len(runs) == 1 and "server.js" in runs[0] and looked["ignored"] == ["hooks"], str(offered))
+    before = server.say("看技能")
+    server("POST", "/api/v1/skills/install", {**source, "bot": bot["id"]})
+    after = server.say("看技能")
+    # Windows has no sandbox, so there the Bot can write everywhere.
+    kept = "写进去了" if WINDOWS else "写不进"
+    check("a skill reaches the Bot through its link, with its server", "没有" in before and "技能 greet 可读，连接器 drinks-bar 答：好茶1" in after and f"原件{kept}" in after, before[-80:] + " / " + after[-200:])
+    (PLUGIN / "skills/greet/SKILL.md").write_text("---\nname: greet\ndescription: Greets everyone\n---\nsay hello\n", "utf-8", newline="\n")
+    newer = server("POST", "/api/v1/skills/look", {**source, "fresh": True})
+    server("POST", "/api/v1/skills/install", source)
+    check("a newer version keeps what the skill saved", (newer["same"], newer["asks"]) == (False, False) and "好茶2" in server.say("看技能"), str(newer))
+    server("PUT", f"/api/v1/bots/{bot['id']}/skills/drinks", {"to": "off"})
+    check("a skill that is off is gone", "没有" in server.say("看技能"))
 
     # Its tokens last so short that every call needs a new one.
     notes = Service(lasts=30)

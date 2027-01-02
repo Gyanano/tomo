@@ -65,6 +65,7 @@ async fn ask(settings: &UserSettings, driver: &str) -> Result<Vec<ModelInfo>, St
             max_tool_steps: 1,
             mcp_servers: Vec::new(),
             kernel_bridge: None,
+            readable_paths: Vec::new(),
             driver_instance_id_override: None,
         })
         .await;

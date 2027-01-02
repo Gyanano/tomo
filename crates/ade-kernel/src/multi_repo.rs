@@ -25,7 +25,7 @@ use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
 use crate::server::main_chat::{self, MainChats};
 use crate::server::{
-    connect, plugins, results, reviews, voice,
+    connect, plugins, results, reviews, skills, voice,
     build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
 use crate::settings::{
@@ -181,7 +181,7 @@ impl RepoPool {
         bound_port: u16,
         editor_bin: String,
         human_principal: String,
-        settings: UserSettings,
+        mut settings: UserSettings,
         settings_path: PathBuf,
     ) -> Self {
         if let Err(err) = ensure_settings_config_dir(&settings_path) {
@@ -196,6 +196,11 @@ impl RepoPool {
         let max_concurrency = settings.max_concurrency.clamp(1, 8);
         let installed_clis = detect_cli_ids(&settings);
         plugins::unpack_builtin(&settings_path);
+        if skills::start(&settings_path, &mut settings) {
+            if let Err(err) = crate::settings::save_settings_atomic_detailed(&settings_path, &settings) {
+                tracing::warn!(error = %err, "cannot save the settings after moving the skills of the Bots");
+            }
+        }
         let main_chats = Arc::new(MainChats::load(&settings_path));
         Self {
             repos: Arc::new(RwLock::new(BTreeMap::new())),
@@ -1872,9 +1877,13 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route("/api/v1/results/preview", post(results::preview))
         .route("/api/v1/results/undo", post(results::undo))
         .route("/api/v1/plugins", get(plugins::list))
-        .route("/api/v1/plugins/look", post(plugins::look))
-        .route("/api/v1/plugins/install", post(plugins::install))
-        .route("/api/v1/plugins/{name}", put(plugins::change).delete(plugins::remove))
+        .route("/api/v1/plugins/{name}", put(plugins::change))
+        .route("/api/v1/skills", get(skills::list))
+        .route("/api/v1/skills/look", post(skills::look))
+        .route("/api/v1/skills/install", post(skills::install))
+        .route("/api/v1/skills/{id}", put(skills::change).delete(skills::remove))
+        .route("/api/v1/skills/{id}/open", post(skills::open))
+        .route("/api/v1/bots/{bot_id}/skills/{id}", put(skills::switch))
         .route("/api/v1/reviews", get(reviews::list))
         .route("/api/v1/reviews/{id}", put(reviews::decide).delete(reviews::remove))
         .route("/api/v1/reviews/{id}/send", post(reviews::send))

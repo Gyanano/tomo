@@ -20,6 +20,7 @@ import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowsClockwise,
   ArrowSquareOut,
+  BookOpenText,
   Brain,
   CaretDown,
   Devices,
@@ -103,6 +104,7 @@ import { BotAvatar } from "./BotAvatar";
 import { ApiEngineRow, CliEngineRow, EngineRows, MoreEngines } from "./EngineRows";
 import { ACP_ENGINES, type AcpEngine } from "@/lib/engines";
 import { ConnectorsPane } from "./ConnectorsPane";
+import { SkillsPane } from "./SkillList";
 import { DevicesPane } from "./DevicesPane";
 import { FallbackChain } from "./FallbackChain";
 import { LinearSync } from "./LinearSync";
@@ -577,6 +579,7 @@ type SettingsPane =
   | "team"
   | "models"
   | "calls"
+  | "skills"
   | "workflows"
   | "rules"
   | "integrations"
@@ -1619,6 +1622,7 @@ export function SettingsDialog({
         { id: "team", label: t("settings.tabTeam"), icon: Robot },
         { id: "models", label: t("settings.tabModels"), icon: Brain },
         { id: "calls", label: t("call.title"), icon: Phone },
+        { id: "skills", label: t("rightSidebar.skills"), icon: BookOpenText },
         { id: "workflows", label: t("settings.tabWorkflows"), icon: TreeStructure },
         { id: "rules", label: t("settings.tabRules"), icon: Scales },
       ],
@@ -2028,6 +2032,18 @@ export function SettingsDialog({
                   )}
                 </div>
               </div>
+            )}
+
+            {tab === "skills" && (
+              <SkillsPane
+                token={token}
+                bots={(draft.bots ?? []).filter((b) => b.enabled)}
+                disabled={!canEditServerFields}
+                onOpenConnectors={() => {
+                  setTab("integrations");
+                  setIntegrationsTab("connectors");
+                }}
+              />
             )}
 
             {tab === "integrations" && (

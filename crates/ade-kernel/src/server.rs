@@ -23,6 +23,7 @@ mod presets;
 pub(crate) mod results;
 pub(crate) mod reviews;
 pub mod scratch_workspace;
+pub(crate) mod skills;
 mod team;
 mod tool_hints;
 mod turn_watch;
@@ -93,8 +94,8 @@ use crate::contracts::{
 use crate::error::KernelError;
 use crate::logging::{default_logs_dir_from_settings, export_logs, read_recent_log_lines};
 use crate::memory::{
-    discover_local_skills_for_bot, extract_memory_updates_from_text, format_bot_context_prompt,
-    persistent_bot_dirs, resolve_skills_prompt_and_writable_dirs, validate_bot_id, BotMemoryRecord,
+    extract_memory_updates_from_text, format_bot_context_prompt,
+    persistent_bot_dirs, library_dirs, validate_bot_id, BotMemoryRecord,
     BotWorkspaceFileContent, BotWorkspaceListing, BotWorkspaceSearchResult, BotWorkspaceStore,
 };
 use crate::memory_provenance::{MemoryAuthor, MemorySnapshot};
@@ -1573,6 +1574,7 @@ fn build_api_turn_config(
         max_tool_steps: 0,
         mcp_servers,
         kernel_bridge: None,
+        readable_paths: Vec::new(),
         driver_instance_id_override: None,
     })
 }
@@ -2698,6 +2700,7 @@ async fn test_api_provider(
         max_tool_steps: 1,
         mcp_servers: Vec::new(),
         kernel_bridge: None,
+        readable_paths: Vec::new(),
         driver_instance_id_override: None,
     };
 
@@ -4449,7 +4452,7 @@ async fn execute_worker_bridge_aux_tool(
 
 async fn bridge_list_team(bridge: &ServerKernelToolBridge) -> serde_json::Value {
     let settings = bridge.state.settings.read().await;
-    team::roster(&settings, bridge.parent_bot_id.as_deref())
+    team::roster(&bridge.state.settings_path, &settings, bridge.parent_bot_id.as_deref())
 }
 
 async fn bridge_read_contract(
@@ -5336,12 +5339,14 @@ async fn run_child_turn(child: ChildTurn) {
     // Teammates get no team tools of their own, so delegation cannot recurse.
     let mut mcp_guard: Option<TempMcpConfigGuard> = None;
     let mut mcp_specs = settings_snap.mcp_specs_for_bot(bot_id.as_deref());
-    mcp_specs.extend(plugins::servers(&state.settings_path, bot_id.as_deref()));
+    let kit = skills::kit(&state.settings_path, &settings_snap, bot_id.as_deref());
+    mcp_specs.extend(kit.servers);
     let (connectors, connected) =
         connect::servers(&state.settings_path, bot_id.as_deref(), bridge_port(&state), &mcp_specs);
     mcp_specs.extend(connectors);
     connect::by_shell(connected.as_ref(), &child_driver, &mut spec.extra_env);
     spec.prompt.insert_str(0, &connect::prompt(&state.settings_path, bot_id.as_deref(), &child_driver));
+    spec.prompt.insert_str(0, &kit.prompt);
     let is_api = ApiVendor::from_driver_id(&child_driver).is_some();
     if ade_harness::takes_mcp_servers(&child_driver) && !mcp_specs.is_empty() {
         let path = std::env::temp_dir().join(format!(
@@ -5368,7 +5373,7 @@ async fn run_child_turn(child: ChildTurn) {
             build_api_turn_config(&settings_snap, &child_driver, bot_id.as_deref(), None, true, mcp_specs);
         Some(match cfg {
             Ok(cfg) => DirectApiDriver::new()
-                .start_api_turn(&spec, cfg)
+                .start_api_turn(&spec, ApiTurnConfig { readable_paths: kit.readable, ..cfg })
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e),
         })
@@ -6154,7 +6159,6 @@ fn spawn_attempt_driver_task(
             };
             let mut extra_env = BTreeMap::new();
             let mut prompt_preamble = String::new();
-            let mut resolved_bot_ws_dir: Option<PathBuf> = None;
             if let Some(ref bid) = launch.bot_id {
                 let persona_opt = settings_snap
                     .bots
@@ -6229,11 +6233,11 @@ fn spawn_attempt_driver_task(
                                 );
                                 extra_writable_paths.push(bot_dir.clone());
                             }
-                            resolved_bot_ws_dir = Some(bot_dir);
                         }
                     }
                 }
             }
+            let mut kit = skills::kit(&state.settings_path, &settings_snap, launch.bot_id.as_deref());
             if let Some(ref bid) = launch.bot_id {
                 // B36: Inject WAL-backed soft preferences via `autonomy_prompt_block` and refresh
                 // the read-only `AUTONOMY.md` (`0444`) projection outside the Bot's writable dir.
@@ -6271,31 +6275,11 @@ fn spawn_attempt_driver_task(
                     prompt_preamble
                         .push_str(&build_tomo_skills_prompt_block(disabled, inline_bodies));
                     prompt_preamble.push_str(&connect::prompt(&state.settings_path, Some(bid), &launch.driver_kind));
-                    if ApiVendor::from_driver_id(&launch.driver_kind).is_none() {
-                        prompt_preamble.push_str(&plugins::prompt(&state.settings_path, Some(bid)));
-                    }
-                    if !bot_cfg.skills.is_empty() {
-                        if let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-                            let home_path = PathBuf::from(home_os);
-                            if home_path.is_absolute() {
-                                let discovered =
-                                    discover_local_skills_for_bot(resolved_bot_ws_dir.as_deref());
-                                let (skills_block, skill_dirs) =
-                                    resolve_skills_prompt_and_writable_dirs(
-                                        &bot_cfg.skills,
-                                        &discovered,
-                                        &home_path,
-                                    );
-                                if !skills_block.is_empty() {
-                                    prompt_preamble.push_str(&skills_block);
-                                }
-                                for d in skill_dirs {
-                                    if attempt_trust != TrustLevel::UntrustedExternal
-                                        && !extra_writable_paths.contains(&d)
-                                    {
-                                        extra_writable_paths.push(d);
-                                    }
-                                }
+                    prompt_preamble.push_str(&kit.prompt);
+                    if attempt_trust != TrustLevel::UntrustedExternal {
+                        for dir in std::mem::take(&mut kit.writable) {
+                            if !extra_writable_paths.contains(&dir) {
+                                extra_writable_paths.push(dir);
                             }
                         }
                     }
@@ -6318,7 +6302,7 @@ fn spawn_attempt_driver_task(
                 }
             }
             let mut turn_tier = launch.sandbox_tier;
-            let mut read_only_paths = Vec::new();
+            let mut read_only_paths = library_dirs(&state.settings_path);
             if tainted {
                 read_only_paths = persistent_bot_dirs(&state.settings_path);
                 if turn_tier == SandboxTier::LocalTrusted {
@@ -6357,7 +6341,7 @@ fn spawn_attempt_driver_task(
                 staged_att_guard = Some(guard);
             }
             let mut bot_mcp_specs = settings_snap.mcp_specs_for_bot(launch.bot_id.as_deref());
-            bot_mcp_specs.extend(plugins::servers(&state.settings_path, launch.bot_id.as_deref()));
+            bot_mcp_specs.extend(std::mem::take(&mut kit.servers));
             let (connectors, connected) =
                 connect::servers(&state.settings_path, launch.bot_id.as_deref(), bridge_port(&state), &bot_mcp_specs);
             bot_mcp_specs.extend(connectors);
@@ -6607,6 +6591,7 @@ fn spawn_attempt_driver_task(
                                 parent_ws_path: launch.ws_path.clone(),
                             }));
                         }
+                        api_cfg.readable_paths = std::mem::take(&mut kit.readable);
                         DirectApiDriver::new().start_api_turn(&spec, api_cfg)
                     }
                     Err(msg) => Err(ade_harness::HarnessError::Driver(msg)),
@@ -11543,39 +11528,6 @@ fn format_utc_date_hhmm(now_ms: u64) -> (String, String) {
     (format!("{y:04}-{m:02}-{d:02}"), format!("{hour:02}:{minute:02}"))
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub struct ListSkillsQuery {
-    #[serde(default)]
-    pub bot_id: Option<String>,
-}
-
-async fn list_skills(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Query(q): axum::extract::Query<ListSkillsQuery>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    verify_arbiter_request(&headers, &state)
-        .map_err(|(code, msg)| (code, msg.to_string()))?;
-    let bot_ws_dir = if let Some(bid) = q.bot_id.as_deref().filter(|s| !s.is_empty()) {
-        validate_bot_id(bid).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        let auth_repo = state.kernel.lock().await.authoritative_repo.clone();
-        let store = BotWorkspaceStore::from_settings_path(&state.settings_path)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        store
-            .ensure_safe_for_repo(&auth_repo)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        Some(store.bot_dir(bid))
-    } else {
-        None
-    };
-    let skills = tokio::task::spawn_blocking(move || {
-        discover_local_skills_for_bot(bot_ws_dir.as_deref())
-    })
-    .await
-    .unwrap_or_default();
-    Ok(Json(serde_json::json!({ "skills": skills })))
-}
-
 async fn bot_get_memory(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -11820,6 +11772,20 @@ async fn bot_search_workspace(
     Ok(Json(res))
 }
 
+/// Shows a folder in the file manager.
+fn show_folder(dir: &std::path::Path) -> std::io::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let mut cmd = std::process::Command::new(opener);
+    cmd.arg(dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd.spawn().map(|_| ())
+}
+
 async fn bot_open_workspace(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -11846,19 +11812,7 @@ async fn bot_open_workspace(
         .ensure_workspace(&bot_id, persona_opt.as_deref())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    #[cfg(target_os = "macos")]
-    let opener = "open";
-    #[cfg(target_os = "windows")]
-    let opener = "explorer";
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let opener = "xdg-open";
-
-    std::process::Command::new(opener)
-        .arg(&root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
+    show_folder(&root)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open workspace folder: {e}")))?;
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -13236,6 +13190,7 @@ async fn confirm_bot_proposal_route(
                 format!("bot proposal failed settings validation: {err}"),
             ));
         }
+        skills::adopt(&state.settings_path, &mut to_save);
         if let Err(err) = save_settings_atomic_detailed(&state.settings_path, &to_save) {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -13388,8 +13343,6 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/chat/action-proposals/{proposal_id}/dismiss",
             post(dismiss_action_proposal_route),
         )
-        // Universal Agent Skills Discovery
-        .route("/api/v1/skills", get(list_skills))
         // Bot Persistent Memory & Dedicated Workspace Routes
         .route(
             "/api/v1/bots/{bot_id}/memory",

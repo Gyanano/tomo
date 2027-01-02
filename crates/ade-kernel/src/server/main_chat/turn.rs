@@ -773,7 +773,8 @@ impl Run<'_> {
         let port = crate::multi_repo::team_bridge_port().unwrap_or(self.pool.bound_port);
         let base = format!("http://127.0.0.1:{port}/api/v1/internal/main/{token}");
         let mut specs = self.settings.mcp_specs_for_bot(Some(&self.bot.id));
-        specs.extend(super::super::plugins::servers(&self.pool.settings_path, Some(&self.bot.id)));
+        let kit = super::super::skills::kit(&self.pool.settings_path, self.settings, Some(&self.bot.id));
+        specs.extend(kit.servers);
         let (connectors, connected) =
             super::super::connect::servers(&self.pool.settings_path, Some(&self.bot.id), port, &specs);
         specs.extend(connectors);
@@ -830,8 +831,10 @@ impl Run<'_> {
         let mut guide = tools::guide(!uses_mcp, self.channel_id.starts_with("group:"));
         guide.extend(first_run::guide(&context.dir));
         guide.push_str(&super::super::connect::prompt(&self.pool.settings_path, Some(&self.bot.id), &driver));
-        if !is_api {
-            guide.push_str(&super::super::plugins::prompt(&self.pool.settings_path, Some(&self.bot.id)));
+        guide.push_str(&kit.prompt);
+        let mut extra_writable_paths = vec![context.dir.clone()];
+        if self.auth.trust != TrustLevel::UntrustedExternal {
+            extra_writable_paths.extend(kit.writable);
         }
         let spec = TurnStartSpec {
             attempt_id: AttemptId(0),
@@ -847,8 +850,8 @@ impl Run<'_> {
             sandbox_tier: sandbox.tier(),
             kernel_port: Some(self.pool.bound_port),
             denied_read_paths,
-            extra_writable_paths: vec![context.dir.clone()],
-            read_only_paths: Vec::new(),
+            extra_writable_paths,
+            read_only_paths: crate::memory::library_dirs(&self.pool.settings_path),
             binary_override,
             keep_user_mcp,
             auto_system_proxy,
@@ -862,7 +865,7 @@ impl Run<'_> {
         let started = if is_api {
             build_api_turn_config(self.settings, &driver, Some(&self.bot.id), None, true, specs)
                 .map_err(ade_harness::HarnessError::Driver)
-                .and_then(|cfg| DirectApiDriver::new().start_api_turn(&spec, cfg))
+                .and_then(|cfg| DirectApiDriver::new().start_api_turn(&spec, ApiTurnConfig { readable_paths: kit.readable, ..cfg }))
         } else {
             start_cli_turn(&driver, iso, &spec, sandbox)
         };

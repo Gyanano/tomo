@@ -379,6 +379,42 @@ pub fn nothing() -> (String, Vec<String>) {
     }
 }
 
+/// Makes `link` lead to the folder `target`. Windows gets a junction, which needs no special rights.
+pub fn link_dir(target: &Path, link: &Path) -> io::Result<()> {
+    let target = canonicalize(target)?;
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let text = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let mut cmd = command("cmd.exe");
+        cmd.raw_arg(format!("/d /c mklink /J \"{}\" \"{}\"", text(link), text(&target)));
+        let out = cmd.output()?;
+        match out.status.success() && is_link(link) {
+            true => Ok(()),
+            false => Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())),
+        }
+    }
+}
+
+/// Whether a path is a link itself, which a junction counts as.
+pub fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Removes a link to a folder. What it leads to stays as it is.
+pub fn unlink_dir(link: &Path) -> io::Result<()> {
+    if !is_link(link) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "this is not a link"));
+    }
+    if cfg!(windows) {
+        std::fs::remove_dir(link)
+    } else {
+        std::fs::remove_file(link)
+    }
+}
+
 /// What people call this computer.
 pub const COMPUTER: &str = if cfg!(target_os = "macos") { "Mac" } else { "computer" };
 
@@ -441,6 +477,31 @@ mod tests {
         let paths = ["src/a.rs", "docs/12:30.md", "aux.txt", "lib/Com1/x", "end./x", "why?.md", "console.log", "中文 名.txt"];
         let refused = names_windows_refuses(paths.into_iter());
         assert_eq!(refused, ["docs/12:30.md", "aux.txt", "lib/Com1/x", "end./x", "why?.md"]);
+    }
+
+    #[test]
+    fn a_link_to_a_folder_can_go_without_the_folder() {
+        let tmp = std::env::temp_dir().join(format!("tomo link & {}", std::process::id()));
+        let (one, other) = (tmp.join("library/drinks/skills/one"), tmp.join("library/drinks/skills/other"));
+        for dir in [&one, &other, &tmp.join("bot")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(one.join("SKILL.md"), "one").unwrap();
+        std::fs::write(other.join("SKILL.md"), "other").unwrap();
+        let (original, link) = (tmp.join("library/drinks"), tmp.join("bot/drinks"));
+        link_dir(&original, &link).unwrap();
+        assert!(is_link(&link) && !is_link(&original));
+        assert_eq!(canonicalize(&link).unwrap(), canonicalize(&original).unwrap());
+        assert_eq!(std::fs::read_to_string(link.join("skills/one/SKILL.md")).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(link.join("skills/one/../other/SKILL.md")).unwrap(), "other");
+        assert!(unlink_dir(&original).is_err() && link_dir(&original, &link).is_err());
+        unlink_dir(&link).unwrap();
+        assert!(!link.exists() && one.join("SKILL.md").is_file());
+        // Removing a whole folder leaves alone what its links lead to.
+        link_dir(&original, &link).unwrap();
+        std::fs::remove_dir_all(tmp.join("bot")).unwrap();
+        assert!(one.join("SKILL.md").is_file());
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]

@@ -1360,6 +1360,8 @@ async fn seatbelt_keeps_git_metadata_and_bot_homes_read_only() {
     let open_home = CommandSpec { read_only_paths: vec![], network_allowed: false, ..base.clone() };
     let caps = sb.enforced_for(&open_home);
     assert!(caps.network_denied && !caps.bot_home_readonly);
+    let library = CommandSpec { read_only_paths: vec![std::path::PathBuf::from("/x/.tomo/skills")], ..base.clone() };
+    assert!(!sb.enforced_for(&library).bot_home_readonly);
     // /private/tmp is shared with other attempts, so the write restriction is not claimed.
     assert!(!caps.workspace_only_write);
     assert_eq!(caps.effective_tier(), SandboxTier::LocalTrusted);

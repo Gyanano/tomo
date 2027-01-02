@@ -16,7 +16,6 @@ import {
   X,
 } from "@phosphor-icons/react";
 import {
-  ApiError,
   deleteBotWorkspaceFile,
   fetchBotMemory,
   fetchBotWorkspace,
@@ -24,7 +23,6 @@ import {
   getIntegrationSyncStatus,
   getSharedContract,
   listSharedContracts,
-  listSkills,
   openBotWorkspaceDir,
   saveBotMemory,
   saveBotWorkspaceFile,
@@ -41,7 +39,6 @@ import type {
   ChatGroup,
   ChatRun,
   ChatStateResponse,
-  DiscoveredSkill,
   IntegrationSyncStatus,
   LiveDiffResponse,
   ProjectSummary,
@@ -55,14 +52,12 @@ import type { SettingsTab } from "@/components/SettingsDialog";
 import { useFadeOnChange } from "@/lib/motion-effects";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import {
-  BUILTIN_SKILL_SOURCE,
   getAvailableBots,
-  isBotSkillEnabled,
   resolveBotForAttempt,
-  withBotSkill,
 } from "@/lib/bots";
 import { basename, shortRef, isImeKey } from "@/lib/utils";
 import { BotAvatar } from "./BotAvatar";
+import { BotSkills } from "./SkillList";
 import { HandoffCard } from "./HandoffCard";
 import { AvatarStudioPanel } from "./AvatarStudioPanel";
 import { GroupAvatarMosaic } from "./ChatOrgDialogs";
@@ -77,7 +72,6 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
-import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "@/components/ui/sonner";
@@ -105,12 +99,14 @@ interface RightSidebarProps {
   token?: string | null;
   hasToken?: boolean;
   onSaveSettings?: (next: UserSettings) => Promise<boolean | void>;
-  onToggleBotSkill?: (
+  onToggleBotSkill: (
     botId: string,
     skillName: string,
     enabled: boolean,
     builtin: boolean,
   ) => Promise<void>;
+  /** Something other than this page changed the settings. */
+  onSettingsChanged: () => void;
   onClose: () => void;
   onSelectChannel: (channelId: string) => void;
   onOpenWorkItem: (workItemId: number, attemptId?: number) => void;
@@ -142,6 +138,7 @@ export function RightSidebar({
   hasToken = false,
   onSaveSettings,
   onToggleBotSkill,
+  onSettingsChanged,
   onClose,
   onSelectChannel,
   onOpenWorkItem,
@@ -218,7 +215,6 @@ export function RightSidebar({
 
   const workflows = settings?.workflows ?? [];
 
-  const [localSkills, setLocalSkills] = useState<DiscoveredSkill[]>([]);
   const [syncStatus, setSyncStatus] = useState<IntegrationSyncStatus | null>(
     null,
   );
@@ -276,9 +272,6 @@ export function RightSidebar({
     syncStatus?.integration_oid,
     syncStatus?.main_oid,
   ]);
-  const [skillsLoading, setSkillsLoading] = useState(false);
-  const [skillsError, setSkillsError] = useState<string | null>(null);
-  const [savingSkill, setSavingSkill] = useState<string | null>(null);
   const [openingFolder, setOpeningFolder] = useState(false);
   const [page, setPage] = useState<BotPage | { file: string } | null>(null);
   const [avatarChanged, setAvatarChanged] = useState(false);
@@ -312,125 +305,8 @@ export function RightSidebar({
     }
   };
 
-  useEffect(() => {
-    if (activeTab !== "skills") return;
-    const controller = new AbortController();
-    let cancelled = false;
-    setSkillsLoading(true);
-    setSkillsError(null);
-    listSkills(controller.signal, token, activeBot?.id ?? null)
-      .then((res) => {
-        if (cancelled) return;
-        setLocalSkills(res.skills ?? []);
-      })
-      .catch((err) => {
-        if (cancelled || controller.signal.aborted) return;
-        if (err instanceof ApiError && err.status === 404) {
-          setLocalSkills([]);
-          setSkillsError(null);
-        } else {
-          setSkillsError(err instanceof Error ? err.message : String(err));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setSkillsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [activeTab, token, activeBot?.id]);
-
-  const skillQueueRef = useRef<Promise<void>>(Promise.resolve());
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-
-  const handleToggleBotSkill = async (
-    skillName: string,
-    nextEnabled: boolean,
-    builtin: boolean,
-  ) => {
-    if (!hasToken || !activeBot) return;
-    const botId = activeBot.id;
-    setSavingSkill(skillName);
-    const run = async () => {
-      try {
-        if (onToggleBotSkill) {
-          await onToggleBotSkill(botId, skillName, nextEnabled, builtin);
-          return;
-        }
-        const latest = settingsRef.current;
-        if (!latest || !onSaveSettings) return;
-        const currentBots =
-          latest.bots && latest.bots.length > 0 ? latest.bots : allBots;
-        const updatedBots = currentBots.map((b) =>
-          b.id === botId ? withBotSkill(b, skillName, nextEnabled, builtin) : b,
-        );
-        await onSaveSettings({ ...latest, bots: updatedBots });
-      } catch (err) {
-        toast.error(t("rightSidebar.skillSaveFailed"), {
-          description: err instanceof Error ? err.message : String(err),
-        });
-      } finally {
-        setSavingSkill((curr) => (curr === skillName ? null : curr));
-      }
-    };
-    const next = skillQueueRef.current.then(run, run);
-    skillQueueRef.current = next;
-    await next;
-  };
-
-  const builtinSkills = localSkills.filter(
-    (skill) => skill.source === BUILTIN_SKILL_SOURCE,
-  );
-  const userSkills = localSkills.filter(
-    (skill) => skill.source !== BUILTIN_SKILL_SOURCE,
-  );
-
-  const renderSkillCard = (skill: DiscoveredSkill) => {
-    const builtin = skill.source === BUILTIN_SKILL_SOURCE;
-    return (
-      <Card
-        key={skill.name}
-        data-testid={`skill-card-${skill.name}`}
-        className="flex flex-col gap-1.5 p-2.5"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="truncate font-mono text-xs font-medium text-fg">
-              {skill.name}
-            </span>
-            <Badge
-              variant={skill.source === "bot" ? "info" : "neutral"}
-              className="text-[9px]"
-            >
-              {builtin ? t("skills.builtinBadge") : skill.source}
-            </Badge>
-          </div>
-          {activeBot && (
-            <Switch
-              checked={isBotSkillEnabled(activeBot, skill.name, builtin)}
-              disabled={
-                !hasToken ||
-                !settings ||
-                !onSaveSettings ||
-                savingSkill === skill.name
-              }
-              aria-label={skill.name}
-              onCheckedChange={(checked) =>
-                void handleToggleBotSkill(skill.name, checked, builtin)
-              }
-            />
-          )}
-        </div>
-        {skill.description && (
-          <p className="line-clamp-2 text-[10px] leading-relaxed text-fg-muted">
-            {skill.description}
-          </p>
-        )}
-      </Card>
-    );
-  };
 
   const handleChangeBot = async (change: Partial<BotProfile>): Promise<boolean> => {
     const latest = settingsRef.current;
@@ -816,56 +692,22 @@ export function RightSidebar({
 
           {activeTab === "skills" && (
             <div className="flex flex-col gap-3">
-              <div
-                data-testid="local-skills-section"
-                className="flex flex-col gap-1.5"
-              >
-                <div className="flex items-center justify-between gap-2 px-0.5">
-                  <span className="text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                    {t("rightSidebar.localSkills")}
-                  </span>
-                  {isBotDm && activeBot && (
-                    <span className="text-[10px] text-fg-subtle">
-                      {activeBot.name}
-                    </span>
-                  )}
-                </div>
-                {skillsLoading ? (
-                  <div className="flex items-center gap-2 rounded-lg border border-dashed border-border px-3 py-3 text-[11px] text-fg-subtle">
-                    <SpinnerGap className="h-3.5 w-3.5 animate-spin" />
-                    {t("common.connecting")}
-                  </div>
-                ) : skillsError ? (
-                  <div className="rounded-md border border-status-danger/30 bg-status-danger-soft px-2.5 py-2 text-[11px] text-status-danger">
-                    {t("rightSidebar.localSkillsLoadFailed")}: {skillsError}
-                  </div>
-                ) : userSkills.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
-                    {t("rightSidebar.noLocalSkills")}
-                  </div>
-                ) : (
-                  userSkills.map(renderSkillCard)
-                )}
-              </div>
-
-              {!skillsLoading && !skillsError && builtinSkills.length > 0 && (
-                <div
-                  data-testid="builtin-skills-section"
-                  className="flex flex-col gap-1.5"
-                >
-                  <span className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                    {t("skills.builtinTitle")}
-                  </span>
-                  {builtinSkills.map(renderSkillCard)}
-                </div>
+              {activeBot && (
+                <BotSkills
+                  bot={activeBot}
+                  token={token ?? null}
+                  hasToken={hasToken ?? false}
+                  mcpServers={settings?.mcp_servers ?? []}
+                  onToggle={(skill, enabled, builtin) => onToggleBotSkill(activeBot.id, skill, enabled, builtin)}
+                  onSettingsChanged={onSettingsChanged}
+                  onOpenSettings={onOpenSettingsTab}
+                />
               )}
 
               <Separator />
 
               <div className="flex flex-col gap-1.5">
-                <div className="px-0.5 text-[10px] font-semibold uppercase tracking-wider text-fg-subtle">
-                  {t("rightSidebar.skills")}
-                </div>
+                <h3 className="px-0.5 text-[11px] font-medium text-fg-muted">{t("settings.tabWorkflows")}</h3>
                 {workflows.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-border px-3 py-4 text-center text-[11px] text-fg-subtle">
                     {t("rightSidebar.noSkills")}

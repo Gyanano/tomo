@@ -21,8 +21,6 @@ pub const MAX_BOT_MEMORY_BYTES: usize = 32 * 1024;
 pub const MAX_MEMORY_PROMPT_CHARS: usize = 4096;
 pub const MAX_DISCOVERED_SKILLS: usize = 64;
 pub const MAX_SKILL_FILE_BYTES: usize = 64 * 1024;
-pub const MAX_SKILL_PROMPT_BYTES: usize = 4 * 1024;
-pub const MAX_TOTAL_SKILLS_PROMPT_BYTES: usize = 12 * 1024;
 
 const MEMORY_OPEN_TAG: &str = "<tomo_memory>";
 const MEMORY_CLOSE_TAG: &str = "</tomo_memory>";
@@ -396,6 +394,19 @@ fn resolve_safe_skill_dir(entry: &Path, home: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Folders in the home of the user that a skill asks to write to and may.
+pub(crate) fn runtime_dirs(skill_name: &str, asked: Vec<String>, home: &Path) -> Vec<String> {
+    let mut dirs: Vec<String> = asked.into_iter().filter(|d| sanitize_runtime_writable_dir(d, home).is_some()).collect();
+    // Built-in safe mapping for ego-browser skill runtime dir.
+    if skill_name == "ego-browser"
+        && dirs.is_empty()
+        && (home.join(".ego-browser").is_dir() || binary_exists_on_path_or_local("ego-browser", home))
+    {
+        dirs.push("~/.ego-browser".to_string());
+    }
+    dirs
+}
+
 /// Scans the provided `(source, root_dir)` skill directories in priority order, deduplicating
 /// by `name`, capped at `MAX_DISCOVERED_SKILLS` and `MAX_SKILL_FILE_BYTES` per `SKILL.md`.
 /// The `tomo-` prefix is reserved: only the `"builtin"` root may provide such skills, and built-in
@@ -457,18 +468,7 @@ pub fn discover_local_skills_in_roots(
             if !is_builtin_root {
                 user_skill_count += 1;
             }
-            let mut runtime_writable_dirs: Vec<String> = raw_dirs
-                .into_iter()
-                .filter(|d| sanitize_runtime_writable_dir(d, home).is_some())
-                .collect();
-            // Built-in safe mapping for ego-browser skill runtime dir.
-            if skill_name == "ego-browser"
-                && runtime_writable_dirs.is_empty()
-                && (home.join(".ego-browser").is_dir()
-                    || binary_exists_on_path_or_local("ego-browser", home))
-            {
-                runtime_writable_dirs.push("~/.ego-browser".to_string());
-            }
+            let runtime_writable_dirs = runtime_dirs(&skill_name, raw_dirs, home);
             let canon_path = ade_proto::os::canonicalize(&skill_md).unwrap_or(skill_md);
             out.push(DiscoveredSkill {
                 name: skill_name,
@@ -483,120 +483,34 @@ pub fn discover_local_skills_in_roots(
     out
 }
 
-/// Discovers installed local Agent Skills in priority order. Built-in Tomo skills come first,
-/// then the Bot's own `<bot_workspace>/skills/*/SKILL.md` directory (`"bot"` source) when given.
-pub fn discover_local_skills_for_bot(bot_workspace_dir: Option<&Path>) -> Vec<DiscoveredSkill> {
-    let Some(home_os) = std::env::var_os("HOME").filter(|v| !v.is_empty()) else {
-        return Vec::new();
-    };
-    let home = PathBuf::from(home_os);
-    if !home.is_absolute() {
-        return Vec::new();
-    }
-    let mut roots: Vec<(&str, PathBuf)> = Vec::new();
-    if let Some(dir) = builtin_skills_dir() {
-        roots.push((BUILTIN_SKILL_SOURCE, dir));
-    }
-    if let Some(ws) = bot_workspace_dir {
-        roots.push(("bot", ws.join("skills")));
-    }
-    roots.extend(shared_skill_roots(&home));
-    discover_local_skills_in_roots(&roots, &home)
-}
-
-fn shared_skill_roots(home: &Path) -> [(&'static str, PathBuf); 4] {
+/// Where other tools keep the skills of the user, in the order in which they count.
+pub(crate) fn shared_skill_roots(home: &Path) -> [(&'static str, PathBuf); 3] {
     [
-        ("tomo", home.join(".tomo/skills")),
         ("gemini", home.join(".gemini/config/skills")),
         ("agents", home.join(".agents/skills")),
         ("claude", home.join(".claude/skills")),
     ]
 }
 
-/// Homes of all Bots and every directory skills are loaded from. Whatever is written there
-/// reaches the prompts of later tasks, so turns that must not leave anything behind get these
-/// read-only (v2.2 B18).
+/// What belongs to Tomo and serves several Bots: the skills in the library and the plugins. No turn
+/// may write there, not even one that a Bot reaches through its link.
+pub fn library_dirs(settings_path: &Path) -> Vec<PathBuf> {
+    let mut dirs = crate::server::skills::folders(settings_path);
+    dirs.push(crate::server::plugins::folder(settings_path));
+    dirs
+}
+
+/// Homes of all Bots and every directory skills are loaded from. Whatever is written there reaches
+/// the prompts of later tasks, so turns that must not leave anything behind get these read-only
+/// (v2.2 B18).
 pub fn persistent_bot_dirs(settings_path: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(store) = BotWorkspaceStore::from_settings_path(settings_path) {
-        dirs.push(store.bots_root().to_path_buf());
-        dirs.extend(crate::server::plugins::folders(settings_path));
-    }
+    let homes = BotWorkspaceStore::from_settings_path(settings_path).ok().map(|s| s.bots_root().to_path_buf());
+    let mut dirs: Vec<PathBuf> = homes.into_iter().chain(library_dirs(settings_path)).collect();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|h| h.is_absolute()) {
         dirs.extend(shared_skill_roots(&home).map(|(_, dir)| dir));
         dirs.extend(builtin_skills_dir());
     }
     dirs
-}
-
-/// Discovers installed local Agent Skills in priority order:
-/// 1. `~/.tomo/builtin-skills/*/SKILL.md` (`"builtin"`)
-/// 2. `~/.tomo/skills/*/SKILL.md` (`"tomo"`)
-/// 3. `~/.gemini/config/skills/*/SKILL.md` (`"gemini"`)
-/// 4. `~/.agents/skills/*/SKILL.md` (`"agents"`)
-/// 5. `~/.claude/skills/*/SKILL.md` (`"claude"`)
-pub fn discover_local_skills() -> Vec<DiscoveredSkill> {
-    discover_local_skills_for_bot(None)
-}
-
-/// Resolves enabled bot skills into a bounded `<enabled_skills>` prompt block (4 KiB/skill,
-/// 12 KiB total including wrapper tags — F-18) and returns sanitized absolute
-/// `runtime_writable_dirs` ONLY for skills whose body fit inside the prompt budget.
-pub fn resolve_skills_prompt_and_writable_dirs(
-    enabled_skills: &[String],
-    discovered: &[DiscoveredSkill],
-    home: &Path,
-) -> (String, Vec<PathBuf>) {
-    if enabled_skills.is_empty() || discovered.is_empty() {
-        return (String::new(), Vec::new());
-    }
-    const OPEN: &str = "<enabled_skills>\n";
-    const CLOSE: &str = "</enabled_skills>\n\n";
-    let mut body_out = String::new();
-    let mut writable_dirs: Vec<PathBuf> = Vec::new();
-    let total_body_budget = MAX_TOTAL_SKILLS_PROMPT_BYTES.saturating_sub(OPEN.len() + CLOSE.len());
-
-    for req_name in enabled_skills {
-        // Built-in skills have their own `<tomo_skills>` block and never use this budget.
-        let Some(skill) = discovered
-            .iter()
-            .find(|s| s.name == *req_name && s.source != BUILTIN_SKILL_SOURCE)
-        else {
-            continue;
-        };
-        let remaining = total_body_budget.saturating_sub(body_out.len());
-        let prefix = format!(
-            "<skill name=\"{}\" source=\"{}\" path=\"{}\">\n",
-            skill.name, skill.source, skill.path
-        );
-        let suffix = "\n</skill>\n";
-        let overhead = prefix.len() + suffix.len();
-        if remaining <= overhead {
-            continue;
-        }
-        let body_budget = MAX_SKILL_PROMPT_BYTES.min(remaining - overhead);
-        if let Some(body) = read_regular_file_capped(Path::new(&skill.path), body_budget) {
-            let trimmed_body = body.trim();
-            if !trimmed_body.is_empty() && overhead + trimmed_body.len() <= remaining {
-                body_out.push_str(&prefix);
-                body_out.push_str(trimmed_body);
-                body_out.push_str(suffix);
-                for raw_dir in &skill.runtime_writable_dirs {
-                    if let Some(expanded) = sanitize_runtime_writable_dir(raw_dir, home) {
-                        if !writable_dirs.contains(&expanded) {
-                            writable_dirs.push(expanded);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if body_out.is_empty() {
-        (String::new(), Vec::new())
-    } else {
-        (format!("{OPEN}{body_out}{CLOSE}"), writable_dirs)
-    }
 }
 
 #[cfg(unix)]
@@ -2237,20 +2151,6 @@ mod tests {
 
         let custom = discovered.iter().find(|s| s.name == "custom-tool").unwrap();
         assert_eq!(custom.runtime_writable_dirs, vec!["~/.custom-cache"]);
-
-        let (prompt, dirs) = resolve_skills_prompt_and_writable_dirs(
-            &["ego-browser".to_string(), "custom-tool".to_string()],
-            &discovered,
-            home,
-        );
-        assert!(prompt.contains("<enabled_skills>"));
-        assert!(prompt.contains("name=\"ego-browser\""));
-        assert!(prompt.contains("Use ego-browser skill."));
-        assert!(prompt.contains("</enabled_skills>"));
-        let canon_home = ade_proto::os::canonicalize(home).unwrap();
-        assert!(dirs.contains(&canon_home.join(".ego-browser")));
-        assert!(dirs.contains(&canon_home.join(".custom-cache")));
-        assert!(!dirs.iter().any(|d| d.ends_with(".ssh")));
     }
 
     #[test]

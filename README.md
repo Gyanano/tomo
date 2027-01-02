@@ -73,9 +73,10 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
 - **Connectors**: Sign in to services such as Notion, Linear, Jira, Sentry or Supabase in the settings. One sign-in serves the Bots of every engine, or only the Bots you choose. It stays on your computer, and the AI engines never see it. Bots look things up freely. They publish, share or delete only when you asked for it, and ask you first otherwise.
 - **Mail**: Connect QQ Mail, 163, 126, Gmail, iCloud or another mailbox with its code for apps. Bots find and read mail, save attachments and draft answers. A draft appears in the chat, where you can change it. It leaves only when you choose Send, on the computer or the phone. To give Bots a mailbox of their own, connect AgentMail.
 - **Reading aloud and calls**: Every answer can be read to you for free, by an online voice of Microsoft or fully offline by your system. With a DeepSeek key in the settings you can call a Bot: interrupt it at any time, let it do things and hear the result. When it needs your permission, a card appears on the screen. One click, and the call goes on.
-- **Skills, MCP and tickets**: Switch skills on or off per Bot, connect MCP servers, and look at Linear and GitHub issues.
+- **Skills and MCP**: Add them from a folder, a Git address or the plugins you already have in Claude Code. You see what they would run before they are added. They are kept in one library on your computer, and you turn them on for single Bots or for all of them. Skills work with every engine, MCP servers with Claude Code, Codex and direct APIs.
+- **Tickets**: Look at Linear and GitHub issues.
 - **Schedules**: Let a Bot work daily, weekly or at an interval.
-- **Plugins**: The format is that of Claude Code. Add one from a folder, a Git address or the plugins you already have in Claude Code. Its skills work with every engine, its MCP servers with Claude Code, Codex and direct APIs, for all Bots or only some. You see what it would run before it is installed.
+- **Plugins**: They add pages and features to Tomo. Turn them on or off in the Plugin Hub and choose which Bots have them. Interface Review is built in.
 - **Interface review**: Ask a Bot to review an interface. It hands in suggestions with a before, an after and a reason. Accept or ignore each one, and the accepted ones go back to it as one task.
 - **Goes on without its window**: Closing the window only puts it away. Your Bots go on, the phone still connects, and a notification tells you when something needs you. On a Mac, the Dock icon brings it back and Cmd+Q quits; on Windows, use the icon next to the clock.
 - **Local first**: Chats, memories and tasks stay on your computer. Every task works in a workspace of its own, and on macOS also inside the system sandbox. The Windows version does not include a system sandbox at this time.
@@ -93,7 +94,7 @@ Running 3 to 10 coding agents in parallel usually means drowning in terminal tab
     <td width="50%" align="center">
       <img src="docs/assets/plugins-hub.png" alt="Tomo Plugin Hub" />
       <br />
-      <sub><strong>Plugin Hub</strong>: Switch plugins on or off, choose which Bots have them, and see their skills and servers.</sub>
+      <sub><strong>Plugin Hub</strong>: Switch plugins on or off and choose which Bots have them.</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/assets/ui-review-plugin.png" alt="Tomo Interface Review" />

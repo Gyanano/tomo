@@ -147,7 +147,7 @@ struct CreateBotArgs {
 }
 
 /// The enabled Bots, for a Bot that looks for a teammate.
-pub(super) fn roster(settings: &UserSettings, you: Option<&str>) -> serde_json::Value {
+pub(super) fn roster(settings_path: &std::path::Path, settings: &UserSettings, you: Option<&str>) -> serde_json::Value {
     let bots: Vec<serde_json::Value> = settings
         .bots
         .iter()
@@ -159,7 +159,7 @@ pub(super) fn roster(settings: &UserSettings, you: Option<&str>) -> serde_json::
                 "role": b.role,
                 "driver": b.driver,
                 "model_override": b.model_override,
-                "skills": b.skills,
+                "skills": super::skills::names(settings_path, b),
                 "you": you == Some(b.id.as_str()),
             })
         })

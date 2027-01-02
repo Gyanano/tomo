@@ -804,4 +804,6 @@ pub(crate) async fn run(pool: RepoPool) {
 #[cfg(test)]
 mod plugin_tests;
 #[cfg(test)]
+mod skill_tests;
+#[cfg(test)]
 pub(in crate::server) mod tests;

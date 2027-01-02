@@ -53,8 +53,7 @@ import type {
   UpdateScheduleBody,
   FirstRun,
   InstalledPlugin,
-  PluginContent,
-  PluginOffer,
+  SkillLook,
   Review,
   ReviewVerdict,
   TaskResult,
@@ -1653,30 +1652,8 @@ export function dropBotDraft(token: string | null, id: number): Promise<{ ok: bo
   return deleteJson(`/api/v1/chat/bot-drafts/${id}`, token, null);
 }
 
-export function fetchPlugins(
-  token: string | null,
-): Promise<{ plugins: InstalledPlugin[]; in_claude_code: PluginOffer[] }> {
+export function fetchPlugins(token: string | null): Promise<{ plugins: InstalledPlugin[] }> {
   return getJson("/api/v1/plugins", undefined, token, null);
-}
-
-interface PluginSource {
-  source: string;
-  path: string;
-}
-
-/** Shows what a folder or a Git address would bring along. It installs nothing. */
-export function lookAtPlugin(
-  token: string | null,
-  { source, path }: PluginSource,
-): Promise<{ plugin: PluginContent | null; offers: PluginOffer[]; replaces: boolean }> {
-  return postJson("/api/v1/plugins/look", token, { source, path }, null);
-}
-
-export function installPlugin(
-  token: string | null,
-  { source, path }: PluginSource,
-): Promise<{ name: string }> {
-  return postJson("/api/v1/plugins/install", token, { source, path }, null);
 }
 
 export function changePlugin(
@@ -1687,8 +1664,57 @@ export function changePlugin(
   return putJson(`/api/v1/plugins/${encodeURIComponent(name)}`, token, change, null);
 }
 
-export function removePlugin(token: string | null, name: string): Promise<{ ok: boolean }> {
-  return deleteJson(`/api/v1/plugins/${encodeURIComponent(name)}`, token, null);
+interface SkillSource {
+  source: string;
+  path: string;
+}
+
+/** Shows what a folder or a Git address would bring along. It installs nothing. */
+export function lookAtSkill(
+  token: string | null,
+  { source, path }: SkillSource,
+  fresh = false,
+): Promise<SkillLook> {
+  return postJson("/api/v1/skills/look", token, { source, path, fresh }, null);
+}
+
+/** Puts a source into the library, or a newer version of it, and gives it to a Bot. */
+export function installSkill(
+  token: string | null,
+  { source, path }: SkillSource,
+  bot?: string,
+): Promise<{ id: string }> {
+  return postJson("/api/v1/skills/install", token, { source, path, bot }, null);
+}
+
+const skillUri = (id: string) => `/api/v1/skills/${encodeURIComponent(id)}`;
+
+export function changeSkill(
+  token: string | null,
+  id: string,
+  change: { global?: boolean; approve?: boolean },
+): Promise<{ ok: boolean }> {
+  return putJson(skillUri(id), token, change, null);
+}
+
+export function removeSkill(token: string | null, id: string, data: boolean): Promise<{ ok: boolean }> {
+  return deleteJson(`${skillUri(id)}?data=${data}`, token, null);
+}
+
+/** Opens the folder of a skill, or of what it kept for a Bot. */
+export function openSkillFolder(token: string | null, id: string, bot?: string): Promise<{ ok: boolean }> {
+  return postJson(`${skillUri(id)}/open`, token, { bot }, null);
+}
+
+export type SkillSwitch = "on" | "off" | "copy" | "original" | "library";
+
+export function switchSkill(
+  token: string | null,
+  bot: string,
+  id: string,
+  to: SkillSwitch,
+): Promise<{ id: string }> {
+  return putJson(`/api/v1/bots/${encodeURIComponent(bot)}/skills/${encodeURIComponent(id)}`, token, { to }, null);
 }
 
 export function fetchConnections(token: string | null): Promise<ConnectionsView> {
