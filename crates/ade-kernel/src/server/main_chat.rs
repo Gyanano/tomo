@@ -41,6 +41,8 @@ pub(super) use plans::{plan_for, start_planned, MAX_NOTE_CHARS as MAX_PLAN_NOTE}
 pub(super) use runs::{results_of_run, show_file};
 use runs::{RunStatus, RunView, TaskRun};
 pub(crate) use tools::{main_chat_mcp_route, main_chat_tool_route};
+#[cfg(test)]
+pub(super) use tools::specs_with_plugins;
 
 /// Tasks kept in the index. Older ones that ended move to the archive.
 const MAX_RUNS: usize = 400;

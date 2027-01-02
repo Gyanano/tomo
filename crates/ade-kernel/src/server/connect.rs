@@ -26,7 +26,7 @@ pub(super) use self::drafts::Draft as MailDraft;
 use self::drafts::{Draft, Drafts, Final};
 use self::mail::{Desk, Host, Mailbox, Proxy};
 use self::oauth::{Attempt, Client, Issuer, Need, Problem, Token};
-use super::{generate_session_token, now_ms, team, ApiVendor};
+use super::{generate_session_token, now_ms, team, tool_hints, ApiVendor};
 use crate::multi_repo::RepoPool;
 use crate::settings::UserSettings;
 
@@ -445,7 +445,7 @@ fn in_its_place(asked: &Value, words: &str) -> Response {
             "protocolVersion": asked["params"]["protocolVersion"], "capabilities": { "tools": {} },
             "serverInfo": { "name": "tomo", "version": env!("CARGO_PKG_VERSION") }, "instructions": words,
         }),
-        "tools/list" => json!({ "tools": [{ "name": "why_unavailable", "description": words, "inputSchema": { "type": "object", "properties": {} } }] }),
+        "tools/list" => json!({ "tools": tool_hints::attach(json!([{ "name": "why_unavailable", "description": words, "inputSchema": { "type": "object", "properties": {} } }])) }),
         "tools/call" => json!({ "content": [{ "type": "text", "text": words }], "isError": true }),
         _ => return Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32001, "message": words } })).into_response(),
     };
@@ -553,12 +553,12 @@ pub(crate) async fn pass_on(
 // Mailboxes
 // ---------------------------------------------------------------------------------------------
 
-fn mail_tools() -> Value {
+pub(super) fn mail_tools() -> Value {
     let text = |about: &str| json!({ "type": "string", "description": about });
     let list = |about: &str| json!({ "type": "array", "items": { "type": "string" }, "description": about });
     let folder = text("A name from mail_folders. Without it, the inbox.");
     let id = json!({ "type": "integer", "description": "The id of a mail from search_mail, which counts only in its folder." });
-    json!([
+    tool_hints::attach(json!([
         {
             "name": "search_mail",
             "description": "Lists mails, newest first, with sender, subject, date and whether they are unread. Without words it lists the newest. Looking never marks a mail as read.",
@@ -589,7 +589,7 @@ fn mail_tools() -> Value {
                 "draft": { "type": "integer", "description": "Number of an open draft that this one takes the place of." },
             }, "required": ["body"] },
         },
-    ])
+    ]))
 }
 
 /// Speaks for a mailbox as an MCP server would.

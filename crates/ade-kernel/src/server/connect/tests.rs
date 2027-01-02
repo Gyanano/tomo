@@ -153,6 +153,9 @@ async fn a_service_is_connected_and_its_token_stays_with_tomo() {
     let (specs, pass) = servers(settings, Some("bot-a"), 5, &[]);
     assert_eq!((specs.len(), specs[0].id.as_str()), (1, "notes"));
     assert!(specs[0].url.starts_with("http://127.0.0.1:5/api/v1/internal/connect/") && specs[0].env.is_empty());
+    let path = specs[0].url.split_once("127.0.0.1:5").unwrap().1;
+    let listed = f.call("POST", path, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await.1;
+    assert!(listed["result"]["tools"][0].get("annotations").is_none(), "{listed}");
     assert_eq!(ask(&f, &specs[0].url).await["result"]["content"][0]["text"], "found it");
     assert!(prompt(settings, Some("bot-a"), "claude").contains("Notes"));
     // A server of the user with the same name goes first.
@@ -203,6 +206,11 @@ async fn a_token_is_renewed_in_the_middle_of_a_turn() {
     assert_eq!(met["result"]["protocolVersion"], "2025-06-18", "{met}");
     let tools = f.call("POST", path, json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })).await.1;
     assert!(tools["result"]["tools"][0]["description"].as_str().unwrap().contains("sign in again"), "{tools}");
+    assert_eq!(tools["result"]["tools"][0]["name"], "why_unavailable");
+    assert_eq!(
+        tools["result"]["tools"][0]["annotations"],
+        json!({ "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false })
+    );
     let seen = until(&f, "the note", |v| v["connections"][0]["sign_in_again"] == true).await;
     assert_eq!(seen["connections"].as_array().unwrap().len(), 1);
     assert!(servers(&f.pool.settings_path, Some("bot-a"), 5, &[]).0.is_empty());
