@@ -451,6 +451,11 @@ export function openLogsDir(
   );
 }
 
+/** Writes the logs into one file in the folder for downloads and shows it there. */
+export function exportLogs(token: string | null): Promise<{ path: string }> {
+  return postJson<{ path: string }>("/api/v1/arbiter/logs/export", token, {});
+}
+
 export function fetchLiveDiff(
   attemptId: number,
   signal?: AbortSignal,

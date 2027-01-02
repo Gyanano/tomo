@@ -1,4 +1,5 @@
 import {
+  exportLogs,
   fetchLogsTail,
   listSkills,
   openLogsDir,
@@ -22,6 +23,7 @@ import {
   Brain,
   CaretDown,
   Devices,
+  DownloadSimple,
   FileText,
   FolderOpen,
   GearSix,
@@ -938,6 +940,7 @@ export function SettingsDialog({
   const [logLines, setLogLines] = useState<string[]>([]);
   const [logsDir, setLogsDir] = useState("");
   const [logsLoading, setLogsLoading] = useState(false);
+  const [logsExporting, setLogsExporting] = useState(false);
 
   const trackers: TrackerIntegrationsSettings = useMemo(
     () => ({
@@ -1125,6 +1128,18 @@ export function SettingsDialog({
   const anyBotModelInvalid = (draft.bots ?? []).some(
     (b) => b.driver !== "mock" && !isValidModelIdInput(b.model_override ?? ""),
   );
+
+  const handleExportLogs = async () => {
+    setLogsExporting(true);
+    try {
+      const { path } = await exportLogs(token);
+      toast.success(t("settings.logsExported", { path }));
+    } catch (err) {
+      toast.error(t("settings.logsExportFailed"), { description: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setLogsExporting(false);
+    }
+  };
 
   const handleOpenLogs = async () => {
     setLogsDialogOpen(true);
@@ -1954,6 +1969,15 @@ export function SettingsDialog({
                       <Button
                         variant="outline"
                         size="sm"
+                        disabled={!hasToken || logsExporting}
+                        onClick={() => void handleExportLogs()}
+                      >
+                        <DownloadSimple className="h-3.5 w-3.5" />
+                        {t("settings.exportLogs")}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
                         disabled={!hasToken}
                         onClick={() => void handleOpenLogs()}
                       >
@@ -2706,7 +2730,6 @@ export function SettingsDialog({
                         defaultBin: e.bins[0],
                         own: draft.engine_defaults?.[e.id] ?? { model: "", reasoning_effort: "" },
                         login: e.login,
-                        untested: !e.tested,
                       }}
                       disabled={!canEditServerFields}
                       onOwn={(own) =>

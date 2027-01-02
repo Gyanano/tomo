@@ -56,7 +56,6 @@ export interface CliEngine {
   /** Command with which the user signs in, for an engine that cannot say whether that was done. */
   login?: string;
   /** Nobody tried it out with Tomo yet. */
-  untested?: boolean;
 }
 
 export interface ApiEngine {
@@ -235,7 +234,6 @@ export function CliEngineRow({ engine, disabled, onOwn, onBin, onKeepMcp }: {
     >
       {installed && engine.login && (
         <p className="text-[11px] leading-relaxed text-fg-muted">
-          {engine.untested && <span className="text-status-warn">{t("engines.untested")} </span>}
           {t("engines.signIn", { command: engine.login })}
         </p>
       )}

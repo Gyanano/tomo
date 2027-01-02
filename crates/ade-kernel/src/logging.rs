@@ -12,6 +12,8 @@ use tracing::{Event, Metadata, Subscriber};
 const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_ROTATED_FILES: usize = 5;
 const LOG_FILE_NAME: &str = "tomo.log";
+/// What an export holds at most. A bug report takes files of up to 25 MB.
+const MAX_EXPORT_BYTES: usize = 10 * 1024 * 1024;
 
 static GLOBAL_LOGGER_STATE: OnceLock<()> = OnceLock::new();
 
@@ -242,6 +244,11 @@ pub fn init_tomo_logging(log_dir: &Path) {
     };
     if tracing::subscriber::set_global_default(sub).is_ok() {
         let _ = GLOBAL_LOGGER_STATE.set(());
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            tracing::error!(target: "ade_kernel::panic", "{panic}");
+            before(panic);
+        }));
         tracing::info!(log_dir = %log_dir.display(), "Tomo diagnostics logger initialized");
     }
 }
@@ -264,6 +271,51 @@ pub fn read_recent_log_lines(log_dir: &Path, max_lines: usize) -> Vec<String> {
     ring.into_iter().collect()
 }
 
+/// Hides who the user is: the home folder, addresses of mail and secrets. Others may read an export.
+fn without_person(line: &str, home: &str) -> String {
+    static SECRET: OnceLock<regex_lite::Regex> = OnceLock::new();
+    static MAIL: OnceLock<regex_lite::Regex> = OnceLock::new();
+    let secret = SECRET.get_or_init(|| {
+        regex_lite::Regex::new(r#"(?i)\b(bearer\s+|(?:token|password|passwd|secret|api_?key|authorization)["']?\s*[=:]\s*["']?)[^\s"',;&]{6,}"#).unwrap()
+    });
+    let mail = MAIL.get_or_init(|| regex_lite::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+").unwrap());
+    let mut line = redact_log_secrets(line);
+    if home.len() > 1 {
+        // Rendered for debugging, a path of Windows has its backslashes twice.
+        line = line.replace(&home.replace('\\', "\\\\"), "~").replace(home, "~");
+    }
+    let line = secret.replace_all(&line, "${1}[REDACTED]");
+    mail.replace_all(&line, "[MAIL]").into_owned()
+}
+
+/// Writes the newest lines of all log files into one file that the user can send along with a bug
+/// report, and returns where it is.
+pub fn export_logs(log_dir: &Path, target_dir: &Path, about: &str) -> std::io::Result<PathBuf> {
+    let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap_or_default();
+    let names = std::iter::once(LOG_FILE_NAME.to_string()).chain((1..=MAX_ROTATED_FILES).map(|i| format!("{LOG_FILE_NAME}.{i}")));
+    let (mut kept, mut size) = (Vec::new(), 0);
+    'files: for name in names {
+        let Ok(raw) = fs::read(log_dir.join(name)) else { continue };
+        for line in String::from_utf8_lossy(&raw).lines().rev() {
+            let line = without_person(line, &home);
+            size += line.len() + 1;
+            if size > MAX_EXPORT_BYTES {
+                break 'files;
+            }
+            kept.push(line);
+        }
+    }
+    kept.reverse();
+    let now = format_utc_millis();
+    let stamp: String = now[..19].chars().filter(char::is_ascii_digit).collect();
+    let path = target_dir.join(format!("Tomo-logs-{stamp}.txt"));
+    let mut file = File::create(&path)?;
+    writeln!(file, "{about}\n{now}\n")?;
+    file.write_all(kept.join("\n").as_bytes())?;
+    writeln!(file)?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +329,18 @@ mod tests {
         assert!(!out.contains("lin_api_999999999999"));
         assert!(!out.contains("ghp_abcdef123456"));
         assert_eq!(out.matches("[REDACTED]").count(), 3);
+    }
+
+    #[test]
+    fn an_export_has_all_files_in_order_and_says_nothing_of_the_person() {
+        let (logs, out) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let home = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).unwrap();
+        fs::write(logs.path().join("tomo.log.1"), format!("old repo={home}/shop\n")).unwrap();
+        fs::write(logs.path().join("tomo.log"), "new ann@example.com token=abcdef123456 Bearer xyz987654\n").unwrap();
+        let path = export_logs(logs.path(), out.path(), "Tomo 1.2.3").unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.starts_with("Tomo 1.2.3\n"), "{text}");
+        assert!(text.ends_with("old repo=~/shop\nnew [MAIL] token=[REDACTED] Bearer [REDACTED]\n"), "{text}");
     }
 
     #[test]

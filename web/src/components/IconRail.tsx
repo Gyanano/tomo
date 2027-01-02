@@ -60,7 +60,7 @@ export function IconRail({
   prefs: RailPreferences;
   onPrefs: (prefs: RailPreferences) => void;
   onNavigate: (view: WorkspaceView) => void;
-  /** The review workbench, while it is open or has something to decide. */
+  /** The review workbench, while its plugin is on or has something to decide. */
   review?: { active: boolean; pending: number; onOpen: () => void } | null;
   unread: number;
   theme: ResolvedTheme;

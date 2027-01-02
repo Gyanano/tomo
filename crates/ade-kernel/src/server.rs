@@ -91,7 +91,7 @@ use crate::contracts::{
     MAX_CONTRACT_BYTES,
 };
 use crate::error::KernelError;
-use crate::logging::{default_logs_dir_from_settings, read_recent_log_lines};
+use crate::logging::{default_logs_dir_from_settings, export_logs, read_recent_log_lines};
 use crate::memory::{
     discover_local_skills_for_bot, extract_memory_updates_from_text, format_bot_context_prompt,
     persistent_bot_dirs, resolve_skills_prompt_and_writable_dirs, validate_bot_id, BotMemoryRecord,
@@ -3547,6 +3547,33 @@ async fn open_logs_dir(
         }))),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("failed to open logs dir: {e}"))),
     }
+}
+
+/// Puts the logs as one file into the folder for downloads and shows it there.
+async fn export_logs_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    verify_arbiter_request(&headers, &state)
+        .map_err(|(code, msg)| (code, msg.to_string()))?;
+    let logs_dir = default_logs_dir_from_settings(&state.settings_path);
+    let path = tokio::task::spawn_blocking(move || {
+        let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+        let downloads = home.map(|h| PathBuf::from(h).join("Downloads")).filter(|d| d.is_dir());
+        let about = format!("Tomo {} ({} {})", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH);
+        // The system may keep Tomo out of that folder.
+        match downloads.map(|d| export_logs(&logs_dir, &d, &about)) {
+            Some(Ok(path)) => Ok(path),
+            _ => export_logs(&logs_dir, &logs_dir, &about),
+        }
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("the logs cannot be exported: {e}")))?;
+    if let Err(e) = main_chat::show_file(&path, true) {
+        tracing::warn!("the exported logs cannot be shown: {e}");
+    }
+    Ok(Json(serde_json::json!({ "path": path })))
 }
 
 async fn redetect_settings(
@@ -13284,6 +13311,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/arbiter/trackers/test", post(test_tracker_provider))
         .route("/api/v1/arbiter/logs/tail", get(get_logs_tail))
         .route("/api/v1/arbiter/logs/open", post(open_logs_dir))
+        .route("/api/v1/arbiter/logs/export", post(export_logs_file))
         .route("/api/v1/search", get(global_search))
         .route("/api/v1/arbiter/tasks", post(create_task))
         .route(

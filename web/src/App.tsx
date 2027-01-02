@@ -85,6 +85,7 @@ import {
   updateChatOrganization,
   verifyAndMerge,
   wsReadonlyUrl,
+  fetchPlugins,
 } from "@/lib/api";
 import { isBusyKey } from "@/lib/busy";
 import {
@@ -2797,6 +2798,16 @@ export function App() {
   }, [handleSelectView, rail.autoHide]);
   const reviewing = activeView === "plugins" && reviewOpen;
   const openReviews = chatState?.reviews ?? [];
+  // A plugin with a page of its own has its place in the rail as long as it is switched on.
+  const [reviewOn, setReviewOn] = useState(false);
+  const refreshPlugins = useCallback(() => {
+    if (!token) return;
+    fetchPlugins(token).then(
+      ({ plugins }) => setReviewOn(plugins.some((p) => p.view === "review" && p.enabled)),
+      () => undefined,
+    );
+  }, [token]);
+  useEffect(refreshPlugins, [refreshPlugins]);
   const reviews = useReviews(token, reviewing, JSON.stringify(openReviews));
 
   const sidebarElement = (
@@ -3601,7 +3612,7 @@ export function App() {
                 }
               }}
               review={
-                reviewing || openReviews.length > 0
+                reviewOn || reviewing || openReviews.length > 0
                   ? {
                       active: reviewing,
                       pending: reviewing && reviews.reviews ? reviews.pending : openReviews.reduce((sum, r) => sum + r.pending, 0),
@@ -3621,7 +3632,7 @@ export function App() {
                 bots={getEnabledBots(settings)}
                 onOpenReview={openReview}
                 onOpenConnectors={() => openSettings("connectors")}
-                onChanged={() => void refreshChatState()}
+                onChanged={() => { refreshPlugins(); void refreshChatState(); }}
               />
             )}
             {activeView === "plugins" && !reviewing ? null : isDesktop ? (
