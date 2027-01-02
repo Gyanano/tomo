@@ -116,7 +116,8 @@ impl Rings {
             // words last was read.
             let (Some(before), Some(newest)) = (before, newest) else { continue };
             let of_task = newest["runs"].as_array().into_iter().flatten().filter_map(Value::as_u64).any(|r| waiting.contains(&r));
-            if id > before && !seen && !scene.at_desk && !of_task {
+            let heard = newest["spoken"] == true;
+            if id > before && !seen && !scene.at_desk && !of_task && !heard {
                 // A failed answer names no Bot.
                 let title = name_of(text(newest, "bot_id")).or_else(|| name_of(chat.trim_start_matches("bot:")))
                     .unwrap_or_else(|| scene.name.to_string());
@@ -224,6 +225,20 @@ mod tests {
         world.tasks["open"][0]["updated_at_ms"] = json!(2);
         world.chat["messages"].as_array_mut().unwrap().push(json!({ "id": 9, "role": "bot", "bot_id": "a", "content": "有个问题等你", "runs": [7] }));
         assert!(world.look(&mut rings, false).is_empty());
+    }
+
+    #[test]
+    fn what_was_heard_in_a_call_rings_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rings = Rings::open(dir.path(), true);
+        let mut world = World::new();
+        world.says(1, "user", "在吗");
+        world.look(&mut rings, false);
+        world.says(2, "bot", "听得见。");
+        world.chat["messages"][1]["spoken"] = json!(true);
+        assert!(world.look(&mut rings, false).is_empty());
+        world.says(3, "bot", "做好了");
+        assert_eq!(world.look(&mut rings, false).len(), 1);
     }
 
     #[test]

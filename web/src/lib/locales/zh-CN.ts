@@ -17,8 +17,6 @@ export const zhCN: Messages = {
   "call.unmute": "取消静音",
   "call.muted": "已静音",
   "call.end": "挂断",
-  "call.notification": "与 {bot} 通话中",
-  "call.tap": "有个操作要你点一下",
   "call.command": "在这台电脑上运行命令",
   "call.merge": "检查并合入任务改动",
   "call.keepChanges": "拒绝后保留改动，可在任务页重新处理。",

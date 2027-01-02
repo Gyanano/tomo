@@ -294,6 +294,9 @@ pub struct ChatMessage {
     /// The page shows it word by word when it is new.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub typed: bool,
+    /// It was said in a call, so nobody has to be told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spoken: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<ChatCard>,
 }
@@ -1134,6 +1137,7 @@ impl ChatStore {
             origin: None,
             device: None,
             typed: false,
+            spoken: false,
             cards: Vec::new(),
         };
         self.data

@@ -373,6 +373,7 @@ mod tests {
             origin: None,
             device: None,
             typed: false,
+            spoken: false,
             cards: Vec::new(),
         }
     }

@@ -242,6 +242,8 @@ async fn the_computer_tells_what_a_bot_said_until_the_user_answers() {
     assert!(desk::rings(&f.pool).await.is_empty());
     add(ChatRole::Bot, "开始做了。", vec![7]).await;
     assert!(desk::rings(&f.pool).await.is_empty(), "the task itself is told about");
+    calls::record(&f.pool, "bot:bot-a", ChatRole::Bot, "听得见。").await.unwrap();
+    assert!(desk::rings(&f.pool).await.is_empty(), "the user heard it in the call");
 }
 
 #[tokio::test]

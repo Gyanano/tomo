@@ -24,6 +24,9 @@ pub(in crate::server) async fn record(
     let store = main.chat(&mut data, channel).map_err(internal)?;
     let message =
         store.append_message(channel.into(), role, id, name, text.into(), now_ms(), None, vec![], vec![], false);
+    if let Some(kept) = store.get_message_mut(message.id) {
+        kept.spoken = true;
+    }
     store.save().map_err(internal)?;
     main.changed();
     Ok(message.id)

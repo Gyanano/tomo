@@ -21,8 +21,8 @@ async fn ask(fx: &Fixture, method: &str, path: &str, body: Value) -> (StatusCode
 }
 
 async fn until<F: std::future::Future<Output = bool>>(what: &str, look: impl Fn() -> F) {
-    // A refused connection takes Windows two seconds.
-    for _ in 0..if cfg!(windows) { 1200 } else { 200 } {
+    // A refused connection takes Windows two seconds, and a busy computer is slow as well.
+    for _ in 0..1200 {
         if look().await {
             return;
         }

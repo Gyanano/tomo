@@ -2,7 +2,6 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { Microphone, MicrophoneSlash, PhoneDisconnect } from "@phosphor-icons/react";
 import { CallApproval } from "./CallApproval";
 import type { Approval } from "@/lib/callApproval";
-import { notifyCall } from "@/lib/desktop";
 import { BotAvatar } from "./BotAvatar";
 import { callError } from "./CallSettings";
 import { Button } from "@/components/ui/button";
@@ -26,12 +25,10 @@ function Timer() {
 }
 
 /** A call as a window of its own, or floating over the page where there are no windows. */
-export function CallPanel({ bot, token, away, floating, onReturn, onHandled, onEnd }: {
+export function CallPanel({ bot, token, floating, onHandled, onEnd }: {
   bot: BotProfile;
   token: string | null;
-  away: boolean;
   floating?: boolean;
-  onReturn: () => void;
   onHandled: () => void;
   onEnd: () => void;
 }) {
@@ -45,15 +42,6 @@ export function CallPanel({ bot, token, away, floating, onReturn, onHandled, onE
   /** Why the call is over. */
   const [over, setOver] = useState("");
   const captions = useRef<HTMLDivElement>(null);
-  const approval = useEffectEvent((next: Approval | null) => {
-    setRequest(next);
-    if (next && (away || document.hidden || !document.hasFocus())) {
-      const session = call.current;
-      void notifyCall(t("call.notification", { bot: bot.name }), t("call.tap"), () => {
-        if (call.current === session) onReturn();
-      }).catch(() => {});
-    }
-  });
   const error = useEffectEvent((code: string) => {
     if (code === "no_speech") return toast.info(t("call.again"));
     setRequest(null);
@@ -78,7 +66,7 @@ export function CallPanel({ bot, token, away, floating, onReturn, onHandled, onE
         if (role === "user") setUser(text);
         else setReply((current) => current + text);
       },
-      approval,
+      approval: setRequest,
       error,
       ended,
     });

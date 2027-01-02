@@ -21,6 +21,8 @@ pub struct Ring {
     /// Stays the same for the same thing, so that it is told once.
     pub key: String,
     pub about: About,
+    /// The Bot it is about.
+    pub bot: String,
     pub title: String,
     pub text: String,
 }
@@ -59,7 +61,8 @@ pub async fn rings(pool: &RepoPool) -> Vec<Ring> {
         if reason.starts_with("quota") || task["ordered_by"].is_string() {
             continue;
         }
-        let bot = name(task["bot_id"].as_str().unwrap_or_default());
+        let bot_id = task["bot_id"].as_str().unwrap_or_default();
+        let bot = name(bot_id);
         let ask = &task["ask"];
         let question = ask["question"].as_str().unwrap_or_default();
         let what = match reason {
@@ -74,6 +77,7 @@ pub async fn rings(pool: &RepoPool) -> Vec<Ring> {
         rings.push(Ring {
             key: format!("need:{}:{}:{reason}:{question}", task["id"], task["updated_at_ms"]),
             about: About::Needs,
+            bot: bot_id.to_string(),
             title: if english { format!("{bot} needs you") } else { format!("{bot}需要你") },
             text: if reason == "question" && !ask["command"].is_string() { what } else { format!("{what}: {title}") },
         });
@@ -85,18 +89,19 @@ pub async fn rings(pool: &RepoPool) -> Vec<Ring> {
             _ => continue,
         };
         let key = format!("end:{}:{}", run.id, run.attempt_id);
-        rings.push(Ring { key, about: About::Ended, title, text: run.title.clone() });
+        rings.push(Ring { key, about: About::Ended, bot: run.bot_id.clone(), title, text: run.title.clone() });
     }
     for (channel, all) in &state.chat.messages {
         let Some(last) = all.last().filter(|m| m.role != ChatRole::User) else { continue };
         let failed = matches!(last.system_event, Some(ChatSystemEvent::TurnFailed { .. }));
         // The task itself was told about already.
-        if (last.system_event.is_some() && !failed) || !last.runs.is_empty() {
+        if (last.system_event.is_some() && !failed) || !last.runs.is_empty() || last.spoken {
             continue;
         }
-        let bot = last.bot_id.as_deref().or(channel.strip_prefix("bot:")).map_or_else(|| last.author_name.clone(), name);
+        let bot_id = last.bot_id.as_deref().or(channel.strip_prefix("bot:"));
+        let bot = bot_id.map_or_else(|| last.author_name.clone(), name);
         let text = if failed { say("这次回答出错了", "The answer failed") } else { short(&last.words()) };
-        rings.push(Ring { key: format!("said:{channel}:{}", last.id), about: About::Said, title: bot, text });
+        rings.push(Ring { key: format!("said:{channel}:{}", last.id), about: About::Said, bot: bot_id.unwrap_or_default().to_string(), title: bot, text });
     }
     rings
 }

@@ -12,7 +12,6 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-notify-rust = "4.19.1"
 ade-kernel = { path = "../../crates/ade-kernel", features = ["server"] }
 ade-workspace = { path = "../../crates/ade-workspace" }
 ade-harness = { path = "../../crates/ade-harness" }
@@ -25,6 +24,12 @@ tracing = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSBundle", "NSError", "NSString", "NSUUID"] }
+objc2-user-notifications = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

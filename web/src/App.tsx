@@ -3578,13 +3578,6 @@ export function App() {
                 floating
                 bot={calling}
                 token={token}
-                away={activeView !== "chat" || activeChannelId !== `bot:${calling.id}` || !!activeRunId || settingsOpen}
-                onReturn={() => {
-                  setSettingsOpen(false);
-                  setPaletteOpen(false);
-                  setResult(null);
-                  handleSelectChannel(`bot:${calling.id}`);
-                }}
                 onHandled={() => { void refreshChatState(); scheduleRefresh(); }}
                 onEnd={() => setCalling(null)}
               />

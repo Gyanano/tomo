@@ -15,8 +15,6 @@ export const en = {
   "call.unmute": "Unmute",
   "call.muted": "Muted",
   "call.end": "Hang up",
-  "call.notification": "On a call with {bot}",
-  "call.tap": "Tap to review a pending action.",
   "call.command": "Run a command on this computer",
   "call.merge": "Check and merge task changes",
   "call.keepChanges": "Rejecting keeps the changes for review on the task page.",

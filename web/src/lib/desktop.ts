@@ -117,22 +117,6 @@ export async function onCallClosed(closed: () => void): Promise<() => void> {
   return listen("call:closed", closed);
 }
 
-export async function notifyCall(title: string, body: string, onClick: () => void) {
-  if (isTauriRuntime()) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    if (await invoke<boolean>("notify_call", { title, body })) onClick();
-  } else if ("Notification" in window &&
-    (Notification.permission === "granted" ||
-      (Notification.permission === "default" && await Notification.requestPermission() === "granted"))) {
-    const note = new Notification(title, { body });
-    note.onclick = () => {
-      note.close();
-      window.focus();
-      onClick();
-    };
-  }
-}
-
 export async function sendDesktopNotification(
   title: string,
   body: string,

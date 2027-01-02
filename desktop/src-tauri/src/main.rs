@@ -1475,42 +1475,14 @@ fn end_call(app: AppHandle) {
     }
 }
 
-// Only a click on this notification should navigate, not a later ordinary window focus.
-#[tauri::command]
-async fn notify_call(app: AppHandle, window: tauri::WebviewWindow, title: String, body: String) -> bool {
-    tauri::async_runtime::spawn_blocking(move || {
-        use notify_rust::{Notification, NotificationResponse};
-        let mut note = Notification::new();
-        note.summary(&title).body(&body);
-        #[cfg(target_os = "macos")]
-        let _ = notify_rust::set_application(&app.config().identifier);
-        #[cfg(windows)]
-        note.app_id(&app.config().identifier);
-        #[cfg(target_os = "linux")]
-        note.action("default", &title);
-        let Ok(handle) = note.show() else { return false };
-        let mut clicked = false;
-        let _ = handle.wait_for_response(|response: &NotificationResponse| {
-            clicked = matches!(response, NotificationResponse::Default | NotificationResponse::Action(_));
-        });
-        if clicked {
-            let _ = window.unminimize();
-            let _ = window.set_focus();
-        }
-        clicked
-    })
-    .await
-    .unwrap_or(false)
-}
-
 #[tauri::command]
 fn send_desktop_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
     notify(&app, title, body)
 }
 
-/// Tells the user what needs them, what ended and, while the window is away, what a Bot said.
+/// Tells the user what needs them, what ended and what a Bot said, while they work in another app.
 async fn watch_for_news(app: AppHandle, pool: RepoPool) {
-    use ade_kernel::server::desk::{self, About};
+    use ade_kernel::server::desk;
     let mut changes = desk::changes(&pool);
     let mut seen: BTreeSet<String> = desk::rings(&pool).await.into_iter().map(|r| r.key).collect();
     loop {
@@ -1529,10 +1501,12 @@ async fn watch_for_news(app: AppHandle, pool: RepoPool) {
         }
         let window = app.get_webview_window("main");
         let focused = window.as_ref().is_some_and(|w| w.is_focused().unwrap_or(false));
-        let away = window.as_ref().is_none_or(|w| !w.is_visible().unwrap_or(false) || w.is_minimized().unwrap_or(false));
         let now: BTreeSet<String> = rings.iter().map(|r| r.key.clone()).collect();
+        // Who talks to a Bot hears what it says, and sees on the window of the call what it needs.
+        let calling = app.get_webview_window(CALL).and_then(|w| w.url().ok());
+        let calling = calling.as_ref().and_then(|u| u.fragment()?.strip_prefix("call="));
         for ring in rings.into_iter().filter(|r| !seen.contains(&r.key)) {
-            if !focused && (away || ring.about != About::Said) {
+            if !focused && calling != Some(ring.bot.as_str()) {
                 if let Err(e) = notify(&app, ring.title, ring.text) {
                     tracing::warn!("a notification was not shown: {e}");
                 }
@@ -1547,21 +1521,7 @@ fn notify(#[allow(unused_variables)] app: &AppHandle, title: String, body: Strin
     let safe_body: String = body.chars().take(320).collect();
     #[cfg(target_os = "macos")]
     {
-        std::thread::spawn(move || {
-            let _ = std::process::Command::new("/usr/bin/osascript")
-                .args([
-                    "-e",
-                    "on run argv",
-                    "-e",
-                    "display notification (item 2 of argv) with title (item 1 of argv)",
-                    "-e",
-                    "end run",
-                    "--",
-                    &safe_title,
-                    &safe_body,
-                ])
-                .status();
-        });
+        banner::show(app, &safe_title, &safe_body);
     }
     #[cfg(windows)]
     {
@@ -1570,6 +1530,79 @@ fn notify(#[allow(unused_variables)] app: &AppHandle, title: String, body: Strin
         note.show().map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Notifications under the name and with the icon of Tomo. The system asks the user once.
+#[cfg(target_os = "macos")]
+mod banner {
+    use std::sync::OnceLock;
+
+    use block2::RcBlock;
+    use objc2::rc::Retained;
+    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{define_class, msg_send, AnyThread, DefinedClass};
+    use objc2_foundation::{NSBundle, NSError, NSString, NSUUID};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationRequest, UNNotificationResponse,
+        UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    };
+    use tauri::AppHandle;
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "TomoBannerClicks"]
+        #[ivars = AppHandle]
+        struct Clicks;
+
+        unsafe impl NSObjectProtocol for Clicks {}
+
+        unsafe impl UNUserNotificationCenterDelegate for Clicks {
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn clicked(&self, _: &UNUserNotificationCenter, _: &UNNotificationResponse, done: &block2::DynBlock<dyn Fn()>) {
+                super::show_window(self.ivars());
+                done.call(());
+            }
+        }
+    );
+
+    /// A program outside of an app bundle has no notifications, and asking for them would end it.
+    fn center(app: &AppHandle) -> Option<Retained<UNUserNotificationCenter>> {
+        static READY: OnceLock<()> = OnceLock::new();
+        NSBundle::mainBundle().bundleIdentifier()?;
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        READY.get_or_init(|| {
+            let clicks = Clicks::alloc().set_ivars(app.clone());
+            let clicks: Retained<Clicks> = unsafe { msg_send![super(clicks), init] };
+            center.setDelegate(Some(ProtocolObject::from_ref(&*clicks)));
+            // The center does not keep it, and it is needed as long as Tomo runs.
+            std::mem::forget(clicks);
+        });
+        Some(center)
+    }
+
+    /// Hears of clicks on notifications of an earlier run too.
+    pub fn listen(app: &AppHandle) {
+        let _ = center(app);
+    }
+
+    pub fn show(app: &AppHandle, title: &str, body: &str) {
+        let Some(center) = center(app) else { return };
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(title));
+        content.setBody(&NSString::from_str(body));
+        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSUUID::new().UUIDString(), &content, None);
+        // Asks the user the first time, and answers at once after that.
+        let asked = RcBlock::new(move |allowed: Bool, error: *mut NSError| {
+            if let Some(error) = unsafe { error.as_ref() } {
+                tracing::warn!("notifications are not available: {}", error.localizedDescription());
+            }
+            if allowed.as_bool() {
+                UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request, None);
+            }
+        });
+        let wants = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
+        center.requestAuthorizationWithOptions_completionHandler(wants, &asked);
+    }
 }
 
 /// macOS starts GUI apps with a minimal `PATH`, and Windows keeps an old one until the next sign-in.
@@ -1686,6 +1719,8 @@ fn main() {
             let is_exiting = is_exiting.clone();
             move |_app| {
                 let app = _app.handle().clone();
+                #[cfg(target_os = "macos")]
+                banner::listen(&app);
                 #[cfg(windows)]
                 tray::add(_app.handle())?;
                 let server_state = server_state.clone();
@@ -1727,7 +1762,6 @@ fn main() {
             open_external_link,
             open_call,
             end_call,
-            notify_call,
             send_desktop_notification
         ])
         .build(tauri::generate_context!())

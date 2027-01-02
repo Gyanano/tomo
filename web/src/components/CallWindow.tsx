@@ -33,7 +33,7 @@ export function CallWindow({ botId }: { botId: string }) {
   return (
     <div className="h-full w-full bg-bg-surface">
       {call ? (
-        <CallPanel bot={call.bot} token={call.token} away={false} onReturn={() => undefined} onHandled={() => undefined} onEnd={() => void endCall()} />
+        <CallPanel bot={call.bot} token={call.token} onHandled={() => undefined} onEnd={() => void endCall()} />
       ) : (
         <p role="status" data-tauri-drag-region className="flex h-full items-center justify-center text-xs text-fg-muted">{t("call.connecting")}</p>
       )}
