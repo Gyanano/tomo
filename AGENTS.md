@@ -67,15 +67,16 @@
 1. **官方组件白名单**：所有交互与结构组件必须来自 `https://ui.shadcn.com/docs/components`（落地于 `web/src/components/ui/*`）及官方 shadcn AI Elements（落地于 `web/src/components/ai/*`）。
 2. **严禁原生交互控件裸写**：业务与插件代码（`web/src/App.tsx`、`web/src/components/*.tsx`）中**严格禁止**直接编写 `<button>`、`<input>`、`<textarea>`、`<select>`、`<dialog>`、`<progress>`、`<details>`、`<summary>`；统一使用 `Button`、`Input`、`Textarea`、`Select`、`Checkbox`、`Switch`、`Slider`、`Dialog`、`Sheet`、`Progress`、`Accordion`、`Collapsible`、`Avatar`、`Sidebar` 等官方组件。
    - 唯一例外：隐藏的文件上传触发器 `<input type="file" ... />` 必须附带 `/* shadcn-file-input */` 注释并仅由官方 `Button` 点击触发。
-3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 45 处组合实现：
+3. **无对应原生组件时的组合与报备规则**：若需求在 `ui.shadcn.com/docs/components` 中没有独立组件，**严禁自创全新基础控件**，必须仅使用现有官方组件组合实现，并明确向用户说明。当前已报备的 46 处组合实现：
    - **手机通话页 `CallPage`（头像、状态、字幕、静音、免提、挂断和授权二次确认）**：由官方 `Avatar` + `Button` + `AlertDialog` 组合实现，复用通话授权卡 `CallApproval`；
    - **通话识别设置 `CallRecognition`（本机或云端、下载进度、取消和续传）**：由官方 `Select` + `Label` + `Button` + `Progress` + `Alert` + `Skeleton` 组合实现；
    - **电脑通话授权卡 `CallApproval`（命令、合入、邮件草稿，逐个显示）**：由官方 `Card` + `ScrollArea` + `Button` + `Skeleton` 组合实现。只有点击才走已有授权接口；
    - **电脑通话窗口 `CallPanel`（Bot 头像、通话状态、时长、字幕、静音、挂断）**：由官方 `Card` + `Avatar` + `Button` 组合实现。App 里是独立的置顶小窗 `CallWindow`，浏览器里悬浮在页面上；
    - **语音通话设置 `CallSettings`（平台、共用模型密钥、音色、测试）**：由官方 `Select` + `Label` + `Input` + `Button` + `Alert` 组合实现，试听复用朗读的 Web Audio 播放器；
    - **朗读 `ReadAloud`（电脑和手机的消息按钮、音色选择、试听、自动朗读）**：由官方 `Button` + `Select` + `Label` + `Switch` 组合实现，播放使用 Web Audio；
-   - **界面审阅工作台 `ReviewWorkbench`（建议列表、前后并排、拖动分界线对比、采纳和忽略、聊天里的提示卡）**：由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `ScrollArea` + `DropdownMenu` + `Button` + `Skeleton` + `Tooltip` 组合实现，放在主界面共用的 `Resizable` 左栏和主区域里；
-   - **插件中心 `PluginHubView`（Tomo 自己的插件、开关、给谁用）**：由官方 `Card` + `Collapsible` + `Switch` + `ToggleGroup` + `Badge` + `Button` + `Skeleton` 组合实现；
+   - **界面审阅工作台 `ReviewWorkbench`（建议列表、前后并排、拖动分界线对比、采纳和忽略、聊天里的提示卡）**：内置插件的页面，由官方 `Slider` + `Card` + `Badge` + `ToggleGroup` + `ScrollArea` + `DropdownMenu` + `Button` + `Skeleton` + `Tooltip` 组合实现，放在主界面共用的 `Resizable` 左栏和主区域里；
+   - **插件中心 `PluginHubView`（Tomo 自己的插件、开关、给谁用、查看和确认权限、是否在侧边栏显示、没有加载的原因）**：由官方 `Card` + `Collapsible` + `Switch` + `ToggleGroup` + `Dialog` + `DropdownMenu` + `Input` + `Badge` + `Button` + `Skeleton` 组合实现；
+   - **插件页面 `PluginFrame`（标题栏、重新加载、加载中、被 Tomo 关闭的页面）**：由官方 `Button` + `Tooltip` + `Skeleton` 组合实现，插件自己的页面放在沙箱 `iframe` 里；
    - **技能列表 `SkillList`（Bot 的技能页 `BotSkills` 和设置里的本地仓库 `SkillsPane`：开关、全局、给谁用、内容明细、更新、复制、删除）**：由官方 `Card` + `Collapsible` + `Switch` + `ToggleGroup` + `DropdownMenu` + `AlertDialog` + `Checkbox` + `Alert` + `Input` + `Badge` + `Button` + `Label` + `Skeleton` 组合实现；
    - **添加技能 `AddSkill`（来源、内容确认、更新确认）**：由官方 `Dialog` + `Alert` + `Input` + `Button` 组合实现；
    - **最左侧 Orca 风格极简图标导航栏**：由官方 `Sidebar` (`collapsible="icon"`) + `Tooltip` + `Button` + `DropdownMenu` + `Separator` + `Badge` 组合实现；
@@ -113,13 +114,17 @@
    - **邮件草稿 `MailDraftCard`（收件人、正文、附件、修改、发送、不发，电脑和手机共用）**：由官方 `Card` + `Input` + `Textarea` + `Button` 组合实现。Bot 只能写草稿，发送只由用户点击；手机上要点两次；
    - **按项目的推送开关 `PushProjects`**：由官方 `Switch` + `Label` 组合实现；
    - **头像上传蒙版 `AvatarVeil`（毛玻璃、进度圆圈、从中间消融）**：覆盖在已报备的头像上，由纯展示元素和不可交互的内联 SVG 组成。
-4. **本地严格安全策略**：保持零 `innerHTML` / `dangerouslySetInnerHTML`、零外部 CDN/图片源（CSP `img-src 'self' data:`，仅允许内置头像与经魔数校验的本地上传头像）。维护者已同意放宽一处：`frame-src` 和 `media-src` 允许 `http://127.0.0.1:*`，只用于预览任务成果。
+4. **本地严格安全策略**：保持零 `innerHTML` / `dangerouslySetInnerHTML`、零外部 CDN/图片源（CSP `img-src 'self' data:`，仅允许内置头像与经魔数校验的本地上传头像）。维护者已同意放宽一处：`frame-src` 和 `media-src` 允许 `http://127.0.0.1:*`，只用于预览任务成果和显示插件页面。
+5. **插件页面的例外（维护者已同意）**：插件的页面在沙箱 `iframe` 里运行，和 Tomo 的页面不同源，所以不要求使用 shadcn 组件。
+   - 插件页面不能联网，也拿不到内核的令牌。它只能通过 `window.tomo` 请求 `plugin_api.rs` 里的方法，内核逐次检查权限。
+   - 随 Tomo 提供的插件（`crates/ade-kernel/builtin-plugins`）和页面接口（`crates/ade-kernel/plugin-host`）仍然不得使用 `innerHTML` 和外部网址，由 `lint:shadcn` 检查。
+   - 改动插件页面的隔离方式后，应当用 `scripts/plugin-check.py` 在 macOS 和 Windows 的 App 里各检查一次。Windows 门禁会自动检查。
 
 ## 五、全局 Lint 与形式化回归门禁
 
 本仓库在前端、跨语言协议、桌面 CSP 与形式化资产各层启用自动化门禁，统一入口为 `scripts/lint-all.sh` 并通过 `.githooks/` 自动触发：
 
-1. **UI 与严格 CSP 门禁（`pnpm --dir web run lint:shadcn`）**：校验 `web/src/components/ui/*` 官方白名单、零裸写原生交互控件、零 `innerHTML`、零外部 URL、零 `blob:` / `URL.createObjectURL`。
+1. **UI 与严格 CSP 门禁（`pnpm --dir web run lint:shadcn`）**：校验 `web/src/components/ui/*` 官方白名单、零裸写原生交互控件、零 `innerHTML`、零外部 URL、零 `blob:` / `URL.createObjectURL`。内置插件和插件页面接口的文件也检查 `innerHTML` 和外部 URL。
 2. **中英双语门禁（`pnpm --dir web run lint:i18n`）**：强制 `en`、`zh-CN` 精确 2 文件并在 `SUPPORTED_LOCALES` 注册；校验零重复键、零空翻译、键集合与 `{var}` 插值占位符 100% 对齐、零破折号（`—`）、`t("...")` 字面量引用，并拦截业务 JSX 中裸写的硬编码 CJK 文案。
 3. **架构与前后端契约门禁（`node scripts/lint-contracts.mjs`）**：校验 `crates/` 严格 6 crate 与依赖隔离、`KernelCommand` ↔ `ArbiterCommandBody` 字段必填性一致、`tauri.conf.json` CSP 安全红线、嵌入前端 `dist` 产物存在性及新鲜度（`--strict` 下 `web/src` 新于 `dist` 直接拦截）。
 4. **TypeScript 类型门禁（`pnpm --dir web run typecheck`）**：`tsc --noEmit` 零错误。

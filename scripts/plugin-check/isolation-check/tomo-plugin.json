@@ -1,0 +1,11 @@
+{
+  "manifestVersion": 1,
+  "id": "isolation-check",
+  "name": "Isolation check",
+  "description": "Tries every way out of its frame. None may work.",
+  "version": "1.0.0",
+  "engines": { "tomo": ">=0.1.1" },
+  "contributes": {
+    "panels": [{ "id": "check", "title": "Isolation check", "icon": "bug", "entry": "index.html", "placement": "page" }]
+  }
+}

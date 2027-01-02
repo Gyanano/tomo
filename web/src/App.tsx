@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import { MotionConfig, motion } from "motion/react";
 import {
@@ -85,7 +86,6 @@ import {
   updateChatOrganization,
   verifyAndMerge,
   wsReadonlyUrl,
-  fetchPlugins,
 } from "@/lib/api";
 import { isBusyKey } from "@/lib/busy";
 import {
@@ -192,8 +192,9 @@ import { ScheduleView, useSchedule } from "@/components/ScheduleView";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { usePreferences } from "@/lib/preferences";
 import { collectTaskIntents } from "@/lib/taskIntents";
-import { ReviewDetail, ReviewList } from "@/components/ReviewWorkbench";
-import { useReviews } from "@/lib/reviews";
+import { ReviewWorkbench, type NativePageProps } from "@/components/ReviewWorkbench";
+import { PluginFrame } from "@/components/PluginFrame";
+import { pagesOf, usePlugins, type PluginPage } from "@/lib/plugins";
 import { PluginHubView } from "@/components/PluginHubView";
 import { InboxView, useActivity } from "@/components/InboxView";
 import { BoardView } from "@/components/BoardView";
@@ -278,6 +279,11 @@ function homeChannel(
   return first ? `bot:${first.id}` : "";
 }
 
+/** Pages of plugins that are part of the app itself. All others run in a frame of their own. */
+const NATIVE_PAGES: Record<string, (props: NativePageProps) => ReactNode> = {
+  review: ReviewWorkbench,
+};
+
 export function App() {
   const { t, locale, languageSetting, setLanguageSetting } = useI18n();
   const isTauri = useMemo(() => isTauriRuntime(), []);
@@ -336,8 +342,8 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] =
     useState<SettingsTab>("general");
-  /** The review workbench instead of the list of plugins. */
-  const [reviewOpen, setReviewOpen] = useState(false);
+  /** Page of a plugin instead of the list of plugins. */
+  const [pluginPage, setPluginPage] = useState<string | null>(null);
   const [activeBotModal, setActiveBotModal] = useState<
     "create" | "templates" | null
   >(null);
@@ -2786,29 +2792,27 @@ export function App() {
       : null;
 
   const openPluginHub = useCallback(() => {
-    setReviewOpen(false);
+    setPluginPage(null);
     handleSelectView("plugins");
   }, [handleSelectView]);
-  const openReview = useCallback(() => {
-    setReviewOpen(true);
+  const plugins = usePlugins(token);
+  const pluginPages = useMemo(
+    () => plugins.plugins.filter((p) => p.enabled).flatMap((p) => pagesOf(t, p)),
+    [plugins.plugins, t],
+  );
+  const openPluginPage = useCallback((page: PluginPage) => {
+    setPluginPage(page.key);
     setResult(null);
     setInspectorOpen(false);
     handleSelectView("plugins");
-    if (getIsDesktop() && !rail.autoHide) setSidebarOpen(true);
-  }, [handleSelectView, rail.autoHide]);
-  const reviewing = activeView === "plugins" && reviewOpen;
-  const openReviews = chatState?.reviews ?? [];
-  // A plugin with a page of its own has its place in the rail as long as it is switched on.
-  const [reviewOn, setReviewOn] = useState(false);
-  const refreshPlugins = useCallback(() => {
-    if (!token) return;
-    fetchPlugins(token).then(
-      ({ plugins }) => setReviewOn(plugins.some((p) => p.view === "review" && p.enabled)),
-      () => undefined,
-    );
-  }, [token]);
-  useEffect(refreshPlugins, [refreshPlugins]);
-  const reviews = useReviews(token, reviewing, JSON.stringify(openReviews));
+  }, [handleSelectView]);
+  const openPlugin = (id: string) => {
+    const page = pluginPages.find((p) => p.plugin.id === id);
+    if (page) openPluginPage(page);
+  };
+  // A plugin that was switched off takes its page with it.
+  const openedPage = activeView === "plugins" ? pluginPages.find((p) => p.key === pluginPage) : undefined;
+  const NativePage = openedPage && NATIVE_PAGES[openedPage.panel.native];
 
   const sidebarElement = (
     <Sidebar
@@ -2946,19 +2950,6 @@ export function App() {
     />
   );
 
-  // The workbench uses the same places as the chats, so its list behaves like every other one.
-  const leftElement = reviewing ? (
-    <ReviewList
-      reviews={reviews}
-      bots={getAvailableBots(settings)}
-      onPicked={() => {
-        if (!isDesktop || rail.autoHide) setSidebarOpen(false);
-      }}
-    />
-  ) : (
-    sidebarElement
-  );
-
   // Keep the stream mounted across channel changes. Drafts also survive view changes.
   const activeContentKey =
     activeView === "chat"
@@ -2971,29 +2962,20 @@ export function App() {
             : `thread-${selectedWorkItemId}`
           : activeView;
 
-  const centerElement = reviewing ? (
-    <ReviewDetail
-      reviews={reviews}
-      bots={getAvailableBots(settings)}
-      token={token}
-      hasToken={hasToken}
-      onSent={(review) => handleSelectChannel(review.channel_id)}
-      leading={
-        !sidebarOpen && !drawsTitlebar ? (
-          <Tip label={t("sidebar.expand")} side="bottom">
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              onClick={() => setSidebarOpen(true)}
-              aria-label={t("sidebar.expand")}
-            >
-              <SidebarSimple className="h-4 w-4" />
-            </Button>
-          </Tip>
-        ) : null
-      }
-    />
-  ) : (
+  const expandSidebar = !sidebarOpen && !drawsTitlebar ? (
+    <Tip label={t("sidebar.expand")} side="bottom">
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        onClick={() => setSidebarOpen(true)}
+        aria-label={t("sidebar.expand")}
+      >
+        <SidebarSimple className="h-4 w-4" />
+      </Button>
+    </Tip>
+  ) : null;
+
+  const centerElement = (
     <main
       onClick={() => {
         if (rail.autoHide && isDesktop && sidebarOpen) setSidebarOpen(false);
@@ -3330,7 +3312,7 @@ export function App() {
                   </div>
                 )
               }
-              onOpenReview={openReview}
+              onOpenReview={() => openPlugin("ui-review")}
               onCreateBotFromDraft={(draft) => {
                 openCreateBotModal({
                   name: draft.name,
@@ -3508,6 +3490,94 @@ export function App() {
     </Dialog>
   );
 
+  /** The places of the page: the list at the left, the main part, and what opens at the right. */
+  const layout: NativePageProps["layout"] = (left, main) =>
+    isDesktop ? (
+      <ResizablePanelGroup className="flex-1" orientation="horizontal">
+        <ResizableSidePanel
+          id="sidebar"
+          side="left"
+          open={sidebarOpen}
+          onOpenChange={setSidebarOpen}
+          width={260}
+          minWidth={210}
+          maxWidth={380}
+        >
+          {left}
+        </ResizableSidePanel>
+
+        <ResizablePanel id="main" minSize="360px">
+          {main}
+        </ResizablePanel>
+
+        <ResizableSidePanel
+          id="inspector"
+          side="right"
+          open={inspectorOpen && !farAway && !result}
+          onOpenChange={setInspectorOpen}
+          width={380}
+          minWidth={300}
+          maxWidth={580}
+        >
+          {inspectorElement}
+        </ResizableSidePanel>
+        <ResizableSidePanel
+          id="result"
+          side="right"
+          open={result !== null}
+          onOpenChange={(open) => !open && setResult(null)}
+          width={480}
+          minWidth={340}
+          maxWidth={960}
+        >
+          {resultElement}
+        </ResizableSidePanel>
+      </ResizablePanelGroup>
+    ) : (
+      <>
+        {main}
+
+        <Sheet open={sidebarOpen} onOpenChange={setSidebarOpen}>
+          <SheetContent side="left" className="w-[260px] p-0">
+            <SheetTitle className="sr-only">
+              {t("sidebar.primaryViews")}
+            </SheetTitle>
+            <SheetDescription className="sr-only">
+              {t("sidebar.brand")}
+            </SheetDescription>
+            {left}
+          </SheetContent>
+        </Sheet>
+
+        <Sheet open={inspectorOpen && !farAway} onOpenChange={setInspectorOpen}>
+          <SheetContent
+            side="right"
+            className="w-[min(380px,100vw)] p-0"
+          >
+            <SheetTitle className="sr-only">
+              {t("inspector.title")}
+            </SheetTitle>
+            <SheetDescription className="sr-only">
+              {t("inspector.tabDiff")}
+            </SheetDescription>
+            {inspectorElement}
+          </SheetContent>
+        </Sheet>
+
+        <Sheet open={result !== null} onOpenChange={(open) => !open && setResult(null)}>
+          <SheetContent
+            side="right"
+            className="w-[min(520px,100vw)] p-0"
+            onOpenAutoFocus={(e) => e.preventDefault()}
+          >
+            <SheetTitle className="sr-only">{t("results.title")}</SheetTitle>
+            <SheetDescription className="sr-only">{t("results.show")}</SheetDescription>
+            {resultElement}
+          </SheetContent>
+        </Sheet>
+      </>
+    );
+
   return (
     <MotionConfig reducedMotion="user">
       <ResultsContext.Provider value={results}>
@@ -3612,113 +3682,44 @@ export function App() {
                   handleSelectView(view);
                 }
               }}
-              review={
-                reviewOn || reviewing || openReviews.length > 0
-                  ? {
-                      active: reviewing,
-                      pending: reviewing && reviews.reviews ? reviews.pending : openReviews.reduce((sum, r) => sum + r.pending, 0),
-                      onOpen: openReview,
-                    }
-                  : null
-              }
+              plugins={pluginPages}
+              openPlugin={openedPage?.key ?? null}
+              waiting={chatState?.waiting ?? {}}
+              onOpenPlugin={(page) => {
+                if (page === openedPage) setSidebarOpen((open) => !open);
+                else openPluginPage(page);
+              }}
               unread={pendingHumanCount}
               theme={resolvedTheme}
               onTheme={handleToggleTheme}
               onSettings={() => openSettings("general")}
             />
-            {activeView === "plugins" && !reviewing && (
+            {activeView !== "plugins" ? (
+              layout(sidebarElement, centerElement)
+            ) : NativePage ? (
+              <NativePage
+                token={token}
+                hasToken={hasToken}
+                bots={getAvailableBots(settings)}
+                version={JSON.stringify(chatState?.reviews)}
+                leading={expandSidebar}
+                layout={layout}
+                onPicked={() => {
+                  if (!isDesktop || rail.autoHide) setSidebarOpen(false);
+                }}
+                onOpenChannel={handleSelectChannel}
+              />
+            ) : openedPage ? (
+              <PluginFrame key={openedPage.key} page={openedPage} token={token} />
+            ) : (
               <PluginHubView
                 token={token}
                 hasToken={hasToken}
                 bots={getEnabledBots(settings)}
-                onOpenReview={openReview}
-                onChanged={() => { refreshPlugins(); void refreshChatState(); }}
+                plugins={plugins}
+                onOpen={openPlugin}
+                onChanged={() => void refreshChatState()}
               />
-            )}
-            {activeView === "plugins" && !reviewing ? null : isDesktop ? (
-              <ResizablePanelGroup className="flex-1" orientation="horizontal">
-                <ResizableSidePanel
-                  id="sidebar"
-                  side="left"
-                  open={sidebarOpen}
-                  onOpenChange={setSidebarOpen}
-                  width={260}
-                  minWidth={210}
-                  maxWidth={380}
-                >
-                  {leftElement}
-                </ResizableSidePanel>
-
-                <ResizablePanel id="main" minSize="360px">
-                  {centerElement}
-                </ResizablePanel>
-
-                <ResizableSidePanel
-                  id="inspector"
-                  side="right"
-                  open={inspectorOpen && !farAway && !result}
-                  onOpenChange={setInspectorOpen}
-                  width={380}
-                  minWidth={300}
-                  maxWidth={580}
-                >
-                  {inspectorElement}
-                </ResizableSidePanel>
-                <ResizableSidePanel
-                  id="result"
-                  side="right"
-                  open={result !== null}
-                  onOpenChange={(open) => !open && setResult(null)}
-                  width={480}
-                  minWidth={340}
-                  maxWidth={960}
-                >
-                  {resultElement}
-                </ResizableSidePanel>
-              </ResizablePanelGroup>
-            ) : (
-              <>
-                {centerElement}
-
-                <Sheet open={sidebarOpen} onOpenChange={setSidebarOpen}>
-                  <SheetContent side="left" className="w-[260px] p-0">
-                    <SheetTitle className="sr-only">
-                      {t("sidebar.primaryViews")}
-                    </SheetTitle>
-                    <SheetDescription className="sr-only">
-                      {t("sidebar.brand")}
-                    </SheetDescription>
-                    {leftElement}
-                  </SheetContent>
-                </Sheet>
-
-                <Sheet open={inspectorOpen && !farAway} onOpenChange={setInspectorOpen}>
-                  <SheetContent
-                    side="right"
-                    className="w-[min(380px,100vw)] p-0"
-                  >
-                    <SheetTitle className="sr-only">
-                      {t("inspector.title")}
-                    </SheetTitle>
-                    <SheetDescription className="sr-only">
-                      {t("inspector.tabDiff")}
-                    </SheetDescription>
-                    {inspectorElement}
-                  </SheetContent>
-                </Sheet>
-
-                <Sheet open={result !== null} onOpenChange={(open) => !open && setResult(null)}>
-                  <SheetContent
-                    side="right"
-                    className="w-[min(520px,100vw)] p-0"
-                    onOpenAutoFocus={(e) => e.preventDefault()}
-                  >
-                    <SheetTitle className="sr-only">{t("results.title")}</SheetTitle>
-                    <SheetDescription className="sr-only">{t("results.show")}</SheetDescription>
-                    {resultElement}
-                  </SheetContent>
-                </Sheet>
-              </>
             )}
             </div>
 
@@ -3737,7 +3738,8 @@ export function App() {
                 if (view === "plugins") openPluginHub();
                 else handleSelectView(view);
               }}
-              onOpenReview={openReview}
+              plugins={pluginPages}
+              onOpenPlugin={openPluginPage}
               onSelectBot={(botId) => handleSelectChannel(`bot:${botId}`)}
               onSelectSearchHit={(hit: GlobalSearchHit) => {
                 if (hit.kind === "work_item" && hit.work_item_id) {

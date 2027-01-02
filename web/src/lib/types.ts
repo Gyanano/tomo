@@ -1098,11 +1098,41 @@ export interface SkillLook {
 
 /** A plugin of Tomo itself. */
 export interface InstalledPlugin {
+  id: string;
   name: string;
-  view: "review" | string;
+  description: string;
+  version: string;
+  /** It comes with Tomo. */
+  builtin: boolean;
+  panels: PluginPanel[];
+  /** Names of the tools that it gives to Bots. */
+  tools: string[];
+  /** How many skills it gives to Bots. */
+  skills: number;
+  /** What its pages may ask for, such as `tasks:read`. */
+  capabilities: string[];
+  /** All that the user agrees to when they switch it on. */
+  grants: string[];
   enabled: boolean;
+  /** It wants more than the user agreed to, and is off until they do. */
+  asks: boolean;
+  sidebar: boolean;
   /** Bots that have it. Empty means all. */
   bots: string[];
+}
+
+export interface PluginPanel {
+  id: string;
+  title: string;
+  icon: string;
+  /** Name of a page that is part of the app itself. Empty for all others. */
+  native: string;
+}
+
+/** A folder that Tomo cannot use as a plugin. */
+export interface BrokenPlugin {
+  id: string;
+  problem: { code: "manifest" | "newer_tomo"; detail: string };
 }
 
 /** A service that the user signed in to, for the Bots. */
@@ -1399,6 +1429,8 @@ export interface ChatStateResponse {
   bot_drafts?: BotDraft[];
   mail_drafts?: MailDraft[];
   reviews?: OpenReview[];
+  /** How much waits for the user in each plugin. */
+  waiting?: Record<string, number>;
   bot_proposals?: BotProposalRecord[];
   /** Last message ID excluded from each channel's context by `/new` or `/clear`. */
   channel_context_floor?: Record<string, number>;

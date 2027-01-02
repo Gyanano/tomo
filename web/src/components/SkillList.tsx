@@ -15,7 +15,7 @@ import { BUILTIN_SKILL_SOURCE } from "@/lib/bots";
 import { useI18n } from "@/lib/i18n";
 import type { BotProfile, Connection, DiscoveredSkill, McpServerEntry, SkillLook, SkillsResponse, SkillUnit } from "@/lib/types";
 import { cn } from "@/lib/utils";
-import { AddSkill, SkillContents, words, type SkillSource } from "@/components/AddSkill";
+import { AddSkill, SkillContents, skillProblem, words, type SkillSource } from "@/components/AddSkill";
 import { useConnections } from "@/components/ConnectorsPane";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -60,7 +60,7 @@ function useSkills(token: string | null, bot?: BotProfile) {
       setFound(await listSkills(undefined, token, botId));
       setProblem("");
     } catch (err) {
-      setProblem(words(err));
+      setProblem(skillProblem(t, err));
     }
   }, [token, botId]);
   useEffect(() => {
@@ -77,7 +77,7 @@ function useSkills(token: string | null, bot?: BotProfile) {
     try {
       await work();
     } catch (err) {
-      toast.error(t("skills.failed"), { description: words(err) });
+      toast.error(t("skills.failed"), { description: skillProblem(t, err) });
     }
     changed();
     setBusy(false);

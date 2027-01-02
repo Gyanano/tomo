@@ -372,6 +372,32 @@ try:
     server("PUT", f"/api/v1/bots/{bot['id']}/skills/drinks", {"to": "off"})
     check("a skill that is off is gone", "没有" in server.say("看技能"))
 
+    nothing = server("POST", "/api/v1/skills/look", {"source": str(BIN), "path": ""})
+    check("a folder without skills is refused with a code", "no_skill_here" in str(nothing), str(nothing))
+
+    page = HOME / "plugins" / "jar"
+    page.mkdir(parents=True)
+    (page / "index.html").write_text("<p>a jar</p>", "utf-8")
+    (page / "tomo-plugin.json").write_text(json.dumps({
+        "manifestVersion": 1, "id": "jar", "name": "Jar", "description": "Keeps things", "version": "1.0.0",
+        "engines": {"tomo": ">=0.1.1"}, "capabilities": ["bots:read"],
+        "contributes": {"panels": [{"id": "jar", "title": "Jar", "icon": "table", "entry": "index.html", "placement": "page"}]},
+    }), "utf-8")
+    def jar():
+        return next((p for p in server("GET", "/api/v1/plugins")["plugins"] if p["id"] == "jar"), {})
+    def call(method, **params):
+        return server("POST", "/api/v1/plugins/jar/call", {"method": method, "params": params})
+    fresh = jar()
+    unasked = server("PUT", "/api/v1/plugins/jar", {"enabled": True})
+    check("a plugin waits for the user to agree", (fresh.get("enabled"), fresh.get("asks"), unasked.get("error")) == (False, True, 409), f"{fresh} {unasked}")
+    server("PUT", "/api/v1/plugins/jar", {"enabled": True, "approve": ["bots:read"]})
+    opened = server("POST", "/api/v1/plugins/jar/page", {"panel": "jar"})
+    if check("its page opens on an address of its own", str(opened.get("url")).startswith("http://127.0.0.1:") and not opened["url"].startswith(server.base + "/"), str(opened)):
+        served = OPENER.open(opened["url"], timeout=10)
+        check("the page connects only to its own files", "connect-src 'self';" in served.headers["content-security-policy"] and b"a jar" in served.read(), served.headers["content-security-policy"])
+    call("storage.set", key="tea", value="绿茶")
+    check("a plugin does only what it asked for", "result" in call("bots.list") and "not_permitted" in str(call("tasks.list")), str(call("tasks.list")))
+
     # Its tokens last so short that every call needs a new one.
     notes = Service(lasts=30)
     before = server.say("看笔记")
@@ -461,6 +487,8 @@ try:
         kept = [i["verdict"] for i in server("GET", "/api/v1/reviews")["reviews"][0]["items"]]
         check("the accepted ones become a task of the Bot", sent.get("started") is True and bool(took) and took["status"] == "done" and kept == ["sent", "ignored"], f"{sent} {kept} {took}"[:500])
 
+    # The Bot reports on that task by itself. Let it finish, so that its report is not taken for the next answer.
+    until(lambda: (m := server.state()["messages"][CHANNEL]) and "按建议改好了" in m[-1]["content"] and not server.state()["live"].get(CHANNEL), 20)
     said = server.say("出卡片")
     asked = [m for m in server.state()["messages"][CHANNEL] if m.get("cards")]
     check("a Bot shows a card, and a wrong one comes back to it", bool(asked) and "错的退回" in said, said[:300])
@@ -552,6 +580,7 @@ try:
     card = server.state()["runs"].get(str(RESULT.split("=")[1]), {})
     check("so is its card", card.get("checked") is True and len(card.get("files", [])) == 2, str(card)[:300])
     check("the result is still there after a restart", look(server("GET", RESULT)) == wanted)
+    check("a plugin finds its data after a restart", jar().get("enabled") and call("storage.get", key="tea") == {"result": "绿茶"}, str(call("storage.get", key="tea")))
     answer = server.say("你还在吗")
     check("Tomo starts again after a hard end", "你还在吗" in answer, answer[-60:])
     server.say(f"停任务〔{server.last_run()['id']}〕")

@@ -15,7 +15,6 @@ import {
   Kanban,
   Moon,
   Plus,
-  Columns,
   PuzzlePiece,
   SquaresFour,
   StopCircle,
@@ -30,6 +29,7 @@ import type {
   ViewsSnapshot,
 } from "@/lib/types";
 import type { WorkspaceView } from "@/components/IconRail";
+import type { PluginPage } from "@/lib/plugins";
 import { isAttemptAbortable, type ThreadSummary } from "@/lib/selectors";
 import { useI18n } from "@/lib/i18n";
 import { stripMarkdown } from "@/lib/markdown";
@@ -59,7 +59,8 @@ interface CommandPaletteProps {
   isTauri?: boolean;
   onOpenRepo?: () => void;
   onSelectView: (view: WorkspaceView) => void;
-  onOpenReview: () => void;
+  plugins: PluginPage[];
+  onOpenPlugin: (page: PluginPage) => void;
   onSelectBot?: (botId: string) => void;
   onSelectSearchHit?: (hit: GlobalSearchHit) => void;
   onSelectThread: (workItemId: number) => void;
@@ -89,7 +90,8 @@ export function CommandPalette({
   isTauri = false,
   onOpenRepo,
   onSelectView,
-  onOpenReview,
+  plugins,
+  onOpenPlugin,
   onSelectBot,
   onSelectSearchHit,
   onSelectThread,
@@ -326,12 +328,16 @@ export function CommandPalette({
               </CommandItem>
             </CommandGroup>
 
-            <CommandGroup heading={t("palette.groupPlugins")}>
-              <CommandItem onSelect={() => run(onOpenReview)}>
-                <Columns className="h-3.5 w-3.5" />
-                {t("review.name")}
-              </CommandItem>
-            </CommandGroup>
+            {plugins.length > 0 && (
+              <CommandGroup heading={t("palette.groupPlugins")}>
+                {plugins.map((page) => (
+                  <CommandItem key={page.key} value={`${page.label} ${page.key}`} onSelect={() => run(() => onOpenPlugin(page))}>
+                    <page.Icon className="h-3.5 w-3.5" />
+                    {page.label}
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
 
             {threads.length > 0 && (
               <CommandGroup heading={t("palette.groupThreads")}>

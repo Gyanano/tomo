@@ -117,6 +117,7 @@ jobs:
           Start-Process $setup /S -Wait
           $exe = "$env:LOCALAPPDATA\Tomo\Tomo.exe"
           Get-ChildItem (Split-Path $exe) | Format-Table Name, Length
+          python scripts/plugin-check.py prepare "$HOME\.tomo"
           Start-Process $exe
           Start-Sleep 20
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -146,7 +147,16 @@ jobs:
           Shot main
           Press "^k"
           Shot palette
-          Press "{ESC}"
+          # The page of a plugin tries every way out of its frame.
+          $watch = Start-Process python -ArgumentList "-u", "scripts/plugin-check.py", "watch", "$HOME\.tomo" -PassThru -NoNewWindow -RedirectStandardOutput watch.txt -RedirectStandardError watch-errors.txt
+          Start-Sleep 3
+          Press "Isolation"
+          Press "{ENTER}"
+          Shot plugin
+          $watch | Wait-Process -Timeout 90 -ErrorAction SilentlyContinue
+          Shot plugin-closed
+          Get-Content watch.txt, watch-errors.txt
+          if (-not (Select-String -Quiet "ok: the page did not get out" watch.txt)) { throw "the page of a plugin got out, or the check did not run" }
           Press "^,"
           Shot settings
           Start-Process $exe

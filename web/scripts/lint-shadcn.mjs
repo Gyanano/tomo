@@ -190,6 +190,28 @@ if (fs.existsSync(lockPath)) {
   }
 }
 
+// 3. Pages of the plugins that come with Tomo run in a frame without these components. They keep
+// the same line: no HTML from strings, no address outside.
+const repoRoot = path.resolve(webRoot, "..");
+const pageFiles = [];
+function walkPages(dir) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkPages(full);
+    else if (/\.(html|css|m?js)$/.test(entry.name)) pageFiles.push(full);
+  }
+}
+walkPages(path.join(repoRoot, "crates/ade-kernel/builtin-plugins"));
+walkPages(path.join(repoRoot, "crates/ade-kernel/plugin-host"));
+for (const file of pageFiles) {
+  const rel = path.relative(repoRoot, file).replace(/\\/g, "/");
+  fs.readFileSync(file, "utf8").split(/\r?\n/).forEach((line, idx) => {
+    if (DANGEROUS_HTML_RE.test(line)) errors.push(`[csp] ${rel}:${idx + 1}: forbidden DOM sink (${line.trim()})`);
+    if (EXTERNAL_URL_RE.test(line)) errors.push(`[external-url] ${rel}:${idx + 1}: external URL in a page of Tomo's own plugins (${line.trim()})`);
+  });
+}
+
 if (errors.length > 0) {
   console.error(`lint:shadcn FAILED (${errors.length} violation(s)):`);
   for (const e of errors) console.error("  " + e);
@@ -197,5 +219,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `lint:shadcn PASSED (${files.length} source files checked, 0 violations)`,
+  `lint:shadcn PASSED (${files.length + pageFiles.length} source files checked, 0 violations)`,
 );

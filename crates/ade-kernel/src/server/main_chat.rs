@@ -38,7 +38,7 @@ use crate::multi_repo::RepoPool;
 
 pub(crate) use runs::{start_scheduled_task, use_file};
 pub(super) use plans::{plan_for, start_planned, MAX_NOTE_CHARS as MAX_PLAN_NOTE};
-pub(super) use runs::{results_of_run, show_file};
+pub(super) use runs::{results_of_run, show_file, task_for_plugins, tasks_for_plugins};
 use runs::{RunStatus, RunView, TaskRun};
 pub(crate) use tools::{main_chat_mcp_route, main_chat_tool_route};
 #[cfg(test)]
@@ -348,6 +348,8 @@ struct MainChatState {
     plans: BTreeMap<u64, plans::Plan>,
     /// Suggestions of Bots that wait for the user.
     reviews: Vec<super::reviews::Open>,
+    /// What waits for the user in the plugins, by plugin.
+    waiting: BTreeMap<&'static str, usize>,
     bot_drafts: Vec<first_run::BotDraft>,
     /// Mails that Bots wrote and that only the user sends.
     mail_drafts: Vec<super::connect::MailDraft>,
@@ -443,7 +445,8 @@ async fn state_of(pool: &RepoPool) -> MainChatState {
         true => super::reviews::open(&pool.settings_path),
         false => Vec::new(),
     };
-    MainChatState { chat, live, queued, runs, plans: data.index.plans.clone(), reviews, bot_drafts: data.index.bot_drafts.clone(), mail_drafts: super::connect::open_drafts(&pool.settings_path) }
+    let pending = reviews.iter().map(|r| r.pending).sum();
+    MainChatState { chat, live, queued, runs, plans: data.index.plans.clone(), reviews, bot_drafts: data.index.bot_drafts.clone(), mail_drafts: super::connect::open_drafts(&pool.settings_path), waiting: [(super::plugins::REVIEW, pending)].into() }
 }
 
 /// What the app shows: the chats here and those of the paired devices.

@@ -17,7 +17,7 @@ import { fetchReviewPicture } from "@/lib/api";
 import { formatRelativeTime } from "@/lib/humanize";
 import { useI18n, type TranslationKey } from "@/lib/i18n";
 import { toDataUrl } from "@/lib/results";
-import type { Picked, Reviews } from "@/lib/reviews";
+import { useReviews, type Picked, type Reviews } from "@/lib/reviews";
 import type { BotProfile, OpenReview, Review, ReviewSide, ReviewVerdict } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { BotAvatar } from "@/components/BotAvatar";
@@ -62,8 +62,33 @@ export function ReviewNotice({ review, onOpen }: { review: OpenReview; onOpen: (
   );
 }
 
+/** What the app gives to a page of a plugin that is part of the app itself. */
+export interface NativePageProps {
+  token: string | null;
+  hasToken: boolean;
+  bots: BotProfile[];
+  /** Changes whenever there can be something new. */
+  version: string;
+  /** Button that opens the left side when it is hidden. */
+  leading: ReactNode;
+  /** The places of the chats: the list at the left, and the rest. */
+  layout: (left: ReactNode, main: ReactNode) => ReactNode;
+  /** The user picked something at the left. */
+  onPicked: () => void;
+  onOpenChannel: (channelId: string) => void;
+}
+
+/** The plugin for reviews of an interface. */
+export function ReviewWorkbench({ token, hasToken, bots, version, leading, layout, onPicked, onOpenChannel }: NativePageProps) {
+  const reviews = useReviews(token, version);
+  return layout(
+    <ReviewList reviews={reviews} bots={bots} onPicked={onPicked} />,
+    <ReviewDetail {...{ reviews, bots, token, hasToken, leading }} onSent={(review) => onOpenChannel(review.channel_id)} />,
+  );
+}
+
 /** Left side of the workbench: every review with its suggestions. */
-export function ReviewList({ reviews, bots, onPicked }: {
+function ReviewList({ reviews, bots, onPicked }: {
   reviews: Reviews;
   bots: BotProfile[];
   onPicked: () => void;
@@ -216,7 +241,7 @@ function Curtain({ before, after }: { before: string; after: string }) {
 }
 
 /** Right side of the workbench: one suggestion with its before and after. */
-export function ReviewDetail({ reviews, bots, token, hasToken, leading, onSent }: {
+function ReviewDetail({ reviews, bots, token, hasToken, leading, onSent }: {
   reviews: Reviews;
   bots: BotProfile[];
   token: string | null;

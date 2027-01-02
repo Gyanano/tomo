@@ -11,6 +11,7 @@ const WATCH_EVERY: Duration = Duration::from_secs(2);
 const MAX_REPORT_CHARS: usize = 8_000;
 const MAX_PLAIN_REPORT_CHARS: usize = 1_500;
 const MAX_OPEN_TASKS: usize = 12;
+const MAX_PLUGIN_TASKS: usize = 1_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1154,4 +1155,36 @@ mod tests {
         assert_eq!(after("conflict9"), ("review".into(), "review12".into()));
         assert_eq!(after(""), ("review".into(), "review12".into()));
     }
+}
+
+/// A task as a plugin sees it.
+fn for_plugins(run: &TaskRun) -> serde_json::Value {
+    serde_json::json!({
+        "id": format!("t{}", run.id), "title": run.title, "status": run.status, "merged": run.merged,
+        "project": run.project, "bot_id": run.lead_bot_id,
+        "created_at_ms": run.created_at_ms, "updated_at_ms": run.updated_at_ms.max(run.created_at_ms),
+    })
+}
+
+/// Tasks on this computer, the newest first, without those that are only planned.
+async fn here(pool: &RepoPool) -> Vec<TaskRun> {
+    let mut all = history::archived(&pool.main_chats.dir);
+    all.extend(pool.main_chats.data.lock().await.index.runs.values().cloned());
+    all.retain(|r| r.far.is_none());
+    all.sort_by_key(|r| std::cmp::Reverse((r.created_at_ms, r.id)));
+    all.dedup_by_key(|r| r.id);
+    all
+}
+
+pub(in crate::server) async fn tasks_for_plugins(pool: &RepoPool) -> Vec<serde_json::Value> {
+    here(pool).await.iter().take(MAX_PLUGIN_TASKS).map(for_plugins).collect()
+}
+
+/// One task with the closing words of its Bot.
+pub(in crate::server) async fn task_for_plugins(pool: &RepoPool, id: &str) -> Option<serde_json::Value> {
+    let id: u64 = id.strip_prefix('t')?.parse().ok()?;
+    let run = here(pool).await.into_iter().find(|r| r.id == id)?;
+    let mut task = for_plugins(&run);
+    task["result"] = results::read(&parcels_of(&pool.settings_path), &run.result_key()).words.into();
+    Some(task)
 }

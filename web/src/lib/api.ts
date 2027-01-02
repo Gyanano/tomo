@@ -52,6 +52,7 @@ import type {
   UpdateChatOrganizationBody,
   UpdateScheduleBody,
   FirstRun,
+  BrokenPlugin,
   InstalledPlugin,
   SkillLook,
   Review,
@@ -1652,16 +1653,26 @@ export function dropBotDraft(token: string | null, id: number): Promise<{ ok: bo
   return deleteJson(`/api/v1/chat/bot-drafts/${id}`, token, null);
 }
 
-export function fetchPlugins(token: string | null): Promise<{ plugins: InstalledPlugin[] }> {
+export function fetchPlugins(token: string | null): Promise<{ plugins: (InstalledPlugin | BrokenPlugin)[] }> {
   return getJson("/api/v1/plugins", undefined, token, null);
 }
 
 export function changePlugin(
   token: string | null,
-  name: string,
-  change: { enabled?: boolean; bots?: string[] },
+  id: string,
+  change: { enabled?: boolean; sidebar?: boolean; bots?: string[]; approve?: string[] },
 ): Promise<{ ok: boolean }> {
-  return putJson(`/api/v1/plugins/${encodeURIComponent(name)}`, token, change, null);
+  return putJson(`/api/v1/plugins/${encodeURIComponent(id)}`, token, change, null);
+}
+
+/** Opens a page of a plugin on a port of its own. */
+export function openPluginPage(token: string | null, id: string, panel: string): Promise<{ url: string; methods: string[] }> {
+  return postJson(`/api/v1/plugins/${encodeURIComponent(id)}/page`, token, { panel }, null);
+}
+
+/** Passes on what a page of a plugin asks for. The kernel decides whether it gets it. */
+export function callPlugin(token: string | null, id: string, method: string, params: unknown): Promise<{ result: unknown }> {
+  return postJson(`/api/v1/plugins/${encodeURIComponent(id)}/call`, token, { method, params }, null);
 }
 
 interface SkillSource {

@@ -496,7 +496,7 @@ pub(crate) fn shared_skill_roots(home: &Path) -> [(&'static str, PathBuf); 3] {
 /// may write there, not even one that a Bot reaches through its link.
 pub fn library_dirs(settings_path: &Path) -> Vec<PathBuf> {
     let mut dirs = crate::server::skills::folders(settings_path);
-    dirs.push(crate::server::plugins::folder(settings_path));
+    dirs.extend(crate::server::plugins::folders(settings_path));
     dirs
 }
 

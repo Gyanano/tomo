@@ -2,7 +2,6 @@ import {
   Bell,
   CalendarDots,
   ChatCircleDots,
-  Columns,
   DotsThree,
   GearSix,
   ListChecks,
@@ -12,8 +11,10 @@ import {
 } from "@phosphor-icons/react";
 import type { AppView, ResolvedTheme } from "@/lib/types";
 import { useI18n } from "@/lib/i18n";
+import type { PluginPage } from "@/lib/plugins";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { Separator } from "./ui/separator";
 import {
   Sidebar,
   SidebarContent,
@@ -26,6 +27,7 @@ import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
+  DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
@@ -45,12 +47,29 @@ export type RailPreferences = {
   autoHide: boolean;
 };
 
+/** Pages of plugins that get an icon. The others are in the menu below them. */
+const MAX_PLUGINS = 5;
+
+function Waiting({ count }: { count: number }) {
+  return (
+    <Badge
+      variant="warn"
+      className="absolute -right-0.5 top-0 h-3.5 min-w-[14px] justify-center rounded-full border-sidebar bg-status-warn px-0.5 py-0 text-[9px] leading-none text-black tabular-nums"
+    >
+      {count > 99 ? "99+" : count}
+    </Badge>
+  );
+}
+
 export function IconRail({
   view,
   prefs,
   onPrefs,
   onNavigate,
-  review = null,
+  plugins,
+  openPlugin,
+  waiting,
+  onOpenPlugin,
   unread,
   theme,
   onTheme,
@@ -60,8 +79,12 @@ export function IconRail({
   prefs: RailPreferences;
   onPrefs: (prefs: RailPreferences) => void;
   onNavigate: (view: WorkspaceView) => void;
-  /** The review workbench, while its plugin is on or has something to decide. */
-  review?: { active: boolean; pending: number; onOpen: () => void } | null;
+  plugins: PluginPage[];
+  /** Key of the page that is open. */
+  openPlugin: string | null;
+  /** How much waits for the user, by plugin. */
+  waiting: Record<string, number>;
+  onOpenPlugin: (page: PluginPage) => void;
   unread: number;
   theme: ResolvedTheme;
   onTheme: () => void;
@@ -79,6 +102,35 @@ export function IconRail({
     theme === "dark" ? "sidebar.switchToLight" : "sidebar.switchToDark",
   );
   const ThemeIcon = theme === "dark" ? Sun : Moon;
+  const pages = plugins.filter((p) => p.pinned || p.key === openPlugin);
+  const entry = ([id, Icon, label]: (typeof items)[number]) => {
+    if ((id === "schedule" || id === "plugins") && !prefs[id]) return null;
+    const active =
+      id === "plugins"
+        ? view === "plugins" && !openPlugin
+        : id === view ||
+          (id === "panorama" && taskTabs.some((tab) => tab === view));
+    const tipLabel =
+      id === "inbox" && unread > 0
+        ? t("inbox.railTooltipPending", { count: unread })
+        : label;
+    return (
+      <SidebarMenuItem key={id}>
+        <Tip label={tipLabel} side="right">
+          <SidebarMenuButton
+            aria-label={tipLabel}
+            aria-current={active ? "page" : undefined}
+            isActive={active}
+            className="relative h-9 w-9"
+            onClick={() => onNavigate(id)}
+          >
+            <Icon size={20} weight={active ? "fill" : "regular"} />
+            {id === "inbox" && unread > 0 && <Waiting count={unread} />}
+          </SidebarMenuButton>
+        </Tip>
+      </SidebarMenuItem>
+    );
+  };
   return (
     <Sidebar
       collapsible="icon"
@@ -87,65 +139,29 @@ export function IconRail({
     >
       <SidebarContent className="w-full px-0 pb-1 pt-2.5">
         <SidebarMenu className="gap-2">
-          {items.map(([id, Icon, label]) => {
-            if ((id === "schedule" || id === "plugins") && !prefs[id])
-              return null;
-            const active =
-              id === "plugins"
-                ? view === "plugins" && !review?.active
-                : id === view ||
-                  (id === "panorama" && taskTabs.some((tab) => tab === view));
-            const tipLabel =
-              id === "inbox" && unread > 0
-                ? t("inbox.railTooltipPending", { count: unread })
-                : label;
+          {items.slice(0, -1).map(entry)}
+          {pages.length > 0 && <Separator className="mx-auto w-5" />}
+          {pages.slice(0, MAX_PLUGINS).map((page) => {
+            const active = page.key === openPlugin;
+            const count = waiting[page.plugin.id] ?? 0;
             return (
-              <SidebarMenuItem key={id}>
-                <Tip label={tipLabel} side="right">
+              <SidebarMenuItem key={page.key}>
+                <Tip label={page.label} side="right">
                   <SidebarMenuButton
-                    aria-label={tipLabel}
+                    aria-label={page.label}
                     aria-current={active ? "page" : undefined}
                     isActive={active}
                     className="relative h-9 w-9"
-                    onClick={() => onNavigate(id)}
+                    onClick={() => onOpenPlugin(page)}
                   >
-                    <Icon size={20} weight={active ? "fill" : "regular"} />
-                    {id === "inbox" && unread > 0 && (
-                      <Badge
-                        variant="warn"
-                        className="absolute -right-0.5 top-0 h-3.5 min-w-[14px] justify-center rounded-full border-sidebar bg-status-warn px-0.5 py-0 text-[9px] leading-none text-black tabular-nums"
-                      >
-                        {unread > 99 ? "99+" : unread}
-                      </Badge>
-                    )}
+                    <page.Icon size={20} weight={active ? "fill" : "regular"} />
+                    {count > 0 && <Waiting count={count} />}
                   </SidebarMenuButton>
                 </Tip>
               </SidebarMenuItem>
             );
           })}
-          {review && (
-            <SidebarMenuItem>
-              <Tip label={t("review.name")} side="right">
-                <SidebarMenuButton
-                  aria-label={t("review.name")}
-                  aria-current={review.active ? "page" : undefined}
-                  isActive={review.active}
-                  className="relative h-9 w-9"
-                  onClick={review.onOpen}
-                >
-                  <Columns size={20} weight={review.active ? "fill" : "regular"} />
-                  {review.pending > 0 && (
-                    <Badge
-                      variant="warn"
-                      className="absolute -right-0.5 top-0 h-3.5 min-w-[14px] justify-center rounded-full border-sidebar bg-status-warn px-0.5 py-0 text-[9px] leading-none text-black tabular-nums"
-                    >
-                      {review.pending > 99 ? "99+" : review.pending}
-                    </Badge>
-                  )}
-                </SidebarMenuButton>
-              </Tip>
-            </SidebarMenuItem>
-          )}
+          {items.slice(-1).map(entry)}
           <SidebarMenuItem>
             <DropdownMenu>
               <Tip label={t("rail.more")} side="right">
@@ -163,6 +179,13 @@ export function IconRail({
                 align="start"
                 className="rounded-xl p-1.5"
               >
+                {pages.slice(MAX_PLUGINS).map((page) => (
+                  <DropdownMenuItem key={page.key} onSelect={() => onOpenPlugin(page)}>
+                    <page.Icon size={16} />
+                    {page.label}
+                  </DropdownMenuItem>
+                ))}
+                {pages.length > MAX_PLUGINS && <DropdownMenuSeparator />}
                 {items.map(
                   ([id, Icon, label]) =>
                     (id === "schedule" || id === "plugins") && (

@@ -86,7 +86,7 @@ pub(super) struct Open {
     channel_id: String,
     bot_id: String,
     title: String,
-    pending: usize,
+    pub(super) pending: usize,
     /// Accepted, but no task carries them out yet.
     accepted: usize,
 }
@@ -97,26 +97,6 @@ pub(super) struct From {
     pub(super) channel_id: String,
     pub(super) repo_path: Option<String>,
     pub(super) project: Option<String>,
-}
-
-pub(super) fn spec() -> Value {
-    json!({
-        "name": "submit_review",
-        "description": "Hand in suggestions for the user to accept or ignore one by one in the review workbench. Only after the skill `ui-review` told you how. It changes nothing.",
-        "inputSchema": { "type": "object", "properties": {
-            "title": { "type": "string", "description": "What was reviewed, in the user's language" },
-            "project": { "type": "string", "description": "In a main chat only: name or path of the project" },
-            "items": { "type": "array", "items": { "type": "object", "properties": {
-                "title": { "type": "string" },
-                "reason": { "type": "string" },
-                "where": { "type": "string", "description": "Page and file" },
-                "before": { "type": "string", "description": "How it is now, in words" },
-                "after": { "type": "string", "description": "How it should be, in words" },
-                "before_image": { "type": "string", "description": "Path of a PNG, JPEG, WebP or GIF file" },
-                "after_image": { "type": "string" }
-            }, "required": ["title", "reason"] } }
-        }, "required": ["title", "items"] }
-    })
 }
 
 #[derive(Debug, Deserialize)]

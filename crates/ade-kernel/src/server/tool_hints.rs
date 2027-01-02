@@ -149,6 +149,7 @@ mod tests {
     fn every_tomo_mcp_tool_has_valid_hints() {
         let tmp = tempfile::tempdir().unwrap();
         let state = super::super::tests::test_state(&tmp);
+        super::super::plugins::unpack_builtin(&state.settings_path);
         let worker = super::super::worker_bridge_tools(&state);
         assert!(has_tool(&worker, "submit_review"), "worker_bridge_tools should include submit_review");
         check_list("worker_bridge_tools", &worker);

@@ -98,12 +98,12 @@ fn json(path: &Path) -> Option<Value> {
     serde_json::from_str(text(path)?.trim_start_matches('\u{feff}')).ok()
 }
 
-fn valid_name(name: &str) -> bool {
+pub(super) fn valid_name(name: &str) -> bool {
     validate_skill_name(name).is_ok() && !name.starts_with(['.', '-'])
 }
 
 /// A path that a source names, if it stays inside of its folder.
-fn inside(root: &Path, raw: &str) -> Option<PathBuf> {
+pub(super) fn inside(root: &Path, raw: &str) -> Option<PathBuf> {
     let rel = Path::new(raw.trim());
     let plain = rel.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
     let path = ade_proto::os::canonicalize(root.join(rel)).ok()?;
@@ -269,14 +269,14 @@ pub(super) fn read(root: &Path, fallback: &str, data: &str) -> Result<Content, S
     let said = manifest["name"].as_str().or(alone.map(|s| s.name.as_str())).unwrap_or(fallback);
     let name = if valid_name(said) { said.to_string() } else { fit(said) };
     if !valid_name(&name) {
-        return Err(format!("'{said}' cannot be the name of a skill"));
+        return Err(format!("bad_name: {said}"));
     }
     let mut ignored: Vec<String> = FOREIGN.iter().filter(|p| root.join(p).exists()).map(|p| p.trim_start_matches('.').to_string()).collect();
     let servers = servers_of(root, data, &name, &manifest, &mut ignored);
     if skills.is_empty() && servers.is_empty() {
         return Err(match bare {
-            true => "there is no skill here: neither a `SKILL.md` nor a folder `skills` with some".to_string(),
-            false => "nothing in here works in Tomo: it has no skills, commands or MCP servers".to_string(),
+            true => "no_skill_here".to_string(),
+            false => "nothing_usable".to_string(),
         });
     }
     let folder = root.to_string_lossy();
@@ -553,9 +553,9 @@ pub(crate) fn kit(settings_path: &Path, settings: &UserSettings, bot: Option<&st
     let shelf = Shelf::new(settings_path);
     let mut out = Kit::default();
     let mut lines: Vec<(String, Skill)> = Vec::new();
-    for (name, dir) in plugins::folders_of(settings_path, bot) {
-        if let Ok(content) = read(&dir, &name, "") {
-            lines.extend(content.skills.into_iter().map(|s| (name.clone(), s)));
+    for (name, dir) in plugins::skills_for(settings_path, bot) {
+        if let Some(skill) = skill_at(&dir.join("SKILL.md"), &stem(&dir)) {
+            lines.push((name, skill));
             out.readable.push(dir);
         }
     }
@@ -799,7 +799,7 @@ fn files_of(from: &Path) -> Result<BTreeMap<PathBuf, PathBuf>, String> {
             bytes += std::fs::metadata(&real).map_or(0, |m| m.len());
             out.insert(at.join(name), real);
             if out.len() > MAX_FILES || bytes > MAX_BYTES {
-                return Err("this folder is too large".to_string());
+                return Err("too_large".to_string());
             }
         }
     }
@@ -854,9 +854,9 @@ async fn fetch(pool: &RepoPool, shelf: &Shelf, source: &str, again: bool) -> Res
         None => PathBuf::from(source),
     };
     if folder.is_absolute() {
-        return if folder.is_dir() { Ok(folder) } else { Err("this folder does not exist".to_string()) };
+        return if folder.is_dir() { Ok(folder) } else { Err("no_such_folder".to_string()) };
     }
-    let url = address(source).ok_or("this is neither a folder nor the address of a Git repository")?;
+    let url = address(source).ok_or("not_a_source")?;
     let draft = shelf.drafts().join(hex::encode(&Sha256::digest(url.as_bytes())[..8]));
     if draft.is_dir() && !again {
         return Ok(draft);
@@ -865,7 +865,7 @@ async fn fetch(pool: &RepoPool, shelf: &Shelf, source: &str, again: bool) -> Res
     std::fs::create_dir_all(shelf.drafts()).map_err(|e| e.to_string())?;
     let settings = pool.settings.read().await.clone();
     let target = draft.to_string_lossy();
-    code::net(&settings, &shelf.drafts(), &["clone", "-q", "--depth", "1", "--", &url, &target]).await?;
+    code::net(&settings, &shelf.drafts(), &["clone", "-q", "--depth", "1", "--", &url, &target]).await.map_err(|e| format!("fetch_failed: {e}"))?;
     Ok(draft)
 }
 
@@ -897,6 +897,7 @@ fn offers(source: &str, dir: &Path) -> Vec<Offer> {
     all.take(300).collect()
 }
 
+/// The app has words for the short codes that come first in some of these.
 fn bad(e: String) -> HttpError {
     (StatusCode::BAD_REQUEST, e)
 }
@@ -904,7 +905,7 @@ fn bad(e: String) -> HttpError {
 fn at(dir: &Path, path: &str) -> Result<PathBuf, HttpError> {
     match path.trim().trim_start_matches("./") {
         "" => Ok(dir.to_path_buf()),
-        path => inside(dir, path).ok_or_else(|| bad("this folder is not in the source".to_string())),
+        path => inside(dir, path).ok_or_else(|| bad("no_such_folder".to_string())),
     }
 }
 
@@ -1150,7 +1151,7 @@ pub(crate) async fn switch(
         let dir = skill.path.parent().unwrap_or(&own).to_path_buf();
         let name = if valid_name(&id) { id.clone() } else { fit(&id) };
         if shelf.library().join(&name).exists() {
-            return Err((StatusCode::CONFLICT, format!("the library has a skill called '{name}' already")));
+            return Err((StatusCode::CONFLICT, format!("name_taken: {name}")));
         }
         shelf.put(&dir, &name).map_err(bad)?;
         std::fs::remove_dir_all(&dir).map_err(broken)?;
@@ -1180,7 +1181,7 @@ pub(crate) async fn switch(
             if os::is_link(&place) {
                 os::unlink_dir(&place).map_err(broken)?;
             } else if place.exists() {
-                return Err((StatusCode::CONFLICT, format!("the Bot has a skill called '{id}' of its own")));
+                return Err((StatusCode::CONFLICT, format!("name_taken: {id}")));
             }
             copy(&unit.dir, &place).map_err(bad)?;
             entry.copies.push(bot.clone());

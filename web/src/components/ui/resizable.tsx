@@ -47,6 +47,8 @@ export function ResizableHandle({
 }
 
 const SLIDE_MS = 260;
+/** Widths that the user gave to the side panels, for when one is built anew. */
+const widths = new Map<string, number>();
 
 /**
  * Panel at the side of a group that slides in and out. It keeps the width that the user gave it.
@@ -73,12 +75,12 @@ export function ResizableSidePanel({
 }) {
   const panel = React.useRef<PanelImperativeHandle>(null);
   const element = React.useRef<HTMLDivElement>(null);
-  const kept = React.useRef(width);
+  const kept = React.useRef(widths.get(id) ?? width);
   const shown = React.useRef(open);
   const [present, setPresent] = React.useState(open);
   const [sliding, setSliding] = React.useState(false);
   // Must not change with `open`: the group lays itself out anew when it does.
-  const [first] = React.useState(open ? `${width}px` : "0px");
+  const [first] = React.useState(open ? `${kept.current}px` : "0px");
 
   // Not a layout effect: the group lays its panels out in one, and would undo what we ask for.
   React.useEffect(() => {
@@ -103,6 +105,7 @@ export function ResizableSidePanel({
   const onResize = () => {
     // Asks the layout, not the width on screen, which is on its way during a slide.
     const dragged = panel.current?.isCollapsed() === false;
+    if (dragged) widths.set(id, panel.current?.getSize().inPixels || width);
     if (!panel.current || dragged === shown.current) return;
     shown.current = dragged;
     setPresent(dragged);

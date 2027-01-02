@@ -93,8 +93,8 @@ pub(super) fn guide(uses_helper: bool, group: bool) -> String {
 /// The tools with those of the plugins that are switched on.
 pub(in crate::server) fn specs_with_plugins(pool: &RepoPool) -> serde_json::Value {
     let mut all = specs();
-    if let (true, Some(list)) = (plugins::is_on(&pool.settings_path, plugins::REVIEW), all.as_array_mut()) {
-        list.push(reviews::spec());
+    if let Some(list) = all.as_array_mut() {
+        list.extend(plugins::tools(&pool.settings_path));
     }
     tool_hints::attach(all)
 }

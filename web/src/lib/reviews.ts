@@ -11,7 +11,7 @@ export interface Picked {
 }
 
 /** Suggestions of all Bots, and the one that is open. */
-export function useReviews(token: string | null, active: boolean, version: string) {
+export function useReviews(token: string | null, version: string) {
   const { t } = useI18n();
   const [reviews, setReviews] = useState<Review[] | null>(null);
   const [selected, setSelected] = useState<{ review: number; item: number } | null>(null);
@@ -24,9 +24,7 @@ export function useReviews(token: string | null, active: boolean, version: strin
       toast.error(err instanceof Error ? err.message : String(err));
     }
   }, [token]);
-  useEffect(() => {
-    if (active) void reload();
-  }, [active, reload, version]);
+  useEffect(() => void reload(), [reload, version]);
 
   /** Everything in the order of the list. */
   const all = useMemo<Picked[]>(

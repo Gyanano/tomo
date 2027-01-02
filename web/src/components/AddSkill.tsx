@@ -3,7 +3,7 @@ import { ArrowLeft, FolderOpen, SpinnerGap, Warning, WarningCircle } from "@phos
 import { installSkill, lookAtSkill } from "@/lib/api";
 import { sameService } from "@/lib/connectors";
 import { isTauriRuntime, pickRepositoryFolder } from "@/lib/desktop";
-import { useI18n } from "@/lib/i18n";
+import { useI18n, type TranslateFn, type TranslationKey } from "@/lib/i18n";
 import type { Connection, SkillContent, SkillLook, SkillOffer } from "@/lib/types";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -12,6 +12,24 @@ import { Input } from "@/components/ui/input";
 import { toast } from "@/components/ui/sonner";
 
 export const words = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+const PROBLEMS: Record<string, TranslationKey> = {
+  bad_name: "skills.badName",
+  no_skill_here: "skills.noSkillHere",
+  nothing_usable: "skills.nothingUsable",
+  too_large: "skills.tooLarge",
+  no_such_folder: "skills.noSuchFolder",
+  not_a_source: "skills.notASource",
+  fetch_failed: "skills.fetchFailed",
+  name_taken: "skills.nameTaken",
+};
+
+/** What went wrong with a skill, in the words of the user. */
+export function skillProblem(t: TranslateFn, err: unknown): string {
+  const [, code, detail] = /^(\w+)(?:: ([\s\S]*))?$/.exec(words(err)) ?? [];
+  const key = code && PROBLEMS[code];
+  return key ? t(key, { detail: detail ?? "" }) : words(err);
+}
 
 /** Programs, skills and parts without effect. Shown before and after adding. */
 export function SkillContents({ skill, strict, connections, onSignIn, onApprove }: {
@@ -133,7 +151,7 @@ export function AddSkill({ open, token, bot, elsewhere, update, onOpenChange, on
         setOffers(found.offers);
       }
     } catch (err) {
-      setProblem(words(err));
+      setProblem(skillProblem(t, err));
     } finally {
       setBusy(false);
     }
@@ -148,7 +166,7 @@ export function AddSkill({ open, token, bot, elsewhere, update, onOpenChange, on
       onAdded();
       onOpenChange(false);
     } catch (err) {
-      setProblem(words(err));
+      setProblem(skillProblem(t, err));
     } finally {
       setBusy(false);
     }

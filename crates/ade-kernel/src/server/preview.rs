@@ -19,12 +19,16 @@ use axum::response::Response;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use super::now_ms;
+use super::skills::inside;
 
 const IDLE_MS: u64 = 20 * 60 * 1000;
 const MAX_OPEN: usize = 12;
 /// Files of a project are read at once.
 const MAX_BLOB: u64 = 64 * 1024 * 1024;
 const CHUNK: usize = 256 * 1024;
+/// What every page of a plugin finds under `/__tomo/`.
+const TOMO_JS: &str = include_str!("../../plugin-host/tomo.js");
+const TOMO_CSS: &str = include_str!("../../plugin-host/tomo.css");
 
 /// Where the files of a preview come from.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -33,6 +37,8 @@ pub(super) enum Site {
     Tree { repo: PathBuf, commit: String, start: String },
     /// Files that a task handed over, by name.
     Files { files: Vec<(String, PathBuf)>, start: String },
+    /// A page of a plugin, started at one of its files.
+    Plugin { root: PathBuf, start: String },
 }
 
 struct Open {
@@ -122,12 +128,28 @@ impl Site {
                 let (name, path) = files.iter().find(|(name, _)| name == path)?;
                 Some((name.clone(), Content::File(path.clone())))
             }
+            Self::Plugin { root, .. } => match path {
+                "__tomo/tomo.js" => Some((path.to_string(), Content::Bytes(TOMO_JS.into()))),
+                "__tomo/tomo.css" => Some((path.to_string(), Content::Bytes(TOMO_CSS.into()))),
+                _ => inside(root, path).filter(|p| p.is_file()).map(|p| (path.to_string(), Content::File(p))),
+            },
         }
     }
 
     fn start(&self) -> &str {
         match self {
-            Self::Tree { start, .. } | Self::Files { start, .. } => start,
+            Self::Tree { start, .. } | Self::Files { start, .. } | Self::Plugin { start, .. } => start,
+        }
+    }
+
+    fn policy(&self) -> &'static str {
+        match self {
+            // Like any page on the web, but it may not knock at other programs on this computer.
+            Self::Tree { .. } | Self::Files { .. } => "default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; form-action 'self'",
+            // It works with what it has. What it learns from Tomo stays here.
+            Self::Plugin { .. } => "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; \
+                img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; \
+                worker-src 'self' blob:; frame-src 'none'; form-action 'none'; base-uri 'none'",
         }
     }
 }
@@ -219,11 +241,8 @@ async fn serve(State(shown): State<Shown>, req: Request) -> Response {
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
         .header("permissions-policy", "microphone=(), camera=()")
-        // Like any page on the web, but it may not knock at other programs on this computer.
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'; form-action 'self'",
-        );
+        .header(header::X_DNS_PREFETCH_CONTROL, "off")
+        .header(header::CONTENT_SECURITY_POLICY, shown.site.policy());
     if part.is_some() {
         answer = answer.header(header::CONTENT_RANGE, format!("bytes {from}-{to}/{size}"));
     }
@@ -239,6 +258,15 @@ fn address(port: u16, start: &str) -> String {
         })
         .collect();
     format!("http://127.0.0.1:{port}/{}", path.join("/"))
+}
+
+/// Closes the pages of a plugin.
+pub(super) fn close_plugin(dir: &Path) {
+    let mut all = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    let theirs = |site: &Site| matches!(site, Site::Plugin { root, .. } if root == dir);
+    for (_, open) in all.iter_mut().flat_map(|all| all.extract_if(|site, _| theirs(site))) {
+        let _ = open.stop.send(());
+    }
 }
 
 /// Opens a site and returns the address of its first page.

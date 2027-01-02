@@ -1,0 +1,121 @@
+/* The looks of Tomo for pages of plugins. The colours come from the app and follow its theme. */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--tomo-background);
+  color: var(--tomo-foreground);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+h1 {
+  font-size: 18px;
+}
+
+h2 {
+  font-size: 14px;
+}
+
+h3 {
+  font-size: 13px;
+}
+
+button,
+input,
+textarea,
+select {
+  border: 1px solid var(--tomo-input);
+  border-radius: 8px;
+  background: var(--tomo-background);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  padding: 6px 10px;
+}
+
+button {
+  cursor: pointer;
+  font-weight: 500;
+  transition: background-color 120ms, transform 120ms;
+}
+
+button:hover {
+  background: var(--tomo-muted);
+}
+
+button:active {
+  transform: scale(0.98);
+}
+
+button.primary {
+  border-color: transparent;
+  background: var(--tomo-primary);
+  color: var(--tomo-primary-foreground);
+}
+
+button.primary:hover {
+  opacity: 0.9;
+}
+
+button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+:focus-visible {
+  outline: 2px solid var(--tomo-ring);
+  outline-offset: 1px;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+th,
+td {
+  border-bottom: 1px solid var(--tomo-border);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+th {
+  color: var(--tomo-muted-foreground);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.card {
+  border: 1px solid var(--tomo-border);
+  border-radius: 10px;
+  background: var(--tomo-card);
+  padding: 14px;
+}
+
+.muted {
+  color: var(--tomo-muted-foreground);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

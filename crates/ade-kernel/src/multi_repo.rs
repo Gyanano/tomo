@@ -25,7 +25,7 @@ use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
 use crate::server::main_chat::{self, MainChats};
 use crate::server::{
-    connect, plugins, results, reviews, skills, voice,
+    connect, plugin_api, plugins, results, reviews, skills, voice,
     build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
 use crate::settings::{
@@ -1877,7 +1877,9 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
         .route("/api/v1/results/preview", post(results::preview))
         .route("/api/v1/results/undo", post(results::undo))
         .route("/api/v1/plugins", get(plugins::list))
-        .route("/api/v1/plugins/{name}", put(plugins::change))
+        .route("/api/v1/plugins/{id}", put(plugins::change))
+        .route("/api/v1/plugins/{id}/page", post(plugin_api::page))
+        .route("/api/v1/plugins/{id}/call", post(plugin_api::call).layer(axum::extract::DefaultBodyLimit::max(plugin_api::MAX_CALL)))
         .route("/api/v1/skills", get(skills::list))
         .route("/api/v1/skills/look", post(skills::look))
         .route("/api/v1/skills/install", post(skills::install))

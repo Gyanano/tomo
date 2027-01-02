@@ -17,6 +17,7 @@ pub mod merge_api;
 mod outcome;
 mod panorama;
 mod parcels;
+pub(crate) mod plugin_api;
 pub(crate) mod plugins;
 mod preview;
 mod presets;
@@ -4333,8 +4334,8 @@ fn worker_bridge_tool_specs() -> serde_json::Value {
 /// The tools with those of the plugins that are switched on.
 fn worker_bridge_tools(state: &AppState) -> serde_json::Value {
     let mut tools = worker_bridge_tool_specs();
-    if let (true, Some(list)) = (plugins::is_on(&state.settings_path, plugins::REVIEW), tools.as_array_mut()) {
-        list.push(reviews::spec());
+    if let Some(list) = tools.as_array_mut() {
+        list.extend(plugins::tools(&state.settings_path));
     }
     tool_hints::attach(tools)
 }
