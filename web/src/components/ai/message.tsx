@@ -122,7 +122,7 @@ export function MessageActions({
   return (
     <div
       className={cn(
-        "mt-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100",
+        "mt-1.5 flex items-center gap-1 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100 has-[[aria-pressed=true]]:opacity-100",
         className,
       )}
     >

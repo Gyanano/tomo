@@ -27,6 +27,8 @@ import type {
 } from "@/lib/types";
 import { isAttemptBusy, isBusyKey } from "@/lib/busy";
 import { translateDriver, translateState, useI18n, type TranslationKey } from "@/lib/i18n";
+import { ReadAloud, useReadReplies } from "@/components/ReadAloud";
+import { stopReading } from "@/lib/readAloud";
 import {
   getAvailableBots,
   isBotProviderAvailable,
@@ -249,7 +251,7 @@ export function ThreadView({
   busyKeys,
   onSelectAttempt,
   onToggleInspector,
-  onFollowUp,
+  onFollowUp: sendFollowUp,
   onReview,
   onVerifyMerge,
   onAbort,
@@ -520,6 +522,20 @@ export function ThreadView({
   const fallbackAnswer = showFallbackAnswer
     ? stripAttentionPrefix(resultNote.attention.summary)
     : "";
+
+  const reply = streamItems.reduce<StreamItem | undefined>((last, item) =>
+    item.type === "event" && ["assistant", "review", "user"].includes(item.role) ? item : last, undefined);
+  useReadReplies(
+    `${repoPath}:${workItemId}:${activeAttemptId}`,
+    !!settings?.auto_read && hasToken,
+    fallbackAnswer ? "fallback" : `event-${reply?.eventKey ?? "empty"}`,
+    fallbackAnswer || (reply?.type === "event" && reply.role !== "user" ? reply.text : undefined),
+  );
+
+  const onFollowUp: ThreadViewProps["onFollowUp"] = (...args) => {
+    stopReading();
+    return sendFollowUp(...args);
+  };
 
   const handleSendFollowUp = async () => {
     const text = followUp.trim();
@@ -1116,6 +1132,7 @@ export function ThreadView({
                       <SafeMarkdown text={fallbackAnswer} />
                       <MessageActions>
                         <MessageCopyAction text={fallbackAnswer} />
+                        <ReadAloud id="fallback" text={fallbackAnswer} />
                       </MessageActions>
                     </MessageContent>
                   </Message>
@@ -2249,6 +2266,7 @@ function EventCard({
           <SafeMarkdown text={text} />
           <MessageActions>
             <MessageCopyAction text={text} />
+            <ReadAloud id={`event-${event.seq}-${event.ts_ms}`} text={text} />
           </MessageActions>
         </MessageContent>
       </Message>
@@ -2309,6 +2327,7 @@ function EventCard({
         <SafeMarkdown text={text} />
         <MessageActions>
           <MessageCopyAction text={text} />
+          <ReadAloud id={`event-${event.seq}-${event.ts_ms}`} text={text} />
         </MessageActions>
       </MessageContent>
     </Message>

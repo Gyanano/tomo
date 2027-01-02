@@ -406,12 +406,16 @@ pub struct TrackerStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiProviderStatus {
+    #[serde(default)]
+    pub display_name: String,
     pub enabled: bool,
     pub configured: bool,
     pub ready: bool,
     pub source: String,
     pub key_hint: String,
     pub env_var: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub call_voices: Vec<CallVoice>,
     pub default_base_url: String,
     pub default_model: String,
 }
@@ -550,12 +554,52 @@ fn default_projects_root() -> String {
     "~/TomoProjects".to_string()
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallProvider {
+    #[default]
+    DeepSeek,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallRecognition {
+    #[default]
+    Auto,
+    Local,
+    Cloud,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallVoice {
+    #[default]
+    Stella,
+    Tide,
+    MicrosoftFemale,
+    MicrosoftMale,
+}
+
 pub const ALLOWED_UI_SCALES: &[u16] = &[90, 100, 110, 125];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadingVoice {
+    #[default]
+    Default,
+    Male,
+    System,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
     pub language: String,
+    pub reading_voice: ReadingVoice,
+    pub call_provider: CallProvider,
+    pub call_voice: CallVoice,
+    pub call_recognition: CallRecognition,
+    pub auto_read: bool,
     pub theme: String,
     pub editor: String,
     pub auto_open_diff: bool,
@@ -971,6 +1015,11 @@ impl Default for UserSettings {
     fn default() -> Self {
         Self {
             language: "auto".to_string(),
+            reading_voice: ReadingVoice::default(),
+            call_provider: CallProvider::default(),
+            call_voice: CallVoice::default(),
+            call_recognition: CallRecognition::default(),
+            auto_read: false,
             theme: "dark".to_string(),
             editor: default_editor_command(),
             auto_open_diff: true,
@@ -1094,7 +1143,11 @@ impl UserSettings {
             cfg.api_key = cfg.api_key.trim().to_string();
             cfg.base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
             cfg.model = cfg.model.trim().to_string();
-            if cfg.model.is_empty() {
+            // Old names, which DeepSeek now answers with its flash model. Another server may mean its own.
+            let retired = *vendor == ApiVendor::DeepSeek
+                && (cfg.base_url.is_empty() || cfg.base_url.starts_with("https://api.deepseek.com"))
+                && matches!(cfg.model.as_str(), "deepseek-reasoner" | "deepseek-chat");
+            if cfg.model.is_empty() || retired {
                 cfg.model = vendor.default_model().to_string();
             }
             cfg.reasoning_effort = cfg.reasoning_effort.trim().to_ascii_lowercase();
@@ -1450,12 +1503,19 @@ impl UserSettings {
             out.insert(
                 vendor.vendor_key().to_string(),
                 ApiProviderStatus {
+                    display_name: vendor.display_name().to_string(),
                     enabled: cfg.enabled,
                     configured,
                     ready: cfg.enabled && configured,
                     source,
                     key_hint,
                     env_var: vendor.primary_env_var().to_string(),
+                    call_voices: match vendor {
+                        ApiVendor::DeepSeek => vec![
+                            CallVoice::Stella, CallVoice::Tide, CallVoice::MicrosoftFemale, CallVoice::MicrosoftMale,
+                        ],
+                        _ => vec![],
+                    },
                     default_base_url: vendor.default_base_url().to_string(),
                     default_model: vendor.default_model().to_string(),
                 },
@@ -3517,6 +3577,18 @@ mod tests {
         let mut dup_case = UserSettings::default();
         dup_case.bots[1].id = dup_case.bots[0].id.to_ascii_uppercase();
         assert!(validate_settings(&dup_case, validate_verify_program).is_err());
+    }
+
+    #[test]
+    fn old_names_of_deepseek_become_the_current_one() {
+        let named = |base: &str, model: &str| {
+            let mut settings = UserSettings::default();
+            (settings.api_providers.deepseek.base_url, settings.api_providers.deepseek.model) = (base.into(), model.into());
+            settings.normalized().api_providers.deepseek.model
+        };
+        assert_eq!(named("", "deepseek-reasoner"), "deepseek-flash");
+        assert_eq!(named("", "deepseek-v4-pro"), "deepseek-v4-pro");
+        assert_eq!(named("https://own.example/v1", "deepseek-chat"), "deepseek-chat");
     }
 
     #[test]

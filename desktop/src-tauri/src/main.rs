@@ -19,6 +19,7 @@ use ade_kernel::{check_git_repo_readiness, ensure_git_repo_ready, RepoReadiness}
 use ade_workspace::WorkspaceLayout;
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::webview::{PermissionKind, PermissionResponse};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::net::TcpListener;
@@ -1442,6 +1443,33 @@ fn open_external_link(target: String) -> Result<(), String> {
     }
 }
 
+// Only a click on this notification should navigate, not a later ordinary window focus.
+#[tauri::command]
+async fn notify_call(app: AppHandle, title: String, body: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        use notify_rust::{Notification, NotificationResponse};
+        let mut note = Notification::new();
+        note.summary(&title).body(&body);
+        #[cfg(target_os = "macos")]
+        let _ = notify_rust::set_application(&app.config().identifier);
+        #[cfg(windows)]
+        note.app_id(&app.config().identifier);
+        #[cfg(target_os = "linux")]
+        note.action("default", &title);
+        let Ok(handle) = note.show() else { return false };
+        let mut clicked = false;
+        let _ = handle.wait_for_response(|response: &NotificationResponse| {
+            clicked = matches!(response, NotificationResponse::Default | NotificationResponse::Action(_));
+        });
+        if clicked {
+            show_window(&app);
+        }
+        clicked
+    })
+    .await
+    .unwrap_or(false)
+}
+
 #[tauri::command]
 fn send_desktop_notification(app: AppHandle, title: String, body: String) -> Result<(), String> {
     notify(&app, title, body)
@@ -1519,6 +1547,33 @@ fn enrich_gui_path() {
     std::env::set_var("PATH", ade_harness::effective_tool_path());
 }
 
+// wry 0.58.2 grants capture on macOS without a handler. Default with a handler
+// asks WebKit. This URL is the top page only, so PagePreview also denies capture.
+fn capture_permission(
+    label: &str,
+    url: Option<&tauri::Url>,
+    kind: PermissionKind,
+) -> PermissionResponse {
+    match kind {
+        PermissionKind::Camera => PermissionResponse::Deny,
+        PermissionKind::Microphone => {
+            let local = url.is_some_and(|u| {
+                u.port().is_none()
+                    && matches!(
+                        (u.scheme(), u.host_str()),
+                        ("tauri", Some("localhost")) | ("http", Some("tauri.localhost"))
+                    )
+            });
+            if label == "main" && local {
+                PermissionResponse::Default
+            } else {
+                PermissionResponse::Deny
+            }
+        }
+        _ => PermissionResponse::Default,
+    }
+}
+
 fn main() {
     ade_proto::os::set_home();
     #[cfg(any(target_os = "macos", windows))]
@@ -1546,6 +1601,9 @@ fn main() {
     let builder = builder.menu(build_native_menu);
 
     let app = builder
+        .on_permission_request(|view, kind| {
+            capture_permission(view.label(), view.url().ok().as_ref(), kind)
+        })
         .plugin(tauri_plugin_dialog::init())
         .manage(DesktopState {
             server: server_state.clone(),
@@ -1624,6 +1682,7 @@ fn main() {
             set_titlebar_theme,
             set_webview_zoom,
             open_external_link,
+            notify_call,
             send_desktop_notification
         ])
         .build(tauri::generate_context!())
@@ -1689,6 +1748,28 @@ fn main() {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn only_the_app_can_prompt_for_microphone() {
+        use PermissionKind::{Camera, Microphone};
+        use PermissionResponse::{Default, Deny};
+        let check = |label, url, kind| {
+            capture_permission(label, tauri::Url::parse(url).ok().as_ref(), kind)
+        };
+        for url in ["tauri://localhost/", "http://tauri.localhost/index.html"] {
+            assert_eq!(check("main", url, Microphone), Default);
+            assert_eq!(check("main", url, Camera), Deny);
+            assert_eq!(check("preview", url, Microphone), Deny);
+        }
+        for url in [
+            "",
+            "http://127.0.0.1:9000/",
+            "http://tauri.localhost:9000/",
+            "https://localhost/",
+        ] {
+            assert_eq!(check("main", url, Microphone), Deny);
+        }
+    }
 
     #[test]
     fn recent_repos_roundtrip_and_preserves_spaces() {

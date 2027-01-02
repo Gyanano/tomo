@@ -27,7 +27,25 @@ class SystemPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun ask(invoke: Invoke) {
     val answer = JSObject()
-    when (invoke.parseArgs(Wish::class.java).wish) {
+    val wish = invoke.parseArgs(Wish::class.java).wish
+    if (wish.startsWith("call:")) {
+      activity.runOnUiThread {
+        val session = wish.substringAfterLast(':')
+        fun reply(ok: Boolean) {
+          answer.put("ok", ok)
+          invoke.resolve(answer)
+        }
+        when (wish.substringBeforeLast(':')) {
+          "call:start" -> CallService.begin(activity, session, ::reply)
+          "call:stop" -> reply(CallService.end(activity, session))
+          "call:speaker" -> reply(CallService.route(session, true))
+          "call:private" -> reply(CallService.route(session, false))
+          else -> reply(false)
+        }
+      }
+      return
+    }
+    when (wish) {
       "state" -> {
         answer.put("notifications", NotificationManagerCompat.from(activity).areNotificationsEnabled())
         answer.put("unrestricted", activity.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(activity.packageName))

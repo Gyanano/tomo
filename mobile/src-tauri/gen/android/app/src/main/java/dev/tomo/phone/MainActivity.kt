@@ -3,11 +3,25 @@ package dev.tomo.phone
 import android.content.Intent
 import android.os.Bundle
 import android.view.View
+import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
+  private var page: WebView? = null
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    page = webView
+  }
+
+  override fun onDestroy() {
+    CallService.end(this)
+    page = null
+    super.onDestroy()
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     super.onCreate(savedInstanceState)
@@ -32,11 +46,14 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    CallService.resumeRoute()
     LinkService.start(this, seen = true)
   }
 
   override fun onPause() {
     super.onPause()
+    // Wry pauses Web Audio here, even when a microphone service is running.
+    if (CallService.active) page?.onResume()
     LinkService.start(this, seen = false)
   }
 

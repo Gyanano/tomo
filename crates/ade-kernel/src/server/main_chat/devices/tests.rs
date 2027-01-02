@@ -357,6 +357,36 @@ impl Phone {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn only_a_paired_phone_can_call_and_unpairing_ends_the_call() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::{tungstenite::{handshake::client::generate_key, protocol::Role, Message}, WebSocketStream};
+
+    let (a, _b) = two().await;
+    let caller = Phone::new(&a);
+    let dial = || caller.http.get(format!("{}/api/v1/voice/call?bot=bot-a", caller.base))
+        .header("connection", "Upgrade").header("upgrade", "websocket")
+        .header("sec-websocket-version", "13").header("sec-websocket-key", generate_key()).send();
+    assert_eq!(dial().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(caller.pair(&a, false, "computer").await, StatusCode::OK);
+    assert_eq!(dial().await.unwrap().status(), StatusCode::FORBIDDEN);
+    a.pool.main_chats.devices.forget(&caller.id);
+    assert_eq!(caller.pair(&a, true, "phone").await, StatusCode::OK);
+    {
+        let mut settings = a.pool.settings.write().await;
+        settings.api_providers.deepseek.api_key = "local-test-only".into();
+        settings.api_providers.deepseek.base_url = "http://127.0.0.1:1".into();
+    }
+    let response = dial().await.unwrap();
+    assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let mut ws = WebSocketStream::from_raw_socket(response.upgrade().await.unwrap(), Role::Client, None).await;
+    let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&first).unwrap(), json!({"type":"state", "state":"listening"}));
+    a.pool.main_chats.devices.forget(&caller.id);
+    let last = tokio::time::timeout(Duration::from_secs(4), ws.next()).await.unwrap();
+    assert!(matches!(last, Some(Ok(Message::Close(_)))));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_phone_sees_what_happens_and_reaches_nothing_else() {
     let (a, _b) = two().await;
     let phone = Phone::new(&a);
@@ -480,6 +510,8 @@ async fn a_phone_answers_what_it_saw_and_nothing_newer() {
     let to = "/v1/phone/runs/1";
     for wrong in [
         json!({ "do": "answer", "ask_id": ask_id + 1, "option": "deny" }),
+        json!({ "do": "answer", "attempt_id": attempts[0].0 + 1, "ask_id": ask_id, "option": "approve", "command": "echo hi" }),
+        json!({ "do": "merge", "attempt_id": attempts[0].0 + 1, "revision": seen["revision"] }),
         // It saw another command, or none.
         json!({ "do": "answer", "ask_id": ask_id, "option": "approve", "command": "echo ho" }),
         json!({ "do": "answer", "ask_id": ask_id, "option": "approve" }),

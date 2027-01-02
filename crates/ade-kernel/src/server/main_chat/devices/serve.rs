@@ -523,6 +523,8 @@ fn may_ask(kind: DeviceKind, method: &axum::http::Method, path: &str) -> Option<
         ("POST", ["api", "v1", "chat", "attachments"]) => Some(false),
         ("GET", ["api", "v1", "chat", "attachments", _]) => Some(false),
         ("GET", ["api", "v1", "avatars", _]) => Some(false),
+        ("GET", ["api", "v1", "voice", "call"]) if kind == DeviceKind::Phone => Some(false),
+        ("POST", ["api", "v1", "voice", "speech"]) if kind == DeviceKind::Phone => Some(false),
         // The user judges the suggestions of a Bot on the phone as they do here.
         ("GET", ["api", "v1", "reviews"] | ["api", "v1", "reviews", _, "picture"]) if kind == DeviceKind::Phone => Some(false),
         ("PUT", ["api", "v1", "reviews", _]) if kind == DeviceKind::Phone => Some(false),
@@ -539,10 +541,17 @@ async fn ask_app(
     req: Request,
 ) -> Result<Response, HttpError> {
     let (id, device) = known(&serving, &caller)?;
-    let (parts, body) = req.into_parts();
-    let path = parts.uri.path().to_string();
+    let path = req.uri().path().to_string();
     let no = || (StatusCode::FORBIDDEN, "not allowed for other devices".to_string());
-    let names_chat = may_ask(device.card.kind, &parts.method, &path).ok_or_else(no)?;
+    let names_chat = may_ask(device.card.kind, req.method(), &path).ok_or_else(no)?;
+    // Forwarding as a new HTTP request would discard the authenticated socket upgrade.
+    if path == "/api/v1/voice/call" {
+        let Query(target) = Query::try_from_uri(req.uri()).map_err(|_| bad("bot"))?;
+        return crate::server::voice::call::start(serving.pool.clone(), target, req, move || {
+            known(&serving, &caller).is_ok_and(|(_, d)| d.is_phone())
+        }).await;
+    }
+    let (parts, body) = req.into_parts();
     let mut body = axum::body::to_bytes(body, MAX_BODY)
         .await
         .map_err(|_| (StatusCode::PAYLOAD_TOO_LARGE, "too large".to_string()))?;
@@ -611,6 +620,17 @@ mod tests {
             assert!(may_ask(DeviceKind::Phone, &method, path).is_none(), "{path}");
         }
         let phone = |m: Method, p: &str| may_ask(DeviceKind::Phone, &m, p).is_some();
+        let call = "/api/v1/voice/call";
+        assert!(phone(Method::GET, call) && !may(Method::GET, call));
+        assert!(!phone(Method::POST, call) && !phone(Method::PUT, call));
+        for path in ["/api/v1/voice/call/test", "/api/v1/voice/test", "/api/v1/voice/transcribe",
+            "/api/v1/voice/model", "/api/v1/voice/settings"] {
+            assert!(!phone(Method::GET, path) && !phone(Method::POST, path));
+        }
+        let speech = "/api/v1/voice/speech";
+        assert!(phone(Method::POST, speech) && !may(Method::POST, speech));
+        assert!(!phone(Method::GET, speech) && !phone(Method::PUT, speech));
+        assert!(!phone(Method::POST, "/api/v1/voice/settings"));
         assert!(phone(Method::POST, "/api/v1/chat/channels/bot:x/messages"));
         assert!(phone(Method::POST, "/api/v1/chat/channels/group:x/messages"));
         assert!(!may(Method::POST, "/api/v1/chat/channels/group:x/messages"), "a computer has its own groups");

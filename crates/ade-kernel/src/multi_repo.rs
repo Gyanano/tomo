@@ -25,7 +25,7 @@ use crate::orchestrator::Kernel;
 use crate::scheduler::{self, ScheduleStore};
 use crate::server::main_chat::{self, MainChats};
 use crate::server::{
-    connect, plugins, results, reviews,
+    connect, plugins, results, reviews, voice,
     build_router, detect_cli_ids, spawn_projector_pump, AppState, AttemptOpState, CliOverrides,
 };
 use crate::settings::{
@@ -172,6 +172,7 @@ pub struct RepoPool {
     quarantined_paths: Arc<Mutex<BTreeSet<String>>>,
     /// Chats with the Bots. They belong to no project.
     pub main_chats: Arc<MainChats>,
+    pub(crate) recognition: Arc<voice::local::Local>,
 }
 
 impl RepoPool {
@@ -202,6 +203,7 @@ impl RepoPool {
             next_repo_id: Arc::new(AtomicU64::new(1)),
             settings: Arc::new(RwLock::new(settings)),
             settings_write_lock: Arc::new(Mutex::new(())),
+            recognition: Arc::new(voice::local::Local::new(&settings_path)),
             settings_path,
             installed_clis: Arc::new(RwLock::new(installed_clis)),
             detected_editors: Arc::new(RwLock::new(detect_installed_editors())),
@@ -1912,6 +1914,12 @@ pub fn build_pool_router(pool: RepoPool) -> Router {
             "/api/v1/messengers/{kind}/{bot_id}/login/code",
             post(main_chat::im::send_code),
         )
+        .route("/api/v1/voice/model", get(voice::local::model).post(voice::local::model).delete(voice::local::model))
+        .route("/api/v1/voice/transcribe", post(voice::local::transcribe)
+            .layer(axum::extract::DefaultBodyLimit::max(voice::call::MAX_WAV)))
+        .route("/api/v1/voice/speech", post(voice::speech))
+        .route("/api/v1/voice/call", get(voice::call::upgrade))
+        .route("/api/v1/voice/test", post(voice::call::preview))
         .route("/api/v1/connections", get(connect::list).post(connect::start))
         .route("/api/v1/mailboxes", post(connect::start_mailbox))
         .route("/api/v1/mail-drafts/{id}", delete(connect::drop_draft))

@@ -154,6 +154,11 @@ impl Kernel {
         self.turns.pending_questions.get(&attempt_id)
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn answer_to(&self, ask: AskId) -> Option<&AnswerChoice> {
+        self.turns.answered_asks.get(&ask)
+    }
+
     /// Returns human answers recorded while the attempt was blocked from resuming.
     pub(crate) fn pending_undelivered_answers(
         &self,

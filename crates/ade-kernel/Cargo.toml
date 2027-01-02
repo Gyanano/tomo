@@ -13,6 +13,15 @@ server = [
     "dep:reqwest",
     "dep:tokio-tungstenite",
     "dep:futures-util",
+    "dep:async-stream",
+    "dep:edge-tts-rust",
+    "dep:nanomp3",
+    "dep:opus-pure",
+    "dep:sherpa-onnx",
+    "dep:bzip2",
+    "dep:tar",
+    "dep:pulldown-cmark",
+    "dep:regex-lite",
     "dep:aes",
     "dep:qrcode",
     "dep:base64",
@@ -58,9 +67,18 @@ getrandom.workspace = true
 ade-projector = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["socks"], optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+async-stream = { workspace = true, optional = true }
+edge-tts-rust = { workspace = true, optional = true }
+sherpa-onnx = { version = "=2.0.4", optional = true }
+bzip2 = { version = "0.4", optional = true }
+tar = { version = "0.4", optional = true }
+nanomp3 = { workspace = true, optional = true }
+opus-pure = { version = "0.2.7", optional = true }
+pulldown-cmark = { workspace = true, optional = true }
+regex-lite = { workspace = true, optional = true }
 aes = { workspace = true, optional = true }
 qrcode = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }

@@ -961,14 +961,17 @@ export function wsReadonlyUrl(repoPath?: string | null): string {
     effective && effective.trim().length > 0
       ? `?repo=${encodeURIComponent(effective.trim())}`
       : "";
-  if (runtimeBaseUrl) {
-    const wsBase = runtimeBaseUrl
-      .replace(/^https:/i, "wss:")
-      .replace(/^http:/i, "ws:");
-    return `${wsBase}/ws/readonly${query}`;
-  }
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/ws/readonly${query}`;
+  return socketUrl(`/ws/readonly${query}`);
+}
+
+export function callUrl(bot: string) {
+  return socketUrl(`/api/v1/voice/call?bot=${encodeURIComponent(bot)}`);
+}
+
+function socketUrl(path: string) {
+  const url = new URL(resolveApiUrl(path), window.location.href);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.href;
 }
 
 export function testMcpServer(
@@ -1765,4 +1768,49 @@ export function sendReview(
 
 export function deleteReview(token: string | null, id: number): Promise<{ ok: boolean }> {
   return deleteJson(`/api/v1/reviews/${id}`, token, null);
+}
+
+const speechPath = "/api/v1/voice/speech";
+
+export const desktopSpeech = {
+  sentences: (text: string, signal: AbortSignal) =>
+    postJson<string[]>(speechPath, readArbiterToken(), { text, split: true }, null, signal),
+  async audio(text: string, signal: AbortSignal) {
+    const response = await fetch(resolveApiUrl(speechPath), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-ADE-Arbiter-Token": readArbiterToken() ?? "" },
+      body: JSON.stringify({ text }),
+      signal,
+    });
+    if (!response.ok) throw new Error("speech");
+    return response.arrayBuffer();
+  },
+};
+
+export async function testCallVoice(voice: string, apiKey: string, chinese: boolean, signal: AbortSignal) {
+  const response = await fetch(resolveApiUrl("/api/v1/voice/test"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-ADE-Arbiter-Token": readArbiterToken() ?? "" },
+    body: JSON.stringify({ voice, api_key: apiKey, chinese }),
+    signal,
+  }).catch(() => { throw new Error("network"); });
+  if (!response.ok) throw new Error(await response.text());
+  return response.arrayBuffer();
+}
+
+export interface VoiceModel {
+  auto_local: boolean;
+  ready: boolean;
+  running: boolean;
+  failed: boolean;
+  bytes: number;
+  total: number;
+}
+
+const modelPath = "/api/v1/voice/model";
+export function voiceModel(action: "status" | "download" | "cancel" = "status") {
+  const token = readArbiterToken();
+  if (action === "download") return postJson<VoiceModel>(modelPath, token, {}, null);
+  if (action === "cancel") return deleteJson<VoiceModel>(modelPath, token, null);
+  return getJson<VoiceModel>(modelPath, undefined, token, null);
 }

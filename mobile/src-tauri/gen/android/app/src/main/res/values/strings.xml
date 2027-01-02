@@ -8,4 +8,5 @@
     <string name="connected">Connected to your computer</string>
     <string name="connected_some">Connected to %1$d of %2$d computers</string>
     <string name="away">Your computer cannot be reached</string>
+    <string name="calling">Voice call in progress</string>
 </resources>

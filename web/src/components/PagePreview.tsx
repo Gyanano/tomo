@@ -39,6 +39,7 @@ function Frame({ url, name, device, tall }: { url: string; name: string; device:
         <iframe
           src={url}
           title={name}
+          allow="microphone 'none'; camera 'none'"
           sandbox="allow-scripts allow-same-origin allow-forms allow-modals"
           referrerPolicy="no-referrer"
           className="origin-top-left border-0 bg-white"

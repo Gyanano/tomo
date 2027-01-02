@@ -144,6 +144,7 @@ impl Snapshot {
     /// A task of which only is known that it goes on.
     pub(super) fn working() -> Self {
         Self {
+            revision: 0,
             status: RunStatus::Working,
             reason: None,
             merged: false,
@@ -271,6 +272,8 @@ pub(super) fn project_label(path: &str, all: &[String]) -> String {
 
 /// What one attempt looks like now, from everything the project knows about it.
 pub(super) struct Snapshot {
+    /// From the same read as the reason shown on an approval card.
+    pub(super) revision: u64,
     pub(super) status: RunStatus,
     pub(super) reason: Option<String>,
     pub(super) merged: bool,
@@ -448,6 +451,7 @@ pub(super) async fn snapshot(state: &AppState, attempt_id: u64) -> Option<Snapsh
         .collect();
     let trust = k.execution_trust(aid).unwrap_or(TrustLevel::UntrustedExternal);
     Some(Snapshot {
+        revision: a.state_revision,
         status,
         reason,
         merged,

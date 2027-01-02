@@ -19,6 +19,7 @@ import {
   DotsThree,
   ListChecks,
   PencilSimple,
+  Phone,
   Play,
   PlugCharging,
   Sparkle,
@@ -49,6 +50,8 @@ import type {
   UserSettings,
   CardPicks,
 } from "@/lib/types";
+import { ReadAloud, useReadReplies } from "@/components/ReadAloud";
+import { replyWords, stopReading } from "@/lib/readAloud";
 import { ApiError, dropMailDraft, sendChatMessage, sendMailDraft } from "@/lib/api";
 import { toast } from "@/components/ui/sonner";
 import { translateDriver, useI18n } from "@/lib/i18n";
@@ -262,6 +265,7 @@ interface ChatRowHandlers {
 }
 
 interface ChatViewProps {
+  onCall?: (bot: BotProfile) => void;
   drafts: Record<string, string>;
   setDrafts: React.Dispatch<React.SetStateAction<Record<string, string>>>;
   channelId: string;
@@ -322,6 +326,7 @@ interface ChatViewProps {
 }
 
 export function ChatView({
+  onCall,
   drafts,
   setDrafts,
   channelId,
@@ -535,6 +540,7 @@ export function ChatView({
   const latestHandlers: ChatRowHandlers = {
     onAnswerCard: async (message, card, picks) => {
       try {
+        stopReading();
         await sendChatMessage(token, message.channel_id, { card: { message: message.id, card, picks } });
       } catch (err) {
         const known = err instanceof ApiError && err.body === "answered";
@@ -552,7 +558,10 @@ export function ChatView({
     onPreviewImage: (src, filename, bytes) =>
       setPreviewModal({ label: filename, filename, bytes, kind: "image", src }),
     onRestoreContext,
-    onRetry: onRetryTurn,
+    onRetry: (channel) => {
+      stopReading();
+      onRetryTurn(channel);
+    },
   };
   const latestHandlersRef = useRef(latestHandlers);
   useLayoutEffect(() => {
@@ -591,6 +600,13 @@ export function ChatView({
     [chatState?.queued, channelId],
   );
   const lastMessage = messages[messages.length - 1];
+  useReadReplies(
+    `${channelId}:${activeRun?.id ?? ""}`,
+    !!settings?.auto_read && hasToken && !activeRun,
+    chatState ? `chat-${lastMessage?.id ?? "empty"}` : undefined,
+    lastMessage && lastMessage.role !== "user" && !lastMessage.system_event &&
+      classifyAssistantChatContent(lastMessage.content).kind === "normal" ? replyWords(lastMessage) : undefined,
+  );
   const lastIsShown = useIsShown(lastMessage);
   const openReviews = (chatState?.reviews ?? []).filter((r) => r.channel_id === channelId);
   const mailFault = (err: unknown) => {
@@ -940,6 +956,7 @@ export function ChatView({
     // Checked before the busy guards below, because `/stop` has to work during a reply.
     const native = attachments.length === 0 ? matchSlashCommand(rawDraft) : null;
     if (native) {
+      stopReading();
       runSlashCommand(native.command, native.argument);
       return;
     }
@@ -992,6 +1009,7 @@ export function ChatView({
       (max, m) => Math.max(max, m.id),
       0,
     );
+    stopReading();
     inFlightSendsRef.current.add(scopeKey);
     setOptimisticSends((prev) => ({
       ...prev,
@@ -1346,6 +1364,14 @@ export function ChatView({
           )}
         </div>
         <div className={cn("flex shrink-0 items-center gap-1", farDevice && "hidden")}>
+          {activeBot && !deviceOfChannel(channelId) && hasToken && (
+            <Tip label={t("call.start")} side="bottom">
+              <Button variant="ghost" size="icon" aria-label={t("call.start")}
+                disabled={!onCall} onClick={() => onCall?.(activeBot)}>
+                <Phone size={18} />
+              </Button>
+            </Tip>
+          )}
           <Tip label={t("rightSidebar.tasks")} side="bottom">
             <Button
               variant={rightPanel && isTaskTab(rightPanel) ? "secondary" : "ghost"}
@@ -2519,6 +2545,7 @@ const ChatMessageRow = memo(function ChatMessageRow({
                 isUser ? stripAttachmentMarkers(message.content) : message.content
               }
             />
+            {!isUser && <ReadAloud id={`chat-${message.id}`} text={replyWords(message)} disabled={!hasToken} />}
           </MessageActions>
         )}
 

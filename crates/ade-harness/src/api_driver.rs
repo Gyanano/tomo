@@ -109,7 +109,7 @@ impl ApiVendor {
             Self::OpenAi => "gpt-5.4",
             Self::Anthropic => "claude-sonnet-4-6",
             Self::Gemini => "gemini-2.5-pro",
-            Self::DeepSeek => "deepseek-reasoner",
+            Self::DeepSeek => "deepseek-flash",
         }
     }
 
@@ -1781,12 +1781,12 @@ mod tests {
 
         let deepseek = build_request_payload(
             ApiVendor::DeepSeek,
-            "deepseek-reasoner",
+            "deepseek-flash",
             "hello",
             Some("sys"),
             "high",
         );
-        assert_eq!(deepseek["model"], "deepseek-reasoner");
+        assert_eq!(deepseek["model"], "deepseek-flash");
         assert_eq!(deepseek["messages"][0]["content"], "sys");
     }
 
